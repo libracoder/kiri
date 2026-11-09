@@ -65,7 +65,8 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
   LUKS / `dm-crypt` in the guest kernel (`CONFIG_DM_CRYPT`)
 - **Images**: `pull` (with `docker login` credentials), `push`, `tag`,
   `save`, `load`, `history`, `search`, `image prune`, `system df`;
-  **amd64 images run through Rosetta**, `--platform` honoured
+  **amd64 images run through Rosetta**, `--platform` honoured; on Intel,
+  **arm64 images run through qemu**
 - **Private registries**: Kiri's own `~/.kiri/daemon.json` takes Docker's
   `insecure-registries` (hosts such as `registry.lan:5000`, or networks
   such as `10.0.0.0/8`, reached with a self-signed certificate or plain
