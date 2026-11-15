@@ -31,7 +31,7 @@ maker's own build machines.
      app in an isolated `/tmp` sandbox to run `tests/disk-grow.py`, and writes
      a JSON pass receipt), followed by Apple's notarisation (`xcrun notarytool`)
    - Windows: `cargo xtask msi` (the installer, from `installer/windows`)
-   - Linux: `scripts/ci/linux-build.sh` (all `.deb` and `.rpm` packages),
+   - Linux: `scripts/ci/linux-build.sh` (all `.deb` and `.rpm` packages, and the AppImage),
      then `packaging/linux/test-host.sh`, which installs them on Ubuntu and
      Fedora and runs containers through them. A build that doesn't install
      and run isn't released.
