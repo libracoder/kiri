@@ -3023,6 +3023,8 @@ pub struct Engine {
     /// Callback invoked when a pod keeper link closes so the daemon checks
     /// keeper liveness and re-attaches live keepers or cleans dead ones (K6).
     on_keeper_closed: Mutex<Option<Arc<dyn Fn(LinkId) + Send + Sync>>>,
+    /// Docker Swarm on this one node: services, tasks, secrets and configs.
+    pub swarm: super::swarm::Swarm,
 }
 
 struct VolumeSizesCache {
@@ -3159,6 +3161,7 @@ impl Engine {
         let plugins = crate::plugins::Plugins::load(store.root().join("plugins"));
         let meta = Arc::new(super::meta::Meta::open(store.root())?);
         let ingests = super::ingest::Ingests::open(store.root())?;
+        let swarm = super::swarm::Swarm::load(store.root())?;
         let engine = Arc::new(Engine {
             meta,
             ingests,
@@ -3249,6 +3252,7 @@ impl Engine {
             }),
             pod_layers_fn: Mutex::new(None),
             on_keeper_closed: Mutex::new(None),
+            swarm,
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
         engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::clone(&engine))));
@@ -3261,6 +3265,7 @@ impl Engine {
         engine.start_sleeper();
         engine.start_clock();
         engine.start_k8s_lb();
+        super::swarm::start(&engine);
         #[cfg(target_os = "macos")]
         super::watch::start(Arc::downgrade(&engine));
         #[cfg(target_os = "linux")]
@@ -3665,7 +3670,7 @@ impl Engine {
     }
 
     /// The VM if it is awake; never boots it.
-    fn awake(&self) -> Option<Arc<VmLink>> {
+    pub(super) fn awake(&self) -> Option<Arc<VmLink>> {
         self.link.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|vm| !vm.is_disconnected()).cloned()
     }
 

@@ -66,6 +66,7 @@ mod seccomp;
 mod seccomp_names;
 mod selinux;
 mod storage;
+mod swarm;
 pub mod time;
 mod top;
 mod treecopy;
