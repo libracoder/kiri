@@ -1917,26 +1917,14 @@ fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
     }
 }
 
-/// A bind source that is the Mac's, as the path the Mac really keeps it at;
-/// `Ok(None)` for one that is the VM's own, or `Err(BadRequest)` if a path in
-/// `MAC_SHARES` traverses a symlink escaping `MAC_SHARES`.
-///
-/// Links are followed here, on the Mac, as Docker follows a bind source's:
-/// the guest sees the Mac under /mnt/mac, where a link to an absolute path
-/// (/private/etc/localtime, a project folder linked from elsewhere) leads
-/// nowhere.
-///
-/// /etc is the Mac's link to /private/etc, and Compose files written for a
-/// Linux host mount paths in it:
-/// - /etc/passwd, /etc/os-release and the others in `hostetc::FILES` are
-///   expected to be Linux's, so they are the ones Kiri keeps; and /etc
-///   itself is the folder of them.
-/// - anything else the Mac has there (/etc/hosts, /etc/localtime) is the
-///   Mac's.
-/// - what the Mac lacks stays the VM's.
 /// Whether `src` names one of the synthetic macOS `/etc` paths backed by
 /// `~/.kiri/etc` (`hostetc`), either via `/etc` or directly via `~/.kiri/etc`.
 fn is_mac_hostetc(src: &str) -> bool {
+    let etc_dir = super::state_dir().ok().map(|s| s.join("etc"));
+    is_mac_hostetc_with(src, etc_dir.as_deref())
+}
+
+fn is_mac_hostetc_with(src: &str, etc_dir: Option<&std::path::Path>) -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
@@ -1944,13 +1932,23 @@ fn is_mac_hostetc(src: &str) -> bool {
     if norm == "/etc" || norm.strip_prefix("/etc/").is_some_and(|name| super::hostetc::FILES.contains(&name)) {
         return true;
     }
-    let Ok(state) = super::state_dir() else { return false };
-    let etc_dir = state.join("etc").to_string_lossy().into_owned();
-    let etc_lex = lexical_path(&etc_dir);
-    let etc_canon = canonical_or_ancestor(&etc_dir);
-    let under = |p: &str, root: &str| p == root || p.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
-    let matches_etc = |p: &str| under(p, &etc_lex) || etc_canon.as_deref().is_some_and(|c| under(p, c));
-    matches_etc(&norm) || canonical_or_ancestor(src).as_deref().is_some_and(matches_etc)
+    if let Some(etc_dir) = etc_dir {
+        let etc_str = etc_dir.to_string_lossy();
+        let etc_lex = lexical_path(&etc_str);
+        let etc_canon = canonical_or_ancestor(&etc_str);
+        let matches_etc = |p: &str| {
+            p == etc_lex
+                || p.strip_prefix(&etc_lex).is_some_and(|r| r.starts_with('/'))
+                || etc_canon.as_deref().is_some_and(|c| p == c || p.strip_prefix(c).is_some_and(|r| r.starts_with('/')))
+        };
+        if matches_etc(&norm)
+            || canonical_or_ancestor(src).as_deref().is_some_and(matches_etc)
+            || canonical_or_ancestor(&norm).as_deref().is_some_and(matches_etc)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn mac_source(src: &str) -> Result<Option<String>, Error> {
@@ -2466,22 +2464,48 @@ fn volume_bind_source(device: &str, wsl: Option<&super::binds::Wsl>, wsl_distro:
     }
 }
 
-/// Canonicalizes `p` if it exists, or its deepest existing ancestor with the
-/// missing tail re-appended, so symlinked parents (such as
-/// `/var/run/kiri -> /run/kiri`) resolve even when the leaf does not exist.
+/// Canonicalizes `p` if it exists, or canonicalizes its deepest existing ancestor
+/// (following dangling symlinks up to 40 hops) and re-appends the remaining tail
+/// components so symlinked parents (such as `/var/run/kiri -> /run/kiri` or
+/// `/tmp/evil/nonexistent/..`) are resolved even when the leaf does not exist
+/// or ends in `..`.
 fn canonical_or_ancestor(p: &str) -> Option<String> {
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = std::path::Path::new(p);
-    loop {
-        if let Ok(mut full) = std::fs::canonicalize(cur) {
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
-            }
-            return full.into_os_string().into_string().ok().map(|s| lexical_path(&s));
-        }
-        tail.push(cur.file_name()?.to_os_string());
-        cur = cur.parent()?;
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon.into_os_string().into_string().ok().map(|s| lexical_path(&s));
     }
+    let walk = |start: &std::path::Path| -> Option<String> {
+        let mut cur = start.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut hops = 0usize;
+        loop {
+            if let Ok(canon) = std::fs::canonicalize(&cur) {
+                let mut full = canon;
+                for seg in tail.into_iter().rev() {
+                    full.push(seg);
+                }
+                return full.into_os_string().into_string().ok().map(|s| lexical_path(&s));
+            }
+            if hops < 40
+                && let Ok(target) = std::fs::read_link(&cur)
+            {
+                hops += 1;
+                let next = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent().map_or(target.clone(), |p| p.join(&target))
+                };
+                cur = next;
+                continue;
+            }
+            let name = cur.file_name()?.to_os_string();
+            tail.push(name);
+            cur = cur.parent()?.to_path_buf();
+        }
+    };
+    walk(std::path::Path::new(p)).or_else(|| {
+        let norm = lexical_path(p);
+        walk(std::path::Path::new(&norm))
+    })
 }
 
 /// Whether `src` (lexically or after resolving symlinks) is `/` or a directory
@@ -2497,20 +2521,32 @@ fn is_host_socket_ancestor(src: &str) -> bool {
 }
 
 fn is_host_socket_ancestor_against(src: &str, socket_candidates: &[String]) -> bool {
-    let mut src_forms = vec![lexical_path(src)];
-    if let Some(canon) = canonical_or_ancestor(src)
-        && !src_forms.contains(&canon)
-    {
-        src_forms.push(canon);
+    let norm = lexical_path(src);
+    let mut src_forms = vec![norm.clone()];
+    for candidate in [canonical_or_ancestor(src), canonical_or_ancestor(&norm)].into_iter().flatten() {
+        if !src_forms.contains(&candidate) {
+            src_forms.push(candidate);
+        }
     }
-    let parent_of = |sock: &str| sock.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/".to_owned() } else { p.to_owned() });
+    let parent_of = |sock: &str| -> Option<String> {
+        let (parent, _) = sock.rsplit_once('/')?;
+        Some(if parent.is_empty() { "/".to_owned() } else { parent.to_owned() })
+    };
     socket_candidates.iter().any(|sock| {
-        let parents: Vec<String> = [parent_of(&lexical_path(sock)), canonical_or_ancestor(sock).and_then(|c| parent_of(&c))]
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut parents = Vec::new();
+        if let Some(p) = parent_of(&lexical_path(sock)) {
+            parents.push(p);
+        }
+        if let Some(canon_sock) = canonical_or_ancestor(sock)
+            && let Some(p) = parent_of(&canon_sock)
+            && !parents.contains(&p)
+        {
+            parents.push(p);
+        }
         src_forms.iter().any(|sp| {
-            parents.iter().any(|parent| sp == "/" || sp == parent || parent.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
+            parents
+                .iter()
+                .any(|parent| sp == "/" || sp == parent || parent.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
         })
     })
 }
@@ -8492,6 +8528,10 @@ mod network_option_tests {
         assert!(super::is_host_socket_ancestor_against(&real_sock_dir.to_string_lossy(), &cands));
         assert!(super::is_host_socket_ancestor_against(&tmp.join("real_run").to_string_lossy(), &cands));
         assert!(super::is_host_socket_ancestor_against(&sym_sock_dir.to_string_lossy(), &cands));
+        assert!(super::is_host_socket_ancestor_against(
+            &format!("{}/nonexistent/..", sym_sock_dir.display()),
+            &cands,
+        ));
         assert!(!super::is_host_socket_ancestor_against(&sibling_dir.to_string_lossy(), &cands));
 
         // Regular binds from Caller::Container cannot bind the host socket parent directory or a symlink to it.
@@ -8536,6 +8576,18 @@ mod network_option_tests {
             assert!(parts[2].split(',').any(|f| f == "ro"), "container mount must carry ro: {}", mounts.guest[0]);
             let vol_flags = u64::from_str_radix(parts[5], 16).unwrap();
             assert_ne!(vol_flags & 1, 0, "volume mount flags must set MS_RDONLY: {}", mounts.guest[0]);
+            let fake_etc = tmp.join("state/etc");
+            std::fs::create_dir_all(&fake_etc).unwrap();
+            let etc_link = tmp.join("evil-etc-link");
+            std::os::unix::fs::symlink(&fake_etc, &etc_link).unwrap();
+            assert!(super::is_mac_hostetc_with(&etc_link.to_string_lossy(), Some(&fake_etc)));
+            assert!(super::is_mac_hostetc_with(&format!("{}/nonexistent/..", etc_link.display()), Some(&fake_etc)));
+            // Also catches dangling symlinks pointing at a not-yet-created `state/etc`.
+            let missing_etc = tmp.join("missing-state/etc");
+            let dangling_link = tmp.join("dangling-etc-link");
+            std::os::unix::fs::symlink(&missing_etc, &dangling_link).unwrap();
+            assert!(super::is_mac_hostetc_with(&dangling_link.to_string_lossy(), Some(&missing_etc)));
+            assert!(super::is_mac_hostetc_with(&format!("{}/nonexistent/..", dangling_link.display()), Some(&missing_etc)));
         }
 
         drop(engine);
