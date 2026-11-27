@@ -316,7 +316,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             return image_save(engine, &names, w);
         }
         ("POST", "/containers/create") => {
-            if let Some(made) = super::builder::create_for_buildx(engine, req) {
+            if let Some(made) = super::builder::create_for_buildx(engine, req, caller) {
                 return reply(w, made, 201);
             }
             return reply(w, create_by(req, engine, caller), 201);
@@ -1307,11 +1307,7 @@ fn save_resources(
     } else if let Some(prev) = existing_shared_nat {
         out["shared_nat"] = json!(prev);
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(Error::Io)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, out.to_string()).and_then(|()| std::fs::rename(&tmp, path)).map_err(Error::Io)
+    super::write_atomic_mode(path, out.to_string().as_bytes(), 0o600).map_err(Error::Io)
 }
 
 fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
@@ -1938,6 +1934,16 @@ fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
 /// - anything else the Mac has there (/etc/hosts, /etc/localtime) is the
 ///   Mac's.
 /// - what the Mac lacks stays the VM's.
+/// Whether `src` names one of the synthetic macOS `/etc` paths backed by
+/// `~/.kiri/etc` (`hostetc`).
+fn is_mac_hostetc(src: &str) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let norm = lexical_path(src);
+    norm == "/etc" || norm.strip_prefix("/etc/").is_some_and(|name| super::hostetc::FILES.contains(&name))
+}
+
 fn mac_source(src: &str) -> Result<Option<String>, Error> {
     let clean = lexical_path(src);
     if mac_shared(&clean) {
@@ -2451,18 +2457,43 @@ fn volume_bind_source(device: &str, wsl: Option<&super::binds::Wsl>, wsl_distro:
     }
 }
 
+/// Whether `src` is `/` or a directory holding Kiri's own host Unix socket
+/// (such as `~/.kiri/run`), which would let a non-Host caller reach the
+/// host-privileged socket without going through `engine_socket_for_distro`.
+fn is_host_socket_ancestor(src: &str) -> bool {
+    let norm = lexical_path(src);
+    [super::socket_path(), super::home_socket_path()]
+        .into_iter()
+        .filter_map(|p| p.ok().and_then(|p| p.to_str().map(lexical_path)))
+        .any(|sock| {
+            let parent = sock.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
+            norm == "/" || norm == parent || parent.strip_prefix(&norm).is_some_and(|r| r.starts_with('/'))
+        })
+}
+
 fn validate_volume_options(
     options: &std::collections::BTreeMap<String, String>,
     wsl: Option<&super::binds::Wsl>,
     wsl_distro: Option<&str>,
+    caller: &super::caller::Caller,
 ) -> Result<(), Error> {
     let (flags, _) = super::volumes::mount_options(options.get("o").map_or("", String::as_str));
-    if flags & 4096 != 0 && (wsl.is_some() || wsl_distro.is_some()) {
+    if flags & 4096 != 0 {
         let device = options.get("device").map_or("", String::as_str);
-        let translated = volume_bind_source(device, wsl, wsl_distro)?;
-        let mut checked = options.clone();
-        checked.insert("device".into(), translated);
-        return check_volume_device(&checked);
+        let translated = if wsl.is_some() || wsl_distro.is_some() { volume_bind_source(device, wsl, wsl_distro)? } else { device.to_owned() };
+        if *caller != super::caller::Caller::Host
+            && super::binds::engine_socket_for_distro(&translated, wsl_distro).is_none()
+            && is_host_socket_ancestor(&translated)
+        {
+            return Err(Error::BadRequest(format!(
+                "invalid volume option device={device}: cannot mount a directory containing Kiri's host socket"
+            )));
+        }
+        if wsl.is_some() || wsl_distro.is_some() {
+            let mut checked = options.clone();
+            checked.insert("device".into(), translated);
+            return check_volume_device(&checked);
+        }
     }
     check_volume_device(options)
 }
@@ -2662,19 +2693,30 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 if !src.starts_with('/') {
                     return Err(Error::BadRequest(format!("invalid mount source {src}: must be an absolute path")));
                 }
+                // Synthetic macOS `/etc` files live in shared `~/.kiri/etc`: always
+                // mount read-only so a container cannot plant symlinks or poison
+                // shared `/etc` entries for other containers.
+                let bind_ro = ro || is_mac_hostetc(src);
+                let bind_flag = |more: &str| {
+                    let mut f: Vec<&str> = more.split(',').filter(|x| !x.is_empty()).collect();
+                    if bind_ro {
+                        f.push("ro");
+                    }
+                    f.join(",")
+                };
                 // Where the source is on this machine: itself, or on a Mac
                 // the path it leads to (a file Kiri keeps for /etc/passwd).
                 let here = if cfg!(target_os = "macos") { mac_source(src)? } else { Some(src.to_owned()) };
                 let Some(here) = here else {
                     // The guest makes a missing source itself, as Docker does on Linux.
-                    out.guest.push(format!("{src}\t{dst}\t{}", flag(if create_missing { "create" } else { "" })));
-                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                    out.guest.push(format!("{src}\t{dst}\t{}", bind_flag(if create_missing { "create" } else { "" })));
+                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !bind_ro, "Propagation": "rprivate"}));
                     return Ok(());
                 };
                 prepare_bind_source(src, &here, create_missing)?;
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, bind_flag("")));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !bind_ro, "Propagation": "rprivate"}));
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
@@ -2688,7 +2730,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 // must not be reachable this way either: not as a virtiofs
                 // tag, and not as a bind of /mnt/mac.
                 let vol_distro = v.wsl_distro.as_deref().or(wsl_distro);
-                validate_volume_options(&v.options, super::binds::wsl(), vol_distro)?;
+                validate_volume_options(&v.options, super::binds::wsl(), vol_distro, caller)?;
                 let (opt_flags, _) = super::volumes::mount_options(v.options.get("o").map_or("", String::as_str));
                 let bind_guest_dev = if opt_flags & 4096 != 0 {
                     let raw_dev = v.options.get("device").map_or("", String::as_str);
@@ -2776,7 +2818,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 d => return Err(Error::BadRequest(format!("Kiri supports only local volumes, not {d}"))),
             }
             let options = super::volumes::local_options(&driver_opts["Options"]).map_err(Error::BadRequest)?;
-            validate_volume_options(&options, wsl, wsl_distro)?;
+            validate_volume_options(&options, wsl, wsl_distro, caller)?;
             engine.volume_ensure_with_distro(src, m["VolumeOptions"]["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
         }
         add(kind, src, dst, ro, &extra, false, &mut out)?;
@@ -2929,7 +2971,7 @@ fn volume_create(req: &Request, engine: &Engine, caller: &super::caller::Caller)
     };
     let options = super::volumes::local_options(&body["DriverOpts"]).map_err(Error::BadRequest)?;
     let wsl_distro = caller.wsl_distro();
-    validate_volume_options(&options, super::binds::wsl(), wsl_distro)?;
+    validate_volume_options(&options, super::binds::wsl(), wsl_distro, caller)?;
     let v = engine.volume_ensure_with_distro(&name, body["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
     Ok(volume_json(&v))
 }
@@ -8352,6 +8394,19 @@ mod network_option_tests {
         assert!(super::check_volume_device_for(&opts(&[("type", "none"), ("o", "bind"), ("device", "/proc/self/root/mnt/mac")]), "/mnt/mac").is_err());
         // Ordinary volumes are untouched.
         assert!(super::check_volume_device(&opts(&[("type", "none"), ("o", "bind"), ("device", "/Users/me/data")])).is_ok());
+        // A container's bind volume may not expose the directory holding Kiri's host socket.
+        if let Ok(own) = super::super::socket_path() {
+            let run = own.parent().unwrap().to_string_lossy().into_owned();
+            let bind = opts(&[("type", "none"), ("o", "bind"), ("device", run.as_str())]);
+            assert!(super::validate_volume_options(&bind, None, None, &Caller::Container).is_err());
+            assert!(super::validate_volume_options(&opts(&[("type", "none"), ("o", "bind"), ("device", "/")]), None, None, &Caller::Container).is_err());
+            assert!(super::is_host_socket_ancestor(&run) && super::is_host_socket_ancestor("/"));
+            assert!(!super::is_host_socket_ancestor(&format!("{run}-other")));
+        }
+        if cfg!(target_os = "macos") {
+            assert!(super::is_mac_hostetc("/etc") && super::is_mac_hostetc("/etc/passwd") && super::is_mac_hostetc("/etc//passwd"));
+            assert!(!super::is_mac_hostetc("/etc/hosts"));
+        }
         assert!(super::check_volume_device(&opts(&[("type", "nfs"), ("o", "addr=10.0.0.1"), ("device", ":/export")])).is_ok());
         assert!(super::check_volume_device(&opts(&[("type", "nfs4"), ("device", "10.0.0.1:/export")])).is_ok());
         assert!(super::check_volume_device(&opts(&[("type", "cifs"), ("device", "//10.0.0.1/share")])).is_ok());
