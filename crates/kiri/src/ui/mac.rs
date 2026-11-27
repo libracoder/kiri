@@ -859,9 +859,10 @@ define_class!(
             let tag: isize = sender.map_or(-1, |s| unsafe { msg_send![s, tag] });
             let Some((id, url)) = usize::try_from(tag).ok().and_then(|i| self.ivars().shown.borrow().get(i).cloned()) else { return };
             match url {
-                Some(url) => {
-                    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+                Some(url) if crate::weburl::allowed(&url) => {
+                    super::open(&url);
                 }
+                Some(_) => {}
                 None => {
                     show_window(self.mtm());
                     let mut ev = String::from(r#"{"type":"detail","id":"#);

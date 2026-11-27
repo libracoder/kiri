@@ -209,13 +209,104 @@ pub struct TcpForwarder {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(windows)]
+fn bind_winsock_exclusive(bind_addr: SocketAddr, sock_type: i32, proto: i32, listen_backlog: Option<i32>) -> io::Result<std::os::windows::io::RawSocket> {
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, closesocket, listen, setsockopt, socket, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET, IN_ADDR, IN_ADDR_0,
+        SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, SOL_SOCKET, SO_REUSEADDR, WSADATA,
+    };
+    const SO_EXCLUSIVEADDRUSE: i32 = !SO_REUSEADDR;
+    // SAFETY: plain Winsock calls; socket is closed on every error path.
+    unsafe {
+        let mut data: WSADATA = std::mem::zeroed();
+        if WSAStartup(0x0202, &mut data) != 0 {
+            return Err(io::Error::other("Winsock did not start"));
+        }
+        let family = if bind_addr.is_ipv6() { AF_INET6 } else { AF_INET };
+        let s = socket(i32::from(family), sock_type, proto);
+        if s == INVALID_SOCKET {
+            return Err(io::Error::last_os_error());
+        }
+        let one: i32 = 1;
+        if setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (&one as *const i32).cast(), 4) != 0 {
+            let e = io::Error::last_os_error();
+            closesocket(s);
+            return Err(e);
+        }
+        let bound = match bind_addr {
+            SocketAddr::V4(v4) => {
+                let addr = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(v4.ip().octets()) } },
+                    sin_zero: [0; 8],
+                };
+                bind(s, (&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(), std::mem::size_of::<SOCKADDR_IN>() as i32)
+            }
+            SocketAddr::V6(v6) => {
+                let addr = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: v6.ip().octets() } },
+                    Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: v6.scope_id() },
+                };
+                bind(s, (&addr as *const SOCKADDR_IN6).cast::<SOCKADDR>(), std::mem::size_of::<SOCKADDR_IN6>() as i32)
+            }
+        };
+        if bound != 0 {
+            let e = io::Error::last_os_error();
+            closesocket(s);
+            return Err(e);
+        }
+        if let Some(backlog) = listen_backlog
+            && listen(s, backlog) != 0
+        {
+            let e = io::Error::last_os_error();
+            closesocket(s);
+            return Err(e);
+        }
+        Ok(s as std::os::windows::io::RawSocket)
+    }
+}
+
+fn bind_tcp_exclusive(bind_addr: SocketAddr) -> io::Result<TcpListener> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, SOCK_STREAM};
+        let s = bind_winsock_exclusive(bind_addr, SOCK_STREAM, IPPROTO_TCP, Some(128))?;
+        // SAFETY: `bind_winsock_exclusive` returns a bound, listening TCP socket owned solely by us.
+        Ok(unsafe { TcpListener::from_raw_socket(s) })
+    }
+    #[cfg(not(windows))]
+    {
+        TcpListener::bind(bind_addr)
+    }
+}
+
+fn bind_udp_exclusive(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{IPPROTO_UDP, SOCK_DGRAM};
+        let s = bind_winsock_exclusive(bind_addr, SOCK_DGRAM, IPPROTO_UDP, None)?;
+        // SAFETY: `bind_winsock_exclusive` returns a bound UDP socket owned solely by us.
+        Ok(unsafe { UdpSocket::from_raw_socket(s) })
+    }
+    #[cfg(not(windows))]
+    {
+        UdpSocket::bind(bind_addr)
+    }
+}
+
 impl TcpForwarder {
     pub fn start(bind_addr: SocketAddr, target_addr: SocketAddr) -> io::Result<Self> {
         Self::start_with_limit(bind_addr, target_addr, MAX_TCP_CONNS)
     }
 
     pub fn start_with_limit(bind_addr: SocketAddr, target_addr: SocketAddr, max_conns: usize) -> io::Result<Self> {
-        let listener = TcpListener::bind(bind_addr)?;
+        let listener = bind_tcp_exclusive(bind_addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -554,7 +645,7 @@ pub struct UdpForwarder {
 
 impl UdpForwarder {
     pub fn start(bind_addr: SocketAddr, target_addr: SocketAddr) -> io::Result<Self> {
-        let listener = UdpSocket::bind(bind_addr)?;
+        let listener = bind_udp_exclusive(bind_addr)?;
         disable_udp_connreset(&listener);
         listener.set_read_timeout(Some(UDP_POLL))?;
         let local_addr = listener.local_addr()?;
@@ -697,7 +788,7 @@ mod runtime {
     use std::sync::Condvar;
     use serde_json::json;
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, SIO_ADDRESS_LIST_QUERY, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ADDRESS_LIST, WSAIoctl,
+        AF_INET, AF_INET6, SIO_ADDRESS_LIST_QUERY, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ADDRESS, SOCKET_ADDRESS_LIST, WSAIoctl,
     };
 
     const RESYNC_INTERVAL: Duration = Duration::from_secs(3);
@@ -748,13 +839,17 @@ mod runtime {
                 )
             };
             if rc == 0 && (returned as usize) >= std::mem::size_of::<SOCKET_ADDRESS_LIST>() {
-                // SAFETY: WSAIoctl succeeded and filled ` SOCKET_ADDRESS_LIST` inside `buf`.
+                // SAFETY: WSAIoctl succeeded and filled `SOCKET_ADDRESS_LIST` inside `buf`;
+                // `count` is bounded by `returned` bytes so `from_raw_parts` stays within `buf`.
                 unsafe {
                     let list = &*(buf.as_ptr() as *const SOCKET_ADDRESS_LIST);
-                    let count = (list.iAddressCount.max(0) as usize).min(256);
+                    let hdr = std::mem::offset_of!(SOCKET_ADDRESS_LIST, Address);
+                    let max_fit = (returned as usize).saturating_sub(hdr) / std::mem::size_of::<SOCKET_ADDRESS>();
+                    let count = (list.iAddressCount.max(0) as usize).min(max_fit).min(256);
                     let addrs = std::slice::from_raw_parts(list.Address.as_ptr(), count);
                     for entry in addrs {
                         if !entry.lpSockaddr.is_null()
+                            && entry.iSockaddrLength > 0
                             && (entry.iSockaddrLength as usize) >= std::mem::size_of::<SOCKADDR_IN>()
                             && (*entry.lpSockaddr).sa_family == AF_INET
                         {
@@ -791,13 +886,17 @@ mod runtime {
                 )
             };
             if rc == 0 && (returned as usize) >= std::mem::size_of::<SOCKET_ADDRESS_LIST>() {
-                // SAFETY: WSAIoctl succeeded and filled `SOCKET_ADDRESS_LIST` inside `buf`.
+                // SAFETY: WSAIoctl succeeded and filled `SOCKET_ADDRESS_LIST` inside `buf`;
+                // `count` is bounded by `returned` bytes so `from_raw_parts` stays within `buf`.
                 unsafe {
                     let list = &*(buf.as_ptr() as *const SOCKET_ADDRESS_LIST);
-                    let count = (list.iAddressCount.max(0) as usize).min(256);
+                    let hdr = std::mem::offset_of!(SOCKET_ADDRESS_LIST, Address);
+                    let max_fit = (returned as usize).saturating_sub(hdr) / std::mem::size_of::<SOCKET_ADDRESS>();
+                    let count = (list.iAddressCount.max(0) as usize).min(max_fit).min(256);
                     let addrs = std::slice::from_raw_parts(list.Address.as_ptr(), count);
                     for entry in addrs {
                         if !entry.lpSockaddr.is_null()
+                            && entry.iSockaddrLength > 0
                             && (entry.iSockaddrLength as usize) >= std::mem::size_of::<SOCKADDR_IN6>()
                             && (*entry.lpSockaddr).sa_family == AF_INET6
                         {

@@ -347,9 +347,10 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                 });
             }
             Ok(Cmd::Container { action, id }) => {
+                let esc = segment_escape(&id);
                 let (method, path) = match action.as_str() {
-                    "remove" => ("DELETE", format!("/containers/{id}?force=1&v=1")),
-                    a @ ("start" | "stop" | "restart" | "pause" | "unpause") => ("POST", format!("/containers/{id}/{a}")),
+                    "remove" => ("DELETE", format!("/containers/{esc}?force=1&v=1")),
+                    a @ ("start" | "stop" | "restart" | "pause" | "unpause") => ("POST", format!("/containers/{esc}/{a}")),
                     _ => continue,
                 };
                 spawn_op(move || {
@@ -401,7 +402,7 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                 }
                 emit_docker_state();
             }),
-            Ok(Cmd::RemoveNetwork(id)) => spawn_op(move || act("rmnet", expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)))),
+            Ok(Cmd::RemoveNetwork(id)) => spawn_op(move || act("rmnet", expect_ok(client::request("DELETE", &format!("/networks/{}", segment_escape(&id)), None)))),
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
                 quit_with(
                     stop_on_quit(),
@@ -470,6 +471,39 @@ fn path_escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~:/@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+/// Percent-encodes a single URL path segment (container/network IDs), escaping
+/// `/`, `:`, `@`, whitespace, and control characters so an ID cannot alter the
+/// HTTP request line or traverse to another endpoint.
+pub(super) fn segment_escape(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Formats `path` as a `file://` URI with `'`, `\`, whitespace, `%`, `?`, `#`,
+/// and non-unreserved bytes percent-encoded so it is safe inside a D-Bus
+/// GVariant string literal (`['<uri>']`).
+fn file_uri(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Validates a USB device key coming from the UI before handing it to
+/// `crate::usb::ui_attach` / `ui_detach` (which interpolates it into an API path).
+fn valid_usb_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && !key.starts_with('-')
+        && !key.contains("..")
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b":._-".contains(&b))
+}
+
 /// Opens a URL, file or folder the way the system would on a double-click.
 pub(crate) fn open(target: impl AsRef<std::ffi::OsStr>) {
     let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
@@ -483,7 +517,7 @@ pub(crate) fn reveal(path: &std::path::Path) {
         let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
         return;
     }
-    let uri = format!("file://{}", path.display());
+    let uri = file_uri(path);
     let shown = std::process::Command::new("gdbus")
         .args(["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1"])
         .args(["--method", "org.freedesktop.FileManager1.ShowItems", &format!("['{uri}']"), ""])
@@ -682,6 +716,9 @@ fn page_gone() {
 
 fn set_pref(name: &str, value: serde_json::Value) {
     if !matches!(name, "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+        return;
+    }
+    if name == "lang" && !value.as_str().is_some_and(lang::valid_pick) {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -1420,8 +1457,9 @@ fn published(b: &serde_json::Value) -> Option<String> {
 
 /// Saves a container's ports and says where it is reachable now.
 fn set_ports(id: &str, ports: serde_json::Value) -> io::Result<()> {
-    expect_ok(client::request("POST", &format!("/kiri/containers/{id}/ports"), Some(&serde_json::json!({"ports": ports}))))?;
-    let info = client::get(&format!("/containers/{id}/json"))?;
+    let esc = segment_escape(id);
+    expect_ok(client::request("POST", &format!("/kiri/containers/{esc}/ports"), Some(&serde_json::json!({"ports": ports}))))?;
+    let info = client::get(&format!("/containers/{esc}/json"))?;
     let mut now: Vec<String> = Vec::new();
     if let Some(map) = info["NetworkSettings"]["Ports"].as_object() {
         for (inner, list) in map {
@@ -1440,12 +1478,13 @@ fn set_ports(id: &str, ports: serde_json::Value) -> io::Result<()> {
 /// A container's new environment. The engine keeps the container, files and
 /// all, and restarts it if it was running.
 fn set_env(id: &str, env: Vec<String>) -> io::Result<()> {
-    let r = client::request("POST", &format!("/kiri/containers/{id}/env"), Some(&serde_json::json!({"env": env})))?;
+    let esc = segment_escape(id);
+    let r = client::request("POST", &format!("/kiri/containers/{esc}/env"), Some(&serde_json::json!({"env": env})))?;
     if r.status == 404 && !r.error().contains("No such container") {
         return Err(io::Error::other("This engine can't change a container's environment yet. Restart the engine (Settings → Engine) and try again."));
     }
     expect_ok(Ok(r))?;
-    let info = client::get(&format!("/containers/{id}/json"))?;
+    let info = client::get(&format!("/containers/{esc}/json"))?;
     let name = info["Name"].as_str().unwrap_or_default().trim_start_matches('/');
     let text = if info["State"]["Running"].as_bool() == Some(true) { trf("{name} restarted with the new environment", &[("name", &name)]) } else { trf("{name} has the new environment", &[("name", &name)]) };
     emit(notice("ok", &text));
@@ -1467,7 +1506,7 @@ fn run_image(image: &str, env: &[String]) -> io::Result<()> {
         Err(e) if !own.is_empty() && e.to_string().contains("already allocated") => create_and_start(image, &[], env)?,
         r => r?,
     };
-    let info = client::get(&format!("/containers/{id}/json"))?;
+    let info = client::get(&format!("/containers/{}/json", segment_escape(&id)))?;
     let name = info["Name"].as_str().unwrap_or_default().trim_start_matches('/').to_owned();
     // Just the name: the container's page says where it answers.
     let published = info["NetworkSettings"]["Ports"].as_object().is_some_and(|m| m.values().any(|l| l.as_array().is_some_and(|l| !l.is_empty())));
@@ -2197,6 +2236,21 @@ mod tests {
         assert!(super::brands::IMAGES.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(super::brands::BRANDS.windows(2).all(|w| w[0].0 < w[1].0));
     }
+
+    #[test]
+    fn usb_key_file_uri_and_segment_escape_are_hardened() {
+        assert!(super::valid_usb_key("0x02114000"));
+        assert!(super::valid_usb_key("1532:00d7"));
+        for bad in ["", "-x", "../other", "0x1/../../x", "0x1?a=1", "0x1 a", "0x1\r\n"] {
+            assert!(!super::valid_usb_key(bad), "accepted bad usb key: {bad:?}");
+        }
+
+        let uri = super::file_uri(std::path::Path::new("/tmp/o'neil\\a b.txt"));
+        assert_eq!(uri, "file:///tmp/o%27neil%5Ca%20b.txt");
+        assert!(!uri.contains('\'') && !uri.contains('\\') && !uri.contains(' '));
+
+        assert_eq!(super::segment_escape("a/../b c\r\n"), "a%2F..%2Fb%20c%0D%0A");
+    }
 }
 
 /// A command from the page. `autostart` and `view` are the window's: the
@@ -2339,6 +2393,10 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
         // Attach asks for the password the first time (the USB helper).
         "usbattach" | "usbdetach" => {
             let (attach, key) = (msg.cmd == "usbattach", msg.name);
+            if !valid_usb_key(&key) {
+                emit(serde_json::json!({"type": "usbdone", "key": key, "error": "invalid USB device identifier"}).to_string());
+                return;
+            }
             std::thread::spawn(move || {
                 let r = if attach { crate::usb::ui_attach(&key) } else { crate::usb::ui_detach(&key) };
                 match r {
