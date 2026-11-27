@@ -1935,13 +1935,22 @@ fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
 ///   Mac's.
 /// - what the Mac lacks stays the VM's.
 /// Whether `src` names one of the synthetic macOS `/etc` paths backed by
-/// `~/.kiri/etc` (`hostetc`).
+/// `~/.kiri/etc` (`hostetc`), either via `/etc` or directly via `~/.kiri/etc`.
 fn is_mac_hostetc(src: &str) -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
     let norm = lexical_path(src);
-    norm == "/etc" || norm.strip_prefix("/etc/").is_some_and(|name| super::hostetc::FILES.contains(&name))
+    if norm == "/etc" || norm.strip_prefix("/etc/").is_some_and(|name| super::hostetc::FILES.contains(&name)) {
+        return true;
+    }
+    let Ok(state) = super::state_dir() else { return false };
+    let etc_dir = state.join("etc").to_string_lossy().into_owned();
+    let etc_lex = lexical_path(&etc_dir);
+    let etc_canon = canonical_or_ancestor(&etc_dir);
+    let under = |p: &str, root: &str| p == root || p.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
+    let matches_etc = |p: &str| under(p, &etc_lex) || etc_canon.as_deref().is_some_and(|c| under(p, c));
+    matches_etc(&norm) || canonical_or_ancestor(src).as_deref().is_some_and(matches_etc)
 }
 
 fn mac_source(src: &str) -> Result<Option<String>, Error> {
@@ -2457,18 +2466,53 @@ fn volume_bind_source(device: &str, wsl: Option<&super::binds::Wsl>, wsl_distro:
     }
 }
 
-/// Whether `src` is `/` or a directory holding Kiri's own host Unix socket
-/// (such as `~/.kiri/run`), which would let a non-Host caller reach the
-/// host-privileged socket without going through `engine_socket_for_distro`.
+/// Canonicalizes `p` if it exists, or its deepest existing ancestor with the
+/// missing tail re-appended, so symlinked parents (such as
+/// `/var/run/kiri -> /run/kiri`) resolve even when the leaf does not exist.
+fn canonical_or_ancestor(p: &str) -> Option<String> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = std::path::Path::new(p);
+    loop {
+        if let Ok(mut full) = std::fs::canonicalize(cur) {
+            for seg in tail.into_iter().rev() {
+                full.push(seg);
+            }
+            return full.into_os_string().into_string().ok().map(|s| lexical_path(&s));
+        }
+        tail.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+/// Whether `src` (lexically or after resolving symlinks) is `/` or a directory
+/// holding Kiri's own host Unix socket (such as `~/.kiri/run`), which would let
+/// a non-Host caller reach the host-privileged socket without going through
+/// `engine_socket_for_distro`.
 fn is_host_socket_ancestor(src: &str) -> bool {
-    let norm = lexical_path(src);
-    [super::socket_path(), super::home_socket_path()]
+    let socks: Vec<String> = [super::socket_path(), super::home_socket_path()]
         .into_iter()
-        .filter_map(|p| p.ok().and_then(|p| p.to_str().map(lexical_path)))
-        .any(|sock| {
-            let parent = sock.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
-            norm == "/" || norm == parent || parent.strip_prefix(&norm).is_some_and(|r| r.starts_with('/'))
+        .filter_map(|p| p.ok().and_then(|p| p.to_str().map(str::to_owned)))
+        .collect();
+    is_host_socket_ancestor_against(src, &socks)
+}
+
+fn is_host_socket_ancestor_against(src: &str, socket_candidates: &[String]) -> bool {
+    let mut src_forms = vec![lexical_path(src)];
+    if let Some(canon) = canonical_or_ancestor(src)
+        && !src_forms.contains(&canon)
+    {
+        src_forms.push(canon);
+    }
+    let parent_of = |sock: &str| sock.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/".to_owned() } else { p.to_owned() });
+    socket_candidates.iter().any(|sock| {
+        let parents: Vec<String> = [parent_of(&lexical_path(sock)), canonical_or_ancestor(sock).and_then(|c| parent_of(&c))]
+            .into_iter()
+            .flatten()
+            .collect();
+        src_forms.iter().any(|sp| {
+            parents.iter().any(|parent| sp == "/" || sp == parent || parent.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
         })
+    })
 }
 
 fn validate_volume_options(
@@ -2693,6 +2737,11 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 if !src.starts_with('/') {
                     return Err(Error::BadRequest(format!("invalid mount source {src}: must be an absolute path")));
                 }
+                if *caller != super::caller::Caller::Host && is_host_socket_ancestor(src) {
+                    return Err(Error::BadRequest(format!(
+                        "invalid mount source {src}: cannot mount a directory containing Kiri's host socket"
+                    )));
+                }
                 // Synthetic macOS `/etc` files live in shared `~/.kiri/etc`: always
                 // mount read-only so a container cannot plant symlinks or poison
                 // shared `/etc` entries for other containers.
@@ -2732,24 +2781,40 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 let vol_distro = v.wsl_distro.as_deref().or(wsl_distro);
                 validate_volume_options(&v.options, super::binds::wsl(), vol_distro, caller)?;
                 let (opt_flags, _) = super::volumes::mount_options(v.options.get("o").map_or("", String::as_str));
+                let mut force_ro = false;
                 let bind_guest_dev = if opt_flags & 4096 != 0 {
                     let raw_dev = v.options.get("device").map_or("", String::as_str);
                     let translated = volume_bind_source(raw_dev, super::binds::wsl(), vol_distro)?;
+                    force_ro = is_mac_hostetc(&translated);
                     Some(guest_bind_source(&translated)?)
                 } else {
                     None
                 };
+                let vol_ro = ro || force_ro;
+                let vol_flag = |more: &str| {
+                    let mut f: Vec<&str> = more.split(',').filter(|x| !x.is_empty()).collect();
+                    if vol_ro {
+                        f.push("ro");
+                    }
+                    f.join(",")
+                };
+                // Shared hostetc files stay read-only in the volume mount too.
+                let mut guest_opts = v.options.clone();
+                if force_ro {
+                    let o = guest_opts.get("o").map_or_else(|| "ro".to_owned(), |o| format!("{o},ro"));
+                    guest_opts.insert("o".into(), o);
+                }
                 let path = super::volumes::guest_path(&name);
                 let copy = if extra.contains("nocopy") { "create" } else { "create,copyup" };
                 // A volume with driver options (`type=nfs`, `o=bind` …) is
                 // mounted at its path by the guest at start, then bound in.
                 let vol = super::volumes::guest_mount_fields(
-                    &v.options,
+                    &guest_opts,
                     |_| bind_guest_dev.clone().unwrap_or_default(),
                     resolve_server,
                 );
-                out.guest.push(format!("{path}\t{dst}\t{}{vol}", flag(copy)));
-                out.info.push(json!({"Type": "volume", "Name": name, "Source": path, "Destination": dst, "Driver": "local", "Mode": "z", "RW": !ro, "Propagation": ""}));
+                out.guest.push(format!("{path}\t{dst}\t{}{vol}", vol_flag(copy)));
+                out.info.push(json!({"Type": "volume", "Name": name, "Source": path, "Destination": dst, "Driver": "local", "Mode": "z", "RW": !vol_ro, "Propagation": ""}));
                 if anonymous {
                     out.anon.push(name);
                 } else {
@@ -8413,6 +8478,68 @@ mod network_option_tests {
         assert!(super::check_volume_device(&opts(&[("type", "smb3"), ("device", "//10.0.0.1/share")])).is_ok());
         assert!(super::check_volume_device(&opts(&[("type", "tmpfs"), ("device", "tmpfs")])).is_ok());
         assert!(super::check_volume_device(&opts(&[])).is_ok());
+
+        // Host socket ancestor guard catches direct parent, ancestors, and symlinked parents.
+        let tmp = std::env::temp_dir().join(format!("kiri-sock-anc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let real_sock_dir = tmp.join("real_run/kiri");
+        std::fs::create_dir_all(&real_sock_dir).unwrap();
+        let sym_sock_dir = tmp.join("var_run_kiri");
+        std::os::unix::fs::symlink(&real_sock_dir, &sym_sock_dir).unwrap();
+        let sibling_dir = tmp.join("other");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let cands = vec![real_sock_dir.join("docker.sock").to_string_lossy().into_owned()];
+        assert!(super::is_host_socket_ancestor_against(&real_sock_dir.to_string_lossy(), &cands));
+        assert!(super::is_host_socket_ancestor_against(&tmp.join("real_run").to_string_lossy(), &cands));
+        assert!(super::is_host_socket_ancestor_against(&sym_sock_dir.to_string_lossy(), &cands));
+        assert!(!super::is_host_socket_ancestor_against(&sibling_dir.to_string_lossy(), &cands));
+
+        // Regular binds from Caller::Container cannot bind the host socket parent directory or a symlink to it.
+        let engine = super::super::engine::boot_without_vm(&tmp.join("store"));
+        let img = kiri_image::Image {
+            mirror: None,
+            name: "demo:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        if let Ok(sock) = super::super::socket_path()
+            && let Some(parent) = sock.parent()
+        {
+            let body = json!({"HostConfig": {"Binds": [format!("{}:/host-sock", parent.display())]}});
+            assert!(super::mounts_for(&body, &engine, &img, &Caller::Container).is_err());
+            if parent.exists() {
+                let sym_to_parent = tmp.join("sym-sock-parent");
+                std::os::unix::fs::symlink(parent, &sym_to_parent).unwrap();
+                let sym_body = json!({"HostConfig": {"Binds": [format!("{}:/host-sock", sym_to_parent.display())]}});
+                assert!(super::mounts_for(&sym_body, &engine, &img, &Caller::Container).is_err());
+            }
+        }
+
+        // On macOS, a local bind volume targeting `/etc` must be forced read-only on both
+        // the container mount (`ro`, `RW: false`) and the volume mount flags (`MS_RDONLY`).
+        #[cfg(target_os = "macos")]
+        {
+            let vol_opts = opts(&[("type", "none"), ("o", "bind,rw"), ("device", "/etc")]);
+            engine.volume_ensure_with("etc-bind", json!({}), vol_opts).unwrap();
+            let body = json!({"HostConfig": {"Binds": ["etc-bind:/mnt/etc"]}});
+            let mounts = super::mounts_for(&body, &engine, &img, &Caller::Host).unwrap();
+            assert_eq!(mounts.info.len(), 1);
+            assert_eq!(mounts.info[0]["RW"], json!(false));
+            let parts: Vec<&str> = mounts.guest[0].split('\t').collect();
+            assert!(parts[2].split(',').any(|f| f == "ro"), "container mount must carry ro: {}", mounts.guest[0]);
+            let vol_flags = u64::from_str_radix(parts[5], 16).unwrap();
+            assert_ne!(vol_flags & 1, 0, "volume mount flags must set MS_RDONLY: {}", mounts.guest[0]);
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
