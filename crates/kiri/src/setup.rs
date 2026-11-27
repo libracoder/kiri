@@ -252,6 +252,16 @@ pub fn run(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Validates a Kiri socket path before embedding it into a root shell script or
+/// LaunchDaemon plist (rejects relative paths and ASCII control characters).
+fn validate_socket_path(path: &Path) -> io::Result<String> {
+    let s = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path is not valid UTF-8"))?;
+    if !path.is_absolute() || s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid KIRI_SOCKET path: {s:?}")));
+    }
+    Ok(s.to_owned())
+}
+
 /// Points macOS at Kiri for `*.kiri.local`. Writing /etc/resolver needs an
 /// administrator, so macOS asks for the password, once.
 pub fn domains() -> io::Result<()> {
@@ -469,7 +479,8 @@ fn remove_docker_socket() -> io::Result<()> {
     }
     let mut command = format!("launchctl bootout system/{SOCKET_LABEL} 2>/dev/null; rm -f {SOCKET_DAEMON}");
     if linked {
-        command.push_str(&format!("; [ \"$(readlink {DOCKER_SOCK})\" = {} ] && rm -f {DOCKER_SOCK}; true", sh_quote(&ours.to_string_lossy())));
+        let ours_s = validate_socket_path(&ours)?;
+        command.push_str(&format!("; [ \"$(readlink {DOCKER_SOCK})\" = {} ] && rm -f {DOCKER_SOCK}; true", sh_quote(&ours_s)));
     }
     as_admin(&command, "Kiri wants to remove its /var/run/docker.sock.")?;
     println!("removed {DOCKER_SOCK}");
@@ -482,7 +493,7 @@ pub fn remove_domains() -> io::Result<()> {
     if !Path::new(resolver).exists() {
         return Ok(());
     }
-    as_admin(&format!("rm -f {resolver}"), "Kiri wants to remove its *.kiri.local names.")?;
+    as_admin(&format!("rm -f {}", sh_quote(resolver)), "Kiri wants to remove its *.kiri.local names.")?;
     println!("removed *.kiri.local");
     Ok(())
 }
@@ -1031,6 +1042,26 @@ pub fn start_at_login() -> bool {
         .unwrap_or(true)
 }
 
+/// Ensures `~/.kiri/daemon.log` exists with owner-only `0o600` permissions
+/// before launchd opens it for `StandardOutPath`/`StandardErrorPath`.
+fn ensure_private_log(log: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if let Some(dir) = log.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    match std::fs::symlink_metadata(log) {
+        Ok(m) if m.file_type().is_file() => {
+            std::fs::set_permissions(log, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(log);
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
 /// Updates `RunAtLoad` in `path` (or writes a valid LaunchAgent plist when missing).
 pub(crate) fn set_start_at_login_at(path: &Path, exe: &Path, log: &Path, on: bool) -> io::Result<()> {
     if let Ok(xml) = std::fs::read_to_string(path)
@@ -1041,9 +1072,7 @@ pub(crate) fn set_start_at_login_at(path: &Path, exe: &Path, log: &Path, on: boo
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    ensure_private_log(log)?;
     std::fs::write(path, agent_plist_xml(exe, log, on))
 }
 
@@ -1075,9 +1104,7 @@ fn agent() -> io::Result<PathBuf> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    ensure_private_log(&log)?;
     std::fs::write(&path, plist)?;
     // Reload, so a new path to the binary takes effect.
     let _ = Command::new("/bin/launchctl").args(["bootout", &format!("gui/{}/{AGENT}", uid())]).stderr(std::process::Stdio::null()).status();
@@ -1626,5 +1653,21 @@ mod tests {
         assert!(!res_cmd.contains("/tmp/") && !res_cmd.contains("kiri-resolver-"), "{res_cmd}");
         assert!(res_cmd.contains("'/etc/resolver/kiri.local.new'") && res_cmd.contains("mv -f '/etc/resolver/kiri.local.new' '/etc/resolver/kiri.local'"), "{res_cmd}");
         assert!(super::apple_script_source(&res_cmd, "prompt").is_ok());
+    }
+
+    #[test]
+    fn socket_paths_are_validated_and_private_logs_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        assert!(super::validate_socket_path(Path::new("/Users/alice/.kiri/run/docker.sock")).is_ok());
+        assert!(super::validate_socket_path(Path::new("relative/docker.sock")).is_err());
+        assert!(super::validate_socket_path(Path::new("/tmp/bad\nsock")).is_err());
+
+        let d = scratch("priv-log");
+        let log = d.join(".kiri/daemon.log");
+        super::ensure_private_log(&log).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(log.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -32,6 +32,8 @@ pub const LABEL: Name = Name("dev.kiri.usb", "dev.kiri.usb.dev");
 
 /// Devices one helper serves at once; vhci has 8 ports per speed.
 const MAX_SESSIONS: usize = 32;
+/// Concurrent authenticated handler threads (including in-flight requests).
+const MAX_HANDLERS: usize = MAX_SESSIONS * 2;
 
 fn binary() -> PathBuf {
     PathBuf::from(format!("/Library/PrivilegedHelperTools/{LABEL}"))
@@ -65,6 +67,19 @@ fn current() -> bool {
     digest(&me).is_ok_and(|d| d == installed.trim())
 }
 
+/// Reads the running binary's designated code-signing requirement, or `None`
+/// when `codesign` cannot report one.
+fn designated_requirement(me: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign").args(["-d", "-r", "-"]).arg(me).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("designated => ").map(str::trim).map(str::to_owned))
+        .filter(|r| !r.is_empty())
+}
+
 /// Installs (or replaces) the helper: the one administrator prompt.
 fn install() -> io::Result<()> {
     let me = std::env::current_exe()?.canonicalize()?;
@@ -72,11 +87,22 @@ fn install() -> io::Result<()> {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let sum = digest(&me)?;
-    let command = install_script(&me, &bin, &source(), &plist, label, uid, &sum)?;
+    let req = designated_requirement(&me);
+    let command = install_script(&me, &bin, &source(), &plist, label, uid, &sum, req.as_deref())?;
     crate::setup::as_admin(&command, "Kiri wants to install its USB helper, so it can connect USB devices to its Linux VM. It asks once.")
 }
 
-fn install_script(me: &Path, bin: &Path, src: &Path, plist: &Path, label: &str, uid: libc::uid_t, sum: &str) -> io::Result<String> {
+#[allow(clippy::too_many_arguments)]
+fn install_script(
+    me: &Path,
+    bin: &Path,
+    src: &Path,
+    plist: &Path,
+    label: &str,
+    uid: libc::uid_t,
+    sum: &str,
+    designated_req: Option<&str>,
+) -> io::Result<String> {
     let Some(me_s) = me.to_str() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "executable path is not valid UTF-8"));
     };
@@ -114,6 +140,12 @@ fn install_script(me: &Path, bin: &Path, src: &Path, plist: &Path, label: &str, 
     let src_new = sh_quote(&format!("{}.new", src.display()));
     let plist_new = sh_quote(&format!("{}.new", plist.display()));
     let sum_lower = sum.to_ascii_lowercase();
+    // The root-owned copy must still satisfy the running binary's own
+    // designated requirement before it is re-signed ad hoc.
+    let req_check = match designated_req {
+        Some(req) => format!("/usr/bin/codesign --verify --strict -R={} {bin_new}; ", sh_quote(req)),
+        None => String::new(),
+    };
     // Copy as root (`install -o root -g wheel -m 755`), verify `/usr/bin/shasum -a 256`
     // of the root-owned `.new` copy against the SHA-256 computed in Rust BEFORE signing
     // and renaming into place, and write the LaunchDaemon plist directly as root without
@@ -123,7 +155,7 @@ fn install_script(me: &Path, bin: &Path, src: &Path, plist: &Path, label: &str, 
          /usr/bin/install -o root -g wheel -m 755 {me} {bin_new}; \
          set -- $(/usr/bin/shasum -a 256 {bin_new}); \
          if [ \"$1\" != '{sum_lower}' ]; then rm -f {bin_new}; echo 'USB helper binary changed during install' >&2; exit 1; fi; \
-         /usr/bin/codesign --force --sign - --identifier {label} {bin_new}; \
+         {req_check}/usr/bin/codesign --force --sign - --identifier {label} {bin_new}; \
          mv -f {bin_new} {bin}; \
          printf '%s\\n' '{sum_lower}' > {src_new}; chown root:wheel {src_new}; chmod 644 {src_new}; mv -f {src_new} {src}; \
          printf '%s\\n' {quoted_plist} > {plist_new}; chown root:wheel {plist_new}; chmod 644 {plist_new}; mv -f {plist_new} {plist}; \
@@ -206,6 +238,38 @@ fn attach_through(helper: UnixStream, location: &str, name: &str, speed: u32, de
 
 // --- The helper itself (root, under launchd) ----------------------------------------
 
+/// Checks synchronously whether `conn`'s peer UID is `uid` or `0` (root).
+fn peer_authorized(conn: &UnixStream, uid: libc::uid_t) -> io::Result<bool> {
+    let (mut peer_uid, mut peer_gid) = (0, 0);
+    // SAFETY: getpeereid on a connected UnixStream we own, writing two ids.
+    if unsafe { libc::getpeereid(conn.as_raw_fd(), &mut peer_uid, &mut peer_gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(peer_uid == uid || peer_uid == 0)
+}
+
+/// Drop guard that decrements an `AtomicUsize` concurrency slot on exit.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Slot> {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(Slot(counter.clone())),
+            Err(next) => cur = next,
+        }
+    }
+}
+
 /// `kiri usb helper LABEL UID`: serves attach requests from UID until
 /// launchd stops it.
 pub fn serve(label: &str, uid: &str) -> io::Result<()> {
@@ -226,11 +290,29 @@ pub fn serve(label: &str, uid: &str) -> io::Result<()> {
     // already gone back to macOS.
     let exe = std::env::current_exe()?;
     let sessions = Arc::new(AtomicUsize::new(0));
+    let handlers = Arc::new(AtomicUsize::new(0));
     super::mac::log(&format!("helper listening for uid {uid}"));
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
+        // Authorize peer UID synchronously on the accept thread so an
+        // unauthorized local user cannot spawn threads in the root helper.
+        match peer_authorized(&conn, uid) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = conn.set_write_timeout(Some(Duration::from_millis(100)));
+                let _ = writeln!(&conn, "error: not your USB helper");
+                continue;
+            }
+            Err(_) => continue,
+        }
+        let Some(slot) = try_acquire_slot(&handlers, MAX_HANDLERS) else {
+            let _ = conn.set_write_timeout(Some(Duration::from_millis(100)));
+            let _ = writeln!(&conn, "error: too many concurrent requests");
+            continue;
+        };
         let (exe, sessions) = (exe.clone(), sessions.clone());
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().name("kiri-usb-req".into()).spawn(move || {
+            let _slot = slot;
             if let Err(e) = request(&conn, uid, &exe, &sessions) {
                 let _ = writeln!(&conn, "error: {e}");
             }
@@ -240,12 +322,7 @@ pub fn serve(label: &str, uid: &str) -> io::Result<()> {
 }
 
 fn request(conn: &UnixStream, uid: libc::uid_t, exe: &Path, sessions: &Arc<AtomicUsize>) -> io::Result<()> {
-    let (mut peer_uid, mut peer_gid) = (0, 0);
-    // SAFETY: getpeereid on a connected socket we own, writing two ids.
-    if unsafe { libc::getpeereid(conn.as_raw_fd(), &mut peer_uid, &mut peer_gid) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if peer_uid != uid && peer_uid != 0 {
+    if !peer_authorized(conn, uid)? {
         return Err(io::Error::other("not your USB helper"));
     }
     conn.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -281,6 +358,35 @@ fn request(conn: &UnixStream, uid: libc::uid_t, exe: &Path, sessions: &Arc<Atomi
     Ok(())
 }
 
+/// Relocates descriptors `a` and `b` to FDs 3 and 4 inside `pre_exec`.
+/// Uses `F_DUPFD` with minimum FD 5 so the temporary copies can never collide
+/// with target FDs 3 or 4 (avoiding closing 3/4 when either was free).
+///
+/// # Safety
+/// Must only be called in a child process after `fork` (async-signal-safe).
+unsafe fn relocate_child_fds(a: RawFd, b: RawFd) -> io::Result<()> {
+    let ta = unsafe { libc::fcntl(a, libc::F_DUPFD, 5) };
+    if ta < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let tb = unsafe { libc::fcntl(b, libc::F_DUPFD, 5) };
+    if tb < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(ta) };
+        return Err(err);
+    }
+    let ok = unsafe { libc::dup2(ta, 3) >= 0 && libc::dup2(tb, 4) >= 0 };
+    let err = if ok { None } else { Some(io::Error::last_os_error()) };
+    unsafe {
+        libc::close(ta);
+        libc::close(tb);
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// `kiri usb serve LOCATION --fd 3 --status 4`, with the USB/IP
 /// connection as fd 3 and the requester's connection as fd 4 for its "ok".
 fn spawn(exe: &Path, location: &str, conn: OwnedFd, status: UnixStream) -> io::Result<std::process::Child> {
@@ -292,18 +398,9 @@ fn spawn(exe: &Path, location: &str, conn: OwnedFd, status: UnixStream) -> io::R
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    // SAFETY: only dup2 between fork and exec. Through a spare number
-    // first, so neither lands on the other.
+    // SAFETY: `relocate_child_fds` calls only async-signal-safe `fcntl`/`dup2`/`close`.
     unsafe {
-        cmd.pre_exec(move || {
-            let (ta, tb) = (libc::dup(a), libc::dup(b));
-            if ta < 0 || tb < 0 || libc::dup2(ta, 3) < 0 || libc::dup2(tb, 4) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            libc::close(ta);
-            libc::close(tb);
-            Ok(())
-        });
+        cmd.pre_exec(move || relocate_child_fds(a, b));
     }
     let child = cmd.spawn();
     drop(conn);
@@ -356,22 +453,33 @@ fn recv_fd(sock: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
+        let ctrl_start = control.as_ptr() as usize;
+        let ctrl_end = ctrl_start.saturating_add((msg.msg_controllen as usize).min(control.len()));
+        let hdr_len = libc::CMSG_LEN(0) as usize;
         let mut c = libc::CMSG_FIRSTHDR(&msg);
         while !c.is_null() {
-            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+            if (*c).cmsg_level == libc::SOL_SOCKET
+                && (*c).cmsg_type == libc::SCM_RIGHTS
+                && let Some(payload_len) = ((*c).cmsg_len as usize).checked_sub(hdr_len)
+            {
+                let data_ptr = libc::CMSG_DATA(c);
+                let avail = ctrl_end.saturating_sub(data_ptr as usize);
+                let count = payload_len.min(avail) / std::mem::size_of::<RawFd>();
                 for i in 0..count {
-                    let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>().add(i));
-                    let owned = OwnedFd::from_raw_fd(raw);
-                    // One is expected; any more are closed.
-                    if fd.is_none() {
-                        fd = Some(owned);
+                    let raw = std::ptr::read_unaligned(data_ptr.cast::<RawFd>().add(i));
+                    if raw >= 0 {
+                        let owned = OwnedFd::from_raw_fd(raw);
+                        // One is expected; any more are closed immediately on drop.
+                        if fd.is_none() {
+                            fd = Some(owned);
+                        }
                     }
                 }
             }
             c = libc::CMSG_NXTHDR(&msg, c);
         }
         if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            drop(fd);
             return Err(io::Error::other("the request carried too many descriptors"));
         }
         n as usize
@@ -434,6 +542,7 @@ mod tests {
             "dev.kiri.usb",
             501,
             sum,
+            None,
         )
         .unwrap();
         assert!(!cmd.contains("/tmp/") && !cmd.contains("TMPDIR") && !cmd.contains('\n'), "{cmd}");
@@ -443,5 +552,97 @@ mod tests {
         let mv_bin_idx = cmd.find("mv -f '/Library/PrivilegedHelperTools/dev.kiri.usb.new' '/Library/PrivilegedHelperTools/dev.kiri.usb'").unwrap();
         assert!(install_idx < shasum_idx && shasum_idx < codesign_idx && codesign_idx < mv_bin_idx, "{cmd}");
         assert!(cmd.contains("'/Library/LaunchDaemons/dev.kiri.usb.plist.new'"), "{cmd}");
+        assert!(!cmd.contains("codesign --verify"), "{cmd}");
+
+        let req_cmd = install_script(
+            Path::new("/Applications/Kiri.app/Contents/MacOS/kiri"),
+            Path::new("/Library/PrivilegedHelperTools/dev.kiri.usb"),
+            Path::new("/Library/PrivilegedHelperTools/dev.kiri.usb.source"),
+            Path::new("/Library/LaunchDaemons/dev.kiri.usb.plist"),
+            "dev.kiri.usb",
+            501,
+            sum,
+            Some("identifier \"dev.kiri.app\""),
+        )
+        .unwrap();
+        let verify_idx = req_cmd.find("/usr/bin/codesign --verify --strict -R='identifier \"dev.kiri.app\"' '/Library/PrivilegedHelperTools/dev.kiri.usb.new'").unwrap();
+        let resign_idx = req_cmd.find("/usr/bin/codesign --force --sign -").unwrap();
+        assert!(req_cmd.find("/usr/bin/shasum").unwrap() < verify_idx && verify_idx < resign_idx, "{req_cmd}");
+    }
+
+    #[test]
+    fn recv_fd_rejects_truncated_multi_fd_control_without_panicking() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (x1, _y1) = UnixStream::pair().unwrap();
+        let (x2, _y2) = UnixStream::pair().unwrap();
+        let fds = [x1.as_raw_fd(), x2.as_raw_fd()];
+        let data = b"attach 0x1\n";
+        let space = unsafe { libc::CMSG_SPACE((std::mem::size_of_val(&fds)) as u32) } as usize;
+        let mut control = vec![0u8; space];
+        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN((std::mem::size_of_val(&fds)) as u32) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(c), std::mem::size_of_val(&fds));
+            assert!(libc::sendmsg(a.as_raw_fd(), &msg, 0) >= 0);
+        }
+        // Buffer only fits 1 FD, so kernel sets MSG_CTRUNC; recv_fd must error cleanly.
+        let err = recv_fd(&b).unwrap_err();
+        assert!(err.to_string().contains("too many descriptors"), "{err}");
+    }
+
+    #[test]
+    fn relocate_child_fds_preserves_fd_3_and_4_even_when_free() {
+        let (a_in, mut a_out) = UnixStream::pair().unwrap();
+        let (b_in, mut b_out) = UnixStream::pair().unwrap();
+        let (a_fd, b_fd) = (a_in.as_raw_fd(), b_in.as_raw_fd());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'A' >&3 && printf 'B' >&4"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                // Close 3 and 4 first if they aren't a_fd/b_fd so `dup()` would
+                // have collided with 3/4 and closed them!
+                if a_fd != 3 && b_fd != 3 {
+                    libc::close(3);
+                }
+                if a_fd != 4 && b_fd != 4 {
+                    libc::close(4);
+                }
+                relocate_child_fds(a_fd, b_fd)
+            });
+        }
+        let status = cmd.status().unwrap();
+        drop(a_in);
+        drop(b_in);
+        assert!(status.success(), "child failed: {status}");
+        let mut got_a = String::new();
+        let mut got_b = String::new();
+        a_out.read_to_string(&mut got_a).unwrap();
+        b_out.read_to_string(&mut got_b).unwrap();
+        assert_eq!(got_a, "A");
+        assert_eq!(got_b, "B");
+    }
+
+    #[test]
+    fn handler_slots_enforce_limit() {
+        let c = Arc::new(AtomicUsize::new(0));
+        let s1 = try_acquire_slot(&c, 2).unwrap();
+        let s2 = try_acquire_slot(&c, 2).unwrap();
+        assert!(try_acquire_slot(&c, 2).is_none());
+        drop(s1);
+        let s3 = try_acquire_slot(&c, 2).unwrap();
+        drop(s2);
+        drop(s3);
+        assert_eq!(c.load(Ordering::SeqCst), 0);
     }
 }
