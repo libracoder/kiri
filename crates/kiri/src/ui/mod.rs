@@ -3182,3 +3182,6 @@ mod event_filter_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod hillclimb_bench;
