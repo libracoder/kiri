@@ -1150,6 +1150,8 @@ mod tests {
         assert_eq!(chunks[0], "line1\r\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn request_path_and_header_validation_blocks_crlf_and_smuggling() {
         assert!(super::validate_request_path("/containers/abc/json?all=1").is_ok());

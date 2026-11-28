@@ -458,6 +458,9 @@ mod tests {
         buf.extend_from_slice(b"\x80world\r\n");
         assert_eq!(super::drain_utf8_chunk(&mut buf), "─world\n");
         assert!(buf.is_empty());
+    }
+
+    #[test]
     fn terminal_rejects_empty_and_option_like_names_and_quotes_single_quotes() {
         assert!(super::terminal("").is_err());
         assert!(super::terminal("-u").is_err());
