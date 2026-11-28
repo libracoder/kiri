@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 /// A shell the terminal can start: `id` is what the page asks for, so a
 /// page can only start a shell from this list, never a program it names.
+#[derive(Clone)]
 pub struct Shell {
     pub id: String,
     pub label: String,

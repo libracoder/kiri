@@ -373,8 +373,14 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
     }
 }
 
-/// Follows the daemon's event stream on its own thread; each event asks
-/// the engine for a refresh. Reconnects when the daemon comes back.
+/// Whether an engine `/events` line can alter container, image, volume or
+/// network state (`exec_*` lifecycle events never do).
+fn event_changes_state(ev: &serde_json::Value) -> bool {
+    !ev["Action"].as_str().is_some_and(|a| a.starts_with("exec_"))
+}
+
+/// Follows the daemon's event stream on its own thread; each state-changing
+/// event asks the engine for a refresh. Reconnects when the daemon comes back.
 fn watch(tx: Sender<Cmd>) {
     let _ = std::thread::Builder::new().name("kiri-ui-events".into()).spawn(move || loop {
         if !crate::serve::is_stopped() && client::alive_quick() {
@@ -386,7 +392,10 @@ fn watch(tx: Sender<Cmd>) {
             crate::watch::notify_containers_changed();
             crate::ports::notify();
             crate::wslconfig::sync_wsl_integration_soon();
-            let _ = client::events(|_| {
+            let _ = client::events(|ev| {
+                if !event_changes_state(&ev) {
+                    return true;
+                }
                 crate::watch::notify_containers_changed();
                 crate::ports::notify();
                 tx.send(Cmd::Refresh).is_ok()

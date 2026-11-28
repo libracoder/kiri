@@ -214,7 +214,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         let mut hung = false;
         for p in procs.values() {
             // A hung-up pty polls as ready all the time; skip it a moment.
-            if p.tty_hup.is_some_and(|t| t.elapsed() < TTY_HUP_WAIT) {
+            if polling_paused(p.exited.is_some(), p.tty_hup) {
                 hung = true;
                 continue;
             }
@@ -410,12 +410,29 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 out.clear();
                 Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize] }.encode(&mut out);
                 conn.write_all(&out)?;
-            } else if got < 0 && p.run.tty && p.exited.is_none() && io::Error::last_os_error().raw_os_error() == Some(libc::EIO) {
-                // Nobody holds the terminal right now, but the process lives
-                // and may open it again (systemd does): keep it.
-                p.tty_hup = Some(std::time::Instant::now());
+            } else if got < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EIO) {
+                // Output fds are read before `sigfd`: reap first so an exited
+                // child closes at once instead of waiting `TTY_HUP_WAIT`. Only
+                // a live container init (such as systemd reopening /dev/console)
+                // can reopen its terminal; an exec's unnamed pts slave cannot.
+                if p.run.tty && p.run.container.is_none() && p.exited.is_none() {
+                    reap(procs);
+                }
+                let p = procs.get_mut(&pid).expect("owner found it");
+                if keep_hung_tty(p.run.tty, p.run.container.is_some(), p.exited.is_some()) {
+                    p.tty_hup = Some(std::time::Instant::now());
+                } else {
+                    if stream == Stream::Stdout {
+                        p.run.stdout = None;
+                    } else {
+                        p.run.stderr = None;
+                    }
+                    if p.run.tty {
+                        p.run.stdin = None;
+                    }
+                }
             } else if got == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
-                // EOF, or EIO from a pty whose other side has closed.
+                // EOF, or an error other than EAGAIN.
                 *slot = None;
                 if p.run.tty {
                     p.run.stdin = None;
@@ -1468,11 +1485,24 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
         super::copy::exited(pid);
         if let Some(p) = procs.get_mut(&pid) {
             p.exited = Some((code, sys::boottime_ns()));
+            p.tty_hup = None;
             // Nobody will read input any more.
             p.input.clear();
             p.run.stdin = None;
         }
     }
+}
+
+/// Whether a PTY returning `EIO` should stay open briefly (`TTY_HUP_WAIT`):
+/// only a live container PID 1 (`!is_exec && !exited`) can reopen `/dev/console`.
+fn keep_hung_tty(run_tty: bool, is_exec: bool, exited: bool) -> bool {
+    run_tty && !is_exec && !exited
+}
+
+/// Whether polling a process's PTY output should pause for `TTY_HUP_WAIT`.
+/// Once reaped (`exited`), remaining output/EOF must be drained immediately.
+fn polling_paused(exited: bool, tty_hup: Option<std::time::Instant>) -> bool {
+    !exited && tty_hup.is_some_and(|t| t.elapsed() < TTY_HUP_WAIT)
 }
 
 #[cfg(test)]
@@ -1901,6 +1931,21 @@ mod veth_tests {
         assert_eq!(p.veth_for("eth0"), Some("kv0123456780001"));
         assert_eq!(p.veth_for("eth1"), Some("kx0123456781"));
         assert_eq!(p.veth_for("eth2"), None);
+    }
+
+    #[test]
+    fn tty_hup_only_pauses_live_container_init_never_execs_or_exited_procs() {
+        let recent = Some(std::time::Instant::now());
+        let expired = Some(std::time::Instant::now() - super::TTY_HUP_WAIT - std::time::Duration::from_millis(5));
+        assert!(super::keep_hung_tty(true, false, false), "live container init may reopen /dev/console");
+        assert!(!super::keep_hung_tty(true, true, false), "exec pts cannot be reopened and must close on EIO");
+        assert!(!super::keep_hung_tty(true, false, true), "exited init must close immediately");
+        assert!(!super::keep_hung_tty(false, false, false), "pipes are not ttys");
+
+        assert!(super::polling_paused(false, recent));
+        assert!(!super::polling_paused(true, recent), "exited process never waits TTY_HUP_WAIT");
+        assert!(!super::polling_paused(false, expired));
+        assert!(!super::polling_paused(false, None));
     }
 }
 

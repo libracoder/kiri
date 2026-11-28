@@ -33,22 +33,34 @@ struct Session {
 }
 
 static SESSIONS: Mutex<Option<HashMap<String, Session>>> = Mutex::new(None);
+static SHELL_CACHE: Mutex<Option<(std::time::Instant, Vec<Shell>, String)>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut HashMap<String, Session>) -> R) -> R {
     f(SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
+
+fn cached_shells(max_age: std::time::Duration) -> (Vec<Shell>, String) {
+    if let Some((at, list, def)) = SHELL_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && at.elapsed() < max_age
+    {
+        return (list.clone(), def.clone());
+    }
+    let (list, def) = shells();
+    *SHELL_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), list.clone(), def.clone()));
+    (list, def)
 }
 
 /// One `term` command from the page.
 pub fn handle(action: &str, id: &str, value: &Value, emit: fn(String)) {
     match action {
         "shells" => {
-            let (list, default) = shells();
+            let (list, default) = cached_shells(std::time::Duration::from_secs(5));
             emit(termwire::shells(&list, &default));
         }
         "open" if termwire::valid_id(id) => {
             let (cols, rows) = termwire::size(value);
             let asked = value["shell"].as_str().unwrap_or("");
-            let (list, default) = shells();
+            let (list, default) = cached_shells(std::time::Duration::from_secs(30));
             // Only a shell from the list: the page never names a program.
             let path = list.iter().find(|s| s.id == asked).map_or(default, |s| s.id.clone());
             if let Err(e) = open(id, Path::new(&path), cols, rows, emit) {
@@ -412,14 +424,40 @@ fn open(id: &str, shell: &Path, cols: u16, rows: u16, emit: fn(String)) -> std::
     let id = id.to_owned();
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match (&*master).read(&mut buf) {
+        'read: loop {
+            let mut filled = match (&*master).read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => emit(termwire::data(&id, &buf[..n])),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 // EIO: the other side is closed.
                 Err(_) => break,
+            };
+            // Typing echoes are tiny and emit at once; bulk output (`ls`, logs,
+            // builds) arrives in ~1 KiB PTY slices that coalesce over a couple
+            // of milliseconds into a single WebView script evaluation.
+            if filled >= 512 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3);
+                while filled < buf.len() {
+                    if deadline.saturating_duration_since(std::time::Instant::now()).is_zero()
+                        || !pty_readable(master.as_raw_fd(), 1)
+                    {
+                        break;
+                    }
+                    match (&*master).read(&mut buf[filled..]) {
+                        Ok(0) => {
+                            emit(termwire::data(&id, &buf[..filled]));
+                            break 'read;
+                        }
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            emit(termwire::data(&id, &buf[..filled]));
+                            break 'read;
+                        }
+                    }
+                }
             }
+            emit(termwire::data(&id, &buf[..filled]));
         }
         let _ = waiter.join();
         // Only when it is still this session: a close or reopen replaced it.
@@ -435,6 +473,12 @@ fn open(id: &str, shell: &Path, cols: u16, rows: u16, emit: fn(String)) -> std::
         }
     });
     Ok(())
+}
+
+fn pty_readable(fd: i32, timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: polling one valid descriptor held open by `master`.
+    unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 }
 }
 
 /// Opening the terminal's other side without it becoming the window's

@@ -291,10 +291,37 @@ fn sample(id: &str, s: &Value) -> Value {
     })
 }
 
-/// The page's command line: one command, its output and exit code.
+/// Drains valid UTF-8 from `buf`, leaving any incomplete trailing multi-byte
+/// sequence (1–3 bytes) in `buf` for the next streamed chunk.
+fn drain_utf8_chunk(buf: &mut Vec<u8>) -> String {
+    let valid = match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => buf.len(),
+    };
+    let text = String::from_utf8_lossy(&buf[..valid]).replace("\r\n", "\n");
+    buf.drain(..valid);
+    text
+}
+
+/// The page's command line: one command, streaming partial output for longer
+/// runs and finishing with its full output and exit code.
+#[cfg(windows)]
 pub fn exec(id: String, line: String) {
     spawn("kiri-exec", move || {
-        let (code, output) = client::exec(&id, &["sh", "-c", &line]).unwrap_or_else(|e| (-1, e.to_string()));
+        let mut pending = Vec::new();
+        let mut last = std::time::Instant::now();
+        let (code, output) = client::exec_stream(&id, &["sh", "-c", &line], |chunk| {
+            pending.extend_from_slice(chunk);
+            if pending.len() >= 32 * 1024 || last.elapsed() >= std::time::Duration::from_millis(12) {
+                let text = drain_utf8_chunk(&mut pending);
+                if !text.is_empty() {
+                    emit(json!({"type": "exec-out", "id": id, "cmd": line, "chunk": text}).to_string());
+                }
+                last = std::time::Instant::now();
+            }
+        })
+        .unwrap_or_else(|e| (-1, e.to_string()));
         emit(json!({"type": "exec", "id": id, "cmd": line, "code": code, "output": output}).to_string());
     });
 }

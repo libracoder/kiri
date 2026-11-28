@@ -242,12 +242,12 @@ pub fn request_within(method: &str, path: &str, body: Option<&Value>, background
     line_safe(path)?;
     let mut s = open_conn(timeout)?;
     let payload = body.map(Value::to_string).unwrap_or_default();
-    write!(
-        s,
+    let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
         background_header(background),
         payload.len()
-    )?;
+    );
+    s.write_all(req.as_bytes())?;
     answer(s)
 }
 
@@ -282,7 +282,8 @@ pub fn post_stream(path: &str, content_type: &str, write: impl FnOnce(&mut dyn W
     line_safe(path)?;
     line_safe(content_type)?;
     let mut s = open_conn(None)?;
-    write!(s, "POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    let req = format!("POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n");
+    s.write_all(req.as_bytes())?;
     match stream_body(&mut s, write) {
         Ok(()) => answer(s),
         Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => match answer(s) {
@@ -390,7 +391,8 @@ pub fn post_lines_closable(path: &str, auth: Option<&str>, opened: impl FnOnce(C
     let pipe = connect()?;
     opened(Closer(pipe.clone()));
     let mut s = Conn::Pipe(pipe, None);
-    write!(s, "POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: 0\r\n\r\n")?;
+    let req = format!("POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: 0\r\n\r\n");
+    s.write_all(req.as_bytes())?;
     let mut r = BufReader::new(s);
     let (status, len, chunked) = head(&mut r)?;
     let mut pending = Vec::new();
@@ -530,7 +532,8 @@ impl Stream {
             #[cfg(test)]
             Conn::Mock(_) => None,
         };
-        write!(s, "GET {path} HTTP/1.1\r\nHost: kiri\r\n{}\r\n", background_header(background))?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: kiri\r\n{}\r\n", background_header(background));
+        s.write_all(req.as_bytes())?;
         let mut reader = BufReader::new(ConnReader(s));
         let (status, _, chunked) = head(&mut reader)?;
         if status != 200 || !chunked {
@@ -624,12 +627,12 @@ pub fn exec_start(container: &str, cmd: &[&str], background: bool) -> io::Result
     let pipe = connect()?;
     let mut s = Conn::Pipe(pipe.clone(), None);
     let body = r#"{"Detach":false,"Tty":true}"#;
-    write!(
-        s,
+    let req = format!(
         "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         background_header(background),
         body.len()
-    )?;
+    );
+    s.write_all(req.as_bytes())?;
     let mut reader = BufReader::new(ConnReader(s));
     let (status, _, _) = head(&mut reader)?;
     if status != 101 && status != 200 {
@@ -642,10 +645,28 @@ pub fn exec_start(container: &str, cmd: &[&str], background: bool) -> io::Result
 /// through the exec API with a terminal, so output arrives unframed.
 #[cfg(windows)]
 pub fn exec(container: &str, cmd: &[&str]) -> io::Result<(i64, String)> {
+    exec_stream(container, cmd, |_| {})
+}
+
+/// Like [`exec`], calling `on_chunk` with raw bytes as they stream out of the
+/// container and dropping the upgraded pipe before inspecting `/exec/{id}/json`.
+#[cfg(windows)]
+pub fn exec_stream(container: &str, cmd: &[&str], mut on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
     let mut e = exec_start(container, cmd, false)?;
+    let id = e.id.clone();
     let mut out = Vec::new();
-    e.read_to_end(&mut out)?;
-    let code = get(&format!("/exec/{}/json", e.id))?["ExitCode"].as_i64().unwrap_or(-1);
+    loop {
+        let buf = e.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        on_chunk(buf);
+        out.extend_from_slice(buf);
+        let n = buf.len();
+        e.consume(n);
+    }
+    drop(e);
+    let code = get(&format!("/exec/{id}/json"))?["ExitCode"].as_i64().unwrap_or(-1);
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
 }
 

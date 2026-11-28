@@ -328,11 +328,11 @@ fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &
     let payload = body.map(Value::to_string).unwrap_or_default();
     // The window's action this is part of, for the engine's log lines.
     let op = op_header();
-    write!(
-        s,
+    let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{extra}{op}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len()
-    )?;
+    );
+    s.write_all(req.as_bytes())?;
     answer(s)
 }
 
@@ -346,11 +346,11 @@ fn send_to_pipe(name: &str, method: &str, path: &str, body: Option<&Value>, extr
     let mut s = WinPipe::open(name)?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     let op = op_header();
-    write!(
-        s,
+    let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{extra}{op}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len()
-    )?;
+    );
+    s.write_all(req.as_bytes())?;
     s.flush()?;
     answer(s)
 }
@@ -401,10 +401,10 @@ pub fn post_stream(path: &str, content_type: &str, write: impl FnOnce(&mut dyn W
 pub fn post_stream(path: &str, content_type: &str, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<Response> {
     let mut s = WinPipe::open(&pipe())?;
     let op = op_header();
-    write!(
-        s,
+    let req = format!(
         "POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{op}Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n"
-    )?;
+    );
+    s.write_all(req.as_bytes())?;
     match stream_body(&mut s, write) {
         Ok(()) => answer(s),
         Err(e) if refused(&e) => match answer(s) {
@@ -591,7 +591,8 @@ fn post_lines_inner(path: &str, auth: Option<&str>, timeout: Option<Duration>, o
     let auth = auth.map(|a| format!("X-Registry-Auth: {a}\r\n")).unwrap_or_default();
     let mut s = connect(timeout)?;
     opened(&s);
-    write!(s, "POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{auth}{}Content-Type: application/json\r\nContent-Length: 0\r\n\r\n", op_header())?;
+    let req = format!("POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{auth}{}Content-Type: application/json\r\nContent-Length: 0\r\n\r\n", op_header());
+    s.write_all(req.as_bytes())?;
     let mut r = BufReader::new(s);
     let (status, len, chunked) = head(&mut r)?;
     let mut pending = Vec::new();
@@ -624,7 +625,7 @@ fn post_lines_inner(path: &str, auth: Option<&str>, timeout: Option<Duration>, o
 #[cfg(unix)]
 pub fn events(mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
     let mut s = connect(None)?;
-    write!(s, "GET /events HTTP/1.1\r\nHost: kiri\r\nX-Kiri-Background: 1\r\n\r\n")?;
+    s.write_all(b"GET /events HTTP/1.1\r\nHost: kiri\r\nX-Kiri-Background: 1\r\n\r\n")?;
     let mut r = BufReader::new(s);
     let (status, _, chunked) = head(&mut r)?;
     if status != 200 || !chunked {
@@ -656,7 +657,7 @@ pub struct Stream {
 impl Stream {
     pub fn open(path: &str) -> io::Result<Stream> {
         let mut s = connect(None)?;
-        write!(s, "GET {path} HTTP/1.1\r\nHost: kiri\r\n\r\n")?;
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\n\r\n").as_bytes())?;
         let mut reader = BufReader::new(s);
         let (status, _, chunked) = head(&mut reader)?;
         if status != 200 || !chunked {
@@ -679,26 +680,59 @@ impl Stream {
 /// through the exec API with a terminal, so output arrives unframed.
 #[cfg(unix)]
 pub fn exec(container: &str, cmd: &[&str]) -> io::Result<(i64, String)> {
-    let created = request("POST", &format!("/containers/{container}/exec"), Some(&serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true})))?;
+    exec_stream(container, cmd, |_| {})
+}
+
+/// Like [`exec`], calling `on_chunk` with raw bytes as they stream out of the
+/// container before the command finishes.
+#[cfg(unix)]
+pub fn exec_stream(container: &str, cmd: &[&str], on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
+    exec_stream_at(&socket()?, container, cmd, on_chunk)
+}
+
+#[cfg(unix)]
+fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
+    let created = send_to(
+        sock,
+        "POST",
+        &format!("/containers/{container}/exec"),
+        Some(&serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true})),
+        "",
+    )?;
     if !created.ok() {
         return Err(io::Error::other(created.error()));
     }
     let id = created.json()["Id"].as_str().unwrap_or_default().to_owned();
-    let mut s = connect(Some(Duration::from_secs(120)))?;
-    let body = r#"{"Detach":false,"Tty":true}"#;
-    write!(
-        s,
-        "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )?;
-    let mut r = BufReader::new(s);
-    let (status, _, _) = head(&mut r)?;
-    if status != 101 && status != 200 {
-        return Err(io::Error::other(format!("exec: HTTP {status}")));
-    }
     let mut out = Vec::new();
-    r.read_to_end(&mut out)?;
-    let code = get(&format!("/exec/{id}/json"))?["ExitCode"].as_i64().unwrap_or(-1);
+    {
+        let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
+        let body = r#"{"Detach":false,"Tty":true}"#;
+        let req = format!(
+            "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes())?;
+        let mut r = BufReader::new(s);
+        let (status, _, _) = head(&mut r)?;
+        if status != 101 && status != 200 {
+            return Err(io::Error::other(format!("exec: HTTP {status}")));
+        }
+        loop {
+            let buf = r.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            on_chunk(buf);
+            out.extend_from_slice(buf);
+            let n = buf.len();
+            r.consume(n);
+        }
+    }
+    let inspected = send_to(sock, "GET", &format!("/exec/{id}/json"), None, "")?;
+    if !inspected.ok() {
+        return Err(io::Error::other(inspected.error()));
+    }
+    let code = inspected.json()["ExitCode"].as_i64().unwrap_or(-1);
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
 }
 
@@ -945,6 +979,72 @@ mod tests {
         assert!(super::is_wsl_env(Some(OsStr::new("Ubuntu")), &[&interop]));
         std::fs::write(&interop, "enabled\n").unwrap();
         assert!(super::is_wsl_env(None, &[&interop]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_stream_delivers_chunks_live_before_eof() {
+        let dir = temp_dir("exec-stream");
+        let sock = dir.join("docker.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (first_seen_tx, first_seen_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let read_http = |conn: &mut std::os::unix::net::UnixStream| {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                req
+            };
+            // 1. POST /containers/c1/exec
+            let (mut c1, _) = listener.accept().unwrap();
+            let req1 = String::from_utf8(read_http(&mut c1)).unwrap();
+            assert!(req1.starts_with("POST /containers/c1/exec HTTP/1.1\r\n"), "{req1}");
+            c1.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 13\r\n\r\n{\"Id\":\"ex42\"}").unwrap();
+            drop(c1);
+
+            // 2. POST /exec/ex42/start (upgraded raw TTY stream)
+            let (mut c2, _) = listener.accept().unwrap();
+            let req2 = String::from_utf8(read_http(&mut c2)).unwrap();
+            assert!(req2.starts_with("POST /exec/ex42/start HTTP/1.1\r\n"), "{req2}");
+            c2.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nline1\r\n").unwrap();
+            c2.flush().unwrap();
+            // Wait until client confirms it received `line1\r\n` BEFORE sending `line2\r\n` and closing!
+            release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            c2.write_all(b"line2\r\n").unwrap();
+            drop(c2);
+
+            // 3. GET /exec/ex42/json
+            let (mut c3, _) = listener.accept().unwrap();
+            let req3 = String::from_utf8(read_http(&mut c3)).unwrap();
+            assert!(req3.starts_with("GET /exec/ex42/json HTTP/1.1\r\n"), "{req3}");
+            c3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"ExitCode\":0}").unwrap();
+        });
+
+        let mut chunks = Vec::new();
+        let (code, full) = super::exec_stream_at(&sock, "c1", &["sh", "-c", "ls"], |chunk| {
+            chunks.push(String::from_utf8_lossy(chunk).into_owned());
+            if chunks.len() == 1 {
+                first_seen_tx.send(()).unwrap();
+                release_tx.send(()).unwrap();
+            }
+        })
+        .unwrap();
+        first_seen_rx.try_recv().unwrap();
+        server.join().unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(full, "line1\nline2\n");
+        assert!(chunks.len() >= 2, "expected incremental chunks, got {chunks:?}");
+        assert_eq!(chunks[0], "line1\r\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

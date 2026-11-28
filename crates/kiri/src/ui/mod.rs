@@ -423,15 +423,21 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
     }
 }
 
-/// Follows the daemon's event stream on its own thread; each event asks
-/// the engine for a refresh. Reconnects when the daemon comes back.
+/// Whether an engine `/events` line can alter container, image, volume or
+/// network state shown in the window (`exec_*` lifecycle events never do).
+fn event_changes_state(ev: &serde_json::Value) -> bool {
+    !ev["Action"].as_str().is_some_and(|a| a.starts_with("exec_"))
+}
+
+/// Follows the daemon's event stream on its own thread; each state-changing
+/// event asks the engine for a refresh. Reconnects when the daemon comes back.
 fn watch(tx: Sender<Cmd>) {
     let _ = std::thread::Builder::new().name("kiri-ui-events".into()).spawn(move || loop {
         if client::alive() {
             if tx.send(Cmd::Refresh).is_err() {
                 return;
             }
-            let _ = client::events(|_| tx.send(Cmd::Refresh).is_ok());
+            let _ = client::events(|ev| !event_changes_state(&ev) || tx.send(Cmd::Refresh).is_ok());
         }
         std::thread::sleep(Duration::from_secs(1));
     });
@@ -3162,4 +3168,17 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
         }
         _ => Ok(()),
     };
+}
+
+#[cfg(test)]
+mod event_filter_tests {
+    #[test]
+    fn skips_exec_lifecycle_events_and_keeps_state_events() {
+        for exec_action in ["exec_create", "exec_start", "exec_die", "exec_detach", "exec_create: sh -c ls"] {
+            assert!(!super::event_changes_state(&serde_json::json!({"Type": "container", "Action": exec_action})));
+        }
+        for state_action in ["create", "start", "die", "stop", "pause", "unpause", "destroy", "pull", "delete"] {
+            assert!(super::event_changes_state(&serde_json::json!({"Type": "container", "Action": state_action})));
+        }
+    }
 }

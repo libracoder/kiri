@@ -825,6 +825,13 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 /* One full-height console, as in a terminal: the prompt follows the output and the whole thing scrolls. */
 .term { background: #0A0E12; border: 1px solid var(--line); border-radius: 10px; height: calc(100vh - 260px); min-height: 220px; overflow: auto;
         padding: 10px 12px; cursor: text; }
+/* Fit detail Logs and Terminal cleanly to the remaining pane height (including when the bottom terminal drawer is open),
+   so the container terminal's prompt never hides below an outer #content scrollbar after a long command output. */
+#content:has(> #dbody > :is(.term, .console)) { display: flex; flex-direction: column; }
+#content:has(> #dbody > :is(.term, .console)) > :not(#dbody) { flex-shrink: 0; }
+#content > #dbody:has(> :is(.term, .console)) { flex: 1; min-height: 200px; display: flex; flex-direction: column; }
+#content > #dbody > .logbar { flex-shrink: 0; }
+#content > #dbody > :is(.term, .console) { flex: 1; height: auto; min-height: 160px; }
 .term form { display: flex; align-items: center; gap: 8px; }
 .term form { gap: 0; }
 .term form span { color: #8FD3FF; font: var(--fs)/1.55 var(--mono-font); white-space: pre; }
@@ -3565,6 +3572,18 @@ termEl.innerHTML = `<div class="console" id="term-out" tabindex="0"></div>
   <form id="term-form"><span>$</span><input id="term-in" spellcheck="false" autocomplete="off" aria-label="${tr("Command to run in the container")}"></form>`;
 // A click on the console's empty space types at the prompt, unless text is being selected.
 termEl.addEventListener("click", () => { if (!getSelection().toString()) termEl.querySelector("#term-in").focus(); });
+const termAtBottom = () => termEl.scrollHeight - termEl.scrollTop - termEl.clientHeight < 32;
+termEl.addEventListener("scroll", () => { if (ui.detail?.term) ui.detail.term.follow = termAtBottom(); });
+function scrollTermToPrompt() {
+  if (ui.detail?.term) ui.detail.term.follow = true;
+  termEl.scrollTop = termEl.scrollHeight;
+  const content = $("content"), form = termEl.querySelector("#term-form");
+  if (content && form && content.contains(form)) {
+    const cr = content.getBoundingClientRect(), fr = form.getBoundingClientRect();
+    if (fr.bottom > cr.bottom) content.scrollTop += fr.bottom - cr.bottom + 12;
+    else if (fr.top < cr.top) content.scrollTop -= cr.top - fr.top + 12;
+  }
+}
 const LOG_MAX = 5000;
 const statsEl = Object.assign(document.createElement("div"), { className: "statsrow" });
 const SERIES = { rx: "#3D8BFF", tx: "#2FA57C" };   // validated pair on the console's dark surface
@@ -3590,7 +3609,7 @@ function openDetail(id) {
   closeDetail();
   const name = c.Names[0].replace(/^\//, "");
   ui.detail = { id, name, tab: "overview", info: null, logsOn: false, follow: true, logFilter: "", logLevel: "",
-                term: { history: [], at: -1, user: "", host: "", cwd: "", probed: false }, files: { path: "/", entries: null, selected: null, preview: null } };
+                term: { history: [], at: -1, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
   logEl.textContent = ""; logEl._shown = 0;
   termEl.querySelector("#term-out").textContent = "";
   ui.partial = { false: "", true: "" }; ui.logN = 0;
@@ -3693,7 +3712,10 @@ function setTab(tab) {
   if (tab === "overview") send("inspect", { id: d.id });
   watchStats();
   render();
-  if (tab === "terminal") setTimeout(() => $("term-in")?.focus(), 0);
+  if (tab === "terminal") {
+    scrollTermToPrompt();
+    setTimeout(() => { scrollTermToPrompt(); $("term-in")?.focus(); }, 0);
+  }
 }
 
 function browse(path) {
@@ -3808,7 +3830,10 @@ const PS1_MARK = "\x1e";
 const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 function wrapped(t, cmd) {
   const cd = t.cwd ? `cd -- ${shq(t.cwd)} 2>/dev/null\n` : "";
-  return `${cd}${cmd}\n__kiri=$?; printf '\\n\\036%s\\037%s\\037%s' "$(id -un 2>/dev/null || whoami 2>/dev/null)" "$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null)" "$PWD"; exit $__kiri`;
+  const who = t.user && t.host
+    ? `printf '\\n\\036%s\\037%s\\037%s' ${shq(t.user)} ${shq(t.host)} "$PWD"`
+    : `printf '\\n\\036%s\\037%s\\037%s' "$(id -un 2>/dev/null || whoami 2>/dev/null)" "$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null)" "$PWD"`;
+  return `${cd}${cmd}\n__kiri=$?; ${who}; exit $__kiri`;
 }
 function probePrompt() {
   const d = ui.detail;
@@ -3818,7 +3843,7 @@ function probePrompt() {
 }
 
 function runCommand(cmd) {
-  const d = ui.detail, out = $("term-out");
+  const d = ui.detail, out = $("term-out") ?? termEl.querySelector("#term-out");
   d.term.history.push(cmd);
   d.term.at = d.term.history.length;
   const block = document.createElement("div"), path = wrapped(d.term, cmd);
@@ -3828,8 +3853,24 @@ function runCommand(cmd) {
   block.querySelector(".ps1").textContent = ps1(d.term, d.info);
   block.querySelector(".typed").textContent = cmd;
   out.append(block);
-  termEl.scrollTop = termEl.scrollHeight;
+  scrollTermToPrompt();
   send("exec", { id: d.id, path });
+}
+
+function streamExec(e) {
+  if (!e.chunk || e.cmd === ui.detail.term.probed) return;
+  const out = $("term-out") ?? termEl.querySelector("#term-out");
+  const block = [...out.querySelectorAll("[data-pending]")].find((b) => b.dataset.pending === e.cmd);
+  if (!block) return;
+  const follow = ui.detail.term.follow !== false && termAtBottom();
+  block._stream = (block._stream || "") + e.chunk.replace(/\r\n/g, "\n");
+  let text = block._stream;
+  const at = text.lastIndexOf(PS1_MARK);
+  if (at >= 0) text = text.slice(0, at);
+  const body = block.querySelector(".body");
+  body.className = "body";
+  body.textContent = text.replace(ansi, "").replace(/\n$/, "");
+  if (follow) scrollTermToPrompt();
 }
 
 function finishExec(e) {
@@ -3846,7 +3887,9 @@ function finishExec(e) {
   const block = [...out.querySelectorAll("[data-pending]")].find((b) => b.dataset.pending === e.cmd);
   // The opening probe has no block of its own.
   if (!block || e.cmd === ui.detail.term.probed) return;
+  const follow = ui.detail.term.follow !== false && termAtBottom();
   block.removeAttribute("data-pending");
+  delete block._stream;
   const body = block.querySelector(".body");
   body.className = "body";
   body.textContent = output.replace(ansi, "").replace(/\n$/, "");
@@ -3856,24 +3899,27 @@ function finishExec(e) {
     x.textContent = `exit ${e.code}`;
     block.append(x);
   }
-  termEl.scrollTop = termEl.scrollHeight;
+  if (follow) scrollTermToPrompt();
 }
 
 termEl.querySelector("#term-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const input = termEl.querySelector("#term-in");
   const cmd = input.value.trim();
+  scrollTermToPrompt();
   if (!cmd) return;
-  if (cmd === "clear") { termEl.querySelector("#term-out").textContent = ""; input.value = ""; return; }
+  if (cmd === "clear") { termEl.querySelector("#term-out").textContent = ""; input.value = ""; scrollTermToPrompt(); return; }
   runCommand(cmd);
   input.value = "";
 });
+termEl.querySelector("#term-in").addEventListener("input", scrollTermToPrompt);
 termEl.querySelector("#term-in").addEventListener("keydown", (ev) => {
   const t = ui.detail?.term;
   if (!t || !["ArrowUp", "ArrowDown"].includes(ev.key)) return;
   ev.preventDefault();
   t.at = Math.max(0, Math.min(t.history.length, t.at + (ev.key === "ArrowUp" ? -1 : 1)));
   ev.target.value = t.history[t.at] ?? "";
+  scrollTermToPrompt();
 });
 
 function renderDetail() {
@@ -9168,6 +9214,7 @@ window.kiri = {
       case "stats-end": if (ui.detail?.id === e.id) ui.detail.statsOn = false; break;
       case "logs": if (ui.detail?.id === e.id) addLogs(e.parts); break;
       case "logs-end": if (ui.detail?.id === e.id) { appendLogEnd(logEl, tr("— the log stream ended —")); ui.detail.logsOn = false; } break;
+      case "exec-out": if (ui.detail?.id === e.id) streamExec(e); break;
       case "exec": if (ui.detail?.id === e.id) finishExec(e); break;
       case "files": if (ui.detail?.name === e.name) { Object.assign(ui.detail.files, { path: e.path, entries: e.entries, error: e.error, loading: false }); render(); } break;
       case "preview": if (ui.detail?.name === e.name && ui.detail.files.selected === e.path) { ui.detail.files.preview = e; render(); } break;
@@ -12370,7 +12417,7 @@ function htNewPane(shell) {
 }
 function htStart(p) {
   if (p.term || typeof Terminal !== "function") return;
-  const term = new Terminal({ fontFamily: htFont(), fontSize: htFs(), theme: htTheme(), cursorBlink: true, scrollback: 10000, allowProposedApi: true,
+  const term = new Terminal({ fontFamily: htFont(), fontSize: htFs(), theme: htTheme(), cursorBlink: true, scrollback: 10000, scrollOnUserInput: true, allowProposedApi: true,
     macOptionIsMeta: false, rightClickSelectsWord: false, drawBoldTextInBrightColors: true });
   p.term = term;
   p.fit = new FitAddon.FitAddon();
@@ -12381,8 +12428,12 @@ function htStart(p) {
   term.loadAddon(new WebLinksAddon.WebLinksAddon((ev, uri) => { ev.preventDefault?.(); send("term", { name: "link", value: uri }); }));
   term.open(p.el.querySelector(".htx"));
   term.attachCustomKeyEventHandler((ev) => htKey(ev, p));
-  term.onData((d) => !p.exited && send("term", { name: "input", id: p.id, value: htB64(d) }));
-  term.onBinary((d) => !p.exited && send("term", { name: "input", id: p.id, value: btoa(d) }));
+  const snapInput = () => {
+    const b = term.buffer?.active;
+    if (b && b.viewportY !== b.baseY) term.scrollToBottom();
+  };
+  term.onData((d) => { if (p.exited) return; snapInput(); send("term", { name: "input", id: p.id, value: htB64(d) }); });
+  term.onBinary((d) => { if (p.exited) return; snapInput(); send("term", { name: "input", id: p.id, value: btoa(d) }); });
   term.onResize(({ cols, rows }) => p.opened && send("term", { name: "resize", id: p.id, value: { cols, rows } }));
   term.onTitleChange((t) => { p.title = t; htTitles(); });
   term.textarea?.addEventListener("focus", () => htSetFocus(p.id, false));
@@ -12816,6 +12867,7 @@ function htOn(e) {
     ht.shells = e.shells || [];
     ht.def = e.default || ht.shells[0]?.id || "";
     if (!htQ(".htmenu").hidden) htMenu();
+    if (ht.tabs.length) { htRenderTabs(); htTitles(); }
     if (ht.wantTab) { const want = ht.wantTab; ht.wantTab = false; htNewTab(want === true ? undefined : want); }
     return;
   }
@@ -12832,7 +12884,13 @@ function htOn(e) {
   }
   const p = htPane(e.id);
   if (!p?.term) return;
-  if (e.ev === "data") p.term.write(htUnB64(e.b64));
+  if (e.ev === "data") {
+    const b = p.term.buffer?.active, stick = !b || b.viewportY >= b.baseY;
+    p.term.write(htUnB64(e.b64), () => {
+      const cur = p.term?.buffer?.active;
+      if (stick && cur && cur.viewportY !== cur.baseY) p.term.scrollToBottom();
+    });
+  }
   else if (e.ev === "paste") htPaste(e.id, e.text || "");
   else if (e.ev === "exit") {
     p.exited = true;

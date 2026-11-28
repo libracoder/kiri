@@ -189,10 +189,36 @@ pub fn stop_stats() {
     }
 }
 
-/// One command, as `sh -c`, with its output and exit code.
+/// Drains valid UTF-8 from `buf`, leaving any incomplete trailing multi-byte
+/// sequence (1–3 bytes) in `buf` for the next streamed chunk.
+fn drain_utf8_chunk(buf: &mut Vec<u8>) -> String {
+    let valid = match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => buf.len(),
+    };
+    let text = String::from_utf8_lossy(&buf[..valid]).replace("\r\n", "\n");
+    buf.drain(..valid);
+    text
+}
+
+/// One command, as `sh -c`, streaming partial output for longer-running
+/// commands and finishing with its full output and exit code.
 pub fn exec(id: String, cmd: String) {
     spawn("kiri-exec", move || {
-        let event = match client::exec(&id, &["sh", "-c", &cmd]) {
+        let mut pending = Vec::new();
+        let mut last = std::time::Instant::now();
+        let res = client::exec_stream(&id, &["sh", "-c", &cmd], |chunk| {
+            pending.extend_from_slice(chunk);
+            if pending.len() >= 32 * 1024 || last.elapsed() >= std::time::Duration::from_millis(12) {
+                let text = drain_utf8_chunk(&mut pending);
+                if !text.is_empty() {
+                    emit(json!({"type": "exec-out", "id": id, "cmd": cmd, "chunk": text}).to_string());
+                }
+                last = std::time::Instant::now();
+            }
+        });
+        let event = match res {
             Ok((code, output)) => json!({"type": "exec", "id": id, "cmd": cmd, "code": code, "output": output}),
             Err(e) => json!({"type": "exec", "id": id, "cmd": cmd, "code": -1, "output": e.to_string()}),
         };
@@ -383,5 +409,16 @@ mod tests {
         assert!(super::host_path("web", "/etc/../../other").is_err());
         assert!(super::host_path("../web", "/").is_err());
         assert!(super::host_path("", "/").is_err());
+    }
+
+    #[test]
+    fn drain_utf8_chunk_preserves_split_multibyte_sequences_and_normalizes_crlf() {
+        // "─" is U+2500 (0xE2 0x94 0x80). Split after 2 of its 3 bytes.
+        let mut buf = b"hello\r\n\xe2\x94".to_vec();
+        assert_eq!(super::drain_utf8_chunk(&mut buf), "hello\n");
+        assert_eq!(buf, b"\xe2\x94");
+        buf.extend_from_slice(b"\x80world\r\n");
+        assert_eq!(super::drain_utf8_chunk(&mut buf), "─world\n");
+        assert!(buf.is_empty());
     }
 }

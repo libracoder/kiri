@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::Value;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
-use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
@@ -59,6 +59,7 @@ struct Session {
 }
 
 static SESSIONS: Mutex<Option<HashMap<String, Session>>> = Mutex::new(None);
+static SHELL_CACHE: Mutex<Option<(std::time::Instant, Vec<Shell>)>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut HashMap<String, Session>) -> R) -> R {
     f(SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new))
@@ -68,17 +69,61 @@ fn live(id: &str, seq: u64) -> bool {
     with(|s| s.get(id).is_some_and(|s| s.seq == seq))
 }
 
+fn cached_shells(max_age: std::time::Duration) -> Option<Vec<Shell>> {
+    SHELL_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < max_age)
+        .map(|(_, list)| list.clone())
+}
+
+fn refresh_shells() -> Vec<Shell> {
+    let list = shells();
+    *SHELL_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((std::time::Instant::now(), list.clone()));
+    list
+}
+
+/// Resolves shells for `open` without spawning `wsl.exe -l -q` when opening a
+/// Windows host shell (`pwsh`, `powershell`, `cmd`) or when a recent WSL list
+/// is already cached.
+fn shells_for_open(asked: &str) -> Vec<Shell> {
+    if !asked.starts_with("wsl:") {
+        return host_shells();
+    }
+    if let Some(list) = cached_shells(std::time::Duration::from_secs(60))
+        && list.iter().any(|s| s.id == asked)
+    {
+        return list;
+    }
+    refresh_shells()
+}
+
 /// One `term` command from the page (copy, paste and links are engine.rs's).
 pub fn handle(action: &str, id: &str, value: &Value, emit: fn(String)) {
     match action {
         "shells" => {
+            if let Some(list) = cached_shells(std::time::Duration::from_secs(10)) {
+                let default = list.first().map_or_else(String::new, |s| s.id.clone());
+                emit(termwire::shells(&list, &default));
+                return;
+            }
+            // Answer at once with Windows' own shells so the first tab opens
+            // immediately without waiting 1–2 s for `wsl.exe -l -q`, then send
+            // the full list with WSL distros once `wsl.exe` answers.
+            let quick = host_shells();
+            let default = quick.first().map_or_else(String::new, |s| s.id.clone());
+            emit(termwire::shells(&quick, &default));
             std::thread::spawn(move || {
-                let list = shells();
+                let list = refresh_shells();
                 let default = list.first().map_or_else(String::new, |s| s.id.clone());
                 emit(termwire::shells(&list, &default));
             });
         }
-        "open" if termwire::valid_id(id) => start_open(id, value, emit, shells),
+        "open" if termwire::valid_id(id) => {
+            let asked = value["shell"].as_str().unwrap_or("").to_owned();
+            start_open(id, value, emit, move || shells_for_open(&asked));
+        }
         "input" => {
             if let Some(bytes) = value.as_str().and_then(termwire::unb64) {
                 with(|s| {
@@ -246,14 +291,20 @@ fn pwsh() -> Option<PathBuf> {
     installed.or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("pwsh.exe")).find(|p| p.is_file())))
 }
 
-/// The shells this PC has, the first one the default.
-fn shells() -> Vec<Shell> {
+/// Host shells on this PC (no `wsl.exe` spawn), the first one the default.
+fn host_shells() -> Vec<Shell> {
     let mut list = Vec::new();
     if pwsh().is_some() {
         list.push(Shell { id: "pwsh".into(), label: "PowerShell 7".into(), group: "" });
     }
     list.push(Shell { id: "powershell".into(), label: "Windows PowerShell".into(), group: "" });
     list.push(Shell { id: "cmd".into(), label: "Command Prompt".into(), group: "" });
+    list
+}
+
+/// The shells this PC has, the first one the default.
+fn shells() -> Vec<Shell> {
+    let mut list = host_shells();
     // Kiri's own distro runs the engine; Docker Desktop's aren't for logging into.
     for d in crate::setup::distros().unwrap_or_default() {
         let lower = d.to_ascii_lowercase();
@@ -390,12 +441,36 @@ fn open(id: &str, seq: u64, command: &str, emit: fn(String)) -> std::io::Result<
     let mut screen = File::from(screen_r);
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match screen.read(&mut buf) {
+        'read: loop {
+            let mut filled = match screen.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) if live(&id, seq) => emit(termwire::data(&id, &buf[..n])),
+                Ok(n) if live(&id, seq) => n,
                 Ok(_) => break,
+            };
+            if filled >= 512 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3);
+                while filled < buf.len() && !deadline.saturating_duration_since(std::time::Instant::now()).is_zero() {
+                    if !pipe_has_bytes(screen.as_raw_handle() as HANDLE) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        if !pipe_has_bytes(screen.as_raw_handle() as HANDLE) {
+                            break;
+                        }
+                    }
+                    match screen.read(&mut buf[filled..]) {
+                        Ok(0) | Err(_) => {
+                            if live(&id, seq) {
+                                emit(termwire::data(&id, &buf[..filled]));
+                            }
+                            break 'read;
+                        }
+                        Ok(n) => filled += n,
+                    }
+                }
             }
+            if !live(&id, seq) {
+                break;
+            }
+            emit(termwire::data(&id, &buf[..filled]));
         }
         let _ = waiter.join();
         let mine = with(|s| {
@@ -410,6 +485,12 @@ fn open(id: &str, seq: u64, command: &str, emit: fn(String)) -> std::io::Result<
         }
     });
     Ok(())
+}
+
+fn pipe_has_bytes(pipe: HANDLE) -> bool {
+    let mut avail = 0u32;
+    // SAFETY: `pipe` is held open by `screen` on this thread.
+    unsafe { PeekNamedPipe(pipe, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) != 0 && avail > 0 }
 }
 
 /// Starts `command` attached to the pseudo console `hpc`, in the user's folder.
