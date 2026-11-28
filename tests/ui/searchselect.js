@@ -186,7 +186,9 @@ setTimeout(() => {
       const at = new Date().toISOString();
       kiri.on({ type: "builds", builds: [{ id: "b1", builder: "kiri", name: "app", status: "running", started: at }] });
       show("builds");
-      const step = (done) => kiri.on({ type: "build", id: "b1", started: at, total: 3, done, steps: [
+      const step = (done) => kiri.on({ type: "build", id: "b1", started: at, total: 3, done,
+        warnings: done > 1 ? [{ text: "FromAsCasing: 'as' and 'FROM' keywords' casing do not match" }] : [],
+        steps: [
         { name: "[1/3] FROM alpine", started: at, completed: at, cached: true },
         { name: "[2/3] RUN make", started: at, ...(done > 1 ? { completed: at } : {}) },
         ...(done > 1 ? [{ name: "[3/3] COPY . /app", started: at }] : [])] });
@@ -194,11 +196,11 @@ setTimeout(() => {
       need(document.querySelectorAll(".bl-step").length === 2, "initial steps");
       const sel = () => document.querySelector("[data-blsteps]");
       need(sel()?.ssb, "no Which steps button");
-      const b1 = sel().ssb;
+      const b1 = sel().ssb, top0 = box(b1).top;
       b1.click();
       need(pop() && rows().length === 4, "didn't open");
-      step(2); ssScan();
-      need(document.querySelectorAll(".bl-step").length === 3, "Builds wasn't drawn again");
+      step(2);
+      need(document.querySelectorAll(".bl-step").length === 3 && box(sel().ssb).top > top0 + 20, "Builds wasn't drawn again");
       need(pop() && ss.open.b === sel().ssb && sel().ssb.getAttribute("aria-expanded") === "true", "the list closed on the redraw");
       const p = box(pop()), b = box(sel().ssb);
       need(Math.abs(p.top - b.bottom) < 8 || Math.abs(p.bottom - b.top) < 8, `list at ${p.top}–${p.bottom}, button ${b.top}–${b.bottom}`);

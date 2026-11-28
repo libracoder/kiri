@@ -1,3 +1,4 @@
+// parity: macos windows linux
 // window: 1280x800
 // Regression coverage for #1007 and periodic re-render scroll / text-selection
 // preservation across Builds, Container Files & Overview, Image Detail, USB,

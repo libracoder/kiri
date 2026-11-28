@@ -3370,6 +3370,7 @@ function ssMut(records) {
     const t = r.target;
     if (t.nodeType === 1 && (t.tagName === "SELECT" || t.closest?.("select, label"))) return ssScan();
   }
+  if (ss.open && records.some((r) => !ss.open.pop.contains(r.target))) ss.open.check();
 }
 // A value set from code shows on the button too.
 for (const p of ["value", "selectedIndex"]) {
@@ -3509,7 +3510,6 @@ function ssOpen(b) {
         if (!to?.ssb) return close(false);
         ss.open.b = b = to.ssb; s = to;
         b.setAttribute("aria-expanded", "true"); b.setAttribute("aria-controls", id);
-        place();
       }
       // Its choices changed under it (drawn again, or options set from code): the list shows the new
       // ones, the highlight staying on the same choice where it still is.
@@ -3520,6 +3520,7 @@ function ssOpen(b) {
         const at = shown.findIndex((n) => items[n].v === was);
         show(at >= 0 ? at : Math.min(act, shown.length - 1));
       }
+      place();
     },
   };
   for (const t of ["pointerdown", "mousedown", "click"]) pop.addEventListener(t, (ev) => ev.stopPropagation());
@@ -7186,7 +7187,7 @@ function buildDetail() {
   if (b.steps === "failed") steps = steps.filter((x) => x.error);
   const max = Math.max(1, ...steps.filter((x) => !x.cached).map((x) => blSpan(x.started, x.completed) || 0));
   const openAll = steps.length > 0 && steps.every((x) => b.open.has(x.name));
-  const bar = `<div class="bl-bar">
+  const bar = `<div class="bl-bar" data-key="bl-bar">
     <select data-blsteps aria-label="${tr("Which steps")}">${[["all", tr("All steps")], ["ran", tr("Ran")], ["cached", tr("Cached")], ["failed", tr("Failed")]].map(([v, l]) => `<option value="${v}"${b.steps === v ? " selected" : ""}>${l}</option>`).join("")}</select>
     <label class="bl-check"><input type="checkbox" data-blinternal${b.internal ? " checked" : ""}> ${tr("Internal steps")}</label>
     <button class="btn sm bl-all" data-blall>${BL_ICON(openAll ? "collapse" : "expand")}${openAll ? tr("Collapse all") : tr("Expand all")}</button></div>`;
@@ -7209,13 +7210,13 @@ function buildDetail() {
       ${open && has ? `<pre class="console bl-log" data-logstep="${esc(stepKey)}">${esc(((x.log || "") + (x.error ? `\n${x.error}` : "")).trim())}</pre>` : ""}</div>`;
   }).join("");
   const tab = ["layers", "security"].includes(b.tab) ? b.tab : "steps";
-  const tabs = `<div class="bl-tabs" role="tablist">
+  const tabs = `<div class="bl-tabs" role="tablist" data-key="bl-tabs">
     <button role="tab" data-bltab="steps" aria-selected="${tab === "steps"}">${tr("Steps")}</button>
     <button role="tab" data-bltab="layers" aria-selected="${tab === "layers"}">${tr("Layers")}</button>
     <button role="tab" data-bltab="security" aria-selected="${tab === "security"}">${tr("Security")}</button>
   </div>`;
   const pane = tab === "security" ? blSecurity() : tab === "layers" ? blLayers()
-    : `${bar}<div class="bl-steps">${rows || `<p class="bl-none">${tr("No steps here.")}</p>`}</div>`;
+    : `${bar}<div class="bl-steps" data-key="bl-steps">${rows || `<p class="bl-none">${tr("No steps here.")}</p>`}</div>`;
   return `${head}${meta}${err}${warnList}${tabs}${pane}`;
 }
 
@@ -10790,6 +10791,7 @@ function morphBefore(parent, stop, html) {
   }
   while (cur && cur !== stop) { const after = cur.nextSibling; cur.remove(); cur = after; }
   while (i < next.length) parent.insertBefore(next[i++], stop);
+  if (ss.open) ssScan();
 }
 function morphAfter(parent, first, html) {
   const tmp = document.createElement("div");
@@ -10803,11 +10805,13 @@ function morphAfter(parent, first, html) {
   }
   while (cur) { const after = cur.nextSibling; cur.remove(); cur = after; }
   while (i < next.length) parent.append(next[i++]);
+  if (ss.open) ssScan();
 }
 function morph(el, html) {
   const t = document.createElement(el.tagName);
   t.innerHTML = html;
   morphKids(el, t);
+  if (ss.open) ssScan();
 }
 const morphKey = (n) => n.nodeType === 1 ? n.dataset.shrow ?? n.dataset.shname ?? n.dataset.key ?? "" : "";
 function morphKids(a, b) {
