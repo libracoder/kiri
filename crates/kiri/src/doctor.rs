@@ -762,7 +762,7 @@ mod tests {
     fn healthy() -> [Answer; 4] {
         [
             ok(Value::Null),
-            ok(json!({"KiriVersion": "0.2.3", "Platform": {"Name": "Kiri"}})),
+            ok(json!({"KiriVersion": "0.3.0", "Platform": {"Name": "Kiri"}})),
             ok(json!({"KiriStorageReadOnly": null, "KiriStopped": false})),
             ok(
                 json!({"http": {"port": 80, "running": true, "serving": true, "env": null}, "https": {"port": 443, "running": true, "serving": true, "env": null}}),
@@ -778,7 +778,7 @@ mod tests {
         let c = engine_checks(&healthy(), SOCK, false, None);
         assert_eq!(names_of(&c), ["engine", "http", "https", "storage"]);
         assert!(c.iter().all(|c| c.status == Status::Ok), "{c:?}");
-        assert_eq!(c[0].detail, "Kiri 0.2.3, socket /run/kiri/docker.sock");
+        assert_eq!(c[0].detail, "Kiri 0.3.0, socket /run/kiri/docker.sock");
     }
 
     #[test]
@@ -1081,11 +1081,11 @@ mod tests {
 
     #[test]
     fn windows_reads_the_wsl_sides_answer() {
-        let out = r#"{"checks":[{"detail":"Kiri 0.2.3","name":"engine","status":"ok"},{"detail":"read-only","name":"storage","status":"fail"}],"ok":false}"#;
+        let out = r#"{"checks":[{"detail":"Kiri 0.3.0","name":"engine","status":"ok"},{"detail":"read-only","name":"storage","status":"fail"}],"ok":false}"#;
         assert_eq!(
             from_forwarded(out).unwrap(),
             vec![
-                check("engine", Status::Ok, "Kiri 0.2.3"),
+                check("engine", Status::Ok, "Kiri 0.3.0"),
                 check("storage", Status::Fail, "read-only")
             ]
         );
@@ -1109,7 +1109,7 @@ mod tests {
         let warn_only = [check("http", Status::Warn, "off"), names(false)];
         assert_eq!(to_json(&warn_only)["ok"], true);
         let failed = [
-            check("engine", Status::Ok, "Kiri 0.2.3"),
+            check("engine", Status::Ok, "Kiri 0.3.0"),
             check("storage", Status::Fail, "the store is read-only"),
         ];
         let j = to_json(&failed);
@@ -1120,7 +1120,7 @@ mod tests {
         );
         assert_eq!(
             render(&failed),
-            "engine        ok    Kiri 0.2.3\nstorage       fail  the store is read-only\n"
+            "engine        ok    Kiri 0.3.0\nstorage       fail  the store is read-only\n"
         );
     }
 

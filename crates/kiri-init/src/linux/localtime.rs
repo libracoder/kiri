@@ -1,7 +1,7 @@
 //! Ensures `/etc/localtime` (and `/etc/timezone`) is a valid timezone file or
 //! symlink rather than missing or an empty directory (#938).
 //!
-//! Runs in `kiri-init` on WSL startup (self-healing upgraded pre-0.2.3 Kiri WSL
+//! Runs in `kiri-init` on WSL startup (self-healing upgraded pre-0.3.0 Kiri WSL
 //! distros where Alpine minirootfs lacked `tzdata`) and guards `parse_mounts`
 //! so bind-mount source creation never turns `/etc/localtime` or `/etc/timezone`
 //! into a directory.

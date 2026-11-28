@@ -1,7 +1,7 @@
 //! Ensures `/etc/localtime` (and `/etc/timezone`) is a valid timezone file or
 //! symlink rather than missing or an empty directory (#938).
 //!
-//! Pre-0.2.3 Kiri WSL distros were built from Alpine minirootfs without
+//! Pre-0.3.0 Kiri WSL distros were built from Alpine minirootfs without
 //! `tzdata`, so `/etc/localtime` did not exist and `-v /etc/localtime:...`
 //! created an empty directory there. On WSL startup and before host bind mounts
 //! of `/etc/localtime` or `/etc/timezone`, this module heals empty directories

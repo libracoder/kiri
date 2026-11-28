@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn status_report_classifies_running_asleep_stopped_and_not_running() {
-        let ver = json!({"KiriVersion": "0.2.3", "ApiVersion": "1.47"});
+        let ver = json!({"KiriVersion": "0.3.0", "ApiVersion": "1.47"});
 
         // 1. Running (awake VM).
         let running = StatusReport::from_daemon(
@@ -593,7 +593,7 @@ mod tests {
             &json!({
                 "KiriStopped": false,
                 "KiriVmAwake": true,
-                "KiriVersion": "0.2.3",
+                "KiriVersion": "0.3.0",
                 "NCPU": 4,
                 "KiriMemoryCeiling": 8_589_934_592u64,
                 "ContainersRunning": 2,
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(running.state, EngineState::Running);
         assert!(running.state.is_healthy());
         assert!(running.awake && !running.stopped);
-        assert_eq!(running.version.as_deref(), Some("0.2.3"));
+        assert_eq!(running.version.as_deref(), Some("0.3.0"));
         assert_eq!(running.api_version.as_deref(), Some("1.47"));
         assert_eq!(running.cpus, Some(4));
         assert_eq!(running.memory_bytes, Some(8_589_934_592));
@@ -621,7 +621,7 @@ mod tests {
             &json!({
                 "KiriStopped": false,
                 "KiriVmAwake": false,
-                "KiriVersion": "0.2.3",
+                "KiriVersion": "0.3.0",
                 "NCPU": 2,
                 "KiriMemoryCeiling": 4_294_967_296u64,
                 "ContainersRunning": 0,
@@ -640,7 +640,7 @@ mod tests {
             &json!({
                 "KiriStopped": true,
                 "KiriVmAwake": false,
-                "KiriVersion": "0.2.3"
+                "KiriVersion": "0.3.0"
             }),
             Some(&ver),
         );
@@ -707,8 +707,8 @@ mod tests {
                 assert!(text.to_ascii_lowercase().contains("\r\nx-kiri-background: 1\r\n"), "missing background header: {text}");
                 let body = match expected {
                     "/_ping" => "OK".to_owned(),
-                    "/info" => json!({"KiriStopped": false, "KiriVmAwake": false, "KiriVersion": "0.2.3", "NCPU": 6, "KiriMemoryCeiling": 12_884_901_888u64, "ContainersRunning": 0, "ContainersStopped": 1}).to_string(),
-                    "/version" => json!({"KiriVersion": "0.2.3", "ApiVersion": "1.47"}).to_string(),
+                    "/info" => json!({"KiriStopped": false, "KiriVmAwake": false, "KiriVersion": "0.3.0", "NCPU": 6, "KiriMemoryCeiling": 12_884_901_888u64, "ContainersRunning": 0, "ContainersStopped": 1}).to_string(),
+                    "/version" => json!({"KiriVersion": "0.3.0", "ApiVersion": "1.47"}).to_string(),
                     _ => unreachable!(),
                 };
                 write!(
@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(got.state, EngineState::Asleep);
         assert!(!got.awake && !got.stopped);
         assert_eq!(got.cpus, Some(6));
-        assert_eq!(got.version.as_deref(), Some("0.2.3"));
+        assert_eq!(got.version.as_deref(), Some("0.3.0"));
         assert_eq!(got.api_version.as_deref(), Some("1.47"));
 
         let _ = std::fs::remove_dir_all(&dir);

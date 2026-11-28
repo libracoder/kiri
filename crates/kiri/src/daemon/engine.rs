@@ -789,7 +789,7 @@ pub struct Limits {
     #[serde(default)]
     pub shm_size: u64,
     /// `--cpu-shares` as asked for, which `inspect` reports back; the
-    /// kernel gets `cpu_weight`. 0 when not set, or saved before 0.2.3.
+    /// kernel gets `cpu_weight`. 0 when not set, or saved before 0.3.0.
     #[serde(default)]
     pub cpu_shares: u64,
     /// `--memory-swap`, as Docker's `HostConfig.MemorySwap`: memory plus

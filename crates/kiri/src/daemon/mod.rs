@@ -751,7 +751,7 @@ fn bind_daemon_socket(socket: &std::path::Path, access_group: Option<&std::ffi::
         }
     }
     let _ = std::fs::remove_file(socket); // stale, from a daemon that died
-    let _ = std::fs::remove_dir(socket); // empty directory left by a pre-0.2.3 bind mount
+    let _ = std::fs::remove_dir(socket); // empty directory left by a pre-0.3.0 bind mount
     let listener = UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     if let Some(group) = access_group {

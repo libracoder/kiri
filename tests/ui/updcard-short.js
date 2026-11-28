@@ -9,11 +9,11 @@ const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.pu
 const ALL = LANGS.map((l) => l[0]);
 t("every language", () => { if (ALL.length < 38 || !ALL.includes("ar")) throw new Error(ALL.length + " languages"); });
 kiri.on({ type: "status", version: "0.2.2", app: "Kiri", ours: "kiri", context: "kiri" });
-const release = { version: "0.2.3", notes: "## New\n- Compose projects show each service's ports\n## Fixes\n- Logs keep their place", notes_url: "https://runkiri.com/releases/0.2.3/" };
+const release = { version: "0.3.0", notes: "## New\n- Compose projects show each service's ports\n## Fixes\n- Logs keep their place", notes_url: "https://runkiri.com/releases/0.3.0/" };
 const states = {
   available: () => { ui.engineStale = null; ui.upd = null; kiri.on({ type: "update", manual: true, current: "0.2.2", release }); },
   snoozing: () => { states.available(); updateAction("snooze"); },
-  ready: () => { ui.engineStale = null; ui.upd = { phase: "ready", version: "0.2.3" }; renderUpdate(); },
+  ready: () => { ui.engineStale = null; ui.upd = { phase: "ready", version: "0.3.0" }; renderUpdate(); },
   engine: () => { ui.upd = null; ui.engineStale = "0.2.1"; ui.staleHidden = false; renderUpdate(); },
 };
 const check = (where) => {

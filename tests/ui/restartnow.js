@@ -5,7 +5,7 @@ const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
 const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m + ": got " + JSON.stringify(a) + " want " + JSON.stringify(b)); };
 
-kiri.on({ type: "status", version: "0.2.3", dev: false, share: true, app: "Kiri", ours: "kiri", context: "kiri" });
+kiri.on({ type: "status", version: "0.3.0", dev: false, share: true, app: "Kiri", ours: "kiri", context: "kiri" });
 kiri.on({ type: "state", state: "running" });
 
 t("toast Restart now opens universal Restarting overlay with .rspin and syncs VM card + status bar", () => {
@@ -107,7 +107,7 @@ t("Update Restart now and Stale engine Restart engine open Restarting overlay", 
   if (!engBtn) throw new Error("missing stale engine restart button");
   engBtn.click();
   if (document.getElementById("rscrim").hidden || !document.querySelector("#rscrim .rspin")) throw new Error("overlay missing on restartengine");
-  kiri.on({ type: "enginerestarted", version: "0.2.3", ms: 420 });
+  kiri.on({ type: "enginerestarted", version: "0.3.0", ms: 420 });
   if (!document.getElementById("rscrim").hidden) throw new Error("overlay stayed after enginerestarted");
 });
 
