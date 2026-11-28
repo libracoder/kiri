@@ -73,7 +73,7 @@ fn cached(kind: Kind, key: &str) -> Option<(u64, Value)> {
     let entry = load()[kind.key()][key].clone();
     // The file is anyone's to edit: read back as Docker Hub's answer is.
     let items = match kind {
-        Kind::Search => hubrows::search_rows(&entry["items"], crate::engine::brand),
+        Kind::Search => hubrows::search_rows(&entry["items"], |n| crate::engine::brand(n).and_then(crate::engine::brand_svg)),
         Kind::Tags => hubrows::tags(&entry["items"]),
     };
     Some((entry["at"].as_u64()?, items))
@@ -130,7 +130,7 @@ fn search(term: &str) -> Result<Value, String> {
     // Hub's own order puts empty namesakes first: official images lead,
     // then the most starred.
     rows.sort_by_key(|r| (!r["is_official"].as_bool().unwrap_or(false), std::cmp::Reverse(r["star_count"].as_u64().unwrap_or(0))));
-    Ok(hubrows::search_rows(&Value::Array(rows), crate::engine::brand))
+    Ok(hubrows::search_rows(&Value::Array(rows), |n| crate::engine::brand(n).and_then(crate::engine::brand_svg)))
 }
 
 /// A Hub repository's tags, most recently pushed first (`postgres` gives
