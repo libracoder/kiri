@@ -4862,22 +4862,24 @@ function table(head, rows, view, last = `<th class="r">${tr("Actions")}</th>`, a
   const tbl = el._listEl;
   // Fast incremental row patch: when the table shell, header, and footer match,
   // reuse every row whose HTML string is unchanged without innerHTML parsing or isEqualNode.
-  if (tbl && tbl.parentNode === el && tbl.tagName === "TABLE" && tbl.dataset.view === view && el._headHtml === headHtml && el._afterHtml === after && el._beforeHtml === before && rows.length) {
+  if (tbl && tbl.parentNode === el && tbl.tagName === "TABLE" && tbl.dataset.view === view && el._headHtml === headHtml && el._afterHtml === after && el._beforeHtml === before && (before || after || el.children.length === 1) && rows.length) {
     const tbody = tbl.tBodies[0];
     if (tbody) {
       let allKeyed = true;
       const keys = new Array(rows.length);
       for (let i = 0; i < rows.length; i++) {
         const k = rowKeyOf(rows[i]);
-        if (!k) { allKeyed = false; break; }
+        if (!k || rows[i].indexOf("<tr", 3) !== -1) { allKeyed = false; break; }
         keys[i] = k;
       }
       if (allKeyed) {
         const byKey = new Map();
         for (let r = tbody.firstElementChild; r; r = r.nextElementSibling) {
           const k = r.dataset.key;
-          if (k) byKey.set(k, r);
+          if (!k) { allKeyed = false; break; }
+          byKey.set(k, r);
         }
+        if (allKeyed) {
         const dirtyIdx = [], dirtyHtml = [];
         const target = new Array(rows.length);
         for (let i = 0; i < rows.length; i++) {
@@ -4918,6 +4920,7 @@ function table(head, rows, view, last = `<th class="r">${tr("Actions")}</th>`, a
         spanRows();
         fitColumns();
         return;
+        }
       }
     }
   }
