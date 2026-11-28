@@ -2592,7 +2592,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   <div class="navlabel" id="docker-label">Docker<button class="kwrench" id="theme-toggle"><svg class="i" viewBox="0 0 256 256"></svg></button></div>
   <nav>
     <button data-view="containers"><svg class="i" viewBox="0 0 256 256" data-ph="cube"></svg><span class="lbl" data-i18n="Containers">Containers</span><span class="count" id="n-containers">0</span></button>
-    <button data-view="compose"><svg class="i" viewBox="0 0 256 256" data-ph="stack"></svg><span class="lbl">Compose</span><span class="beta" data-i18n="Beta">Beta</span><span class="count" id="n-compose"></span></button>
+    <button data-view="compose"><svg class="i" viewBox="0 0 256 256" data-ph="stack"></svg><span class="lbl">Compose</span><span class="count" id="n-compose"></span></button>
     <button data-view="images"><svg class="i" viewBox="0 0 256 256" data-ph="stack"></svg><span class="lbl" data-i18n="Images">Images</span><span class="count" id="n-images">0</span></button>
     <button data-view="volumes"><svg class="i" viewBox="0 0 256 256" data-ph="database"></svg><span class="lbl" data-i18n="Volumes">Volumes</span><span class="count" id="n-volumes">0</span></button>
     <button data-view="networks"><svg class="i" viewBox="0 0 256 256" data-ph="network"></svg><span class="lbl" data-i18n="Networks">Networks</span><span class="count" id="n-networks">0</span></button>
@@ -2605,7 +2605,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   </nav>
   <div class="navlabel">Kiri</div>
   <nav>
-    <button data-view="usb"><svg class="i" viewBox="0 0 256 256" data-ph="usb"></svg><span class="lbl" data-i18n="USB">USB</span><span class="beta" data-i18n-title="USB passthrough is new: tell us how it works with your devices" title="USB passthrough is new: tell us how it works with your devices" data-i18n="Beta">Beta</span><span class="count" id="n-usb"></span></button>
+    <button data-view="usb"><svg class="i" viewBox="0 0 256 256" data-ph="usb"></svg><span class="lbl" data-i18n="USB">USB</span><span class="count" id="n-usb"></span></button>
     <button data-view="share" class="shareonly"><svg class="i" viewBox="0 0 256 256" data-ph="globe"></svg><span class="lbl" data-i18n="Share">Share</span></button>
     <button data-view="settings"><svg class="i" viewBox="0 0 256 256" data-ph="gear"></svg><span class="lbl" data-i18n="Settings">Settings</span></button>
   </nav>
@@ -7799,9 +7799,8 @@ function render() {
   const v = ui.view;
   if ($("content").dataset.hold && ($("content").dataset.hold !== v || ui.detail || k8s.detail || k8s.svc)) dropHold();
   document.querySelectorAll("nav button").forEach((b) => (b.dataset.view === v ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
-  // Always through setHTML: a title written another way leaves its cache stale, and the Beta tag lost at the next refresh.
-  setHTML($("title"), v === "usb" ? `USB<span class="beta" title="${esc(tr("USB passthrough is new: tell us how it works with your devices"))}">${tr("Beta")}</span>`
-    : v === "compose" ? `Compose<span class="beta">${tr("Beta")}</span>` : esc(tr(v[0].toUpperCase() + v.slice(1))));
+  // Always through setHTML: a title written another way leaves its cache stale at the next refresh.
+  setHTML($("title"), v === "usb" ? esc(tr("USB")) : v === "compose" ? "Compose" : esc(tr(v[0].toUpperCase() + v.slice(1))));
   /* i18n */ void [tr("docker flag"), tr("Containers"), tr("Images"), tr("Volumes"), tr("Networks"), tr("Builds"), tr("Pods"), tr("Services"), tr("Settings"), tr("Share")];
   const running = ui.containers.filter((c) => c.State === "running").length;
   const total = kept("images").reduce((a, i) => a + (i.Size || 0), 0);

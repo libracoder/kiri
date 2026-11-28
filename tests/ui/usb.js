@@ -18,7 +18,7 @@ show("usb");
 t("opening the view asks for the devices", () => eq(sent.some((m) => m.type === "usb"), true, "sent"));
 t("it says it's looking until they come", () => eq(/Looking for USB devices/.test($("content").textContent), true, "text"));
 kiri.on(mac);
-t("the title is USB, marked Beta", () => eq([$("title").firstChild.textContent, $("title").querySelector(".beta")?.textContent], ["USB", "Beta"], "title"));
+t("the title is USB, with no Beta tag", () => eq([$("title").textContent, $("title").querySelector(".beta")], ["USB", null], "title"));
 t("a banner says it's in beta, what works, and links to feedback", () => {
   const b = document.querySelector(".usb-beta");
   eq([!!b, /in beta/.test(b?.textContent), /webcams and audio/.test(b?.textContent), /issues\/new/.test(b?.querySelector("[data-open-site]")?.dataset.openSite || "")], [true, true, true, true], "banner");
@@ -30,7 +30,7 @@ t("closing it saves that, and it stays closed", () => {
   kiri.on(mac);
   eq(document.querySelector(".usb-beta"), null, "gone");
 });
-t("the sidebar marks it Beta too", () => eq(document.querySelector('nav [data-view="usb"] .beta')?.textContent, "Beta", "nav"));
+t("the sidebar has no Beta tag on USB", () => eq(document.querySelector('nav [data-view="usb"] .beta'), null, "nav"));
 t("one row per device", () => eq(rows().map((r) => r.dataset.key), ["0x01100000", "0x02200000"], "rows"));
 t("a device on the Mac can be attached, one in Kiri detached", () => {
   eq(rows().map((r) => r.querySelector("[data-usbgo]")?.dataset.usbgo), ["attach", "detach"], "actions");
