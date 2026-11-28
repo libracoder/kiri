@@ -6,7 +6,7 @@
 //! moby/buildkit). Asking a stopped one starts it, which wakes the VM, so
 //! the window asks only while the Builds view is open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::{Command, Stdio};
 
@@ -160,14 +160,25 @@ fn builders() -> io::Result<Vec<String>> {
     Ok(builders_from(&values(&out), &containers, CONTEXT.get(), &kiri_host()?))
 }
 
-/// The newest builds first, from every builder: {builder, id, name, status,
-/// started, completed, steps, cached}.
-pub fn list() -> io::Result<Vec<Value>> {
+fn list_from(builders: Vec<String>, primary: &str, mut history: impl FnMut(&str) -> Option<String>) -> Vec<Value> {
+    let mut ordered = Vec::with_capacity(builders.len());
+    if builders.iter().any(|b| b == primary) {
+        ordered.push(primary.to_owned());
+    }
+    for b in builders {
+        if !ordered.contains(&b) {
+            ordered.push(b);
+        }
+    }
+    let mut seen = HashSet::new();
     let mut all = Vec::new();
-    for b in builders()? {
-        let Ok((out, _)) = buildx(&["history", "ls", "--builder", &b, "--format", "json"]) else { continue };
+    for b in ordered {
+        let Some(out) = history(&b) else { continue };
         for r in values(&out) {
             let id = r["ref"].as_str().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_owned();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
             all.push(json!({
                 "builder": b, "id": id, "name": r["name"], "status": r["status"],
                 "started": r["created_at"], "completed": r["completed_at"],
@@ -177,7 +188,16 @@ pub fn list() -> io::Result<Vec<Value>> {
     }
     all.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
     all.truncate(300);
-    Ok(all)
+    all
+}
+
+/// The newest builds first, from every builder: {builder, id, name, status,
+/// started, completed, steps, cached}. Multiple builder aliases sharing one
+/// BuildKit container are deduplicated by build `id`, preferring `BUILDER`.
+pub fn list() -> io::Result<Vec<Value>> {
+    Ok(list_from(builders()?, BUILDER.get(), |b| {
+        buildx(&["history", "ls", "--builder", b, "--format", "json"]).ok().map(|(out, _)| out)
+    }))
 }
 
 fn valid_build_ref(builder: &str, id: &str) -> bool {
@@ -679,6 +699,40 @@ mod tests {
             assert_eq!(layers(builder, id).unwrap_err().to_string(), "not a build", "layers({builder:?}, {id:?})");
             assert_eq!(remove(builder, id).unwrap_err().to_string(), "not a build", "remove({builder:?}, {id:?})");
         }
+    }
+
+    #[test]
+    fn deduplicates_builds_across_builder_aliases_preferring_primary_and_sorts_newest_first() {
+        let builders = vec!["default".to_owned(), "kiri".to_owned(), "kiri-build".to_owned(), "compose-url".to_owned()];
+        let mut queried = Vec::new();
+        let got = list_from(builders, "kiri-build", |b| {
+            queried.push(b.to_owned());
+            match b {
+                "kiri-build" => Some(
+                    [
+                        json!({"ref": "kiri-build/kiri-build0/b1", "name": "portal", "status": "Completed", "created_at": "2026-11-28T10:00:00Z", "completed_at": "2026-11-28T10:01:00Z", "total_steps": 8, "completed_steps": 8, "cached_steps": 2}).to_string(),
+                        json!({"ref": "kiri-build/kiri-build0/b3", "name": "worker", "status": "Running", "created_at": "2026-11-28T12:00:00Z", "completed_at": null, "total_steps": 5, "completed_steps": 2, "cached_steps": 1}).to_string(),
+                    ]
+                    .join("\n"),
+                ),
+                "default" => Some(
+                    [
+                        // Duplicate of b1 reported under another builder alias: must be dropped in favor of kiri-build.
+                        json!({"ref": "default/default/b1", "name": "portal", "status": "Completed", "created_at": "2026-11-28T10:00:00Z", "completed_at": "2026-11-28T10:01:00Z", "total_steps": 8, "completed_steps": 8, "cached_steps": 2}).to_string(),
+                        // Unique build on default builder: must be kept and sorted by started timestamp.
+                        json!({"ref": "default/default/b2", "name": "api", "status": "Completed", "created_at": "2026-11-28T11:00:00Z", "completed_at": "2026-11-28T11:00:30Z", "total_steps": 4, "completed_steps": 4, "cached_steps": 0}).to_string(),
+                    ]
+                    .join("\n"),
+                ),
+                "kiri" => Some(
+                    json!({"ref": "kiri/kiri0/b3", "name": "worker", "status": "Running", "created_at": "2026-11-28T12:00:00Z", "completed_at": null, "total_steps": 5, "completed_steps": 2, "cached_steps": 1}).to_string(),
+                ),
+                _ => None,
+            }
+        });
+        assert_eq!(queried, vec!["kiri-build", "default", "kiri", "compose-url"]);
+        let summary: Vec<(&str, &str)> = got.iter().map(|v| (v["id"].as_str().unwrap(), v["builder"].as_str().unwrap())).collect();
+        assert_eq!(summary, vec![("b3", "kiri-build"), ("b2", "default"), ("b1", "kiri-build")]);
     }
 }
 
