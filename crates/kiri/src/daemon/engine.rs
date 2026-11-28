@@ -730,6 +730,11 @@ pub struct Spec {
     /// own WSL distro on `Caller::Host`), when created in WSL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl_distro: Option<String>,
+    /// Whether this container was created by a non-Host caller (`Caller::Container`
+    /// or `Caller::Wsl`), so start-time symlink re-resolution keeps rejecting
+    /// binds that resolve to an ancestor of Kiri's host socket.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_host_creator: bool,
 }
 
 /// Normalizes an ExposedPorts key (`"53"`, `"53/UDP"`, `"132/sctp"`) to
@@ -4289,8 +4294,9 @@ impl Engine {
         let (gate, exits, earlier, halted_at_claim) = gate;
         // A bind source that is a link is followed again at every start, as
         // Docker does: re-pointing it between runs (a `current` release
-        // link) mounts the new target; stale pre-fix mounts are refused here.
-        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info) {
+        // link) mounts the new target; stale pre-fix mounts are refused here, and
+        // the new target is held to the create-time /etc and host-socket rules.
+        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info, spec.non_host_creator) {
             Ok(m) => m,
             Err(e) => {
                 self.fail_start(&id, &spec, &e);
@@ -7780,7 +7786,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
     if !matches!(op, kiri_proto::copy_op::IN | kiri_proto::copy_op::OUT | kiri_proto::copy_op::STAT) {
         return Ok((Vec::new(), flags));
     }
-    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info)?;
+    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info, spec.non_host_creator)?;
     let flags = if op == kiri_proto::copy_op::IN && spec.readonly_rootfs {
         flags | kiri_proto::copy_flags::READONLY_ROOTFS
     } else {
@@ -10851,6 +10857,7 @@ mod volume_remove_tests {
             volumes_from: vec!["seed-data:ro".into()],
             pid_mode: "host".into(),
             wsl_distro: Some("Ubuntu".into()),
+            non_host_creator: false,
         };
 
         let log_dir = dir.join("containers").join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");

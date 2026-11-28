@@ -2155,6 +2155,22 @@ fn guest_bind_source(src: &str) -> Result<String, Error> {
     Ok(mac_source(src)?.map_or_else(|| src.to_owned(), |real| format!("{MAC_ROOT}{real}")))
 }
 
+/// The mount words of a guest line's tail (`dst\tflags[\t…]`) with `ro` among them.
+fn ensure_ro_in_rest(rest: &str) -> String {
+    let Some((dst, tail)) = rest.split_once('\t') else {
+        return rest.to_owned();
+    };
+    let (flags, after) = tail.split_once('\t').map_or((tail, None), |(f, a)| (f, Some(a)));
+    let mut parts: Vec<&str> = flags.split(',').filter(|x| !x.is_empty()).collect();
+    if !parts.contains(&"ro") {
+        parts.push("ro");
+    }
+    match after {
+        Some(a) => format!("{dst}\t{}\t{a}", parts.join(",")),
+        None => format!("{dst}\t{}", parts.join(",")),
+    }
+}
+
 #[cfg(test)]
 fn fresh_bind_sources(guest: &[String], info: &[Value]) -> Vec<String> {
     fresh_bind_sources_with(guest, info, super::binds::engine_socket, cfg!(target_os = "macos"))
@@ -2198,8 +2214,46 @@ fn fresh_bind_sources_with(guest: &[String], info: &[Value], engine_socket: impl
 /// and `docker cp` time, refusing stale pre-fix `/mnt/mac` shares, symlink
 /// escapes, tab-smuggled `Destination` fields, and disallowed volume drivers,
 /// while refreshing Mac bind symlinks and Linux/WSL socket paths.
-pub(super) fn revalidate_and_refresh_mounts(engine: &Engine, guest: &[String], info: &[Value]) -> Result<Vec<String>, Error> {
-    revalidate_mounts_for(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"))
+pub(super) fn revalidate_and_refresh_mounts(engine: &Engine, guest: &[String], info: &[Value], non_host: bool) -> Result<Vec<String>, Error> {
+    let fresh = revalidate_mounts_for(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"))?;
+    if !cfg!(target_os = "macos") {
+        return Ok(fresh);
+    }
+    confine_mac_binds(fresh, info, non_host, is_mac_hostetc, is_host_socket_ancestor)
+}
+
+/// The checks a Mac bind's freshly followed path still needs after
+/// `revalidate_mounts_for` (one line out per line in): a link re-pointed
+/// since create at Kiri's synthetic `/etc` mounts read-only, and one
+/// re-pointed at a folder holding Kiri's host socket is refused for a
+/// container a non-Host caller made.
+fn confine_mac_binds(
+    fresh: Vec<String>,
+    info: &[Value],
+    non_host: bool,
+    hostetc: impl Fn(&str) -> bool,
+    socket_ancestor: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, Error> {
+    if fresh.len() != info.len() {
+        // Unpaired: revalidation lets no Mac share through.
+        return Ok(fresh);
+    }
+    fresh
+        .into_iter()
+        .zip(info)
+        .map(|(line, m)| {
+            let (Some("bind"), Some(src)) = (m["Type"].as_str(), m["Source"].as_str()) else { return Ok(line) };
+            let Some((resolved, rest)) = line.split_once('\t') else { return Ok(line) };
+            let Some(resolved_host) = resolved.strip_prefix(MAC_ROOT).filter(|p| p.starts_with('/')) else { return Ok(line) };
+            if non_host && (socket_ancestor(src) || socket_ancestor(resolved_host)) {
+                return Err(Error::BadRequest(format!("invalid mount source {src}: cannot mount a directory containing Kiri's host socket")));
+            }
+            if hostetc(src) || hostetc(resolved_host) {
+                return Ok(format!("{resolved}\t{}", ensure_ro_in_rest(rest)));
+            }
+            Ok(line)
+        })
+        .collect()
 }
 
 fn revalidate_mounts_for(
@@ -3925,6 +3979,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         volumes_from: strings(&host["VolumesFrom"]).unwrap_or_default(),
         pid_mode,
         wsl_distro: record_wsl_distro,
+        non_host_creator: *caller != Caller::Host,
         mounts: mounts.guest,
         mount_info: mounts.info,
         mount_request: mount_request(&body, &image_cfg),
@@ -7677,6 +7732,58 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Re-pointing a macOS bind symlink between container create and start
+    /// must re-enforce `is_mac_hostetc` (forcing `ro`) and reject
+    /// `is_host_socket_ancestor` for non-Host callers.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bind_links_recheck_hostetc_ro_and_socket_ancestor_at_start() {
+        let dir = std::env::temp_dir().join(format!("kiri-fresh-binds-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let safe = dir.join("safe");
+        let fake_etc = dir.join("state/etc");
+        let fake_sock_dir = dir.join("state/run");
+        for d in [&safe, &fake_etc, &fake_sock_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let fake_sock = fake_sock_dir.join("docker.sock").to_string_lossy().into_owned();
+        let link = dir.join("current");
+        std::os::unix::fs::symlink(&safe, &link).unwrap();
+        let src = link.to_str().unwrap().to_owned();
+        let guest = vec![format!("{}\t/app\t", guest_bind_source(&src).unwrap())];
+        let guest_with_flag = vec![format!("{}\t/app\tcreate", guest_bind_source(&src).unwrap())];
+        let info = vec![json!({"Type": "bind", "Source": src})];
+        let hostetc = |p: &str| is_mac_hostetc_with(p, Some(&fake_etc));
+        let sock_anc = |p: &str| is_host_socket_ancestor_against(p, std::slice::from_ref(&fake_sock));
+        let at_start = |guest: &[String], non_host: bool| confine_mac_binds(fresh_bind_sources_with(guest, &info, |_| None, true), &info, non_host, hostetc, sock_anc);
+
+        // 1. Re-point symlink to synthetic hostetc dir: start must force `ro`.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&fake_etc, &link).unwrap();
+        let etc_real = std::fs::canonicalize(&fake_etc).unwrap();
+        assert_eq!(
+            at_start(&guest, false).unwrap(),
+            [format!("/mnt/mac{}\t/app\tro", etc_real.display())]
+        );
+        assert_eq!(
+            at_start(&guest_with_flag, false).unwrap(),
+            [format!("/mnt/mac{}\t/app\tcreate,ro", etc_real.display())]
+        );
+
+        // 2. Re-point symlink to host socket ancestor dir: non-Host caller is rejected, Host still works.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&fake_sock_dir, &link).unwrap();
+        let err = at_start(&guest, true).unwrap_err();
+        assert!(matches!(err, Error::BadRequest(ref m) if m.contains("host socket")), "unexpected error: {err:?}");
+        let sock_real = std::fs::canonicalize(&fake_sock_dir).unwrap();
+        assert_eq!(
+            at_start(&guest, false).unwrap(),
+            [format!("/mnt/mac{}\t/app\t", sock_real.display())]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn signals_like_docker() {
         for (raw, n) in [
@@ -8998,7 +9105,10 @@ mod network_option_tests {
             super::fresh_bind_sources_with(&guest, &info, |_| None, false),
             ["/run/kiri/host-services/ssh-auth.sock\t/run/host-services/ssh-auth.sock\tro"]
         );
-        assert_eq!(super::fresh_bind_sources_with(&guest, &[], |_| None, false), ["/run/kiri/host-services/ssh-auth.sock\t/run/host-services/ssh-auth.sock\tro"]);
+        assert_eq!(
+            super::fresh_bind_sources_with(&guest, &[], |_| None, false),
+            ["/run/kiri/host-services/ssh-auth.sock\t/run/host-services/ssh-auth.sock\tro"]
+        );
         let slash_guest = vec!["/run/host-services//ssh-auth.sock\t/run/host-services/ssh-auth.sock\tro".to_owned()];
         assert_eq!(
             super::fresh_bind_sources_with(&slash_guest, &[], |_| None, false),
