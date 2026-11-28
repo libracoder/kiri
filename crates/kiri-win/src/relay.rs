@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
-use std::process::{ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,6 +19,11 @@ use crate::hostrelay::{self, Out};
 /// Minimum interval between automatic background restart attempts after the
 /// relay exits or fails to start.
 const RETRY_WAIT: Duration = Duration::from_secs(2);
+/// Grace period for `kiri hostrelay` in WSL to exit on stdin EOF (removing its
+/// nftables rules cleanly) before `wsl.exe` and its child are forcibly killed.
+const CLOSE_GRACE: Duration = Duration::from_millis(500);
+/// Bounded wait after `dial_side_with_host` ends before killing a lingering `wsl.exe`.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
 
 /// Stdin handle to `wsl.exe` that can be closed on demand (`renew`) so the
 /// WSL-side `kiri hostrelay` sees EOF and tears down cleanly.
@@ -43,6 +48,7 @@ impl Write for CloseableStdin {
 struct Relay {
     out: Out,
     stdin: Arc<Mutex<CloseableStdin>>,
+    child: Arc<Mutex<Option<Child>>>,
     distro: Option<String>,
     kiri: String,
     /// Dynamic host-gateway forwarding (`host.docker.internal` -> any non-zero
@@ -58,11 +64,40 @@ struct Relay {
     dead: AtomicBool,
 }
 
+fn wait_or_kill_wsl(child_slot: &Mutex<Option<Child>>, grace: Duration) -> String {
+    let deadline = Instant::now() + grace;
+    loop {
+        {
+            let mut slot = lock(child_slot);
+            let Some(child) = slot.as_mut() else {
+                return "already reaped".to_owned();
+            };
+            if let Some(status) = crate::format_try_wait(child.try_wait()) {
+                *slot = None;
+                return status;
+            }
+            if Instant::now() >= deadline {
+                crate::serve::kill_wsl_tree(child);
+                let _ = child.try_wait();
+                *slot = None;
+                return "killed after timeout".to_owned();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 impl Relay {
     fn close(&self) {
-        self.dead.store(true, Ordering::SeqCst);
+        let already_dead = self.dead.swap(true, Ordering::SeqCst);
         let _ = lock(&self.stdin).0.take();
         self.changed.notify_all();
+        if !already_dead {
+            let child = self.child.clone();
+            let _ = std::thread::Builder::new().name("kiri-hostrelay-reap".into()).spawn(move || {
+                let _ = wait_or_kill_wsl(&child, CLOSE_GRACE);
+            });
+        }
     }
 }
 
@@ -107,13 +142,16 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
         .creation_flags(0x0800_0000)
         .spawn()?;
     let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+        crate::serve::kill_wsl_tree(&mut child);
         return Err(io::Error::other("wsl.exe has no stdio"));
     };
     let stdin = Arc::new(Mutex::new(CloseableStdin(Some(input))));
+    let child_slot = Arc::new(Mutex::new(Some(child)));
     let out: Out = stdin.clone();
     let relay = Arc::new(Relay {
         out,
         stdin,
+        child: child_slot.clone(),
         distro,
         kiri,
         host_enabled: AtomicBool::new(true),
@@ -159,7 +197,7 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
             Ok(()) => "closed".to_owned(),
             Err(e) => format!("{e}"),
         };
-        let status = crate::format_wait_status(child.wait());
+        let status = wait_or_kill_wsl(&child_slot, EXIT_WAIT);
         log_once(format!("host relay ended: {end}, {status}"));
     });
     Ok(relay)

@@ -18,24 +18,29 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 /// At most this many coalesced lines per `POST /kiri/fs-events` request.
 pub const BATCH: usize = 512;
+/// Maximum distinct coalesced paths buffered across a bind-mount file storm
+/// before evicting the oldest non-pin path (prevents unbounded RAM growth).
+pub const MAX_QUEUED_PATHS: usize = 16_384;
 /// Debounce window before flushing a burst of Windows file-change events.
 #[cfg(windows)]
-const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(50);
-/// Maximum raw events buffered during one debounce window.
+const DEBOUNCE: Duration = Duration::from_millis(50);
+/// Maximum coalesced events accumulated before flushing early.
 #[cfg(windows)]
 const MAX_BURST: usize = 4096;
 /// Fallback rescan interval when the watcher is active (container events also
 /// wake it immediately).
 #[cfg(windows)]
-const RESCAN_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
+const RESCAN_FALLBACK: Duration = Duration::from_secs(5);
 
 /// `%LOCALAPPDATA%\Kiri\settings.json`.
 fn settings_path() -> Option<PathBuf> {
@@ -250,6 +255,7 @@ fn merge_op(prev: char, next: char) -> char {
 /// and emitting at most one change line per distinct path. A root's pin
 /// (`P`) or unpin (`U`) is kept apart from changes to the same path; the
 /// later of the two wins.
+#[cfg(test)]
 pub fn coalesce_events(events: &[(char, String)]) -> Vec<String> {
     let mut order: Vec<(bool, String)> = Vec::new();
     let mut ops: HashMap<(bool, String), char> = HashMap::new();
@@ -266,6 +272,132 @@ pub fn coalesce_events(events: &[(char, String)]) -> Vec<String> {
         }
     }
     order.into_iter().filter_map(|k| ops.get(&k).map(|op| format!("{op}\t{}", k.1))).collect()
+}
+
+/// Bounded, in-place coalescing queue between `ReadDirectoryChangesW` workers
+/// and the debounced HTTP sender.
+///
+/// Duplicate modifications to the same path coalesce in `O(1)` without extra
+/// allocations; non-pin paths beyond `cap` evict the oldest non-pin entry so a
+/// multi-million-file storm never grows memory unboundedly or blocks directory
+/// handle teardown (`DirWatcher::stop`).
+pub struct EventQueue {
+    cap: usize,
+    state: Mutex<EventQueueState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct EventQueueState {
+    order: VecDeque<(bool, String)>,
+    ops: HashMap<(bool, String), char>,
+    closed: bool,
+}
+
+impl EventQueue {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            state: Mutex::new(EventQueueState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn push(&self, op: char, path: String) -> bool {
+        if !matches!(op, 'C' | 'M' | 'A' | 'D' | 'P' | 'U') || path.is_empty() {
+            return true;
+        }
+        let is_pin = matches!(op, 'P' | 'U');
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.closed {
+            return false;
+        }
+        let key = (is_pin, path);
+        if let Some(existing) = s.ops.get_mut(&key) {
+            *existing = if is_pin { op } else { merge_op(*existing, op) };
+        } else {
+            if !is_pin
+                && s.ops.len() >= self.cap
+                && let Some(pos) = s.order.iter().position(|(pin, _)| !*pin)
+                && let Some(evicted) = s.order.remove(pos)
+            {
+                s.ops.remove(&evicted);
+            }
+            s.ops.insert(key.clone(), op);
+            s.order.push_back(key);
+        }
+        self.cv.notify_all();
+        true
+    }
+
+    pub fn close(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits for at least one event, then debounces for up to `debounce` (or
+    /// until `burst_limit` distinct paths accumulate) and drains coalesced
+    /// `OP\t/mnt/...` lines. Returns `None` once closed and empty.
+    pub fn recv_batch(&self, debounce: Duration, burst_limit: usize) -> Option<Vec<String>> {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while s.order.is_empty() && !s.closed {
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        if s.order.is_empty() {
+            return None;
+        }
+        let deadline = Instant::now() + debounce;
+        while !s.closed && s.order.len() < burst_limit {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+            if rem.is_zero() {
+                break;
+            }
+            let (g, t) = self.cv.wait_timeout(s, rem).unwrap_or_else(PoisonError::into_inner);
+            s = g;
+            if t.timed_out() {
+                break;
+            }
+        }
+        Some(Self::drain_locked(&mut s))
+    }
+
+    #[cfg(test)]
+    pub fn pop_one(&self, timeout: Duration) -> Option<(char, String)> {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while s.order.is_empty() && !s.closed {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (g, _) = self.cv.wait_timeout(s, rem).unwrap_or_else(PoisonError::into_inner);
+            s = g;
+        }
+        let key = s.order.pop_front()?;
+        let op = s.ops.remove(&key)?;
+        Some((op, key.1))
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).ops.len()
+    }
+
+    fn drain_locked(s: &mut EventQueueState) -> Vec<String> {
+        let mut out = Vec::with_capacity(s.order.len());
+        while let Some(k) = s.order.pop_front() {
+            if let Some(op) = s.ops.remove(&k) {
+                out.push(format!("{op}\t{}", k.1));
+            }
+        }
+        if s.order.capacity() > 1024 {
+            s.order.shrink_to(256);
+        }
+        if s.ops.capacity() > 1024 {
+            s.ops.shrink_to(256);
+        }
+        out
+    }
 }
 
 /// The WSL path of a watched Windows directory (`C:\Users\me\app` ->
@@ -346,9 +478,9 @@ mod runtime {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::thread::JoinHandle;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -424,12 +556,12 @@ mod runtime {
         thread: Option<JoinHandle<()>>,
         /// Whether `watch_dir_loop` opened the directory and emitted `P`.
         pinned: Arc<AtomicBool>,
-        /// The root's WSL path and the channel its `U` line goes out on.
-        unpin: Option<(String, mpsc::Sender<(char, String)>)>,
+        /// The root's WSL path and the bounded queue its `U` line goes out on.
+        unpin: Option<(String, Arc<EventQueue>)>,
     }
 
     impl DirWatcher {
-        pub(super) fn start(spec: WatchSpec, automount_root: String, tx: mpsc::Sender<(char, String)>) -> Option<Self> {
+        pub(super) fn start(spec: WatchSpec, automount_root: String, queue: Arc<EventQueue>) -> Option<Self> {
             // SAFETY: an unnamed manual-reset event, initially not set.
             let stop = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
             if stop == 0 {
@@ -439,15 +571,15 @@ mod runtime {
             let pinned = Arc::new(AtomicBool::new(false));
             let pinned_w = pinned.clone();
             let pin_w = pin.clone();
-            let tx_c = tx.clone();
+            let q_c = queue.clone();
             let thread =
-                std::thread::Builder::new().name("kiri-win-dirwatch".into()).spawn(move || watch_dir_loop(spec, automount_root, tx_c, stop, pin_w, pinned_w));
+                std::thread::Builder::new().name("kiri-win-dirwatch".into()).spawn(move || watch_dir_loop(spec, automount_root, q_c, stop, pin_w, pinned_w));
             let Ok(thread) = thread else {
                 // SAFETY: our own event, never shared.
                 unsafe { CloseHandle(stop) };
                 return None;
             };
-            Some(DirWatcher { stop, thread: Some(thread), pinned, unpin: pin.map(|root| (root, tx)) })
+            Some(DirWatcher { stop, thread: Some(thread), pinned, unpin: pin.map(|root| (root, queue)) })
         }
 
         pub(super) fn stop(mut self) {
@@ -459,16 +591,16 @@ mod runtime {
             // SAFETY: the worker has exited; nothing else uses the event.
             unsafe { CloseHandle(self.stop) };
             if self.pinned.load(Ordering::Acquire)
-                && let Some((root, tx)) = self.unpin.take()
+                && let Some((root, queue)) = self.unpin.take()
             {
-                let _ = tx.send(('U', root));
+                queue.push('U', root);
             }
         }
     }
 
     /// Reads changes with overlapped `ReadDirectoryChangesW`, waiting on the
     /// read and `stop` together, so a stop ends the wait at once.
-    fn watch_dir_loop(spec: WatchSpec, automount_root: String, tx: mpsc::Sender<(char, String)>, stop: HANDLE, pin: Option<String>, pinned: Arc<AtomicBool>) {
+    fn watch_dir_loop(spec: WatchSpec, automount_root: String, queue: Arc<EventQueue>, stop: HANDLE, pin: Option<String>, pinned: Arc<AtomicBool>) {
         let wide: Vec<u16> = OsStr::new(&spec.dir).encode_wide().chain(std::iter::once(0)).collect();
         // SAFETY: valid NUL-terminated UTF-16 path with standard directory flags.
         let h = unsafe {
@@ -493,7 +625,7 @@ mod runtime {
             return;
         }
         if let Some(root) = &pin {
-            if tx.send(('P', root.clone())).is_err() {
+            if !queue.push('P', root.clone()) {
                 // SAFETY: closing our own handles before any read is started.
                 unsafe {
                     CloseHandle(io);
@@ -550,7 +682,7 @@ mod runtime {
                     continue;
                 }
                 let Some(wsl_path) = windows_to_wsl(&spec.dir, &rel, &automount_root) else { continue };
-                if tx.send((op, wsl_path)).is_err() {
+                if !queue.push(op, wsl_path) {
                     break;
                 }
             }
@@ -563,22 +695,11 @@ mod runtime {
         }
     }
 
-    fn flush_loop(rx: mpsc::Receiver<(char, String)>) {
-        while let Ok(first) = rx.recv() {
-            let mut batch = vec![first];
-            let deadline = Instant::now() + DEBOUNCE;
-            while batch.len() < MAX_BURST {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-                match rx.recv_timeout(rem) {
-                    Ok(ev) => batch.push(ev),
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
+    fn flush_loop(queue: Arc<EventQueue>) {
+        while let Some(lines) = queue.recv_batch(DEBOUNCE, MAX_BURST) {
             if crate::serve::is_stopped() {
                 continue;
             }
-            let lines = coalesce_events(&batch);
             for chunk in lines.chunks(BATCH) {
                 if crate::serve::is_stopped() {
                     break;
@@ -615,8 +736,9 @@ mod runtime {
     }
 
     fn coordinate(stop: Arc<AtomicBool>, wake: Arc<(Mutex<bool>, Condvar)>) {
-        let (tx, rx) = mpsc::channel::<(char, String)>();
-        let sender = std::thread::Builder::new().name("kiri-win-watch-tx".into()).spawn(move || flush_loop(rx)).ok();
+        let queue = Arc::new(EventQueue::new(MAX_QUEUED_PATHS));
+        let q_sender = queue.clone();
+        let sender = std::thread::Builder::new().name("kiri-win-watch-tx".into()).spawn(move || flush_loop(q_sender)).ok();
         let mut active: HashMap<WatchSpec, DirWatcher> = HashMap::new();
         let mut last_root = String::from("/mnt/");
 
@@ -637,7 +759,7 @@ mod runtime {
                 }
                 for spec in want {
                     if !active.contains_key(&spec)
-                        && let Some(w) = DirWatcher::start(spec.clone(), root.clone(), tx.clone())
+                        && let Some(w) = DirWatcher::start(spec.clone(), root.clone(), queue.clone())
                     {
                         active.insert(spec, w);
                     }
@@ -658,7 +780,7 @@ mod runtime {
         for (_, w) in active.drain() {
             w.stop();
         }
-        drop(tx);
+        queue.close();
         if let Some(t) = sender {
             let _ = t.join();
         }
@@ -841,15 +963,36 @@ mod tests {
         assert_eq!(wsl_to_windows("/mnt/c/Users/me/file:Zone.Identifier", "/mnt/"), None);
     }
 
+    #[test]
+    fn event_queue_coalesces_in_place_and_bounds_file_storms() {
+        let q = EventQueue::new(64);
+        assert!(q.push('P', "/mnt/c/app".into()));
+        // 50,000 modifications to the same file coalesce in O(1) to 1 entry.
+        for _ in 0..50_000 {
+            q.push('M', "/mnt/c/app/hot.js".into());
+        }
+        assert_eq!(q.len(), 2);
+
+        // 10,000 distinct paths evict oldest non-pin entries while preserving pin `P`.
+        for i in 0..10_000 {
+            q.push('C', format!("/mnt/c/app/f-{i}.js"));
+            assert!(q.len() <= 65);
+        }
+        let batch = q.recv_batch(Duration::from_millis(1), 65).unwrap();
+        assert!(batch.contains(&"P\t/mnt/c/app".to_owned()), "pin event must never be evicted");
+        assert!(batch.contains(&"C\t/mnt/c/app/f-9999.js".to_owned()));
+        assert_eq!(q.len(), 0);
+    }
+
     #[cfg(windows)]
     #[test]
     fn dir_watcher_emits_pin_before_events_and_skips_unopened_roots() {
-        let (vtx, vrx) = std::sync::mpsc::channel();
+        let vq = std::sync::Arc::new(EventQueue::new(64));
         let vanished = WatchSpec { dir: format!(r"C:\kiri-nonexistent-watch-{}", std::process::id()), recursive: true, only_file: None };
-        if let Some(w) = runtime::DirWatcher::start(vanished, "/mnt/".into(), vtx) {
+        if let Some(w) = runtime::DirWatcher::start(vanished, "/mnt/".into(), vq.clone()) {
             w.stop();
         }
-        assert!(vrx.try_recv().is_err(), "unopened directory must emit neither P nor U");
+        assert!(vq.pop_one(Duration::from_millis(20)).is_none(), "unopened directory must emit neither P nor U");
 
         let dir = std::env::temp_dir().join(format!("kiri-win-watch-pin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -857,11 +1000,11 @@ mod tests {
         let win_dir = dir.to_string_lossy().replace('/', "\\");
         let wsl_root = wsl_dir(&win_dir, "/mnt/").unwrap();
 
-        let (tx, rx) = std::sync::mpsc::channel();
+        let q = std::sync::Arc::new(EventQueue::new(64));
         let spec = WatchSpec { dir: win_dir, recursive: true, only_file: None };
-        let watcher = runtime::DirWatcher::start(spec, "/mnt/".into(), tx).unwrap();
+        let watcher = runtime::DirWatcher::start(spec, "/mnt/".into(), q.clone()).unwrap();
 
-        let first = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let first = q.pop_one(Duration::from_secs(5)).unwrap();
         assert_eq!(first, ('P', wsl_root.clone()));
 
         let file = dir.join("app.js");
@@ -871,7 +1014,7 @@ mod tests {
         let want_file = format!("{wsl_root}/app.js");
         let mut saw_file = false;
         while !saw_file {
-            let (op, path) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let (op, path) = q.pop_one(Duration::from_secs(5)).unwrap();
             assert!(!path.contains(":Zone.Identifier"), "ADS event leaked: {path}");
             if path == want_file {
                 assert!(matches!(op, 'C' | 'M'));
@@ -881,7 +1024,7 @@ mod tests {
 
         watcher.stop();
         let mut tail = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
+        while let Some(ev) = q.pop_one(Duration::from_millis(20)) {
             assert!(!ev.1.contains(":Zone.Identifier"));
             tail.push(ev);
         }

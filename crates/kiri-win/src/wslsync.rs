@@ -325,6 +325,7 @@ const PASSWD_AWK: &str = "def != \"\" && $1 == def && $3 != 0 && $4 ~ /^[0-9]+$/
 ///    unless `/var/run/docker.sock` belongs to a running `dockerd` inside `distro`,
 ///    and writes the `kiri` Docker context for the default user.
 /// 4. Prints the numeric GID on stdout.
+///
 /// `root` is `""` in production and a stand-in directory in unit tests.
 pub fn wsl_enable_script(distro: &str, root: &str) -> String {
     let bind_root = sh_quote(&format!("{root}/mnt/wsl/kiri/roots/{distro}"));

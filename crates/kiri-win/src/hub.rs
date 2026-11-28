@@ -27,8 +27,10 @@ mod hubrows;
 
 /// How long an answer is used without asking Docker Hub again.
 const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum age before cached entries are evicted during writes (7 days).
+const MAX_CACHE_AGE: u64 = 7 * 24 * 60 * 60;
 /// Entries kept per kind; the oldest go first.
-const KEEP: usize = 300;
+const KEEP: usize = 256;
 /// curl's whole-request limit, so a Hub that does not answer cannot pin a thread.
 const TIMEOUT_SECS: &str = "20";
 
@@ -74,15 +76,12 @@ fn cached(kind: Kind, key: &str) -> Option<(u64, Value)> {
     Some((entry["at"].as_u64()?, items))
 }
 
-fn store(kind: Kind, key: &str, items: &Value) {
-    let Some(path) = path() else { return };
-    let _guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load();
-    if !all[kind.key()].is_object() {
-        all[kind.key()] = Value::Object(Map::new());
-    }
-    let Some(entries) = all[kind.key()].as_object_mut() else { return };
-    entries.insert(key.to_owned(), json!({"at": now(), "items": items}));
+fn prune_entries(entries: &mut Map<String, Value>, now_secs: u64) {
+    entries.retain(|_, v| {
+        v["at"]
+            .as_u64()
+            .is_some_and(|at| now_secs.saturating_sub(at) <= MAX_CACHE_AGE)
+    });
     if entries.len() > KEEP {
         let mut ages: Vec<(u64, String)> = entries.iter().map(|(k, v)| (v["at"].as_u64().unwrap_or(0), k.clone())).collect();
         ages.sort();
@@ -90,6 +89,24 @@ fn store(kind: Kind, key: &str, items: &Value) {
             entries.remove(&k);
         }
     }
+}
+
+fn store(kind: Kind, key: &str, items: &Value) {
+    let Some(path) = path() else { return };
+    let _guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load();
+    let now_secs = now();
+    for section in ["search", "tags"] {
+        if let Some(entries) = all[section].as_object_mut() {
+            prune_entries(entries, now_secs);
+        }
+    }
+    if !all[kind.key()].is_object() {
+        all[kind.key()] = Value::Object(Map::new());
+    }
+    let Some(entries) = all[kind.key()].as_object_mut() else { return };
+    entries.insert(key.to_owned(), json!({"at": now_secs, "items": items}));
+    prune_entries(entries, now_secs);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -329,5 +346,25 @@ mod tests {
         for bad in ["", "-o", "a b", "x?y=1", "../z", "a&b"] {
             assert!(super::tags(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn prune_entries_evicts_expired_and_caps_at_256() {
+        let now_secs = 10_000_000u64;
+        let mut entries = Map::new();
+        // 50 expired entries (> 7 days old)
+        for i in 0..50 {
+            entries.insert(format!("old-{i}"), json!({"at": now_secs - MAX_CACHE_AGE - 10, "items": []}));
+        }
+        // 300 fresh entries
+        for i in 0..300 {
+            entries.insert(format!("fresh-{i:03}"), json!({"at": now_secs - 300 + i, "items": []}));
+        }
+        prune_entries(&mut entries, now_secs);
+        assert_eq!(entries.len(), KEEP);
+        assert_eq!(KEEP, 256);
+        assert!(!entries.contains_key("old-0"));
+        assert!(!entries.contains_key("fresh-000"));
+        assert!(entries.contains_key("fresh-299"));
     }
 }

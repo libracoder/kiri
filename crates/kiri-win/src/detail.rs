@@ -20,8 +20,19 @@ mod lastlogs;
 /// generation so a stream that was replaced says nothing more.
 static LOGS: Mutex<Option<Closer>> = Mutex::new(None);
 static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_LOGS: Mutex<Option<String>> = Mutex::new(None);
+static PAUSED_LOGS: Mutex<Option<(String, u64)>> = Mutex::new(None);
 static STATS: Mutex<Option<Closer>> = Mutex::new(None);
 static STATS_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_STATS: Mutex<Option<String>> = Mutex::new(None);
+static PAUSED_STATS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Bounded capacity between the log reader and the 60 ms batch emitter.
+const LOG_CHAN_CAP: usize = 512;
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
 
 /// A file previewed as text up to this size.
 const PREVIEW_MAX: usize = 256 * 1024;
@@ -39,19 +50,46 @@ pub fn inspect(id: String) {
 
 /// Follows a container's logs, batched so a busy one does not flood the page.
 pub fn logs(id: String) {
-    stop_logs();
+    logs_since(id, None);
+}
+
+fn logs_since(id: String, since: Option<u64>) {
+    stop_logs_inner(true);
+    *ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.clone());
     let generation = LOGS_GEN.load(Ordering::SeqCst);
     spawn("kiri-logs", move || {
+        if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let tty = client::get(&format!("/containers/{id}/json")).map(|i| i["Config"]["Tty"] == true).unwrap_or(false);
-        let mut stream = match client::Stream::open(&format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&tail={}", lastlogs::LIVE_TAIL)) {
+        if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let path = match since {
+            Some(ts) => format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&since={ts}"),
+            None => format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&tail={}", lastlogs::LIVE_TAIL),
+        };
+        let mut stream = match client::Stream::open(&path) {
             Ok(s) => s,
             Err(e) => {
-                emit(notice("error", &trf("Logs: {error}", &[("error", &e)])));
+                if LOGS_GEN.load(Ordering::SeqCst) == generation {
+                    emit(notice("error", &trf("Logs: {error}", &[("error", &e)])));
+                }
                 return;
             }
         };
-        *LOGS.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream.closer());
-        let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+        let closer = stream.closer();
+        {
+            let mut slot = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
+            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                closer.close();
+                return;
+            }
+            if let Some(prev) = slot.replace(closer) {
+                prev.close();
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, Vec<u8>)>(LOG_CHAN_CAP);
         let emit_id = id.clone();
         spawn("kiri-logs-emit", move || {
             let mut parts = Vec::new();
@@ -62,6 +100,9 @@ pub fn logs(id: String) {
                 parts.clear();
             };
             loop {
+                if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 match rx.recv_timeout(Duration::from_millis(60)) {
                     Ok((e, t)) => {
                         parts.push(json!({"e": e, "t": String::from_utf8_lossy(&t)}));
@@ -80,24 +121,29 @@ pub fn logs(id: String) {
                 }
             }
         });
-        // Docker's multiplexed frames: [stream, 0, 0, 0, len u32 BE] data.
-        let mut pending = Vec::new();
-        while let Some(c) = stream.next() {
+        let mut decoder = crate::ui_queue::MuxDecoder::new();
+        loop {
+            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let Some(c) = stream.next() else { break };
             if LOGS_GEN.load(Ordering::SeqCst) != generation {
                 return;
             }
             if tty {
-                let _ = tx.send((false, c));
+                if tx.send((false, c)).is_err() {
+                    return;
+                }
                 continue;
             }
-            pending.extend_from_slice(&c);
-            while pending.len() >= 8 {
-                let len = u32::from_be_bytes([pending[4], pending[5], pending[6], pending[7]]) as usize;
-                if pending.len() < 8 + len {
-                    break;
+            let mut disconnected = false;
+            decoder.push(&c, |is_err, payload| {
+                if !disconnected && (LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((is_err, payload)).is_err()) {
+                    disconnected = true;
                 }
-                let frame: Vec<u8> = pending.drain(..8 + len).collect();
-                let _ = tx.send((frame[0] == 2, frame[8..].to_vec()));
+            });
+            if disconnected {
+                return;
             }
         }
     });
@@ -116,21 +162,51 @@ pub fn last_logs(id: String) {
 }
 
 pub fn stop_logs() {
-    LOGS_GEN.fetch_add(1, Ordering::SeqCst);
-    if let Some(c) = LOGS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    stop_logs_inner(true);
+}
+
+fn stop_logs_inner(clear_paused: bool) {
+    *ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if clear_paused {
+        *PAUSED_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+    let prev = {
+        let mut slot = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
+        LOGS_GEN.fetch_add(1, Ordering::SeqCst);
+        slot.take()
+    };
+    if let Some(c) = prev {
         c.close();
     }
 }
 
 /// Live figures for the Overview tab, once a second, as `docker stats` gives them.
 pub fn stats(id: String) {
-    stop_stats();
+    stop_stats_inner(true);
+    *ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.clone());
     let generation = STATS_GEN.load(Ordering::SeqCst);
     spawn("kiri-stats", move || {
+        if STATS_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let Ok(mut stream) = client::Stream::open(&format!("/containers/{id}/stats?stream=1")) else { return };
-        *STATS.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream.closer());
+        let closer = stream.closer();
+        {
+            let mut slot = STATS.lock().unwrap_or_else(PoisonError::into_inner);
+            if STATS_GEN.load(Ordering::SeqCst) != generation {
+                closer.close();
+                return;
+            }
+            if let Some(prev) = slot.replace(closer) {
+                prev.close();
+            }
+        }
         let mut pending = Vec::new();
-        while let Some(c) = stream.next() {
+        loop {
+            if STATS_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let Some(c) = stream.next() else { break };
             if STATS_GEN.load(Ordering::SeqCst) != generation {
                 return;
             }
@@ -141,6 +217,9 @@ pub fn stats(id: String) {
                     emit(sample(&id, &s).to_string());
                 }
             }
+            if pending.is_empty() && pending.capacity() > 64 * 1024 {
+                pending.shrink_to(16 * 1024);
+            }
         }
         if STATS_GEN.load(Ordering::SeqCst) == generation {
             emit(json!({"type": "stats-end", "id": id}).to_string());
@@ -149,9 +228,47 @@ pub fn stats(id: String) {
 }
 
 pub fn stop_stats() {
-    STATS_GEN.fetch_add(1, Ordering::SeqCst);
-    if let Some(c) = STATS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    stop_stats_inner(true);
+}
+
+fn stop_stats_inner(clear_paused: bool) {
+    *ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if clear_paused {
+        *PAUSED_STATS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+    let prev = {
+        let mut slot = STATS.lock().unwrap_or_else(PoisonError::into_inner);
+        STATS_GEN.fetch_add(1, Ordering::SeqCst);
+        slot.take()
+    };
+    if let Some(c) = prev {
         c.close();
+    }
+}
+
+/// Stops live container log and stats streams while the window is hidden in
+/// the tray (`SW_HIDE`), remembering which container tab had them open so
+/// `resume_streams()` seamlessly reconnects when the window is shown again.
+pub fn pause_streams() {
+    if let Some(id) = ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        *PAUSED_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, unix_secs()));
+        stop_logs_inner(false);
+    }
+    if let Some(id) = ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        *PAUSED_STATS.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+        stop_stats_inner(false);
+    }
+}
+
+/// Resumes any container log or stats stream paused when the window was hidden.
+pub fn resume_streams() {
+    let logs_resume = PAUSED_LOGS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some((id, since)) = logs_resume {
+        logs_since(id, Some(since));
+    }
+    let stats_resume = PAUSED_STATS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(id) = stats_resume {
+        stats(id);
     }
 }
 

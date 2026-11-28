@@ -406,6 +406,9 @@ pub fn post_lines_closable(path: &str, auth: Option<&str>, opened: impl FnOnce(C
         while let Some(c) = chunk(&mut r)? {
             pending.extend_from_slice(&c);
             lines(&mut pending);
+            if pending.is_empty() && pending.capacity() > 64 * 1024 {
+                pending.shrink_to(16 * 1024);
+            }
         }
     } else if let Some(n) = len {
         pending.resize(n, 0);
@@ -509,7 +512,7 @@ pub struct Closer(Arc<Pipe>);
 #[cfg(windows)]
 impl Closer {
     pub fn close(&self) {
-        self.0.cancel();
+        self.0.abort();
     }
 }
 
@@ -563,6 +566,9 @@ pub fn events(mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
             {
                 return Ok(());
             }
+        }
+        if pending.is_empty() && pending.capacity() > 64 * 1024 {
+            pending.shrink_to(16 * 1024);
         }
     }
     Ok(())
@@ -802,5 +808,55 @@ mod tests {
         let req = wire_text(&logs);
         assert!(req.starts_with("GET /containers/c1/logs?follow=1 HTTP/1.1\r\n"), "{req}");
         assert!(!req.contains("X-Kiri-Background"), "foreground Stream::open must not mark background: {req}");
+    }
+
+    /// On Windows named pipes, `Closer::close()` calls `Pipe::abort()` rather
+    /// than `Pipe::cancel()` alone, so closing a stream *between* `ReadFile`
+    /// calls sticks and causes the next `Stream::next()` to return `None`
+    /// immediately instead of hanging forever waiting for another chunk.
+    #[cfg(windows)]
+    #[test]
+    fn closer_close_aborts_pipe_even_between_reads() {
+        use std::sync::mpsc;
+        let pipe_name = format!(r"\\.\pipe\kiri-test-closer-{}", std::process::id());
+        let server = crate::pipe::Pipe::create(&pipe_name, true).unwrap();
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            server.connect().unwrap();
+            let mut req = [0u8; 512];
+            let _ = server.read(&mut req);
+            server
+                .write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
+                .unwrap();
+            // Hold pipe open without sending any further chunks until test ends.
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let client_pipe = Arc::new(crate::pipe::Pipe::open(&pipe_name).unwrap());
+        let mut conn = Conn::Pipe(client_pipe.clone(), None);
+        write!(conn, "GET /logs?follow=1 HTTP/1.1\r\nHost: kiri\r\n\r\n").unwrap();
+        let mut reader = BufReader::new(ConnReader(conn));
+        let (status, _, chunked) = head(&mut reader).unwrap();
+        assert_eq!((status, chunked), (200, true));
+        let mut stream = Stream { pipe: Some(client_pipe), reader };
+
+        // Consume the buffered chunk so NO overlapped ReadFile is currently in flight.
+        assert_eq!(stream.next().as_deref(), Some(&b"first"[..]));
+
+        // Close between reads: CancelIoEx alone was a no-op here; Pipe::abort() sticks!
+        let closer = stream.closer();
+        closer.close();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(stream.next());
+        });
+        let next = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Stream::next() blocked forever after Closer::close() between reads");
+        assert_eq!(next, None);
+
+        let _ = hold_tx.send(());
+        let _ = srv.join();
     }
 }

@@ -68,6 +68,10 @@ static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
 /// The node's process for the stream: closing the connection doesn't end an
 /// exec, so a stop kills it.
 static LOGS_PID: Mutex<Option<u32>> = Mutex::new(None);
+static ACTIVE_LOGS: Mutex<Option<(String, String, String)>> = Mutex::new(None);
+static PAUSED_LOGS: Mutex<Option<(String, String, String, u64)>> = Mutex::new(None);
+
+const K8S_LOG_CHAN_CAP: usize = 512;
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
@@ -123,10 +127,11 @@ pub fn handle(action: &str, value: &Value) {
 
 /// Settings' Copy buttons (the API server's address, a kubectl command).
 fn copy(text: &str) {
-    match crate::engine::clipboard(text) {
+    let text = text.to_owned();
+    spawn("kiri-k8s-copy", move || match crate::engine::clipboard(&text) {
         Ok(()) => emit(notice("ok", &trf("Copied {text}", &[("text", &text)]))),
         Err(_) => emit(notice("error", &tr("Couldn't copy to the clipboard"))),
-    }
+    });
 }
 
 // --- the cluster's settings ---------------------------------------------------------
@@ -835,33 +840,76 @@ pub(crate) fn forget() -> io::Result<()> {
 /// batches of a few milliseconds as the container page's logs. `previous`
 /// shows the run before the last restart instead (a crash loop's reason).
 fn logs(ns: String, pod: String, container: String, previous: bool) {
-    stop_logs();
+    logs_inner(ns, pod, container, previous, None);
+}
+
+fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_secs: Option<u64>) {
+    stop_logs_inner(true);
     if !valid(&ns) || !valid(&pod) || !valid(&container) {
         return;
+    }
+    if !previous {
+        *ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((ns.clone(), pod.clone(), container.clone()));
     }
     let generation = LOGS_GEN.load(Ordering::SeqCst);
     let key = format!("{ns}/{pod}/{container}{}", if previous { "/previous" } else { "" });
     spawn("kiri-k8s-logs", move || {
+        if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let which = if previous { "--previous" } else { "-f" };
-        // The shell says its pid first, then becomes kubectl.
-        let mut r = match client::exec_start(NAME, &["sh", "-c", "echo $$; exec kubectl logs \"$@\"", "logs", which, "--tail=2000", "-n", &ns, &pod, "-c", &container], true) {
-            Ok(s) => s,
-            Err(e) => return emit(notice("error", &trf("Logs: {error}", &[("error", &e)]))),
+        let tail_or_since = match since_secs {
+            Some(paused_at) => {
+                let elapsed = now().saturating_sub(paused_at).max(1);
+                format!("--since={elapsed}s")
+            }
+            None => "--tail=2000".to_owned(),
         };
+        // The shell says its pid first, then becomes kubectl.
+        let mut r = match client::exec_start(
+            NAME,
+            &["sh", "-c", "echo $$; exec kubectl logs \"$@\"", "logs", which, &tail_or_since, "-n", &ns, &pod, "-c", &container],
+            true,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                if LOGS_GEN.load(Ordering::SeqCst) == generation {
+                    emit(notice("error", &trf("Logs: {error}", &[("error", &e)])));
+                }
+                return;
+            }
+        };
+        let closer = r.closer();
+        {
+            let mut slot = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                closer.close();
+                return;
+            }
+            if let Some(prev) = slot.replace(closer) {
+                prev.close();
+            }
+        }
         let mut first = String::new();
         let _ = r.read_line(&mut first);
         if let Ok(pid) = first.trim().parse::<u32>() {
+            let mut pid_slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
             if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                r.closer().close();
                 return kill(pid);
             }
-            *LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
+            if let Some(prev_pid) = pid_slot.replace(pid) {
+                kill(prev_pid);
+            }
         }
-        *LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.closer());
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(K8S_LOG_CHAN_CAP);
         let flush_key = key.clone();
         spawn("kiri-k8s-logs-emit", move || {
             let mut batch: Vec<u8> = Vec::new();
             loop {
+                if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 let ended = match rx.recv_timeout(Duration::from_millis(60)) {
                     Ok(piece) => {
                         batch.extend_from_slice(&piece);
@@ -880,6 +928,9 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
                     let text = String::from_utf8_lossy(&batch).replace("\r\n", "\n");
                     emit(json!({"type": "k8slogs", "key": flush_key, "parts": [{"e": false, "t": text}]}).to_string());
                     batch.clear();
+                    if batch.capacity() > 64 * 1024 {
+                        batch.shrink_to(16 * 1024);
+                    }
                 }
                 if ended {
                     return emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string());
@@ -888,6 +939,9 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
         });
         let mut buf = [0u8; 16 * 1024];
         loop {
+            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                break;
+            }
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
@@ -912,13 +966,39 @@ fn kill(pid: u32) {
     });
 }
 
-fn stop_logs() {
-    LOGS_GEN.fetch_add(1, Ordering::SeqCst);
+pub(crate) fn stop_logs() {
+    stop_logs_inner(true);
+}
+
+fn stop_logs_inner(clear_paused: bool) {
+    *ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if clear_paused {
+        *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    let prev = {
+        let mut slot = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        LOGS_GEN.fetch_add(1, Ordering::SeqCst);
+        slot.take()
+    };
     if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
         kill(pid);
     }
-    if let Some(c) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(c) = prev {
         c.close();
+    }
+}
+
+pub(crate) fn pause_logs() {
+    if let Some((ns, pod, container)) = ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((ns, pod, container, now()));
+        stop_logs_inner(false);
+    }
+}
+
+pub(crate) fn resume_logs() {
+    let paused = PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((ns, pod, container, paused_at)) = paused {
+        logs_inner(ns, pod, container, false, Some(paused_at));
     }
 }
 

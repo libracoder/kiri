@@ -13,6 +13,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(any(windows, test))]
+mod ui_queue;
 // The address the window's page is served at, from memory: plain code,
 // tested on any host.
 #[cfg(any(windows, test))]
@@ -148,7 +150,7 @@ pub(crate) fn format_try_wait(res: std::io::Result<Option<std::process::ExitStat
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn format_wait_status(res: std::io::Result<std::process::ExitStatus>) -> String {
     match res {
         Ok(status) => format!("{status}"),

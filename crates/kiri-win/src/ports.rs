@@ -17,7 +17,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +31,8 @@ const UDP_POLL: Duration = Duration::from_millis(250);
 const TCP_ACCEPT_POLL: Duration = Duration::from_millis(100);
 /// Maximum concurrent UDP client sessions per published UDP port.
 const MAX_UDP_SESSIONS: usize = 1024;
+/// Maximum concurrent forwarded TCP connections per published TCP listener.
+const MAX_TCP_CONNS: usize = 1024;
 /// Connect timeout when dialing the WSL 2 `eth0` target for a forwarded TCP connection.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -197,25 +199,36 @@ fn wake_connect_addr(bound: SocketAddr) -> SocketAddr {
     }
 }
 
+type TcpConnMap = Mutex<HashMap<u64, (TcpStream, Option<TcpStream>)>>;
+
 pub struct TcpForwarder {
+    #[cfg_attr(not(test), allow(dead_code))]
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    conns: Arc<TcpConnMap>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl TcpForwarder {
     pub fn start(bind_addr: SocketAddr, target_addr: SocketAddr) -> io::Result<Self> {
+        Self::start_with_limit(bind_addr, target_addr, MAX_TCP_CONNS)
+    }
+
+    pub fn start_with_limit(bind_addr: SocketAddr, target_addr: SocketAddr, max_conns: usize) -> io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let conns: Arc<TcpConnMap> = Arc::new(Mutex::new(HashMap::new()));
         let stop_loop = stop.clone();
+        let conns_loop = conns.clone();
         let thread = std::thread::Builder::new()
             .name(format!("kiri-win-tcp-{}", local_addr.port()))
-            .spawn(move || tcp_accept_loop(listener, target_addr, stop_loop))?;
+            .spawn(move || tcp_accept_loop(listener, target_addr, stop_loop, conns_loop, max_conns))?;
         Ok(TcpForwarder {
             local_addr,
             stop,
+            conns,
             thread: Some(thread),
         })
     }
@@ -231,6 +244,19 @@ impl TcpForwarder {
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        let active: Vec<(TcpStream, Option<TcpStream>)> = self
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, pair)| pair)
+            .collect();
+        for (client, backend) in active {
+            let _ = client.shutdown(Shutdown::Both);
+            if let Some(b) = backend {
+                let _ = b.shutdown(Shutdown::Both);
+            }
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -243,7 +269,67 @@ impl Drop for TcpForwarder {
     }
 }
 
-fn tcp_accept_loop(listener: TcpListener, target_addr: SocketAddr, stop: Arc<AtomicBool>) {
+struct TcpConnGuard {
+    id: u64,
+    conns: Arc<TcpConnMap>,
+}
+
+impl Drop for TcpConnGuard {
+    fn drop(&mut self) {
+        self.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+    }
+}
+
+fn enable_tcp_keepalive(sock: &TcpStream) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, WSAIoctl, SOCKET, SOL_SOCKET, SO_KEEPALIVE};
+        #[repr(C)]
+        struct TcpKeepalive {
+            onoff: u32,
+            keepalivetime: u32,
+            keepaliveinterval: u32,
+        }
+        const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+        let raw = sock.as_raw_socket() as SOCKET;
+        let on: i32 = 1;
+        let vals = TcpKeepalive {
+            onoff: 1,
+            keepalivetime: 60_000,
+            keepaliveinterval: 10_000,
+        };
+        let mut returned: u32 = 0;
+        // SAFETY: valid TCP socket handle and POD option structs.
+        unsafe {
+            let _ = setsockopt(raw, SOL_SOCKET, SO_KEEPALIVE, (&on as *const i32).cast(), std::mem::size_of::<i32>() as i32);
+            let _ = WSAIoctl(
+                raw,
+                SIO_KEEPALIVE_VALS,
+                (&vals as *const TcpKeepalive).cast(),
+                std::mem::size_of::<TcpKeepalive>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sock;
+    }
+}
+
+fn tcp_accept_loop(
+    listener: TcpListener,
+    target_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    conns: Arc<TcpConnMap>,
+    max_conns: usize,
+) {
+    static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     while !stop.load(Ordering::SeqCst) {
         let (client, _) = match listener.accept() {
             Ok(pair) => pair,
@@ -260,19 +346,72 @@ fn tcp_accept_loop(listener: TcpListener, target_addr: SocketAddr, stop: Arc<Ato
             }
         };
         if stop.load(Ordering::SeqCst) {
+            let _ = client.shutdown(Shutdown::Both);
             break;
         }
         let _ = client.set_nonblocking(false);
-        let _ = std::thread::Builder::new().name("kiri-win-tcp-conn".into()).spawn(move || {
-            let _ = relay_tcp_conn(client, target_addr);
-        });
+        enable_tcp_keepalive(&client);
+        let Ok(client_ctrl) = client.try_clone() else {
+            let _ = client.shutdown(Shutdown::Both);
+            continue;
+        };
+        let id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut active = conns.lock().unwrap_or_else(PoisonError::into_inner);
+            if stop.load(Ordering::SeqCst) || active.len() >= max_conns {
+                let _ = client.shutdown(Shutdown::Both);
+                continue;
+            }
+            active.insert(id, (client_ctrl, None));
+        }
+        let guard = TcpConnGuard { id, conns: conns.clone() };
+        let stop_conn = stop.clone();
+        let conns_conn = conns.clone();
+        if std::thread::Builder::new()
+            .name("kiri-win-tcp-conn".into())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = relay_tcp_conn(client, target_addr, id, &stop_conn, &conns_conn);
+            })
+            .is_err()
+        {
+            conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        }
     }
 }
 
-fn relay_tcp_conn(client: TcpStream, target_addr: SocketAddr) -> io::Result<()> {
-    let backend = TcpStream::connect_timeout(&target_addr, TCP_CONNECT_TIMEOUT)?;
+fn relay_tcp_conn(
+    client: TcpStream,
+    target_addr: SocketAddr,
+    id: u64,
+    stop: &AtomicBool,
+    conns: &TcpConnMap,
+) -> io::Result<()> {
+    let backend = match TcpStream::connect_timeout(&target_addr, TCP_CONNECT_TIMEOUT) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = client.shutdown(Shutdown::Both);
+            return Err(e);
+        }
+    };
+    enable_tcp_keepalive(&backend);
     let _ = client.set_nodelay(true);
     let _ = backend.set_nodelay(true);
+    if let Ok(backend_ctrl) = backend.try_clone() {
+        let mut active = conns.lock().unwrap_or_else(PoisonError::into_inner);
+        if stop.load(Ordering::SeqCst) {
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = backend.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+        if let Some(entry) = active.get_mut(&id) {
+            entry.1 = Some(backend_ctrl);
+        } else {
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = backend.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+    }
     let mut client_read = client.try_clone()?;
     let mut backend_write = backend.try_clone()?;
     let up = std::thread::Builder::new().name("kiri-win-tcp-up".into()).spawn(move || {
@@ -1067,5 +1206,61 @@ mod tests {
         ];
         let specs = plan_forwards(Ipv4Addr::new(198, 51, 100, 107), &upper, &[Ipv4Addr::new(192, 0, 2, 50)], &[]);
         assert_eq!(specs.len(), 2);
+    }
+
+    #[test]
+    fn tcp_forwarder_stops_active_connections_and_enforces_max_conns() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let held_sockets = Arc::new(Mutex::new(Vec::new()));
+        let held_c = held_sockets.clone();
+        let accept_stop = Arc::new(AtomicBool::new(false));
+        let accept_stop_c = accept_stop.clone();
+        backend.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            while !accept_stop_c.load(Ordering::SeqCst) {
+                match backend.accept() {
+                    Ok((s, _)) => held_c.lock().unwrap().push(s),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fwd = TcpForwarder::start_with_limit("127.0.0.1:0".parse().unwrap(), backend_addr, 2).unwrap();
+        let fwd_addr = fwd.local_addr();
+
+        let mut c1 = TcpStream::connect(fwd_addr).unwrap();
+        let mut c2 = TcpStream::connect(fwd_addr).unwrap();
+        c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c1.write_all(b"ping1").unwrap();
+        c2.write_all(b"ping2").unwrap();
+
+        let wait = Instant::now();
+        while held_sockets.lock().unwrap().len() < 2 {
+            assert!(wait.elapsed() < Duration::from_secs(3), "backend did not receive 2 connections");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 3rd simultaneous connection exceeds max_conns=2 and is closed immediately.
+        let mut c3 = TcpStream::connect(fwd_addr).unwrap();
+        c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf3 = [0u8; 16];
+        let res3 = c3.read(&mut buf3);
+        assert!(matches!(res3, Ok(0) | Err(_)), "3rd connection past max_conns must close immediately");
+
+        // Stopping the forwarder shuts down active sockets so idle readers unblock at once.
+        let stop_began = Instant::now();
+        fwd.stop();
+        assert!(stop_began.elapsed() < Duration::from_secs(2), "TcpForwarder::stop() hung: {:?}", stop_began.elapsed());
+
+        let mut buf1 = [0u8; 16];
+        let mut buf2 = [0u8; 16];
+        assert!(matches!(c1.read(&mut buf1), Ok(0) | Err(_)));
+        assert!(matches!(c2.read(&mut buf2), Ok(0) | Err(_)));
+
+        accept_stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }
