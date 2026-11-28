@@ -171,6 +171,15 @@ setTimeout(() => {
       $("ss-redraw").addEventListener("change", () => changed++);
       rows()[2].click();
       need(!pop() && $("ss-redraw").value === "c" && changed === 1 && b2.querySelector(".ssv").textContent === "Sea", `value ${$("ss-redraw").value}, ${changed} changes`);
+      // A select with no id (matched by its data attributes and label) also hands its open list over.
+      const hNoId = '<select data-ssprobe aria-label="Probe"><option value="1">One</option><option value="2">Two</option></select>';
+      setHTML(host, hNoId); ssScan();
+      const bn1 = host.querySelector("[data-ssprobe]").ssb;
+      bn1.click();
+      setHTML(host, hNoId.replace("Two", "Deux")); ssScan();
+      const bn2 = host.querySelector("[data-ssprobe]").ssb;
+      need(bn2 && bn2 !== bn1 && !bn1.isConnected && pop() && ss.open.b === bn2, "no-id select lost its open list");
+      shut();
       host.remove();
     });
     t("Which steps stays open while a running build redraws Builds, and still picks", () => {
@@ -182,13 +191,14 @@ setTimeout(() => {
         { name: "[2/3] RUN make", started: at, ...(done > 1 ? { completed: at } : {}) },
         ...(done > 1 ? [{ name: "[3/3] COPY . /app", started: at }] : [])] });
       step(1); ssScan();
+      need(document.querySelectorAll(".bl-step").length === 2, "initial steps");
       const sel = () => document.querySelector("[data-blsteps]");
       need(sel()?.ssb, "no Which steps button");
       const b1 = sel().ssb;
       b1.click();
       need(pop() && rows().length === 4, "didn't open");
       step(2); ssScan();
-      need(!b1.isConnected && sel().ssb !== b1, "Builds wasn't drawn again");
+      need(document.querySelectorAll(".bl-step").length === 3, "Builds wasn't drawn again");
       need(pop() && ss.open.b === sel().ssb && sel().ssb.getAttribute("aria-expanded") === "true", "the list closed on the redraw");
       const p = box(pop()), b = box(sel().ssb);
       need(Math.abs(p.top - b.bottom) < 8 || Math.abs(p.bottom - b.top) < 8, `list at ${p.top}–${p.bottom}, button ${b.top}–${b.bottom}`);

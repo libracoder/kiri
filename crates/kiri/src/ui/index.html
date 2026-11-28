@@ -3678,6 +3678,7 @@ statsEl.addEventListener("mouseleave", () => { statsEl.querySelectorAll(".tip").
 
 function closeDetail() {
   ui.imgd = null;
+  delete $("content").dataset.imgd;
   if (ui.detail?.logsOn) send("logsstop");
   if (ui.detail?.statsOn) send("statsstop");
   ui.detail = null;
@@ -3915,44 +3916,80 @@ function renderDetail() {
     ${fixPanel(c)}`;
   const content = $("content");
   let body = $("dbody");
-  const keepTerminal = d.tab === "terminal" && running && body?.parentNode === content && termEl.parentNode === body;
-  // The same container's Logs tab, already drawn: its bar stays, so Find in logs keeps its focus and caret.
-  const keepLogs = d.tab === "logs" && body?.parentNode === content && body.dataset.logs === c.Id && logEl.parentNode === body;
-  if (keepTerminal || keepLogs) {
-    // Replacing the detail body disconnects the prompt and drops its focus.
-    while (content.firstChild !== body) content.firstChild.remove();
-    body.insertAdjacentHTML("beforebegin", heading);
+  if (body?.parentNode === content && body.dataset.cid === c.Id) {
+    if (heading !== body._head) { morphBefore(content, body, heading); body._head = heading; }
   } else {
-    content.innerHTML = `${heading}<div id="dbody"></div>`;
+    content.innerHTML = `${heading}<div id="dbody" data-cid="${esc(c.Id)}"></div>`;
     body = $("dbody");
+    body._head = heading;
   }
   watchStats();
   if (d.focusFix && $("fix-val")) { d.focusFix = false; $("fix-val").focus(); }
+  if (d.tab !== "logs" && logEl.parentNode === body) d._logTop = logEl.scrollTop;
   if (d.tab === "overview") {
-    body.innerHTML = overview(c, d.info);
-    if (running) { body.prepend(statsEl); if (!statsEl.childElementCount) drawStats(); }
-  }
-  else if (d.tab === "logs" && keepLogs) logCount();
-  else if (d.tab === "logs") {
-    body.dataset.logs = c.Id;
-    body.innerHTML = logToolbarHtml({ prefix: "log", filter: d.logFilter, level: d.logLevel, follow: d.follow, clearAttr: "data-logclear" });
-    body.append(logEl);
-    logCount();
-    $("log-filter").addEventListener("input", (ev) => { d.logFilter = ev.target.value; filterLogs(); });
-    $("log-level").addEventListener("change", (ev) => { d.logLevel = ev.target.value; filterLogs(); });
-    $("log-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) logEl.scrollTop = logEl.scrollHeight; });
-    if (d.follow) logEl.scrollTop = logEl.scrollHeight;
+    const ovHtml = overview(c, d.info);
+    if (body.dataset.tab === "overview") {
+      if (running && statsEl.parentNode !== body) { body.prepend(statsEl); if (!statsEl.childElementCount) drawStats(); }
+      else if (!running && statsEl.parentNode === body) statsEl.remove();
+      if (ovHtml === body._ovHtml || (!!d.env === body._hasEnv && hasSelectionIn(body))) return;
+      const cTop = content.scrollTop, ed = body.querySelector(".env-diff"), edTop = ed?.scrollTop || 0, edLeft = ed?.scrollLeft || 0;
+      morphAfter(body, running ? statsEl : null, ovHtml);
+      content.scrollTop = cTop;
+      const edNow = body.querySelector(".env-diff");
+      if (edNow) { edNow.scrollTop = edTop; edNow.scrollLeft = edLeft; }
+    } else {
+      body.dataset.tab = "overview"; delete body.dataset.logs; body._fvHtml = ""; body._termBar = "";
+      body.innerHTML = ovHtml;
+      if (running) { body.prepend(statsEl); if (!statsEl.childElementCount) drawStats(); }
+    }
+    body._ovHtml = ovHtml; body._hasEnv = !!d.env;
+  } else if (d.tab === "logs") {
+    const keepLogs = body.dataset.tab === "logs" && body.dataset.logs === c.Id && logEl.parentNode === body;
+    if (keepLogs) logCount();
+    else {
+      body.dataset.tab = "logs"; body.dataset.logs = c.Id; body._ovHtml = ""; body._fvHtml = ""; body._termBar = "";
+      body.innerHTML = logToolbarHtml({ prefix: "log", filter: d.logFilter, level: d.logLevel, follow: d.follow, clearAttr: "data-logclear" });
+      body.append(logEl);
+      logCount();
+      $("log-filter").addEventListener("input", (ev) => { d.logFilter = ev.target.value; filterLogs(); });
+      $("log-level").addEventListener("change", (ev) => { d.logLevel = ev.target.value; filterLogs(); });
+      $("log-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) logEl.scrollTop = logEl.scrollHeight; });
+      if (d.follow) logEl.scrollTop = logEl.scrollHeight;
+      else if (d._logTop) logEl.scrollTop = d._logTop;
+    }
   } else if (d.tab === "terminal") {
     const toolbar = running
       ? `<div class="logbar"><span class="muted">${tr("Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.", { sh: '<span class="mono">sh -c</span>', name: esc(d.name), cd: '<span class="mono">cd</span>' })}</span><span style="flex:1"></span>${btn(tr("Open in Terminal"), "data-terminal", "primary")}</div>`
       : `<div class="logbar"><span class="muted">${tr("Start the container to run commands in it.")}</span></div>`;
-    if (keepTerminal) body.firstElementChild.outerHTML = toolbar;
-    else {
+    const keepTerminal = body.dataset.tab === "terminal" && running && termEl.parentNode === body;
+    if (keepTerminal) {
+      if (toolbar !== body._termBar) { body.firstElementChild.outerHTML = toolbar; body._termBar = toolbar; }
+    } else if (body.dataset.tab !== "terminal" || running || body._termBar !== toolbar || termEl.parentNode === body) {
+      body.dataset.tab = "terminal"; delete body.dataset.logs; body._ovHtml = ""; body._fvHtml = ""; body._termBar = toolbar;
       body.innerHTML = toolbar;
       if (running) body.append(termEl);
     }
     if (running) { setPrompt(); probePrompt(); }
-  } else body.innerHTML = filesView(d);
+  } else {
+    const fvHtml = filesView(d), fileState = `${d.files.path}|${d.files.selected || ""}`;
+    if (body.dataset.tab === "files") {
+      if (fvHtml === body._fvHtml || (fileState === body._fileState && hasSelectionIn(body))) return;
+      const cTop = content.scrollTop;
+      const listPane = body.querySelector(".fileview > div:first-child"), lTop = listPane?.scrollTop || 0, lLeft = listPane?.scrollLeft || 0;
+      const sameFile = !!d.files.selected && d.files.selected === body._fileSel;
+      const pv = sameFile ? body.querySelector(".preview-pane .console") : null, pTop = pv?.scrollTop || 0, pLeft = pv?.scrollLeft || 0;
+      morph(body, fvHtml);
+      content.scrollTop = cTop;
+      const listNow = body.querySelector(".fileview > div:first-child");
+      if (listNow) { listNow.scrollTop = lTop; listNow.scrollLeft = lLeft; }
+      const pvNow = sameFile ? body.querySelector(".preview-pane .console") : null;
+      if (pvNow) { pvNow.scrollTop = pTop; pvNow.scrollLeft = pLeft; }
+    } else {
+      body.dataset.tab = "files"; delete body.dataset.logs; body._ovHtml = ""; body._termBar = "";
+      body.innerHTML = fvHtml;
+    }
+    body._fvHtml = fvHtml; body._fileState = fileState; body._fileSel = d.files.selected || "";
+  }
 }
 
 function overview(c, info) {
@@ -5200,11 +5237,19 @@ function renderSettings() {
   const c = $("content"), sameTab = settingsShown.el?.isConnected && settingsShown.tab === prefs.tab;
   const tscroll = c.querySelector(".settings .tabs")?.scrollTop || 0;
   const bscroll = sameTab ? (c.querySelector(".settings-body")?.scrollTop || 0) : 0;
+  const ilistScrolls = sameTab ? [...c.querySelectorAll(".ilist")].map((x) => x.scrollTop) : [];
+  const crashScrolls = new Map();
+  if (sameTab) for (const x of c.querySelectorAll("pre.dg-stack[data-crashstack]")) crashScrolls.set(x.dataset.crashstack, [x.scrollTop, x.scrollLeft]);
   const kept = signinKeep(c);
   c.innerHTML = html;
   signinPut(c, kept);
   if (tscroll) c.querySelector(".settings .tabs").scrollTop = tscroll;
   if (bscroll) c.querySelector(".settings-body").scrollTop = bscroll;
+  if (ilistScrolls.length) [...c.querySelectorAll(".ilist")].forEach((x, i) => { if (ilistScrolls[i]) x.scrollTop = ilistScrolls[i]; });
+  if (crashScrolls.size) for (const x of c.querySelectorAll("pre.dg-stack[data-crashstack]")) {
+    const s = crashScrolls.get(x.dataset.crashstack);
+    if (s) { x.scrollTop = s[0]; x.scrollLeft = s[1]; }
+  }
   settingsShown.html = html; settingsShown.el = c.firstElementChild; settingsShown.tab = prefs.tab;
   diagDrawn();
   for (const k of ["http", "https", "no_proxy"]) $(`px-${k}`)?.addEventListener("input", (ev) => { ui.pxDraft[k] = ev.target.value; });
@@ -5286,13 +5331,13 @@ const empty = {
 };
 /* i18n */ void [tr("No containers yet"), tr("Containers you start with <code>docker run</code> or Compose show up here, with the <code>{context}</code> context."), tr("No images yet"), tr("Images you pull or build show up here: <code>docker pull alpine</code>, or search above."), tr("No volumes yet"), tr("Named volumes from <code>docker volume create</code> or <code>-v name:/path</code> show up here."), tr("No networks yet"), tr("Networks you create with <code>docker network create</code> show up here."), tr("No builds yet"), tr("Builds you run with <code>docker build</code> show up here, with each step's time, cache and output."), tr("Kiri is not running"), tr("Start it to run containers. It starts in a fraction of a second and sleeps when idle.")];
 
-function renderEmpty(view) {
-  const e = empty[view];
+function renderEmpty(view, before = "") {
+  const e = empty[view], c = $("content"), prev = c.firstElementChild;
   // Nothing here downloads anything: exploring an empty Kiri shouldn't pull an image.
   const action = view === "stopped" ? `<button class="btn primary" id="empty-start">${tr("Start Kiri")}</button>` : "";
-  $("content").innerHTML = `<div class="empty"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH[e.art]}"/></svg>
-    <h3>${tr(e.title)}</h3><p>${tr(e.body, e.vars)}</p>${action}</div></div>`;
-  $("empty-start")?.addEventListener("click", (ev) => { ev.currentTarget.disabled = true; powerEngine("start"); });
+  setHTML(c, `${before}<div class="empty"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH[e.art]}"/></svg>
+    <h3>${tr(e.title)}</h3><p>${tr(e.body, e.vars)}</p>${action}</div></div>`);
+  if (c.firstElementChild !== prev) $("empty-start")?.addEventListener("click", (ev) => { ev.currentTarget.disabled = true; powerEngine("start"); });
 }
 
 // A column given a sort key ([label, class, key]) sorts on click, and again
@@ -5313,18 +5358,18 @@ function heads(head, view) {
   };
   return head.map(th).join("");
 }
-function table(head, rows, view, last = `<th class="r">${tr("Actions")}</th>`, after = "") {
+function table(head, rows, view, last = `<th class="r">${tr("Actions")}</th>`, after = "", before = "") {
   // In place: a refresh or a button's change doesn't redraw the rows that stay.
   // A list whose rows can be picked starts with their boxes' column, and takes
   // focus for its keys (⌘A, arrows, Space, Delete).
   const el = $("content");
-  const html = `<table data-view="${view}"${LISTS[view]?.bulk ? ' tabindex="0"' : ""}><thead><tr>${LISTS[view]?.bulk ? pickHead(view) : ""}${heads(head, view)}${last}</tr></thead><tbody>${rows.join("")}</tbody></table>${after}`;
+  const html = `${before}<table data-view="${view}"${LISTS[view]?.bulk ? ' tabindex="0"' : ""}><thead><tr>${LISTS[view]?.bulk ? pickHead(view) : ""}${heads(head, view)}${last}</tr></thead><tbody>${rows.join("")}</tbody></table>${after}`;
   // The same list again (each refresh sends it, whatever changed elsewhere): nothing to do. Drawing it
   // again cost a full layout of every row (76 ms for 500 images).
-  if (html === el._list && el.firstElementChild === el._listEl) return;
+  if (html === el._list && el._listEl?.parentNode === el) return;
   const keep = rowSlot();
   morph(el, html);
-  el._list = html; el._listEl = el.firstElementChild;
+  el._list = html; el._listEl = el.querySelector("table[data-view]");
   rowSlot(keep);
   spanRows();
   fitColumns();
@@ -5485,9 +5530,9 @@ const match = (...fields) => !ui.filter || fields.some((f) => String(f || "").to
 const matchContainer = (c) => match(c.Names[0], c.Image) ||
   (c.Ports || []).some((p) => match(p.PublicPort, p.PrivatePort));
 // The tab is said too, when it narrows the list as well.
-function noMatch() {
+function noMatch(before = "") {
   const tab = LISTS[ui.view]?.tabs?.find(([k]) => k === tabOf(ui.view))?.[1];
-  $("content").innerHTML = `<div class="empty"><p>${ui.filter ? (tab ? tr("Nothing matches “{q}” in {tab}.", { q: esc(ui.filter), tab: tr(tab) }) : tr("Nothing matches “{q}”.", { q: esc(ui.filter) })) : tr("Nothing here.")}</p></div>`;
+  setHTML($("content"), `${before}<div class="empty"><p>${ui.filter ? (tab ? tr("Nothing matches “{q}” in {tab}.", { q: esc(ui.filter), tab: tr(tab) }) : tr("Nothing matches “{q}”.", { q: esc(ui.filter) })) : tr("Nothing here.")}</p></div>`);
 }
 /* i18n */ void [tr("Running"), tr("Stopped"), tr("Failed"), tr("In use"), tr("Unused"), tr("Untagged"), tr("Building"), tr("Completed"), tr("Canceled"), tr("Waiting"), tr("Done"), tr("Failing")];
 
@@ -5842,24 +5887,36 @@ function cmpTab(p) {
   else if (cmp.tab === "structure") {
     const draft = (cmpDirty() || p.fresh) && cmp.plan?.services;
     const svcs = draft ? cmp.plan.services.map((s) => ({ ...s, tech: p.services.find((x) => x.name === s.name)?.tech })) : p.services;
+    const vp0 = $("cmp-vp"), vTop = vp0?.scrollTop || 0, vLeft = vp0?.scrollLeft || 0;
     const draw = () => { morph(el, `${draft && !p.fresh ? `<p class="muted cmp-asedited">${tr("Showing the file as edited, not applied yet.")}</p>` : ""}${cmpMap(p, svcs, draft ? cmp.plan.steps : null)}`); cmpMapSize(); };
     draw();
     // Laid out for the box it really has: once more when its size is new.
     const vp = $("cmp-vp"), room = vp ? { w: vp.clientWidth, h: vp.clientHeight } : null, was = cmp.map.room;
     if (room && (!was || Math.abs(room.w - was.w) > 4 || Math.abs(room.h - was.h) > 4)) { cmp.map.room = room; draw(); }
     cmpFit();
+    const vpNow = $("cmp-vp");
+    if (vp0 && vpNow) { vpNow.scrollTop = vTop; vpNow.scrollLeft = vLeft; }
   } else if (cmp.tab === "services") {
     // The project's rows as the list draws them, without the project's own row: its containers, then its services with none.
     const f = cmp.sfilter, cs = sortBy(ui.containers.filter((c) => cmpOf(c) === p.name && (f === "all" || ctrState(c) === f)), "cmpsvcs", CONTAINER_SORT);
     const rows = [...cs.map((c) => containerRow(c, false, { view: "compose", remove: false, file: true })), ...(f === "all" ? cmpUnmade(p).map((s) => cmpSvcRow(p, s, false)) : [])];
-    morph(el, rows.length ? `<table data-view="cmpsvcs"><thead><tr>${heads(CTR_COLS(), "cmpsvcs")}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty"><p>${tr("No services")}</p></div>`);
+    const svcHtml = rows.length ? `<table data-view="cmpsvcs"><thead><tr>${heads(CTR_COLS(), "cmpsvcs")}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty"><p>${tr("No services")}</p></div>`;
+    if (svcHtml === el._svcHtml && el.firstElementChild) return;
+    morph(el, svcHtml);
+    el._svcHtml = svcHtml;
     spanRows(); fitColumns();
   } else if (cmp.tab === "logs") {
     if (!cmp.logs) { send("composelogs", { name: p.name }); cmp.logs = { loading: true }; }
     const lines = cmp.logs.lines || [], svcs = [...new Set(lines.map((l) => l.svc))];
-    morph(el, `<div class="logbar"><span class="spacer" style="flex:1"></span>${btn(tr("Refresh"), "data-cmplogs")}</div><div class="cmp-logs">${cmp.logs.loading ? `<p>${cmpSpin()}</p>` : cmp.logs.error ? `<p class="warn">${esc(cmp.logs.error)}</p>` : !lines.length ? `<p class="muted">${tr("No logs yet.")}</p>`
-      : lines.map((l) => `<div><span class="t">${esc(l.t.slice(11, 19))}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${esc(l.svc)}">${esc(l.svc)}</span>${esc(l.text)}</div>`).join("")}</div>`);
-    cmpFill(el.querySelector(".cmp-logs"));
+    const logHtml = `<div class="logbar"><span class="spacer" style="flex:1"></span>${btn(tr("Refresh"), "data-cmplogs")}</div><div class="cmp-logs">${cmp.logs.loading ? `<p>${cmpSpin()}</p>` : cmp.logs.error ? `<p class="warn">${esc(cmp.logs.error)}</p>` : !lines.length ? `<p class="muted">${tr("No logs yet.")}</p>`
+      : lines.map((l) => `<div><span class="t">${esc(l.t.slice(11, 19))}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${esc(l.svc)}">${esc(l.svc)}</span>${esc(l.text)}</div>`).join("")}</div>`;
+    if (logHtml === el._cmpLogHtml && el.querySelector(".cmp-logs")) return;
+    const prev = el.querySelector(".cmp-logs"), lTop = prev?.scrollTop || 0, lLeft = prev?.scrollLeft || 0;
+    morph(el, logHtml);
+    el._cmpLogHtml = logHtml;
+    const now = el.querySelector(".cmp-logs");
+    cmpFill(now);
+    if (prev && now) { now.scrollTop = lTop; now.scrollLeft = lLeft; }
   } else cmpFileTab(p, el);
 }
 
@@ -6778,8 +6835,8 @@ function renderImageDetail() {
   if (!i) { ui.imgd = null; return render(); }
   setHTML($("title"), `<span class="crumb"><button data-back>${tr("Images")}</button><span aria-hidden="true">›</span><span title="${esc(d.name)}">${refHtml(d.name)}</span></span>`);
   $("subtitle").textContent = "";
-  const users = usersOf(i);
-  $("content").innerHTML = `<div class="dhead">
+  const users = usersOf(i), c = $("content");
+  const html = `<div class="dhead">
       ${tile(i.icon)}
       <div class="who"><b title="${esc(d.name)}">${refHtml(d.name, true)}</b><span class="muted">${rlm()}<span class="mono sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))} · ${size(i.Size)} · ${tr("made {ago}", { ago: ago(i.Created) })}${users.length ? ` · <span title="${esc(users.map(cname).join(", "))}">${tr("used by {names}", { names: `${users.slice(0, 2).map((u) => esc(cname(u))).join(", ")}${users.length > 2 ? ` ${tr("+{n} more", { n: users.length - 2 })}` : ""}` })}</span>` : ""}</span></div>
       <span class="spacer"></span>
@@ -6790,6 +6847,18 @@ function renderImageDetail() {
       <button role="tab" data-imgtab="security" aria-selected="${d.tab === "security"}">${tr("Security")}</button>
     </div>
     ${d.tab === "security" ? scanView(i, { own: tr("this image") }) : layersView(d.layers, null, { own: tr("Added in this image"), base: tr("From its base image") })}`;
+  const imgdKey = `${d.name}|${d.tab || "layers"}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}|${ui.scans.get(i.Id)?.open ?? ""}`;
+  if (c.dataset.imgd === imgdKey && c.firstElementChild?.classList.contains("dhead")) {
+    if (html === c._imgdHtml || hasSelectionIn(c)) return;
+    const cTop = c.scrollTop, sct = c.querySelector(".sc-table"), sTop = sct?.scrollTop || 0, sLeft = sct?.scrollLeft || 0;
+    morph(c, html);
+    c.scrollTop = cTop;
+    const sctNow = c.querySelector(".sc-table");
+    if (sctNow) { sctNow.scrollTop = sTop; sctNow.scrollLeft = sLeft; }
+  } else {
+    c.innerHTML = html;
+  }
+  c.dataset.imgd = imgdKey; c._imgdHtml = html;
 }
 
 const VOL_SIZES_TTL = 30000;
@@ -6900,25 +6969,23 @@ const usbBanner = () => prefs.usbBetaClosed ? "" : `<div class="usb-beta" role="
   <button class="link" data-open-site="${FEEDBACK_URL}?title=${encodeURIComponent("USB: ")}">${tr("Tell us how it goes")}</button></span>
   <button class="x" data-usbbeta title="${tr("Close")}" aria-label="${tr("Close")}">×</button></div>`;
 function renderUsb() {
-  renderUsbBody();
-  const b = usbBanner();
-  if (b) $("content").insertAdjacentHTML("afterbegin", b);
+  renderUsbBody(usbBanner());
 }
-function renderUsbBody() {
+function renderUsbBody(b = "") {
   const u = ui.usb, c = $("content");
-  const art = (h, p, extra = "") => `<div class="empty"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH.usb}"/></svg><h3>${h}</h3><p>${p}</p>${extra}</div></div>`;
-  if (u.items === null) { c.innerHTML = art(tr("Looking for USB devices…"), ""); return; }
+  const art = (h, p, extra = "") => `${b}<div class="empty"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH.usb}"/></svg><h3>${h}</h3><p>${p}</p>${extra}</div></div>`;
+  if (u.items === null) { setHTML(c, art(tr("Looking for USB devices…"), "")); return; }
   if (u.missing) {
     const busy = u.busy.get("install");
-    c.innerHTML = art(tr("USB needs usbipd-win"), tr("Windows hands USB devices to WSL, where Kiri's containers run, through usbipd-win, Microsoft's recommended tool."),
-      `<button class="btn primary" data-usbgo="install"${busy ? " disabled" : ""}>${busy || tr("Install usbipd-win")}</button>`);
+    setHTML(c, art(tr("USB needs usbipd-win"), tr("Windows hands USB devices to WSL, where Kiri's containers run, through usbipd-win, Microsoft's recommended tool."),
+      `<button class="btn primary" data-usbgo="install"${busy ? " disabled" : ""}>${busy || tr("Install usbipd-win")}</button>`));
     return;
   }
-  if (u.error && !u.items.length) { c.innerHTML = art(tr("Couldn't read the USB devices"), esc(u.error)); return; }
-  if (!u.items.length) { c.innerHTML = art(tr("No USB devices"), tr("Plug one in: a serial adapter, a Zigbee stick, a microcontroller. It shows up here.")); return; }
+  if (u.error && !u.items.length) { setHTML(c, art(tr("Couldn't read the USB devices"), esc(u.error))); return; }
+  if (!u.items.length) { setHTML(c, art(tr("No USB devices"), tr("Plug one in: a serial adapter, a Zigbee stick, a microcontroller. It shows up here."))); return; }
   const q = ui.filter.toLowerCase();
   const items = u.items.filter((d) => !q || `${d.name} ${d.id} ${d.path}`.toLowerCase().includes(q));
-  if (!items.length) return noMatch();
+  if (!items.length) return noMatch(b);
   const act = (d) => {
     const busy = u.busy.get(d.key);
     if (busy) return `<button class="btn sm usb-busy" disabled aria-busy="true"><span class="spin" aria-hidden="true"></span>${busy}</button>`;
@@ -6937,8 +7004,7 @@ function renderUsbBody() {
     <td><span class="pill ${cls}">${esc(word)}</span></td>
     <td class="muted">${d.state === "kiri" && d.since ? ago(d.since) : "—"}</td>
     <td class="actions"><div class="acts-row">${act(d)}</div></td></tr>${open ? usbMore(d) : ""}`;
-  }), "usb");
-  if (u.note) c.insertAdjacentHTML("beforeend", `<p class="usb-note muted">${esc(u.note)}</p>`);
+  }), "usb", undefined, u.note ? `<p class="usb-note muted">${esc(u.note)}</p>` : "", b);
 }
 
 /* A device's details, under its row: what it is, where it is, since when, and how
@@ -6959,7 +7025,7 @@ function usbMore(d) {
     [tr("Location"), d.bus && d.dev ? tr("Bus {bus} · Device {dev}", { bus: esc(d.bus), dev: esc(d.dev) }) : d.busid ? mono(d.busid) : ""],
     [tr("Attached"), d.state === "kiri" && d.since ? ago(d.since) : ""],
   ].filter(([, v]) => v);
-  return `<tr class="usb-more" data-more="${esc(d.key)}"><td data-fill><div class="usb-more-in">
+  return `<tr class="usb-more" data-key="more:${esc(d.key)}" data-more="${esc(d.key)}"><td data-fill><div class="usb-more-in">
     ${warn ? `<p class="usb-warn"><svg class="i" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.warning}"/></svg><span>${warn}</span></p>` : ""}
     <div class="usb-cols"><dl class="usb-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><div class="usb-side">${usbUse(d, kind)}</div></div></div></td></tr>`;
 }
@@ -7025,26 +7091,75 @@ function pickBuild(b) {
 function renderBuilds() {
   const b = ui.bl, c = $("content");
   if (b.items === null) {
-    c.innerHTML = `<div class="empty"><div>${BL_ICON("hammer", "art")}<h3>${tr("Reading build history…")}</h3>${oomWait() || `<p>${tr("BuildKit starts if it's asleep.")}</p>`}</div></div>`;
+    setHTML(c, `<div class="empty"><div>${BL_ICON("hammer", "art")}<h3>${tr("Reading build history…")}</h3>${oomWait() || `<p>${tr("BuildKit starts if it's asleep.")}</p>`}</div></div>`);
     return;
   }
   if (!b.items.length) {
-    if (b.error) { c.innerHTML = `<div class="empty"><div>${BL_ICON("hammer", "art")}<h3>${tr("Couldn't read the build history")}</h3><p>${esc(b.error)}</p></div></div>`; return; }
+    if (b.error) { setHTML(c, `<div class="empty"><div>${BL_ICON("hammer", "art")}<h3>${tr("Couldn't read the build history")}</h3><p>${esc(b.error)}</p></div></div>`); return; }
     return renderEmpty("builds");
   }
   if (!kept("builds").length) return renderEmpty("builds");
   const items = listed("builds");
-  const scroll = c.querySelector(".bl-list")?.scrollTop || 0, dscroll = c.querySelector(".bl-detail")?.scrollTop || 0;
-  c.innerHTML = `<div class="bl">
-    <div class="bl-list" role="listbox" aria-label="${tr("Builds")}">${items.length ? items.map((x) => {
-      const k = blKind(x.status);
-      return `<button class="bl-item" role="option" data-bl="${esc(x.id)}" aria-selected="${b.sel?.id === x.id}">
-        <span class="bl-st ${k}" title="${tr(blWord[k])}">${k === "run" ? '<i class="spin"></i>' : BL_ICON(k === "ok" ? "checkcircle" : k === "fail" ? "xcircle" : "minus")}</span>
-        <span class="bl-txt"><b>${esc(x.name || x.id)}</b><small>${blDur(blSpan(x.started, x.completed))}${x.started ? ` · ${ago(Date.parse(x.started) / 1000)}` : ""}</small></span></button>`;
-    }).join("") : `<p class="bl-none">${tr("No build matches.")}</p>`}</div>
-    <div class="bl-detail">${buildDetail()}</div></div>`;
-  c.querySelector(".bl-list").scrollTop = scroll;
-  c.querySelector(".bl-detail").scrollTop = dscroll;
+  if (!c.firstElementChild?.classList.contains("bl")) {
+    c.innerHTML = `<div class="bl"><div class="bl-list" role="listbox" aria-label="${tr("Builds")}"></div><div class="bl-detail"></div></div>`;
+  }
+  const listEl = c.querySelector(".bl-list"), detailEl = c.querySelector(".bl-detail");
+  const listLabel = tr("Builds");
+  if (listEl.getAttribute("aria-label") !== listLabel) listEl.setAttribute("aria-label", listLabel);
+  const listHtml = items.length ? items.map((x) => {
+    const k = blKind(x.status);
+    return `<button class="bl-item" role="option" data-key="${esc(x.id)}" data-bl="${esc(x.id)}" aria-selected="${b.sel?.id === x.id}">
+      <span class="bl-st ${k}" title="${tr(blWord[k])}">${k === "run" ? '<i class="spin"></i>' : BL_ICON(k === "ok" ? "checkcircle" : k === "fail" ? "xcircle" : "minus")}</span>
+      <span class="bl-txt"><b>${esc(x.name || x.id)}</b><small>${blDur(blSpan(x.started, x.completed))}${x.started ? ` · ${ago(Date.parse(x.started) / 1000)}` : ""}</small></span></button>`;
+  }).join("") : `<p class="bl-none">${tr("No build matches.")}</p>`;
+  const selId = b.sel?.id || "", sameBuild = selId === detailEl._buildId;
+  if (listHtml !== listEl._html && !(sameBuild && hasSelectionIn(listEl))) {
+    const lTop = listEl.scrollTop, focusBl = document.activeElement?.closest?.(".bl-item")?.dataset.bl;
+    morph(listEl, listHtml);
+    listEl._html = listHtml;
+    listEl.scrollTop = lTop;
+    if (focusBl && document.activeElement === document.body) {
+      [...listEl.querySelectorAll(".bl-item")].find((el) => el.dataset.bl === focusBl)?.focus({ preventScroll: true });
+    }
+  }
+  const tab = ["layers", "security"].includes(b.tab) ? b.tab : "steps";
+  const stateKey = `${selId}|${tab}|${b.steps}|${b.internal ? 1 : 0}|${b.confirm || ""}|${b.plat || ""}|${[...b.open].join("\0")}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}`;
+  if (sameBuild && stateKey === detailEl._stateKey && hasSelectionIn(detailEl)) return;
+  const detailHtml = buildDetail();
+  if (sameBuild && detailHtml === detailEl._html && (detailEl.childElementCount > 0 || !detailHtml)) {
+    detailEl._stateKey = stateKey;
+    return;
+  }
+  const dTop = sameBuild ? detailEl.scrollTop : 0, dLeft = sameBuild ? detailEl.scrollLeft : 0;
+  const sct = sameBuild ? detailEl.querySelector(".sc-table") : null, sTop = sct?.scrollTop || 0, sLeft = sct?.scrollLeft || 0;
+  const logScrolls = new Map();
+  if (sameBuild) {
+    for (const pre of detailEl.querySelectorAll("pre.bl-log[data-logstep]")) {
+      logScrolls.set(pre.dataset.logstep, {
+        top: pre.scrollTop,
+        left: pre.scrollLeft,
+        atBottom: pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 8,
+        len: pre.textContent.length,
+      });
+    }
+  }
+  morph(detailEl, detailHtml);
+  detailEl.scrollTop = dTop;
+  detailEl.scrollLeft = dLeft;
+  const sctNow = detailEl.querySelector(".sc-table");
+  if (sctNow) { sctNow.scrollTop = sTop; sctNow.scrollLeft = sLeft; }
+  if (logScrolls.size) {
+    for (const pre of detailEl.querySelectorAll("pre.bl-log[data-logstep]")) {
+      const saved = logScrolls.get(pre.dataset.logstep);
+      if (!saved) continue;
+      const running = pre.closest(".bl-step")?.classList.contains("run");
+      pre.scrollTop = saved.atBottom && running && pre.textContent.length > saved.len ? pre.scrollHeight : saved.top;
+      pre.scrollLeft = saved.left;
+    }
+  }
+  detailEl._html = detailHtml;
+  detailEl._stateKey = stateKey;
+  detailEl._buildId = selId;
 }
 
 function buildDetail() {
@@ -7075,7 +7190,11 @@ function buildDetail() {
     <select data-blsteps aria-label="${tr("Which steps")}">${[["all", tr("All steps")], ["ran", tr("Ran")], ["cached", tr("Cached")], ["failed", tr("Failed")]].map(([v, l]) => `<option value="${v}"${b.steps === v ? " selected" : ""}>${l}</option>`).join("")}</select>
     <label class="bl-check"><input type="checkbox" data-blinternal${b.internal ? " checked" : ""}> ${tr("Internal steps")}</label>
     <button class="btn sm bl-all" data-blall>${BL_ICON(openAll ? "collapse" : "expand")}${openAll ? tr("Collapse all") : tr("Expand all")}</button></div>`;
+  const seenStep = new Map();
   const rows = steps.map((x) => {
+    const n = (seenStep.get(x.name) || 0) + 1;
+    seenStep.set(x.name, n);
+    const stepKey = `${x.name || ""}#${n}`;
     const ms = blSpan(x.started, x.completed), open = b.open.has(x.name), has = x.log || x.error;
     const st = x.error ? "fail" : x.cached ? "cached" : !x.started ? "skip" : !x.completed ? "run" : "ok";
     const ic = st === "run" ? '<i class="spin"></i>' : BL_ICON(st === "ok" ? "checkcircle" : st === "fail" ? "xcircle" : st === "cached" ? "lightning" : "minus");
@@ -7084,10 +7203,10 @@ function buildDetail() {
     const short = (t) => t.replace(/@sha256:([0-9a-f]{12})[0-9a-f]{52}/g, "@sha256:$1…");
     const right = st === "cached" ? `<span class="bl-time muted">${tr("cached")}</span>` : st === "skip" ? `<span class="bl-time muted">${tr("skipped")}</span>`
       : `<span class="bl-time"><span>${blDur(ms)}</span><span class="track"><i style="width:${Math.max(2, Math.round(((ms || 0) / max) * 100))}%"></i></span></span>`;
-    return `<div class="bl-step ${st}${open ? " open" : ""}">
+    return `<div class="bl-step ${st}${open ? " open" : ""}" data-key="${esc(stepKey)}" data-step="${esc(stepKey)}">
       <button class="bl-row" data-blstep="${esc(x.name)}"${has ? "" : " disabled"} aria-expanded="${open}"><span class="bl-st ${st}">${ic}</span>
         <span class="bl-name mono" title="${esc(x.name)}">${m ? `<span class="muted">${esc(m[1])}</span> ${esc(short(m[2]))}` : esc(short(x.name || ""))}</span>${right}</button>
-      ${open && has ? `<pre class="console bl-log">${esc(((x.log || "") + (x.error ? `\n${x.error}` : "")).trim())}</pre>` : ""}</div>`;
+      ${open && has ? `<pre class="console bl-log" data-logstep="${esc(stepKey)}">${esc(((x.log || "") + (x.error ? `\n${x.error}` : "")).trim())}</pre>` : ""}</div>`;
   }).join("");
   const tab = ["layers", "security"].includes(b.tab) ? b.tab : "steps";
   const tabs = `<div class="bl-tabs" role="tablist">
@@ -8569,7 +8688,7 @@ function diagPane() {
       <span class="first" title="${esc(c.location ? `${c.message}\n${c.location}` : c.message || "")}">${esc(c.message || tr("(no message)"))}</span>
       <span class="st">${c.sent ? `<span class="pill sent">${tr("Sent")}</span>${c.id ? `<span class="mono">${esc(c.id)}</span>${copyBtn(c.id, tr("report ID"))}` : ""}`
         : busy ? `<span class="pill">${tr("Sending…")}</span>` : `<span class="pill">${tr("Not sent")}</span>${btn(tr("Send"), `data-crashsend="${esc(c.name)}"`)}`}</span>
-    </div>${open ? `<pre class="dg-stack">${esc(c.text || "")}</pre>` : ""}`;
+    </div>${open ? `<pre class="dg-stack" data-crashstack="${esc(c.name)}">${esc(c.text || "")}</pre>` : ""}`;
   };
   const crashes = dg.crashes == null ? `<div class="none">${tr("Looking for crash reports…")}</div>` : dg.crashes.length ? dg.crashes.map(crash).join("") : `<div class="none">${tr("No crashes. Kiri keeps a report here if one of its parts ever stops unexpectedly.")}</div>`;
   return `<div class="pane diag"><h3>${tr("Diagnostics")}</h3>
@@ -9406,7 +9525,6 @@ function k8sOn(e) {
       const sig = JSON.stringify([e.state, e.ready, k8s.op, e.config, k8s.port, e.pods, e.services]);
       if (sig === k8s.sig || !k8sShown()) { k8s.sig = sig; break; }
       k8s.sig = sig;
-      if (d?.tab === "logs" && podOf(d) && K8S_VIEWS.has(ui.view)) { const pill = $("kpod-pill"); if (pill) pill.outerHTML = podPill(podOf(d), "kpod-pill"); break; }
       render();
       break;
     }
@@ -9459,7 +9577,6 @@ function renderK8s() {
   else if (ui.view === "pods" && k8s.detail) renderPod();
   else if (ui.view === "pods") renderPods();
   else if (k8s.svc) renderSvc(); else renderServices();
-  $("content").insertAdjacentHTML("afterbegin", k8sMem());
 }
 
 /* Kubernetes wants about 2 GB. When the VM can't give it that, or its memory
@@ -9500,8 +9617,8 @@ function k8sOff() {
     : stuck ? settings
     : busy ? `<div class="kstep" id="k8s-step">${esc(k8s.opLine || tr("Waiting for the API server…"))}</div><div class="stripe"></div>`
     : `<button class="btn primary" data-kstart>${tr("Start Kubernetes")}</button>${settings.replace('class="kstep"', 'class="kstep klink"')}`;
-  $("content").innerHTML = `<div class="empty"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH.pods}"/></svg>
-    <h3>${title}</h3>${body ? `<p>${body}</p>` : ""}${action}</div></div>`;
+  setHTML($("content"), `${k8sMem()}<div class="empty"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH.pods}"/></svg>
+    <h3>${title}</h3>${body ? `<p>${body}</p>` : ""}${action}</div></div>`);
 }
 
 /* Settings → Kubernetes: the cluster on or off, its network, and Delete. */
@@ -9606,9 +9723,10 @@ const POD_SORT = {
 function renderPods() {
   // How many, and how many run, are the tabs beside it.
   $("subtitle").textContent = [k8sContext(), k8sApi()].filter(Boolean).join(" · ");
-  if (!kept("pods").length) return renderEmpty("pods");
+  const mem = k8sMem();
+  if (!kept("pods").length) return renderEmpty("pods", mem);
   const items = sortBy(listed("pods"), "pods", POD_SORT);
-  if (!items.length) return noMatch();
+  if (!items.length) return noMatch(mem);
   const rows = [];
   for (const ns of [...new Set(items.map((p) => p.ns))].sort(nsOrder)) {
     const pods = items.filter((p) => p.ns === ns), key = `ns:${ns}`;
@@ -9620,7 +9738,7 @@ function renderPods() {
         <div><b>${esc(ns)}</b><div class="sub-name">${tr("Namespace · {up} of {all} running", { up, all: pods.length })}</div></div></div></td><td class="actions"></td></tr>`);
     if (open) rows.push(...pods.map(podRow));
   }
-  table([[tr("Name"), "", "name"], [tr("Status"), "col-state", "status"], [tr("Ready"), "", "ready"], [tr("Restarts"), "r", "restarts"], ...(shareOn() ? [[tr("Share"), "col-share"]] : []), [tr("Age"), "", "age"]], rows, "pods");
+  table([[tr("Name"), "", "name"], [tr("Status"), "col-state", "status"], [tr("Ready"), "", "ready"], [tr("Restarts"), "r", "restarts"], ...(shareOn() ? [[tr("Share"), "col-share"]] : []), [tr("Age"), "", "age"]], rows, "pods", undefined, "", mem);
 }
 
 function podRow(p) {
@@ -9695,35 +9813,74 @@ function addKLogs(parts) { appendLogParts(klogEl, "klog-count", k8s.detail, k8s.
 function klogCount() { updateLogCount(klogEl, "klog-count", k8s.detail); }
 function filterKLogs() { applyLogFilter(klogEl, "klog-count", k8s.detail); }
 
+function bindPodLogBar(d) {
+  $("klog-container")?.addEventListener("change", (ev) => { d.container = ev.target.value; podLogs(); });
+  $("klog-previous")?.addEventListener("change", (ev) => { d.previous = ev.target.checked; podLogs(); });
+  $("klog-filter").addEventListener("input", (ev) => { d.logFilter = ev.target.value; filterKLogs(); });
+  $("klog-level").addEventListener("change", (ev) => { d.logLevel = ev.target.value; filterKLogs(); });
+  $("klog-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) klogEl.scrollTop = klogEl.scrollHeight; });
+}
+
 function renderPod() {
   const d = k8s.detail, p = podOf(d);
   // Gone (deleted, or replaced by its deployment): back to the list.
   if (!p) { closePod(); return render(); }
   setHTML($("title"), `<span class="crumb"><button data-kback>Pods</button><span aria-hidden="true">›</span><span>${esc(p.name)}</span></span>`);
   const tabs = [["info", tr("Info")], ["logs", tr("Logs")]].map(([id, label]) => `<button data-ktab="${id}" aria-current="${d.tab === id}">${label}</button>`).join("");
-  $("content").innerHTML = `<div class="dhead">
+  const podKey = `${p.ns}/${p.name}`;
+  const heading = `${k8sMem()}<div class="dhead">
       ${tile(p.icon, "pods")}
       <div class="who"><b>${esc(p.name)}</b><span class="muted">${p.node ? tr("Pod in {ns} · on {node}", { ns: esc(p.ns), node: esc(p.node) }) : tr("Pod in {ns}", { ns: esc(p.ns) })}</span></div>
       ${podPill(p, "kpod-pill")}
     </div>
     <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">
-      ${btn(tr("Delete"), `data-kdel="${esc(`${p.ns}/${p.name}`)}"`, "danger")}
-    </span></div>
-    <div id="dbody"></div>`;
-  const body = $("dbody");
-  if (d.tab === "info") { body.innerHTML = podInfo(p); return; }
+      ${btn(tr("Delete"), `data-kdel="${esc(podKey)}"`, "danger")}
+    </span></div>`;
+  const content = $("content");
+  let body = $("dbody");
+  if (body?.parentNode === content && body.dataset.pod === podKey) {
+    if (heading !== body._head) { morphBefore(content, body, heading); body._head = heading; }
+  } else {
+    content.innerHTML = `${heading}<div id="dbody" data-pod="${esc(podKey)}"></div>`;
+    body = $("dbody");
+    body._head = heading;
+  }
+  if (d.tab !== "logs" && klogEl.parentNode === body) d._logTop = klogEl.scrollTop;
+  if (d.tab === "info") {
+    const infoHtml = podInfo(p);
+    if (body.dataset.tab === "info") {
+      if (infoHtml === body._infoHtml || hasSelectionIn(body)) return;
+      const cTop = content.scrollTop;
+      morph(body, infoHtml);
+      content.scrollTop = cTop;
+    } else {
+      body.dataset.tab = "info";
+      body.innerHTML = infoHtml;
+    }
+    body._infoHtml = infoHtml;
+    return;
+  }
   const picker = p.containers.length > 1 ? `<select id="klog-container" aria-label="${tr("Container")}">${p.containers.map((c) => `<option${c.name === d.container ? " selected" : ""}>${esc(c.name)}</option>`).join("")}</select>` : "";
   const restarted = p.containers.find((c) => c.name === d.container)?.restarts > 0;
   const prevToggle = restarted || d.previous ? `<label class="toggle" title="${tr("The run before the container's last restart")}"><input type="checkbox" id="klog-previous"${d.previous ? " checked" : ""}> ${tr("Previous run")}</label>` : "";
+  const barSig = `${p.containers.map((c) => c.name).join("\0")}|${d.container}|${restarted || d.previous ? 1 : 0}`;
+  const keepLogs = body.dataset.tab === "logs" && klogEl.parentNode === body;
+  if (keepLogs) {
+    if (barSig !== body._barSig && !$("klog-filter")?.matches(":focus")) {
+      body.firstElementChild.outerHTML = logToolbarHtml({ prefix: "klog", filter: d.logFilter, level: d.logLevel, follow: d.follow, left: picker, right: prevToggle, reloadAttr: "data-klogreload", clearAttr: "data-klogclear" });
+      bindPodLogBar(d);
+      body._barSig = barSig;
+    }
+    klogCount();
+    return;
+  }
+  body.dataset.tab = "logs"; body._infoHtml = ""; body._barSig = barSig;
   body.innerHTML = logToolbarHtml({ prefix: "klog", filter: d.logFilter, level: d.logLevel, follow: d.follow, left: picker, right: prevToggle, reloadAttr: "data-klogreload", clearAttr: "data-klogclear" });
   body.append(klogEl);
   klogCount();
-  $("klog-container")?.addEventListener("change", (ev) => { d.container = ev.target.value; podLogs(); });
-  $("klog-previous")?.addEventListener("change", (ev) => { d.previous = ev.target.checked; podLogs(); });
-  $("klog-filter").addEventListener("input", (ev) => { d.logFilter = ev.target.value; filterKLogs(); });
-  $("klog-level").addEventListener("change", (ev) => { d.logLevel = ev.target.value; filterKLogs(); });
-  $("klog-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) klogEl.scrollTop = klogEl.scrollHeight; });
+  bindPodLogBar(d);
   if (d.follow) klogEl.scrollTop = klogEl.scrollHeight;
+  else if (d._logTop) klogEl.scrollTop = d._logTop;
 }
 
 /* A container in a pod: its state in a word, as a pill, and since when. */
@@ -9779,13 +9936,14 @@ function svcPorts(s) {
 const SVC_SORT = { name: (s) => s.name, ns: (s) => s.ns, type: (s) => s.type, ip: (s) => s.clusterIP, age: (s) => Date.now() - Date.parse(s.created || 0) };
 function renderServices() {
   $("subtitle").textContent = [k8sContext(), k8sApi()].filter(Boolean).join(" · ");
-  if (!kept("services").length) return renderEmpty("services");
+  const mem = k8sMem();
+  if (!kept("services").length) return renderEmpty("services", mem);
   const items = sortBy(listed("services"), "services", SVC_SORT);
-  if (!items.length) return noMatch();
+  if (!items.length) return noMatch(mem);
   const rows = (ui.sort.services ? items : [...items].sort((a, b) => nsOrder(a.ns, b.ns) || a.name.localeCompare(b.name))).map((s) => {
-    const open = s.type === "LoadBalancer" && (s.ports || []).find(httpPort);
-    return `<tr class="row">
-      <td><div class="name" data-ksvc="${esc(`${s.ns}/${s.name}`)}">${tile(k8s.icon, "services")}<div title="${esc(s.name)}"><span>${esc(s.name)}</span>${kAddr("service", s)}</div></div></td>
+    const open = s.type === "LoadBalancer" && (s.ports || []).find(httpPort), key = esc(`${s.ns}/${s.name}`);
+    return `<tr class="row" data-key="${key}">
+      <td><div class="name" data-ksvc="${key}">${tile(k8s.icon, "services")}<div title="${esc(s.name)}"><span>${esc(s.name)}</span>${kAddr("service", s)}</div></div></td>
       <td class="muted">${esc(s.ns)}</td>
       <td><span class="tag">${esc(s.type)}</span></td>
       <td class="mono muted">${esc(s.clusterIP === "None" ? tr("None (headless)") : s.clusterIP || "—")}</td>
@@ -9794,7 +9952,7 @@ function renderServices() {
       <td class="muted" data-kage="${esc(s.created || "")}">${s.created ? since(Date.parse(s.created) / 1000) : ""}</td>
       <td class="actions"><div class="acts-row">${open ? ibtn("open", tr("Open {url}", { url: portUrl(open) }), `data-open="${portUrl(open)}"`) : ""}</div></td></tr>`;
   });
-  table([[tr("Name"), "", "name"], [tr("Namespace"), "", "ns"], [tr("Type"), "", "type"], [tr("Cluster IP"), "", "ip"], [tr("Ports")], ...(shareOn() ? [[tr("Share"), "col-share"]] : []), [tr("Age"), "", "age"]], rows, "services");
+  table([[tr("Name"), "", "name"], [tr("Namespace"), "", "ns"], [tr("Type"), "", "type"], [tr("Cluster IP"), "", "ip"], [tr("Ports")], ...(shareOn() ? [[tr("Share"), "col-share"]] : []), [tr("Age"), "", "age"]], rows, "services", undefined, "", mem);
 }
 
 /* --- Share for Kubernetes: a service, or a pod, gets the same Share cell as a
@@ -9985,17 +10143,26 @@ function renderSvc() {
     : it || [...sh.starting].some((k) => k.startsWith(kPre("service", s.ns, s.name))) ? `<span class="sh-ico busy lbl" role="status"><i class="sh-spin"></i><span>${shWaitWord(it)}</span></span>`
     : `<button class="sh-ico lbl" data-ksh="${esc(`service|${s.ns}|${s.name}`)}" title="${tr("Give {name} a public https link", { name: esc(s.name) })}">${g}<span>${tr("Share")}</span></button>`;
   const chip = it?.url ? `<button class="sh-chip" data-shopen="${it.id}" title="${tr("Open {url}", { url: esc(it.url) })}"><span class="sh-led"></span><span>${esc(it.url.replace(/^https:\/\//, ""))}</span></button>` : "";
-  $("content").innerHTML = `<div class="dhead">
+  const svcKey = `${s.ns}/${s.name}`;
+  const heading = `${k8sMem()}<div class="dhead">
       ${tile(k8s.icon, "services")}
       <div class="who"><b>${esc(s.name)}</b><span class="muted">${esc(s.ns)} · ${esc(s.type)}${s.clusterIP && s.clusterIP !== "None" ? ` · ${esc(s.clusterIP)}` : ""}</span></div>
       ${chip}
     </div>
-    <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">${share}${open ? ibtn("open", tr("Open {url}", { url: portUrl(open) }), `data-open="${portUrl(open)}"`) : ""}</span></div>
-    <div id="dbody"></div>`;
+    <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">${share}${open ? ibtn("open", tr("Open {url}", { url: portUrl(open) }), `data-open="${portUrl(open)}"`) : ""}</span></div>`;
+  const content = $("content");
+  let body = $("dbody");
+  if (body?.parentNode === content && body.dataset.svc === svcKey) {
+    if (heading !== body._head) { morphBefore(content, body, heading); body._head = heading; }
+  } else {
+    content.innerHTML = `${heading}<div id="dbody" data-svc="${esc(svcKey)}"></div>`;
+    body = $("dbody");
+    body._head = heading;
+  }
   const row = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : "");
   const sel = Object.entries(s.selector || {}).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ");
   const k = it && kParse(it.source);
-  $("dbody").innerHTML = d.tab === "pods"
+  const bodyHtml = d.tab === "pods"
     ? pods.length ? `<table class="ktable"><thead><tr><th>${tr("Name")}</th><th>${tr("Status")}</th><th>${tr("Ready")}</th><th class="r">${tr("Restarts")}</th></tr></thead><tbody>
         ${pods.map((p) => `<tr><td><button class="linkish" data-kpod="${esc(`${p.ns}/${p.name}`)}">${esc(p.name)}</button></td><td>${podPill(p)}</td><td class="num">${esc(p.ready)}</td><td class="r num">${p.restarts}</td></tr>`).join("")}</tbody></table>`
       : `<p class="muted">${sel ? tr("No pods match its selector.") : tr("It has no selector, so it picks no pods.")}</p>`
@@ -10008,6 +10175,16 @@ function renderSvc() {
       ${row(tr("Shared"), never && `<span class="muted">${esc(never)}</span>`)}
       ${row(tr("Age"), s.created ? `<span data-kage="${esc(s.created)}">${since(Date.parse(s.created) / 1000)}</span>` : "")}
     </dl>`;
+  if (body.dataset.tab === d.tab) {
+    if (bodyHtml === body._svcHtml || hasSelectionIn(body)) return;
+    const cTop = content.scrollTop;
+    morph(body, bodyHtml);
+    content.scrollTop = cTop;
+  } else {
+    body.dataset.tab = d.tab;
+    body.innerHTML = bodyHtml;
+  }
+  body._svcHtml = bodyHtml;
 }
 
 $("content").addEventListener("click", (ev) => {
@@ -10596,6 +10773,37 @@ function renderShare() {
    animations, repaint icons or flash a hover. Rows are matched by what they
    show (a share, a container, an image), so one coming, going or moving
    leaves the rest as they are. */
+function hasSelectionIn(el) {
+  if (!el || isTextField(document.activeElement)) return false;
+  const sel = window.getSelection?.();
+  return !!(sel && !sel.isCollapsed && (el.contains(sel.anchorNode) || el.contains(sel.focusNode)));
+}
+function morphBefore(parent, stop, html) {
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  const next = [...tmp.childNodes];
+  let cur = parent.firstChild, i = 0;
+  while (cur && cur !== stop && i < next.length) {
+    const after = cur.nextSibling;
+    morphNode(cur, next[i++]);
+    cur = after;
+  }
+  while (cur && cur !== stop) { const after = cur.nextSibling; cur.remove(); cur = after; }
+  while (i < next.length) parent.insertBefore(next[i++], stop);
+}
+function morphAfter(parent, first, html) {
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  const next = [...tmp.childNodes];
+  let cur = first ? first.nextSibling : parent.firstChild, i = 0;
+  while (cur && i < next.length) {
+    const after = cur.nextSibling;
+    morphNode(cur, next[i++]);
+    cur = after;
+  }
+  while (cur) { const after = cur.nextSibling; cur.remove(); cur = after; }
+  while (i < next.length) parent.append(next[i++]);
+}
 function morph(el, html) {
   const t = document.createElement(el.tagName);
   t.innerHTML = html;
@@ -10705,25 +10913,30 @@ function shPane() {
     pane.addEventListener("click", shClicks);
   }
   const st = it.paused ? "paused" : it.state === "live" ? "live" : it.state === "ended" ? "bad" : "wait";
-  $("sh-panewho").innerHTML = `<i class="sh-dotst ${st}"></i><b>${esc(it.source || "")}</b>
+  if (!hasSelectionIn($("sh-panewho"))) setHTML($("sh-panewho"), `<i class="sh-dotst ${st}"></i><b>${esc(it.source || "")}</b>
     ${it.url ? `<button class="sh-url" data-shopen="${it.id}" title="${tr("Open {name}", { name: esc(it.url) })}"><span>${esc(it.url.replace(/^https:\/\//, ""))}</span></button>${shCopyIc(it.url)}` : ""}
-    ${it.paused ? `<span class="muted">${tr("Paused")}</span>` : shTarget(it)}`;
+    ${it.paused ? `<span class="muted">${tr("Paused")}</span>` : shTarget(it)}`);
   // The same buttons as its row: icons, and the spinner while it connects.
   morph($("sh-paneacts"), shActs(it, st));
-  $("sh-health").innerHTML = shHealth(it);
+  if (!hasSelectionIn($("sh-health"))) setHTML($("sh-health"), shHealth(it));
   shPaneRows(it.id);
 }
 function shPaneRows(id) {
-  const it = sh.items.get(Number(id));
-  if (!it || !$("sh-rows")) return;
-  const all = it.recent || [], q = (sh.q || "").trim().toLowerCase(), st = sh.st || "";
+  const it = sh.items.get(Number(id)), rowsEl = $("sh-rows");
+  if (!it || !rowsEl) return;
+  const all = it.recent || [], q = (sh.q || "").trim().toLowerCase(), st = sh.st || "", fKey = `${q}|${st}`;
   const rows = all.filter((r) => (!st || String(r.status).startsWith(st)) && (!q || `${r.status} ${r.method} ${r.path}`.toLowerCase().includes(q)));
   const errs = all.filter((r) => r.status >= 400).length, avg = all.length ? Math.round(all.reduce((a, r) => a + r.ms, 0) / all.length) : 0;
-  $("sh-onestats").innerHTML = `<span>${tr("{size} served", { size: `<b>${size(it.out || 0)}</b>` })}</span><span>${tr("{ms} average", { ms: `<b>${avg} ms</b>` })}</span><span>${trn(errs, "{n} error", "{n} errors", { n: `<b>${errs}</b>` })}</span>`;
-  $("sh-count").textContent = q || st ? tr("{n} of {total}", { n: rows.length, total: all.length }) : trn(all.length, "{n} request", "{n} requests");
-  $("sh-rows").innerHTML = rows.length ? rows.slice(0, 500).map((r) => `<tr><td class="muted mono">${shClock(r.at)}</td><td class="mono ${shCode(r.status)}">${r.status || "—"}</td><td class="mono"><b>${esc(r.method)}</b></td>
+  setHTML($("sh-onestats"), `<span>${tr("{size} served", { size: `<b>${size(it.out || 0)}</b>` })}</span><span>${tr("{ms} average", { ms: `<b>${avg} ms</b>` })}</span><span>${trn(errs, "{n} error", "{n} errors", { n: `<b>${errs}</b>` })}</span>`);
+  setText($("sh-count"), q || st ? tr("{n} of {total}", { n: rows.length, total: all.length }) : trn(all.length, "{n} request", "{n} requests"));
+  if (fKey === rowsEl._fKey && hasSelectionIn(rowsEl)) return;
+  const rowsHtml = rows.length ? rows.slice(0, 500).map((r) => `<tr><td class="muted mono">${shClock(r.at)}</td><td class="mono ${shCode(r.status)}">${r.status || "—"}</td><td class="mono"><b>${esc(r.method)}</b></td>
       <td class="mono sh-path" title="${esc(r.path)}">${esc(r.path)}</td><td class="r num muted">${size(r.out)}</td><td class="r num">${r.ms} ms</td></tr>`).join("")
     : `<tr><td colspan="6" class="muted sh-noreq">${it.paused ? tr("Paused: nobody can open the link until you resume.") : all.length ? tr("No requests match.") : tr("Waiting for the first visitor…")}</td></tr>`;
+  const reqTable = rowsEl.closest(".sh-reqtable"), rTop = reqTable?.scrollTop || 0, rLeft = reqTable?.scrollLeft || 0;
+  setHTML(rowsEl, rowsHtml);
+  rowsEl._fKey = fKey;
+  if (reqTable) { reqTable.scrollTop = rTop; reqTable.scrollLeft = rLeft; }
 }
 
 /* Signing in, when Share is pressed without an account: GitHub's device code. */
