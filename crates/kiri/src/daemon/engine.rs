@@ -1672,14 +1672,49 @@ pub struct GuestUnpack {
     diff_ids: kiri_image::store::DiffIds,
 }
 
+/// Read and write deadline on a guest layer-unpack stream so a stalled
+/// guest or `virtio-vsock` queue cannot hold a worker forever.
+const UNPACK_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded backlog between the HTTP reader and the background `COPY_PORT`
+/// writer: TLS delivers 16 KiB records, so 512 slots hold a full 8 MiB byte
+/// budget before the tee aborts and leaves the layer for first use.
+const UNPACK_QUEUE_CHUNKS: usize = 512;
+const UNPACK_QUEUE_BYTES: usize = 8 << 20;
+
+fn set_unpack_timeouts(fd: std::os::fd::RawFd, timeout: Duration) -> io::Result<()> {
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as _,
+        tv_usec: timeout.subsec_micros() as _,
+    };
+    let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `tv` is valid for the call and `fd` is an owned socket descriptor.
+        if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&tv as *const libc::timeval).cast(), len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 impl kiri_image::registry::LayerTee for GuestUnpack {
     fn open(&self, layer: &kiri_image::Layer) -> Option<Box<dyn kiri_image::registry::LayerSink>> {
+        use std::os::fd::AsRawFd;
         let stream = self.vm.connect(kiri_proto::COPY_PORT).ok()?;
-        let mut f = std::fs::File::from(stream.fd.try_clone().ok()?);
-        let mut out = Vec::new();
-        kiri_proto::encode_copy::<&str>(&mut out, kiri_proto::copy_op::LAYER_UNPACK, "-", &format!("{}\n{}", layer.digest, layer.media_type), kiri_proto::copy_flags::CHUNKED, &[], &[]);
-        std::io::Write::write_all(&mut f, &out).ok()?;
-        Some(Box::new(UnpackSink { _stream: stream, f, digest: layer.digest.clone(), diff_ids: self.diff_ids.clone() }))
+        set_unpack_timeouts(stream.fd.as_raw_fd(), UNPACK_IO_TIMEOUT).ok()?;
+        let f = std::fs::File::from(stream.fd.try_clone().ok()?);
+        let mut header = Vec::new();
+        kiri_proto::encode_copy::<&str>(
+            &mut header,
+            kiri_proto::copy_op::LAYER_UNPACK,
+            "-",
+            &format!("{}\n{}", layer.digest, layer.media_type),
+            kiri_proto::copy_flags::CHUNKED,
+            &[],
+            &[],
+        );
+        UnpackSink::spawn(Some(stream), f, header, layer.digest.clone(), self.diff_ids.clone())
+            .ok()
+            .map(|s| Box::new(s) as Box<dyn kiri_image::registry::LayerSink>)
     }
 }
 
@@ -1696,20 +1731,104 @@ fn unpack_matches(line: &str, diff_id: &str, known: Option<&str>) -> bool {
 }
 
 /// One layer on its way to the guest's unpack, as `len: u32 LE | bytes`
-/// chunks. Dropped unfinished, the connection closes and the guest keeps
-/// nothing of it.
+/// chunks written on a background thread so `download_tee` never blocks on
+/// `vsock` I/O. If the bounded channel fills or the writer fails, the tee
+/// closes its socket and drops out while the HTTP download continues.
 struct UnpackSink {
-    _stream: kiri_vmm::VsockStream,
-    f: std::fs::File,
+    stream: Option<kiri_vmm::VsockStream>,
+    f: Option<std::fs::File>,
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    writer: Option<std::thread::JoinHandle<io::Result<()>>>,
+    aborted: bool,
     digest: String,
     diff_ids: kiri_image::store::DiffIds,
 }
 
+impl UnpackSink {
+    fn spawn(
+        stream: Option<kiri_vmm::VsockStream>,
+        f: std::fs::File,
+        header: Vec<u8>,
+        digest: String,
+        diff_ids: kiri_image::store::DiffIds,
+    ) -> io::Result<Self> {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        let mut writer_f = f.try_clone()?;
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(UNPACK_QUEUE_CHUNKS);
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_w = queued.clone();
+        let writer = std::thread::Builder::new()
+            .name("kiri-unpack".into())
+            .spawn(move || -> io::Result<()> {
+                if !header.is_empty() {
+                    writer_f.write_all(&header)?;
+                }
+                while let Ok(frame) = rx.recv() {
+                    let payload_len = frame.len().saturating_sub(4);
+                    let res = writer_f.write_all(&frame);
+                    queued_w.fetch_sub(payload_len, Ordering::AcqRel);
+                    res?;
+                }
+                Ok(())
+            })?;
+        Ok(Self {
+            stream,
+            f: Some(f),
+            tx: Some(tx),
+            queued,
+            writer: Some(writer),
+            aborted: false,
+            digest,
+            diff_ids,
+        })
+    }
+
+    fn abort(&mut self) {
+        use std::os::fd::AsRawFd;
+        self.aborted = true;
+        self.tx = None;
+        if let Some(f) = self.f.take() {
+            // SAFETY: `f` is an owned socket descriptor still open at this point.
+            unsafe { libc::shutdown(f.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        self.stream = None;
+    }
+}
+
+impl Drop for UnpackSink {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.abort();
+        }
+    }
+}
+
 impl std::io::Write for UnpackSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let n = buf.len().min(u32::MAX as usize);
-        self.f.write_all(&(n as u32).to_le_bytes())?;
-        self.f.write_all(&buf[..n])?;
+        if self.aborted {
+            return Ok(n);
+        }
+        let prev = self.queued.fetch_add(n, Ordering::AcqRel);
+        if prev.saturating_add(n) > UNPACK_QUEUE_BYTES {
+            self.queued.fetch_sub(n, Ordering::AcqRel);
+            self.abort();
+            return Ok(n);
+        }
+        let mut frame = Vec::with_capacity(4 + n);
+        frame.extend_from_slice(&(n as u32).to_le_bytes());
+        frame.extend_from_slice(&buf[..n]);
+        let sent = self.tx.as_ref().is_some_and(|tx| tx.try_send(frame).is_ok());
+        if !sent {
+            self.queued.fetch_sub(n, Ordering::AcqRel);
+            self.abort();
+        }
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -1720,24 +1839,34 @@ impl std::io::Write for UnpackSink {
 impl kiri_image::registry::LayerSink for UnpackSink {
     fn finish(mut self: Box<Self>, diff_id: &str) {
         use std::io::{BufRead, Write};
-        let result = (|| -> io::Result<()> {
-            self.f.write_all(&0u32.to_le_bytes())?;
-            let frame = super::api::guest_frame(&mut self.f)?;
+        if self.aborted {
+            crate::diag::warn!("a pulled layer was not unpacked on the way; it is sent at first use", layer = self.digest, error = "stream stalled");
+            return;
+        }
+        self.tx = None;
+        let writer_res = match self.writer.take() {
+            Some(h) => h.join().unwrap_or_else(|_| Err(io::Error::other("unpack writer panicked"))),
+            None => Ok(()),
+        };
+        let result = writer_res.and_then(|()| {
+            let f = self.f.as_mut().ok_or_else(|| io::Error::other("unpack stream closed"))?;
+            f.write_all(&0u32.to_le_bytes())?;
+            let frame = super::api::guest_frame(f)?;
             match kiri_proto::decode(&frame) {
                 Ok(kiri_proto::Msg::CopyDone) => {}
                 Ok(kiri_proto::Msg::Error(m)) => return Err(io::Error::other(m.to_owned())),
                 other => return Err(io::Error::other(format!("unexpected answer: {other:?}"))),
             }
             let mut line = String::new();
-            let mut r = io::BufReader::new(&self.f);
+            let mut r = io::BufReader::new(&*f);
             r.read_line(&mut line)?;
             drop(r);
             let line = line.trim_end();
             // The unpacked tar must be the one the config names.
             let known = self.diff_ids.get(&self.digest);
             let keep = unpack_matches(line, diff_id, known.as_deref());
-            self.f.write_all(if keep { b"y" } else { b"n" })?;
-            let frame = super::api::guest_frame(&mut self.f)?;
+            f.write_all(if keep { b"y" } else { b"n" })?;
+            let frame = super::api::guest_frame(f)?;
             let answer = kiri_proto::decode(&frame);
             if keep && line != "present" {
                 // Computed by the guest from the blob's bytes as they came.
@@ -1750,7 +1879,7 @@ impl kiri_image::registry::LayerSink for UnpackSink {
                 _ if !keep => Err(io::Error::other(format!("unpacks to {line}, the image's config says {diff_id}"))),
                 other => Err(io::Error::other(format!("unexpected answer: {other:?}"))),
             }
-        })();
+        });
         if let Err(e) = result {
             crate::diag::warn!("a pulled layer was not unpacked on the way; it is sent at first use", layer = self.digest, error = e);
         }
@@ -11849,6 +11978,13 @@ fn is_missing_unpacked_layer_error(msg: &str) -> bool {
 
 #[cfg(test)]
 mod unpack_answer_tests {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use kiri_image::registry::LayerSink;
+
     /// A layer the guest computed is kept only with the config's diff_id;
     /// one it reports `present` only when this store saw the blob unpack
     /// to that diff_id itself.
@@ -11860,5 +11996,107 @@ mod unpack_answer_tests {
         assert!(!super::unpack_matches("present", d, None), "unknown: not kept as a match");
         assert!(!super::unpack_matches("present", d, Some(other)), "seen to unpack to another");
         assert!(super::unpack_matches("present", d, Some(d)));
+    }
+
+    /// Writing 16 MiB into an `UnpackSink` whose peer never reads must never
+    /// block the caller: the bounded queue fills, aborts the tee cleanly, and
+    /// `finish` returns right away without hanging.
+    #[test]
+    fn stalled_unpack_sink_never_blocks_download_or_finish() {
+        let dir = std::env::temp_dir().join(format!("kiri-unpack-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let (host_sock, _stalled_peer) = UnixStream::pair().unwrap();
+        super::set_unpack_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
+        let f = std::fs::File::from(OwnedFd::from(host_sock));
+
+        let mut sink = super::UnpackSink::spawn(
+            None,
+            f,
+            b"header".to_vec(),
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+            store.diff_ids(),
+        )
+        .unwrap();
+
+        let chunk = vec![0xa5u8; 256 * 1024];
+        let t_write = Instant::now();
+        for _ in 0..64 {
+            sink.write_all(&chunk).unwrap();
+        }
+        let write_elapsed = t_write.elapsed();
+        assert!(
+            write_elapsed < Duration::from_millis(100),
+            "UnpackSink::write blocked for {write_elapsed:?}"
+        );
+        assert!(sink.aborted, "stalled stream must mark UnpackSink aborted");
+
+        let t_finish = Instant::now();
+        Box::new(sink).finish("sha256:2222222222222222222222222222222222222222222222222222222222222222");
+        let finish_elapsed = t_finish.elapsed();
+        assert!(
+            finish_elapsed < Duration::from_millis(100),
+            "UnpackSink::finish blocked for {finish_elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn healthy_unpack_sink_streams_chunks_and_records_diff_id() {
+        let dir = std::env::temp_dir().join(format!("kiri-unpack-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let (host_sock, mut guest_sock) = UnixStream::pair().unwrap();
+        super::set_unpack_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
+        let f = std::fs::File::from(OwnedFd::from(host_sock));
+
+        let digest = "sha256:966f707b259aa61fc53a7ec930c3a880e250cfd3be3b2eee35fbb827ab67336a";
+        let diff_id = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut bw = store.blob_writer(digest).unwrap();
+        bw.write_all(b"hello vsock world").unwrap();
+        let _pin = bw.finish_pinned().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut hdr = [0u8; 4];
+            guest_sock.read_exact(&mut hdr).unwrap();
+            assert_eq!(&hdr, b"HDR!");
+            let mut received = Vec::new();
+            loop {
+                let mut len_buf = [0u8; 4];
+                guest_sock.read_exact(&mut len_buf).unwrap();
+                let n = u32::from_le_bytes(len_buf) as usize;
+                if n == 0 {
+                    break;
+                }
+                let mut buf = vec![0u8; n];
+                guest_sock.read_exact(&mut buf).unwrap();
+                received.extend_from_slice(&buf);
+            }
+            let mut done = Vec::new();
+            kiri_proto::Msg::CopyDone.encode(&mut done);
+            guest_sock.write_all(&done).unwrap();
+            guest_sock.write_all(format!("{diff_id}\n").as_bytes()).unwrap();
+            let mut keep = [0u8; 1];
+            guest_sock.read_exact(&mut keep).unwrap();
+            assert_eq!(&keep, b"y");
+            guest_sock.write_all(&done).unwrap();
+            received
+        });
+
+        let mut sink = super::UnpackSink::spawn(
+            None,
+            f,
+            b"HDR!".to_vec(),
+            digest.into(),
+            store.diff_ids(),
+        )
+        .unwrap();
+        sink.write_all(b"hello ").unwrap();
+        sink.write_all(b"vsock world").unwrap();
+        assert!(!sink.aborted);
+        Box::new(sink).finish(diff_id);
+
+        assert_eq!(peer.join().unwrap(), b"hello vsock world");
+        assert_eq!(store.diff_ids().get(digest).as_deref(), Some(diff_id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

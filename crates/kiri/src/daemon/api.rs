@@ -1585,13 +1585,17 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     // With the native builder in use, layers unpack in the guest as they
     // arrive, when the VM is up. On a Linux host the guest is a process of
     // this machine, cheap to start, so a pull starts it; a Mac's VM is not
-    // booted for a pull.
+    // booted for a pull. Loopback registries skip the tee: reading from this
+    // machine is already local, and streaming bytes out of a guest registry
+    // over vsock only to stream them straight back in wastes the link; they
+    // unpack at first use instead.
     // Only for the native builder: with it switched off a pull starts
     // nothing and unpacks nothing, as before the builder.
-    if cfg!(target_os = "linux") && engine.store.native_checks() {
+    let loopback = is_loopback_registry(&reference.registry);
+    if !loopback && cfg!(target_os = "linux") && engine.store.native_checks() {
         let _ = engine.vm();
     }
-    let tee = engine.layer_tee();
+    let tee = (!loopback).then(|| engine.layer_tee()).flatten();
     let tee = tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
     let mut result = client.pull_tee(&engine.store, reference, &wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
@@ -1648,6 +1652,37 @@ fn local_network_hint(e: &kiri_image::registry::Error, registry: &str, proxied: 
     registry_addrs(registry).iter().any(|a| private_addr(*a)).then(|| {
         format!("{registry} is on the local network: {app} not allowed under Local Network in Privacy & Security (System Settings) usually causes this")
     })
+}
+
+/// Whether `registry` addresses loopback (`localhost`, `*.localhost`,
+/// `127.0.0.0/8`, `::1` or `[::1]:port`), checked without a DNS lookup.
+fn is_loopback_registry(registry: &str) -> bool {
+    let loopback_ip = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    };
+    if let Ok(ip) = registry.parse::<std::net::IpAddr>() {
+        return loopback_ip(ip);
+    }
+    if let Some(rest) = registry.strip_prefix('[') {
+        return rest
+            .split_once(']')
+            .filter(|(_, tail)| tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok()))
+            .and_then(|(h, _)| h.parse::<std::net::IpAddr>().ok())
+            .is_some_and(loopback_ip);
+    }
+    let host = match registry.split_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        Some(_) => return false,
+        None => registry,
+    };
+    let host = host.trim_end_matches('.');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return loopback_ip(ip);
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || (host.len() > ".localhost".len()
+            && host.as_bytes()[host.len() - ".localhost".len()..].eq_ignore_ascii_case(b".localhost"))
 }
 
 /// The registry host's addresses: `host`, `host:port`, an IP or `[v6]:port`.
@@ -7598,6 +7633,40 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn loopback_registry_detection() {
+        for loopback in [
+            "localhost",
+            "localhost:5000",
+            "LOCALHOST:5000",
+            "localhost.:5000",
+            "reg.localhost",
+            "reg.kiri.localhost:5000",
+            "127.0.0.1",
+            "127.0.0.1:15078",
+            "127.255.255.254:5000",
+            "::1",
+            "[::1]",
+            "[::1]:5000",
+            "[::ffff:127.0.0.1]:5000",
+        ] {
+            assert!(super::is_loopback_registry(loopback), "{loopback} should be loopback");
+        }
+        for remote in [
+            "ghcr.io",
+            "mirror.gcr.io",
+            "docker.io",
+            "192.168.1.50:5000",
+            "10.0.0.5:5000",
+            "[2001:db8::1]:5000",
+            ".localhost",
+            "notlocalhost.com:5000",
+            "[::1]:notaport",
+        ] {
+            assert!(!super::is_loopback_registry(remote), "{remote} should not be loopback");
+        }
     }
 }
 
