@@ -8674,7 +8674,7 @@ function dgWhen(iso, sentence) {
   const date = d.toLocaleDateString([], { day: "numeric", month: "short" });
   return sentence ? tr("on {date} at {time}", { date, time: hm }) : `${date} ${hm}`;
 }
-const dgTime = (iso) => { const d = dgDate(iso); return isNaN(d) ? iso : `${d.toLocaleTimeString([], { hour12: false })}.${String(d.getMilliseconds()).padStart(3, "0")}`; };
+const dgTime = (iso) => { const d = dgDate(iso); return Number.isNaN(d.getTime()) ? iso : `${d.toLocaleTimeString([], { hour12: false })}.${String(d.getMilliseconds()).padStart(3, "0")}`; };
 // The search, marked in a piece of a line.
 function dgMark(text) {
   if (!dg.find) return esc(text);
@@ -9277,7 +9277,7 @@ $("content").addEventListener("click", (ev) => {
   }
   else if ((el = t("[data-more]"))) openMenu(el, el.dataset.more);
   else if ((el = t("[data-gmore]"))) openMenu(el, null, el.dataset.gmore);
-  else if ((el = t("[data-smore]"))) closeMenu() || showMenu(el, [[tr("Open project"), `data-gopen="${esc(el.dataset.smore)}"`], [tr("Show in compose file"), `data-mfile="${esc(el.dataset.smore)}" data-svc="${esc(el.dataset.svc)}"`]]);
+  else if ((el = t("[data-smore]"))) { closeMenu(); showMenu(el, [[tr("Open project"), `data-gopen="${esc(el.dataset.smore)}"`], [tr("Show in compose file"), `data-mfile="${esc(el.dataset.smore)}" data-svc="${esc(el.dataset.svc)}"`]]); }
   else if ((el = t("[data-gopen]"))) cmpOpen(el.dataset.gopen);
   else if ((el = t("[data-g]"))) projectAsk(el.dataset.project, el.dataset.g);
   else if ((el = t("[data-group]"))) toggleGroup(el);
@@ -10302,7 +10302,7 @@ function setRail(on) {
   document.body.classList.toggle("rail", on);
   try { localStorage.setItem("kiri.rail", on ? "1" : ""); } catch {}
   const b = $("rail-toggle"), what = on ? tr("Show the sidebar") : tr("Fold the sidebar");
-  b.title = `${what} (${WIN ? "Ctrl+B" : "⌘B"})`; b.setAttribute("aria-label", what); b.setAttribute("aria-pressed", !on);
+  b.title = `${what} (${WIN ? "Ctrl+B" : "⌘B"})`; b.setAttribute("aria-label", what); b.setAttribute("aria-pressed", String(!on));
   document.querySelectorAll("nav button[data-view]").forEach((x) => (on ? (x.title = x.querySelector(".lbl")?.textContent || "") : x.removeAttribute("title")));
   document.querySelector(".vm").title = on ? `${tr(VM)}: ${$("vm-state").textContent}` : "";
 }
