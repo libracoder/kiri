@@ -198,10 +198,11 @@ pub(crate) fn parse_cpu_list(raw: &str) -> Vec<usize> {
     let mut cpus = Vec::new();
     for part in raw.trim().split(',').filter(|p| !p.is_empty()) {
         if let Some((a, b)) = part.split_once('-') {
-            if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
-                if start <= end && end - start < 4096 {
-                    cpus.extend(start..=end);
-                }
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>())
+                && start <= end
+                && end - start < 4096
+            {
+                cpus.extend(start..=end);
             }
         } else if let Ok(id) = part.trim().parse::<usize>() {
             cpus.push(id);
