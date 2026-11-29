@@ -1,0 +1,190 @@
+# Header: another VM on the same Mac (seen with Homey Self-Hosted Server's
+# app, bridged to en0) sends TCP with checksum offload. Traffic for the Mac
+# never reaches the wire, so the checksum is never finished: the field holds
+# only the pseudo-header sum. The Mac accepts it, and Virtualization.framework's
+# NAT passes it to this guest still wrong and not marked DATA_VALID, so Linux
+# dropped every reply and connections to that VM from containers timed out.
+# Verify each packet the device didn't mark as checked (TCP, UDP, ICMP,
+# ICMPv6 over IPv4 and IPv6), rewrite its checksum when wrong and mark it
+# checked: the one software pass the stack made anyway. DATA_VALID, GSO,
+# malformed headers, fragments, IPv6 extension headers and IPv4 UDP with
+# checksum 0 are left untouched. Runs before 0002's hook, which needs
+# ip_summed set.
+--- a/drivers/net/virtio_net.c
++++ b/drivers/net/virtio_net.c
+@@ -27,6 +27,13 @@
+ #include <net/netdev_queues.h>
+ #include <net/xdp_sock_drv.h>
+ #include <linux/tcp.h>
++#include <linux/udp.h>
++#include <linux/icmp.h>
++#include <linux/icmpv6.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <net/checksum.h>
++#include <net/ip6_checksum.h>
+ 
+ static int napi_weight = NAPI_POLL_WEIGHT;
+ module_param(napi_weight, int, 0444);
+@@ -2582,6 +2589,153 @@
+ 	skb_set_hash(skb, virtio_net_hash_value(hdr_hash), rss_hash_type);
+ }
+ 
++/* Kiri: another VM on the same Mac, bridged or shared, sends TCP and UDP
++ * with checksum offload; traffic for the Mac never reaches a NIC, so the
++ * checksum is never finished and the field holds only the pseudo-header sum
++ * (seen with Homey Self-Hosted Server's app). The Mac accepts it, so
++ * connections from the Mac work, and Virtualization.framework's NAT passes it
++ * on to this guest, adjusted for the address and port it rewrites but still
++ * wrong and not marked DATA_VALID. Linux then drops each one, so every
++ * connection to such a device from a container times out, while the Mac, and
++ * engines that proxy through the Mac, work.
++ *
++ * The guest's only link is the Mac, which has already received the frame
++ * (with its link-layer CRC) and accepted it, and nothing else in the guest
++ * can tell a broken offload from corruption once the NAT has rewritten the
++ * field. So accept what the Mac accepted: for a packet the device didn't
++ * mark as checked, verify its TCP, UDP or ICMP checksum, rewrite it if it is
++ * wrong, and mark the packet checked. That is the one software pass the
++ * stack made anyway; packets with DATA_VALID or GSO are not touched.
++ */
++static __sum16 virtnet_kiri_fold(struct sk_buff *skb, unsigned int off,
++				 unsigned int len, u8 proto, bool v6)
++{
++	__wsum sum = skb_checksum(skb, off, len, 0);
++
++	if (proto == IPPROTO_ICMP)
++		return csum_fold(sum);
++	if (v6)
++		return csum_ipv6_magic(&ipv6_hdr(skb)->saddr,
++				       &ipv6_hdr(skb)->daddr, len, proto, sum);
++	return csum_tcpudp_magic(ip_hdr(skb)->saddr, ip_hdr(skb)->daddr, len,
++				 proto, sum);
++}
++
++static void virtnet_kiri_fix_csum(struct sk_buff *skb)
++{
++	unsigned int off, len, min_l4, at;
++	bool v6, repair = false;
++	__sum16 *check, fixed;
++	u8 proto;
++
++	if (skb->ip_summed != CHECKSUM_NONE || skb_is_gso(skb))
++		return;
++
++	skb_reset_network_header(skb);
++	if (skb->protocol == htons(ETH_P_IP)) {
++		const struct iphdr *iph;
++		unsigned int tot_len;
++
++		if (!pskb_may_pull(skb, sizeof(struct iphdr)))
++			return;
++		iph = ip_hdr(skb);
++		off = iph->ihl * 4;
++		/* Leave malformed headers and fragments to the IP layer. */
++		if (iph->version != 4 || off < sizeof(struct iphdr) ||
++		    ip_is_fragment(iph))
++			return;
++		tot_len = ntohs(iph->tot_len);
++		if (tot_len < off || tot_len > skb->len)
++			return;
++		if (!pskb_may_pull(skb, off))
++			return;
++		iph = ip_hdr(skb);
++		if (ip_fast_csum(iph, iph->ihl))
++			return;
++		len = tot_len - off;	/* not the Ethernet padding */
++		proto = iph->protocol;
++		v6 = false;
++	} else if (skb->protocol == htons(ETH_P_IPV6)) {
++		const struct ipv6hdr *ip6h;
++
++		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
++			return;
++		ip6h = ipv6_hdr(skb);
++		off = sizeof(struct ipv6hdr);
++		len = ntohs(ip6h->payload_len);
++		/* Only an upper-layer header straight after the fixed one. */
++		if (ip6h->version != 6 || off + len > skb->len)
++			return;
++		proto = ip6h->nexthdr;
++		v6 = true;
++	} else {
++		return;
++	}
++
++	switch (proto) {
++	case IPPROTO_TCP:
++		min_l4 = sizeof(struct tcphdr);
++		at = off + offsetof(struct tcphdr, check);
++		break;
++	case IPPROTO_UDP:
++		min_l4 = sizeof(struct udphdr);
++		at = off + offsetof(struct udphdr, check);
++		break;
++	case IPPROTO_ICMP:
++		if (v6)
++			return;
++		min_l4 = sizeof(struct icmphdr);
++		at = off + offsetof(struct icmphdr, checksum);
++		break;
++	case IPPROTO_ICMPV6:
++		if (!v6)
++			return;
++		min_l4 = sizeof(struct icmp6hdr);
++		at = off + offsetof(struct icmp6hdr, icmp6_cksum);
++		break;
++	default:
++		return;
++	}
++
++	if (len < min_l4 || !pskb_may_pull(skb, off + min_l4))
++		return;
++
++	if (proto == IPPROTO_TCP) {
++		const struct tcphdr *th = (const struct tcphdr *)(skb->data + off);
++
++		if (th->doff < 5 || th->doff * 4 > len)
++			return;
++	} else if (proto == IPPROTO_UDP) {
++		const struct udphdr *uh = (const struct udphdr *)(skb->data + off);
++		unsigned int ulen = ntohs(uh->len);
++
++		if (ulen < sizeof(struct udphdr) || ulen > len)
++			return;
++		/* An IPv4 UDP checksum of 0 means "none". */
++		if (!v6 && !uh->check)
++			return;
++		if (!uh->check)
++			repair = true;
++		len = ulen;
++	}
++
++	if (repair || virtnet_kiri_fold(skb, off, len, proto, v6)) {
++		if (skb_ensure_writable(skb, at + sizeof(__sum16)))
++			return;
++		check = (__sum16 *)(skb->data + at);
++		*check = 0;
++		fixed = virtnet_kiri_fold(skb, off, len, proto, v6);
++		if (proto == IPPROTO_UDP && !fixed)
++			fixed = CSUM_MANGLED_0;
++		check = (__sum16 *)(skb->data + at);
++		*check = fixed;
++		net_dbg_ratelimited("%s: repaired checksum, proto %u\n",
++				    skb->dev->name, proto);
++	}
++	skb->ip_summed = CHECKSUM_UNNECESSARY;
++	skb->csum_level = 0;
++}
++
+ /* Kiri: Virtualization.framework's NAT hands the guest TCP packets of up to
+  * 64 KiB, coalesced from the Mac's segments, with DF clear and no segment
+  * size. Delivered locally that is fine; forwarded to a container (published
+@@ -2647,6 +2801,7 @@
+ 
+ 	skb_record_rx_queue(skb, vq2rxq(rq->vq));
+ 	skb->protocol = eth_type_trans(skb, dev);
++	virtnet_kiri_fix_csum(skb);
+ 	virtnet_kiri_big_tcp(dev, skb);
+ 	pr_debug("Receiving skb proto 0x%04x len %i type %i\n",
+ 		 ntohs(skb->protocol), skb->len, skb->pkt_type);

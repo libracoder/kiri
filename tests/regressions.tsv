@@ -410,3 +410,4 @@ tests/ui/typed-values.js	#1013	hub and sharing JSON renderers interpolated numer
 crates/kiri/src/usb/helper.rs	#1013	macOS USB helper staged signed binaries through $TMPDIR instead of a root-owned staging file verified before codesign
 crates/kiri-win/src/update.rs	#1013	Windows MSI updater staged in %TEMP% and lacked WinVerifyTrust Authenticode / Ed25519 signature verification before silent msiexec
 crates/kiri/src/diag/redact.rs	#994	kiri diag did not redact JSON secret values truncated before their closing quote at end of text
+guest/kernel/patches/0011-virtio-net-repair-unfinished-checksums.patch	#1029	macOS Virtualization.framework delivered replies from another bridged/shared VM on the same Mac with unfinished pseudo-header-only TX checksums and no DATA_VALID flag, causing the guest kernel to drop them on host and container paths

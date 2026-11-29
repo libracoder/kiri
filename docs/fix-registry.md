@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1029 Guest kernel: repair unfinished L4 checksums on unflagged virtio-net RX frames (unreleased)
+- Fixes: #1029 macOS: containers can't reach another VM on the same Mac: its TCP replies arrive with unfinished checksums and are dropped
+- Caused: none known
+- Caused by: -
+- Check: `guest/kernel/patches/0011-virtio-net-repair-unfinished-checksums.patch`
+
 ### #377, #411, #872 Import & Images: strip OrbStack `/mnt/mac` bind prefix on macOS and accept canonical digest-pinned `RepoTags` in `docker load` (unreleased)
 - Fixes: #411 (`translate_bind_source_for` stripped Docker Desktop's `/host_mnt/` prefix on macOS but omitted OrbStack's `/mnt/mac/` prefix, so OrbStack containers recording `/mnt/mac/Users/...` binds were rejected by `guest_share_path` on import), #377 / #872 (`load_docker` rejected `@sha256:` entries in `manifest.json` `RepoTags`, breaking `kiri import` of digest-pinned images and `docker save | docker load` round-trips of digest-pinned images)
 - Caused: none known
