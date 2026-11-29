@@ -1275,6 +1275,11 @@ type Stamp = Vec<(String, Option<(SystemTime, u64)>)>;
 fn compose_names(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<Var>> {
     type Names = HashMap<String, (Stamp, std::time::Instant, Option<Vec<Var>>)>;
     static NAMES: LazyLock<Mutex<Names>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    // No file to ask about (it is gone, or Kiri won't read it): Compose isn't
+    // run, since without `-f` it would read whatever file the folder it runs in has.
+    if p.files.is_empty() && draft.is_none() {
+        return None;
+    }
     let key = format!("{}\0{}\0{}\0{}\0{}", p.name, p.dir, p.env_files.join("\0"), p.files.join("\0"), draft.map(|d| file_hash(d.as_bytes())).unwrap_or_default());
     let t = |f: &Path| std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok();
     let mut st = stamp(p);
@@ -3656,11 +3661,51 @@ pub fn projects_event(cli: Cli, store: Store) -> String {
         .flatten()
         .filter_map(|c| Some((format!("{}/{}", c["Labels"][PROJECT].as_str()?, c["Labels"][SERVICE].as_str()?), c["ImageID"].as_str()?.to_owned())))
         .collect();
-    let mut slugs = Vec::new();
-    let list: Vec<Value> = all_projects(&containers, store).into_iter().map(|p| project_row(cli, store, p, &containers, &image_ids, &mut slugs)).collect();
+    let (list, mut slugs) = project_rows(cli, store, all_projects(&containers, store), &containers, &image_ids);
     slugs.sort();
     slugs.dedup();
     json!({"type": "composeprojects", "projects": list, "logos": logos(slugs)}).to_string()
+}
+
+/// How many projects' rows are read at once ([`project_rows`]).
+const ROWS_AT_ONCE: usize = 8;
+
+/// The list's rows ([`project_row`]) in the projects' order, with the logos
+/// they show. Each row waits on Compose for its own project, so they are
+/// read side by side ([`ROWS_AT_ONCE`] at a time): the list takes as long as
+/// its slowest project, not as long as all of them one after another.
+fn project_rows(cli: Cli, store: Store, projects: Vec<Project>, containers: &Value, image_ids: &HashMap<String, String>) -> (Vec<Value>, Vec<String>) {
+    let row = |p: &Project| {
+        let mut slugs = Vec::new();
+        (project_row(cli, store, p.clone(), containers, image_ids, &mut slugs), slugs)
+    };
+    /// A row and the logos it shows.
+    type Row = (Value, Vec<String>);
+    let done: Vec<Row> = if projects.len() < 2 {
+        projects.iter().map(row).collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done: Mutex<Vec<Option<Row>>> = Mutex::new(vec![None; projects.len()]);
+        // The real check's time limit is this thread's: each reader keeps it.
+        let secs = REAL_SECS.with(|s| s.get());
+        std::thread::scope(|scope| {
+            for _ in 0..projects.len().min(ROWS_AT_ONCE) {
+                scope.spawn(|| {
+                    REAL_SECS.with(|s| s.set(secs));
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(p) = projects.get(i) else { break };
+                        let r = row(p);
+                        done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
+                    }
+                });
+            }
+        });
+        done.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().flatten().collect()
+    };
+    let mut slugs = Vec::new();
+    let rows = done.into_iter().map(|(r, s)| { slugs.extend(s); r }).collect();
+    (rows, slugs)
 }
 
 /// One project's row of the list ([`projects_event`]): `containers` as
@@ -4788,13 +4833,12 @@ fn asked(ev: String, ask: &Value) -> String {
 }
 
 /// After the system's file dialog: `path` is what the person picked, if
-/// anything. Off the window's thread, since Compose reads the file.
+/// anything. Off the window's thread, since Compose reads the file. The
+/// page asks for the list itself once it hears the file is opened (it waits
+/// for the answer to that ask), so no second list is read here beside it.
 pub fn picked(path: Option<PathBuf>, cli: Cli, store: Store, emit: fn(String)) {
     let Some(path) = path else { return };
-    std::thread::spawn(move || {
-        emit(untoken_event(&open_file(cli, store, &path)));
-        emit(untoken_event(&projects_event(cli, store)));
-    });
+    std::thread::spawn(move || emit(untoken_event(&open_file(cli, store, &path))));
 }
 
 /// The whole flow on a running engine, by hand: `KIRI_SOCKET=<engine's
@@ -8771,6 +8815,116 @@ mod tests {
 
     /// One by-name test at a time: they count Compose's runs.
     static LOOSE_TEST: Mutex<()> = Mutex::new(());
+
+    /// A project whose file is gone (or one Kiri won't read) has nothing to
+    /// ask Compose about: its row costs no `config --variables` run. Without
+    /// `-f`, Compose would read whatever file the folder it runs in has.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_whose_file_is_gone_costs_no_variables_run() {
+        fn log() -> PathBuf {
+            std::env::temp_dir().join(format!("kiri-nofile-runs-{}", std::process::id()))
+        }
+        fn logged() -> io::Result<Command> {
+            let docker = client::docker_cli().expect("a docker CLI");
+            let script = format!("echo \"$*\" >> '{}'; exec '{}' \"$@\"", log().display(), std::path::Path::new(&docker).display());
+            let mut c = bare(Command::new("sh"));
+            c.args(["-c", &script, "sh"]);
+            Ok(c)
+        }
+        let _ = std::fs::remove_file(log());
+        let d = tdir("nofile");
+        let web = Member { service: "web".into(), image: "nginx:1.27".into(), ..Member::default() };
+        let p = Project { name: "nofile".into(), dir: d.to_string_lossy().into(), files: vec![d.join("gone.yaml").to_string_lossy().into()], members: vec![web], ..Project::default() };
+        for _ in 0..2 {
+            let r = row(logged, &p);
+            assert!(r["readable"] == false && r["services"][0]["name"] == "web", "{r}");
+        }
+        let runs = std::fs::read_to_string(log()).unwrap_or_default();
+        let _ = std::fs::remove_file(log());
+        // The folder's own values are still read (once), to hide them.
+        assert!(runs.contains("config --environment") && !runs.contains("--variables"), "{runs}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The list reads its projects side by side: each project's Compose run
+    /// here waits until another project's is going too, which never happens
+    /// when the rows are read one after another.
+    #[cfg(unix)]
+    #[test]
+    fn the_list_reads_its_projects_side_by_side() {
+        fn dir() -> PathBuf {
+            std::env::temp_dir().join(format!("kiri-compose-meet-{}", std::process::id()))
+        }
+        fn meets() -> io::Result<Command> {
+            let docker = client::docker_cli().expect("a docker CLI");
+            let (d, docker) = (dir(), std::path::Path::new(&docker).display().to_string());
+            let script = format!(
+                "case \"$*\" in *'config --variables'*) ;; *) exec '{docker}' \"$@\";; esac\n\
+                 : > '{d}/in.'$$\ni=0\n\
+                 while [ \"$(ls '{d}' | grep -c '^in\\.')\" -lt 2 ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 [ \"$(ls '{d}' | grep -c '^in\\.')\" -ge 2 ] && echo met >> '{d}/met'\n\
+                 '{docker}' \"$@\"; rc=$?; sleep 0.3; rm -f '{d}/in.'$$; exit $rc",
+                d = d.display()
+            );
+            let mut c = bare(Command::new("sh"));
+            c.args(["-c", &script, "sh"]);
+            Ok(c)
+        }
+        let _ = std::fs::remove_dir_all(dir());
+        std::fs::create_dir_all(dir()).unwrap();
+        let ps: Vec<Project> = ["meet-a", "meet-b"]
+            .iter()
+            .map(|n| {
+                let d = tdir(n);
+                std::fs::write(d.join("compose.yaml"), "services:\n  web:\n    image: nginx:1.27\n").unwrap();
+                Project { name: (*n).into(), dir: d.to_string_lossy().into(), files: vec![d.join("compose.yaml").to_string_lossy().into()], ..Project::default() }
+            })
+            .collect();
+        let (rows, slugs) = project_rows(meets, tstore, ps.clone(), &json!([]), &HashMap::new());
+        // In the projects' order, each read as it is alone.
+        assert_eq!(rows.iter().map(|r| r["name"].as_str().unwrap_or_default()).collect::<Vec<_>>(), ["meet-a", "meet-b"]);
+        assert!(rows.iter().all(|r| r["readable"] == true && r["services"][0]["name"] == "web"), "{rows:?}");
+        assert_eq!(slugs, ["nginx", "nginx"]);
+        let met = std::fs::read_to_string(dir().join("met")).unwrap_or_default();
+        assert_eq!(met.lines().count(), 2, "both projects' runs were going at once");
+        for p in &ps {
+            let _ = std::fs::remove_dir_all(&p.dir);
+        }
+        let _ = std::fs::remove_dir_all(dir());
+    }
+
+    /// A picked file answers with the project alone: the page asks for the
+    /// list itself (and waits for that answer), so no second list is read
+    /// beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_picked_file_answers_once_and_leaves_the_list_to_the_page() {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn said(ev: String) {
+            SAID.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        }
+        fn store() -> Option<PathBuf> {
+            Some(std::env::temp_dir().join(format!("kiri-compose-picked-{}", std::process::id())).join("compose.json"))
+        }
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+        let d = tdir("picked-once");
+        std::fs::write(d.join("compose.yaml"), "name: pickedonce\nservices:\n  web:\n    image: nginx:1.27\n").unwrap();
+        picked(Some(d.join("compose.yaml")), dcli, store, said);
+        let wait = std::time::Instant::now();
+        while SAID.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && wait.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Time for a second answer, if one were coming.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let got = SAID.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(got.len(), 1, "{got:?}");
+        let ev: Value = serde_json::from_str(&got[0]).unwrap();
+        assert!(ev["type"] == "composeopened" && ev["name"] == "pickedonce" && ev["error"].is_null(), "{ev}");
+        assert_eq!(opened(store).len(), 1);
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn twenty_by_name_projects_cost_no_compose_run_on_an_unchanged_poll() {
