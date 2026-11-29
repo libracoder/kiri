@@ -7503,7 +7503,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && ui
 // While the view is open: every 15 s, or every 2 s during a build.
 setInterval(() => {
   if (ui.view !== "builds" || document.hidden || ui.vm === "stopped") return;
-  const busy = ui.bl.items?.some((x) => x.status === "Running");
+  const busy = ui.bl.items?.some((x) => blKind(x.status) === "run");
   if (busy || (Date.now() / 1000 | 0) % 15 < 2) send("builds");
 }, 2000);
 
@@ -9086,7 +9086,7 @@ window.kiri = {
         const sel = b.sel && b.items.find((x) => x.id === b.sel.id);
         if (!sel && b.items.length) pickBuild(b.items[0]);
         // One ask at a time for a running build: each reads its log for a moment (#923).
-        else if (sel && (sel.status !== b.sel.status || (sel.status === "Running" && b.asking !== sel.id))) { b.sel = sel; b.asking = sel.id; send("build", { name: sel.builder, id: sel.id }); }
+        else if (sel && (sel.status !== b.sel.status || (blKind(sel.status) === "run" && b.asking !== sel.id))) { b.sel = sel; b.asking = sel.id; send("build", { name: sel.builder, id: sel.id }); }
         if (ui.view === "builds") render(); else if ($("n-builds")) $("n-builds").textContent = b.items.length;
         break;
       }

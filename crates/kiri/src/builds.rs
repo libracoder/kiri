@@ -204,6 +204,10 @@ fn valid_build_ref(builder: &str, id: &str) -> bool {
     !builder.is_empty() && !builder.starts_with('-') && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+fn is_running_status(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.eq_ignore_ascii_case("running"))
+}
+
 /// One build: the record, its steps in the order they ran (each with its
 /// start, end, cached, error and output) and its warnings.
 pub fn detail(builder: &str, id: &str) -> io::Result<Value> {
@@ -215,10 +219,20 @@ pub fn detail(builder: &str, id: &str) -> io::Result<Value> {
     // The raw progress stream goes to stderr. A running build's is what it
     // has printed so far: the window asks again for the rest.
     let logs_args = ["history", "logs", "--builder", builder, "--progress", "rawjson", id];
-    let raw = if info["Status"] == "Running" {
-        buildx_stderr_for(&logs_args, std::time::Duration::from_secs(2)).unwrap_or_default()
+    detail_from(
+        builder,
+        id,
+        &info,
+        || buildx_stderr_for(&logs_args, std::time::Duration::from_secs(2)).unwrap_or_default(),
+        || buildx(&logs_args).map(|(_, e)| e).unwrap_or_default(),
+    )
+}
+
+fn detail_from(builder: &str, id: &str, info: &Value, running_logs: impl FnOnce() -> String, completed_logs: impl FnOnce() -> String) -> io::Result<Value> {
+    let raw = if is_running_status(info["Status"].as_str()) {
+        running_logs()
     } else {
-        buildx(&logs_args).map(|(_, e)| e).unwrap_or_default()
+        completed_logs()
     };
 
     let mut order: Vec<String> = Vec::new();
@@ -558,7 +572,7 @@ fn ensure_context(docker: impl AsRef<std::ffi::OsStr>) -> io::Result<()> {
 /// What failed, with the tool's own last error line when it gave one.
 fn failure(what: &str, stderr: &[u8]) -> String {
     let err = String::from_utf8_lossy(stderr);
-    match err.lines().map(str::trim).filter(|l| !l.is_empty()).last() {
+    match err.lines().map(str::trim).rfind(|l| !l.is_empty()) {
         Some(line) => format!("{what}: {}", line.trim_start_matches("ERROR: ")),
         None => what.to_owned(),
     }
@@ -733,6 +747,57 @@ mod tests {
         assert_eq!(queried, vec!["kiri-build", "default", "kiri", "compose-url"]);
         let summary: Vec<(&str, &str)> = got.iter().map(|v| (v["id"].as_str().unwrap(), v["builder"].as_str().unwrap())).collect();
         assert_eq!(summary, vec![("b3", "kiri-build"), ("b2", "default"), ("b1", "kiri-build")]);
+    }
+
+    /// `buildx history inspect --format json` reports `"Status": "running"` in
+    /// lowercase while `history ls` capitalizes `"Running"`: both must take the
+    /// bounded reader rather than waiting for the build to finish.
+    #[test]
+    fn running_build_detail_uses_bounded_reader_case_insensitively() {
+        let raw_event = json!({
+            "vertexes": [{
+                "digest": "sha256:step1",
+                "name": "[1/3] RUN echo step-1",
+                "started": "2026-11-29T00:00:01Z",
+                "completed": "2026-11-29T00:00:02Z",
+                "cached": false
+            }],
+            "logs": [{
+                "vertex": "sha256:step1",
+                "data": "c3RlcC0xCg=="
+            }]
+        })
+        .to_string();
+
+        for status in ["running", "Running", "RUNNING"] {
+            let info = json!({
+                "Name": "worker",
+                "Status": status,
+                "StartedAt": "2026-11-29T00:00:00Z",
+                "CompletedAt": null,
+                "NumTotalSteps": 3,
+                "NumCompletedSteps": 1,
+                "NumCachedSteps": 0,
+            });
+            let d = detail_from("kiri-build", "b1", &info, || raw_event.clone(), || panic!("unbounded reader called for {status}")).unwrap();
+            assert_eq!(d["status"], status);
+            assert_eq!(d["steps"].as_array().unwrap().len(), 1);
+            assert_eq!(d["steps"][0]["name"], "[1/3] RUN echo step-1");
+            assert_eq!(d["steps"][0]["log"], "step-1\n");
+        }
+
+        let done_info = json!({
+            "Name": "worker",
+            "Status": "completed",
+            "StartedAt": "2026-11-29T00:00:00Z",
+            "CompletedAt": "2026-11-29T00:00:05Z",
+            "NumTotalSteps": 3,
+            "NumCompletedSteps": 3,
+            "NumCachedSteps": 0,
+        });
+        let d = detail_from("kiri-build", "b1", &done_info, || panic!("bounded reader called for completed"), || raw_event).unwrap();
+        assert_eq!(d["status"], "completed");
+        assert_eq!(d["steps"].as_array().unwrap().len(), 1);
     }
 }
 
