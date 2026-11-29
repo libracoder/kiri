@@ -45,6 +45,7 @@ if ($Update) {
     Say "waiting for kiri-win $WaitFor"
     while ($WaitFor -and (Get-Process -Id $WaitFor -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
     if (-not (Test-Path -LiteralPath $Msi -PathType Leaf)) { throw "staged MSI not found: $Msi" }
+    if ((Get-Item -LiteralPath $Msi -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "refusing silent install: staged MSI is a reparse point" }
     $actualHash = (Get-FileHash -LiteralPath $Msi -Algorithm SHA256).Hash
     if ($actualHash -notlike $Sha256 -or $actualHash.ToLowerInvariant() -ne $Sha256.ToLowerInvariant()) {
       throw "refusing silent install: SHA-256 mismatch for $Msi (expected $Sha256, got $actualHash)"

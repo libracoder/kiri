@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,14 @@ const MEMORY_DEADBAND: u64 = 64 << 20;
 /// Hold working-set peak this long after any grow, pressure event, or new peak
 /// before decaying it gently.
 const SHRINK_COOLDOWN: Duration = Duration::from_secs(60);
+/// Upper bound for adaptive sawtooth backoff when active containers repeatedly
+/// grow back shortly after shrinking.
+const SHRINK_COOLDOWN_MAX: Duration = Duration::from_secs(600);
+/// A grow or pressure event within this window after a shrink counts as a
+/// balloon sawtooth reversal.
+const CHURN_WINDOW: Duration = Duration::from_secs(300);
+/// Maximum exponential backoff exponent (`60s * 2^4`, clamped to `SHRINK_COOLDOWN_MAX`).
+const CHURN_MAX_LEVEL: u32 = 4;
 const WS_PEAK_DECAY_INTERVAL: Duration = Duration::from_secs(5);
 const WS_PEAK_DECAY_STEP: u64 = 64 << 20;
 
@@ -175,8 +183,19 @@ struct BalloonState {
     last_target: Option<u64>,
     pending: Option<PendingFallback>,
     ws_peak: u64,
+    hold_started: Option<std::time::Instant>,
     hold_until: Option<std::time::Instant>,
     last_decay: Option<std::time::Instant>,
+    /// Most recent shrink timestamp, used to detect shrink->grow sawtooth churn.
+    last_shrink: Option<std::time::Instant>,
+    /// Most recent qualifying shrink->grow reversal (or calm step-down anchor).
+    /// Aged independently of `hold_until` so sustained periodic churn escalates
+    /// and non-churn grows cannot pin backoff at the cap indefinitely.
+    last_reversal: Option<std::time::Instant>,
+    /// Number of consecutive shrink->grow reversals within `CHURN_WINDOW`.
+    /// Level 0 (`reversals <= 1`) preserves the base 60 s cooldown; sustained
+    /// sawtooth (`reversals >= 2`) backs off exponentially up to `SHRINK_COOLDOWN_MAX`.
+    churn_reversals: u32,
 }
 
 impl BalloonState {
@@ -184,8 +203,71 @@ impl BalloonState {
         self.last_target = None;
         self.pending = None;
         self.ws_peak = 0;
+        self.hold_started = None;
         self.hold_until = None;
         self.last_decay = None;
+        self.last_shrink = None;
+        self.last_reversal = None;
+        self.churn_reversals = 0;
+    }
+
+    fn churn_level(&self) -> u32 {
+        self.churn_reversals.saturating_sub(1).min(CHURN_MAX_LEVEL)
+    }
+
+    fn effective_cooldown(&self) -> Duration {
+        let shift = self.churn_level();
+        SHRINK_COOLDOWN
+            .checked_mul(1u32 << shift)
+            .unwrap_or(SHRINK_COOLDOWN_MAX)
+            .min(SHRINK_COOLDOWN_MAX)
+    }
+
+    fn effective_decay_interval(&self) -> Duration {
+        let shift = self.churn_level();
+        WS_PEAK_DECAY_INTERVAL
+            .checked_mul(1u32 << shift)
+            .unwrap_or(SHRINK_COOLDOWN_MAX)
+    }
+
+    fn arm_hold(&mut self, now: std::time::Instant) {
+        self.hold_started = Some(now);
+        self.hold_until = Some(now + self.effective_cooldown());
+        self.last_decay = None;
+    }
+
+    fn age_churn(&mut self, now: std::time::Instant) {
+        // Keep the current reversal count while the latest shrink's reversal
+        // detection window is still open so a qualifying regrow escalates cleanly.
+        if self.last_shrink.is_some_and(|t| now.saturating_duration_since(t) <= CHURN_WINDOW) {
+            return;
+        }
+        while self.churn_reversals > 0 {
+            let Some(anchor) = self.last_reversal else {
+                self.churn_reversals = 0;
+                break;
+            };
+            // A qualifying reversal needs the current hold + at least one decay
+            // step to shrink, plus up to `CHURN_WINDOW` for the next regrow.
+            let step = self
+                .effective_cooldown()
+                .saturating_add(self.effective_decay_interval())
+                .saturating_add(CHURN_WINDOW);
+            if now.saturating_duration_since(anchor) < step {
+                break;
+            }
+            self.churn_reversals -= 1;
+            self.last_reversal = if self.churn_reversals > 0 { Some(anchor + step) } else { None };
+        }
+    }
+
+    fn note_grow(&mut self, active_containers: usize, now: std::time::Instant) {
+        if active_containers > 0 && self.last_shrink.is_some_and(|t| now.saturating_duration_since(t) <= CHURN_WINDOW) {
+            self.churn_reversals = self.churn_reversals.saturating_add(1).min(CHURN_MAX_LEVEL + 1);
+            self.last_reversal = Some(now);
+            // Consume this shrink so simultaneous pressure + target growth only count once.
+            self.last_shrink = None;
+        }
     }
 
     fn next_target_at(
@@ -244,28 +326,45 @@ impl BalloonState {
         let u_live = live_memory_need(used, mem_total, mem_available, balloon, ceiling).min(ceiling);
         let u_commit = committed_memory_need(used, mem_total, committed_as, ceiling);
 
-        // Hold working-set peak for `SHRINK_COOLDOWN` after any grow, pressure
-        // event, or new peak, then decay gently (at most 64 MiB per 5 s).
-        // During legacy fallback deflation lag (`PendingFallback::Grow`),
-        // `used` is temporarily inflated by `ceiling - target`, so don't raise
-        // `ws_peak` from that lag reading.
+        // Reset sawtooth backoff once all containers have stopped and clamp any
+        // outstanding hold deadline to the base 60 s cooldown so an idle VM
+        // returns memory to macOS promptly.
+        if policy.active_containers == 0 {
+            self.churn_reversals = 0;
+            self.last_shrink = None;
+            self.last_reversal = None;
+            if let (Some(started), Some(until)) = (self.hold_started, self.hold_until) {
+                let base_until = started + SHRINK_COOLDOWN;
+                if until > base_until {
+                    self.hold_until = Some(base_until);
+                }
+            }
+        } else {
+            self.age_churn(now);
+        }
+
+        // Hold working-set peak for `effective_cooldown()` after any grow,
+        // pressure event, or new peak, then decay gently (at most 64 MiB per
+        // `effective_decay_interval()`). During legacy fallback deflation lag
+        // (`PendingFallback::Grow`), `used` is temporarily inflated by
+        // `ceiling - target`, so don't raise `ws_peak` from that lag reading.
         let legacy_grow_lag = legacy_fallback && matches!(self.pending, Some(PendingFallback::Grow { .. }));
         if external_grow || pressure {
+            self.note_grow(policy.active_containers, now);
             self.ws_peak = self.ws_peak.max(target.min(ceiling).saturating_sub(headroom));
-            self.hold_until = Some(now + SHRINK_COOLDOWN);
-            self.last_decay = None;
+            self.arm_hold(now);
         }
         if !legacy_grow_lag && u_live > self.ws_peak {
             self.ws_peak = u_live;
-            self.hold_until = Some(now + SHRINK_COOLDOWN);
-            self.last_decay = None;
+            self.arm_hold(now);
         }
+        let decay_interval = self.effective_decay_interval();
         if !legacy_grow_lag && self.ws_peak > u_live {
             if let Some(hold_until) = self.hold_until {
                 if now >= hold_until {
                     let decay_from = self.last_decay.map_or(hold_until, |t| t.max(hold_until));
                     let elapsed = now.saturating_duration_since(decay_from);
-                    let steps = (elapsed.as_nanos() / WS_PEAK_DECAY_INTERVAL.as_nanos()) as u64;
+                    let steps = (elapsed.as_nanos() / decay_interval.as_nanos()) as u64;
                     if steps > 0 {
                         let drop = steps.saturating_mul(WS_PEAK_DECAY_STEP);
                         if self.ws_peak.saturating_sub(drop) <= u_live {
@@ -275,7 +374,7 @@ impl BalloonState {
                             self.ws_peak -= drop;
                             let next_anchor = u32::try_from(steps)
                                 .ok()
-                                .and_then(|s| WS_PEAK_DECAY_INTERVAL.checked_mul(s))
+                                .and_then(|s| decay_interval.checked_mul(s))
                                 .and_then(|d| decay_from.checked_add(d))
                                 .unwrap_or(now);
                             self.last_decay = Some(next_anchor);
@@ -306,12 +405,14 @@ impl BalloonState {
 
         if let Some(n) = next {
             if n > target {
+                self.note_grow(policy.active_containers, now);
                 let demand = u_live.max(u_commit).min(ceiling);
                 if demand.saturating_add(headroom) > target {
                     self.ws_peak = self.ws_peak.max(demand);
                 }
-                self.hold_until = Some(now + SHRINK_COOLDOWN);
-                self.last_decay = None;
+                self.arm_hold(now);
+            } else if n < target && policy.active_containers > 0 {
+                self.last_shrink = Some(now);
             }
             if legacy_fallback {
                 self.pending = if n > target {
@@ -730,6 +831,11 @@ pub struct Spec {
     /// own WSL distro on `Caller::Host`), when created in WSL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl_distro: Option<String>,
+    /// Whether this container was created by a non-Host caller (`Caller::Container`
+    /// or `Caller::Wsl`), so start-time symlink re-resolution keeps rejecting
+    /// binds that resolve to an ancestor of Kiri's host socket.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_host_creator: bool,
 }
 
 /// Normalizes an ExposedPorts key (`"53"`, `"53/UDP"`, `"132/sctp"`) to
@@ -1710,8 +1816,9 @@ pub struct Engine {
     /// a file in the state dir (`stopped`).
     stopped: std::sync::atomic::AtomicBool,
     pub store: Store,
-    pub networks: Mutex<Networks>,
-    state: Mutex<State>,
+    pub networks: RwLock<Networks>,
+    state: RwLock<State>,
+    changed_seq: Mutex<u64>,
     changed: Condvar,
     /// Serialises sending layers, so two creates of a new image don't send
     /// the same layers twice.
@@ -1851,8 +1958,7 @@ impl VolumeSizesCache {
 
     fn save(&self) {
         if let Ok(json) = serde_json::to_vec(&self.sizes) {
-            let tmp = self.path.with_extension("json.tmp");
-            if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
+            if let Err(e) = super::write_atomic_mode(&self.path, &json, 0o600) {
                 crate::diag::error!("saving volume sizes failed", error = e);
             }
         }
@@ -1944,7 +2050,7 @@ impl Engine {
     pub fn boot(store: Store) -> io::Result<Arc<Engine>> {
         let records = store.root().join("containers.json");
         let ceiling = memory_ceiling();
-        let networks = Mutex::new(Networks::load(store.root())?);
+        let networks = RwLock::new(Networks::load(store.root())?);
         let loaded_volumes = super::volumes::Volumes::load(store.root())?;
         let volume_sizes_cache = Mutex::new(VolumeSizesCache::load(store.root(), loaded_volumes.all()));
         let volumes = Mutex::new(loaded_volumes);
@@ -1959,7 +2065,8 @@ impl Engine {
             stopped: std::sync::atomic::AtomicBool::new(stopped_marker().is_some_and(|f| f.exists())),
             networks,
             store,
-            state: Mutex::default(),
+            state: RwLock::default(),
+            changed_seq: Mutex::new(0),
             changed: Condvar::new(),
             layers: Mutex::new(()),
             records,
@@ -2304,7 +2411,7 @@ impl Engine {
             }
             let delay = st.vm_recovery_at.map_or(Duration::ZERO, |at| at.saturating_duration_since(std::time::Instant::now()));
             if !delay.is_zero() {
-                drop(self.changed.wait_timeout(st, delay).unwrap_or_else(|e| e.into_inner()));
+                drop(self.wait_changed_timeout(st, delay));
                 continue;
             }
             let generation = st.vm_recovery_generation;
@@ -2362,7 +2469,13 @@ impl Engine {
     /// boots in a tenth of a second can afford to sleep, and sleeping is the
     /// one thing that gives all its memory back to macOS: Apple's balloon
     /// device takes pages from the guest but does not release them.
-    /// Runs a command in a running container and collects its output.
+    /// Maximum output collected by [`Self::exec_capture`] so a misbehaving
+    /// container cannot exhaust host daemon memory.
+    const MAX_EXEC_CAPTURE: usize = 1024 * 1024;
+    /// Maximum LoadBalancer ports reconciled for `kiri-k8s`.
+    const MAX_K8S_LB_PORTS: usize = 256;
+
+    /// Runs a command in a running container and collects its output (bounded).
     pub fn exec_capture(&self, key: &str, argv: &[&str]) -> Result<(i32, String), Error> {
         let config = ExecConfig {
             console_size: None,
@@ -2379,7 +2492,10 @@ impl Engine {
         let (_, rx) = self.exec_start(&id)?;
         let mut out = Vec::new();
         for (_, data) in rx {
-            out.extend_from_slice(&data);
+            let room = Self::MAX_EXEC_CAPTURE.saturating_sub(out.len());
+            if room > 0 {
+                out.extend_from_slice(&data[..data.len().min(room)]);
+            }
         }
         let code = self.with_exec(&id, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
         self.lock().execs.remove(&id);
@@ -2481,8 +2597,14 @@ impl Engine {
             .split_whitespace()
             .filter_map(|p| {
                 let (port, proto) = p.split_once('/')?;
-                Some((port.parse().ok()?, proto.to_ascii_lowercase()))
+                let proto = proto.to_ascii_lowercase();
+                if proto != "tcp" && proto != "udp" {
+                    return None;
+                }
+                let port: u16 = port.parse().ok()?;
+                (port != 0).then_some((port, proto))
             })
+            .take(Self::MAX_K8S_LB_PORTS)
             .collect();
         let Some(vm) = self.awake() else { return false };
         let host_ip = if crate::k8s::config().lan { "0.0.0.0" } else { "127.0.0.1" };
@@ -3065,8 +3187,34 @@ impl Engine {
         self.awake().is_some()
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify_changed(&self) {
+        let mut seq = self.changed_seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    fn wait_changed<'a>(&'a self, st: RwLockWriteGuard<'a, State>) -> RwLockWriteGuard<'a, State> {
+        let seq = self.changed_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = *seq;
+        drop(st);
+        drop(self.changed.wait_while(seq, |s| *s == cur).unwrap_or_else(|e| e.into_inner()));
+        self.lock()
+    }
+
+    fn wait_changed_timeout<'a>(&'a self, st: RwLockWriteGuard<'a, State>, dur: Duration) -> RwLockWriteGuard<'a, State> {
+        let seq = self.changed_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = *seq;
+        drop(st);
+        drop(self.changed.wait_timeout_while(seq, dur, |s| *s == cur).unwrap_or_else(|e| e.into_inner()));
+        self.lock()
     }
 
     /// Restores saved containers. Ones that were running when the daemon
@@ -3339,7 +3487,7 @@ impl Engine {
                         e.attached.clear();
                         let (container, exec_id, internal) = (e.container_id.clone(), e.id.clone(), e.config.internal);
                         drop(st);
-                        self.changed.notify_all();
+                        self.notify_changed();
                         if !internal {
                             self.emit_container("exec_die", &container, &[("execID", exec_id), ("exitCode", code.to_string())]);
                         }
@@ -3467,7 +3615,7 @@ impl Engine {
                         me.prune_layers();
                     });
                 }
-                self.changed.notify_all();
+                self.notify_changed();
                 if persist {
                     self.save();
                 }
@@ -3557,7 +3705,7 @@ impl Engine {
                 self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
                 *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
                 super::ports::set_shared_nat_active(None);
-                self.changed.notify_all();
+                self.notify_changed();
                 match end {
                     // sleep_if_idle says why it slept.
                     VmEnd::Slept => {}
@@ -4097,7 +4245,7 @@ impl Engine {
 
     /// Resolves an id, an id prefix or a name to the full id.
     pub fn resolve(&self, key: &str) -> Result<String, Error> {
-        let st = self.lock();
+        let st = self.read();
         resolve(&st, key)
     }
 
@@ -4247,8 +4395,9 @@ impl Engine {
         let (gate, exits, earlier, halted_at_claim) = gate;
         // A bind source that is a link is followed again at every start, as
         // Docker does: re-pointing it between runs (a `current` release
-        // link) mounts the new target; stale pre-fix mounts are refused here.
-        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info) {
+        // link) mounts the new target; stale pre-fix mounts are refused here, and
+        // the new target is held to the create-time /etc and host-socket rules.
+        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info, spec.non_host_creator) {
             Ok(m) => m,
             Err(e) => {
                 self.fail_start(&id, &spec, &e);
@@ -4946,7 +5095,7 @@ impl Engine {
             note_removed(&mut st, id, code);
         }
         drop(st);
-        self.changed.notify_all();
+        self.notify_changed();
         if let Some(c) = removed {
             if let Some(vm) = self.awake() {
                 let _ = vm.remove(id);
@@ -4964,12 +5113,16 @@ impl Engine {
         }
     }
 
-    pub fn lock_net(&self) -> MutexGuard<'_, Networks> {
+    pub fn read_net(&self) -> RwLockReadGuard<'_, Networks> {
+        self.networks.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn lock_net(&self) -> RwLockWriteGuard<'_, Networks> {
         self.lock_networks()
     }
 
-    fn lock_networks(&self) -> MutexGuard<'_, Networks> {
-        self.networks.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_networks(&self) -> RwLockWriteGuard<'_, Networks> {
+        self.networks.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn release_ip(&self, network: &str, ip: [u8; 4]) {
@@ -5291,6 +5444,11 @@ impl Engine {
         lock_log(&c.log).path()
     }
 
+    /// Maximum stdin bytes buffered for a `Created` container before it starts
+    /// (`attach?stdin=1`), matching `vmlink::INPUT_WINDOW` so an unstarted
+    /// container cannot OOM-kill the host daemon.
+    const MAX_EARLY_INPUT: usize = 256 * 1024;
+
     pub fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {
         {
             let mut st = self.lock();
@@ -5298,6 +5456,9 @@ impl Engine {
                 if !c.live {
                     if c.status == Status::Exited {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
+                    }
+                    if c.early_input.len().saturating_add(data.len()) > Self::MAX_EARLY_INPUT {
+                        return Err(io::Error::new(io::ErrorKind::WriteZero, "container pre-start stdin buffer full"));
                     }
                     c.early_input.extend_from_slice(data);
                     return Ok(());
@@ -5360,7 +5521,7 @@ impl Engine {
                     _ => {}
                 },
             }
-            st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self.wait_changed(st);
         }
     }
 
@@ -5700,7 +5861,7 @@ impl Engine {
             if let Some(h) = self.lock().health.get_mut(&id) {
                 close_monitor(h);
             }
-            self.changed.notify_all();
+            self.notify_changed();
         } else {
             self.health_resume(&id);
         }
@@ -6040,13 +6201,13 @@ impl Engine {
                     if left.is_zero() {
                         return Err(Error::Io(io::Error::other(format!("cannot stop container: {}: it did not exit after SIGKILL", &id[..12]))));
                     }
-                    exited = self.changed.wait_timeout(exited, left).unwrap_or_else(|e| e.into_inner()).0;
+                    exited = self.wait_changed_timeout(exited, left);
                 }
                 drop(exited);
                 self.emit_container("stop", &id, &[]);
                 return Ok(true);
             }
-            st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+            st = self.wait_changed_timeout(st, left);
         }
         drop(st);
         self.emit_container("stop", &id, &[]);
@@ -6167,7 +6328,7 @@ impl Engine {
                 if left.is_zero() {
                     break;
                 }
-                st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+                st = self.wait_changed_timeout(st, left);
             }
         }
         Ok(())
@@ -6197,7 +6358,7 @@ impl Engine {
             }
             let mut st = self.lock();
             while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
-                st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
+                st = self.wait_changed_timeout(st, Duration::from_secs(5));
             }
         }
         *removing = removing.wrapping_add(1);
@@ -6216,7 +6377,7 @@ impl Engine {
         // before waking waiters or returning to callers that may rebind ports.
         drop(removed.as_mut().and_then(|c| c.forwards.take()));
         self.clear_stopping_op(&id);
-        self.changed.notify_all();
+        self.notify_changed();
         let anon = self.unshared(removed.as_ref().map(|c| c.spec.anon_volumes.clone()).unwrap_or_default());
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
@@ -6468,7 +6629,7 @@ impl Engine {
                 x.attached.clear();
             }
             drop(st);
-            self.changed.notify_all();
+            self.notify_changed();
             return Err(Error::Conflict(msg));
         }
         let started = self.vm()?.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2);
@@ -6485,7 +6646,7 @@ impl Engine {
                 x.attached.clear();
             }
             drop(st);
-            self.changed.notify_all();
+            self.notify_changed();
             return Err(Error::Io(e));
         }
         if let (true, Some((rows, cols))) = (config.tty, console) {
@@ -6505,14 +6666,14 @@ impl Engine {
     }
 
     pub fn with_exec<T>(&self, exec_id: &str, f: impl FnOnce(&Exec) -> T) -> Result<T, Error> {
-        let st = self.lock();
+        let st = self.read();
         st.execs.get(exec_id).map(f).ok_or_else(|| Error::NotFound(format!("No such exec instance: {exec_id}")))
     }
 
     /// Execs running in a container now (buildx's `buildctl dial-stdio`
     /// while it builds, for one): the managed builder isn't idle while any are.
     pub fn running_execs(&self, container_id: &str) -> usize {
-        self.lock().execs.values().filter(|e| e.container_id == container_id && e.running).count()
+        self.read().execs.values().filter(|e| e.container_id == container_id && e.running).count()
     }
 
     /// Drops a finished exec's record: Kiri's own, which nobody inspects.
@@ -6521,7 +6682,7 @@ impl Engine {
     }
 
     fn is_running(&self, id: &str) -> bool {
-        self.lock().containers.get(id).is_some_and(|c| c.status == Status::Running)
+        self.read().containers.get(id).is_some_and(|c| c.status == Status::Running)
     }
 
     /// Remembers the op under which these containers are being stopped, so
@@ -6562,29 +6723,36 @@ impl Engine {
                 None => (false, false),
             }
         };
-        self.changed.notify_all();
+        self.notify_changed();
         if persist {
             self.save();
         }
         cancelled
     }
 
-    /// Runs `f` over every container, under the lock.
+    /// Runs `f` over every container, under the shared read lock.
     pub fn each<T>(&self, mut f: impl FnMut(&Container) -> Option<T>) -> Vec<T> {
-        self.lock().containers.values().filter_map(&mut f).collect()
+        self.read().containers.values().filter_map(&mut f).collect()
     }
 
     /// Runs `f` over every container alongside the current networks slice,
-    /// locking container state before networks.
-    pub fn each_with_networks<T>(&self, mut f: impl FnMut(&Container, &[super::network::Network]) -> Option<T>) -> Vec<T> {
-        let s = self.lock();
-        let net = self.lock_net();
-        let networks = net.all();
-        s.containers.values().filter_map(|c| f(c, networks)).collect()
+    /// taking shared read locks (container state before networks).
+    pub fn with_containers_and_networks<T>(&self, f: impl FnOnce(&[&Container], &[super::network::Network]) -> T) -> T {
+        let s = self.read();
+        let net = self.read_net();
+        let containers: Vec<&Container> = s.containers.values().collect();
+        f(&containers, net.all())
+    }
+
+    pub fn status_counts(&self) -> (usize, usize) {
+        let s = self.read();
+        let total = s.containers.len();
+        let running = s.containers.values().filter(|c| c.status == Status::Running).count();
+        (total, running)
     }
 
     pub fn with<T>(&self, key: &str, f: impl FnOnce(&Container) -> T) -> Result<T, Error> {
-        let st = self.lock();
+        let st = self.read();
         let id = resolve(&st, key)?;
         Ok(f(st.containers.get(&id).expect("resolved")))
     }
@@ -7567,6 +7735,179 @@ mod memory_target_tests {
         assert_eq!(CEILING - ceil_target, WS_PEAK_DECAY_STEP);
     }
 
+    /// Repeated shrink -> grow reversals while containers are active indicate
+    /// balloon sawtooth churn: cooldown and decay interval back off exponentially
+    /// (60s -> 120s -> 240s -> 480s -> 600s cap), and reset immediately when the
+    /// VM goes idle (0 active containers).
+    #[test]
+    fn balloon_sawtooth_backs_off_cooldown_and_resets_when_idle() {
+        let policy = active_policy(CEILING);
+        let headroom = memory_headroom(CEILING);
+        let mut state = BalloonState::default();
+        let mut t = Instant::now();
+        let mut target = 6 * GIB;
+
+        let poll_with = |state: &mut BalloonState, policy: BalloonPolicy, target: u64, used: u64, pressure: bool, at: Instant| {
+            let unavail = used + 128 * MIB;
+            let balloon = CEILING.saturating_sub(target);
+            let avail = MEM_TOTAL.saturating_sub(balloon).saturating_sub(unavail);
+            let st = stats_sample(MEM_TOTAL, avail, used, Some(balloon), Some(used));
+            state.next_target_at(&st, used, policy, target, pressure, at)
+        };
+
+        // Prime an initial peak, wait out base 60 s cooldown, then trigger a shrink.
+        if let Some(n) = poll_with(&mut state, policy, target, 4 * GIB, false, t) {
+            target = n;
+        }
+        t += SHRINK_COOLDOWN + WS_PEAK_DECAY_INTERVAL;
+        let shrunk1 = poll_with(&mut state, policy, target, 2 * GIB, false, t).expect("initial shrink after 65 s");
+        assert!(shrunk1 < target);
+        target = shrunk1;
+
+        // 1st reversal: keeps base 60 s cooldown (level 0).
+        t += Duration::from_secs(10);
+        target = (target + MEMORY_GROW).min(CEILING);
+        assert_eq!(poll_with(&mut state, policy, target, 4 * GIB, true, t), None);
+        assert_eq!(state.effective_cooldown(), SHRINK_COOLDOWN);
+
+        // Shrink again, then hit a 2nd reversal -> backs off to 120 s cooldown / 10 s decay.
+        t += SHRINK_COOLDOWN + WS_PEAK_DECAY_INTERVAL;
+        let shrunk2 = poll_with(&mut state, policy, target, 2 * GIB, false, t).expect("second shrink after base cooldown");
+        assert!(shrunk2 < target);
+        target = shrunk2;
+
+        t += Duration::from_secs(10);
+        target = (target + MEMORY_GROW).min(CEILING);
+        assert_eq!(poll_with(&mut state, policy, target, 4 * GIB, true, t), None);
+        assert_eq!(state.effective_cooldown(), SHRINK_COOLDOWN * 2);
+        assert_eq!(state.effective_decay_interval(), WS_PEAK_DECAY_INTERVAL * 2);
+
+        // Must NOT shrink at +65 s or +120 s (120 s cooldown now active).
+        assert_eq!(poll_with(&mut state, policy, target, 2 * GIB, false, t + Duration::from_secs(65)), None);
+        assert_eq!(poll_with(&mut state, policy, target, 2 * GIB, false, t + Duration::from_secs(120)), None);
+        // Must NOT shrink at +125 s (decay interval is now 10 s).
+        assert_eq!(poll_with(&mut state, policy, target, 2 * GIB, false, t + Duration::from_secs(125)), None);
+        // Shrinks at +130 s (120 s cooldown + 10 s decay).
+        let shrunk3 = poll_with(&mut state, policy, target, 2 * GIB, false, t + Duration::from_secs(130))
+            .expect("should shrink after backed-off 120 s cooldown + 10 s decay");
+        assert_eq!(target - shrunk3, WS_PEAK_DECAY_STEP);
+        target = shrunk3;
+
+        // Further reversals cap at SHRINK_COOLDOWN_MAX (600 s).
+        for _ in 0..5 {
+            t += Duration::from_secs(135);
+            target = (target + MEMORY_GROW).min(CEILING);
+            let _ = poll_with(&mut state, policy, target, 4 * GIB, true, t);
+            t += state.effective_cooldown() + state.effective_decay_interval();
+            if let Some(n) = poll_with(&mut state, policy, target, 2 * GIB, false, t) {
+                target = n;
+            }
+        }
+        assert_eq!(state.effective_cooldown(), super::SHRINK_COOLDOWN_MAX);
+
+        // Transitioning to 0 active containers right after arming a 600 s hold
+        // clamps the outstanding hold deadline to the base 60 s cooldown so
+        // the first actual shrink lands at +65 s rather than +605 s.
+        t += Duration::from_secs(10);
+        target = CEILING;
+        let _ = poll_with(&mut state, policy, target, 4 * GIB, true, t);
+        assert_eq!(state.effective_cooldown(), super::SHRINK_COOLDOWN_MAX);
+        let hold_start = t;
+        t += Duration::from_secs(1);
+        let _ = poll_with(&mut state, idle_policy(CEILING), target, 200 * MIB, false, t);
+        assert_eq!(state.effective_cooldown(), SHRINK_COOLDOWN);
+        assert_eq!(state.effective_decay_interval(), WS_PEAK_DECAY_INTERVAL);
+        let idle_shrunk = poll_with(&mut state, idle_policy(CEILING), target, 200 * MIB, false, hold_start + SHRINK_COOLDOWN + WS_PEAK_DECAY_INTERVAL)
+            .expect("idle VM must shrink after clamped 60 s base cooldown + 5 s decay");
+        assert!(idle_shrunk < target);
+
+        // Periodic 180 s churn cycle (shrink at +65 s, regrow 115 s later):
+        // reversal #1 must not age out before reversal #2 at t=360 s.
+        let mut periodic = BalloonState::default();
+        let t0 = Instant::now();
+        let mut p_target = 5120 * MIB;
+        let reserved = CEILING - MEM_TOTAL;
+        let poll_live = |state: &mut BalloonState, target: u64, live_need: u64, at: Instant| {
+            let unavail = live_need.saturating_sub(reserved);
+            let balloon = CEILING.saturating_sub(target);
+            let avail = MEM_TOTAL.saturating_sub(balloon).saturating_sub(unavail);
+            let st = stats_sample(MEM_TOTAL, avail, unavail, Some(balloon), Some(unavail));
+            state.next_target_at(&st, unavail, policy, target, false, at)
+        };
+        for sec in 0..=360u64 {
+            let live = if sec % 180 == 0 { 3072 * MIB } else { 3008 * MIB };
+            if let Some(n) = poll_live(&mut periodic, p_target, live, t0 + Duration::from_secs(sec)) {
+                p_target = n;
+            }
+        }
+        assert!(
+            periodic.effective_cooldown() >= SHRINK_COOLDOWN * 2,
+            "180 s periodic churn must escalate cooldown, got {:?}",
+            periodic.effective_cooldown()
+        );
+
+        // Non-churn grows (> CHURN_WINDOW after last shrink) must not keep
+        // capped backoff pinned indefinitely: once a full hold + decay +
+        // CHURN_WINDOW elapses without a qualifying reversal, backoff steps down.
+        let mut calm = BalloonState::default();
+        let mut ct = Instant::now();
+        let mut c_target = 6 * GIB;
+        for _ in 0..6 {
+            if let Some(n) = poll_with(&mut calm, policy, c_target, 4 * GIB, true, ct) {
+                c_target = n;
+            }
+            ct += calm.effective_cooldown() + calm.effective_decay_interval();
+            if let Some(n) = poll_with(&mut calm, policy, c_target, 2 * GIB, false, ct) {
+                c_target = n;
+            }
+            ct += Duration::from_secs(10);
+            c_target = (c_target + MEMORY_GROW).min(CEILING);
+        }
+        assert_eq!(calm.effective_cooldown(), super::SHRINK_COOLDOWN_MAX);
+        // Repeated grows outside CHURN_WINDOW (>300 s after shrink) do not
+        // refresh `last_reversal`, so backoff decays smoothly from 600 s.
+        for _ in 0..4 {
+            ct += Duration::from_secs(310);
+            let _ = poll_with(&mut calm, policy, c_target, 4 * GIB, true, ct);
+        }
+        assert!(
+            calm.effective_cooldown() < super::SHRINK_COOLDOWN_MAX,
+            "non-churn grows must allow capped backoff to step down, got {:?}",
+            calm.effective_cooldown()
+        );
+
+        // Regression: at 120 s cooldown, a shrink at +140 s followed by a
+        // qualifying regrow 295 s later (+435 s, still within CHURN_WINDOW)
+        // must escalate to 240 s rather than stepping down at +430 s.
+        let mut late_regrow = BalloonState::default();
+        let mut lt = Instant::now();
+        let mut l_target = 6 * GIB;
+        for _ in 0..2 {
+            if let Some(n) = poll_with(&mut late_regrow, policy, l_target, 4 * GIB, true, lt) {
+                l_target = n;
+            }
+            lt += late_regrow.effective_cooldown() + late_regrow.effective_decay_interval();
+            if let Some(n) = poll_with(&mut late_regrow, policy, l_target, 2 * GIB, false, lt) {
+                l_target = n;
+            }
+            lt += Duration::from_secs(10);
+            l_target = (l_target + MEMORY_GROW).min(CEILING);
+        }
+        if let Some(n) = poll_with(&mut late_regrow, policy, l_target, 4 * GIB, true, lt) {
+            l_target = n;
+        }
+        assert_eq!(late_regrow.effective_cooldown(), SHRINK_COOLDOWN * 2);
+        lt += Duration::from_secs(140);
+        let shrunk = poll_with(&mut late_regrow, policy, l_target, 2 * GIB, false, lt).expect("shrink at +140 s");
+        assert!(shrunk < l_target);
+        l_target = shrunk;
+        lt += Duration::from_secs(295);
+        l_target = (l_target + MEMORY_GROW).min(CEILING);
+        let _ = poll_with(&mut late_regrow, policy, l_target, 4 * GIB, true, lt);
+        assert_eq!(late_regrow.effective_cooldown(), SHRINK_COOLDOWN * 4);
+        assert!(headroom > 0);
+    }
+
     /// Idle VMs (0 active containers) use the 256 MiB idle floor instead of
     /// the active container floor `(C / 4).max(1 GiB).min(C)`, and optional
     /// `memory_min_mib` in `vm.json` is honored and clamped to `0..=ceiling`.
@@ -7719,7 +8060,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
     if !matches!(op, kiri_proto::copy_op::IN | kiri_proto::copy_op::OUT | kiri_proto::copy_op::STAT) {
         return Ok((Vec::new(), flags));
     }
-    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info)?;
+    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info, spec.non_host_creator)?;
     let flags = if op == kiri_proto::copy_op::IN && spec.readonly_rootfs {
         flags | kiri_proto::copy_flags::READONLY_ROOTFS
     } else {
@@ -7801,7 +8142,7 @@ impl Engine {
                 break;
             }
             let next = pending.iter().filter(|(_, _, k)| k.is_none()).map(|(_, d, _)| d.saturating_duration_since(now)).min().unwrap_or(Duration::from_millis(100));
-            st = self.changed.wait_timeout(st, next.clamp(Duration::from_millis(10), Duration::from_millis(250))).unwrap_or_else(|e| e.into_inner()).0;
+            st = self.wait_changed_timeout(st, next.clamp(Duration::from_millis(10), Duration::from_millis(250)));
         }
         drop(st);
         if engine {
@@ -7814,12 +8155,12 @@ impl Engine {
 
     /// `State.Health` of a container with a healthcheck.
     pub fn health(&self, id: &str) -> Option<super::health::Health> {
-        self.lock().health.get(id).map(|h| h.health.clone())
+        self.read().health.get(id).map(|h| h.health.clone())
     }
 
     /// Health status by container id, for `docker ps`.
     pub fn health_statuses(&self) -> HashMap<String, super::health::Health> {
-        self.lock().health.iter().map(|(id, h)| (id.clone(), h.health.clone())).collect()
+        self.read().health.iter().map(|(id, h)| (id.clone(), h.health.clone())).collect()
     }
 
     /// Docker's `initHealthMonitor` at every start: status back to
@@ -7893,7 +8234,7 @@ impl Engine {
                     if left.is_zero() {
                         break;
                     }
-                    st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+                    st = self.wait_changed_timeout(st, left);
                 }
             }
             let start = SystemTime::now();
@@ -7911,7 +8252,7 @@ impl Engine {
                 (run.health.status != before).then(|| (run.health.status.clone(), auto_remove))
             };
             if let Some((status, auto_remove)) = changed {
-                self.changed.notify_all();
+                self.notify_changed();
                 self.emit_container(&format!("health_status: {status}"), id, &[]);
                 if !auto_remove {
                     self.save();
@@ -8016,7 +8357,7 @@ mod vm_recovery_tests {
             while !ids[..2].iter().all(|id| st.containers[id].status == Status::Running && st.containers[id].restart_count == count) {
                 let left = until.saturating_duration_since(std::time::Instant::now());
                 assert!(!left.is_zero(), "policy containers stayed down without a new VM request");
-                st = engine.changed.wait_timeout(st, left.min(Duration::from_millis(100))).unwrap().0;
+                st = engine.wait_changed_timeout(st, left.min(Duration::from_millis(100)));
             }
             for id in &ids[2..] {
                 assert_eq!(st.containers[id].status, Status::Exited);
@@ -8072,7 +8413,7 @@ mod vm_recovery_tests {
             while !ids[..2].iter().all(|id| st.containers[id].status == Status::Running && st.containers[id].restart_count == count) {
                 let left = until.saturating_duration_since(std::time::Instant::now());
                 assert!(!left.is_zero(), "retirement must allow recovery after confirmed stop");
-                st = engine.changed.wait_timeout(st, left.min(Duration::from_millis(100))).unwrap().0;
+                st = engine.wait_changed_timeout(st, left.min(Duration::from_millis(100)));
             }
             assert!(st.containers[&canceled[0]].stopped_by_user);
             assert_eq!(st.containers[&canceled[0]].status, Status::Exited);
@@ -8099,7 +8440,7 @@ mod vm_recovery_tests {
         while ids[..2].iter().any(|id| st.containers[id].status == Status::Running) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             assert!(!left.is_zero(), "the lost VM must finish exit accounting");
-            st = engine.changed.wait_timeout(st, left).unwrap().0;
+            st = engine.wait_changed_timeout(st, left);
         }
         assert!(st.vm_recovery_at.unwrap() > std::time::Instant::now() + Duration::from_secs(50));
         let spec = st.containers[&ids[0]].spec.clone();
@@ -8121,7 +8462,7 @@ mod vm_recovery_tests {
         while st.vm_recovery_running {
             let left = until.saturating_duration_since(std::time::Instant::now());
             assert!(!left.is_zero(), "stopping the candidates cancels the recovery worker");
-            st = engine.changed.wait_timeout(st, left.min(Duration::from_millis(100))).unwrap().0;
+            st = engine.wait_changed_timeout(st, left.min(Duration::from_millis(100)));
         }
         drop(st);
         assert!(!engine.is_awake(), "no eligible containers means the VM stays down");
@@ -8287,14 +8628,14 @@ mod vm_recovery_tests {
                         if left.is_zero() {
                             return;
                         }
-                        st = engine.changed.wait_timeout(st, left).unwrap().0;
+                        st = engine.wait_changed_timeout(st, left);
                     }
                     let c = st.containers.get_mut(&id).unwrap();
                     c.status = Status::Exited;
                     c.exit_code = 137;
                     c.exits += 1;
                     drop(st);
-                    engine.changed.notify_all();
+                    engine.notify_changed();
                 })
             };
             let r = match op {
@@ -10790,6 +11131,7 @@ mod volume_remove_tests {
             volumes_from: vec!["seed-data:ro".into()],
             pid_mode: "host".into(),
             wsl_distro: Some("Ubuntu".into()),
+            non_host_creator: false,
         };
 
         let log_dir = dir.join("containers").join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
@@ -11237,6 +11579,62 @@ mod exit_forwards_tests {
         let listed = engine.domains();
         assert_eq!(listed.iter().filter(|d| d.starts_with("custom.")).count(), 1, "{listed:?}");
         assert!(!listed.iter().any(|d| d.starts_with("blackhole.") || d.contains('/')), "{listed:?}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn early_input_is_bounded_and_k8s_node_requires_canonical_name() {
+        let (engine, id, dir) = engine_running("early-input-and-k8s-name");
+        // Mark back to Created/not-live so `Engine::input` exercises `early_input`.
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Created;
+            c.live = false;
+        }
+        let exact = vec![b'x'; Engine::MAX_EARLY_INPUT];
+        engine.input(&id, &exact).unwrap();
+        let err = engine.input(&id, &[b'y']).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        {
+            let st = engine.lock();
+            let c = st.containers.get(&id).unwrap();
+            assert_eq!(c.early_input.len(), Engine::MAX_EARLY_INPUT);
+            assert!(!super::is_k8s_node(c));
+        }
+
+        // An arbitrary container carrying `dev.kiri.k8s` must NOT qualify as the managed k8s node.
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let fake_k8s_spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none",
+            "labels": {"dev.kiri.k8s": "1"},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let fake_id = engine.create(Some("evil-k8s".into()), fake_k8s_spec.clone(), &image).unwrap();
+        let mut real_spec = fake_k8s_spec;
+        real_spec.privileged = true;
+        let real_id = engine.create(Some("kiri-k8s".into()), real_spec, &image).unwrap();
+        {
+            let st = engine.lock();
+            assert!(!super::is_k8s_node(st.containers.get(&fake_id).unwrap()));
+            assert!(super::is_k8s_node(st.containers.get(&real_id).unwrap()));
+        }
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

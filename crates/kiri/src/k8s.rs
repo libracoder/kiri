@@ -1043,9 +1043,7 @@ fn kubeconfig(use_context: bool, port: u16) -> io::Result<bool> {
     }
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("refused unsafe k3s kubeconfig: {e}")))?;
     let own = home()?.join(crate::flavor::STATE.get()).join("kubeconfig");
-    std::fs::create_dir_all(own.parent().expect("has a parent"))?;
-    std::fs::write(&own, &ours)?;
-    std::fs::set_permissions(&own, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    crate::kubeconfig::write_private_atomic(&own, &ours)?;
     let Some(kube) = crate::kubeconfig::path() else {
         println!("kubeconfig: {} (HOME is not set, so not in ~/.kube/config)", own.display());
         return Ok(false);
