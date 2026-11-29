@@ -122,6 +122,9 @@ mod roots;
 mod share;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod announce;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod update;
 // The engine's files put into WSL, and what a docker client is told when
 // the engine there cannot be reached: plain code, tested on any host.

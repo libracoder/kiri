@@ -1376,7 +1376,7 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -1712,9 +1712,9 @@ pub fn on_message(msg: &str) {
         "updatecancel" => crate::update::cancel_download(),
         "updaterestart" => crate::update::restart_now(),
         "restartengine" => crate::update::restart_engine_now(),
-        // What's new: the feed names the page, so only runkiri.com's.
+        // What's new: the feed names the page; notes_url_ok says which open.
         "updatenotes" => {
-            if c.name.strip_prefix("https://runkiri.com/").is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/#".contains(&b))) {
+            if notes_url_ok(&c.name) {
                 crate::app::open_url(&c.name);
             }
         }
@@ -2319,6 +2319,44 @@ pub fn on_tray(cmd: &str) {
             if let Some(id) = c.strip_prefix("container:") {
                 emit(json!({"type": "detail", "id": id}).to_string());
             }
+        }
+    }
+}
+
+/// What's new's Read more: the feed names the page, so only a runkiri.com
+/// page, one of Kiri's releases on GitHub or Kiri Forge's repository there is
+/// opened.
+fn notes_url_ok(url: &str) -> bool {
+    const FORGE: &str = "https://github.com/libracoder/kiri-forge";
+    url == FORGE
+        || ["https://runkiri.com/", "https://github.com/libracoder/kiri/releases/", "https://github.com/libracoder/kiri-forge/"]
+            .iter()
+            .any(|p| url.strip_prefix(p).is_some_and(|rest| !rest.contains("..") && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/#".contains(&b))))
+}
+
+#[cfg(test)]
+mod notes_url_tests {
+    use super::notes_url_ok;
+
+    #[test]
+    fn only_runkiri_and_kiri_releases_open() {
+        assert!(notes_url_ok("https://runkiri.com/blog/kiri-0-3-0/"));
+        assert!(notes_url_ok("https://github.com/libracoder/kiri/releases/tag/v0.3.0"));
+        assert!(notes_url_ok("https://github.com/libracoder/kiri-forge"));
+        assert!(notes_url_ok("https://github.com/libracoder/kiri-forge/releases"));
+        for bad in [
+            "https://github.com/other/repo",
+            "https://github.com/libracoder/kiri/issues/1",
+            "https://github.com/libracoder/kiri-forge-other",
+            "https://github.com/libracoder/kiri/releases/../../../other/repo",
+            "https://runkiri.com/../x",
+            "https://github.com/libracoder/kiri-forge/x?y",
+            "https://github.com.evil.example/libracoder/kiri/releases/",
+            "http://github.com/libracoder/kiri/releases/x",
+            "https://github.com/libracoder/kiri/releases/x?y",
+            "https://runkiri.com/@x",
+        ] {
+            assert!(!notes_url_ok(bad), "{bad}");
         }
     }
 }

@@ -34,6 +34,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux::{import, setup, update};
 
+mod announce;
 mod assemble;
 mod lang;
 #[cfg(unix)]
@@ -681,7 +682,7 @@ fn page_gone() {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -1337,18 +1338,21 @@ fn feed_check(manual: bool) {    // Kiri Dev is rebuilt from source, never updat
             Ok(r) => update_state("package", update::newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r.version.as_str()), None),
             Err(e) => update_state("error", None, Some(e.to_string())),
         }
+        announce_installed(None);
         return;
     }
     match update::latest() {
         Ok(r) if update::newer(&r.version, env!("CARGO_PKG_VERSION")) => {
+            let r = with_announce(r);
             update_state("available", Some(&r.version), None);
             emit(serde_json::json!({"type": "update", "release": r, "current": env!("CARGO_PKG_VERSION"), "manual": manual}).to_string());
         }
-        Ok(_) => {
+        Ok(r) => {
             update_state("uptodate", None, None);
             if manual {
                 emit(notice("ok", &trf("Kiri {version} is the newest version", &[("version", &env!("CARGO_PKG_VERSION"))])));
             }
+            announce_installed(Some(r));
         }
         Err(e) => {
             update_state("error", None, Some(e.to_string()));
@@ -1357,6 +1361,29 @@ fn feed_check(manual: bool) {    // Kiri Dev is rebuilt from source, never updat
             }
         }
     }
+}
+
+/// The release with its announcement's pictures fetched and checked.
+#[cfg(target_os = "macos")]
+fn with_announce(mut r: update::Release) -> update::Release {
+    announce::prepare(&mut r);
+    r
+}
+/// Linux's window offers no update, so nothing is announced before one.
+#[cfg(not(target_os = "macos"))]
+fn with_announce(r: update::Release) -> update::Release {
+    r
+}
+
+/// Once after an update: what the feed announces for the Kiri now running.
+#[cfg(target_os = "macos")]
+fn announce_installed(r: Option<update::Release>) {
+    announce::after_update(r);
+}
+/// Linux's window reads no release of its own, so the feed is asked here.
+#[cfg(not(target_os = "macos"))]
+fn announce_installed(_: Option<update::Release>) {
+    announce::after_update(None);
 }
 
 /// Download on the card: fetches, checks and stages the release in the
@@ -2355,9 +2382,9 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
             std::thread::spawn(update_restart);
             Ok(())
         }
-        // What's new: the feed names the page, so only runkiri.com's.
+        // What's new: the feed names the page; notes_url_ok says which open.
         "updatenotes" => {
-            if msg.name.strip_prefix("https://runkiri.com/").is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/#".contains(&b))) {
+            if notes_url_ok(&msg.name) {
                 open(&msg.name);
             }
             Ok(())
@@ -3274,6 +3301,44 @@ mod event_filter_tests {
         }
         for state_action in ["create", "start", "die", "stop", "pause", "unpause", "destroy", "pull", "delete"] {
             assert!(super::event_changes_state(&serde_json::json!({"Type": "container", "Action": state_action})));
+        }
+    }
+}
+
+/// What's new's Read more: the feed names the page, so only a runkiri.com
+/// page, one of Kiri's releases on GitHub or Kiri Forge's repository there is
+/// opened.
+fn notes_url_ok(url: &str) -> bool {
+    const FORGE: &str = "https://github.com/libracoder/kiri-forge";
+    url == FORGE
+        || ["https://runkiri.com/", "https://github.com/libracoder/kiri/releases/", "https://github.com/libracoder/kiri-forge/"]
+            .iter()
+            .any(|p| url.strip_prefix(p).is_some_and(|rest| !rest.contains("..") && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/#".contains(&b))))
+}
+
+#[cfg(test)]
+mod notes_url_tests {
+    use super::notes_url_ok;
+
+    #[test]
+    fn only_runkiri_and_kiri_releases_open() {
+        assert!(notes_url_ok("https://runkiri.com/blog/kiri-0-3-0/"));
+        assert!(notes_url_ok("https://github.com/libracoder/kiri/releases/tag/v0.3.0"));
+        assert!(notes_url_ok("https://github.com/libracoder/kiri-forge"));
+        assert!(notes_url_ok("https://github.com/libracoder/kiri-forge/releases"));
+        for bad in [
+            "https://github.com/other/repo",
+            "https://github.com/libracoder/kiri/issues/1",
+            "https://github.com/libracoder/kiri-forge-other",
+            "https://github.com/libracoder/kiri/releases/../../../other/repo",
+            "https://runkiri.com/../x",
+            "https://github.com/libracoder/kiri-forge/x?y",
+            "https://github.com.evil.example/libracoder/kiri/releases/",
+            "http://github.com/libracoder/kiri/releases/x",
+            "https://github.com/libracoder/kiri/releases/x?y",
+            "https://runkiri.com/@x",
+        ] {
+            assert!(!notes_url_ok(bad), "{bad}");
         }
     }
 }

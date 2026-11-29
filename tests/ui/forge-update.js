@@ -192,4 +192,15 @@ t("Skip suppresses Forge card and status bar chip until next manual check", () =
   eq(!!document.querySelector("#updcard [data-forgeupdate]"), true, "manual check restores card after skip");
 });
 
+t("a Forge update whose feed has no notes: What's new opens that release on GitHub", () => {
+  kiri.on({ type: "forgecheck", installed: true, current: "0.1.1", latest: "0.1.3", update_available: true, manual: true, notes: "", size: 3145728 });
+  const b = document.querySelector("#updcard [data-forgeupd='notes']");
+  eq(!!b, true, "What's new is on the card");
+  eq(document.querySelector(".wn-dialog"), null, "no window of notes");
+  sent.length = 0;
+  click(b);
+  eq(sent.filter((m) => m.cmd === "updatenotes").map((m) => m.name), ["https://github.com/libracoder/kiri-forge/releases/tag/v0.1.3"], "opens the release");
+  eq(document.querySelector(".wn-dialog"), null, "still no window");
+});
+
 report(R);

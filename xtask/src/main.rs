@@ -1132,9 +1132,140 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// A release's announcement as the feed carries it: the file's JSON object,
+/// as written. It is checked to be whole JSON first: the feed is one JSON
+/// file, and a broken announcement would break updates for everyone.
+fn announce_json(text: &str) -> Result<&str, String> {
+    let t = text.trim();
+    let b = t.as_bytes();
+    if b.first() != Some(&b'{') {
+        return Err("an announcement is a JSON object".into());
+    }
+    let end = json_value(b, 0, 0)?;
+    if end != b.len() {
+        return Err(format!("text after the JSON object, at byte {end}"));
+    }
+    if !(t.contains("\"blocks\"") && (t.contains("\"narrow\"") || t.contains("\"wide\""))) {
+        return Err("an announcement has \"style\" (\"narrow\" or \"wide\") and \"blocks\"".into());
+    }
+    Ok(t)
+}
+
+/// Reads one JSON value starting at `i` and returns where it ends. xtask has
+/// no dependencies, so this is the whole reader: enough to say the text is
+/// JSON, nothing more.
+fn json_value(b: &[u8], i: usize, depth: usize) -> Result<usize, String> {
+    let ws = |mut i: usize| {
+        while b.get(i).is_some_and(|c| b" \t\r\n".contains(c)) {
+            i += 1;
+        }
+        i
+    };
+    let bad = |i: usize| format!("not JSON at byte {i}");
+    if depth > 32 {
+        return Err("nested too deep".into());
+    }
+    let i = ws(i);
+    match b.get(i) {
+        Some(b'{') | Some(b'[') => {
+            let (object, close) = (b[i] == b'{', if b[i] == b'{' { b'}' } else { b']' });
+            let mut j = ws(i + 1);
+            if b.get(j) == Some(&close) {
+                return Ok(j + 1);
+            }
+            loop {
+                if object {
+                    if b.get(j) != Some(&b'"') {
+                        return Err(bad(j));
+                    }
+                    j = ws(json_value(b, j, depth + 1)?);
+                    if b.get(j) != Some(&b':') {
+                        return Err(bad(j));
+                    }
+                    j += 1;
+                }
+                j = ws(json_value(b, j, depth + 1)?);
+                match b.get(j) {
+                    Some(b',') => j = ws(j + 1),
+                    Some(c) if *c == close => return Ok(j + 1),
+                    _ => return Err(bad(j)),
+                }
+            }
+        }
+        Some(b'"') => {
+            let mut j = i + 1;
+            loop {
+                match b.get(j) {
+                    Some(b'"') => return Ok(j + 1),
+                    Some(b'\\') => match b.get(j + 1) {
+                        Some(b'u') if b.get(j + 2..j + 6).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) => j += 6,
+                        Some(c) if b"\"\\/bfnrt".contains(c) => j += 2,
+                        _ => return Err(bad(j)),
+                    },
+                    Some(c) if *c >= 0x20 => j += 1,
+                    _ => return Err(bad(j)),
+                }
+            }
+        }
+        Some(_) => {
+            for word in [&b"true"[..], b"false", b"null"] {
+                if b[i..].starts_with(word) {
+                    return Ok(i + word.len());
+                }
+            }
+            let mut j = i + usize::from(b[i] == b'-');
+            let digits = |mut j: usize| {
+                let from = j;
+                while b.get(j).is_some_and(u8::is_ascii_digit) {
+                    j += 1;
+                }
+                (j > from).then_some(j)
+            };
+            j = digits(j).ok_or_else(|| bad(i))?;
+            if b.get(j) == Some(&b'.') {
+                j = digits(j + 1).ok_or_else(|| bad(j))?;
+            }
+            if b.get(j).is_some_and(|c| *c == b'e' || *c == b'E') {
+                let k = j + 1 + usize::from(b.get(j + 1).is_some_and(|c| *c == b'+' || *c == b'-'));
+                j = digits(k).ok_or_else(|| bad(j))?;
+            }
+            Ok(j)
+        }
+        None => Err(bad(i)),
+    }
+}
+
+#[cfg(test)]
+mod announce_tests {
+    use super::announce_json;
+
+    #[test]
+    fn an_announcement_is_whole_json_with_a_style_and_blocks() {
+        let good = r#" {"style": "wide", "blocks": [{"type": "title", "text": "Kiri \"Forge\" \u00d7 2"}, {"type": "figures", "items": [{"value": "23×", "n": -1.5e3, "ok": true, "x": null}]}, []]} "#;
+        assert_eq!(announce_json(good).unwrap(), good.trim());
+        for bad in [
+            "",
+            "[]",
+            r#"{"style": "wide", "blocks": [}"#,
+            r#"{"style": "wide", "blocks": [1,]}"#,
+            r#"{"style": "wide", "blocks": []} trailing"#,
+            r#"{"style": "wide", "blocks": ["unclosed]}"#,
+            r#"{"style": "wide", "blocks": ["bad \x escape"]}"#,
+            r#"{"style": "wide" "blocks": []}"#,
+            r#"{"style": "loud", "blocks": []}"#,
+            r#"{"style": "wide"}"#,
+        ] {
+            assert!(announce_json(bad).is_err(), "{bad}");
+        }
+    }
+}
+
 /// What's new, for a feed (Mac's and Windows'): KIRI_RELEASE_NOTES names a
 /// Markdown file ("## New", "- a line") shown in the window's What's new;
-/// KIRI_RELEASE_NOTES_URL a runkiri.com page. Empty when neither is set.
+/// KIRI_RELEASE_NOTES_URL a runkiri.com page or the release on GitHub;
+/// KIRI_RELEASE_ANNOUNCE a JSON file, a big release's announcement (`style`
+/// "narrow" or "wide", and `blocks`: crates/kiri/src/ui/announce.rs). Empty
+/// when none is set.
 fn feed_notes() -> io::Result<String> {
     let mut extra = String::new();
     if let Ok(path) = std::env::var("KIRI_RELEASE_NOTES") {
@@ -1142,6 +1273,9 @@ fn feed_notes() -> io::Result<String> {
     }
     if let Ok(url) = std::env::var("KIRI_RELEASE_NOTES_URL") {
         extra += &format!(",\"notes_url\":\"{}\"", json_escape(&url));
+    }
+    if let Ok(path) = std::env::var("KIRI_RELEASE_ANNOUNCE") {
+        extra += &format!(",\"announce\":{}", announce_json(&fs::read_to_string(&path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{path}: {e}")))?);
     }
     Ok(extra)
 }

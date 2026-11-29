@@ -59,6 +59,9 @@ pub struct Release {
     pub notes: String,
     #[serde(default)]
     pub notes_url: String,
+    /// A big release's announcement, drawn by the window (ui/announce.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announce: Option<serde_json::Value>,
 }
 
 /// Whether `v` reads as a version: `[v]N(.N)*`, optionally `-` and
@@ -898,7 +901,7 @@ mod tests {
             }
         }
 
-        let rel_same = || Ok(Release { version: "0.3.0".into(), url: String::new(), sha256: String::new(), notes: String::new(), notes_url: String::new() });
+        let rel_same = || Ok(Release { version: "0.3.0".into(), url: String::new(), sha256: String::new(), notes: String::new(), notes_url: String::new(), announce: None });
         let stub = StubForge {
             status: Some(super::ForgeStatus { update_available: true, current: Some("0.1.0".into()), latest: Some("0.2.0".into()) }),
             calls: RefCell::new(Vec::new()),

@@ -1743,6 +1743,66 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .wn-group li { position: relative; padding-inline-start: 30px; margin: 0; line-height: 1.45; animation: wn-line .2s ease-out both; animation-delay: calc(var(--i) * 15ms); }
 .wn-group li::before { content: ""; position: absolute; inset-inline-start: 10px; top: .62em; width: 4px; height: 4px; border-radius: 50%; background: var(--faint); }
 .wn-group code { font: var(--fs-small) var(--mono-font); padding: 1px 5px; border-radius: 4px; background: var(--raised); border: 1px solid var(--line); }
+/* A release's headline feature: its own panel above the lists, from a "## Featured: <title>" section in the notes. */
+.wn-feat { margin: 10px 0 2px; padding: 14px 14px 12px; border: 1px solid color-mix(in srgb, var(--moss) 34%, var(--line)); border-radius: 12px;
+           background: radial-gradient(130% 150% at 100% 0%, color-mix(in srgb, var(--moss) 13%, transparent), transparent 62%), var(--raised); }
+.wn-feat-t { display: flex; align-items: center; gap: 8px; font-size: var(--fs-head); font-weight: 650; letter-spacing: -.01em; line-height: 1.25; }
+.wn-feat-t i { flex: none; width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; color: var(--moss); background: color-mix(in srgb, var(--moss) 16%, transparent); }
+.wn-feat-t svg { width: 14px; height: 14px; fill: currentColor; }
+.wn-feat p { color: var(--muted); line-height: 1.45; margin-top: 7px; }
+.wn-feat code, .wn-intro code { font: var(--fs-small) var(--mono-font); padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); }
+.wn-figs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin-top: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+.wn-fig { display: grid; gap: 3px; padding: 9px 12px; min-width: 0; }
+.wn-fig + .wn-fig { border-inline-start: 1px solid var(--line); }
+.wn-fig .v { font: var(--fs-small) var(--mono-font); color: var(--muted); white-space: nowrap; }
+.wn-fig .v b { font-size: var(--fs-title); font-weight: 700; letter-spacing: -.02em; color: #E0B420; margin-inline-end: 4px; }
+.wn-fig .l { font-size: var(--fs-small); color: var(--text); line-height: 1.3; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .wn-fig .v b { color: #8A6A00; } }
+:root[data-theme="light"] .wn-fig .v b { color: #8A6A00; }
+.wn-fignote { margin-top: 8px; color: var(--faint); font-size: var(--fs-small); line-height: 1.4; }
+.wn-intro { color: var(--muted); line-height: 1.45; margin: 0 0 8px; }
+.wn-feat-t i.mark svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+/* Under the figures: the command to try, and a link to the feature's page on runkiri.com. */
+.wn-try { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin-top: 10px; }
+.wn-try .lbl { color: var(--faint); font-size: var(--fs-small); }
+.wn-try .cmd { display: inline-flex; align-items: center; gap: 7px; font: var(--fs-small) var(--mono-font); padding: 5px 10px; border-radius: 7px; background: var(--panel); border: 1px solid var(--line); color: var(--text); }
+.wn-try .cmd::before { content: "$"; color: var(--moss); }
+.wn-try .more { margin-inline-start: auto; background: none; border: 0; padding: 0; color: var(--blue-light); font: inherit; font-size: var(--fs-small); cursor: pointer; }
+.wn-try .more:hover { text-decoration: underline; }
+/* A release's announcement (the feed's `announce`): narrow is a poster on the card, wide a sheet of its own. */
+.wn-poster { display: block; flex: none; width: 100%; height: auto; max-height: 300px; object-fit: cover; border-bottom: 1px solid var(--line); background: #0B0F13; }
+.wn-wide { position: relative; width: min(880px, calc(100% - 48px)); }
+.wn-wide .wn-poster { max-height: min(60vh, 500px); object-fit: contain; }
+.wn-wide > .close { position: absolute; z-index: 1; top: 12px; inset-inline-end: 12px; width: 28px; height: 28px; border: 0; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(15, 20, 25, .62); color: #F2F0EB; cursor: pointer; }
+.wn-wide > .close:hover { background: rgba(15, 20, 25, .85); }
+.wn-ann { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px 30px; padding: 20px 24px 22px; overflow-y: auto; }
+.wn-ann.two { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; }
+.wn-ann .col { display: grid; gap: 10px; align-content: start; min-width: 0; }
+.wn-ann-k { font-size: var(--fs-small); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--sun-text); }
+.wn-ann-t { font-size: var(--fs-title); line-height: 1.15; letter-spacing: -.015em; font-weight: 680; text-wrap: balance; }
+.wn-ann p { color: var(--muted); line-height: 1.5; }
+.wn-ann code { font: var(--fs-small) var(--mono-font); padding: 1px 5px; border-radius: 4px; background: var(--raised); border: 1px solid var(--line); }
+.wn-ann .wn-figs, .wn-ann .wn-try, .wn-ann .wn-fignote { margin-top: 0; }
+.wn-ann .wn-try .more { margin-inline-start: 0; }
+.wn-ann-l { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.wn-ann-l li { position: relative; padding-inline-start: 16px; color: var(--muted); line-height: 1.45; }
+.wn-ann-l li::before { content: ""; position: absolute; inset-inline-start: 2px; top: .6em; width: 5px; height: 5px; border-radius: 50%; background: #E0B420; }
+.wn-wide .wn-fig .v b { display: block; margin: 2px 0 0; }
+.wn-ann.narrow { padding: 14px 0 12px; gap: 10px; overflow: visible; border-bottom: 1px solid var(--line); }
+.wn-ann.narrow .wn-ann-t { font-size: var(--fs-head); }
+.wn-links { display: flex; align-items: center; gap: 16px; margin-inline-end: auto; }
+.wn-foot .wn-links .more { margin: 0; }
+.wn-back { justify-self: start; background: none; border: 0; padding: 10px 0 0; color: var(--blue-light); font: inherit; cursor: pointer; }
+.wn-back:hover { text-decoration: underline; }
+.wn-links .more svg, .wn-try .more svg { width: 14px; height: 14px; fill: currentColor; vertical-align: -2.5px; margin-inline-end: 5px; }
+@media (max-width: 720px) { .wn-ann.two { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 520px) {
+  .wn-foot { flex-wrap: wrap; }
+  .wn-figs { grid-auto-flow: row; }
+  .wn-fig + .wn-fig { border-inline-start: 0; border-top: 1px solid var(--line); }
+  .wn-fig .v { white-space: normal; }
+}
 .wn-foot { display: flex; align-items: center; gap: 8px; padding: 14px 22px; border-top: 1px solid var(--line); }
 .wn-foot .more { margin-inline-end: auto; background: none; border: 0; padding: 0; color: var(--blue-light); font: inherit; cursor: pointer; }
 .wn-foot .more:hover { text-decoration: underline; }
@@ -7631,7 +7691,9 @@ function forgeState() {
     ? ((fc?.update_available ? fc.latest : "") || f?.update?.version || ui.forgeUpdatingTarget || "")
     : (fc ? (fc.update_available ? (fc.latest || "") : (!fc.checked && f?.update?.version ? f.update.version : "")) : (f?.update?.version || ""));
   const notes = (fc?.update_available ? fc.notes : f?.update?.notes) || "";
-  const notesUrl = (fc?.update_available ? fc.notes_url : f?.update?.notes_url) || "";
+  const fed = (fc?.update_available ? fc.notes_url : f?.update?.notes_url) || "";
+  /* A Forge feed that carries no notes and no page of its own: What's new leads to that release on GitHub. */
+  const notesUrl = NOTES_URL.test(fed) || notes.trim() || !/^[0-9A-Za-z.-]+$/.test(avail) ? fed : `https://github.com/libracoder/kiri-forge/releases/tag/v${avail}`;
   const sizeBytes = Number((fc?.update_available ? fc.size : f?.update?.size) || 0);
   return { n, f, fc, busy, cur, avail, notes, notesUrl, sizeBytes };
 }
@@ -7708,7 +7770,7 @@ function aboutUpdate(version) {
   } else if (u?.phase === "ready") {
     row = `<span>${tr("Kiri {version} is downloaded", { version: esc(u.version) })}</span>${btn(tr("Restart to update"), 'data-upd="restart"', "primary")}`;
   } else if (u?.phase === "available") {
-    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) ? `<button class="linkbtn" data-upd="notes">${tr("What's new")}</button>` : "";
+    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? `<button class="linkbtn" data-upd="notes">${tr("What's new")}</button>` : "";
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(u.version) })}</span>${btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary")}${whatsNew}`;
   } else if (s?.state === "available") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span>${btn(tr("Show"), "data-updcheck", "primary")}`;
@@ -7731,7 +7793,8 @@ function aboutUpdate(version) {
 function renderUpdate() {
   renderStatus();
   if (ui.view === "settings" && (prefs.tab === "about" || prefs.tab === "builds")) render();
-  if (wnModal) {
+  /* An announcement shown after updating has nothing to download: it stays until it is closed. */
+  if (wnModal && wnKind !== "announce") {
     const go = wnModal.querySelector("[data-wngo]");
     const hasTarget = wnKind === "forge" ? (!!forgeState().avail || ui.forgeUpdating) : !!ui.upd;
     if (go && hasTarget) go.innerHTML = notesGo();
@@ -7751,7 +7814,7 @@ function renderUpdate() {
   } else if (ui.forgeJustUpdated && !ui.forgeJustUpdated.dismissed && !fs.avail) {
     el.innerHTML = card("ok", tr("Kiri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Worker hot-swapped — no restart needed."), 'data-forgeupd="dismiss"', "");
   } else if (u && !u.hidden && u.phase === "available") {
-    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
+    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
     const sub = `${tr("You have {version}", { version: esc(u.current || "") })}${whatsNew}${u.error ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(u.error) })}</div>` : ""}`;
     const dual = forgeWanted ? `<div class="dual-sep"><span>${tr("Forge {version} is also out (no restart)", { version: esc(fs.avail) })}</span>${btn(tr("Update Forge only"), "data-forgeupdate", "")}</div>` : "";
     el.innerHTML = card("up", tr("Kiri {version} is available", { version: u.version }), sub, 'data-upd="hide"', `<div class="row">
@@ -7851,7 +7914,7 @@ function updateAction(a) {
     case "snooze1": snooze(1); break;
     case "snooze7": snooze(7); break;
     case "skip": setPref("updateSkip", u.version); ui.upd = null; break;
-    case "notes": if ((u?.notes || "").trim()) openNotes("app"); else send("updatenotes", { name: u?.notesUrl || "" }); break;
+    case "notes": if ((u?.notes || "").trim() || annParts(u?.announce).any) openNotes("app"); else send("updatenotes", { name: u?.notesUrl || "" }); break;
     case "restart": startRestartOverlay("update", tr("Finish updating to Kiri {version}", { version: esc(u?.version || "") }), tr("Restarting…")); send("updaterestart"); break;
     case "engine": startRestartOverlay("engine", tr("Finish updating to Kiri {version}", { version: esc(ui.status?.version || "") }), tr("Restarting engine…")); send("restartengine"); ui.engineStale = null; break;
     case "enginelater": ui.staleHidden = true; break;
@@ -7862,35 +7925,124 @@ function updateAction(a) {
 
 /* What's new: the feed's notes, a small Markdown ("## New", "- a line", `code`,
    **bold**), in a window with Download. Without notes, the button opens notes_url. */
-const NOTES_URL = /^https:\/\/runkiri\.com\//;
+/* The same rule as the app's own check (notes_url_ok): a runkiri.com page, one of Kiri's releases on
+   GitHub, or Kiri Forge's repository there; plain path characters only, and no ".." to climb out. */
+const NOTES_URL = { test: (u) => typeof u === "string" && !u.includes("..") &&
+  /^https:\/\/(runkiri\.com\/[A-Za-z0-9\-._~\/#]*|github\.com\/libracoder\/kiri\/releases\/[A-Za-z0-9\-._~\/#]*|github\.com\/libracoder\/kiri-forge(\/[A-Za-z0-9\-._~\/#]*)?)$/.test(u) };
+// Read more names where it leads: the release on GitHub, or a runkiri.com page.
+const notesMore = (url) => NOTES_URL.test(url) ? `<button class="more" data-wn="more">${url.startsWith("https://github.com/") ? tr("Read more on GitHub ↗") : tr("Read more on runkiri.com ↗")}</button>` : `<span class="more"></span>`;
 const WN_GROUPS = [
   [/new|added|feature/i, "new", "sparkle"],
   [/fix/i, "fix", "wrench"],
   [/secur/i, "security", "shieldcheck"],
-  [/improv|better|faster|change/i, "better", "trendup"],
+  [/change/i, "better", "swap"],
+  [/improv|better|faster/i, "better", "trendup"],
 ];
-function notesHtml(md) {
-  const inline = (t) => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+/* The Kiri Forge mark, as on runkiri.com. */
+const WN_ANVIL = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8.5h4V6h13.5v2.5c-2.9 0-4.7 1.5-5.2 4h-5.1C9.7 10.2 7.5 9.6 3 9.6z"/><path d="M10.6 12.5v3.2M14.9 12.5v3.2M7 19.5c.3-2.2 1.7-3.8 3.4-3.8h4.7c1.7 0 3.1 1.6 3.4 3.8z"/></svg>`;
+function notesHtml(md, noFeat) {
+  /* Code first, then bold up to the next pair of stars, so a lone star inside bold (`*.name`) stays bold. */
+  const inline = (t) => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
   const groups = [];
   let g = null, i = 0;
   for (const line of md.split("\n")) {
-    const h = line.match(/^#{1,4}\s+(.+)/), text = line.replace(/^\s*[-*•]\s+/, "").trim();
-    if (h) groups.push((g = { title: h[1].trim(), items: [] }));
-    else if (text) { if (!g) groups.push((g = { title: "", items: [] })); g.items.push(text); }
+    const h = line.match(/^#{1,4}\s+(.+)/), bullet = /^\s*[-*•]\s+/.test(line), text = line.replace(/^\s*[-*•]\s+/, "").trim();
+    if (h) groups.push((g = { title: h[1].trim(), intro: [], items: [] }));
+    else if (text) {
+      if (!g) groups.push((g = { title: "", intro: [], items: [] }));
+      /* A plain sentence under a heading, before its first point, opens the section. */
+      if (!bullet && g.title && !g.items.length) g.intro.push(text); else g.items.push(text);
+    }
   }
-  return groups.filter((x) => x.items.length).map((x) => {
+  return groups.filter((x) => x.items.length || x.intro.length).map((x) => {
+    /* "## Featured: <title>": the release's headline feature. Its first point is the sentence,
+       "Label: [up to] **figure** rest" points are the figures, a last plain point is how they were measured. */
+    const feat = x.title.match(/^(?:featured|highlight)\s*[:\u2014-]\s*(.+)$/i);
+    if (feat && noFeat) return "";
+    if (feat) {
+      const figs = [], plain = []; let cmd = null, link = null;
+      for (const t of x.intro.concat(x.items)) {
+        const m = t.match(/^([^:*`]{1,40}):\s*([^*`]{0,16}?)\s*\*\*(.+?)\*\*\s*(.*)$/), c = t.match(/^([^:*`]{1,24}):\s*`([^`]+)`\.?$/), l = t.match(/^([^:*`]{1,40}):\s*(?:https:\/\/)?(runkiri\.com\/[\w\-.\/]*)$/);
+        if (m) figs.push(m); else if (c) cmd = c; else if (l) link = l; else plain.push(t);
+      }
+      const tryRow = cmd || link ? `<div class="wn-try">${cmd ? `<span class="lbl">${esc(cmd[1])}</span><span class="cmd">${esc(cmd[2])}</span>` : ""}${link ? `<button class="more" data-wn="featlink" data-url="https://${esc(link[2])}">${esc(link[1])} ↗</button>` : ""}</div>` : "";
+      const mark = /forge/i.test(feat[1]) ? `<i class="mark">${WN_ANVIL}</i>` : `<i><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.sparkle}"/></svg></i>`;
+      const note = figs.length && plain.length > 1 ? plain.pop() : "";
+      const side = figs.length ? `<div class="wn-figs">${figs.map((m) => `<div class="wn-fig"><span class="v">${m[2] ? `${esc(m[2])} ` : ""}<b>${esc(m[3])}</b>${esc(m[4])}</span><span class="l">${esc(m[1])}</span></div>`).join("")}</div>${note ? `<div class="wn-fignote">${inline(note)}</div>` : ""}` : "";
+      return `<section class="wn-feat"><div class="wn-feat-t">${mark}<span>${esc(feat[1])}</span></div>${plain.map((t) => `<p>${inline(t)}</p>`).join("")}${side}${tryRow}</section>`;
+    }
     const [, kind, icon] = WN_GROUPS.find(([re]) => re.test(x.title)) || [null, "other", "dot"];
     const head = x.title ? `<h4><i><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[icon]}"/></svg></i>${esc(x.title)}</h4>` : "";
-    return `<section class="wn-group wn-${kind}">${head}<ul>${x.items.map((t) => `<li style="--i:${i++}">${inline(t)}</li>`).join("")}</ul></section>`;
+    const intro = x.intro.map((t) => `<p class="wn-intro">${inline(t)}</p>`).join("");
+    return `<section class="wn-group wn-${kind}">${head}${intro}${x.items.length ? `<ul>${x.items.map((t) => `<li style="--i:${i++}">${inline(t)}</li>`).join("")}</ul>` : ""}</section>`;
   }).join("");
 }
 const WN_KIRI = `<svg class="wn-kiri" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(6 0) skewX(-10)"><clipPath id="wnlid"><rect x="22" y="12" width="34" height="40" rx="10"/></clipPath>
   <rect x="22" y="12" width="34" height="40" rx="10" fill="#E0B420"/><g clip-path="url(#wnlid)"><rect x="10" y="0" width="60" height="21.5" fill="#F2CF5B"/></g>
   <g fill="#0F1419"><ellipse cx="41.5" cy="29" rx="3.1" ry="3.6"/><ellipse cx="50.5" cy="29" rx="3.1" ry="3.6"/></g></g>
   <g class="speed" fill="currentColor" opacity=".55"><rect x="5" y="21.5" width="13" height="5" rx="2.5"/><rect x="1" y="32" width="15" height="5" rx="2.5"/><rect x="7" y="42.5" width="7" height="5" rx="2.5"/></g></svg>`;
+/* A release's announcement, from the feed's `announce`: a short list of parts drawn here. A part
+   this Kiri does not know is skipped, and a picture is shown only as a picture (a data: address
+   the app fetched and checked, ui/announce.rs). style "narrow" is a poster on the card, "wide" a
+   sheet of its own. */
+const ANN_IMG = /^data:image\/(png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+\/=]+$/;
+function annParts(a) {
+  const blocks = Array.isArray(a?.blocks) ? a.blocks.filter((b) => b && typeof b === "object") : [];
+  const str = (v) => (typeof v === "string" ? v : "");
+  const inline = (t) => esc(str(t)).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+  const items = (b) => (Array.isArray(b.items) ? b.items : []);
+  const draw = {
+    title: (b) => !str(b.text) ? "" : `${str(b.label) ? `<div class="wn-ann-k">${esc(b.label)}</div>` : ""}<h3 class="wn-ann-t">${esc(str(b.text))}</h3>`,
+    text: (b) => (str(b.text) ? `<p>${inline(b.text)}</p>` : ""),
+    command: (b) => (str(b.text) ? `<div class="wn-try"><span class="cmd">${esc(b.text)}</span></div>` : ""),
+    list: (b) => (items(b).length ? `<ul class="wn-ann-l">${items(b).map((t) => `<li>${inline(t)}</li>`).join("")}</ul>` : ""),
+    figures: (b) => !items(b).length ? "" : `<div class="wn-figs">${items(b).slice(0, 3).map((f) => `<div class="wn-fig"><span class="v">${esc(str(f?.lead))}<b>${esc(str(f?.value))}</b></span><span class="l">${esc(str(f?.label))}</span></div>`).join("")}</div>`,
+    note: (b) => (str(b.text) ? `<div class="wn-fignote">${inline(b.text)}</div>` : ""),
+    button: (b) => (NOTES_URL.test(str(b.url)) && str(b.label) ? `<button class="more" data-wn="featlink" data-url="${esc(b.url)}">${b.url.startsWith("https://github.com/") ? `<svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.github}"/></svg>` : ""}${esc(b.label)} ↗</button>` : ""),
+  };
+  /* Only the parts named above: a type such as "toString" must not reach what every object has. */
+  const known = (b) => typeof b.type === "string" && Object.hasOwn(draw, b.type);
+  const html = (list) => list.map((b) => draw[b.type](b)).join("");
+  const img = blocks.find((b) => b.type === "image" && ANN_IMG.test(str(b.data)));
+  const side = blocks.filter((b) => b.type === "figures" || b.type === "note");
+  const main = blocks.filter((b) => known(b) && b.type !== "button" && !side.includes(b));
+  const mainHtml = html(main), sideHtml = html(side);
+  return { wide: a?.style === "wide", any: !!(img || mainHtml || sideHtml), main: mainHtml, side: sideHtml, links: html(blocks.filter((b) => b.type === "button")),
+    img: img ? `<img class="wn-poster" src="${img.data}" alt="${esc(str(img.alt))}">` : "" };
+}
+/* What's new for a Kiri release: offered (`installed` false), or once after updating to it. */
+function notesCard(u, installed) {
+  const p = u.announce ? annParts(u.announce) : null, ann = p?.any ? p : null;
+  const x = `<button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>`;
+  const vers = `${u.current && !installed ? `<span class="wn-ver old">${esc(u.current)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(u.version)}</span>`;
+  const title = tr("What's new in Kiri {version}", { version: esc(u.version) });
+  const sub = installed ? tr("You're on Kiri {version}.", { version: esc(u.version) }) : `${u.current ? `${tr("You have {version}.", { version: esc(u.current) })} ` : ""}${tr("Your containers keep running while it downloads.")}`;
+  const go = installed ? btn(tr("Got it"), 'data-wn="close"', "primary") : `${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span>`;
+  if (ann?.wide && wnView !== "all") {
+    return `<div class="wn-dialog wn-wide" role="dialog" aria-modal="true" aria-label="${title}">
+      ${x}${ann.img}
+      <div class="wn-ann${ann.side ? " two" : ""}"><div class="col"><div class="wn-vers">${vers}</div>${ann.main}</div>${ann.side ? `<div class="col">${ann.side}</div>` : ""}</div>
+      <div class="wn-foot"><span class="wn-links">${u.notes.trim() ? `<button class="more" data-wn="all">${tr("All changes")}</button>` : ""}${ann.links}</span>${go}</div>
+    </div>`;
+  }
+  const top = ann && !ann.wide && (ann.main || ann.side || ann.links) ? `<section class="wn-ann narrow">${ann.main}${ann.side}${ann.links ? `<div class="wn-try">${ann.links}</div>` : ""}</section>` : "";
+  return `<div class="wn-dialog" role="dialog" aria-modal="true" aria-labelledby="wn-title">
+    ${ann && !ann.wide ? ann.img : ""}
+    <div class="wn-hero">
+      ${x}
+      <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${vers}<i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
+      <h3 id="wn-title">${title}</h3>
+      <p>${sub}</p>
+    </div>
+    <div class="wn-body">${ann?.wide ? `<button class="wn-back" data-wn="annback">← ${tr("Back")}</button>` : ""}${top}${notesHtml(u.notes, !!ann)}</div>
+    <div class="wn-foot">${notesMore(u.notesUrl)}${go}</div>
+  </div>`;
+}
+let wnView = "ann"; // a wide announcement, or "all": its full list of changes
 function openNotes(kind = "app") {
   wnModal?.remove();
-  wnKind = kind;
+  if (kind !== "announce") ui.ann = null;
+  wnKind = kind; wnView = "ann";
   wnModal = document.createElement("div");
   wnModal.className = "scrim";
   document.body.append(wnModal);
@@ -7899,9 +8051,11 @@ function openNotes(kind = "app") {
     const a = ev.target.closest("[data-wn]")?.dataset.wn;
     if (ev.target === wnModal || a === "close") return closeNotes();
     if (a === "more") {
-      const url = wnKind === "forge" ? forgeState().notesUrl : ui.upd?.notesUrl;
+      const url = wnKind === "forge" ? forgeState().notesUrl : (wnKind === "announce" ? ui.ann : ui.upd)?.notesUrl;
       if (url) send("updatenotes", { name: url });
     }
+    if (a === "all" || a === "annback") { wnView = a === "all" ? "all" : "ann"; drawNotes(); }
+    if (a === "featlink") { const url = ev.target.closest("[data-wn]").dataset.url; if (NOTES_URL.test(url)) send("updatenotes", { name: url }); }
     if (a === "forgeupdate") { closeNotes(); forgeAction("update"); }
     if (a === "download" || a === "restart") { closeNotes(); updateAction(a); }
   });
@@ -7919,7 +8073,10 @@ function notesGo() {
     : btn(tr("Download"), 'data-wn="download"', "primary");
 }
 function escNotes(ev) { if (ev.key === "Escape") closeNotes(); }
-function closeNotes() { wnModal?.remove(); wnModal = null; document.removeEventListener("keydown", escNotes); }
+function closeNotes() {
+  wnModal?.remove(); wnModal = null; document.removeEventListener("keydown", escNotes);
+  if (wnKind === "announce") ui.ann = null;
+}
 function drawNotes() {
   if (!wnModal) return closeNotes();
   if (wnKind === "forge") {
@@ -7933,22 +8090,13 @@ function drawNotes() {
         <p>${fs.cur ? `${tr("You have {version}.", { version: esc(fs.cur) })} ` : ""}${tr("Updates in place — no container or Kiri restart needed.")}</p>
       </div>
       <div class="wn-body">${notesHtml(fs.notes)}</div>
-      <div class="wn-foot">${NOTES_URL.test(fs.notesUrl) ? `<button class="more" data-wn="more">${tr("Read more on runkiri.com ↗")}</button>` : `<span class="more"></span>`}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
+      <div class="wn-foot">${notesMore(fs.notesUrl)}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
     </div>`;
     return;
   }
-  const u = ui.upd;
+  const installed = wnKind === "announce", u = installed ? ui.ann : ui.upd;
   if (!u) return closeNotes();
-  wnModal.innerHTML = `<div class="wn-dialog" role="dialog" aria-modal="true" aria-labelledby="wn-title">
-    <div class="wn-hero">
-      <button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>
-      <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${u.current ? `<span class="wn-ver old">${esc(u.current)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(u.version)}</span><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
-      <h3 id="wn-title">${tr("What's new in Kiri {version}", { version: esc(u.version) })}</h3>
-      <p>${u.current ? `${tr("You have {version}.", { version: esc(u.current) })} ` : ""}${tr("Your containers keep running while it downloads.")}</p>
-    </div>
-    <div class="wn-body">${notesHtml(u.notes)}</div>
-    <div class="wn-foot">${NOTES_URL.test(u.notesUrl) ? `<button class="more" data-wn="more">${tr("Read more on runkiri.com ↗")}</button>` : `<span class="more"></span>`}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
-  </div>`;
+  wnModal.innerHTML = notesCard(u, installed);
 }
 
 /* A redraw while a mouse button is down replaces the button under the
@@ -9293,8 +9441,22 @@ window.kiri = {
         if (ui.upd && ui.upd.phase !== "available") break;
         // The 6-hourly check finds the same release: a card closed until the next launch stays closed.
         if (!e.manual && ui.upd?.hidden && ui.upd.version === r.version) break;
-        ui.upd = { phase: "available", version: r.version, current: e.current, notes: r.notes || "", notesUrl: r.notes_url || "", hidden: false };
-        renderUpdate(); break;
+        ui.upd = { phase: "available", version: r.version, current: e.current, notes: r.notes || "", notesUrl: r.notes_url || "", announce: r.announce || null, hidden: false };
+        renderUpdate();
+        // A wide announcement takes the window once; after that it is behind What's new, like any release.
+        if (!e.manual && r.announce?.style === "wide" && prefs.announceOffered !== r.version && annParts(r.announce).any) { setPref("announceOffered", r.version); openNotes("app"); }
+        break;
+      }
+      case "announce": {
+        // Once after updating: what the feed announces for the Kiri now running.
+        const r = e.release;
+        if (ui.ann || wnModal || prefs.announceSeen === r.version) break;
+        // Nothing this Kiri can draw: remembered too, so it is not asked for again.
+        if (!annParts(r.announce).any) { setPref("announceSeen", r.version); break; }
+        ui.ann = { version: r.version, current: "", notes: r.notes || "", notesUrl: r.notes_url || "", announce: r.announce };
+        openNotes("announce");
+        // Shown once: remembered as soon as it shows, so quitting with it open does not bring it back.
+        setPref("announceSeen", r.version); break;
       }
       case "updateprogress":
         if (!ui.upd) break;

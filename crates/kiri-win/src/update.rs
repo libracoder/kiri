@@ -80,6 +80,9 @@ pub struct Release {
     /// The MSI's size, for the progress bar when the server does not say.
     #[serde(default)]
     pub size: u64,
+    /// A big release's announcement, drawn by the window (announce.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announce: Option<serde_json::Value>,
 }
 
 /// Optional build-time 32-byte Ed25519 public key (64 hex characters).
@@ -384,6 +387,17 @@ pub fn latest() -> io::Result<Release> {
         verify_ed25519_with_key(pk, &rel)?;
     }
     Ok(rel)
+}
+
+/// A small file (an announcement's picture), at most `max` bytes.
+#[cfg(windows)]
+pub fn fetch_small(url: &str, max: u64) -> io::Result<Vec<u8>> {
+    // No -L: the address was checked; where a redirect leads was not.
+    let out = curl().args(["-fsS", "--max-time", "20", "--max-filesize", &max.to_string(), "--"]).arg(url).output()?;
+    if !out.status.success() || out.stdout.len() as u64 > max {
+        return Err(io::Error::other(first_line(&out.stderr, "could not fetch the picture")));
+    }
+    Ok(out.stdout)
 }
 
 /// The size the server says the file is, if it says.
@@ -1087,15 +1101,17 @@ fn feed_check(manual: bool) {
     }
     recheck::checked();
     match latest() {
-        Ok(r) if newer(&r.version, CURRENT) => {
+        Ok(mut r) if newer(&r.version, CURRENT) => {
+            crate::announce::prepare(&mut r);
             update_state("available", Some(&r.version), None);
             emit(json!({"type": "update", "release": r, "current": CURRENT, "manual": manual}).to_string());
         }
-        Ok(_) => {
+        Ok(r) => {
             update_state("uptodate", None, None);
             if manual {
                 emit(notice("ok", &trf("Kiri {version} is the newest version", &[("version", &CURRENT)])));
             }
+            crate::announce::after_update(r);
         }
         Err(e) => {
             update_state("error", None, Some(e.to_string()));
