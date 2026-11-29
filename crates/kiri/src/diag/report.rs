@@ -670,25 +670,25 @@ pub fn send(kind: &str, part: Part, created: SystemTime, text: &str) -> io::Resu
 
 /// Whether the person turned on sending crash reports (`"crashReports":
 /// true` in `ui.json`, which the window's Settings write). Off by default.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
+#[cfg(all(not(feature = "headless"), any(target_os = "macos", all(target_os = "linux", feature = "window"))))]
 pub fn crash_reports_on() -> bool {
     crate::ui::prefs()["crashReports"] == true
 }
 
 /// No window, no setting: a Linux host never sends crashes by itself.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "window"))))]
+#[cfg(any(feature = "headless", not(any(target_os = "macos", all(target_os = "linux", feature = "window")))))]
 pub fn crash_reports_on() -> bool {
     false
 }
 
 /// When crash reports were turned on, in Unix seconds. 0 for a setting from
 /// before this was kept: those people's waiting crashes still go.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
+#[cfg(all(not(feature = "headless"), any(target_os = "macos", all(target_os = "linux", feature = "window"))))]
 fn crash_reports_since() -> u64 {
     crate::ui::prefs()["crashReportsSince"].as_u64().unwrap_or(0)
 }
 
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "window"))))]
+#[cfg(any(feature = "headless", not(any(target_os = "macos", all(target_os = "linux", feature = "window")))))]
 fn crash_reports_since() -> u64 {
     0
 }

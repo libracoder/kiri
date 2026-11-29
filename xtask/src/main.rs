@@ -4,6 +4,7 @@
 //!   kernel   build the guest kernel into guest/out/Image (needs a Docker engine)
 //!   disk     make the empty data disk template guest/out/data.img (needs a Docker engine)
 //!   host     build the `kiri` binary and sign it with the virtualization entitlement
+//!   lite-macos  headless engine for macOS in target/lite-macos: no app, no CLI
 //!   app      host + target/Kiri.app: the guest, the icon and a bundled docker CLI,
 //!            Compose and buildx
 //!   app-dev  app + target/dev/Kiri Dev.app: the same app as a second Kiri, with
@@ -176,6 +177,7 @@ fn main() -> ExitCode {
         "docker-win-arm64" => docker_cli_arm64(&root.join("target/cli-cache")).map(|p| println!("{}", p.display())),
         "app" => app(&root, arch, false, Profile::Release).map(drop),
         "app-lite" => app(&root, arch, true, Profile::Release).map(drop),
+        "lite-macos" => lite_macos(&root, Profile::Release),
         // `app-dev builds`: Kiri Builds.app, a Kiri Dev of its own for one feature.
         "app-dev" => match std::env::args().nth(2) {
             Some(f) if f.is_empty() || !f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) || f == "dev" => {
@@ -193,7 +195,7 @@ fn main() -> ExitCode {
         "pack" => release(&root, &root.join(arch.app_dir(false)), arch),
         "all" => guest(&root, arch).and_then(|()| host(&root, arch, Profile::Release)),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|host|lite-macos|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
             return ExitCode::FAILURE;
         }
     };
@@ -306,6 +308,61 @@ fn host(root: &Path, arch: Arch, profile: Profile) -> io::Result<()> {
             .arg(&bin))?;
     }
     println!("{} ({} KiB)", bin.display(), fs::metadata(&bin)?.len() / 1024);
+    Ok(())
+}
+
+/// Like `host()`, but with the GUI compiled out. `--no-default-features` is
+/// required: the default feature set is the window on macOS.
+fn host_headless(root: &Path, arch: Arch, profile: Profile) -> io::Result<PathBuf> {
+    let mut build = Command::new(env!("CARGO"));
+    build.current_dir(root).arg("build").args(profile.cargo_args()).args(["-p", "kiri", "--no-default-features", "--features", "headless"]);
+    if !arch.native() {
+        build.args(["--target", arch.host_target()]);
+    }
+    run(&mut build)?;
+    let bin = arch.host_bin(root, profile);
+    if cfg!(target_os = "macos") {
+        run(Command::new("codesign").args(["--force", "--sign", "-", "--entitlements"])
+            .arg(root.join("crates/kiri/kiri.entitlements"))
+            .arg(&bin))?;
+    }
+    println!("{} ({} KiB)", bin.display(), fs::metadata(&bin)?.len() / 1024);
+    Ok(bin)
+}
+
+const LITE_MACOS_INSTALL: &str = "\
+kiri install
+docker context create kiri --docker host=unix://$HOME/.kiri/run/docker.sock
+
+This is Kiri Lite: the engine only. The docker CLI, Compose and buildx are
+not bundled here; use the ones you already have.
+";
+
+/// The engine-only macOS flavour: the same files as Linux's `kiri-lite`
+/// package, staged without an app bundle or bundled CLI tools.
+fn lite_macos(root: &Path, profile: Profile) -> io::Result<()> {
+    guest(root, Arch::Arm64)?;
+    let bin = host_headless(root, Arch::Arm64, profile)?;
+    let out = root.join("target/lite-macos");
+    fs::create_dir_all(out.join("guest"))?;
+    fs::copy(&bin, out.join("kiri"))?;
+    let guest_dir = Arch::Arm64.guest_out(root)?;
+    for f in [Arch::Arm64.kernel(), "initramfs.cpio"] {
+        fs::copy(guest_dir.join(f), out.join("guest").join(f))?;
+    }
+    let disk = guest_dir.join("data.img");
+    let tgz = guest_dir.join("data.img.tgz");
+    if !tgz.exists() {
+        run(Command::new("tar").args(["-cSzf"]).arg(&tgz).arg("-C").arg(&guest_dir).arg("data.img"))?;
+    }
+    fs::copy(&tgz, out.join("guest/data.img.tgz"))?;
+    fs::copy(root.join("LICENSE"), out.join("LICENSE"))?;
+    fs::copy(root.join("NOTICE"), out.join("NOTICE"))?;
+    fs::write(out.join("INSTALL.md"), LITE_MACOS_INSTALL)?;
+    if !disk.exists() {
+        println!("note: no guest data image was built; run `cargo xtask disk` before first use");
+    }
+    println!("{}", out.display());
     Ok(())
 }
 

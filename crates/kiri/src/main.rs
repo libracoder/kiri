@@ -17,7 +17,7 @@ mod boot;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod builds;
 // The engine stops when its app is deleted under it (kiri-win includes it
-// for Windows).
+// for Windows). Kept compiled in headless for engine callers; no app exists.
 #[cfg(unix)]
 mod appwatch;
 // Which builder plain `docker build` uses: Docker's or Kiri's.
@@ -90,7 +90,9 @@ mod scan;
 mod scan_cli;
 #[cfg(target_os = "macos")]
 mod setup;
-#[cfg(any(windows, test))]
+#[cfg(all(target_os = "macos", feature = "headless"))]
+mod installer;
+#[cfg(all(any(windows, test), not(feature = "headless")))]
 mod setup_win;
 #[cfg(unix)]
 mod usb;
@@ -104,7 +106,7 @@ mod vm_cli;
 mod wsl;
 #[cfg(any(unix, windows))]
 mod share;
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
+#[cfg(all(not(feature = "headless"), any(target_os = "macos", all(target_os = "linux", feature = "window"))))]
 mod ui;
 #[allow(dead_code)]
 mod weburl;
@@ -123,10 +125,14 @@ const USAGE_LINES: &[&str] = &[
     "       kiri daemon",
     #[cfg(target_os = "linux")]
     "       kiri bridge [--socket PATH]   (WSL2: the end of kiri-win.exe)",
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(not(feature = "headless"), any(target_os = "macos", target_os = "linux")))]
     "       kiri ui [--start] [--view containers|images|volumes|networks|builds]",
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "headless")))]
     "       kiri setup [--use] [--no-agent] [--no-profiles] | kiri setup --uninstall",
+    #[cfg(all(target_os = "macos", feature = "headless"))]
+    "       kiri install               install the daemon's LaunchAgent",
+    #[cfg(all(target_os = "macos", feature = "headless"))]
+    "       kiri uninstall             remove the daemon's LaunchAgent",
     #[cfg(windows)]
     "       kiri setup [--use]         ensure Kiri's docker context and CLI plugins in ~/.docker",
     #[cfg(any(unix, windows))]
@@ -175,10 +181,10 @@ const START_USAGE: &str = "usage: kiri start                 start Kiri after a 
 const DAEMON_USAGE: &str = "usage: kiri daemon";
 #[cfg(unix)]
 const RAW_USAGE: &str = "usage: kiri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [--timings] IMAGE [COMMAND...]\n       kiri raw pull <image> | raw images | raw rmi <image>...";
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(all(not(feature = "headless"), any(target_os = "macos", target_os = "linux", test)))]
 const UI_USAGE: &str = "usage: kiri ui [--start] [--view containers|images|volumes|networks|builds]";
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(all(not(feature = "headless"), any(target_os = "macos", target_os = "linux", test)))]
 fn parse_ui_args(rest: &[String]) -> std::io::Result<Option<(bool, Option<String>)>> {
     if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
         || matches!(rest.first().map(String::as_str), Some("help"))
@@ -231,7 +237,7 @@ enum Command<'a> {
     Bench(&'a [String]),
     #[cfg(target_os = "macos")]
     Boot(&'a [String]),
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(all(target_os = "macos", not(feature = "headless")), windows))]
     Setup(&'a [String]),
     #[cfg(any(unix, windows))]
     Share(&'a [String]),
@@ -264,8 +270,14 @@ enum Command<'a> {
     Update(&'a [String]),
     #[cfg(unix)]
     Diag(&'a [String]),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(not(feature = "headless"), any(target_os = "macos", target_os = "linux")))]
     Ui(&'a [String]),
+    #[cfg(all(target_os = "macos", feature = "headless"))]
+    HeadlessUi,
+    #[cfg(all(target_os = "macos", feature = "headless"))]
+    Install,
+    #[cfg(all(target_os = "macos", feature = "headless"))]
+    Uninstall,
     #[cfg(any(unix, windows))]
     Docker(&'a [String]),
     #[cfg(windows)]
@@ -297,8 +309,12 @@ impl<'a> Command<'a> {
             Some("bench") => Some(Command::Bench(&args[1..])),
             #[cfg(target_os = "macos")]
             Some("boot") => Some(Command::Boot(&args[1..])),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(all(target_os = "macos", not(feature = "headless")), windows))]
             Some("setup") => Some(Command::Setup(&args[1..])),
+            #[cfg(all(target_os = "macos", feature = "headless"))]
+            Some("install") => Some(Command::Install),
+            #[cfg(all(target_os = "macos", feature = "headless"))]
+            Some("uninstall") => Some(Command::Uninstall),
             #[cfg(any(unix, windows))]
             Some("share") => Some(Command::Share(&args[1..])),
             // `kiri 3000`: share a port straight away.
@@ -338,8 +354,10 @@ impl<'a> Command<'a> {
             Some("update") if !docker::is_container_update(&args[1..]) => Some(Command::Update(&args[1..])),
             #[cfg(unix)]
             Some("diag") => Some(Command::Diag(&args[1..])),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(all(not(feature = "headless"), any(target_os = "macos", target_os = "linux")))]
             Some("ui") => Some(Command::Ui(args)),
+            #[cfg(all(target_os = "macos", feature = "headless"))]
+            Some("ui") => Some(Command::HeadlessUi),
             #[cfg(any(unix, windows))]
             Some(c) if docker::handles(c) => Some(Command::Docker(args)),
             // Windows: the engine's commands, by the `kiri` in WSL.
@@ -374,9 +392,9 @@ fn main() -> ExitCode {
             Some("daemon") if !asking_help && args.len() == 1 => diag::Part::Daemon,
             // Only a build with the window: elsewhere `kiri ui` is a plain
             // command whose message must reach the terminal, not the log's pipe.
-            #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
+            #[cfg(all(not(feature = "headless"), any(target_os = "macos", all(target_os = "linux", feature = "window"))))]
             Some("ui") if !asking_help => diag::Part::Ui,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", not(feature = "headless")))]
             None if setup::launched_from_app() => diag::Part::Ui,
             _ => diag::Part::Cli,
         });
@@ -448,10 +466,14 @@ fn main() -> ExitCode {
         Some(Command::Bench(rest)) => bench::run(rest),
         #[cfg(target_os = "macos")]
         Some(Command::Boot(rest)) => boot::run(rest),
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "headless")))]
         Some(Command::Setup(rest)) => setup::run(rest),
         #[cfg(windows)]
         Some(Command::Setup(rest)) => setup_win::run(rest),
+        #[cfg(all(target_os = "macos", feature = "headless"))]
+        Some(Command::Install) => installer::install(),
+        #[cfg(all(target_os = "macos", feature = "headless"))]
+        Some(Command::Uninstall) => installer::uninstall(),
         #[cfg(any(unix, windows))]
         Some(Command::Share(rest)) => share::run(rest),
         #[cfg(unix)]
@@ -493,7 +515,7 @@ fn main() -> ExitCode {
         Some(Command::Update(rest)) => update::run(rest),
         #[cfg(unix)]
         Some(Command::Diag(rest)) => diag::run(rest),
-        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
+        #[cfg(all(not(feature = "headless"), any(target_os = "macos", all(target_os = "linux", feature = "window"))))]
         Some(Command::Ui(all)) => match parse_ui_args(&all[1..]) {
             Ok(None) => {
                 println!("{UI_USAGE}");
@@ -503,7 +525,7 @@ fn main() -> ExitCode {
             Err(e) => Err(e),
         },
         // The static engine has no window: the package's own build of it.
-        #[cfg(all(target_os = "linux", not(feature = "window")))]
+        #[cfg(all(target_os = "linux", not(feature = "window"), not(feature = "headless")))]
         Some(Command::Ui(all)) => match parse_ui_args(&all[1..]) {
             Ok(None) => {
                 println!("{UI_USAGE}");
@@ -512,6 +534,11 @@ fn main() -> ExitCode {
             Ok(Some(_)) => window(all),
             Err(e) => Err(e),
         },
+        #[cfg(all(target_os = "macos", feature = "headless"))]
+        Some(Command::HeadlessUi) => {
+            println!("kiri: this is a headless build (no window)");
+            Ok(())
+        }
         #[cfg(any(unix, windows))]
         Some(Command::Docker(all)) => {
             engine_version_check();
@@ -520,7 +547,7 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some(Command::Wsl(all)) => wsl::run(all),
         // Opening Kiri.app: set up on first launch, then the window.
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "headless")))]
         None if args.is_empty() && setup::launched_from_app() => {
             setup::first_launch();
             ui::run(true, None)
@@ -607,6 +634,22 @@ mod tests {
         assert!(!help.ends_with('\n'));
     }
 
+    #[cfg(all(target_os = "macos", feature = "headless"))]
+    #[test]
+    fn headless_usage_has_no_ui_or_setup_commands() {
+        let help = usage();
+        assert!(!help.contains("kiri ui"), "{help}");
+        assert!(!help.contains("kiri setup"), "{help}");
+        assert!(help.contains("kiri install"), "{help}");
+        assert!(help.contains("kiri uninstall"), "{help}");
+    }
+
+    #[cfg(all(target_os = "macos", feature = "headless"))]
+    #[test]
+    fn headless_ui_is_a_no_window_variant() {
+        assert!(matches!(Command::parse(&["ui".to_owned()]), Some(Command::HeadlessUi)));
+    }
+
     #[test]
     fn usage_lists_only_commands_for_this_os() {
         let help = usage();
@@ -617,23 +660,37 @@ mod tests {
         assert!(help.contains("kiri storage [status | reclaim]"), "help missing `kiri storage`:\n{help}");
         #[cfg(unix)]
         {
-            for unix_cmd in ["daemon", "ui", "build-with", "update", "raw"] {
+            for unix_cmd in ["daemon", "build-with", "update", "raw"] {
                 assert!(cmds.contains(&unix_cmd), "unix help missing `{unix_cmd}`:\n{help}");
             }
-            assert!(
-                help.contains("kiri ui [--start] [--view containers|images|volumes|networks|builds]"),
-                "unix help missing `kiri ui` views (including builds):\n{help}"
-            );
+            #[cfg(not(feature = "headless"))]
+            {
+                assert!(cmds.contains(&"ui"), "unix help missing `ui`:\n{help}");
+                assert!(
+                    help.contains("kiri ui [--start] [--view containers|images|volumes|networks|builds]"),
+                    "unix help missing `kiri ui` views (including builds):\n{help}"
+                );
+            }
         }
         #[cfg(target_os = "macos")]
         {
-            for mac_cmd in ["setup", "update", "vm", "import", "bench", "boot"] {
-                assert!(cmds.contains(&mac_cmd), "macOS help missing `{mac_cmd}`:\n{help}");
+            #[cfg(not(feature = "headless"))]
+            {
+                for mac_cmd in ["setup", "update", "vm", "import", "bench", "boot"] {
+                    assert!(cmds.contains(&mac_cmd), "macOS help missing `{mac_cmd}`:\n{help}");
+                }
             }
+            #[cfg(not(feature = "headless"))]
             assert!(
                 help.contains("kiri setup [--use] [--no-agent] [--no-profiles] | kiri setup --uninstall"),
                 "macOS help missing `kiri setup` flags:\n{help}"
             );
+            #[cfg(feature = "headless")]
+            {
+                for headless_cmd in ["install", "uninstall"] {
+                    assert!(cmds.contains(&headless_cmd), "headless help missing `{headless_cmd}`:\n{help}");
+                }
+            }
             assert!(help.contains("kiri update [--check]"), "macOS help missing `kiri update [--check]`:\n{help}");
             assert!(!cmds.contains(&"bridge"), "macOS help must not list Linux-only `bridge`:\n{help}");
         }
@@ -767,6 +824,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(not(feature = "headless"), any(target_os = "macos", target_os = "linux", test)))]
     #[test]
     fn parse_ui_args_handles_help_views_and_invalid_flags() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
