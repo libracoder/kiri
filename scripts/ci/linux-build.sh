@@ -7,6 +7,8 @@
 # - the docker CLI, Compose and buildx at their pins
 #   (packaging/linux/fetch-cli.sh), kept in target/linux-cli-<arch> for the
 #   host test (packaging/linux/test-host.sh)
+# - the pinned standalone kiri-forge (packaging/linux/fetch-forge.sh), so the
+#   packages bundle the same build engine as the Mac and Windows ones
 # - the window (kiri --features window, against this machine's glibc, GTK
 #   and WebKitGTK) for this machine's own architecture, when
 #   libwebkit2gtk-4.1-dev is installed; it goes in the full kiri package
@@ -43,6 +45,8 @@ fi
 for arch in x86_64 aarch64; do
   bash scripts/windows-engine.sh "$root" "$bins/$arch" "$arch"
   bash packaging/linux/fetch-cli.sh "target/linux-cli-$arch" "$HOME/.cache/kiri-linux-cli" "$arch"
+  bash packaging/linux/fetch-forge.sh "$bins/$arch" "$HOME/.cache/kiri-linux-cli" "$arch"
+  [ -x "$bins/$arch/kiri-forge" ] || { echo "no $bins/$arch/kiri-forge" >&2; exit 1; }
   w=; [ "$arch" = "$(uname -m)" ] && w=$window
   bash packaging/linux/build.sh "$bins/$arch" target/packages "$arch" "target/linux-cli-$arch" $w
 done

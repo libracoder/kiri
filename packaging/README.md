@@ -22,6 +22,7 @@ The CLI versions and their SHA-256s are pinned once, in
 
 ```sh
 packaging/linux/fetch-cli.sh target/linux-cli          # docker, compose, buildx, verified against cli_pins.rs
+packaging/linux/fetch-forge.sh target/linux-x86_64-musl   # kiri-forge, verified against cli_pins.rs
 packaging/linux/build.sh target/linux-x86_64-musl target/packages x86_64 target/linux-cli
 ```
 

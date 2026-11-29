@@ -2,7 +2,8 @@
 # Kiri's Linux packages from the static (musl) binaries:
 #   packaging/linux/build.sh <bindir> <outdir> [arch] [cli-dir] [window]
 #     bindir   holds kiri and kiri-init (cargo xtask linux: target/linux/release,
-#              or scripts/windows-engine.sh: target/linux-x86_64-musl)
+#              or scripts/windows-engine.sh: target/linux-x86_64-musl), and
+#              kiri-forge from fetch-forge.sh (else /usr/bin/kiri-forge links to kiri)
 #     outdir   gets the packages
 #     arch     x86_64 (default) or aarch64
 #     cli-dir  docker, docker-compose, docker-buildx from fetch-cli.sh; with it
@@ -71,6 +72,9 @@ stage_engine() { # root unitdir
   if [ -x "$bindir/kiri-forge" ]; then
     install -m 755 "$bindir/kiri-forge" "$1/usr/bin/"
   else
+    # A local build without fetch-forge.sh: kiri answers as kiri-forge itself.
+    # The release build always fetches the pinned one (scripts/ci/linux-build.sh).
+    echo "no $bindir/kiri-forge (run fetch-forge.sh): linking kiri-forge to kiri" >&2
     ln -sf kiri "$1/usr/bin/kiri-forge"
   fi
   ln -sf kiri-forge "$1/usr/bin/kfg"
