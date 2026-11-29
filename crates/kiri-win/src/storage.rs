@@ -17,6 +17,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The settings file, under `%LOCALAPPDATA%\Kiri`.
 pub const FILE: &str = "storage.json";
@@ -234,6 +235,112 @@ fn format_gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Coordinates concurrent storage operations (`active`) separately from whether
+/// `\\.\pipe\kiri` and the host relay must block connections (`pipe_blocked`).
+///
+/// `active` stays `true` across the entire `run_move` flow (`stopping` ->
+/// `copying` -> `switching` -> `restarting` -> container restarts) to prevent
+/// overlapping moves/resets/reclaims and keep Settings -> Storage progress
+/// visible. `pipe_blocked` is `true` ONLY while WSL is terminated and
+/// `ext4.vhdx` is being moved/imported/compacted, remaining `false` while
+/// `stopping` queries/stops containers and being cleared right before
+/// `restarting` calls `ensure_daemon()` so `kiri-win`'s own health check on
+/// `\\.\pipe\kiri` is never refused.
+#[derive(Debug, Default)]
+pub struct MoveGate {
+    active: AtomicBool,
+    pipe_blocked: AtomicBool,
+}
+
+impl MoveGate {
+    pub const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            pipe_blocked: AtomicBool::new(false),
+        }
+    }
+
+    pub fn begin_move(&self) -> bool {
+        !self.active.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_pipe_blocked(&self) -> bool {
+        self.pipe_blocked.load(Ordering::SeqCst)
+    }
+
+    pub fn block_pipe(&self) -> PipeBlockGuard<'_> {
+        self.pipe_blocked.store(true, Ordering::SeqCst);
+        PipeBlockGuard { gate: self, active: true }
+    }
+
+    pub fn finish_move(&self) {
+        self.pipe_blocked.store(false, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard keeping `pipe_blocked` set while WSL/VHDX is offline and clearing
+/// it on `release()` or early error return before `ensure_daemon()` runs.
+#[derive(Debug)]
+pub struct PipeBlockGuard<'a> {
+    gate: &'a MoveGate,
+    active: bool,
+}
+
+impl PipeBlockGuard<'_> {
+    pub fn release(mut self) {
+        self.active = false;
+        self.gate.pipe_blocked.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for PipeBlockGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.gate.pipe_blocked.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Checks that Kiri can write at `dir`. When the chosen target directory does
+/// not exist yet (`creates_subdir == true`), `dir` may be a Windows drive root
+/// such as `C:\` whose default NTFS ACL grants non-elevated users
+/// `FILE_ADD_SUBDIRECTORY` (`CreateDirectory`) without root-level `FILE_ADD_FILE`
+/// (`CreateFile`), so probe creating a temporary subdirectory and a file inside
+/// it rather than creating a loose file directly in `dir`.
+pub fn probe_writable_in(dir: &Path, creates_subdir: bool) -> io::Result<()> {
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".kiri-probe-{}-{seq}", std::process::id());
+    if creates_subdir {
+        let probe_dir = dir.join(name);
+        fs::create_dir(&probe_dir)?;
+        let probe_file = probe_dir.join("probe");
+        let res = (|| {
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&probe_file)?;
+            io::Write::write_all(&mut f, b"kiri")?;
+            f.sync_all()
+        })();
+        let _ = fs::remove_file(&probe_file);
+        let _ = fs::remove_dir(&probe_dir);
+        res
+    } else {
+        let probe = dir.join(name);
+        let res = (|| {
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
+            io::Write::write_all(&mut f, b"kiri")?;
+            f.sync_all()
+        })();
+        let _ = fs::remove_file(&probe);
+        res
+    }
+}
+
 /// Pure validation helper shared between Windows production code and host tests.
 pub fn validate_target(
     current: &Path,
@@ -242,7 +349,21 @@ pub fn validate_target(
     copy: bool,
     fs_type: impl FnOnce(&Path) -> io::Result<String>,
     free_bytes: impl FnOnce(&Path) -> io::Result<u64>,
-    probe_write: impl FnOnce(&Path) -> io::Result<()>,
+    probe_write: impl FnOnce(&Path, bool) -> io::Result<()>,
+) -> Result<Checked, String> {
+    validate_target_with_near(current, target_raw, used_bytes, copy, |t| t.ancestors().find(|p| p.is_dir()), fs_type, free_bytes, probe_write)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_target_with_near(
+    current: &Path,
+    target_raw: &str,
+    used_bytes: u64,
+    copy: bool,
+    find_near: impl FnOnce(&Path) -> Option<&Path>,
+    fs_type: impl FnOnce(&Path) -> io::Result<String>,
+    free_bytes: impl FnOnce(&Path) -> io::Result<u64>,
+    probe_write: impl FnOnce(&Path, bool) -> io::Result<()>,
 ) -> Result<Checked, String> {
     let trimmed = target_raw.trim();
     if !is_local_windows_path(trimmed) {
@@ -276,12 +397,13 @@ pub fn validate_target(
             return Err(format!("{} isn't empty and doesn't hold Kiri's data: choose an empty folder, or make a new one", target.display()));
         }
     }
-    let near = target.ancestors().find(|p| p.is_dir()).ok_or_else(|| format!("{} isn't on any connected drive", target.display()))?;
+    let near = find_near(&target).ok_or_else(|| format!("{} isn't on any connected drive", target.display()))?;
     let fs = fs_type(near).map_err(|e| format!("{}: {e}", near.display()))?;
     if refused_fs(&fs) {
         return Err(format!("{} is on a {fs} drive, which can't hold Kiri's WSL disk: choose a folder on an NTFS drive", target.display()));
     }
-    probe_write(near).map_err(|e| format!("Kiri can't write in {}: {e}", near.display()))?;
+    let creates_subdir = !same_path(&target, near);
+    probe_write(near, creates_subdir).map_err(|e| format!("Kiri can't write in {}: {e}", near.display()))?;
     let needed = if copy { used_bytes + headroom(used_bytes) } else { headroom(0) };
     let free = free_bytes(near).map_err(|e| format!("{}: {e}", near.display()))?;
     if free < needed {
@@ -296,7 +418,6 @@ mod imp {
     use serde_json::{Value, json};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, PoisonError};
 
     use crate::engine::{Cmd, emit, notice, send, tr, trf};
@@ -313,15 +434,17 @@ mod imp {
     }
 
     static MOVE: Mutex<Moving> = Mutex::new(Moving { to: None, phase: "", done: 0, total: 0, error: None });
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static GATE: MoveGate = MoveGate::new();
     static RECLAIMING: AtomicBool = AtomicBool::new(false);
 
     fn state() -> std::sync::MutexGuard<'static, Moving> {
         MOVE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether `\\.\pipe\kiri` and the host relay must currently refuse/defer
+    /// connections because WSL is stopped and `ext4.vhdx` is moving or compacting.
     pub fn moving() -> bool {
-        ACTIVE.load(Ordering::SeqCst)
+        GATE.is_pipe_blocked()
     }
 
     fn vhdx_allocated(path: &Path) -> Option<u64> {
@@ -443,15 +566,8 @@ mod imp {
         Ok(String::from_utf16_lossy(&fs_buf[..end]))
     }
 
-    fn probe_writable(dir: &Path) -> io::Result<()> {
-        let probe = dir.join(format!(".kiri-probe-{}", std::process::id()));
-        let res = (|| {
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
-            io::Write::write_all(&mut f, b"kiri")?;
-            f.sync_all()
-        })();
-        let _ = fs::remove_file(&probe);
-        res
+    fn probe_writable(dir: &Path, creates_subdir: bool) -> io::Result<()> {
+        probe_writable_in(dir, creates_subdir)
     }
 
     pub fn report() -> Value {
@@ -462,7 +578,7 @@ mod imp {
         let root = missing.unwrap_or_else(|| choice.as_ref().map(|c| c.path.clone()).unwrap_or_else(|| default.clone()));
         let custom = !same_path(&root, &default);
         let old = choice.and_then(|c| c.previous).filter(|p| !same_path(p, &root) && p.is_dir());
-        let active = moving();
+        let active = GATE.is_active();
         let m = state();
         let near = root.ancestors().find(|p| p.is_dir());
         let (disk_host, disk_in_use, disk_limit, reclaimable) = if !is_missing && !active {
@@ -562,27 +678,42 @@ mod imp {
             emit_report();
             return;
         }
+        if RECLAIMING.load(Ordering::SeqCst) {
+            emit(notice("error", &tr("Disk reclaim is already running")));
+            return;
+        }
         let target = PathBuf::from(&target_str);
-        if ACTIVE.swap(true, Ordering::SeqCst) {
+        if !GATE.begin_move() {
             emit(notice("error", &tr("Kiri's data is moving already")));
             return;
         }
+        if RECLAIMING.load(Ordering::SeqCst) {
+            GATE.finish_move();
+            emit(notice("error", &tr("Disk reclaim is already running")));
+            return;
+        }
+        let was_stopped = crate::serve::is_stopped();
         *state() = Moving { to: Some(target.clone()), phase: "stopping", done: 0, total: used, error: None };
         emit_report();
 
         let result = (|| -> io::Result<Vec<String>> {
-            let running = if !is_unavail && crate::client::alive_quick() {
+            // Query running containers and park the daemon (`POST /kiri/sleep`,
+            // NOT `POST /kiri/stop` which marks Kiri permanently stopped on
+            // both the daemon and `serve.rs`'s `on_external_stop` gate) BEFORE
+            // blocking `\\.\pipe\kiri`.
+            let running = if !was_stopped && !is_unavail && crate::client::alive_quick() {
                 let list = crate::client::get_quick("/containers/json").ok();
                 let ids: Vec<String> = list
                     .as_ref()
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|c| c["Id"].as_str().map(str::to_owned)).collect())
                     .unwrap_or_default();
-                let _ = crate::client::request("POST", "/kiri/stop", None);
+                let _ = crate::client::request("POST", "/kiri/sleep", None);
                 ids
             } else {
                 Vec::new()
             };
+            let pipe_guard = GATE.block_pipe();
             crate::serve::renew_bridge();
             let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
             fs::create_dir_all(&target)?;
@@ -613,24 +744,31 @@ mod imp {
                 write_at(&config_path(), &Choice { path: target.clone(), previous: None })?;
             }
 
-            set_phase("restarting", 0, 0);
-            crate::serve::renew_bridge();
-            crate::engine::ensure_daemon()?;
-            Ok(if fresh || is_unavail { Vec::new() } else { running })
+            // Unblock `\\.\pipe\kiri` and the host relay BEFORE restarting the
+            // engine (`GATE.is_active()` stays true for concurrency & UI state),
+            // so `ensure_daemon()` -> `client::wait_alive()` can reach the new
+            // daemon over the pipe.
+            pipe_guard.release();
+            if !was_stopped {
+                set_phase("restarting", 0, 0);
+                crate::serve::renew_bridge();
+                crate::engine::ensure_daemon()?;
+            }
+            Ok(if was_stopped || fresh || is_unavail { Vec::new() } else { running })
         })();
 
         match result {
             Ok(running) => {
+                for id in &running {
+                    let _ = crate::client::request("POST", &format!("/containers/{id}/start"), None);
+                }
                 {
                     let mut m = state();
                     m.to = None;
                     m.phase = "";
                     m.error = None;
                 }
-                ACTIVE.store(false, Ordering::SeqCst);
-                for id in &running {
-                    let _ = crate::client::request("POST", &format!("/containers/{id}/start"), None);
-                }
+                GATE.finish_move();
                 emit(notice("ok", &trf("Kiri's data moved to {path}", &[("path", &target.display().to_string())])));
                 emit_report();
                 send(Cmd::Refresh);
@@ -643,8 +781,10 @@ mod imp {
                     m.phase = "";
                     m.error = Some(e.to_string());
                 }
-                ACTIVE.store(false, Ordering::SeqCst);
-                let _ = crate::engine::ensure_daemon();
+                GATE.finish_move();
+                if !was_stopped {
+                    let _ = crate::engine::ensure_daemon();
+                }
                 emit(notice("error", &e.to_string()));
                 emit_report();
             }
@@ -751,7 +891,7 @@ mod imp {
 
     pub fn remove_old() {
         std::thread::spawn(|| {
-            if moving() {
+            if GATE.is_active() {
                 emit(notice("error", &tr("Kiri's data is moving already")));
                 return;
             }
@@ -825,7 +965,7 @@ mod imp {
         std::thread::Builder::new()
             .name("kiri-storage-reclaim".into())
             .spawn(|| {
-                if moving() {
+                if GATE.is_active() {
                     emit(json!({"type": "storagereclaimed", "error": tr("Kiri's data is moving already")}).to_string());
                     return;
                 }
@@ -840,6 +980,10 @@ mod imp {
                     }
                 }
                 let _guard = Guard;
+                if GATE.is_active() {
+                    emit(json!({"type": "storagereclaimed", "error": tr("Kiri's data is moving already")}).to_string());
+                    return;
+                }
                 let t0 = std::time::Instant::now();
                 let distro = distro_name();
                 let vhdx = current_vhdx();
@@ -877,19 +1021,24 @@ mod imp {
                 let still_reclaimable = reclaimable_bytes(Some(mid), in_use_before).unwrap_or(0) > 0 || mid >= before;
                 let mut compact_err: Option<String> = None;
                 if still_reclaimable && vhdx.is_file() {
-                    if crate::client::alive_quick() {
-                        let _ = crate::client::request("POST", "/kiri/stop", None);
+                    let was_stopped = crate::serve::is_stopped();
+                    if !was_stopped && crate::client::alive_quick() {
+                        let _ = crate::client::request("POST", "/kiri/sleep", None);
                     }
+                    let pipe_guard = GATE.block_pipe();
                     crate::serve::renew_bridge();
                     let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
                     if let Err(e) = compact_vhdx(&vhdx) {
                         crate::serve::log(&format!("storage reclaim compact failed: {e}"));
                         compact_err = Some(e.to_string());
                     }
-                    crate::serve::renew_bridge();
-                    let _ = crate::engine::ensure_daemon();
-                    for id in &running {
-                        let _ = crate::client::request("POST", &format!("/containers/{id}/start"), None);
+                    pipe_guard.release();
+                    if !was_stopped {
+                        crate::serve::renew_bridge();
+                        let _ = crate::engine::ensure_daemon();
+                        for id in &running {
+                            let _ = crate::client::request("POST", &format!("/containers/{id}/start"), None);
+                        }
                     }
                 }
                 let after = vhdx_allocated(&vhdx).unwrap_or(mid);
@@ -994,7 +1143,7 @@ mod tests {
     fn validate_target_checks_path_fs_space_and_contents() {
         let ok_fs = |_: &Path| Ok("NTFS".to_owned());
         let plenty = |_: &Path| Ok(100_000_000_000u64);
-        let writable = |_: &Path| Ok(());
+        let writable = |_: &Path, _: bool| Ok(());
         let cur = Path::new(r"C:\Users\u\AppData\Local\Kiri\wsl\kiri");
         assert!(validate_target(cur, r"relative\path", 0, true, ok_fs, plenty, writable).unwrap_err().contains("local drive path"));
         assert!(validate_target(cur, r"\\nas\share\kiri", 0, true, ok_fs, plenty, writable).unwrap_err().contains("local drive path"));
@@ -1010,6 +1159,97 @@ mod tests {
         let r = validate_target(cur, r"D:\Kiri", 5_000_000_000, true, |_| Ok("exFAT".into()), plenty, writable);
         assert!(r.is_err());
         let _ = (Checked { needed: 0, free: 0, replaces: false }, IGNORED, MOVING, format_gb(1_000_000_000));
+    }
+
+    #[test]
+    fn move_gate_keeps_active_lock_while_unblocking_pipe_for_stop_and_restart() {
+        let gate = MoveGate::new();
+        assert!(!gate.is_active() && !gate.is_pipe_blocked());
+
+        // 1. Stopping phase: single-flight lock held, pipe stays open so `/containers/json` and `/kiri/sleep` succeed.
+        assert!(gate.begin_move());
+        assert!(!gate.begin_move(), "concurrent move must be rejected");
+        assert!(gate.is_active());
+        assert!(!gate.is_pipe_blocked(), "pipe must stay unblocked during pre-stop container query");
+
+        // 2. Copying / switching phase: WSL is terminated, pipe blocked against external clients.
+        let guard = gate.block_pipe();
+        assert!(gate.is_active() && gate.is_pipe_blocked());
+
+        // 3. Restarting phase: pipe unblocked BEFORE `ensure_daemon()`, while `active` still blocks concurrent moves.
+        guard.release();
+        assert!(gate.is_active(), "move must remain active while restarting daemon and containers");
+        assert!(!gate.is_pipe_blocked(), "pipe must be unblocked so ensure_daemon() wait_alive() succeeds");
+        assert!(!gate.begin_move(), "concurrent move must still be rejected during restart");
+
+        gate.finish_move();
+        assert!(!gate.is_active() && !gate.is_pipe_blocked());
+
+        // 4. Early error during offline phase: dropping guard unblocks pipe automatically before recovery `ensure_daemon()`.
+        assert!(gate.begin_move());
+        {
+            let _guard = gate.block_pipe();
+            assert!(gate.is_pipe_blocked());
+        }
+        assert!(!gate.is_pipe_blocked(), "dropping PipeBlockGuard on error must unblock pipe");
+        assert!(gate.is_active());
+        gate.finish_move();
+    }
+
+    #[test]
+    fn validate_target_and_probe_allow_nonexistent_child_under_drive_root() {
+        let cur = Path::new(r"C:\Users\u\AppData\Local\Kiri\wsl\kiri");
+        let c_root = Path::new(r"C:\");
+        // Windows `C:\` ACL grants non-elevated users `FILE_ADD_SUBDIRECTORY` (`creates_subdir == true`)
+        // while denying loose file creation directly in `C:\` (`creates_subdir == false`).
+        let win_drive_root_acl = |dir: &Path, creates_subdir: bool| {
+            if same_path(dir, c_root) && !creates_subdir {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "Access is denied. (os error 5)"))
+            } else {
+                Ok(())
+            }
+        };
+
+        // Non-existent `C:\kiri-custom-storage` has `near = C:\` -> `creates_subdir == true` -> succeeds!
+        let checked = validate_target_with_near(
+            cur,
+            r"C:\kiri-custom-storage",
+            2_000_000_000,
+            true,
+            |_| Some(c_root),
+            |_| Ok("NTFS".into()),
+            |_| Ok(80_000_000_000),
+            win_drive_root_acl,
+        )
+        .expect("non-existent child folder under C:\\ must pass subdir write probe");
+        assert_eq!(checked.needed, 2_000_000_000 + headroom(2_000_000_000));
+        assert!(!checked.replaces);
+
+        // Existing folder (`near == target`) -> `creates_subdir == false` -> probes direct file creation.
+        let existing = Path::new(r"C:\kiri-existing");
+        let saw_direct = std::cell::Cell::new(false);
+        validate_target_with_near(
+            cur,
+            r"C:\kiri-existing",
+            0,
+            false,
+            |_| Some(existing),
+            |_| Ok("NTFS".into()),
+            |_| Ok(80_000_000_000),
+            |_, creates_subdir| {
+                saw_direct.set(!creates_subdir);
+                Ok(())
+            },
+        )
+        .expect("existing folder must probe direct file write");
+        assert!(saw_direct.get());
+
+        // Real filesystem probe_writable_in exercises both modes and leaves zero `.kiri-probe-*` entries behind.
+        let d = scratch("probe-modes");
+        probe_writable_in(&d, true).expect("subdir probe must succeed");
+        probe_writable_in(&d, false).expect("direct file probe must succeed");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "probe must clean up temporary entries");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
