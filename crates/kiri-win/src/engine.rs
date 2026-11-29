@@ -1146,6 +1146,29 @@ fn builds_event() -> String {
     .to_string()
 }
 
+/// Build history is only useful while its view is visible. The page normally
+/// stops asking when hidden, but WebView timers can race with the tray hide;
+/// guard here too, and never let a slow Buildx query pile up child processes (#1016).
+fn spawn_builds() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+
+    if !crate::app::is_visible() || BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    std::thread::spawn(|| {
+        struct Reset(&'static AtomicBool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(&BUSY);
+        if crate::app::is_visible() {
+            emit(builds_event());
+        }
+    });
+}
+
 /// Which builder docker build uses, as chosen (crate::buildwith). An older
 /// Kiri named its builder in the user's BUILDX_BUILDER, which sent every
 /// build to Kiri whatever docker used: that goes, as Kiri's.
@@ -1797,7 +1820,7 @@ pub fn on_message(msg: &str) {
         "usbattach" | "usbdetach" | "usbinstall" => crate::usb::handle(if c.cmd == "usbattach" { "usbattach" } else if c.cmd == "usbdetach" { "usbdetach" } else { "usbinstall" }, c.name),
         // The Builds view: BuildKit's history, read only while the view is open.
         "builds" => {
-            std::thread::spawn(|| emit(builds_event()));
+            spawn_builds();
         }
         "build" => {
             std::thread::spawn(move || {
