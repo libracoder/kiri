@@ -7,7 +7,13 @@ pub mod access;
 mod api;
 mod apparmor;
 pub(crate) mod binds;
+#[cfg(target_os = "linux")]
+mod bindstage;
+mod buildcache;
 mod builder;
+mod buildfetch;
+mod buildports;
+mod buildssh;
 mod caller;
 mod daemon_json;
 pub mod dns;
@@ -30,6 +36,7 @@ mod mirror;
 mod http;
 mod logfile;
 mod names;
+mod nativebuild;
 mod network;
 #[cfg(target_os = "macos")]
 pub(crate) mod nfs;
@@ -305,6 +312,18 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         },
     };
     let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
+    // With the native builder switched on, the store's checks are on from
+    // the start, and what a crash, a kill or a full disk left half-written
+    // goes before anything can use it (`Store::check` says exactly what it
+    // deletes). Switched off, start-up is what it was before the builder.
+    if nativebuild::enabled(None) {
+        store.use_native_checks();
+        let checked = Instant::now();
+        match store.check() {
+            Ok(repairs) => diag::info!("image store checked", ms = checked.elapsed().as_millis(), repairs = repairs.len()),
+            Err(e) => diag::warn!("image store not checked", error = e),
+        }
+    }
     // Before any container starts (the boot restarts some): on a Linux host
     // with AppArmor, Kiri's profile is loaded now, once.
     #[cfg(target_os = "linux")]
@@ -337,6 +356,9 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     });
     // The managed BuildKit stops itself when builds have been idle a while.
     builder::watch(engine.clone());
+    // What builds of an engine that stopped mid-build left (spools, staged
+    // binds, downloads), before anything else is built.
+    nativebuild::sweep_at_start();
     // A Kubernetes node the engine restarted gets its kubectl context.
     crate::k8s::sync_at_start();
     // Kiri Dev leaves *.kiri.local and ports 80 and 443 to the installed
@@ -411,6 +433,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         if let Some(ws) = WSL_SOCKETS.get() {
             ws.remove_socket_files();
         }
+        crate::forge_mgr::shutdown_worker();
         on_signal.shutdown();
         // Give the guest a moment to power off before the VM is released.
         std::thread::sleep(std::time::Duration::from_millis(50));

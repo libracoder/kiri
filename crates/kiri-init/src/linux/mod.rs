@@ -19,7 +19,11 @@ mod pid1;
 mod relay;
 mod rmtree;
 mod roots;
+mod rosetta;
 mod seccomp;
+mod stepdiff;
+mod stepmounts;
+mod stepssh;
 mod swap;
 mod sys;
 mod tarnum;
@@ -761,8 +765,7 @@ fn mac_readahead() -> io::Result<()> {
 }
 
 /// x86-64 Linux binaries through Rosetta, when the Mac shares it: amd64
-/// images then run as they do on Docker Desktop and OrbStack. The `F` flag
-/// opens the interpreter now, so it works inside every container's mounts.
+/// images then run as they do on Docker Desktop and OrbStack.
 #[cfg(target_arch = "aarch64")]
 fn rosetta() {
     sys::mkdir(c"/run/rosetta", 0o755);
@@ -773,15 +776,9 @@ fn rosetta() {
         eprintln!("kiri-init: no binfmt_misc ({e}); amd64 images will not run");
         return;
     }
-    const X86_64: &str = concat!(
-        ":rosetta:M::",
-        r"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00",
-        ":",
-        r"\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff",
-        ":/run/rosetta/rosetta:CF",
-    );
-    if let Err(e) = sys::write_file("/proc/sys/fs/binfmt_misc/register", X86_64) {
-        eprintln!("kiri-init: registering Rosetta: {e}");
+    match sys::write_file("/proc/sys/fs/binfmt_misc/register", &rosetta::binfmt_line("/run/rosetta/rosetta")) {
+        Ok(()) => rosetta::set_registered(),
+        Err(e) => eprintln!("kiri-init: registering Rosetta: {e}"),
     }
 }
 

@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-flate2 = "1"
+# flate2: plain-tar layers are gzipped on their way out (save, push), as
+# BuildKit's are; already in the workspace for pulls and ADD.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 kiri-proto = { path = "../kiri-proto" }
 kiri-zstd = { path = "../kiri-zstd" }
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +27,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 webpki-root-certs = "1"
+# ruzstd: compress::ZstdFrames reads a zstd layer whole (every frame), with
+# the decoder the engine and the guest already unpack layers with.
+ruzstd = "0.9"
+# libc: whether the process that wrote a leftover file is still alive.
+libc = "0.2"
 
 # The roots an administrator distrusted (roots.rs): "Never Trust" in the
 # macOS trust settings, the Windows Disallowed store. Both already come in
@@ -40,6 +47,11 @@ schannel = "0.1"
 # registries and merged-root trust (#303).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 ruzstd = "0.9"
+
+[features]
+# Named kill points on the commit path for the crash tests (src/fault.rs);
+# never on in a release build.
+fault-inject = []
 
 [lints]
 workspace = true

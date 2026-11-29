@@ -21,6 +21,8 @@ pkg=target/deb/kiri_${version}_${arch}
 rm -rf "$pkg"
 install -d "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/lib/kiri" "$pkg/usr/lib/systemd/system" "$pkg/usr/share/applications"
 install -m 755 target/release/kiri target/release/kiri-init "$pkg/usr/bin/"
+ln -sf kiri "$pkg/usr/bin/kiri-forge"
+ln -sf kiri-forge "$pkg/usr/bin/kfg"
 install -m 755 target/window/release/kiri "$pkg/usr/lib/kiri/kiri-window"
 sed 's|^ExecStart=/usr/local/bin/kiri daemon|ExecStart=/usr/bin/kiri daemon|' contrib/linux/kiri.service >"$pkg/usr/lib/systemd/system/kiri.service"
 install -m 644 contrib/linux/kiri.desktop "$pkg/usr/share/applications/kiri.desktop"

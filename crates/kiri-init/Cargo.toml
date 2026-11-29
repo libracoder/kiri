@@ -10,12 +10,16 @@ publish.workspace = true
 kiri-proto = { path = "../kiri-proto" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 kiri-zstd = { path = "../kiri-zstd" }
 libc = "0.2"
 ruzstd = "0.9"
 sha2 = "0.11"
 tar = "0.4"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The frames the zstd layer tests unpack.
+ruzstd = "0.9"
 
 [lints]
 workspace = true

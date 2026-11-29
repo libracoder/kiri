@@ -117,6 +117,9 @@
         <File Id="KiriWinExe" Source="$(Bundle)\kiri-win.exe" />
         <File Id="KiriEngine" Source="$(Bundle)\kiri" />
         <File Id="KiriInit" Source="$(Bundle)\kiri-init" />
+        <?ifdef HasForge ?>
+        <File Id="KiriForge" Source="$(Bundle)\kiri-forge" />
+        <?endif?>
         <File Id="KiriLinux" Source="$(Bundle)\kiri-linux.tar.gz" />
         <File Id="InstallSh" Source="$(Bundle)\install.sh" />
         <File Id="KiriPs1" Source="$(Bundle)\kiri.ps1" />

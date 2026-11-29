@@ -110,6 +110,13 @@ thread_local! {
 /// When `writable` is true (containers without `--read-only`), refuses a
 /// read-only / `emergency_ro` upper filesystem or read-only overlay fallback.
 pub fn acquire(paths: &Paths, id: &str, layers: &[&str], writable: bool) -> io::Result<PathBuf> {
+    acquire_opts(paths, id, layers, writable, false)
+}
+
+/// As [`acquire`], with `volatile` set for ephemeral single-shot build `RUN`
+/// steps whose upper layer is synced once at build commit rather than on every
+/// in-step `fsync`.
+pub fn acquire_opts(paths: &Paths, id: &str, layers: &[&str], writable: bool, volatile: bool) -> io::Result<PathBuf> {
     container::valid_id(id)?;
     let base = paths.containers.join(id);
     if !TABLE.with_borrow_mut(|t| t.take(&base, layers)) {
@@ -122,7 +129,7 @@ pub fn acquire(paths: &Paths, id: &str, layers: &[&str], writable: bool) -> io::
         }
         return Ok(rootfs);
     }
-    container::mount_rootfs(paths, id, layers, writable).inspect_err(|_| TABLE.with_borrow_mut(|t| t.forget(&base)))
+    container::mount_rootfs_opts(paths, id, layers, writable, volatile).inspect_err(|_| TABLE.with_borrow_mut(|t| t.forget(&base)))
 }
 
 /// Layer hex digests currently held by any active overlay mount.
@@ -161,6 +168,8 @@ pub fn release(base: &Path) {
 pub fn remove(base: &Path) {
     if TABLE.with_borrow_mut(|t| t.doom(base)) {
         let _ = sys::umount_lazy(&base.join("rootfs"));
+        // A build step's own mounts (overlays of layers, a secret's tmpfs).
+        super::stepmounts::unmount_all(base);
         let _ = super::rmtree::remove_tree(base);
     }
 }

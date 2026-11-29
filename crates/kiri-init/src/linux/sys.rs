@@ -671,6 +671,36 @@ pub fn exec_fail(fd: RawFd, exe: &CStr, err: io::Error, init: bool) -> ! {
     }
 }
 
+/// What a build step's start failure says on stderr before the reason; the
+/// daemon takes that line as the step's failure, not as its output.
+pub const STEP_START_FAILED: &str = "kiri: cannot start step: ";
+
+/// A build step that could not be started at all (its USER is unknown):
+/// the reason on its own line, exit code 127.
+pub fn step_start_fail(fd: RawFd, why: &str) -> ! {
+    let msg = format!("{STEP_START_FAILED}{}\n", one_line(why));
+    // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
+    unsafe {
+        libc::write(fd, msg.as_ptr().cast(), msg.len());
+        libc::_exit(127)
+    }
+}
+
+/// A build step's program that would not run: the same words on stderr,
+/// and exit code 1, as BuildKit's runc reports a start that failed.
+pub fn step_exec_fail(fd: RawFd, exe: &CStr, err: io::Error) -> ! {
+    let exe = exe.to_string_lossy();
+    let path = Path::new(&*exe);
+    let found = Found { exists: path.exists(), dir: path.is_dir() };
+    let (_, why) = exec_failure(&exe, &err, found, true);
+    let msg = format!("kiri: cannot start container process: {}\n", one_line(&why));
+    // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
+    unsafe {
+        libc::write(fd, msg.as_ptr().cast(), msg.len());
+        libc::_exit(1)
+    }
+}
+
 /// What is at the path execve refused.
 #[derive(Clone, Copy, Default)]
 pub struct Found {

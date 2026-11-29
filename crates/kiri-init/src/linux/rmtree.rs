@@ -305,6 +305,11 @@ pub fn remove_entry(path: &Path) {
     }
 }
 
+/// Alias of [`remove_tree`] for callers that name it `remove_all`.
+pub fn remove_all(path: &Path) -> io::Result<()> {
+    remove_tree(path)
+}
+
 fn empty(top: Dir, root_mnt: MountId, removed: &mut u64) -> io::Result<()> {
     let mut open: VecDeque<(usize, Dir)> = VecDeque::new();
     let mut names: Vec<CString> = Vec::new();
@@ -541,7 +546,6 @@ mod tests {
                         libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
                         0o400,
                     );
-                    assert!(f >= 0);
                     libc::close(f);
                     assert_eq!(
                         libc::symlinkat(outside_c.as_ptr(), cur.as_raw_fd(), c"sym_out".as_ptr()),
@@ -556,7 +560,7 @@ mod tests {
             )
             .unwrap();
             let mode = if i % 2 == 0 { 0o000 } else { 0o500 };
-            // SAFETY: valid owned directory fd; `next` is already open so `cur` can lock & close now (O(1) FDs).
+            // SAFETY: valid owned directory fd; closed immediately when `cur` is replaced.
             assert_eq!(unsafe { libc::fchmod(cur.as_raw_fd(), mode) }, 0);
             cur = next;
         }

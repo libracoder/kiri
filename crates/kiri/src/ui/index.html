@@ -890,6 +890,7 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .statusbar .upd svg { width: 12px; height: 12px; flex: none; }
 .statusbar .upd .track { width: 64px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .statusbar .upd .track i { display: block; height: 100%; background: var(--blue); }
+.statusbar .upd .track.indet i { width: 100%; background: linear-gradient(90deg, var(--line) 25%, var(--blue) 50%, var(--line) 75%); background-size: 300% 100%; animation: slide 1.1s linear infinite; }
 .statusbar .upd .x { color: var(--muted); display: inline-flex; }
 /* docker uses another engine: the status bar says so in amber; once it's Kiri, green. */
 .statusbar .ctx-warn { height: 18px; padding: 0 8px; border-radius: 9px; color: var(--sun-text); background: color-mix(in srgb, var(--sun) 14%, transparent); font-weight: 600; }
@@ -921,12 +922,17 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .updcard .head { display: flex; gap: 12px; align-items: flex-start; }
 .updcard .ic { flex: none; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; color: var(--blue-light); background: color-mix(in srgb, var(--blue) 18%, transparent); }
 .updcard .ic.ok { color: var(--moss); background: color-mix(in srgb, var(--moss) 16%, transparent); }
+.updcard .ic.forge { color: var(--sun-text); background: color-mix(in srgb, #E0B420 18%, transparent); }
 .updcard .ic svg { width: 18px; height: 18px; }
 .updcard .txt { flex: 1; min-width: 0; }
 .updcard h4 { margin: 0; font-size: var(--fs); font-weight: 600; color: var(--text); }
 .updcard .sub { margin-top: 3px; font-size: var(--fs); line-height: 1.45; color: var(--muted); }
 .updcard .sub button { border: 0; background: none; padding: 0; font: inherit; color: var(--blue-light); cursor: pointer; }
-.updcard .err { margin-top: 6px; font-size: var(--fs); color: var(--red); }
+.updcard .keep { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-radius: 8px; background: var(--raised); font-size: var(--fs-small); color: color-mix(in srgb, #3FB97A 72%, var(--text)); }
+.updcard .keep svg { width: 14px; height: 14px; flex: none; color: var(--moss); }
+.updcard .keep .kdot-live { width: 7px; height: 7px; border-radius: 50%; background: var(--moss); flex: none; }
+.updcard .stripe { width: 100%; height: 5px; }
+.updcard .err { margin-top: 6px; font-size: var(--fs); color: var(--red-text); }
 .updcard .close { flex: none; border: 0; background: none; padding: 2px; color: var(--faint); cursor: pointer; display: inline-flex; }
 .updcard .close:hover { color: var(--text); }
 .updcard .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -935,6 +941,9 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .updcard .skip:hover { color: var(--text); }
 .updcard .snooze { display: flex; gap: 6px; }
 .updcard .foot { font-size: var(--fs-small); color: var(--faint); }
+.updcard .dual-sep { border-top: 1px solid var(--line); padding-top: 10px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: var(--fs-small); color: var(--muted); }
+.updcard .dual-sep .btn { height: 26px; padding: 0 10px; font-size: var(--fs-small); }
+.forge-ver { display: inline-flex; align-items: baseline; gap: 6px; }
 /* Live stats on the Overview tab: four small charts, the last minute. */
 .statsrow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 20px; }
 @media (max-width: 900px) { .statsrow { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -2859,6 +2868,7 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched: new Map(), runWatch: new Map(), need: null, probed: new Map(), probing: new Set(), why: new Map(), startErr: {}, fixed: null, openTab: null, listening: new Map(), starting: new Map(), scans: new Map(), scanf: { sev: "", fix: false, own: false }, view: "containers", vm: "stopped", containers: [], images: [], volumes: [], volSizes: {}, volSizesLoading: false, volSizesAt: 0, volSizesKey: "", volSizesInFlight: 0, networks: [], sort: { images: { key: "pulled", desc: true } }, filter: "", suffix: "kiri.localhost", collapsed: new Set(), res: null, resDraft: {}, storage: null, stErr: "", stReclaiming: false, stReclaimed: null, stPruning: false, stPruned: null, bset: null, bsetDraft: null, vmnet: null, shellPath: null, shellPathBusy: false, proxy: null, pxDraft: {}, rports: null, rpDraft: {}, rpAt: 0, regcfg: null, regBase: null, regDraft: { insecure: [], mirrors: [] }, regAdd: { insecure: "", mirrors: "" }, dockersock: null, sockTaking: false, ctxSwitching: false,
   imp: { sources: null, source: null, inv: null, picked: { images: new Set(), volumes: new Set(), containers: new Set() }, steps: {}, running: false, summary: "" },
   upd: null, engineStale: null, staleHidden: false, restarting: null,
+  forgeCheck: null, forgeUpdating: false, forgeUpdatingTarget: "", forgeCardHidden: false, forgeHiddenVer: "", forgeSnoozing: false, forgeJustUpdated: null,
   // The Builds view: the list, the picked build and its detail, and how its steps show.
   bl: { items: null, error: "", sel: null, d: null, steps: "all", internal: false, open: new Set(), confirm: null, tab: "steps", layers: null, plat: null } };
 function resetPicks() { ui.imp.picked = { images: new Set(), volumes: new Set(), containers: new Set() }; ui.imp.steps = {}; ui.imp.summary = ""; }
@@ -4752,6 +4762,16 @@ function builderSettingsPrefs() {
     ${s.overridden ? `<p class="muted">${tr("KIRI_BUILD_CACHE_GB or KIRI_BUILDER_IDLE_SECS is set for the daemon, and it takes precedence over these.")}</p>` : ""}`;
 }
 
+/* Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on by
+   default (`kiri builder use buildkit` switches back); BuildKit stays for
+   what it can't do yet. */
+function nativePref() {
+  const n = ui.nb, on = !!n?.native, off = !n || n.error ? " disabled" : "";
+  const l = tr("Build with Forge");
+  return `<div class="pref"><span class="t">${l}</span><span class="d">${tr("{cmd} makes images with Forge, Kiri's own build engine, instead of BuildKit. BuildKit stays available and takes any build Forge can't do yet.", { cmd: `<span class="mono">kiri build</span>` })}</span>
+      <div class="seg" role="group" aria-label="${l}"><button data-nb="0" aria-pressed="${!on}"${off}>${tr("Off")}</button><button data-nb="1" aria-pressed="${on}"${off}>${tr("On")}</button></div></div>${forgeRow()}`;
+}
+
 /* Settings → Builds: Docker's builder or Kiri's for plain `docker build`, at once. */
 function buildsPane() {
   const b = ui.bw;
@@ -4771,6 +4791,7 @@ function buildsPane() {
     ${note}
     ${builderPref()}
     ${builderSettingsPrefs()}
+    ${nativePref()}
     <p class="muted">${tr("{cmd} always builds on Kiri. A switch applies at once, in terminals already open too. Switching back to Docker puts docker's build settings back as they were before Kiri changed them.", { cmd: cmd("kiri build") })}</p>
   </div>`;
 }
@@ -5359,7 +5380,7 @@ function show(view) {
   if (view === "compose") { cmp.open = null; cmp.asked = 0; cmpAsk(); }
   if (view === "usb") usbPoll();
   if (view === "share") { send("shares"); send("shareusage"); shPoll(); }
-  if (view === "settings") { if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("storage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
+  if (view === "settings") { if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("storage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("nativebuild"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
   render();
   // From the top, as a container's or pod's page opens: leaving a page scrolled
   // down (a long Terminal or Logs tab) otherwise opened the next view below its rows.
@@ -7565,6 +7586,7 @@ function renderStatus() {
     `<span class="item">${KDOT}<span>Kiri ${esc(ui.status?.version || "")}</span>${ui.status?.dev ? `<span class="dev" title="${tr("{app}: its own engine, containers and settings", { app: esc(ui.status?.app || "Kiri Dev") })}">DEV</span>` : ""}</span>`,
     usageItem(),
     updateChip(),
+    forgeChip(),
     pullItem(),
     htStatusItem(),
     `<span class="grow"></span>`,
@@ -7589,11 +7611,72 @@ function renderStatus() {
 const UPD_ICON = {
   up: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 16V8M8.5 11.5 12 8l3.5 3.5"></path></svg>`,
   ok: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"></path></svg>`,
+  bolt: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"></path></svg>`,
   down: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"></path></svg>`,
   x: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg>`,
 };
 let wnModal = null; // the What's new window, when open
+let wnKind = "app"; // "app" | "forge"
 const mbs = (b) => `${(b / 1048576).toFixed(1)}`;
+const agoWords = (t) => {
+  const m = Math.round((Date.now() - t) / 60000);
+  return m < 1 ? tr("just now") : m < 60 ? tr("{n} min ago", { n: m }) : m < 1440 ? tr("{n} h ago", { n: Math.round(m / 60) }) : tr("{n} d ago", { n: Math.round(m / 1440) });
+};
+
+function forgeState() {
+  const n = ui.nb, f = n?.forge, fc = ui.forgeCheck;
+  const busy = !!ui.forgeUpdating;
+  const cur = f?.version || fc?.current || "";
+  const avail = busy
+    ? ((fc?.update_available ? fc.latest : "") || f?.update?.version || ui.forgeUpdatingTarget || "")
+    : (fc ? (fc.update_available ? (fc.latest || "") : (!fc.checked && f?.update?.version ? f.update.version : "")) : (f?.update?.version || ""));
+  const notes = (fc?.update_available ? fc.notes : f?.update?.notes) || "";
+  const notesUrl = (fc?.update_available ? fc.notes_url : f?.update?.notes_url) || "";
+  const sizeBytes = Number((fc?.update_available ? fc.size : f?.update?.size) || 0);
+  return { n, f, fc, busy, cur, avail, notes, notesUrl, sizeBytes };
+}
+
+function forgeRow() {
+  const { n, f, fc, busy, cur, avail, notes, notesUrl } = forgeState();
+  if (!(f && !n?.error) && !fc) return "";
+  const checkBtn = fc?.checking ? `<span class="faint">${tr("Checking…")}</span>` : `<button class="linkbtn" data-forgecheck>${tr("Check now")}</button>`;
+  const verLabel = cur
+    ? `<span class="forge-ver"><span>Forge</span><span aria-hidden="true"> · </span><span>${tr("Version {version}", { version: esc(cur) })}</span></span>`
+    : `<span class="forge-ver"><span>Forge</span><span aria-hidden="true"> · </span><span class="faint">${tr("none")}</span></span>`;
+  let status = "";
+  if (busy) {
+    status = `<span class="faint">${tr("Installing…")}</span>`;
+  } else if (avail) {
+    const whatsNew = notes.trim() || NOTES_URL.test(notesUrl) ? `<button class="linkbtn" data-forgeupd="notes">${tr("What's new")}</button>` : "";
+    status = `<span class="updpill new">${tr("{version} available", { version: esc(avail) })}</span>${btn(fc?.updateError ? tr("Try again") : tr("Update Forge"), "data-forgeupdate", "primary")}${whatsNew}`;
+  } else if (fc?.error) {
+    status = `<span class="faint">${tr("Couldn't check: {error}", { error: esc(fc.error) })}</span>${checkBtn}`;
+  } else if (ui.forgeJustUpdated && cur && ui.forgeJustUpdated.version === cur) {
+    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("worker hot-swapped")}</span>${checkBtn}`;
+  } else if (fc?.checked) {
+    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(fc.checked) })}</span>${checkBtn}`;
+  } else {
+    status = checkBtn;
+  }
+  const errExtra = !busy && fc?.updateError ? `<span class="faint">${tr("Couldn't download it: {error}", { error: esc(fc.updateError) })}</span>` : "";
+  return `<div class="updrow" data-forgerow>${verLabel}${status}${errExtra}</div>`;
+}
+
+function forgeChip() {
+  const fs = forgeState();
+  if (fs.busy) {
+    return `<span class="upd" title="${esc(tr("Updating Kiri Forge…"))}">${UPD_ICON.bolt}<span>${tr("Updating Forge")}</span><span class="track indet"><i></i></span></span>`;
+  }
+  if (ui.forgeJustUpdated && !fs.avail) {
+    const v = esc(ui.forgeJustUpdated.version || fs.cur || "");
+    return `<button class="upd ok" data-forgeupd="show" title="${esc(tr("Worker hot-swapped — no restart needed."))}">${UPD_ICON.ok}<span>${tr("Forge {version} live", { version: v })}</span></button>`;
+  }
+  if (fs.avail && prefs.forgeSkip !== fs.avail) {
+    const label = fs.cur ? `Forge ${esc(fs.cur)} → ${esc(fs.avail)}` : `Forge ${esc(fs.avail)}`;
+    return `<button class="upd" data-forgeupd="show" title="${esc(tr("Show the update"))}">${UPD_ICON.bolt}<span>${label}</span></button>`;
+  }
+  return "";
+}
 
 function updateChip() {
   const u = ui.upd;
@@ -7617,7 +7700,6 @@ function updateChip() {
    update themselves, so those say so instead of offering a download. */
 function aboutUpdate(version) {
   const u = ui.upd, s = ui.updState, v = esc(s?.current || version || "");
-  const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? tr("just now") : m < 60 ? tr("{n} min ago", { n: m }) : m < 1440 ? tr("{n} h ago", { n: Math.round(m / 60) }) : tr("{n} d ago", { n: Math.round(m / 1440) }); };
   const check = s?.checking ? `<span class="faint">${tr("Checking…")}</span>` : `<button class="linkbtn" data-updcheck>${tr("Check now")}</button>`;
   let row;
   if (u?.phase === "downloading") {
@@ -7631,42 +7713,130 @@ function aboutUpdate(version) {
   } else if (s?.state === "available") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span>${btn(tr("Show"), "data-updcheck", "primary")}`;
   } else if (s?.state === "package") {
-    row = `<span>${tr("Version {version}", { version: v })}</span>${s.latest ? `<span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span><button class="linkbtn" data-open-site="https://runkiri.com/releases/">${tr("Download the new .deb or .rpm")}</button>` : `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: ago(s.checked) })}</span>${check}`}`;
+    row = `<span>${tr("Version {version}", { version: v })}</span>${s.latest ? `<span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span><button class="linkbtn" data-open-site="https://runkiri.com/releases/">${tr("Download the new .deb or .rpm")}</button>` : `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(s.checked) })}</span>${check}`}`;
   } else if (s?.state === "test" || s?.state === "dev") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill test">${s.state === "dev" ? tr("Built from source") : tr("Test build")}</span><span class="faint">${tr("doesn't update itself")}</span>`;
   } else if (s?.state === "uptodate") {
-    row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: ago(s.checked) })}</span>${check}`;
+    row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(s.checked) })}</span>${check}`;
   } else if (s?.state === "error") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="faint">${tr("Couldn't check: {error}", { error: esc(s.error || "") })}</span>${check}`;
   } else row = `<span>${tr("Version {version}", { version: v })}</span>${check}`;
   const notes = u?.phase === "available" && (u.notes || "").trim() ? `<div class="updnotes"><b>${tr("What's new in {version}", { version: esc(u.version) })}</b>${notesHtml(u.notes)}</div>` : "";
   const fixed = s?.state === "test" || s?.state === "dev";
   const auto = prefs.updateAuto !== false;
-  return `<div class="updrow">${row}</div>${notes}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
+  return `<div class="updrow">${row}</div>${notes}${forgeRow()}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
       <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}`;
 }
 
 function renderUpdate() {
   renderStatus();
-  if (ui.view === "settings" && prefs.tab === "about") render();
-  if (wnModal) { if (ui.upd) wnModal.querySelector("[data-wngo]").innerHTML = notesGo(); else closeNotes(); }
-  const el = $("updcard"), u = ui.upd;
-  const card = (ic, title, sub, close, body) => `<div class="updcard" role="dialog" aria-label="${esc(title)}">
-    <div class="head"><div class="ic ${ic === "ok" ? "ok" : ""}">${UPD_ICON[ic]}</div><div class="txt"><h4>${esc(title)}</h4><div class="sub">${sub}</div></div>
-    ${close ? `<button class="close" data-upd="${close}" aria-label="${tr("Close")}" title="${tr("Hide until Kiri next opens")}">${UPD_ICON.x}</button>` : ""}</div>${body}</div>`;
-  if (u && !u.hidden && u.phase === "available") {
+  if (ui.view === "settings" && (prefs.tab === "about" || prefs.tab === "builds")) render();
+  if (wnModal) {
+    const go = wnModal.querySelector("[data-wngo]");
+    const hasTarget = wnKind === "forge" ? (!!forgeState().avail || ui.forgeUpdating) : !!ui.upd;
+    if (go && hasTarget) go.innerHTML = notesGo();
+    else closeNotes();
+  }
+  const el = $("updcard"), u = ui.upd, fs = forgeState();
+  const forgeWanted = !!fs.avail && prefs.forgeSkip !== fs.avail && Date.now() >= (prefs.forgeSnoozeUntil || 0);
+  const card = (ic, title, sub, closeAttr, body) => `<div class="updcard" role="dialog" aria-label="${esc(title)}">
+    <div class="head"><div class="ic ${ic === "ok" ? "ok" : ic === "bolt" ? "forge" : ""}">${UPD_ICON[ic]}</div><div class="txt"><h4>${esc(title)}</h4><div class="sub">${sub}</div></div>
+    ${closeAttr ? `<button class="close" ${closeAttr} aria-label="${tr("Close")}" title="${ic === "ok" ? tr("Dismiss") : tr("Hide until Kiri next opens")}">${UPD_ICON.x}</button>` : ""}</div>${body}</div>`;
+  if (fs.busy) {
+    const title = ui.forgeUpdatingTarget
+      ? tr("Updating Kiri Forge to {version}…", { version: ui.forgeUpdatingTarget })
+      : tr("Updating Kiri Forge…");
+    el.innerHTML = card("bolt", title, "", "", `<div class="stripe"></div>
+      <div class="keep"><span class="kdot-live" aria-hidden="true"></span><span>${tr("Running containers stay untouched")}</span></div>`);
+  } else if (ui.forgeJustUpdated && !ui.forgeJustUpdated.dismissed && !fs.avail) {
+    el.innerHTML = card("ok", tr("Kiri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Worker hot-swapped — no restart needed."), 'data-forgeupd="dismiss"', "");
+  } else if (u && !u.hidden && u.phase === "available") {
     const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
     const sub = `${tr("You have {version}", { version: esc(u.current || "") })}${whatsNew}${u.error ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(u.error) })}</div>` : ""}`;
-    el.innerHTML = card("up", tr("Kiri {version} is available", { version: u.version }), sub, "hide", `<div class="row">
+    const dual = forgeWanted ? `<div class="dual-sep"><span>${tr("Forge {version} is also out (no restart)", { version: esc(fs.avail) })}</span>${btn(tr("Update Forge only"), "data-forgeupdate", "")}</div>` : "";
+    el.innerHTML = card("up", tr("Kiri {version} is available", { version: u.version }), sub, 'data-upd="hide"', `<div class="row">
       ${btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary")}
       ${u.snoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-upd="snooze1"')}${btn(tr("In a week"), 'data-upd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-upd="snooze" aria-haspopup="true"')}
-      <button class="skip" data-upd="skip">${tr("Skip this version")}</button></div>`);
+      <button class="skip" data-upd="skip">${tr("Skip this version")}</button></div>${dual}`);
   } else if (u && !u.hidden && u.phase === "ready") {
     el.innerHTML = card("ok", tr("Kiri {version} is ready to install", { version: u.version }), tr("Restart Kiri to finish. Running containers stop, and those with a restart policy start again.") + (u.error ? `<div class="err">${esc(u.error)}</div>` : ""), "", `<div class="row">${btn(tr("Restart now"), 'data-upd="restart"', "primary")}${btn(tr("Later"), 'data-upd="later"')}</div>
       <div class="foot">${tr("Later installs it when you quit Kiri.")}</div>`);
   } else if (ui.engineStale && !ui.staleHidden && (!u || u.hidden || u.phase === "downloading")) {
     el.innerHTML = card("up", tr("Finish updating to Kiri {version}", { version: ui.status?.version || "" }), tr("The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.", { version: esc(ui.engineStale) }), "", `<div class="row">${btn(tr("Restart engine"), 'data-upd="engine"', "primary")}${btn(tr("Later"), 'data-upd="enginelater"')}</div>`);
+  } else if (forgeWanted && !ui.forgeCardHidden) {
+    const hasNotes = fs.notes.trim() || NOTES_URL.test(fs.notesUrl);
+    const whatsNew = hasNotes ? ` · <button data-forgeupd="notes">${tr("What's new")}</button>` : "";
+    const curPart = fs.cur ? tr("You have {version}", { version: esc(fs.cur) }) : tr("Not yet installed");
+    const sizePart = fs.sizeBytes > 0 ? ` · ${size(fs.sizeBytes)}` : "";
+    const sub = `${curPart}${sizePart}${whatsNew}${fs.fc?.updateError ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(fs.fc.updateError) })}</div>` : ""}`;
+    const keep = fs.fc?.updateError ? "" : `<div class="keep">${UPD_ICON.ok}<span>${tr("Updates in place — running containers keep running")}</span></div>`;
+    el.innerHTML = card("bolt", tr("Kiri Forge {version} is available", { version: fs.avail }), sub, 'data-forgeupd="hide"', `${keep}<div class="row">
+      ${btn(fs.fc?.updateError ? tr("Try again") : tr("Update Forge"), "data-forgeupdate", "primary")}
+      ${ui.forgeSnoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-forgeupd="snooze1"')}${btn(tr("In a week"), 'data-forgeupd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-forgeupd="snooze" aria-haspopup="true"')}
+      <button class="skip" data-forgeupd="skip">${tr("Skip this version")}</button></div>`);
   } else el.innerHTML = crashCard();
+}
+
+function forgeAction(a) {
+  const fs = forgeState();
+  const snooze = (days) => { setPref("forgeSnoozeUntil", Date.now() + days * 86400000); ui.forgeCardHidden = true; ui.forgeSnoozing = false; };
+  switch (a) {
+    case "check":
+      ui.forgeCheck = { ...(ui.forgeCheck || {}), checking: true, error: "", updateError: "" };
+      ui.forgeCardHidden = false;
+      ui.forgeHiddenVer = "";
+      ui.forgeSnoozing = false;
+      ui.forgeJustUpdated = null;
+      send("forgecheck");
+      render();
+      return;
+    case "update":
+      if (ui.forgeUpdating) return;
+      ui.forgeUpdating = true;
+      ui.forgeUpdatingTarget = fs.avail;
+      ui.forgeJustUpdated = null;
+      ui.forgeCardHidden = false;
+      ui.forgeHiddenVer = "";
+      ui.forgeSnoozing = false;
+      if (ui.forgeCheck) ui.forgeCheck.updateError = "";
+      send("forgeupdate");
+      break;
+    case "hide":
+      ui.forgeCardHidden = true;
+      ui.forgeHiddenVer = fs.avail;
+      ui.forgeSnoozing = false;
+      break;
+    case "dismiss":
+      if (ui.forgeJustUpdated) ui.forgeJustUpdated.dismissed = true;
+      break;
+    case "show":
+      if ((prefs.forgeSnoozeUntil || 0) > Date.now()) setPref("forgeSnoozeUntil", null);
+      ui.forgeCardHidden = false;
+      ui.forgeHiddenVer = "";
+      ui.forgeSnoozing = false;
+      if (ui.forgeJustUpdated) ui.forgeJustUpdated.dismissed = false;
+      break;
+    case "snooze":
+      ui.forgeSnoozing = true;
+      break;
+    case "snooze1":
+      snooze(1);
+      break;
+    case "snooze7":
+      snooze(7);
+      break;
+    case "skip":
+      if (fs.avail) setPref("forgeSkip", fs.avail);
+      ui.forgeCardHidden = true;
+      ui.forgeHiddenVer = fs.avail;
+      ui.forgeSnoozing = false;
+      break;
+    case "notes":
+      if (fs.notes.trim()) openNotes("forge");
+      else if (NOTES_URL.test(fs.notesUrl)) send("updatenotes", { name: fs.notesUrl });
+      return;
+  }
+  renderUpdate();
 }
 
 function updateAction(a) {
@@ -7681,7 +7851,7 @@ function updateAction(a) {
     case "snooze1": snooze(1); break;
     case "snooze7": snooze(7); break;
     case "skip": setPref("updateSkip", u.version); ui.upd = null; break;
-    case "notes": if ((u?.notes || "").trim()) openNotes(); else send("updatenotes", { name: u?.notesUrl || "" }); break;
+    case "notes": if ((u?.notes || "").trim()) openNotes("app"); else send("updatenotes", { name: u?.notesUrl || "" }); break;
     case "restart": startRestartOverlay("update", tr("Finish updating to Kiri {version}", { version: esc(u?.version || "") }), tr("Restarting…")); send("updaterestart"); break;
     case "engine": startRestartOverlay("engine", tr("Finish updating to Kiri {version}", { version: esc(ui.status?.version || "") }), tr("Restarting engine…")); send("restartengine"); ui.engineStale = null; break;
     case "enginelater": ui.staleHidden = true; break;
@@ -7718,8 +7888,9 @@ const WN_KIRI = `<svg class="wn-kiri" viewBox="0 0 64 64" aria-hidden="true"><g 
   <rect x="22" y="12" width="34" height="40" rx="10" fill="#E0B420"/><g clip-path="url(#wnlid)"><rect x="10" y="0" width="60" height="21.5" fill="#F2CF5B"/></g>
   <g fill="#0F1419"><ellipse cx="41.5" cy="29" rx="3.1" ry="3.6"/><ellipse cx="50.5" cy="29" rx="3.1" ry="3.6"/></g></g>
   <g class="speed" fill="currentColor" opacity=".55"><rect x="5" y="21.5" width="13" height="5" rx="2.5"/><rect x="1" y="32" width="15" height="5" rx="2.5"/><rect x="7" y="42.5" width="7" height="5" rx="2.5"/></g></svg>`;
-function openNotes() {
+function openNotes(kind = "app") {
   wnModal?.remove();
+  wnKind = kind;
   wnModal = document.createElement("div");
   wnModal.className = "scrim";
   document.body.append(wnModal);
@@ -7727,14 +7898,21 @@ function openNotes() {
   wnModal.addEventListener("click", (ev) => {
     const a = ev.target.closest("[data-wn]")?.dataset.wn;
     if (ev.target === wnModal || a === "close") return closeNotes();
-    if (a === "more") send("updatenotes", { name: ui.upd.notesUrl });
+    if (a === "more") {
+      const url = wnKind === "forge" ? forgeState().notesUrl : ui.upd?.notesUrl;
+      if (url) send("updatenotes", { name: url });
+    }
+    if (a === "forgeupdate") { closeNotes(); forgeAction("update"); }
     if (a === "download" || a === "restart") { closeNotes(); updateAction(a); }
   });
   document.addEventListener("keydown", escNotes);
   (wnModal.querySelector("[data-wngo] [data-wn]") || wnModal.querySelector(".wn-foot [data-wn=close]"))?.focus();
 }
-/* Download, or Restart now once it's ready; redrawn alone so the window doesn't replay. */
+/* Download / Update Forge, or Restart now once it's ready; redrawn alone so the window doesn't replay. */
 function notesGo() {
+  if (wnKind === "forge") {
+    return ui.forgeUpdating ? btn(tr("Installing…"), "disabled", "primary") : btn(tr("Update Forge"), 'data-wn="forgeupdate"', "primary");
+  }
   const u = ui.upd;
   return u?.phase === "ready" ? btn(tr("Restart now"), 'data-wn="restart"', "primary")
     : u?.phase === "downloading" ? btn(tr("Downloading…"), "disabled", "primary")
@@ -7743,8 +7921,24 @@ function notesGo() {
 function escNotes(ev) { if (ev.key === "Escape") closeNotes(); }
 function closeNotes() { wnModal?.remove(); wnModal = null; document.removeEventListener("keydown", escNotes); }
 function drawNotes() {
+  if (!wnModal) return closeNotes();
+  if (wnKind === "forge") {
+    const fs = forgeState();
+    if (!fs.avail) return closeNotes();
+    wnModal.innerHTML = `<div class="wn-dialog" role="dialog" aria-modal="true" aria-labelledby="wn-title">
+      <div class="wn-hero">
+        <button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>
+        <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${fs.cur ? `<span class="wn-ver old">${esc(fs.cur)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(fs.avail)}</span><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
+        <h3 id="wn-title">${tr("What's new in Kiri Forge {version}", { version: esc(fs.avail) })}</h3>
+        <p>${fs.cur ? `${tr("You have {version}.", { version: esc(fs.cur) })} ` : ""}${tr("Updates in place — no container or Kiri restart needed.")}</p>
+      </div>
+      <div class="wn-body">${notesHtml(fs.notes)}</div>
+      <div class="wn-foot">${NOTES_URL.test(fs.notesUrl) ? `<button class="more" data-wn="more">${tr("Read more on runkiri.com ↗")}</button>` : `<span class="more"></span>`}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
+    </div>`;
+    return;
+  }
   const u = ui.upd;
-  if (!wnModal || !u) return closeNotes();
+  if (!u) return closeNotes();
   wnModal.innerHTML = `<div class="wn-dialog" role="dialog" aria-modal="true" aria-labelledby="wn-title">
     <div class="wn-hero">
       <button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>
@@ -9047,6 +9241,41 @@ window.kiri = {
         if (!e.error) ui.bsetDraft = { cache_gb: e.cache_gb ?? e.default_cache_gb ?? 20, idle_secs: e.idle_secs ?? 300 };
         if (ui.view === "settings") render();
         break;
+      case "nativebuild": ui.nb = e; if (ui.view === "settings" && !["about", "builds"].includes(prefs.tab)) render(); renderUpdate(); break;
+      case "forgecheck":
+        ui.forgeCheck = e.error
+          ? { ...(ui.forgeCheck || {}), checking: false, error: e.error }
+          : { ...e, checking: false, checked: Date.now(), error: "", updateError: "" };
+        if (!e.error && e.update_available) {
+          if (e.manual) {
+            if (prefs.forgeSkip) setPref("forgeSkip", null);
+            if (prefs.forgeSnoozeUntil) setPref("forgeSnoozeUntil", null);
+            ui.forgeCardHidden = false;
+            ui.forgeHiddenVer = "";
+            ui.forgeSnoozing = false;
+            ui.forgeJustUpdated = null;
+          } else if (e.latest && e.latest !== ui.forgeHiddenVer) {
+            ui.forgeCardHidden = false;
+          }
+        }
+        renderUpdate();
+        break;
+      case "forgeupdated":
+        ui.forgeUpdating = false;
+        ui.forgeUpdatingTarget = "";
+        if (e.error) {
+          ui.forgeCheck = { ...(ui.forgeCheck || {}), checking: false, updateError: e.error };
+          ui.forgeCardHidden = false;
+        } else {
+          const ver = e.updated_to || ui.nb?.forge?.version || ui.forgeCheck?.latest || "";
+          ui.forgeCheck = { installed: true, current: ver, latest: ver, update_available: false, checking: false, checked: Date.now(), error: "", updateError: "" };
+          if (ui.nb?.forge) ui.nb = { ...ui.nb, forge: { ...ui.nb.forge, installed: true, version: ver, update: null } };
+          ui.forgeJustUpdated = ver ? { version: ver, ms: e.ms || 0 } : null;
+          ui.forgeCardHidden = false;
+          ui.forgeSnoozing = false;
+        }
+        renderUpdate();
+        break;
       case "vmnet": ui.vmnet = e; if (ui.view === "settings") render(); break;
       case "shellpath": ui.shellPath = e; ui.shellPathBusy = false; if (ui.view === "settings") render(); break;
       case "dockersock": ui.dockersock = e; ui.sockTaking = false; if (ui.view === "settings") render(); break;
@@ -9282,7 +9511,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-g]"))) projectAsk(el.dataset.project, el.dataset.g);
   else if ((el = t("[data-group]"))) toggleGroup(el);
   else if (composeClick(t)) {}
-  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") send("about"); if (prefs.tab === "storage") send("storage"); if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
+  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") send("storage"); if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
   else if (t("[data-stpick]")) { ui.stErr = ""; send("storagepick"); }
   else if (t("[data-streclaim]")) {
     if (WIN) {
@@ -9324,6 +9553,10 @@ $("content").addEventListener("click", (ev) => {
       render();
     }
   }
+  else if ((el = t("[data-nb]"))) { const v = el.dataset.nb === "1"; if (ui.nb && !ui.nb.error && v !== !!ui.nb.native) { ui.nb = { ...ui.nb, native: v }; send("nativebuild", { value: v }); render(); } }
+  else if (t("[data-forgecheck]")) forgeAction("check");
+  else if (t("[data-forgeupdate]")) forgeAction("update");
+  else if ((el = t("[data-forgeupd]"))) forgeAction(el.dataset.forgeupd);
   else if ((el = t("[data-vmnat]"))) {
     const shared_nat = el.dataset.vmnat === "1";
     if (ui.vmnet && !ui.vmnet.env && !!ui.vmnet.shared_nat !== shared_nat) {
@@ -9416,14 +9649,17 @@ $("statusbar").addEventListener("click", (ev) => {
   if (ev.target.closest("[data-htterm]")) return htToggle();
   if (ev.target.closest("[data-shstatus]")) return $("sh-modal") ? shCard(null) : shCard("list");
   if (ev.target.closest("[data-ctxswitch]")) return ctxDialog();
-  const el = ev.target.closest("[data-upd], [data-status-go], [data-open-site]");
+  const el = ev.target.closest("[data-upd], [data-forgeupd], [data-status-go], [data-open-site]");
   if (el?.dataset.upd) return updateAction(el.dataset.upd);
+  if (el?.dataset.forgeupd) return forgeAction(el.dataset.forgeupd);
   if (el?.dataset.statusGo) show(el.dataset.statusGo);
   else if (el?.dataset.openSite) send("open", { name: el.dataset.openSite });
 });
 $("updcard").addEventListener("click", (ev) => {
-  const u = ev.target.closest("[data-upd]"), c = ev.target.closest("[data-crashcard]");
+  const u = ev.target.closest("[data-upd]"), fu = ev.target.closest("[data-forgeupd]"), fgo = ev.target.closest("[data-forgeupdate]"), c = ev.target.closest("[data-crashcard]");
   if (u) updateAction(u.dataset.upd);
+  else if (fgo) forgeAction("update");
+  else if (fu) forgeAction(fu.dataset.forgeupd);
   else if (c?.dataset.crashcard === "auto") ui.crash.always = c.checked;
   else if (c) crashCardAction(c.dataset.crashcard, c);
 });

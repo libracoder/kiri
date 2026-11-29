@@ -25,10 +25,13 @@ pub fn sync_script(from: &Path, root: &str, kiri_linux: bool) -> String {
     let mut s = format!(
         "d=/tmp/kiri-sync.$$; trap 'rm -f $d.*' EXIT; c=0; \
          fail() {{ echo \"$1\" >&2; exit 1; }}; \
-         put() {{ cmp -s \"$1\" \"$2\" && return 0; cp -f \"$1\" \"$2.new.$$\" && chmod \"$3\" \"$2.new.$$\" && mv -f \"$2.new.$$\" \"$2\" && c=1 || {{ rm -f \"$2.new.$$\"; fail \"could not put $2 into WSL\"; }}; }}; \
-         put \"$(wslpath -a {})\" {bin}/kiri 755; put \"$(wslpath -a {})\" {bin}/kiri-init 755; ",
+         put() {{ [ ! -L \"$2\" ] && cmp -s \"$1\" \"$2\" && return 0; cp -f \"$1\" \"$2.new.$$\" && chmod \"$3\" \"$2.new.$$\" && mv -f \"$2.new.$$\" \"$2\" && c=1 || {{ rm -f \"$2.new.$$\"; fail \"could not put $2 into WSL\"; }}; }}; \
+         put \"$(wslpath -a {})\" {bin}/kiri 755; put \"$(wslpath -a {})\" {bin}/kiri-init 755; \
+         f_forge=\"$(wslpath -a {})\"; if [ -f \"$f_forge\" ]; then put \"$f_forge\" {bin}/kiri-forge 755; elif [ ! -e {bin}/kiri-forge ] && [ ! -L {bin}/kiri-forge ]; then ln -s kiri {bin}/kiri-forge && c=1; fi; \
+         if [ ! -e {bin}/kfg ] && [ ! -L {bin}/kfg ]; then ln -s kiri-forge {bin}/kfg && c=1; fi; ",
         win("kiri"),
-        win("kiri-init")
+        win("kiri-init"),
+        win("kiri-forge")
     );
     if kiri_linux {
         // As base64, decoded there: the newlines, quotes and `$` of a
@@ -459,19 +462,26 @@ mod tests {
         assert_eq!(read("etc/wsl.conf"), format!("[boot]\nsystemd = false\n\n{want}\n[user]\ndefault = root\n[automount]\noptions = metadata\n"));
         let mode = |p: &str| std::fs::metadata(root.join(p)).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode("usr/local/bin/kiri"), mode("usr/local/bin/kiri-start"), mode("etc/wsl.conf")), (0o755, 0o755, 0o644));
-        // No temp file left behind.
+        // No temp file left behind, and multicall kiri-forge symlink created when not bundled.
         let left: Vec<_> = std::fs::read_dir(root.join("usr/local/bin")).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(left.len(), 3, "{left:?}");
+        assert_eq!(left.len(), 5, "{left:?}");
+        assert_eq!(std::fs::read_link(root.join("usr/local/bin/kiri-forge")).unwrap(), std::path::Path::new("kiri"));
+        assert_eq!(std::fs::read_link(root.join("usr/local/bin/kfg")).unwrap(), std::path::Path::new("kiri-forge"));
         // Everything is this version's now: nothing copied.
         let out = run();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
-        // Ubuntu's: the binaries only.
+        // Ubuntu's: the binaries only, including bundled kiri-forge when present.
         std::fs::write(from.join("kiri"), "newer kiri").unwrap();
+        std::fs::write(from.join("kiri-forge"), "bundled forge").unwrap();
         std::fs::write(root.join("usr/local/bin/kiri-start"), "keep").unwrap();
         let out = Command::new("sh").args(["-c", &sync_script(&from, &root.to_string_lossy(), false)]).env("PATH", &path).output().unwrap();
         assert!(out.status.success());
-        assert_eq!((read("usr/local/bin/kiri").as_str(), read("usr/local/bin/kiri-start").as_str()), ("newer kiri", "keep"));
+        assert_eq!(
+            (read("usr/local/bin/kiri").as_str(), read("usr/local/bin/kiri-forge").as_str(), read("usr/local/bin/kiri-start").as_str()),
+            ("newer kiri", "bundled forge", "keep")
+        );
+        assert_eq!(mode("usr/local/bin/kiri-forge"), 0o755);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

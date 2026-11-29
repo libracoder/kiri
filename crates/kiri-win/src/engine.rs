@@ -1086,6 +1086,8 @@ fn spawn_docker_state(force: bool) {
 /// `%USERPROFILE%\.docker`, repairing `config.json` if another engine's
 /// uninstaller (such as Docker Desktop's) removed it (#984).
 pub fn heal_docker_config(pipe: &str) {
+    let bin_dir = crate::setup::dir().join("bin");
+    let _ = crate::dockerctx::ensure_windows_forge_exe(&bin_dir, &bin_dir.join("kiri.exe"));
     let Some(dir) = crate::dockerctx::docker_dir() else { return };
     let exe = std::env::current_exe().ok();
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
@@ -1374,7 +1376,7 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -1476,6 +1478,10 @@ mod tests {
         assert_eq!(super::prefs()["startAtLogin"], false);
         super::set_pref("startAtLogin", serde_json::json!(true));
         assert_eq!(super::prefs()["startAtLogin"], true);
+        super::set_pref("forgeSkip", serde_json::json!("0.1.1"));
+        super::set_pref("forgeSnoozeUntil", serde_json::json!(1700000000000u64));
+        assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
+        assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
         match old {
             Some(v) => unsafe { std::env::set_var("LOCALAPPDATA", v) },
             None => unsafe { std::env::remove_var("LOCALAPPDATA") },
@@ -1625,6 +1631,17 @@ pub fn on_message(msg: &str) {
         "setbuildersettings" => {
             let body = c.value;
             std::thread::spawn(move || builder_settings(Some(body)));
+        }
+        // Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on or off.
+        "nativebuild" => {
+            let set = c.value.as_bool();
+            std::thread::spawn(move || native_build(set));
+        }
+        "forgecheck" => {
+            std::thread::spawn(forge_check);
+        }
+        "forgeupdate" => {
+            std::thread::spawn(forge_update);
         }
         // macOS-only settings: report unsupported cleanly on Windows.
         "vmnet" => emit(json!({"type": "vmnet", "supported": false}).to_string()),
@@ -2075,6 +2092,79 @@ fn router_ports(set: Option<Value>) {
     let mut v = client::get("/kiri/domains").unwrap_or_else(|e| json!({"error": e.to_string()}));
     v["type"] = json!("routerports");
     emit(v.to_string());
+}
+
+/// Settings → Builds: whether `kiri build` uses Forge, Kiri's own build engine (the
+/// engine's setting, as `kiri builder use` sets it); with a value, switches
+/// it first.
+fn native_build(set: Option<bool>) {
+    if let Some(on) = set
+        && let Err(e) = expect_ok(client::request("POST", "/kiri/builder", Some(&json!({"native": on}))))
+    {
+        emit(notice("error", &trf("Couldn't change the builder kiri build uses: {error}", &[("error", &e)])));
+    }
+    let mut v = client::get("/kiri/builder").unwrap_or_else(|e| json!({"error": e.to_string()}));
+    v["type"] = json!("nativebuild");
+    emit(v.to_string());
+}
+
+fn forge_check() {
+    match client::request("GET", "/kiri/builder/check", None) {
+        Ok(r) if r.ok() => {
+            let mut v = r.json();
+            let has_upd = v["update_available"].as_bool() == Some(true);
+            v["type"] = json!("forgecheck");
+            v["manual"] = json!(true);
+            emit(v.to_string());
+            if has_upd {
+                native_build(None);
+            }
+        }
+        Ok(r) => emit(json!({"type": "forgecheck", "manual": true, "error": r.error()}).to_string()),
+        Err(e) => emit(json!({"type": "forgecheck", "manual": true, "error": e.to_string()}).to_string()),
+    }
+}
+
+/// Checks for a standalone `kiri-forge` update in the background without waking
+/// a stopped engine or emitting transient errors on startup.
+pub fn forge_check_bg(manual: bool) {
+    if !manual && (prefs()["updateAuto"] == false || crate::serve::is_stopped()) {
+        return;
+    }
+    if let Ok(mut v) = client::get_background("/kiri/builder/check") {
+        let has_upd = v["update_available"].as_bool() == Some(true);
+        v["type"] = json!("forgecheck");
+        v["manual"] = json!(manual);
+        emit(v.to_string());
+        if has_upd && let Ok(mut nv) = client::get_background("/kiri/builder") {
+            nv["type"] = json!("nativebuild");
+            emit(nv.to_string());
+        }
+    }
+}
+
+fn forge_update() {
+    let began = std::time::Instant::now();
+    match client::request("POST", "/kiri/builder/update", None) {
+        Ok(r) if r.ok() => {
+            let mut v = r.json();
+            let ver = v["updated_to"].as_str().or_else(|| v["forge"]["version"].as_str()).unwrap_or_default().to_owned();
+            v["type"] = json!("nativebuild");
+            emit(v.to_string());
+            emit(json!({"type": "forgeupdated", "updated_to": ver, "ms": began.elapsed().as_millis() as u64}).to_string());
+            emit(notice("ok", &format!("Forge {ver} · {}", tr("Installed"))));
+        }
+        Ok(r) => {
+            let err = r.error();
+            emit(json!({"type": "forgeupdated", "error": err}).to_string());
+            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
+        }
+        Err(e) => {
+            let err = e.to_string();
+            emit(json!({"type": "forgeupdated", "error": err}).to_string());
+            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
+        }
+    }
 }
 
 /// Settings → Network: the daemon's proxy settings.

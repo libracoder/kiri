@@ -26,6 +26,7 @@
             doCheck = false;
 
             postInstall = ''
+              ln -sf kiri "$out/bin/kiri-forge"
               install -Dm644 packaging/linux/dev.kiri.host-access.policy \
                 "$out/share/polkit-1/actions/dev.kiri.host-access.policy"
             '';

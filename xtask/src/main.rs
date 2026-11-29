@@ -431,6 +431,16 @@ fn windows(root: &Path, debug: bool, arch: WinArch) -> io::Result<()> {
     let (src, out_dir) = (wsl(root)?, wsl(&linux)?);
     let profile = if debug { Profile::Fast } else { Profile::Release };
     run(Command::new("wsl.exe").args(["--", "bash", &format!("{src}/scripts/windows-engine.sh"), &src, &out_dir, arch.linux(), profile.dir()]))?;
+    let forge_bin = if let Some(found) = find_forge_for(root, &format!("{}-unknown-linux-musl", arch.linux()), profile, false) {
+        found
+    } else {
+        let (pair, pin) = match arch {
+            WinArch::X64 => ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64),
+            WinArch::Arm64 => ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64),
+        };
+        ensure_pinned_forge(root, pair, pin)?
+    };
+    fs::copy(&forge_bin, linux.join("kiri-forge"))?;
     run(Command::new("wsl.exe").args(["--", "sh", &format!("{src}/scripts/kiri-linux.sh"), &src, &out_dir, &format!("{out_dir}/kiri-linux.tar.gz"), arch.linux()]))?;
     // Assemble the bundle first: the engine, Kiri Linux, the docker CLI,
     // Compose and buildx (pinned, checked, as Kiri.app bundles them) and the
@@ -441,6 +451,10 @@ fn windows(root: &Path, debug: bool, arch: WinArch) -> io::Result<()> {
     fs::create_dir_all(out.join("bin/cli-plugins"))?;
     for b in ["kiri", "kiri-init", "kiri-linux.tar.gz"] {
         fs::copy(linux.join(b), out.join(b))?;
+    }
+    let has_forge = linux.join("kiri-forge").is_file();
+    if has_forge {
+        fs::copy(linux.join("kiri-forge"), out.join("kiri-forge"))?;
     }
     let cache = root.join("target/cli-cache");
     if arch == WinArch::Arm64 {
@@ -485,7 +499,10 @@ fn windows(root: &Path, debug: bool, arch: WinArch) -> io::Result<()> {
     fs::copy(windows_exe(root, debug, arch, "kiri", None)?, out.join("bin/kiri.exe"))?;
 
     // `name=sha256;…` for every file setup uses or kiri-win runs, embedded in kiri-win.exe.
-    let hashed = ["kiri", "kiri-init", "kiri-linux.tar.gz", "install.sh", "kiri.ps1", "setup-tools.ps1", "kiri-admin.ps1", "bin/docker.exe", "bin/kiri.exe", "bin/cli-plugins/docker-compose.exe", "bin/cli-plugins/docker-buildx.exe"];
+    let mut hashed = vec!["kiri", "kiri-init", "kiri-linux.tar.gz", "install.sh", "kiri.ps1", "setup-tools.ps1", "kiri-admin.ps1", "bin/docker.exe", "bin/kiri.exe", "bin/cli-plugins/docker-compose.exe", "bin/cli-plugins/docker-buildx.exe"];
+    if has_forge {
+        hashed.push("kiri-forge");
+    }
     let mut manifest = Vec::new();
     for f in hashed {
         manifest.push(format!("{f}={}", sha256(&out.join(f))?));
@@ -681,6 +698,9 @@ fn msi(root: &Path, arch: WinArch) -> io::Result<()> {
     if drawn {
         wix.arg("-d").arg(format!("Assets={}", assets.display()));
     }
+    if bundle.join("kiri-forge").is_file() {
+        wix.arg("-d").arg("HasForge=1");
+    }
     run(wix.args(["-loc", "kiri.wxl", "-o"]).arg(&out).arg("kiri.wxs"))?;
     // The update feed entry kiri-win reads (crates/kiri-win/src/update.rs),
     // as `release` writes the Mac's.
@@ -754,6 +774,52 @@ fn verify(file: &Path, want: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn find_forge_for(root: &Path, target: &str, profile: Profile, native: bool) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("KIRI_FORGE_BIN").filter(|p| !p.is_empty()).map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(explicit);
+    }
+    let target_base = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root.join("target"));
+    let p = profile.dir();
+    let mut candidates = vec![target_base.join(target).join(p).join("kiri-forge")];
+    if native {
+        candidates.push(target_base.join(p).join("kiri-forge"));
+        candidates.push(target_base.join("release/kiri-forge"));
+    }
+    candidates.into_iter().find(|c| c.is_file())
+}
+
+fn find_forge_bin(root: &Path, arch: Arch, profile: Profile) -> Option<PathBuf> {
+    find_forge_for(root, arch.host_target(), profile, arch.native())
+}
+
+/// Extracts `kiri-forge` from `archive` into `unpacked_dir` and marks it executable.
+fn unpack_forge_archive(archive: &Path, unpacked_dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(unpacked_dir)?;
+    let bin = unpacked_dir.join("kiri-forge");
+    let _ = fs::remove_file(&bin);
+    run(Command::new("tar").args(["-xzf"]).arg(archive).arg("-C").arg(unpacked_dir).arg("kiri-forge"))?;
+    if !bin.is_file() {
+        return Err(io::Error::other(format!("{}: unpacked archive is missing kiri-forge", archive.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(bin)
+}
+
+/// Downloads, SHA-256 verifies, and unpacks the pinned standalone `kiri-forge` release.
+fn ensure_pinned_forge(root: &Path, pair: &str, pin: (&str, &str)) -> io::Result<PathBuf> {
+    let (version, want_sha) = pin;
+    let cache = shared_cli_cache(root);
+    let archive_name = cli_pins::forge_archive_name(version, pair);
+    let tgz = fetch(&cache, &archive_name, &cli_pins::forge_url(version, pair))?;
+    verify(&tgz, want_sha)?;
+    let unpacked = root.join(format!("target/cli-unpacked/forge-{pair}"));
+    unpack_forge_archive(&tgz, &unpacked)
+}
+
 /// target/Kiri.app, signed with the virtualization entitlement. `lite`:
 /// target/lite/Kiri.app, without the docker CLI, Compose and buildx, which
 /// Kiri Lite downloads on first launch (src/tools.rs).
@@ -811,6 +877,22 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
         for f in ["bin/docker", "bin/cli-plugins/docker-compose", "bin/cli-plugins/docker-buildx"] {
             run(Command::new("chmod").arg("755").arg(res.join(f)))?;
         }
+    }
+    let forge_bin = if let Some(found) = find_forge_bin(root, arch, profile) {
+        Some(found)
+    } else if !lite {
+        let (pair, pin) = match arch {
+            Arch::Arm64 => ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64),
+            Arch::X86_64 => ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64),
+        };
+        Some(ensure_pinned_forge(root, pair, pin)?)
+    } else {
+        None
+    };
+    if let Some(forge_bin) = forge_bin {
+        fs::create_dir_all(res.join("bin"))?;
+        fs::copy(&forge_bin, res.join("bin/kiri-forge"))?;
+        run(Command::new("chmod").arg("755").arg(res.join("bin/kiri-forge")))?;
     }
 
     // The icon, from the brand PNGs.
@@ -975,6 +1057,9 @@ fn sign_app(root: &Path, app: &Path, arch: Arch, lite: bool, profile: Profile) -
             run(sign(&identity, None).arg(res.join(f)))?;
         }
     }
+    if res.join("bin/kiri-forge").is_file() {
+        run(sign(&identity, None).arg(res.join("bin/kiri-forge")))?;
+    }
     run(sign(&identity, Some(&root.join("crates/kiri/kiri.entitlements"))).arg(macos.join("kiri")))?;
     run(sign(&identity, Some(&root.join("crates/kiri/kiri.entitlements"))).arg(app))?;
     run(Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(app))?;
@@ -1137,5 +1222,59 @@ impl Cpio {
         self.ino = 0;
         self.entry("TRAILER!!!", 0, 1, (0, 0), &[]);
         self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_forge_urls_and_checksums_cover_all_targets() {
+        let cases = [
+            ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64, "d8bd12ad8efa913c5cd058a48cc2b273b49e1602e58b2b05aa6ac7f781fd9c94"),
+            ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64, "f66251c9afee2067d6a17b0c1895d059d478356d6e99ebe6876f94417d6e9e59"),
+            ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64, "90e77f671566ad8737f4d5195bd38469145befb837009268d8b95a0fbd2c10cf"),
+            ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64, "7874f2d3ef8bd0caf42c553f899313f73a13792bd6fe8cee86cdeda424bf308e"),
+        ];
+        for (pair, (ver, sum), want_sum) in cases {
+            assert_eq!(ver, "0.1.0");
+            assert_eq!(sum, want_sum);
+            assert_eq!(
+                cli_pins::forge_url(ver, pair),
+                format!("https://download.runkiri.com/forge/0.1.0/kiri-forge-0.1.0-{pair}.tar.gz")
+            );
+        }
+    }
+
+    #[test]
+    fn verify_and_unpack_forge_archive_round_trip() {
+        let dir = std::env::temp_dir().join(format!("kiri-xtask-forge-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+
+        let src_bin = stage.join("kiri-forge");
+        fs::write(&src_bin, b"#!/bin/sh\necho forge-0.1.0\n").unwrap();
+        let tgz = dir.join("kiri-forge-0.1.0-test.tar.gz");
+        run(Command::new("tar").args(["-czf"]).arg(&tgz).arg("-C").arg(&stage).arg("kiri-forge")).unwrap();
+
+        let sum = sha256(&tgz).unwrap();
+        verify(&tgz, &sum).unwrap();
+
+        let unpacked = dir.join("unpacked");
+        let bin = unpack_forge_archive(&tgz, &unpacked).unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), b"#!/bin/sh\necho forge-0.1.0\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+
+        // SHA-256 mismatch must error and remove the invalid cached file.
+        assert!(verify(&tgz, "0000000000000000000000000000000000000000000000000000000000000000").is_err());
+        assert!(!tgz.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

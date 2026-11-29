@@ -10,11 +10,25 @@ const ALL = LANGS.map((l) => l[0]);
 t("every language", () => { if (ALL.length < 38 || !ALL.includes("ar")) throw new Error(ALL.length + " languages"); });
 kiri.on({ type: "status", version: "0.2.2", app: "Kiri", ours: "kiri", context: "kiri" });
 const release = { version: "0.3.0", notes: "## New\n- Compose projects show each service's ports\n## Fixes\n- Logs keep their place", notes_url: "https://runkiri.com/releases/0.3.0/" };
+const resetForge = () => {
+  prefs.forgeSkip = null;
+  prefs.forgeSnoozeUntil = null;
+  ui.forgeCheck = null;
+  ui.forgeUpdating = false;
+  ui.forgeUpdatingTarget = "";
+  ui.forgeCardHidden = false;
+  ui.forgeSnoozing = false;
+  ui.forgeJustUpdated = null;
+};
 const states = {
-  available: () => { ui.engineStale = null; ui.upd = null; kiri.on({ type: "update", manual: true, current: "0.2.2", release }); },
+  available: () => { resetForge(); ui.engineStale = null; ui.upd = null; kiri.on({ type: "update", manual: true, current: "0.2.2", release }); },
   snoozing: () => { states.available(); updateAction("snooze"); },
-  ready: () => { ui.engineStale = null; ui.upd = { phase: "ready", version: "0.3.0" }; renderUpdate(); },
-  engine: () => { ui.upd = null; ui.engineStale = "0.2.1"; ui.staleHidden = false; renderUpdate(); },
+  dual: () => { states.available(); kiri.on({ type: "forgecheck", installed: true, current: "0.1.0", latest: "0.1.1", update_available: true, manual: true, notes: "## New\n- Fast" }); },
+  forgeAvailable: () => { resetForge(); ui.engineStale = null; ui.upd = null; kiri.on({ type: "forgecheck", installed: true, current: "0.1.0", latest: "0.1.1", update_available: true, manual: true, notes: "## New\n- Fast" }); },
+  forgeSnoozing: () => { states.forgeAvailable(); forgeAction("snooze"); },
+  forgeUpdated: () => { resetForge(); ui.engineStale = null; ui.upd = null; ui.forgeJustUpdated = { version: "0.1.1" }; renderUpdate(); },
+  ready: () => { resetForge(); ui.engineStale = null; ui.upd = { phase: "ready", version: "0.3.0" }; renderUpdate(); },
+  engine: () => { resetForge(); ui.upd = null; ui.engineStale = "0.2.1"; ui.staleHidden = false; renderUpdate(); },
 };
 const check = (where) => {
   const card = document.querySelector("#updcard .updcard");

@@ -483,55 +483,194 @@ fn has_cpu(head: &[u8], want: u32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-const USAGE: &str = "usage: kiri update [--check]";
+const USAGE: &str = "usage: kiri update [--check] [--forge [-y|--yes]]";
 #[cfg(any(target_os = "linux", windows))]
-const USAGE: &str = "usage: kiri update --check";
+const USAGE: &str = "usage: kiri update --check | --forge [-y|--yes]";
 
-pub fn run(args: &[String]) -> io::Result<()> {
-    run_with_lookup(args, crate::flavor::dev(), env!("CARGO_PKG_VERSION"), &mut io::stdout(), latest)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForgeStatus {
+    update_available: bool,
+    current: Option<String>,
+    latest: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CliFlags {
+    help: bool,
+    check: bool,
+    forge: bool,
+    yes: bool,
+}
+
+fn parse_cli_flags(args: &[String]) -> CliFlags {
+    let mut f = CliFlags::default();
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => f.help = true,
+            "--check" => f.check = true,
+            "--forge" => f.forge = true,
+            "-y" | "--yes" => f.yes = true,
+            _ => {}
+        }
+    }
+    f
+}
+
+trait ForgeUpdater {
+    fn check(&self) -> io::Result<Option<ForgeStatus>>;
+    fn run(&self, check_only: bool, yes: bool) -> io::Result<()>;
+}
+
+struct LiveForgeUpdater;
+
+impl ForgeUpdater for LiveForgeUpdater {
+    fn check(&self) -> io::Result<Option<ForgeStatus>> {
+        #[cfg(unix)]
+        {
+            let (current, latest, update_available, _) = crate::builderswitch::check_info()?;
+            Ok(Some(ForgeStatus {
+                update_available,
+                current,
+                latest: (!latest.is_empty()).then_some(latest),
+            }))
+        }
+        #[cfg(windows)]
+        {
+            let Some(v) = crate::wsl::get_json_via_pipe("/kiri/builder/check") else {
+                return Ok(None);
+            };
+            Ok(Some(ForgeStatus {
+                update_available: v["update_available"].as_bool().unwrap_or(false),
+                current: v["current"].as_str().map(str::to_owned),
+                latest: v["latest"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+            }))
+        }
+    }
+
+    fn run(&self, check_only: bool, yes: bool) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            if check_only {
+                crate::builderswitch::run_check()
+            } else {
+                crate::builderswitch::run_update(yes)
+            }
+        }
+        #[cfg(windows)]
+        {
+            let args: Vec<String> = if check_only {
+                vec!["check".to_owned()]
+            } else if yes {
+                vec!["update".to_owned(), "-y".to_owned()]
+            } else {
+                vec!["update".to_owned()]
+            };
+            crate::builderswitch::run_windows(&args)
+        }
+    }
+}
+
+pub fn run(args: &[String]) -> io::Result<()> {
+    run_with_hooks(
+        args,
+        crate::flavor::dev(),
+        env!("CARGO_PKG_VERSION"),
+        &mut io::stdout(),
+        latest,
+        Some(&LiveForgeUpdater),
+    )
+}
+
+#[cfg(test)]
 fn run_with_lookup(args: &[String], dev: bool, current: &str, out: &mut dyn Write, lookup: impl FnOnce() -> io::Result<Release>) -> io::Result<()> {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    run_with_hooks(args, dev, current, out, lookup, None)
+}
+
+fn format_forge_available(status: &ForgeStatus) -> Option<String> {
+    let latest = status.latest.as_deref()?;
+    Some(match status.current.as_deref() {
+        Some(cur) => format!("Forge (kiri-forge) {latest} is available (installed: {cur}). Run `kiri update --forge` to install it."),
+        None => format!("Forge (kiri-forge) {latest} is available (not installed). Run `kiri update --forge` to install it."),
+    })
+}
+
+fn run_with_hooks(
+    args: &[String],
+    dev: bool,
+    current: &str,
+    out: &mut dyn Write,
+    lookup: impl FnOnce() -> io::Result<Release>,
+    forge: Option<&dyn ForgeUpdater>,
+) -> io::Result<()> {
+    let flags = parse_cli_flags(args);
+    if flags.help {
         return writeln!(out, "{USAGE}");
+    }
+    if flags.forge {
+        if let Some(f) = forge {
+            return f.run(flags.check, flags.yes);
+        }
+        return Ok(());
     }
     if dev {
         return Err(io::Error::other(format!("{} doesn't update itself: rebuild it with `cargo xtask app-dev`", crate::flavor::APP)));
     }
     let release = lookup()?;
-    run_release(args, &release, current, out)
+    run_release(flags, &release, current, out, forge)
 }
 
-fn run_release(args: &[String], release: &Release, current: &str, out: &mut dyn Write) -> io::Result<()> {
+fn report_forge_status(out: &mut dyn Write, status: &ForgeStatus) -> io::Result<()> {
+    if !status.update_available
+        && let Some(cur) = status.current.as_deref()
+    {
+        writeln!(out, "Forge (kiri-forge) {cur} is up to date")?;
+    } else if let Some(msg) = format_forge_available(status) {
+        writeln!(out, "{msg}")?;
+    }
+    Ok(())
+}
+
+fn run_release(
+    flags: CliFlags,
+    release: &Release,
+    current: &str,
+    out: &mut dyn Write,
+    forge: Option<&dyn ForgeUpdater>,
+) -> io::Result<()> {
     if !newer(&release.version, current) {
         writeln!(out, "Kiri {current} is up to date")?;
+        if let Some(f) = forge
+            && let Ok(Some(status)) = f.check()
+        {
+            if !flags.check && status.update_available {
+                return f.run(false, flags.yes);
+            }
+            report_forge_status(out, &status)?;
+        }
         return Ok(());
     }
     writeln!(out, "Kiri {} is available (this is {current}){}", release.version, if release.notes.is_empty() { String::new() } else { format!(": {}", release.notes) })?;
     #[cfg(target_os = "linux")]
-    {
-        let _ = args;
-        writeln!(out, "download the new .deb or .rpm from https://runkiri.com/releases/ and install it as before")?;
-        Ok(())
-    }
+    writeln!(out, "download the new .deb or .rpm from https://runkiri.com/releases/ and install it as before")?;
     #[cfg(windows)]
-    {
-        let _ = args;
-        writeln!(out, "update from Kiri's window, or download the new installer from https://runkiri.com/releases/")?;
-        Ok(())
-    }
+    writeln!(out, "update from Kiri's window, or download the new installer from https://runkiri.com/releases/")?;
     #[cfg(target_os = "macos")]
     {
-        if args.iter().any(|a| a == "--check") {
-            return Ok(());
+        if !flags.check {
+            download(release, &mut |_, _| {}, &AtomicBool::new(false))?;
+            let version = install_staged()?;
+            // The daemon runs from the app: restart it on the new binary.
+            restart_engine(&version)?;
+            writeln!(out, "updated to Kiri {version}, and the engine runs it")?;
         }
-        download(release, &mut |_, _| {}, &AtomicBool::new(false))?;
-        let version = install_staged()?;
-        // The daemon runs from the app: restart it on the new binary.
-        restart_engine(&version)?;
-        writeln!(out, "updated to Kiri {version}, and the engine runs it")?;
-        Ok(())
     }
+    if let Some(f) = forge
+        && let Ok(Some(status)) = f.check()
+        && status.update_available
+    {
+        report_forge_status(out, &status)?;
+    }
+    Ok(())
 }
 
 /// `CFBundleShortVersionString` from an Info.plist: the key, then the next
@@ -574,15 +713,16 @@ mod tests {
     #[test]
     fn help_skips_release_lookup() {
         #[cfg(target_os = "macos")]
-        assert_eq!(USAGE, "usage: kiri update [--check]");
+        assert_eq!(USAGE, "usage: kiri update [--check] [--forge [-y|--yes]]");
         #[cfg(any(target_os = "linux", windows))]
-        assert_eq!(USAGE, "usage: kiri update --check");
+        assert_eq!(USAGE, "usage: kiri update --check | --forge [-y|--yes]");
 
         for dev in [false, true] {
             for (args, help) in [
                 (&["--help"][..], true),
                 (&["-h"], true),
                 (&["--check", "--help"], true),
+                (&["--forge", "--help"], true),
                 (&[], false),
                 (&["--check"], false),
             ] {
@@ -733,9 +873,56 @@ mod tests {
         assert!(crate::docker::is_container_update(&a(&["--memory", "128m", "c1"])));
         assert!(crate::docker::is_container_update(&a(&["--cpus", "2", "my-ctr"])));
         assert!(!crate::docker::is_container_update(&a(&["--check"])));
+        assert!(!crate::docker::is_container_update(&a(&["--forge"])));
+        assert!(!crate::docker::is_container_update(&a(&["--forge", "-y"])));
         assert!(!crate::docker::is_container_update(&a(&["--help"])));
         assert!(!crate::docker::is_container_update(&a(&["-h"])));
         assert!(!crate::docker::is_container_update(&a(&[])));
+    }
+
+    #[test]
+    fn independent_forge_update_and_check_hooks() {
+        use std::cell::RefCell;
+
+        struct StubForge {
+            status: Option<super::ForgeStatus>,
+            calls: RefCell<Vec<(bool, bool)>>,
+        }
+        impl super::ForgeUpdater for StubForge {
+            fn check(&self) -> io::Result<Option<super::ForgeStatus>> {
+                Ok(self.status.clone())
+            }
+            fn run(&self, check_only: bool, yes: bool) -> io::Result<()> {
+                self.calls.borrow_mut().push((check_only, yes));
+                Ok(())
+            }
+        }
+
+        let rel_same = || Ok(Release { version: "0.3.0".into(), url: String::new(), sha256: String::new(), notes: String::new(), notes_url: String::new() });
+        let stub = StubForge {
+            status: Some(super::ForgeStatus { update_available: true, current: Some("0.1.0".into()), latest: Some("0.2.0".into()) }),
+            calls: RefCell::new(Vec::new()),
+        };
+
+        // `--forge` skips Kiri's dev guard and calls Forge directly.
+        let mut out = Vec::new();
+        super::run_with_hooks(&["--forge".into(), "-y".into()], true, "0.3.0", &mut out, || unreachable!(), Some(&stub)).unwrap();
+        super::run_with_hooks(&["--forge".into(), "--check".into()], false, "0.3.0", &mut out, || unreachable!(), Some(&stub)).unwrap();
+        assert_eq!(*stub.calls.borrow(), vec![(false, true), (true, false)]);
+        stub.calls.borrow_mut().clear();
+
+        // `kiri update --check` when Kiri is up to date also reports Forge availability.
+        let mut out = Vec::new();
+        super::run_with_hooks(&["--check".into()], false, "0.3.0", &mut out, rel_same, Some(&stub)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Kiri 0.3.0 is up to date"), "{text}");
+        assert!(text.contains("Forge (kiri-forge) 0.2.0 is available (installed: 0.1.0)"), "{text}");
+        assert!(stub.calls.borrow().is_empty());
+
+        // `kiri update` when Kiri is up to date and Forge has an update upgrades Forge directly.
+        let mut out = Vec::new();
+        super::run_with_hooks(&["-y".into()], false, "0.3.0", &mut out, rel_same, Some(&stub)).unwrap();
+        assert_eq!(*stub.calls.borrow(), vec![(false, true)]);
     }
 
     /// Regression test for #602: when `launchctl kickstart` exits 0 without

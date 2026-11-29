@@ -1247,7 +1247,7 @@ fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
                 .then(|| store.pin(&reference))
         })
         .ok()??;
-    let path = store.blob_path(&reference).ok()?;
+    let path = store.verified_blob_path(&reference).ok()?;
     path.is_file().then_some(Found::Blob(path, reference, pin))
 }
 

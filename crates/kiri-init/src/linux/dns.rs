@@ -47,10 +47,12 @@ const HOST_NAMES: &[&str] = &["host.docker.internal", "host.kiri.internal", "gat
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// At most this many forwarded queries in flight (each has its own socket);
 /// more are dropped, and the client asks again.
-const MAX_PENDING: usize = 256;
+const MAX_PENDING: usize = 1024;
 /// At most this many of them from one container (or one address on a
-/// bridge), so a container flooding lookups can't take DNS from the rest.
-const MAX_PER_CLIENT: usize = 64;
+/// bridge), so a container flooding lookups can't take DNS from the rest,
+/// while large parallel package managers (`npm ci`, `pnpm`, `go mod`) never
+/// drop concurrent bursts.
+const MAX_PER_CLIENT: usize = 256;
 /// How long the agent's loop may wait for the host to take a relayed
 /// lookup's connection.
 const RELAY_CONNECT: Duration = Duration::from_millis(250);
@@ -1609,7 +1611,8 @@ fn random_id() -> Option<u16> {
 /// The first question: (lowercase name without the trailing dot, qtype,
 /// offset just past the question).
 fn parse_question(q: &[u8]) -> Option<(String, u16, usize)> {
-    if u16::from_be_bytes([q[4], q[5]]) != 1 {
+    // One question, read without trusting the caller to have checked the length.
+    if q.get(4..6)? != [0, 1] {
         return None;
     }
     let mut i = 12;

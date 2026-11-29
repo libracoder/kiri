@@ -165,7 +165,6 @@ impl Writer {
         }
         Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024], write_timeout }
     }
-
     /// Whether the encoded request is within the agent's frame limit: one
     /// over it ends the agent, and every container with it, so it fails
     /// here alone, before anything is queued or sent.

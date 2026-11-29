@@ -11,7 +11,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::dockerctx::{
-    WindowsRepair, WindowsRepairOpts, find_windows_cli_plugins, repair_windows_config,
+    WindowsRepair, WindowsRepairOpts, ensure_windows_forge_exe, find_windows_cli_plugins,
+    repair_windows_config,
 };
 
 const USAGE: &str = "usage: kiri setup [--use]";
@@ -30,6 +31,17 @@ pub fn heal_quietly() {
     };
     let exe = std::env::current_exe().ok();
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(dir) = local.as_deref().map(|l| l.join("Kiri/bin")) {
+        let kiri_exe = dir.join("kiri.exe");
+        if kiri_exe.is_file() {
+            let _ = ensure_windows_forge_exe(&dir, &kiri_exe);
+        } else if let Some(ref cur) = exe
+            && cur.file_name().is_some_and(|n| n.eq_ignore_ascii_case("kiri.exe"))
+            && let Some(parent) = cur.parent()
+        {
+            let _ = ensure_windows_forge_exe(parent, cur);
+        }
+    }
     let plugins = find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| {
         Path::new(&p)
@@ -70,6 +82,17 @@ pub fn run(args: &[String]) -> io::Result<()> {
         crate::dockerctx::docker_dir().ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
     let exe = std::env::current_exe().ok();
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(dir) = local.as_deref().map(|l| l.join("Kiri/bin")) {
+        let kiri_exe = dir.join("kiri.exe");
+        if kiri_exe.is_file() {
+            let _ = ensure_windows_forge_exe(&dir, &kiri_exe);
+        } else if let Some(ref cur) = exe
+            && cur.file_name().is_some_and(|n| n.eq_ignore_ascii_case("kiri.exe"))
+            && let Some(parent) = cur.parent()
+        {
+            let _ = ensure_windows_forge_exe(parent, cur);
+        }
+    }
     let plugins = find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| {
         Path::new(&p)

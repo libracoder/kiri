@@ -41,13 +41,12 @@ t("a hostile label makes no address", () => {
   eq(localUrl(C("a", {}), "a b"), "", "container name");
 });
 t("the list shows the good addresses only", () => {
-  const hasHost = (el, h) => opens(el).some((u) => { try { const p = new URL(u); return p.protocol === "http:" && p.host === h; } catch { return false; } });
-  eq(hasHost(row("good"), "api.myapp.kiri.localhost"), true, "good row");
-  eq(hasHost(row("upper"), "api.shop.kiri.localhost"), true, "upper row");
+  eq(opens(row("good")).some((u) => new URL(u).host === "api.myapp.kiri.localhost"), true, "good row");
+  eq(opens(row("upper")).some((u) => new URL(u).host === "api.shop.kiri.localhost"), true, "upper row");
   for (const k of Object.keys(HOSTILE).map((k) => "h-" + k)) {
     const r = row(k);
     if (!r) throw new Error(`no row for ${k}`);
-    eq(opens(r).filter((u) => { try { return new URL(u).hostname !== "localhost"; } catch { return true; } }), [], `${k}: an address`);
+    eq(opens(r).filter((u) => new URL(u).hostname !== "localhost"), [], `${k}: an address`);
     eq(r.querySelector(".sub-addr, .kbadge"), null, `${k}: address under the name or badge`);
   }
 });

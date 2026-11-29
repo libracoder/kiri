@@ -796,6 +796,9 @@ fn install_linux(kind: &str) -> io::Result<()> {
         // The engine binaries install.sh copies are checked too.
         verified("kiri")?;
         verified("kiri-init")?;
+        if bundle().join("kiri-forge").is_file() {
+            verified("kiri-forge")?;
+        }
         let install = to_wsl(&distro, &verified("install.sh")?)?;
         wsl_ok(quiet("wsl.exe").args(["-d", &distro, "-u", "root", "--", "sh", &install]))?;
         task(1, "done", "");
@@ -979,6 +982,8 @@ fn tools() -> io::Result<()> {
         let _ = crate::dockerctx::set_current(&dir.join("config.json"), before_ctx.as_deref().unwrap_or("default"));
         task(4, "done", &tr("skipped"));
     }
+    let bin_dir = dir().join("bin");
+    let _ = crate::dockerctx::ensure_windows_forge_exe(&bin_dir, &bin_dir.join("kiri.exe"));
     // From here on Kiri runs from %LOCALAPPDATA%\Kiri, not the download folder.
     if let Ok(exe) = std::env::current_exe() {
         let installed = dir().join("kiri-win.exe");

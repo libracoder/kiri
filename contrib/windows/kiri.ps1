@@ -170,7 +170,7 @@ if ($Uninstall) {
   # kiri or docker command still running from Kiri's folder (`kiri share`, a
   # docker compose up) goes too, before the engine in WSL stops (below).
   Step "Kiri commands still running stopped" {
-    Get-Process kiri, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
+    Get-Process kiri, kiri-forge, kfg, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) } |
       Stop-Process -Force
   }
@@ -219,7 +219,7 @@ if ($Uninstall) {
     }
   } else {
     Step "engine removed from $Distro (systemd unit and /usr/local/bin/kiri*)" {
-      wsl.exe -d $Distro -u root sh -c "systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /usr/local/bin/kiri /usr/local/bin/kiri-init"
+      wsl.exe -d $Distro -u root sh -c "systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-forge /usr/local/bin/kfg"
       if ($LASTEXITCODE -ne 0) { throw "wsl exited $LASTEXITCODE" }
     }
     Write-Host "Its images, containers and volumes stay in /var/lib/kiri and /var/lib/kiri-daemon in $Distro."
@@ -255,6 +255,8 @@ if ($LASTEXITCODE -ne 0) { throw "install.sh failed in $Distro" }
 New-Item -ItemType Directory -Force $dir, $plugins | Out-Null
 Copy-Item (Join-Path $Bundle "kiri-win.exe") $exe -Force
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
+Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe") -Force
+Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe") -Force
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true
 Set-KiriPlugins $true

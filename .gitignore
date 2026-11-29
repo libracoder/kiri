@@ -2,6 +2,10 @@
 /packaging/arch/src/
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar.zst
+# The builder test data, fetched by scripts/fetch-test-data.sh (not in this repository).
+/tests/data-cache/
+# Where the builder test data repository is (tests/test-data.local.example).
+/tests/test-data.local
 # Raw benchmark output: kept outside this repository.
 /bench/results/
 /guest/out/
@@ -25,3 +29,4 @@ result-*
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+__pycache__/

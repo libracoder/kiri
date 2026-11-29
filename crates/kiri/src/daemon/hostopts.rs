@@ -32,6 +32,13 @@ const READONLY: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", 
 /// Elasticsearch, OpenSearch and Cassandra refuse to start.
 pub const DEFAULT_NOFILE: u64 = 1_048_576;
 
+/// Soft `nofile` limit for `RUN` build steps when no `--ulimit nofile=...` is
+/// passed: matches BuildKit / OCI `runc` (`1024` soft, `1048576` hard) so
+/// tools that close `[3..sysconf(_SC_OPEN_MAX))` on fork (`dpkg`, `autoconf`,
+/// `shtool`, `tar`, `rpm`, `fakeroot`) do 1,024 syscalls instead of 1,048,576,
+/// while Go/Rust/JVM compilers can still raise `rlim_cur` up to `DEFAULT_NOFILE`.
+pub const STEP_DEFAULT_NOFILE_SOFT: u64 = 1024;
+
 /// Linux's RLIMIT_* numbers by Docker's ulimit names.
 const RLIMITS: [(&str, u32); 16] = [
     ("cpu", 0),
@@ -114,6 +121,42 @@ pub fn check_device_requests(host: &Value) -> Result<(), String> {
         "could not select device driver {:?} with capabilities: [{caps}]: Kiri does not support GPUs or other device requests",
         r["Driver"].as_str().unwrap_or("")
     ))
+}
+
+enum RlimitError {
+    Name,
+    Order,
+}
+
+/// The guest's `rlimit` line for one ulimit (RLIM_INFINITY as u64::MAX),
+/// with its RLIMIT_* number.
+fn rlimit_line(name: &str, soft: u64, hard: u64) -> Result<(u32, String), RlimitError> {
+    let res = RLIMITS.iter().find(|(n, _)| *n == name).map(|(_, r)| *r).ok_or(RlimitError::Name)?;
+    if soft > hard {
+        return Err(RlimitError::Order);
+    }
+    Ok((res, format!("rlimit\t{res}\t{soft}\t{hard}")))
+}
+
+/// A build step's lines for its `--ulimit` values (-1 unlimited), plus
+/// Docker's default `nofile` when the step does not set one (matching
+/// [`guest_lines`] without raising `LimitNOFILE` on the unit or agent).
+pub fn step_rlimit_lines(ulimits: &[crate::forge_rpc::Ulimit]) -> Result<Vec<String>, String> {
+    let n = |v: i64| if v < 0 { UNLIMITED } else { v as u64 };
+    let mut out = Vec::with_capacity(ulimits.len() + 1);
+    let mut nofile = false;
+    for u in ulimits {
+        let (res, line) = rlimit_line(&u.name, n(u.soft), n(u.hard)).map_err(|e| match e {
+            RlimitError::Name => format!("invalid ulimit type: {}", u.name),
+            RlimitError::Order => format!("ulimit soft limit must be less than or equal to hard limit: {} > {}", u.soft, u.hard),
+        })?;
+        nofile |= res == 7;
+        out.push(line);
+    }
+    if !nofile {
+        out.push(format!("rlimit\t7\t{STEP_DEFAULT_NOFILE_SOFT}\t{DEFAULT_NOFILE}"));
+    }
+    Ok(out)
 }
 
 /// The guest's lines for `opts` (from [`from_host`]), or Docker's error for
@@ -279,6 +322,16 @@ fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_steps_ulimits_and_the_nofile_default() {
+        let u = |name: &str, soft, hard| crate::forge_rpc::Ulimit { name: name.into(), soft, hard };
+        assert_eq!(step_rlimit_lines(&[]).unwrap(), ["rlimit\t7\t1024\t1048576"]);
+        assert_eq!(step_rlimit_lines(&[u("nproc", 10, 20)]).unwrap(), ["rlimit\t6\t10\t20", "rlimit\t7\t1024\t1048576"]);
+        assert_eq!(step_rlimit_lines(&[u("nofile", 1062, 1062), u("memlock", -1, -1)]).unwrap(), ["rlimit\t7\t1062\t1062", &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")]);
+        assert_eq!(step_rlimit_lines(&[u("bogus", 1, 1)]).unwrap_err(), "invalid ulimit type: bogus");
+        assert!(step_rlimit_lines(&[u("nproc", 5, 4)]).is_err());
+    }
 
     #[test]
     fn ulimits_and_the_nofile_default() {

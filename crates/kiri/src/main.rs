@@ -24,6 +24,15 @@ mod appwatch;
 #[cfg(any(unix, windows))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod buildwith;
+#[cfg(any(unix, windows))]
+mod kiribuild;
+// `kiri build --ssh`: the client's agents, handed to the engine one
+// connection at a time.
+#[cfg(unix)]
+mod sshfwd;
+// `kiri builder`: which builder `kiri build` uses (Kiri's own or BuildKit).
+#[cfg(any(unix, windows))]
+mod builderswitch;
 // Linux only, but its tests run anywhere with unix sockets.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -62,6 +71,10 @@ mod engine_cli;
 #[cfg(unix)]
 mod domains_cli;
 mod flavor;
+#[cfg(unix)]
+mod forge_mgr;
+#[cfg(unix)]
+mod forge_rpc;
 #[cfg(unix)]
 mod images;
 #[cfg(unix)]
@@ -131,14 +144,18 @@ const USAGE_LINES: &[&str] = &[
     "       kiri setup [--use]         ensure Kiri's docker context and CLI plugins in ~/.docker",
     #[cfg(any(unix, windows))]
     "       kiri build-with [docker|kiri|status]   which builder docker build uses",
+    #[cfg(any(unix, windows))]
+    "       kiri builder [use forge|buildkit | check | update]   which builder kiri build uses, and Forge updates",
+    #[cfg(any(unix, windows))]
+    "       kiri forge [check | update | ARGS...]   Forge (kiri-forge) updates and standalone CLI",
     "       kiri domains [set [--http N] [--https N] | reset]   the *.kiri.local routers' ports",
     "       kiri storage [status | reclaim]   storage location, disk usage, and reclaiming VM disk space",
     "       kiri registry [insecure|mirror] [list | add X... | remove X...]   daemon.json's insecure registries and Docker Hub mirrors",
     "       kiri scan [--json] [--history] <image>   known vulnerabilities in an image, found by Grype",
     #[cfg(target_os = "macos")]
-    "       kiri update [--check]      update Kiri (with a container: docker's update)",
+    "       kiri update [--check] [--forge] [-y|--yes]   update Kiri or Forge (with a container: docker's update)",
     #[cfg(any(target_os = "linux", windows))]
-    "       kiri update --check        check for a newer Kiri (with a container: docker's update)",
+    "       kiri update --check | --forge [-y|--yes]   check for a newer Kiri or update Forge (with a container: docker's update)",
     "       kiri doctor [--json]       whether Kiri works here, and what to run when a part doesn't",
     "       kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [-n N]",
     "       kiri diag report [--out PATH] [--send]   (a file to send us, tokens taken out)",
@@ -267,6 +284,12 @@ enum Command<'a> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Ui(&'a [String]),
     #[cfg(any(unix, windows))]
+    Build(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Builder(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Forge(&'a [String]),
+    #[cfg(any(unix, windows))]
     Docker(&'a [String]),
     #[cfg(windows)]
     Wsl(&'a [String]),
@@ -340,6 +363,15 @@ impl<'a> Command<'a> {
             Some("diag") => Some(Command::Diag(&args[1..])),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some("ui") => Some(Command::Ui(args)),
+            // The native builder first, BuildKit for what it does not cover.
+            #[cfg(any(unix, windows))]
+            Some("build") => Some(Command::Build(args)),
+            // `kiri builder`, `kiri builder use forge|buildkit`, `kiri builder check|update`;
+            // any other `kiri builder ...` is docker's, below.
+            #[cfg(any(unix, windows))]
+            Some("builder") if builderswitch::parse(&args[1..]).is_some() => Some(Command::Builder(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("forge") => Some(Command::Forge(&args[1..])),
             #[cfg(any(unix, windows))]
             Some(c) if docker::handles(c) => Some(Command::Docker(args)),
             // Windows: the engine's commands, by the `kiri` in WSL.
@@ -350,9 +382,63 @@ impl<'a> Command<'a> {
     }
 }
 
+fn forge_multicall_name(argv0: Option<&str>) -> Option<&'static str> {
+    let raw = argv0.filter(|s| !s.is_empty())?;
+    let file = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+    if stem.eq_ignore_ascii_case("kfg") {
+        Some("kfg")
+    } else if stem.eq_ignore_ascii_case("kiri-forge") {
+        Some("kiri-forge")
+    } else {
+        None
+    }
+}
+
+fn exit_cli(result: std::io::Result<()>, cmd_label: Option<&str>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            #[cfg(unix)]
+            if !e.to_string().starts_with("usage:") {
+                let sanitized = cmd_label.map_or("open", |a| {
+                    if a.len() <= 20 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                        a
+                    } else {
+                        ""
+                    }
+                });
+                diag::warn!("command failed", command = sanitized, error = e);
+            }
+            #[cfg(not(unix))]
+            let _ = cmd_label;
+            eprintln!("kiri: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().collect();
     flavor::init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(prog) = forge_multicall_name(raw_args.first().map(String::as_str)) {
+        let forge_args = raw_args.get(1..).unwrap_or(&[]);
+        #[cfg(unix)]
+        {
+            let quiet_meta = forge_args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+                || matches!(
+                    forge_args.first().map(String::as_str),
+                    Some("help" | "version" | "-V" | "--version" | "__kiri-sandbox" | "__run-step" | "__kiri_plan_dockerfile")
+                );
+            if !quiet_meta {
+                diag::init(diag::Part::Cli);
+            }
+            return exit_cli(builderswitch::run_forge_as(forge_args, Some(prog)), Some("forge"));
+        }
+        #[cfg(windows)]
+        return exit_cli(builderswitch::run_forge_windows_as(forge_args, Some(prog)), Some("forge"));
+    }
+    let args: Vec<String> = raw_args.into_iter().skip(1).collect();
     let parsed = Command::parse(&args);
     match parsed {
         Some(Command::Help) => {
@@ -512,6 +598,24 @@ fn main() -> ExitCode {
             Ok(Some(_)) => window(all),
             Err(e) => Err(e),
         },
+        // The native builder first, BuildKit for what it does not cover.
+        #[cfg(unix)]
+        Some(Command::Build(all)) => {
+            engine_version_check();
+            kiribuild::run(all)
+        }
+        // `kiri builder`, `kiri builder use forge|buildkit`, `kiri builder check|update`;
+        // any other `kiri builder ...` is docker's, below.
+        #[cfg(unix)]
+        Some(Command::Builder(rest)) => builderswitch::run(rest),
+        #[cfg(unix)]
+        Some(Command::Forge(rest)) => builderswitch::run_forge(rest),
+        #[cfg(windows)]
+        Some(Command::Build(all)) => builderswitch::build_windows(all),
+        #[cfg(windows)]
+        Some(Command::Builder(rest)) => builderswitch::run_windows(rest),
+        #[cfg(windows)]
+        Some(Command::Forge(rest)) => builderswitch::run_forge_windows(rest),
         #[cfg(any(unix, windows))]
         Some(Command::Docker(all)) => {
             engine_version_check();
@@ -530,19 +634,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            // The subcommand only: arguments can carry values.
-            #[cfg(unix)]
-            if !e.to_string().starts_with("usage:") {
-                // Opened from Finder or the Dock there is none: "open" (#250).
-                diag::warn!("command failed", command = args.first().map_or(Some("open"), |a| (a.len() <= 20 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(a.as_str())).unwrap_or(""), error = e);
-            }
-            eprintln!("kiri: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    exit_cli(result, args.first().map(String::as_str))
 }
 
 /// Where the `kiri` package puts the window: the same command built with
@@ -649,7 +741,7 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            for win_cmd in ["setup", "build-with", "import", "update"] {
+            for win_cmd in ["setup", "build-with", "forge", "import", "update"] {
                 assert!(cmds.contains(&win_cmd), "Windows help missing `{win_cmd}`:\n{help}");
             }
             assert!(help.contains("kiri update --check"), "Windows help missing `kiri update --check`:\n{help}");
@@ -755,7 +847,7 @@ mod tests {
             for unix_cmd in ["bridge", "ui", "vm", "bench", "boot", "raw"] {
                 assert!(parse(&[unix_cmd]).is_none(), "`kiri {unix_cmd}` should not dispatch on Windows");
             }
-            for win_cmd in ["setup", "build-with", "import", "update"] {
+            for win_cmd in ["setup", "build-with", "forge", "import", "update"] {
                 assert!(parse(&[win_cmd]).is_some(), "`kiri {win_cmd}` must dispatch on Windows");
             }
             let daemon_args = ["daemon".to_owned()];
@@ -854,6 +946,10 @@ mod tests {
         {
             subcommands.push(&["ui"]);
         }
+        #[cfg(any(unix, windows))]
+        {
+            subcommands.extend([&["builder"][..], &["forge"]]);
+        }
         #[cfg(unix)]
         {
             subcommands.extend([
@@ -902,5 +998,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn invoked_as_forge_matches_all_os_argv0_spellings() {
+        for (yes, want) in [
+            ("kiri-forge", "kiri-forge"),
+            ("/usr/bin/kiri-forge", "kiri-forge"),
+            ("/Users/alice/.kiri/bin/kiri-forge", "kiri-forge"),
+            ("kiri-forge.exe", "kiri-forge"),
+            (r"C:\Users\alice\AppData\Local\Kiri\bin\kiri-forge.exe", "kiri-forge"),
+            (r"C:\Kiri\BIN\KIRI-FORGE.EXE", "kiri-forge"),
+            ("kfg", "kfg"),
+            ("/usr/bin/kfg", "kfg"),
+            ("/Users/alice/.kiri/bin/kfg", "kfg"),
+            ("kfg.exe", "kfg"),
+            (r"C:\Users\alice\AppData\Local\Kiri\bin\kfg.exe", "kfg"),
+            (r"C:\Kiri\BIN\KFG.EXE", "kfg"),
+        ] {
+            assert_eq!(super::forge_multicall_name(Some(yes)), Some(want), "{yes}");
+        }
+        for no in [
+            "kiri",
+            "/Applications/Kiri.app/Contents/MacOS/kiri",
+            "kiri.exe",
+            "kiri-forge-worker",
+            "",
+        ] {
+            assert_eq!(super::forge_multicall_name(Some(no)), None, "{no}");
+        }
+        assert_eq!(super::forge_multicall_name(None), None);
     }
 }

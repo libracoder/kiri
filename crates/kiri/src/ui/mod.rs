@@ -681,7 +681,7 @@ fn page_gone() {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -757,6 +757,79 @@ fn registry_config(save: Option<serde_json::Value>) {
         v["saved"] = saved.into();
     }
     emit(v.to_string());
+}
+
+/// Settings → Builds: whether `kiri build` uses Forge, Kiri's own build engine (the
+/// engine's setting, as `kiri builder use` sets it); with a value, switches
+/// it first.
+fn native_build(set: Option<bool>) {
+    if let Some(on) = set
+        && let Err(e) = expect_ok(client::request("POST", "/kiri/builder", Some(&serde_json::json!({"native": on}))))
+    {
+        emit(notice("error", &trf("Couldn't change the builder kiri build uses: {error}", &[("error", &e)])));
+    }
+    let mut v = client::get("/kiri/builder").unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+    v["type"] = "nativebuild".into();
+    emit(v.to_string());
+}
+
+fn forge_check() {
+    match client::request("GET", "/kiri/builder/check", None) {
+        Ok(r) if r.ok() => {
+            let mut v = r.json();
+            let has_upd = v["update_available"].as_bool() == Some(true);
+            v["type"] = "forgecheck".into();
+            v["manual"] = true.into();
+            emit(v.to_string());
+            if has_upd {
+                native_build(None);
+            }
+        }
+        Ok(r) => emit(serde_json::json!({"type": "forgecheck", "manual": true, "error": r.error()}).to_string()),
+        Err(e) => emit(serde_json::json!({"type": "forgecheck", "manual": true, "error": e.to_string()}).to_string()),
+    }
+}
+
+/// Checks for a standalone `kiri-forge` update in the background without waking
+/// an idle VM or showing transient errors when the daemon isn't running.
+fn forge_check_bg(manual: bool) {
+    if !manual && prefs()["updateAuto"] == false {
+        return;
+    }
+    if let Ok(mut v) = client::get_background("/kiri/builder/check") {
+        let has_upd = v["update_available"].as_bool() == Some(true);
+        v["type"] = "forgecheck".into();
+        v["manual"] = manual.into();
+        emit(v.to_string());
+        if has_upd && let Ok(mut nv) = client::get_background("/kiri/builder") {
+            nv["type"] = "nativebuild".into();
+            emit(nv.to_string());
+        }
+    }
+}
+
+fn forge_update() {
+    let began = std::time::Instant::now();
+    match client::request("POST", "/kiri/builder/update", None) {
+        Ok(r) if r.ok() => {
+            let mut v = r.json();
+            let ver = v["updated_to"].as_str().or_else(|| v["forge"]["version"].as_str()).unwrap_or_default().to_owned();
+            v["type"] = "nativebuild".into();
+            emit(v.to_string());
+            emit(serde_json::json!({"type": "forgeupdated", "updated_to": ver, "ms": began.elapsed().as_millis() as u64}).to_string());
+            emit(notice("ok", &format!("Forge {ver} · {}", tr("Installed"))));
+        }
+        Ok(r) => {
+            let err = r.error();
+            emit(serde_json::json!({"type": "forgeupdated", "error": err}).to_string());
+            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
+        }
+        Err(e) => {
+            let err = e.to_string();
+            emit(serde_json::json!({"type": "forgeupdated", "error": err}).to_string());
+            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
+        }
+    }
 }
 
 /// Settings → Domains: reads (or moves, then reads) the routers' ports.
@@ -1203,6 +1276,7 @@ fn update_check(manual: bool) {
             restart_engine_now();
         }
     }
+    std::thread::spawn(move || forge_check_bg(manual));
     feed_check(manual);
 }
 
@@ -2050,6 +2124,10 @@ mod tests {
         // Check for updates automatically stays off across launches.
         super::set_pref("updateAuto", false.into());
         assert_eq!(super::prefs()["updateAuto"], false);
+        super::set_pref("forgeSkip", "0.1.1".into());
+        super::set_pref("forgeSnoozeUntil", 1700000000000u64.into());
+        assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
+        assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
         // Start at sign-in and Stop engine on quit persist in ui.json.
         assert_eq!(super::prefs()["stopOnQuit"], false);
         super::set_pref("stopOnQuit", true.into());
@@ -2607,6 +2685,12 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
             });
             Ok(())
         }
+        // Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on or off.
+        "nativebuild" => {
+            let set = msg.value.as_bool();
+            std::thread::spawn(move || native_build(set));
+            Ok(())
+        }
         // Settings → Import, from OrbStack or Docker Desktop.
         "importsources" => {
             std::thread::spawn(|| emit(serde_json::json!({"type": "importsources", "sources": import::sources()}).to_string()));
@@ -2743,6 +2827,14 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
         "setbuildersettings" => {
             let body = msg.value;
             std::thread::spawn(move || builder_settings(Some(body)));
+            Ok(())
+        }
+        "forgecheck" => {
+            std::thread::spawn(forge_check);
+            Ok(())
+        }
+        "forgeupdate" => {
+            std::thread::spawn(forge_update);
             Ok(())
         }
         // Settings → Network: macOS outbound VM traffic (vm.json shared_nat).
@@ -3040,7 +3132,10 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
             // hours after (recheck.rs), quietly; one already downloaded; an
             // engine still on an older build.
             std::thread::spawn(|| update_check(false));
-            recheck::start(|| feed_check(false));
+            recheck::start(|| {
+                feed_check(false);
+                forge_check_bg(false);
+            });
             // Another engine is here and nobody has chosen: ask once which
             // builder docker build uses (after the welcome, if that shows).
             std::thread::spawn(|| {

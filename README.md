@@ -189,6 +189,7 @@ Kiri's own commands:
 | `kiri domains [set --http N --https N \| reset] [--json]` | The ports local domains answer on |
 | `kiri usb [list [--json]] \| attach DEVICE \| detach DEVICE` | USB devices for containers (beta) |
 | `kiri build-with [docker \| kiri]` | Which builder `docker build` uses |
+| `kiri builder use [kiri \| buildkit]` | Which builder `kiri build` uses: Kiri's own builder in the engine (`kiri`, off by default; a build it cannot do yet goes to BuildKit), or Kiri's BuildKit (`buildkit`). `kiri build --builder kiri\|buildkit` picks for one build. It does not change `docker build` |
 | `kiri update [--check]` | Install the newest release |
 | `kiri doctor [--json]` | Whether Kiri works here, one line per part, and what to run when one doesn't |
 | `kiri diag logs \| report` | Logs, and a report file to send with a bug |

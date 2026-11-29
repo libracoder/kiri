@@ -68,6 +68,12 @@ trap 'rm -rf "$work"' EXIT
 stage_engine() { # root unitdir
   mkdir -p "$1/usr/bin" "$1/$2"
   install -m 755 "$bindir/kiri" "$bindir/kiri-init" "$1/usr/bin/"
+  if [ -x "$bindir/kiri-forge" ]; then
+    install -m 755 "$bindir/kiri-forge" "$1/usr/bin/"
+  else
+    ln -sf kiri "$1/usr/bin/kiri-forge"
+  fi
+  ln -sf kiri-forge "$1/usr/bin/kfg"
   install -m 644 "$here/kiri.service" "$1/$2/kiri.service"
   # The password prompt for `kiri host-access` (the window's setup checklist).
   install -D -m 644 "$here/dev.kiri.host-access.policy" "$1/usr/share/polkit-1/actions/dev.kiri.host-access.policy"
@@ -178,10 +184,14 @@ build_rpm() { # name full(0|1)
   mkdir -p "$top"/{SOURCES,BUILD,RPMS,SRPMS,SPECS}
   cp "$bindir/kiri" "$bindir/kiri-init" "$here/kiri.service" "$here/dev.kiri.host-access.policy" "$here/kiri-nm.conf" "$root/LICENSE" "$root/NOTICE" "$top/SOURCES/"
   local with=()
+  if [ -x "$bindir/kiri-forge" ]; then
+    cp "$bindir/kiri-forge" "$top/SOURCES/kiri-forge"
+    with+=(--define "with_forge 1")
+  fi
   if [ "$2" = 1 ]; then
     cp "$clidir/docker" "$top/SOURCES/docker"
     cp "$clidir/docker-compose" "$clidir/docker-buildx" "$here/docker-wrapper" "$top/SOURCES/"
-    with=(--define "with_cli 1")
+    with+=(--define "with_cli 1")
     if [ -n "$window" ]; then
       cp "$window" "$top/SOURCES/kiri-window"
       cp "$root/contrib/linux/kiri.desktop" "$root/brand/icon/kiri-app-icon.svg" "$top/SOURCES/"

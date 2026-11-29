@@ -410,7 +410,7 @@ pub fn hold(store: &Store, images: &[Image]) -> io::Result<Vec<crate::store::Pin
     for i in images {
         for d in std::iter::once(&i.config_digest).chain(i.layers.iter().map(|l| &l.digest)) {
             pins.push(store.pin(d));
-            if !store.blob_path(d)?.is_file() {
+            if !store.verified_blob_path(d)?.is_file() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, format!("not found: blob {d} of {}", i.name)));
             }
         }
@@ -436,26 +436,39 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
             None => by_config.push((i, if i.name.starts_with("sha256:") { vec![] } else { vec![i.name.clone()] })),
         }
     }
+    // Layers go out as BuildKit's do: plain-tar ones gzipped (compress.rs).
+    // Store digest -> the digest it is saved under.
+    let mut sent: HashMap<String, String> = HashMap::new();
+    let blob = |d: &str| format!("blobs/sha256/{}", d.strip_prefix("sha256:").unwrap_or(d));
+    let append = |tar: &mut tar::Builder<_>, name: String, path: &std::path::Path| -> io::Result<()> {
+        let mut f = std::fs::File::open(path)?;
+        let mut h = tar::Header::new_ustar();
+        h.set_size(f.metadata()?.len());
+        h.set_mode(0o644);
+        h.set_mtime(0);
+        h.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut h, name, &mut f)
+    };
     for (image, tags) in &by_config {
-        let blob = |d: &str| format!("blobs/sha256/{}", d.strip_prefix("sha256:").unwrap_or(d));
-        for d in std::iter::once(&image.config_digest).chain(image.layers.iter().map(|l| &l.digest)) {
-            if written.contains(d) {
+        if !written.contains(&image.config_digest) {
+            append(&mut tar, blob(&image.config_digest), &store.verified_blob_path(&image.config_digest)?)?;
+            written.push(image.config_digest.clone());
+        }
+        for l in &image.layers {
+            if sent.contains_key(&l.digest) {
                 continue;
             }
-            let path = store.blob_path(d)?;
-            let mut f = std::fs::File::open(&path)?;
-            let mut h = tar::Header::new_ustar();
-            h.set_size(f.metadata()?.len());
-            h.set_mode(0o644);
-            h.set_mtime(0);
-            h.set_entry_type(tar::EntryType::Regular);
-            tar.append_data(&mut h, blob(d), &mut f)?;
-            written.push(d.clone());
+            let out = crate::compress::outgoing(store, l)?;
+            if !written.contains(&out.layer.digest) {
+                append(&mut tar, blob(&out.layer.digest), &out.path)?;
+                written.push(out.layer.digest.clone());
+            }
+            sent.insert(l.digest.clone(), out.layer.digest.clone());
         }
         manifest.push(json!({
             "Config": blob(&image.config_digest),
             "RepoTags": tags.iter().map(|t| tagged(t)).collect::<Vec<_>>(),
-            "Layers": image.layers.iter().map(|l| blob(&l.digest)).collect::<Vec<_>>(),
+            "Layers": image.layers.iter().map(|l| blob(&sent[&l.digest])).collect::<Vec<_>>(),
         }));
     }
     let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
@@ -659,6 +672,65 @@ mod tests {
         assert_eq!(loaded[0].layers[0].digest, layer);
         assert!(loaded[0].layers[0].media_type.ends_with("gzip"));
         assert_eq!(other.find("demo:1").unwrap().unwrap().config_digest, cfg);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A layer the store keeps as a plain tar (built here) is saved gzipped,
+    /// as BuildKit's are, and no gzip copy stays in the store.
+    #[test]
+    fn save_gzips_plain_tar_layers() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        store.use_native_checks();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let mut b = tar::Builder::new(Vec::new());
+        let body = "hello kiri\n".repeat(1000);
+        let mut h = tar::Header::new_ustar();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        b.append_data(&mut h, "etc/hello.txt", body.as_bytes()).unwrap();
+        let tar = b.into_inner().unwrap();
+        let (layer, size) = put(&tar);
+        let (empty, _) = put(&[0u8; 1024]);
+        let config = json!({"os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [&layer, &empty]}});
+        let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
+        let plain = "application/vnd.oci.image.layer.v1.tar";
+        let image = from_config("built:1".into(), &cfg, &config, vec![
+            Layer { digest: layer.clone(), size, media_type: plain.into() },
+            Layer { digest: empty, size: 1024, media_type: plain.into() },
+        ]);
+        let blobs_before = std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
+        let mut tarball = Vec::new();
+        save(&store, &[image], &mut tarball).unwrap();
+        assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), blobs_before);
+        assert_eq!(std::fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
+
+        let mut a = tar::Archive::new(tarball.as_slice());
+        let mut files = HashMap::new();
+        for e in a.entries().unwrap() {
+            let mut e = e.unwrap();
+            let p = e.path().unwrap().to_string_lossy().into_owned();
+            let mut v = Vec::new();
+            e.read_to_end(&mut v).unwrap();
+            files.insert(p, v);
+        }
+        let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+        let layers: Vec<&str> = manifest[0]["Layers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let first = &files[layers[0]];
+        assert_eq!(first[..10], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+        assert!(first.len() < tar.len() / 4);
+        assert_eq!(layers[1], "blobs/sha256/4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1");
+        // It loads back with the same diff (the config is untouched).
+        let other = Store::open(dir.join("other")).unwrap();
+        other.use_native_checks();
+        let loaded = load(&other, tarball.as_slice()).unwrap();
+        assert_eq!(loaded[0].layers[0].media_type, crate::compress::GZIP_LAYER);
+        assert_eq!(loaded[0].config_digest, cfg);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -41,19 +41,50 @@ fn marker(root: &Path, digest: &str) -> io::Result<PathBuf> {
     Ok(root.join(format!("{}.done", hex(digest)?)))
 }
 
+fn staging_marker(root: &Path, digest: &str) -> io::Result<PathBuf> {
+    Ok(root.join(format!("{}.staging", hex(digest)?)))
+}
+
 pub fn present(root: &Path, digest: &str) -> bool {
-    dir(root, digest).is_ok_and(|d| d.is_dir()) && marker(root, digest).is_ok_and(|m| m.is_file())
+    dir(root, digest).is_ok_and(|d| d.is_dir())
+        && (marker(root, digest).is_ok_and(|m| m.is_file()) || staging_marker(root, digest).is_ok_and(|m| m.is_file()))
+}
+
+/// A new folder beside the store to unpack the layer `digest` into:
+/// `.tmp-<hex>-<pid>-<random>`, made with mkdir (which fails on anything
+/// already there, a link included), so no other process can guess the name
+/// ahead or have one ready there. `retain` clears what a cut-short unpack
+/// leaves (`.tmp-*`).
+fn fresh_tmp(root: &Path, digest: &str) -> io::Result<PathBuf> {
+    let h = hex(digest)?;
+    fs::create_dir_all(root)?;
+    for _ in 0..16 {
+        let mut r = [0u8; 8];
+        // SAFETY: getrandom fills at most `r.len()` bytes of `r`.
+        if unsafe { libc::getrandom(r.as_mut_ptr().cast(), r.len(), 0) } != r.len() as isize {
+            return Err(io::Error::last_os_error());
+        }
+        let tmp = root.join(format!(".tmp-{h}-{}-{:016x}", std::process::id(), u64::from_ne_bytes(r)));
+        match fs::create_dir(&tmp) {
+            Ok(()) => return Ok(tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary layer folder"))
 }
 
 /// Returns the verified uncompressed `sha256:<64 lowercase hex>` diff_id stored
 /// in `<hex>.done`, or `None` if the layer is absent or its marker predates
-/// protocol 12.
+/// protocol 14.
 pub fn recorded_diff_id(root: &Path, digest: &str) -> Option<String> {
     if !present(root, digest) {
         return None;
     }
-    let raw = fs::read_to_string(marker(root, digest).ok()?).ok()?;
-    let trimmed = raw.trim();
+    let raw = fs::read_to_string(marker(root, digest).ok()?)
+        .ok()
+        .or_else(|| fs::read_to_string(staging_marker(root, digest).ok()?).ok())?;
+    let trimmed = raw.lines().next().unwrap_or("").trim();
     let hex = trimmed.strip_prefix("sha256:")?;
     (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then(|| trimmed.to_owned())
 }
@@ -63,9 +94,7 @@ pub fn recorded_diff_id(root: &Path, digest: &str) -> Option<String> {
 pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> io::Result<Stored> {
     let started = Instant::now();
     let final_dir = dir(root, begin.digest)?;
-    let tmp = root.join(format!(".tmp-{}", hex(begin.digest)?));
-    let _ = super::rmtree::remove_tree(&tmp);
-    fs::create_dir_all(&tmp)?;
+    let tmp = fresh_tmp(root, begin.digest)?;
 
     let mut limited = stream.take(begin.size);
     let result = unpack(&mut limited, &tmp);
@@ -81,33 +110,309 @@ pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> i
     }
 }
 
+/// A folder that already holds the layer `digest` unpacked (a build step's
+/// writable folder, whose whiteouts are already overlayfs's) becomes that
+/// layer, by rename. Nothing to do if the layer is there already.
+#[allow(dead_code)]
+pub fn adopt(root: &Path, digest: &str, folder: &Path) -> io::Result<()> {
+    adopt_opts(root, digest, folder, true)
+}
+
+pub fn adopt_opts(root: &Path, digest: &str, folder: &Path, sync: bool) -> io::Result<()> {
+    let final_dir = dir(root, digest)?;
+    let diff_id = format!("sha256:{}", hex(digest)?.to_ascii_lowercase());
+    install_opts(root, digest, &diff_id, folder, &final_dir, sync)
+}
+
+/// Hashes what is read through it.
+struct Hashing<R> {
+    inner: R,
+    hash: Sha256,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn digest_of(h: Sha256) -> String {
+    hex_lower(&h.finalize())
+}
+
+/// A layer unpacked as its blob arrives (`copy_op::LAYER_UNPACK`), into a
+/// folder of its own beside the store, not yet a layer. One pass: the
+/// blob's bytes are hashed, inflated, the tar hashed and unpacked. The
+/// blob must hash to `digest`; the tar's digest (its diff_id) is returned
+/// for the caller to check against the image's config before it
+/// [`keep`]s the folder.
+pub fn unpack_streamed(blob: &mut impl Read, digest: &str, _media_type: &str, root: &Path) -> io::Result<(String, PathBuf, Stored)> {
+    let started = Instant::now();
+    let tmp = fresh_tmp(root, digest)?;
+    let result = (|| {
+        let mut blob = Hashing { inner: blob, hash: Sha256::new() };
+        let (n, diff_id) = unpack(&mut blob, &tmp)?;
+        io::copy(&mut blob, &mut io::sink())?;
+        let got = digest_of(blob.hash);
+        if got != digest {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("layer {digest} arrived as {got}")));
+        }
+        Ok((diff_id, n))
+    })();
+    match result {
+        Ok((diff_id, unpacked_bytes)) => {
+            let stored = Stored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id: diff_id.clone() };
+            Ok((diff_id, tmp, stored))
+        }
+        Err(e) => {
+            let _ = super::rmtree::remove_tree(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Makes a folder from [`unpack_streamed`] the layer `digest`, whose tar
+/// the host checked to be `diff_id`: recorded in its marker, so a later
+/// pull of the same blob is answered with it (see [`recorded_diff_id`]).
+#[allow(dead_code)]
+pub fn keep(root: &Path, digest: &str, folder: &Path, diff_id: &str) -> io::Result<()> {
+    keep_opts(root, digest, folder, diff_id, true)
+}
+
+pub fn keep_opts(root: &Path, digest: &str, folder: &Path, diff_id: &str, sync: bool) -> io::Result<()> {
+    install_opts(root, digest, diff_id, folder, &dir(root, digest)?, sync)
+}
+
+/// Writes `diff_id` into a whole layer's marker (by a rename, so the marker
+/// is never seen half written).
+pub fn record_diff_id(root: &Path, digest: &str, diff_id: &str) -> io::Result<()> {
+    if !present(root, digest) || recorded_diff_id(root, digest).as_deref() == Some(diff_id) {
+        return Ok(());
+    }
+    let m = marker(root, digest)?;
+    let tmp = root.join(format!(".tmp-mark-{}-{}", hex(digest)?, std::process::id()));
+    let mut f = fs::File::create(&tmp)?;
+    io::Write::write_all(&mut f, diff_id.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, &m)
+}
+
+/// The diff_id of a blob (its tar's digest), read whole without unpacking
+/// it; the blob must hash to `digest`. For a layer already unpacked whose
+/// marker records no diff_id: the host compares it with the image's config
+/// as it compares a fresh unpack's.
+pub fn diff_id_of(blob: &mut impl Read, digest: &str, _media_type: &str) -> io::Result<String> {
+    let mut blob = Hashing { inner: blob, hash: Sha256::new() };
+    let diff_id = {
+        let mut buffered = BufReader::with_capacity(256 * 1024, &mut blob);
+        let format = LayerFormat::sniff(buffered.fill_buf()?);
+        let meter = UnpackMeter::new(format);
+        let mut hasher = Sha256::new();
+        let reader = kiri_zstd::tar_reader(format, Packed { inner: &mut buffered, meter: &meter });
+        let mut hashed = HashedUnpack { inner: reader, meter: &meter, hasher: &mut hasher };
+        io::copy(&mut hashed, &mut io::sink())?;
+        hex_lower(&hasher.finalize())
+    };
+    io::copy(&mut blob, &mut io::sink())?;
+    let got = digest_of(blob.hash);
+    if got != digest {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("layer {digest} arrived as {got}")));
+    }
+    Ok(diff_id)
+}
+
 /// Puts an unpacked layer in place: its files reach the disk first, then
 /// the directory is renamed in, then the marker records its `diff_id` and says
-/// it is whole.
+/// it is whole. When `sync` is false, writes `<hex>.staging` without `syncfs`
+/// so [`sync_and_promote`] can flush all build layers once before image commit
+/// (a crash before commit leaves no `.done` marker, so [`retain`] sweeps it).
 fn install(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir: &Path) -> io::Result<()> {
-    if present(root, digest) && recorded_diff_id(root, digest).as_deref() == Some(diff_id) {
+    install_opts(root, digest, diff_id, tmp, final_dir, true)
+}
+
+fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir: &Path, sync: bool) -> io::Result<()> {
+    if final_dir.is_dir() && marker(root, digest).is_ok_and(|m| m.is_file()) && recorded_diff_id(root, digest).as_deref() == Some(diff_id) {
         let _ = super::rmtree::remove_tree(tmp);
         return Ok(());
     }
-    sync_fs(tmp)?;
-    let mark = marker(root, digest)?;
+    if !sync && present(root, digest) && recorded_diff_id(root, digest).as_deref() == Some(diff_id) {
+        let _ = super::rmtree::remove_tree(tmp);
+        return Ok(());
+    }
+    if sync {
+        sync_fs(tmp)?;
+    }
+    let mark = if sync { marker(root, digest)? } else { staging_marker(root, digest)? };
     let _ = fs::remove_file(&mark);
     if final_dir.exists() {
-        // A copy without a matching marker was cut short or predates diff_id
-        // verification. Moved aside rather than deleted here, which can take a
-        // while; the next RetainLayers clears it.
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        fs::rename(final_dir, root.join(format!(".stale-{}-{nanos}", hex(digest)?)))?;
+        if !sync && final_dir == tmp {
+            // Already in place.
+        } else {
+            // A copy without a matching marker was cut short or predates diff_id
+            // verification. Moved aside rather than deleted here, which can take a
+            // while; the next RetainLayers clears it.
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            fs::rename(final_dir, root.join(format!(".stale-{}-{nanos}", hex(digest)?)))?;
+            fs::rename(tmp, final_dir)?;
+        }
+    } else {
+        fs::rename(tmp, final_dir)?;
     }
-    fs::rename(tmp, final_dir)?;
-    let tmp_mark = root.join(format!(".tmp-{}.done", hex(digest)?));
+    let suffix = if sync { "done" } else { "staging" };
+    let tmp_mark = root.join(format!(".tmp-{}.{suffix}", hex(digest)?));
     {
         let mut f = fs::File::create(&tmp_mark)?;
-        f.write_all(diff_id.as_bytes())?;
-        f.sync_all()?;
+        if sync {
+            f.write_all(diff_id.as_bytes())?;
+            f.sync_all()?;
+        } else {
+            // `install_opts(..., false)` runs in a forked `copy` child of the
+            // single-threaded `kiri-init` agent: record the parent agent's PID
+            // so live `RetainLayers` during this agent session preserves active
+            // in-flight build layers while a restarted agent sweeps leftovers.
+            let owner_pid = unsafe { libc::getppid() };
+            write!(f, "{diff_id}\n{owner_pid}\n")?;
+        }
     }
     fs::rename(&tmp_mark, &mark)?;
-    fs::File::open(root)?.sync_all()
+    if sync {
+        fs::File::open(root)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Commits staged build layers (`+digest`) with a single `syncfs` durability
+/// barrier and removes ephemeral builder layers (`-digest`).
+///
+/// Ephemeral layers (`-digest`) are unlinked *before* `sync_fs(root)` so the
+/// kernel discards their unlinked dirty page-cache buffers (e.g. `node_modules`
+/// or Go build artifacts) in RAM without ever flushing them to physical disk.
+/// Commits staged build layers (`+digest`) and moves ephemeral builder layers
+/// (`-digest`) aside for deferred deletion after replying to the caller.
+pub fn sync_and_promote<'a>(root: &Path, ops: impl Iterator<Item = &'a str>) -> io::Result<()> {
+    let deferred = sync_and_promote_deferred(root, ops)?;
+    for p in deferred {
+        super::rmtree::remove_entry(&p);
+    }
+    Ok(())
+}
+
+/// Like [`sync_and_promote`], returning moved-aside `.stale-*` ephemeral
+/// directories so a forked worker can reply to the daemon immediately and
+/// unlink large builder trees (`node_modules`, Go caches) in the background.
+pub fn sync_and_promote_deferred<'a>(root: &Path, ops: impl Iterator<Item = &'a str>) -> io::Result<Vec<PathBuf>> {
+    let mut promote = Vec::new();
+    let mut remove = Vec::new();
+    for item in ops {
+        if let Some(d) = item.strip_prefix('+') {
+            promote.push(d);
+        } else if let Some(d) = item.strip_prefix('-') {
+            remove.push(d);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let mut deferred = Vec::new();
+    for (idx, d) in remove.into_iter().enumerate() {
+        if let Ok(h) = hex(d) {
+            let _ = fs::remove_file(root.join(format!("{h}.done")));
+            let _ = fs::remove_file(root.join(format!("{h}.staging")));
+            let src = root.join(h);
+            if src.exists() {
+                let stale = root.join(format!(".stale-{h}-{nanos}-{idx}"));
+                if fs::rename(&src, &stale).is_ok() {
+                    deferred.push(stale);
+                } else {
+                    deferred.push(src);
+                }
+            }
+        }
+    }
+    if !promote.is_empty() && root.is_dir() {
+        sync_promoted_layers(root, &promote)?;
+        let mut promoted_any = false;
+        for d in &promote {
+            let done_mark = marker(root, d)?;
+            let stage_mark = staging_marker(root, d)?;
+            if done_mark.is_file() {
+                let _ = fs::remove_file(&stage_mark);
+                continue;
+            }
+            if stage_mark.is_file() {
+                fs::rename(&stage_mark, &done_mark)?;
+                promoted_any = true;
+            }
+        }
+        if promoted_any {
+            fs::File::open(root)?.sync_all()?;
+        }
+    }
+    Ok(deferred)
+}
+
+/// Flushes promoted target layer directories individually when they contain at
+/// most `MAX_SELECTIVE_SYNC_FILES` entries (avoiding whole-disk `syncfs(/)`
+/// stalls from unrelated dirty pages on shared root filesystems), falling back
+/// to `sync_fs(root)` for massive single-stage layers.
+fn sync_promoted_layers(root: &Path, promote: &[&str]) -> io::Result<()> {
+    const MAX_SELECTIVE_SYNC_FILES: usize = 4096;
+    let mut dirs_to_walk = Vec::new();
+    for d in promote {
+        let stage_mark = staging_marker(root, d)?;
+        if !stage_mark.is_file() {
+            continue;
+        }
+        let p = dir(root, d)?;
+        if p.is_dir() {
+            dirs_to_walk.push(p);
+        }
+    }
+    if dirs_to_walk.is_empty() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut stack = dirs_to_walk;
+    while let Some(cur) = stack.pop() {
+        if files.len() + dirs.len() > MAX_SELECTIVE_SYNC_FILES {
+            return sync_fs(root);
+        }
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(_) => return sync_fs(root),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => return sync_fs(root),
+            };
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => return sync_fs(root),
+            };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                files.push(entry.path());
+            }
+            if files.len() + dirs.len() > MAX_SELECTIVE_SYNC_FILES {
+                return sync_fs(root);
+            }
+        }
+        dirs.push(cur);
+    }
+    for f in &files {
+        if let Ok(fd) = fs::File::open(f) {
+            let _ = fd.sync_data();
+        }
+    }
+    for d in dirs.iter().rev() {
+        if let Ok(fd) = fs::File::open(d) {
+            let _ = fd.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// Flushes the filesystem holding `path` to disk.
@@ -130,11 +435,25 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
     let Ok(entries) = fs::read_dir(root) else { return };
     let mut leftovers = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let my_pid = std::process::id().to_string();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if name.starts_with(".tmp-") || name.starts_with(".stale-") {
             leftovers.push(entry.path());
+            continue;
+        }
+        if let Some(h) = name.strip_suffix(".staging") {
+            let live = fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|s| s.lines().nth(1).map(|l| l.trim().to_owned()))
+                .is_some_and(|pid| pid == my_pid);
+            if !live {
+                leftovers.push(entry.path());
+                if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    seen.insert(h.to_owned());
+                }
+            }
             continue;
         }
         let h = name.strip_suffix(".done").unwrap_or(name);
@@ -148,6 +467,13 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
     for h in seen {
         let dir = root.join(&h);
         let mark = root.join(format!("{h}.done"));
+        let live_stage = fs::read_to_string(root.join(format!("{h}.staging")))
+            .ok()
+            .and_then(|s| s.lines().nth(1).map(|l| l.trim().to_owned()))
+            .is_some_and(|pid| pid == my_pid);
+        if live_stage && dir.is_dir() {
+            continue;
+        }
         let whole = dir.is_dir() && mark.is_file();
         if !keep.contains(h.as_str()) || !whole {
             // Marker first: once gone, `present()` returns false even if
@@ -211,9 +537,13 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn unpack(blob: &mut impl Read, dest: &Path) -> io::Result<(u64, String)> {
+    unpack_with_meter(blob, dest, None)
+}
+
+fn unpack_with_meter(blob: &mut impl Read, dest: &Path, custom: Option<UnpackMeter>) -> io::Result<(u64, String)> {
     let mut buffered = BufReader::with_capacity(256 * 1024, blob);
     let format = LayerFormat::sniff(buffered.fill_buf()?);
-    let meter = UnpackMeter::new(format);
+    let meter = custom.unwrap_or_else(|| UnpackMeter::new(format));
     let mut hasher = Sha256::new();
     let total = {
         let reader = kiri_zstd::tar_reader(format, Packed { inner: &mut buffered, meter: &meter });
@@ -246,7 +576,11 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
     archive.set_preserve_mtime(true);
-    archive.set_unpack_xattrs(true);
+    // Set below, without trusted.*: the kernel's own records (overlayfs
+    // reads trusted.overlay.opaque, redirect and metacopy on these very
+    // folders as layers) come from the whiteouts alone, never from what an
+    // image's archive claims. Docker's store holds none either.
+    archive.set_unpack_xattrs(false);
     archive.set_overwrite(true);
     let mut total = 0u64;
     // Each directory's time, set once the layer is unpacked: tar-rs gives a
@@ -312,20 +646,78 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
                 }
             }
             make_special(dest, &path, entry.header(), kind, userns)?;
-        } else if unpack_replacing(&mut entry, dest, &path)? {
-            keep_zero_time(dest, &path, entry.header())?;
-            if entry.header().entry_type().is_dir()
-                && let Ok(mtime) = entry.header().mtime()
-            {
-                // By its plain names: `./usr` and `usr` are one directory.
-                let plain = path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
-                dir_times.push((plain, mtime));
+        } else {
+            let xattrs = entry_xattrs(&mut entry)?;
+            if unpack_replacing(&mut entry, dest, &path)? {
+                keep_zero_time(dest, &path, entry.header())?;
+                set_xattrs(dest, &path, &xattrs)?;
+                if entry.header().entry_type().is_dir()
+                    && let Ok(mtime) = entry.header().mtime()
+                {
+                    // By its plain names: `./usr` and `usr` are one directory.
+                    let plain = path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
+                    dir_times.push((plain, mtime));
+                }
             }
         }
     }
     let root = inroot::open_root(dest)?;
     set_dir_times(root.as_fd(), dir_times);
     Ok(total)
+}
+
+/// Whether an extended attribute named so may be set from what an image, a
+/// build or a copy says: one rule for every place the agent sets them.
+/// `trusted.*` never (overlayfs reads `trusted.overlay.opaque`, `redirect`
+/// and `metacopy` on these very folders, so a claimed one would change what
+/// a layer shows; Docker's store holds none either). `security.*` is kept,
+/// as go-archive and BuildKit keep `security.capability` (file
+/// capabilities); `user.*` and the rest are kept.
+pub fn xattr_from_input(name: &[u8]) -> bool {
+    !name.starts_with(b"trusted.")
+}
+
+/// An entry's `SCHILY.xattr.*` records, trusted.* left out.
+fn entry_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(CString, Vec<u8>)>> {
+    let mut out = Vec::new();
+    if let Some(exts) = entry.pax_extensions()? {
+        for ext in exts {
+            let ext = ext?;
+            let Some(name) = ext.key_bytes().strip_prefix(b"SCHILY.xattr.") else { continue };
+            if !xattr_from_input(name) {
+                continue;
+            }
+            let k = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            out.push((k, ext.value_bytes().to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+/// Sets xattrs on what an entry unpacked, found inside the layer the way
+/// the tar crate placed it (a leading `/` dropped), by its folder's
+/// descriptor and never through a symlink on the way; the object itself is
+/// not followed either (lsetxattr), so a link gets them as itself. Never by
+/// joining the entry's name to `dest`: an absolute name would then be a
+/// path outside the layer. Where the file system or the kind of file takes
+/// none, they are left out, as go-archive leaves them.
+fn set_xattrs(dest: &Path, path: &Path, xattrs: &[(CString, Vec<u8>)]) -> io::Result<()> {
+    if xattrs.is_empty() {
+        return Ok(());
+    }
+    let root = inroot::open_root(dest)?;
+    let (parent, name) = inroot::parent_strict(root.as_fd(), path)?;
+    let c = inroot::at_path(parent.as_fd(), &name);
+    for (k, v) in xattrs {
+        // SAFETY: valid NUL-terminated path and name, a value of that length.
+        if unsafe { libc::lsetxattr(c.as_ptr(), k.as_ptr(), v.as_ptr().cast(), v.len(), 0) } != 0 {
+            let e = io::Error::last_os_error();
+            if !matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EPERM)) {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sets each directory's time once the layer is unpacked (#676): deepest
@@ -531,6 +923,103 @@ pub(crate) fn keep_zero_time(dest: &Path, path: &Path, h: &tar::Header) -> io::R
     let t = [libc::timespec { tv_sec: 0, tv_nsec: 0 }, libc::timespec { tv_sec: 0, tv_nsec: 0 }];
     // SAFETY: a confined parent descriptor, a NUL-terminated name and two timespecs.
     sys::check(unsafe { libc::utimensat(parent.as_raw_fd(), name.as_ptr(), t.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } as _, "set time")?;
+    Ok(())
+}
+
+/// Makes the layer `new` from the unpacked layer `base` and a delta tar:
+/// every file of `base` not in `removed` is hard-linked into the new folder
+/// (folders are made new), then the delta (every folder entry, every new or
+/// changed entry) is unpacked over it, folder times last. A changed file
+/// replaces its link, never writes through it, so `base` stays as it is;
+/// an unchanged file has the same header in both, so sharing its inode is
+/// exact. Only the delta's bytes cross from the host. Reads exactly what
+/// `delta` gives; the layer appears whole or not at all, as `receive`'s.
+#[allow(dead_code)]
+pub fn receive_delta(delta: &mut impl Read, base: &str, new: &str, removed: &[&str], root: &Path) -> io::Result<Stored> {
+    receive_delta_opts(delta, base, new, removed, root, true)
+}
+
+pub fn receive_delta_opts(delta: &mut impl Read, base: &str, new: &str, removed: &[&str], root: &Path, sync: bool) -> io::Result<Stored> {
+    let started = Instant::now();
+    let final_dir = dir(root, new)?;
+    let diff_id = format!("sha256:{}", hex(new)?.to_ascii_lowercase());
+    if present(root, new) && recorded_diff_id(root, new).as_deref() == Some(&diff_id) {
+        if sync && !marker(root, new)?.is_file() {
+            sync_and_promote(root, std::iter::once(format!("+{new}").as_str()))?;
+        }
+        io::copy(delta, &mut io::sink())?;
+        return Ok(Stored { unpacked_bytes: 0, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id });
+    }
+    if !present(root, base) {
+        io::copy(delta, &mut io::sink())?;
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("layer {base} is not unpacked")));
+    }
+    let tmp = fresh_tmp(root, new)?;
+    let removed: std::collections::HashSet<PathBuf> = removed.iter().map(|p| PathBuf::from(p.trim_matches('/'))).collect();
+    let result = link_farm(&dir(root, base)?, &tmp, Path::new(""), &removed)
+        .and_then(|()| untar(BufReader::with_capacity(256 * 1024, &mut *delta), &tmp));
+    io::copy(delta, &mut io::sink())?;
+    match result.and_then(|n| install_opts(root, new, &diff_id, &tmp, &final_dir, sync).map(|()| n)) {
+        Ok(unpacked_bytes) => Ok(Stored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id }),
+        Err(e) => {
+            let _ = super::rmtree::remove_tree(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// `base/rel` into `to/rel`: folders made anew with the same owner, mode
+/// and xattrs, everything else hard-linked. Nothing is followed: a
+/// symlink is linked as itself. The folders still to fill are a list, not
+/// a recursion: a layer may be of any depth.
+fn link_farm(base: &Path, to: &Path, rel: &Path, removed: &std::collections::HashSet<PathBuf>) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut todo = vec![rel.to_path_buf()];
+    while let Some(rel) = todo.pop() {
+        for e in fs::read_dir(base.join(&rel))? {
+            let e = e?;
+            let r = rel.join(e.file_name());
+            if removed.contains(&r) {
+                continue;
+            }
+            let m = fs::symlink_metadata(e.path())?;
+            let dst = to.join(&r);
+            if m.is_dir() {
+                fs::create_dir(&dst)?;
+                let c = sys::cstr(&dst)?;
+                // SAFETY: valid NUL-terminated path.
+                sys::check(unsafe { libc::lchown(c.as_ptr(), m.uid(), m.gid()) } as _, "chown")?;
+                fs::set_permissions(&dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
+                copy_xattrs(&e.path(), &dst)?;
+                todo.push(r);
+            } else {
+                fs::hard_link(e.path(), &dst)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A folder's xattrs (an overlay opaque mark, `user.*`) onto its copy.
+fn copy_xattrs(from: &Path, to: &Path) -> io::Result<()> {
+    let (f, t) = (sys::cstr(from)?, sys::cstr(to)?);
+    let mut names = vec![0u8; 4096];
+    // SAFETY: valid path; at most names.len() bytes written.
+    let n = unsafe { libc::llistxattr(f.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    if n <= 0 {
+        return Ok(());
+    }
+    for name in names[..n as usize].split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let k = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        let mut v = vec![0u8; 65536];
+        // SAFETY: valid path and name; at most v.len() bytes written.
+        let len = unsafe { libc::lgetxattr(f.as_ptr(), k.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+        if len < 0 {
+            continue;
+        }
+        // SAFETY: valid path, name and value of that length.
+        sys::check(unsafe { libc::lsetxattr(t.as_ptr(), k.as_ptr(), v.as_ptr().cast(), len as usize, 0) } as _, "copy xattr")?;
+    }
     Ok(())
 }
 
@@ -854,6 +1343,208 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A layer's archive cannot put the kernel's overlay records on what it
+    /// unpacks (they would hide or redirect folders of the layers below);
+    /// an opaque folder comes from its whiteout; other xattrs are kept.
+    /// Run as root (trusted.* needs it), or it checks nothing about them.
+    #[test]
+    fn a_layer_archive_never_sets_trusted_xattrs() {
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([
+            ("SCHILY.xattr.trusted.overlay.redirect", &b"/etc"[..]),
+            ("SCHILY.xattr.trusted.overlay.opaque", &b"y"[..]),
+            ("SCHILY.xattr.user.kept", &b"1"[..]),
+        ])
+        .unwrap();
+        let mut h = header(0, 0o755);
+        h.set_entry_type(tar::EntryType::Directory);
+        b.append_data(&mut h, "d/", &[][..]).unwrap();
+        b.append_pax_extensions([("SCHILY.xattr.trusted.overlay.metacopy", &b""[..])]).unwrap();
+        b.append_data(&mut header(1, 0o644), "f", &b"x"[..]).unwrap();
+        b.append_data(&mut header(0, 0o644), "o/.wh..wh..opq", &[][..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let dest = scratch("trusted");
+        untar(&bytes[..], &dest).unwrap();
+        let get = |p: &str, n: &std::ffi::CStr| {
+            let c = sys::cstr(dest.join(p)).unwrap();
+            let mut v = [0u8; 64];
+            // SAFETY: valid path and name; at most v.len() bytes written.
+            let n = unsafe { libc::lgetxattr(c.as_ptr(), n.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+            (n >= 0).then(|| v[..n as usize].to_vec())
+        };
+        assert_eq!(get("d", c"trusted.overlay.redirect"), None);
+        assert_eq!(get("d", c"trusted.overlay.opaque"), None);
+        assert_eq!(get("f", c"trusted.overlay.metacopy"), None);
+        // SAFETY: getuid cannot fail.
+        if unsafe { libc::getuid() } == 0 {
+            assert_eq!(get("o", c"trusted.overlay.opaque"), Some(b"y".to_vec()), "the whiteout's opaque mark");
+        }
+        let user = get("d", c"user.kept");
+        assert!(user.is_none() || user == Some(b"1".to_vec()));
+        fs::remove_dir_all(dest).unwrap();
+    }
+
+    fn xattr_of(p: &Path, n: &std::ffi::CStr) -> Option<Vec<u8>> {
+        let c = sys::cstr(p).unwrap();
+        let mut v = [0u8; 64];
+        // SAFETY: valid path and name; at most v.len() bytes written.
+        let n = unsafe { libc::lgetxattr(c.as_ptr(), n.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+        (n >= 0).then(|| v[..n as usize].to_vec())
+    }
+
+    /// An entry whose name is written as given (the tar crate's builder
+    /// refuses absolute names and `..`), after a PAX record of `pax`.
+    fn raw_entry(b: &mut tar::Builder<Vec<u8>>, name: &[u8], kind: tar::EntryType, link: Option<&str>, pax: &[(&str, &[u8])]) {
+        if !pax.is_empty() {
+            b.append_pax_extensions(pax.iter().copied()).unwrap();
+        }
+        let mut h = header(0, if kind.is_dir() { 0o755 } else { 0o644 });
+        h.set_entry_type(kind);
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        if let Some(l) = link {
+            h.set_link_name(l).unwrap();
+        }
+        h.set_cksum();
+        b.append(&h, &[][..]).unwrap();
+    }
+
+    /// An entry's extended attributes land on what it unpacked inside the
+    /// layer, never on a path outside it: an absolute name (in the header
+    /// or in a PAX `path` record) is unpacked inside the layer, and its
+    /// attributes go there too; `..`, a symlinked folder made earlier in
+    /// the same layer and a folder replaced by a symlink by a later entry
+    /// lead nowhere outside. Before, `dest.join("/abs")` was `/abs`, and
+    /// the agent set the attribute on its own root's file (the host's on a
+    /// Linux host).
+    #[test]
+    fn extended_attributes_stay_inside_the_layer() {
+        let base = scratch("xattr-confined");
+        let (dest, outside) = (base.join("layer"), base.join("outside"));
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        // Whether user.* can be set here at all (tmpfs takes it from 6.6).
+        let probe = sys::cstr(&base.join("outside")).unwrap();
+        // SAFETY: valid path, name and value.
+        let user_ok = unsafe { libc::lsetxattr(probe.as_ptr(), c"user.probe".as_ptr(), b"1".as_ptr().cast(), 1, 0) } == 0;
+        let abs = victim.as_os_str().as_bytes();
+        let rel_up = String::from("../outside/victim");
+        let mark: &[(&str, &[u8])] = &[("SCHILY.xattr.user.kiri", b"set")];
+        let mut b = tar::Builder::new(Vec::new());
+        // 1: an absolute name in the header.
+        raw_entry(&mut b, abs, tar::EntryType::Regular, None, mark);
+        // 2: an absolute name in a PAX path record.
+        b.append_pax_extensions([("path", abs), ("SCHILY.xattr.user.kiri", &b"pax"[..])]).unwrap();
+        let mut h = header(0, 0o644);
+        h.set_path("short").unwrap();
+        h.set_cksum();
+        b.append(&h, &[][..]).unwrap();
+        // 3: `..`.
+        raw_entry(&mut b, rel_up.as_bytes(), tar::EntryType::Regular, None, mark);
+        // 4: through a folder that an earlier entry made a symlink to outside.
+        raw_entry(&mut b, b"lnk", tar::EntryType::Symlink, Some(outside.to_str().unwrap()), &[]);
+        raw_entry(&mut b, b"lnk/victim", tar::EntryType::Regular, None, mark);
+        // 5: a folder, then the same name replaced by a symlink, then a file under it.
+        raw_entry(&mut b, b"swap/", tar::EntryType::Directory, None, &[]);
+        raw_entry(&mut b, b"swap", tar::EntryType::Symlink, Some(outside.to_str().unwrap()), &[]);
+        raw_entry(&mut b, b"swap/victim", tar::EntryType::Regular, None, mark);
+        // 6: a symlink entry with an attribute: set on the link, never on what it points at.
+        raw_entry(&mut b, b"tolink", tar::EntryType::Symlink, Some(victim.to_str().unwrap()), mark);
+        let bytes = b.into_inner().unwrap();
+        // Some of these the unpack refuses (the tar crate's own checks): an
+        // error is fine; what matters is what is left outside.
+        let r = untar(&bytes[..], &dest);
+        assert_eq!(xattr_of(&victim, c"user.kiri"), None, "an attribute was set outside the layer (unpack: {r:?})");
+        assert_eq!(xattr_of(&outside, c"user.kiri"), None);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        // Run each kind alone too, so a refusal of one cannot hide another.
+        for (i, entries) in [&[0usize][..], &[1], &[2], &[3, 4], &[5, 6, 7], &[8]].iter().enumerate() {
+            let mut b = tar::Builder::new(Vec::new());
+            for e in *entries {
+                match e {
+                    0 => raw_entry(&mut b, abs, tar::EntryType::Regular, None, mark),
+                    1 => {
+                        b.append_pax_extensions([("path", abs), ("SCHILY.xattr.user.kiri", &b"pax"[..])]).unwrap();
+                        let mut h = header(0, 0o644);
+                        h.set_path("short").unwrap();
+                        h.set_cksum();
+                        b.append(&h, &[][..]).unwrap();
+                    }
+                    2 => raw_entry(&mut b, rel_up.as_bytes(), tar::EntryType::Regular, None, mark),
+                    3 => raw_entry(&mut b, b"lnk", tar::EntryType::Symlink, Some(outside.to_str().unwrap()), &[]),
+                    4 => raw_entry(&mut b, b"lnk/victim", tar::EntryType::Regular, None, mark),
+                    5 => raw_entry(&mut b, b"swap/", tar::EntryType::Directory, None, &[]),
+                    6 => raw_entry(&mut b, b"swap", tar::EntryType::Symlink, Some(outside.to_str().unwrap()), &[]),
+                    7 => raw_entry(&mut b, b"swap/victim", tar::EntryType::Regular, None, mark),
+                    _ => raw_entry(&mut b, b"tolink", tar::EntryType::Symlink, Some(victim.to_str().unwrap()), mark),
+                }
+            }
+            let d = base.join(format!("alone-{i}"));
+            fs::create_dir_all(&d).unwrap();
+            let r = untar(&b.into_inner().unwrap()[..], &d);
+            assert_eq!(xattr_of(&victim, c"user.kiri"), None, "case {i}: set outside the layer (unpack: {r:?})");
+            // The absolute names land inside, with their attribute.
+            if user_ok && i < 2 {
+                r.unwrap();
+                let inside = d.join(victim.strip_prefix("/").unwrap());
+                assert_eq!(xattr_of(&inside, c"user.kiri"), Some(if i == 0 { b"set".to_vec() } else { b"pax".to_vec() }), "case {i}: on the unpacked file");
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Ordinary images keep the attributes they had: file capabilities on a
+    /// binary, user.* on a file and on a folder, on the same objects as
+    /// when the tar crate set them itself.
+    #[test]
+    fn ordinary_extended_attributes_are_kept() {
+        // SAFETY: getuid cannot fail.
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!("skipped: security.capability needs root");
+            return;
+        }
+        // VFS_CAP_REVISION_2 with cap_net_bind_service permitted and effective.
+        let cap: [u8; 20] = [0, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("SCHILY.xattr.user.dir", &b"d"[..])]).unwrap();
+        let mut h = header(0, 0o755);
+        h.set_entry_type(tar::EntryType::Directory);
+        b.append_data(&mut h, "usr/bin/", &[][..]).unwrap();
+        b.append_pax_extensions([("SCHILY.xattr.security.capability", &cap[..])]).unwrap();
+        b.append_data(&mut header(2, 0o755), "usr/bin/ping", &b"\x7fE"[..]).unwrap();
+        b.append_pax_extensions([("SCHILY.xattr.user.file", &b"f"[..])]).unwrap();
+        b.append_data(&mut header(1, 0o644), "etc/conf", &b"x"[..]).unwrap();
+        let dest = scratch("xattr-ordinary");
+        untar(&b.into_inner().unwrap()[..], &dest).unwrap();
+        assert_eq!(xattr_of(&dest.join("usr/bin/ping"), c"security.capability"), Some(cap.to_vec()));
+        let probe = xattr_of(&dest.join("etc/conf"), c"user.file");
+        if probe.is_some() {
+            assert_eq!(probe, Some(b"f".to_vec()));
+            assert_eq!(xattr_of(&dest.join("usr/bin"), c"user.dir"), Some(b"d".to_vec()));
+        } else {
+            eprintln!("user.* not taken by this file system: only the capability checked");
+        }
+        fs::remove_dir_all(&dest).unwrap();
+    }
+
+    /// A layer's temporary folder has a name no one can guess ahead (the
+    /// process and a random part) and is made new: never one that is
+    /// already there, a link to elsewhere included.
+    #[test]
+    fn a_temporary_layer_folder_is_unpredictable_and_new() {
+        let root = scratch("tmpname");
+        let digest = format!("sha256:{}", "cd".repeat(32));
+        let (a, b) = (fresh_tmp(&root, &digest).unwrap(), fresh_tmp(&root, &digest).unwrap());
+        assert_ne!(a, b);
+        for t in [&a, &b] {
+            let name = t.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(&format!(".tmp-{}-{}-", "cd".repeat(32), std::process::id())), "{name}");
+            assert!(fs::symlink_metadata(t).unwrap().is_dir());
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1594,6 +2285,176 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn tar_of(entries: &[(&str, char, &[u8], u64)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, kind, data, mtime) in entries {
+            let mut h = header(0, 0o644);
+            h.set_mtime(*mtime);
+            match kind {
+                'd' => {
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_mode(0o755);
+                    h.set_cksum();
+                    b.append_data(&mut h, name, &[][..]).unwrap();
+                }
+                'l' | 'h' => {
+                    h.set_entry_type(if *kind == 'l' { tar::EntryType::Symlink } else { tar::EntryType::Link });
+                    b.append_link(&mut h, name, std::str::from_utf8(data).unwrap()).unwrap();
+                }
+                _ => {
+                    h.set_size(data.len() as u64);
+                    h.set_cksum();
+                    b.append_data(&mut h, name, *data).unwrap();
+                }
+            }
+        }
+        b.into_inner().unwrap()
+    }
+
+    /// Everything about each path under `d` a container could see.
+    fn tree(d: &Path) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut out = Vec::new();
+        let mut stack = vec![PathBuf::new()];
+        let mut inodes: Vec<u64> = Vec::new();
+        while let Some(rel) = stack.pop() {
+            let mut names: Vec<_> = fs::read_dir(d.join(&rel)).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            for n in names {
+                let r = rel.join(&n);
+                let m = fs::symlink_metadata(d.join(&r)).unwrap();
+                // Which other path shares the inode, as an index in walk order.
+                let shared = if m.is_dir() { None } else { inodes.iter().position(|i| *i == m.ino()) };
+                if !m.is_dir() {
+                    inodes.push(m.ino());
+                }
+                let body = if m.is_file() { String::from_utf8_lossy(&fs::read(d.join(&r)).unwrap()).into_owned() } else if m.file_type().is_symlink() { fs::read_link(d.join(&r)).unwrap().display().to_string() } else { String::new() };
+                out.push(format!("{} {:o} {}:{} {} {} {:?} {body}", r.display(), m.mode(), m.uid(), m.gid(), m.size(), m.mtime(), shared));
+                if m.is_dir() {
+                    stack.push(r);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// A layer made from the one below it and a delta is the layer the
+    /// full tar unpacks to: same tree, same times, same links; the base
+    /// keeps its own bytes.
+    #[test]
+    fn a_layer_from_a_delta_equals_the_full_unpack() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to keep owners");
+            return;
+        }
+        const D3: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+        let root = scratch("delta");
+        let base = tar_of(&[
+            ("app/", 'd', b"", 100),
+            ("app/a", 'f', b"A", 101),
+            ("app/b", 'f', b"B", 102),
+            ("app/d/", 'd', b"", 103),
+            ("app/d/c", 'f', b"C", 104),
+            ("app/h", 'h', b"app/a", 101),
+            ("app/l", 'l', b"a", 105),
+        ]);
+        let full = tar_of(&[
+            ("app/", 'd', b"", 200),
+            ("app/a", 'f', b"A", 101),
+            ("app/b", 'f', b"B2", 202),
+            ("app/d/", 'd', b"", 203),
+            ("app/e", 'f', b"E", 204),
+            ("app/h", 'h', b"app/a", 101),
+            ("app/l", 'l', b"a", 105),
+        ]);
+        let delta = tar_of(&[("app/", 'd', b"", 200), ("app/b", 'f', b"B2", 202), ("app/d/", 'd', b"", 203), ("app/e", 'f', b"E", 204)]);
+        send(&root, D1, &base);
+        let before = tree(&dir(&root, D1).unwrap());
+        receive_delta(&mut &delta[..], D1, D2, &["app/d/c"], &root).unwrap();
+        send(&root, D3, &full);
+        assert!(present(&root, D2));
+        assert_eq!(tree(&dir(&root, D2).unwrap()), tree(&dir(&root, D3).unwrap()));
+        assert_eq!(tree(&dir(&root, D1).unwrap()), before, "the base changed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A layer made from a base 1000 folders deep, on a thread with an
+    /// ordinary stack (2 MiB): the base's tree is linked in whole.
+    #[test]
+    fn a_layer_from_a_delta_over_a_base_1000_folders_deep() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to keep owners");
+            return;
+        }
+        let root = scratch("deepdelta");
+        let names: Vec<String> = (1..=1000).map(|n| "d/".repeat(n)).collect();
+        let file = format!("{}f", "d/".repeat(1000));
+        let mut entries: Vec<(&str, char, &[u8], u64)> = names.iter().map(|n| (n.as_str(), 'd', &b""[..], 100)).collect();
+        entries.push((file.as_str(), 'f', b"deep", 100));
+        let base = tar_of(&entries);
+        let delta = tar_of(&[("top", 'f', b"top", 200)]);
+        send(&root, D1, &base);
+        let r = root.clone();
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || receive_delta(&mut &delta[..], D1, D2, &[], &r).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        let new = dir(&root, D2).unwrap();
+        assert_eq!(fs::read(new.join(&file)).unwrap(), b"deep");
+        assert_eq!(fs::read(new.join("top")).unwrap(), b"top");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A layer unpacked as it arrives: the blob's digest is checked, the
+    /// tar's (diff_id) given back, the folder kept only when asked.
+    #[test]
+    fn a_streamed_layer_checks_both_digests() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to keep owners");
+            return;
+        }
+        let root = scratch("streamed");
+        let tar = layer_blob(&[("etc/x", b"hello")]);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut gz, &tar).unwrap();
+        let blob = gz.finish().unwrap();
+        let digest = digest_of({
+            let mut h = sha2::Sha256::new();
+            h.update(&blob);
+            h
+        });
+        let want_diff = digest_of({
+            let mut h = sha2::Sha256::new();
+            h.update(&tar);
+            h
+        });
+        let (diff_id, folder, _) = unpack_streamed(&mut &blob[..], &digest, "application/vnd.oci.image.layer.v1.tar+gzip", &root).unwrap();
+        assert_eq!(diff_id, want_diff);
+        assert!(!present(&root, &digest), "not a layer until kept");
+        assert_eq!(diff_id_of(&mut &blob[..], &digest, "application/vnd.oci.image.layer.v1.tar+gzip").unwrap(), want_diff, "read whole without unpacking");
+        keep(&root, &digest, &folder, &diff_id).unwrap();
+        assert!(present(&root, &digest));
+        assert_eq!(fs::read(dir(&root, &digest).unwrap().join("etc/x")).unwrap(), b"hello");
+        // The marker records the identity the host checked: a later pull of
+        // the same blob is answered with it, not with a bare "present".
+        assert_eq!(recorded_diff_id(&root, &digest).as_deref(), Some(want_diff.as_str()));
+        fs::write(marker(&root, &digest).unwrap(), "").unwrap();
+        assert_eq!(recorded_diff_id(&root, &digest), None, "an older, empty marker records none");
+        record_diff_id(&root, &digest, &want_diff).unwrap();
+        assert_eq!(recorded_diff_id(&root, &digest).as_deref(), Some(want_diff.as_str()));
+        // A blob that is not what its digest says leaves nothing.
+        let err = unpack_streamed(&mut &blob[..], D2, "application/vnd.oci.image.layer.v1.tar+gzip", &root).unwrap_err();
+        assert!(err.to_string().contains("arrived as"), "{err}");
+        assert!(fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Device nodes and fifos come out as such, numbers, owner and mode kept,
     /// not as the empty files the tar crate would make of them.
     #[test]
@@ -1766,7 +2627,8 @@ mod tests {
 
     /// A time of 0 in the archive is 0 on disk, as Docker unpacks it. The
     /// tar crate makes it 1 ("0-mtime files ... some tools don't ingest them
-    /// well"), which a container then sees.
+    /// well"), which a container then sees, and a build that copies the
+    /// file keeps.
     #[test]
     fn a_zero_time_stays_zero() {
         use std::os::unix::fs::MetadataExt;
@@ -1775,21 +2637,11 @@ mod tests {
             eprintln!("skipped: needs root to keep owners");
             return;
         }
-        let mut b = tar::Builder::new(Vec::new());
-        let mut f = header(1, 0o644);
-        b.append_data(&mut f, "f", &b"x"[..]).unwrap();
-        let mut l = header(0, 0o777);
-        l.set_entry_type(tar::EntryType::Symlink);
-        b.append_link(&mut l, "l", "f").unwrap();
-        let mut g = header(1, 0o644);
-        g.set_mtime(5);
-        g.set_cksum();
-        b.append_data(&mut g, "g", &b"y"[..]).unwrap();
-        let bytes = b.into_inner().unwrap();
+        let bytes = tar_of(&[("d", 'd', b"", 0), ("d/f", 'f', b"x", 0), ("d/l", 'l', b"f", 0), ("g", 'f', b"y", 5)]);
         let dest = scratch("zero-time");
         untar(&bytes[..], &dest).unwrap();
         let t = |p: &str| fs::symlink_metadata(dest.join(p)).unwrap().mtime();
-        assert_eq!((t("f"), t("l"), t("g")), (0, 0, 5));
+        assert_eq!((t("d"), t("d/f"), t("d/l"), t("g")), (0, 0, 0, 5));
         let _ = fs::remove_dir_all(&dest);
     }
 
@@ -1880,6 +2732,121 @@ mod tests {
         assert!(!present(&root, D2));
         assert_eq!(reader, b"NEXTFRAME");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    const ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+
+    fn zstd(b: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(b, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    fn skippable(payload: &[u8]) -> Vec<u8> {
+        [&0x184D_2A5Fu32.to_le_bytes()[..], &(payload.len() as u32).to_le_bytes(), payload].concat()
+    }
+
+    /// 30 files of 1000 bytes (1536 bytes of tar each), and the tar cut into
+    /// three at file boundaries, as zstd:chunked cuts it: the last part
+    /// holds the tar's end.
+    type Files = Vec<(String, Vec<u8>)>;
+
+    fn thirty_files() -> (Files, Vec<u8>, [Vec<u8>; 3]) {
+        let files: Vec<(String, Vec<u8>)> = (0..30).map(|i| (format!("zt/f{i:03}"), vec![b'a' + i as u8; 1000])).collect();
+        let tar = layer_blob(&files.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect::<Vec<_>>());
+        let parts = [tar[..10 * 1536].to_vec(), tar[10 * 1536..20 * 1536].to_vec(), tar[20 * 1536..].to_vec()];
+        (files, tar, parts)
+    }
+
+    fn send_zstd(root: &Path, blob: &[u8]) -> io::Result<Stored> {
+        receive(&mut &blob[..], &LayerBegin { digest: D1, size: blob.len() as u64 }, root)
+    }
+
+    /// A zstd layer may be several frames back to back, with skippable and
+    /// empty frames among them: every file of every frame is unpacked.
+    #[test]
+    fn every_frame_of_a_zstd_layer_is_unpacked() {
+        let (files, tar, [a, b, c]) = thirty_files();
+        let layouts = [
+            ("one frame", zstd(&tar)),
+            ("three frames", [zstd(&a), zstd(&b), zstd(&c)].concat()),
+            ("skippable frames between and after", [zstd(&a), skippable(b"x"), zstd(&b), skippable(&[0; 300]), zstd(&c), skippable(b"toc")].concat()),
+            ("empty frames", [zstd(b""), zstd(&a), zstd(b""), zstd(&b), zstd(&c), zstd(b"")].concat()),
+        ];
+        for (what, blob) in layouts {
+            let root = scratch("zstd-frames");
+            send_zstd(&root, &blob).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (name, data) in &files {
+                let got = fs::read(dir(&root, D1).unwrap().join(name)).unwrap_or_else(|e| panic!("{what}: {name}: {e}"));
+                assert!(&got == data, "{what}: {name}");
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Bytes after the last frame that are not a frame, a last frame cut
+    /// short, a wrong checksum: the layer is refused and not stored, as
+    /// Docker refuses it, never unpacked short.
+    #[test]
+    fn a_damaged_zstd_layer_is_refused() {
+        let (_, _, [a, b, c]) = thirty_files();
+        let whole = [zstd(&a), zstd(&b), zstd(&c)].concat();
+        let cut = zstd(&c).len() / 2;
+        for (what, blob) in [("garbage after the frames", [&whole[..], b"garbage"].concat()), ("last frame cut short", whole[..whole.len() - cut].to_vec())] {
+            let root = scratch("zstd-damaged");
+            assert!(send_zstd(&root, &blob).is_err(), "{what}");
+            assert!(!present(&root, D1), "{what}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The expansion cap counts every frame, the ones after the tar's end too.
+    #[test]
+    fn the_expansion_cap_counts_every_frame() {
+        static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn fixed_cap(_: u64) -> u64 {
+            CAP.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        let (_, tar, _) = thirty_files();
+        let blob = [zstd(&tar), zstd(&vec![0u8; 2 << 20])].concat();
+        let dest = scratch("zstd-cap");
+        let mut r = &blob[..];
+        assert!(unpack(&mut r, &dest).is_ok(), "within the cap");
+        let _ = fs::remove_dir_all(&dest);
+        let dest = scratch("zstd-cap2");
+        let mut r = &blob[..];
+        CAP.store(tar.len() as u64 + (1 << 20), std::sync::atomic::Ordering::Relaxed);
+        assert!(unpack_with_meter(&mut r, &dest, Some(UnpackMeter::with_cap(fixed_cap))).is_err(), "frames after the tar's end count toward the cap");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// The streamed unpack (a pull that unpacks as the blob arrives) reads
+    /// every frame too, and its diff_id is the whole tar's.
+    #[test]
+    fn a_streamed_zstd_layer_is_unpacked_from_every_frame() {
+        let (files, tar, [a, b, c]) = thirty_files();
+        let blob = [zstd(&a), skippable(b"x"), zstd(&b), zstd(&c), skippable(b"toc")].concat();
+        let digest = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &blob);
+            h
+        });
+        let root = scratch("zstd-streamed");
+        let (diff_id, folder, _) = unpack_streamed(&mut &blob[..], &digest, ZSTD, &root).unwrap();
+        assert_eq!(diff_id, digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &tar);
+            h
+        }));
+        for (name, data) in &files {
+            assert_eq!(&fs::read(folder.join(name)).unwrap(), data, "{name}");
+        }
+        let bad = [&blob[..], b"trailing"].concat();
+        let bad_digest = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &bad);
+            h
+        });
+        assert!(unpack_streamed(&mut &bad[..], &bad_digest, ZSTD, &root).is_err(), "bytes after the last frame");
         let _ = fs::remove_dir_all(&root);
     }
 }

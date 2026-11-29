@@ -1060,9 +1060,13 @@ pub fn check_now(manual: bool) {
         {
             emit(json!({"type": "enginestale", "version": v}).to_string());
         }
+        std::thread::spawn(move || crate::engine::forge_check_bg(manual));
         feed_check(manual);
     });
-    recheck::start(|| feed_check(false));
+    recheck::start(|| {
+        feed_check(false);
+        crate::engine::forge_check_bg(false);
+    });
 }
 
 #[cfg(windows)]

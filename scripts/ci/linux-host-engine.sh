@@ -28,6 +28,12 @@ done
 sudo modprobe -a $mods || { echo "could not load $mods on kernel $(uname -r)"; exit 1; }
 
 sudo install -m 755 "$bin/kiri" "$bin/kiri-init" /usr/local/bin/
+if [ -x "$bin/kiri-forge" ]; then
+  sudo install -m 755 "$bin/kiri-forge" /usr/local/bin/
+else
+  sudo ln -sf kiri /usr/local/bin/kiri-forge
+fi
+sudo ln -sf kiri-forge /usr/local/bin/kfg
 sudo install -m 644 "$root/contrib/linux/kiri.service" /etc/systemd/system/kiri.service
 sudo groupadd -f kiri
 sudo systemctl daemon-reload
