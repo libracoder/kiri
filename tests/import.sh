@@ -408,20 +408,22 @@ t digest-kept-on-container "$PINNED" "${K[@]}" inspect -f '{{.Config.Image}}' im
 t digest-image-by-reference "[\"$PINNED\"]" "${K[@]}" image inspect -f '{{json .RepoTags}}' "$PINNED"
 t digest-runs "Hello from Docker" "${K[@]}" start -a imp-digest
 
-section "#411 Docker Desktop /host_mnt bind-mount sources"
+section "#411 Docker Desktop /host_mnt and OrbStack /mnt/mac bind-mount sources"
 HM_DIR=$(mktemp -d /tmp/imp-hm.XXXXXX)
 printf 'from-host-mnt\n' > "$HM_DIR/a.txt"
 printf 'from-direct\n' > "$HM_DIR/b.txt"
+printf 'from-orbstack\n' > "$HM_DIR/c.txt"
 "${S[@]}" create --name imp-host-mnt --network none \
   -v "/host_mnt${HM_DIR}:/from-host-mnt:ro,delegated" \
+  -v "/mnt/mac${HM_DIR}:/from-orbstack:ro" \
   -v "${HM_DIR}/b.txt:/from-direct:ro" \
-  --entrypoint sh "$TOOL" -c 'echo "$(cat /from-host-mnt/a.txt) $(cat /from-direct)"' >/dev/null
+  --entrypoint sh "$TOOL" -c 'echo "$(cat /from-host-mnt/a.txt) $(cat /from-orbstack/c.txt) $(cat /from-direct)"' >/dev/null
 t import-host-mnt-container "container imp-host-mnt: done" "$KIRI" import "$SRC" container imp-host-mnt
 t import-host-mnt-binds "ok" bash -c '
   got=$("$1" --context "$2" inspect -f "{{json .HostConfig.Binds}}" imp-host-mnt)
-  python3 -c "import json, sys; b = set(json.loads(sys.argv[1]) or []); d = sys.argv[2]; want = {f\"{d}:/from-host-mnt:ro,delegated\", f\"{d}/b.txt:/from-direct:ro\"}; print(\"ok\" if b == want else sorted(b))" "$got" "$3"
+  python3 -c "import json, sys; b = set(json.loads(sys.argv[1]) or []); d = sys.argv[2]; want = {f\"{d}:/from-host-mnt:ro,delegated\", f\"{d}:/from-orbstack:ro\", f\"{d}/b.txt:/from-direct:ro\"}; print(\"ok\" if b == want else sorted(b))" "$got" "$3"
 ' _ docker "$DOCKER_CONTEXT" "$HM_DIR"
-t import-host-mnt-reads "from-host-mnt from-direct" "${K[@]}" start -a imp-host-mnt
+t import-host-mnt-reads "from-host-mnt from-orbstack from-direct" "${K[@]}" start -a imp-host-mnt
 kiri_rm imp-host-mnt
 
 section "#410 a container's writable layer"

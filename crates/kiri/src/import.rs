@@ -1518,16 +1518,17 @@ fn create_error(status: u16, msg: &str) -> String {
     if trimmed.is_empty() { format!("HTTP {status}") } else { trimmed.to_owned() }
 }
 
-/// Translates Docker Desktop's VM-internal host-mount paths to host paths Kiri
-/// can bind directly (#411):
+/// Translates Docker Desktop's and OrbStack's VM-internal host-mount paths to
+/// host paths Kiri can bind directly (#411, #835):
 /// - macOS Docker Desktop: `/host_mnt/<path>` -> `/<path>`
+/// - macOS OrbStack: `/mnt/mac/<path>` -> `/<path>`
 /// - Windows Docker Desktop: `/run/desktop/mnt/host/<drive>/<path>` and
 ///   `/host_mnt/<drive>/<path>` -> `<DRIVE>:/<path>`
 ///
-/// Bare prefixes (`/host_mnt`, `/host_mnt/`, `/run/desktop/mnt/host/`),
-/// look-alike prefixes (`/host_mnt_other/...`), and paths containing `..`
-/// segments stay unchanged so normalization never collapses to `/` or
-/// traverses outside the intended path.
+/// Bare prefixes (`/host_mnt`, `/host_mnt/`, `/mnt/mac`, `/mnt/mac/`,
+/// `/run/desktop/mnt/host/`), look-alike prefixes (`/host_mnt_other/...`,
+/// `/mnt/mac_other/...`), and paths containing `..` segments stay unchanged
+/// so normalization never collapses to `/` or traverses outside the intended path.
 fn translate_bind_source_for(src: &str, windows: bool) -> String {
     let has_dotdot = |p: &str| p.split('/').any(|s| s == "..");
     let drive_path = |rest: &str| -> Option<String> {
@@ -1551,7 +1552,7 @@ fn translate_bind_source_for(src: &str, windows: bool) -> String {
         }
         return src.to_owned();
     }
-    if let Some(rest) = src.strip_prefix("/host_mnt/") {
+    if let Some(rest) = src.strip_prefix("/host_mnt/").or_else(|| src.strip_prefix("/mnt/mac/")) {
         let trimmed = rest.trim_start_matches('/');
         if !has_dotdot(trimmed) && trimmed.split('/').any(|s| !s.is_empty() && s != ".") {
             return format!("/{trimmed}");
@@ -2582,9 +2583,10 @@ mod tests {
         assert_eq!(seen, [("odd size=5 name".to_owned(), 3_000_000, body), ("next".to_owned(), 0, b"abc".to_vec())]);
     }
 
-    // #411: Docker Desktop's `/host_mnt/<path>` bind-mount sources map to
-    // `/<path>` on macOS in both HostConfig.Binds (keeping mount options) and
-    // HostConfig.Mounts, while non-/host_mnt binds and edge cases stay intact.
+    // #411, #835: Docker Desktop's `/host_mnt/<path>` and OrbStack's
+    // `/mnt/mac/<path>` bind-mount sources map to `/<path>` on macOS in both
+    // HostConfig.Binds (keeping mount options) and HostConfig.Mounts, while
+    // non-prefixed binds and edge cases stay intact.
     #[test]
     fn translates_docker_desktop_host_mnt_binds() {
         use serde_json::json;
@@ -2593,6 +2595,9 @@ mod tests {
             "HostConfig": {
                 "Binds": [
                     "/host_mnt/Users/alice/project/docker/volumes/db/data:/var/lib/postgresql/data",
+                    "/mnt/mac/Users/alice/orb/app:/orb-app:ro,delegated",
+                    "/mnt/mac/Volumes/Ext/db:/orb-vol:rw",
+                    "/mnt/mac//Users/alice/orb-double:/orb-double",
                     "/Users/alice/project/docker/volumes/db/pooler.sql:/docker-entrypoint-initdb.d/99-pooler.sql:ro",
                     "/host_mnt/Users/alice/app:/app:delegated",
                     "/host_mnt/private/tmp/x:/tmp/x:rw,cached",
@@ -2610,16 +2615,30 @@ mod tests {
                     "/host_mnt/../etc:/escape",
                     "/host_mnt/Users/../etc:/mid-dotdot",
                     "/host_mnt_other/Users/alice:/other",
+                    "/mnt/mac:/orb-bare",
+                    "/mnt/mac/:/orb-slash",
+                    "/mnt/mac///:/orb-slashes",
+                    "/mnt/mac/.:/orb-dot",
+                    "/mnt/mac/..:/orb-dotdot",
+                    "/mnt/mac/../etc:/orb-escape",
+                    "/mnt/mac/Users/../etc:/orb-mid-dotdot",
+                    "/mnt/mac_other/Users/alice:/orb-other",
                     "pgdata:/pgdata"
                 ],
                 "Mounts": [
                     {"Type": "bind", "Source": "/host_mnt/Users/alice/data", "Target": "/data", "ReadOnly": true},
+                    {"Type": "bind", "Source": "/mnt/mac/Users/alice/orb-data", "Target": "/orb-data", "ReadOnly": true},
                     {"Type": "bind", "Source": "/Users/alice/plain", "Target": "/plain"},
                     {"Type": "bind", "Source": "/host_mnt", "Target": "/m-bare"},
                     {"Type": "bind", "Source": "/host_mnt/", "Target": "/m-slash"},
                     {"Type": "bind", "Source": "/host_mnt/.", "Target": "/m-dot"},
                     {"Type": "bind", "Source": "/host_mnt/..", "Target": "/m-dotdot"},
                     {"Type": "bind", "Source": "/host_mnt_other/x", "Target": "/m-other"},
+                    {"Type": "bind", "Source": "/mnt/mac", "Target": "/m-orb-bare"},
+                    {"Type": "bind", "Source": "/mnt/mac/", "Target": "/m-orb-slash"},
+                    {"Type": "bind", "Source": "/mnt/mac/.", "Target": "/m-orb-dot"},
+                    {"Type": "bind", "Source": "/mnt/mac/..", "Target": "/m-orb-dotdot"},
+                    {"Type": "bind", "Source": "/mnt/mac_other/x", "Target": "/m-orb-other"},
                     {"Type": "volume", "Source": "pgvol", "Target": "/vol"}
                 ]
             },
@@ -2630,6 +2649,9 @@ mod tests {
             body["HostConfig"]["Binds"],
             json!([
                 "/Users/alice/project/docker/volumes/db/data:/var/lib/postgresql/data",
+                "/Users/alice/orb/app:/orb-app:ro,delegated",
+                "/Volumes/Ext/db:/orb-vol:rw",
+                "/Users/alice/orb-double:/orb-double",
                 "/Users/alice/project/docker/volumes/db/pooler.sql:/docker-entrypoint-initdb.d/99-pooler.sql:ro",
                 "/Users/alice/app:/app:delegated",
                 "/private/tmp/x:/tmp/x:rw,cached",
@@ -2647,6 +2669,14 @@ mod tests {
                 "/host_mnt/../etc:/escape",
                 "/host_mnt/Users/../etc:/mid-dotdot",
                 "/host_mnt_other/Users/alice:/other",
+                "/mnt/mac:/orb-bare",
+                "/mnt/mac/:/orb-slash",
+                "/mnt/mac///:/orb-slashes",
+                "/mnt/mac/.:/orb-dot",
+                "/mnt/mac/..:/orb-dotdot",
+                "/mnt/mac/../etc:/orb-escape",
+                "/mnt/mac/Users/../etc:/orb-mid-dotdot",
+                "/mnt/mac_other/Users/alice:/orb-other",
                 "pgdata:/pgdata"
             ])
         );
@@ -2654,15 +2684,23 @@ mod tests {
             body["HostConfig"]["Mounts"],
             json!([
                 {"Type": "bind", "Source": "/Users/alice/data", "Target": "/data", "ReadOnly": true},
+                {"Type": "bind", "Source": "/Users/alice/orb-data", "Target": "/orb-data", "ReadOnly": true},
                 {"Type": "bind", "Source": "/Users/alice/plain", "Target": "/plain"},
                 {"Type": "bind", "Source": "/host_mnt", "Target": "/m-bare"},
                 {"Type": "bind", "Source": "/host_mnt/", "Target": "/m-slash"},
                 {"Type": "bind", "Source": "/host_mnt/.", "Target": "/m-dot"},
                 {"Type": "bind", "Source": "/host_mnt/..", "Target": "/m-dotdot"},
                 {"Type": "bind", "Source": "/host_mnt_other/x", "Target": "/m-other"},
+                {"Type": "bind", "Source": "/mnt/mac", "Target": "/m-orb-bare"},
+                {"Type": "bind", "Source": "/mnt/mac/", "Target": "/m-orb-slash"},
+                {"Type": "bind", "Source": "/mnt/mac/.", "Target": "/m-orb-dot"},
+                {"Type": "bind", "Source": "/mnt/mac/..", "Target": "/m-orb-dotdot"},
+                {"Type": "bind", "Source": "/mnt/mac_other/x", "Target": "/m-orb-other"},
                 {"Type": "volume", "Source": "pgvol", "Target": "/vol"}
             ])
         );
+        // Windows leaves `/mnt/mac/...` untouched.
+        assert_eq!(super::translate_bind_source_for("/mnt/mac/Users/alice/app", true), "/mnt/mac/Users/alice/app");
     }
 
     // #411: Windows Docker Desktop bind sources under `/run/desktop/mnt/host/<drive>/...`
@@ -3010,6 +3048,75 @@ mod tests {
         assert_eq!(super::retar(stream.as_slice(), &mut Vec::new(), None).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         let mut sr = stream.as_slice();
         assert!(super::read_entry(&mut sr).is_err());
+    }
+
+    // End-to-end check that `retar` rewriting a PAX-headed `manifest.json` for a
+    // digest-pinned reference (`repo@sha256:…`) loads cleanly into `kiri_image::Store`
+    // via `kiri_image::archive::load` without forging `RepoDigests` (#377, #506, #872).
+    #[cfg(not(windows))]
+    #[test]
+    fn retar_digest_pinned_pax_manifest_loads_into_store() {
+        use serde_json::json;
+        use sha2::Digest as _;
+        let dir = std::env::temp_dir().join(format!("kiri-import-pax-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+
+        let mut lb = tar::Builder::new(Vec::new());
+        let mut lh = tar::Header::new_ustar();
+        lh.set_size(3);
+        lh.set_mode(0o644);
+        lh.set_cksum();
+        lb.append_data(&mut lh, "hello.txt", &b"hi\n"[..]).unwrap();
+        let layer_bytes = lb.into_inner().unwrap();
+        let layer_hex: String = sha2::Sha256::digest(&layer_bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let layer_digest = format!("sha256:{layer_hex}");
+        let config_bytes = serde_json::to_vec(&json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["sh"]},
+            "rootfs": {"type": "layers", "diff_ids": [layer_digest]},
+        }))
+        .unwrap();
+
+        // Pad `manifest.json` to 995 bytes so adding `RepoTags` crosses the 3->4 digit PAX size boundary.
+        let base_manifest = br#"[{"Config":"cfg.json","RepoTags":null,"Layers":["layer.tar"]"#;
+        let mut manifest_bytes = base_manifest.to_vec();
+        manifest_bytes.extend(std::iter::repeat_n(b' ', 995 - base_manifest.len() - 2));
+        manifest_bytes.extend_from_slice(b"}]");
+        assert_eq!(manifest_bytes.len(), 995);
+
+        let mut src_tar = tar::Builder::new(Vec::new());
+        src_tar
+            .append_pax_extensions([
+                ("path", &b"manifest.json"[..]),
+                ("size", manifest_bytes.len().to_string().as_bytes()),
+            ])
+            .unwrap();
+        let mut mh = tar::Header::new_ustar();
+        mh.set_size(manifest_bytes.len() as u64);
+        mh.set_mode(0o644);
+        mh.set_cksum();
+        src_tar.append_data(&mut mh, "manifest.json", manifest_bytes.as_slice()).unwrap();
+        for (name, bytes) in [("cfg.json", config_bytes.as_slice()), ("layer.tar", layer_bytes.as_slice())] {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            src_tar.append_data(&mut h, name, bytes).unwrap();
+        }
+        let raw_save = src_tar.into_inner().unwrap();
+
+        let pinned = format!("mirror.gcr.io/library/alpine@sha256:{}", "e".repeat(64));
+        let mut retarred = Vec::new();
+        super::retar(raw_save.as_slice(), &mut retarred, Some(&pinned)).unwrap();
+
+        let loaded = kiri_image::archive::load(&store, retarred.as_slice()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, pinned);
+        assert_eq!(loaded[0].repo_digest(), None, "loaded archive must not forge RepoDigests");
+        assert_eq!(store.find(&pinned).unwrap().unwrap().name, pinned);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
