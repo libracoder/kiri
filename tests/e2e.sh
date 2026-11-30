@@ -1306,6 +1306,8 @@ $D rm -f -v hcm hcm2 >/dev/null 2>&1; $D volume rm thcm thcmro >/dev/null 2>&1
 # The macOS guest kernel builds in the NFSv3/v4 client (#494) and dm-crypt/LUKS
 # device-mapper (#755) in guest/kernel/kiri.config.
 only mac t guest-kernel-nfs-dmcrypt "nfs dm" $D run --rm --privileged alpine sh -c 'grep -qw nfs /proc/filesystems && grep -qw device-mapper /proc/devices && test -c /dev/mapper/control && echo "nfs dm"'
+# dm-crypt's loop-AES LMK IV generator uses the kernel md5 shash (#1074).
+only mac t guest-kernel-loopaes-md5 "md5" $D run --rm --privileged alpine sh -c 'grep -qw md5 /proc/crypto && echo md5'
 t anon-from-image "volume:/var/lib/postgresql/data" bash -c "$D run -d --name pgv -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Destination}}{{end}}' pgv"
 # Waits for the entrypoint's "init process complete" and then a working query,
 # not for pg_isready: on first start Postgres runs a temporary server to
