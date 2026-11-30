@@ -195,6 +195,31 @@ struct PipelinedStep {
     resolved: Mutex<Option<Result<(String, u64), String>>>,
 }
 
+struct EphemeralTar {
+    hex: String,
+    lower: Vec<String>,
+    materialized: Mutex<Option<(PathBuf, u64)>>,
+}
+
+enum StepLayerStream {
+    Vm(kiri_vmm::VsockStream),
+    #[cfg(test)]
+    Test(OwnedFd),
+}
+
+impl StepLayerStream {
+    fn try_clone_file(&self) -> io::Result<File> {
+        match self {
+            StepLayerStream::Vm(s) => Ok(File::from(s.fd.try_clone()?)),
+            #[cfg(test)]
+            StepLayerStream::Test(fd) => Ok(File::from(fd.try_clone()?)),
+        }
+    }
+}
+
+#[cfg(test)]
+type StepLayerHook = Arc<dyn Fn(&str, &[String], &str) -> Result<OwnedFd, Error> + Send + Sync>;
+
 impl PipelinedStep {
     fn wait(&self) -> Result<(String, u64), Error> {
         let maybe_h = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -260,16 +285,21 @@ pub struct Ports {
     created_blobs: Mutex<Vec<String>>,
     staged_layers: Mutex<Vec<String>>,
     ephemeral_layers: Mutex<Vec<String>>,
+    ephemeral_tars: Mutex<HashMap<String, Arc<EphemeralTar>>>,
+    ephemeral_dir: Mutex<Option<PathBuf>>,
     adopted_in_build: Mutex<std::collections::HashSet<String>>,
     pipelined: Mutex<HashMap<String, Arc<PipelinedStep>>>,
     views: Mutex<HashMap<u64, MountedView>>,
     /// How many times this build decompressed a pulled layer whole.
     unpacked: AtomicU64,
+    #[cfg(test)]
+    test_step_layer: Mutex<Option<StepLayerHook>>,
 }
 
 impl Drop for Ports {
     fn drop(&mut self) {
         self.cleanup_all_views();
+        self.cleanup_ephemeral_dir();
         let pipes: Vec<Arc<PipelinedStep>> = self
             .pipelined
             .lock()
@@ -440,10 +470,14 @@ impl Ports {
             created_blobs: Mutex::new(Vec::new()),
             staged_layers: Mutex::new(Vec::new()),
             ephemeral_layers: Mutex::new(Vec::new()),
+            ephemeral_tars: Mutex::new(HashMap::new()),
+            ephemeral_dir: Mutex::new(None),
             adopted_in_build: Mutex::new(std::collections::HashSet::new()),
             pipelined: Mutex::new(HashMap::new()),
             views: Mutex::new(HashMap::new()),
             unpacked: AtomicU64::new(0),
+            #[cfg(test)]
+            test_step_layer: Mutex::new(None),
         }
     }
 
@@ -457,6 +491,109 @@ impl Ports {
             .collect();
         for v in views {
             v.cleanup();
+        }
+    }
+
+    fn cleanup_ephemeral_dir(&self) {
+        if let Some(dir) = self.ephemeral_dir.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn open_step_layer(&self, id: &str, layers: &[String], mount_targets: &str) -> Result<StepLayerStream, Error> {
+        #[cfg(test)]
+        if let Some(hook) = self.test_step_layer.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return hook(id, layers, mount_targets).map(StepLayerStream::Test);
+        }
+        self.engine
+            .step_layer(id, layers, mount_targets)
+            .map(StepLayerStream::Vm)
+            .map_err(engine_error)
+    }
+
+    fn ensure_ephemeral_dir(&self) -> io::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut guard = self.ephemeral_dir.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = guard.as_ref()
+            && dir.is_dir()
+        {
+            return Ok(dir.clone());
+        }
+        let base = match &self.state_dir {
+            Some(s) => s.join("build/ephemeral"),
+            None => super::state_dir()
+                .map(|s| s.join("build/ephemeral"))
+                .unwrap_or_else(|_| std::env::temp_dir()),
+        };
+        std::fs::create_dir_all(&base)?;
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("eph-{pid}-{token}-{}", super::engine::random_hex(6)));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    *guard = Some(dir.clone());
+                    return Ok(dir);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate ephemeral layer directory",
+        ))
+    }
+
+    fn ensure_ephemeral_tar(&self, digest: &str) -> Result<Option<(PathBuf, u64)>, Error> {
+        let eph = self
+            .ephemeral_tars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(digest)
+            .cloned();
+        let Some(eph) = eph else {
+            return Ok(None);
+        };
+        let mut guard = eph.materialized.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((path, size)) = guard.as_ref()
+            && path.is_file()
+        {
+            return Ok(Some((path.clone(), *size)));
+        }
+        let dir = self.ensure_ephemeral_dir()?;
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let part_path = dir.join(format!("{}.tar.part-{token}", eph.hex));
+        let final_path = dir.join(format!("{}.tar", eph.hex));
+        let written = (|| -> Result<u64, Error> {
+            let out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&part_path)?;
+            let mut writer = io::BufWriter::with_capacity(256 * 1024, out_file);
+            let s = self.open_step_layer(&format!("layer:{}", eph.hex), &eph.lower, "")?;
+            let mut sf = s.try_clone_file()?;
+            guest_answer(&mut sf)?;
+            let bytes = io::copy(&mut Chunks { inner: &mut sf, left: 0, done: false }, &mut writer)?;
+            let mut ignored_times = Vec::new();
+            io::Read::read_to_end(&mut Chunks { inner: &mut sf, left: 0, done: false }, &mut ignored_times)?;
+            guest_answer(&mut sf)?;
+            let mut out_file = writer.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+            out_file.flush()?;
+            drop(out_file);
+            std::fs::rename(&part_path, &final_path)?;
+            Ok(bytes)
+        })();
+        match written {
+            Ok(size) => {
+                *guard = Some((final_path.clone(), size));
+                Ok(Some((final_path, size)))
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                Err(e)
+            }
         }
     }
 
@@ -817,6 +954,17 @@ impl Ports {
 
     #[cfg_attr(not(any(test, feature = "build-test-routes")), allow(dead_code))]
     pub fn read_layer(&self, layer: &LayerId, out: &mut dyn Write) -> Result<u64, Error> {
+        if let Some((path, size)) = self.ensure_ephemeral_tar(&layer.0)? {
+            let mut file = io::BufReader::with_capacity(256 * 1024, File::open(&path)?);
+            let copied = io::copy(&mut file, out)?;
+            if copied != size {
+                return Err(Error::Mismatch(format!(
+                    "layer {} read {copied} bytes, expected {size}",
+                    layer.0
+                )));
+            }
+            return Ok(copied);
+        }
         if let Some(actual) = self.resolve_pipelined(&layer.0)? {
             let resolved = LayerId(actual);
             let k = self.info(&resolved)?;
@@ -827,6 +975,14 @@ impl Ports {
     }
 
     pub fn layer_file(&self, layer: &LayerId) -> Option<PathBuf> {
+        match self.ensure_ephemeral_tar(&layer.0) {
+            Ok(Some((path, _))) => return Some(path),
+            Ok(None) => {}
+            Err(e) => {
+                crate::diag::warn!("an ephemeral layer was not written out as a file", layer = layer.0, error = format!("{e}"));
+                return None;
+            }
+        }
         if let Ok(Some(actual)) = self.resolve_pipelined(&layer.0) {
             return self.layer_file_direct(&LayerId(actual));
         }
@@ -876,7 +1032,8 @@ impl Ports {
         }
         let layers: Vec<String> = lower.iter().rev().map(|l| l.0.clone()).collect();
         if mode == "ephemeral" {
-            let eph_digest = format!("sha256:{}{}", super::engine::random_hex(16), super::engine::random_hex(16));
+            let eph_hex = format!("{}{}", super::engine::random_hex(16), super::engine::random_hex(16));
+            let eph_digest = format!("sha256:{eph_hex}");
             let result = (|| {
                 let targets = self.step_mounts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).unwrap_or_default();
                 let stream = self.engine.step_adopt_ephemeral(&id, &eph_digest, &layers, &targets).map_err(engine_error)?;
@@ -888,6 +1045,14 @@ impl Ports {
                 let folder_times = parse_folder_times(&times)?;
                 let d = Digest::parse(&eph_digest).map_err(|_| bad_digest(&eph_digest))?;
                 self.lock().insert(eph_digest.clone(), Known { diff_id: d, media_type: TAR.into(), size: 0 });
+                self.ephemeral_tars.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    eph_digest.clone(),
+                    Arc::new(EphemeralTar {
+                        hex: eph_hex,
+                        lower: layers.clone(),
+                        materialized: Mutex::new(None),
+                    }),
+                );
                 self.ephemeral_layers.lock().unwrap_or_else(|e| e.into_inner()).push(eph_digest.clone());
                 self.adopted_in_build.lock().unwrap_or_else(|e| e.into_inner()).insert(eph_digest.clone());
                 if let Ok(vm) = self.engine.vm() {
@@ -1223,6 +1388,13 @@ impl Ports {
             }
             "open_layer" => {
                 let mut l = LayerId(params["layer"].as_str().unwrap_or_default().to_owned());
+                if let Some((path, size)) = self.ensure_ephemeral_tar(&l.0)? {
+                    let f = File::open(&path)?;
+                    return Ok((
+                        json!({"size": size, "diff_id": Value::Null, "stream_token": Value::Null}),
+                        vec![OwnedFd::from(f)],
+                    ));
+                }
                 if let Some(actual) = self.resolve_pipelined(&l.0)? {
                     l = LayerId(actual);
                 }
@@ -2129,6 +2301,7 @@ pub(super) fn golden_build(
             "variant": if host.architecture == "arm64" { "v8" } else { "" },
         },
         "extra_platforms": extra,
+        "ephemeral_layer_files": true,
     });
     send_frame(&sock, &op_req, &[cancel_r.as_raw_fd()])?;
     drop(cancel_r);
@@ -2433,6 +2606,148 @@ mod tests {
             let l = ports.find_layer(&second).unwrap().unwrap();
             assert_eq!(read_f(&ports, &l), b"second");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ephemeral_layers_materialize_on_demand_and_clean_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-eph-lazy-{}", super::super::engine::random_hex(8)));
+        let state_dir = root.join("state");
+        let engine_dir = root.join("engine");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&engine_dir);
+
+        let tar_bytes = {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_ustar();
+            h.set_size(3);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "a.txt", &b"hi\n"[..]).unwrap();
+            b.into_inner().unwrap()
+        };
+
+        let eph_hex = "a1".repeat(32);
+        let eph_digest = format!("sha256:{eph_hex}");
+        let bad_hex = "b2".repeat(32);
+        let bad_digest = format!("sha256:{bad_hex}");
+        let lower_layer = format!("sha256:{}", "0c".repeat(32));
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let tar_hook = tar_bytes.clone();
+        let want_lower = lower_layer.clone();
+        let want_good_id = format!("layer:{eph_hex}");
+        let want_bad_id = format!("layer:{bad_hex}");
+
+        let mut ports = Ports::new(engine);
+        ports.state_dir = Some(state_dir.clone());
+        *ports.test_step_layer.lock().unwrap() = Some(Arc::new(move |id, layers, targets| {
+            assert_eq!(layers, std::slice::from_ref(&want_lower));
+            assert_eq!(targets, "");
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            let (host_end, mut guest_end) = UnixStream::pair()?;
+            if id == want_good_id {
+                let payload = tar_hook.clone();
+                std::thread::spawn(move || {
+                    let mut frame = Vec::new();
+                    kiri_proto::Msg::CopyDone.encode(&mut frame);
+                    guest_end.write_all(&frame).unwrap();
+                    super::super::api::send_chunks(&mut io::Cursor::new(&payload), &mut guest_end).unwrap();
+                    guest_end.write_all(&0u32.to_le_bytes()).unwrap();
+                    guest_end.write_all(&frame).unwrap();
+                });
+                Ok(OwnedFd::from(host_end))
+            } else if id == want_bad_id {
+                std::thread::spawn(move || {
+                    let mut frame = Vec::new();
+                    kiri_proto::Msg::CopyDone.encode(&mut frame);
+                    guest_end.write_all(&frame).unwrap();
+                    guest_end.write_all(&16u32.to_le_bytes()).unwrap();
+                    guest_end.write_all(b"short").unwrap();
+                });
+                Ok(OwnedFd::from(host_end))
+            } else {
+                panic!("unexpected step_layer id {id}");
+            }
+        }));
+
+        let register = |ports: &Ports, hex: &str, digest: &str| {
+            let d = Digest::parse(digest).unwrap();
+            ports.lock().insert(
+                digest.to_owned(),
+                Known { diff_id: d, media_type: TAR.into(), size: 0 },
+            );
+            ports.ephemeral_tars.lock().unwrap().insert(
+                digest.to_owned(),
+                Arc::new(EphemeralTar {
+                    hex: hex.to_owned(),
+                    lower: vec![lower_layer.clone()],
+                    materialized: Mutex::new(None),
+                }),
+            );
+        };
+        register(&ports, &eph_hex, &eph_digest);
+        register(&ports, &bad_hex, &bad_digest);
+
+        let eph_id = LayerId(eph_digest.clone());
+        let expected_placeholder = Digest::parse(&eph_digest).unwrap();
+
+        // Lazy: nothing is materialized or created on disk until a caller asks to read it.
+        assert_eq!(ports.diff_id(&eph_id).unwrap(), expected_placeholder);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!state_dir.join("build/ephemeral").exists());
+
+        // 1. `layer_file` materializes once into a 0700 build folder as a 0600 tar file.
+        let path = ports.layer_file(&eph_id).expect("materialized ephemeral tar path");
+        assert!(path.is_file());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let eph_dir = path.parent().unwrap().to_path_buf();
+        assert_eq!(std::fs::metadata(&eph_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(ports.layer_file(&eph_id).as_deref(), Some(path.as_path()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "second layer_file call must reuse cached tar");
+        assert_eq!(ports.diff_id(&eph_id).unwrap(), expected_placeholder);
+
+        // 2. `read_layer` streams the cached tar and checks its byte length.
+        let mut out = Vec::new();
+        let n = ports.read_layer(&eph_id, &mut out).unwrap();
+        assert_eq!(n, tar_bytes.len() as u64);
+        assert_eq!(out, tar_bytes);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. `open_layer` RPC returns `diff_id: null`, exact `size`, `stream_token: null`, and an fd.
+        let (s1, _s2) = UnixStream::pair().unwrap();
+        let writer = Arc::new(Mutex::new(s1));
+        let (ok, mut fds) = ports
+            .handle_rpc(7, "open_layer", &json!({"layer": eph_digest}), Vec::new(), &writer)
+            .unwrap();
+        assert!(ok["diff_id"].is_null(), "ephemeral open_layer must omit diff_id: {ok}");
+        assert!(ok["stream_token"].is_null(), "{ok}");
+        assert_eq!(ok["size"].as_u64(), Some(tar_bytes.len() as u64));
+        assert_eq!(fds.len(), 1);
+        let mut via_fd = Vec::new();
+        File::from(fds.remove(0)).read_to_end(&mut via_fd).unwrap();
+        assert_eq!(via_fd, tar_bytes);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 4. Truncated guest stream removes its `.tar.part-*` file cleanly.
+        assert!(ports.ensure_ephemeral_tar(&bad_digest).is_err());
+        let entries: Vec<_> = std::fs::read_dir(&eph_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![format!("{eph_hex}.tar")]);
+
+        // 5. Dropping `Ports` removes the entire build-scoped `eph_dir`.
+        drop(ports);
+        assert!(!eph_dir.exists(), "Ports::drop must delete ephemeral_dir");
+        let remaining: Vec<_> = std::fs::read_dir(state_dir.join("build/ephemeral"))
+            .unwrap()
+            .collect();
+        assert!(remaining.is_empty(), "build/ephemeral must be empty after drop: {remaining:?}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

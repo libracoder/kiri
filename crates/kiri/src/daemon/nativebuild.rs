@@ -357,18 +357,20 @@ fn sweep_once() {
 
 fn sweep_build_folders(build: &Path) {
     use std::os::unix::fs::MetadataExt as _;
-    let tmp = build.join("tmp");
-    if let (Ok(top), Ok(rd)) = (std::fs::symlink_metadata(&tmp), std::fs::read_dir(&tmp)) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(m) = p.symlink_metadata() else { continue };
-            if m.is_dir() && m.dev() != top.dev() {
-                detach(&p);
-                if p.symlink_metadata().is_ok_and(|n| n.dev() != top.dev()) {
-                    continue;
+    for sub in ["tmp", "ephemeral"] {
+        let dir = build.join(sub);
+        if let (Ok(top), Ok(rd)) = (std::fs::symlink_metadata(&dir), std::fs::read_dir(&dir)) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(m) = p.symlink_metadata() else { continue };
+                if m.is_dir() && m.dev() != top.dev() {
+                    detach(&p);
+                    if p.symlink_metadata().is_ok_and(|n| n.dev() != top.dev()) {
+                        continue;
+                    }
                 }
+                let _ = if m.is_dir() { remove_tree_on(&p, top.dev()) } else { std::fs::remove_file(&p) };
             }
-            let _ = if m.is_dir() { remove_tree_on(&p, top.dev()) } else { std::fs::remove_file(&p) };
         }
     }
     let binds = build.join("binds");
@@ -554,6 +556,7 @@ fn run_on_worker(
         "extra_platforms": extra,
         "copy_context_binds": ask.copy_context_binds,
         "verify_layers": ask.verify_layers,
+        "ephemeral_layer_files": true,
     });
     forge_rpc::send_frame(&worker_sock, &op_req, &[cancel_r.as_raw_fd()])
         .map_err(|e| Failed::from(format!("could not send build to kiri-forge worker: {e}")))?;
@@ -1000,10 +1003,12 @@ mod tests {
         let base = std::env::temp_dir().join(format!("kiri-sweep-all-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (mine, other, outside) = (base.join("a/build"), base.join("b/build"), base.join("outside"));
-        for d in [mine.join("tmp"), mine.join("binds"), other.join("tmp"), outside.clone()] {
+        for d in [mine.join("tmp"), mine.join("ephemeral"), mine.join("binds"), other.join("tmp"), outside.clone()] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(outside.join("keep"), b"x").unwrap();
+        let eph_left = private_dir(&mine.join("ephemeral"), "eph").unwrap();
+        std::fs::write(eph_left.join("deadbeef.tar"), b"tar").unwrap();
         let bodies = private_dir(&mine.join("tmp"), "kiri-build-bodies").unwrap();
         let mut deep = bodies.clone();
         for _ in 0..50 {
@@ -1030,7 +1035,13 @@ mod tests {
         let mounted = false;
         let theirs = private_dir(&other.join("tmp"), "kiri-build-bodies").unwrap();
         sweep_build_folders(&mine);
-        let left: Vec<_> = std::fs::read_dir(mine.join("tmp")).unwrap().chain(std::fs::read_dir(mine.join("binds")).unwrap()).flatten().map(|e| e.path()).collect();
+        let left: Vec<_> = std::fs::read_dir(mine.join("tmp"))
+            .unwrap()
+            .chain(std::fs::read_dir(mine.join("ephemeral")).unwrap())
+            .chain(std::fs::read_dir(mine.join("binds")).unwrap())
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         assert!(left.is_empty(), "left behind: {left:?} (bind mounted: {mounted})");
         assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"x", "a link or a bind was followed");
         assert!(theirs.exists(), "another engine's folder was swept");
@@ -1196,6 +1207,45 @@ mod tests {
                 Some(v) => std::env::set_var("KIRI_FORGE_NO_AUTO_INSTALL", v),
                 None => std::env::remove_var("KIRI_FORGE_NO_AUTO_INSTALL"),
             }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_build_request_advertises_ephemeral_layer_files() {
+        let base = std::env::temp_dir().join(format!(
+            "kiri-op-req-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let state_dir = base.join("state");
+        let engine_root = base.join("engine");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&engine_root);
+        let mut ports = Ports::new(engine);
+        ports.state_dir = Some(state_dir.clone());
+
+        let ask = parse(br#"{"context":"/w"}"#).unwrap();
+        let (worker_client, worker_server) = UnixStream::pair().unwrap();
+        let (cancel_r, _cancel_w) = UnixStream::pair().unwrap();
+        let (mut http_w, _http_r) = UnixStream::pair().unwrap();
+        let mut out = Lines { w: &mut http_w, broken: true };
+        let want_id = format!("sha256:{}", "cd".repeat(32));
+        let reply_id = want_id.clone();
+
+        let peer = std::thread::spawn(move || {
+            let (frame, fds) = forge_rpc::recv_frame(&worker_server).unwrap().unwrap();
+            assert_eq!(fds.len(), 1);
+            assert_eq!(frame["op"].as_str(), Some("build"));
+            assert_eq!(frame["ephemeral_layer_files"].as_bool(), Some(true));
+            forge_rpc::send_frame(&worker_server, &json!({"done": "built", "id": reply_id}), &[]).unwrap();
+        });
+
+        let done = run_on_worker(&ask, &state_dir, None, None, &ports, worker_client, cancel_r, &mut out)
+            .unwrap_or_else(|e| panic!("run_on_worker failed: {}", e.message));
+        peer.join().unwrap();
+        match done {
+            Done::Built(id) => assert_eq!(id, want_id),
+            Done::Fallback(r) => panic!("unexpected fallback {r}"),
         }
         let _ = std::fs::remove_dir_all(&base);
     }
