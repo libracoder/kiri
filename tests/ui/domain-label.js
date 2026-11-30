@@ -83,14 +83,14 @@ t("Compose view renders a project-only row with the container name", () => {
   const r = row("proj-only");
   if (!r) throw new Error("no Compose row for proj-only");
   eq(r.matches(".member"), true, "member row");
-  eq(opens(r).includes("http://supabase_kong_my-project.kiri.localhost"), true, "proj-only open url");
+  eq(opens(r), ["http://supabase_kong_my-project.kiri.localhost", "http://localhost:8080"], "proj-only open url");
   eq(r.querySelector(".sub-addr")?.textContent, "supabase_kong_my-project.kiri.localhost", "proj-only sub-addr");
   eq(r.textContent.includes("undefined."), false, "no undefined.<project>");
   click(r.querySelector("[data-more]"));
   const menuOpens = [...document.querySelectorAll(".menu [data-open]")].map((b) => b.dataset.open);
   eq(menuOpens, ["http://supabase_kong_my-project.kiri.localhost"], "proj-only menu Open");
   document.body.click();
-  eq(opens(row("proj-dot")).includes("http://lo.dot.kiri.localhost"), true, "proj-dot open url");
+  eq(opens(row("proj-dot")), ["http://lo.dot.kiri.localhost", "http://localhost:8080"], "proj-dot open url");
 });
 t("with HTTPS on, TLS-refused names use HTTP when serving and dotted names use HTTPS", () => {
   const rp = (http, https) => ({ type: "routerports",
@@ -110,8 +110,8 @@ t("with HTTPS on, TLS-refused names use HTTP when serving and dotted names use H
     eq(localUrl(dot, "Lo.Dot"), "https://lo.dot.kiri.local", "dotted project-only uses https");
     eq(localUrl(C("a", { "com.docker.compose.project": "shop", "com.docker.compose.service": "web" }), "a"), "https://web.shop.kiri.local", "dotted compose uses https");
     eq(localUrl(C("a", { "dev.kiri.domain": "api.myapp" }), "a"), "https://api.myapp.kiri.local", "dotted label uses https");
-    eq(opens(row("proj-only")).includes("http://supabase_kong_my-project.kiri.local"), true, "Compose row underscore stays http");
-    eq(opens(row("proj-dot")).includes("https://lo.dot.kiri.local"), true, "Compose row dotted uses https");
+    eq(opens(row("proj-only")), ["http://supabase_kong_my-project.kiri.local", "http://localhost:8080"], "Compose row underscore stays http");
+    eq(opens(row("proj-dot")), ["https://lo.dot.kiri.local", "http://localhost:8080"], "Compose row dotted uses https");
     kiri.on(rp({ port: 8080 }, { port: 8443 }));
     eq(localUrl(supa, "supabase_kong_my-project"), "http://supabase_kong_my-project.kiri.local:8080", "http fallback keeps http port");
     eq(localUrl(dot, "Lo.Dot"), "https://lo.dot.kiri.local:8443", "https keeps https port");
