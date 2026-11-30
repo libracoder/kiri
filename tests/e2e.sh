@@ -828,7 +828,9 @@ $D rm -f noiccweb noiccjoin >/dev/null; $D network rm noicc >/dev/null
 # com.docker.network.bridge.host_binding_ipv4 default host bind IP (#985).
 t publish-bridge-default-host-ip "ok" python3 "$(cd "$(dirname "$0")" && pwd)/lib/publish-bridge-default-host-ip.py" "$D"
 # Fixed addresses (--ip, Compose ipv4_address) and MAC addresses.
-$D run -d --name fixed --network ipamnet --ip 10.231.0.10 --mac-address 02:42:0a:e7:00:0a nginx:alpine >/dev/null
+# net.ipv4.icmp_ratelimit=0 keeps the DNS refusal checks below from exhausting
+# the kernel's per-peer ICMP "port unreachable" token bucket on this target.
+$D run -d --name fixed --network ipamnet --ip 10.231.0.10 --mac-address 02:42:0a:e7:00:0a --sysctl net.ipv4.icmp_ratelimit=0 nginx:alpine >/dev/null
 t static-ip "10.231.0.10" $D inspect -f '{{.NetworkSettings.Networks.ipamnet.IPAddress}}' fixed
 t static-ipamconfig "10.231.0.10" $D inspect -f '{{.NetworkSettings.Networks.ipamnet.IPAMConfig.IPv4Address}}' fixed
 t static-prefix "24" $D inspect -f '{{.NetworkSettings.Networks.ipamnet.IPPrefixLen}}' fixed
@@ -881,10 +883,10 @@ t dns-user-net-fourth-server-unused "none" $D run --rm --network ipamnet --dns 1
 t dns-user-net-ipv6-server-skipped "example.com" $D run --rm --network ipamnet --dns 2001:db8::53 --dns 9.9.9.9 alpine getent hosts example.com
 t dns-user-net-ipv6-ahead-of-three-ipv4 "example.com" $D run --rm --network ipamnet --dns 2001:db8::53 --dns 10.231.0.10 --dns 10.231.0.10 --dns 9.9.9.9 alpine getent hosts example.com
 t dns-user-net-ipv6-only-names "10.231.0.10" $D run --rm --network ipamnet --dns 2001:db8::53 alpine nslookup fixed
-# Timing, asked with one dig query each (dig does not re-ask, as nslookup does)
-# in a fresh container, so the kernel's limit on "port unreachable" replies is
-# not reached: three refusing servers answer SERVFAIL at once, and three silent
-# ones within the 4 s each is given (12 s in all, as with Docker).
+# Timing, asked with one dig query each (dig does not re-ask, as nslookup does;
+# `fixed` sets net.ipv4.icmp_ratelimit=0 so prior rows cannot throttle its
+# "port unreachable" replies): three refusing servers answer SERVFAIL at once,
+# and three silent ones within the 4 s each is given (12 s in all, as with Docker).
 $D rm -f kiri-e2e-dig-seed >/dev/null 2>&1
 $D run --name kiri-e2e-dig-seed alpine apk add --no-cache bind-tools >/dev/null 2>&1 && $D commit kiri-e2e-dig-seed kiri-e2e-dig >/dev/null && $D rm -f kiri-e2e-dig-seed >/dev/null
 # #715: gRPC looks up `_grpclb._tcp.<name>` before the name's A records.
@@ -2587,7 +2589,19 @@ t cap-drop-all "0000000000000000" $D run --rm --cap-drop ALL alpine grep CapEff 
 t cap-drop-net-raw-ping "round-trip" $D run --rm --cap-drop NET_RAW alpine ping -c1 -W1 127.0.0.1
 t cap-drop-net-raw "permission denied" $D run --rm --cap-drop NET_RAW --sysctl net.ipv4.ping_group_range="1 0" alpine ping -c1 -W1 127.0.0.1
 t cap-add-net-admin "ok" bash -c "$D run --rm --cap-add NET_ADMIN alpine sh -c 'ip link set lo mtu 1400 && echo ok'"
-t cap-add-sys-admin "mounted" $D run --rm --cap-add SYS_ADMIN alpine sh -c 'mount -t tmpfs t /mnt && echo mounted'
+# Under an enforced AppArmor profile, kiri-default denies mount (as Docker's
+# docker-default does) unless apparmor=unconfined is set; without AppArmor
+# (macOS VM, WSL 2), CAP_SYS_ADMIN alone allows mounting tmpfs.
+if [ -z "$AA_WHY" ]; then
+  t cap-add-sys-admin "default=denied unconfined=mounted" bash -c '
+    d=$("$1" run --rm --cap-add SYS_ADMIN alpine sh -c "mount -t tmpfs t /mnt 2>&1 && echo mounted")
+    case "$d" in *"Permission denied"*) d=denied ;; esac
+    u=$("$1" run --rm --cap-add SYS_ADMIN --security-opt apparmor=unconfined alpine sh -c "mount -t tmpfs t /mnt 2>&1 && echo mounted")
+    echo "default=$d unconfined=$u"
+  ' _ "$D"
+else
+  t cap-add-sys-admin "mounted" $D run --rm --cap-add SYS_ADMIN alpine sh -c 'mount -t tmpfs t /mnt && echo mounted'
+fi
 t cap-inspect "NET_ADMIN]" bash -c "$D create --name capi --cap-add NET_ADMIN alpine >/dev/null; $D inspect -f '{{.HostConfig.CapAdd}}' capi; $D rm capi >/dev/null"
 code cap-unknown 125 $D run --rm --cap-add NOPE alpine true
 t read-only "Read-only file system" $D run --rm --read-only alpine touch /x
@@ -2613,8 +2627,45 @@ t systempaths-api-lists "os:[] apk:[] tmp-ro covered:[/proc/sys]" bash -c "id=\$
 t systempaths-api-bad-rel "400" curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H 'Content-Type: application/json' -d '{"Image":"alpine","Cmd":["true"],"HostConfig":{"MaskedPaths":["proc/kcore"]}}' http://d/containers/create
 t systempaths-api-bad-dotdot "400" curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H 'Content-Type: application/json' -d '{"Image":"alpine","Cmd":["true"],"HostConfig":{"ReadonlyPaths":["/../etc"]}}' http://d/containers/create
 rm -rf "$SPD"
-# bubblewrap mounts a fresh /proc, which Linux refuses while parts of /proc are covered (#378).
-t systempaths-bwrap "bwrap-ok" $D run --rm --security-opt no-new-privileges:true --security-opt seccomp=unconfined --security-opt systempaths=unconfined alpine sh -c 'timeout 40 apk add -q bubblewrap >/dev/null 2>&1; timeout 10 su nobody -s /bin/sh -c "bwrap --die-with-parent --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev true && echo bwrap-ok" 2>&1'
+# bubblewrap mounts a fresh /proc, which Linux refuses while parts of /proc are
+# covered (#378). Under enforced AppArmor, kiri-default also denies mount, and
+# Ubuntu 6.8's apparmor_restrict_unprivileged_userns=1 blocks unprivileged user
+# namespaces unless relaxed (mirroring tests/linux-host.sh). Compare only
+# bwrap's own result, not the seccomp=unconfined WARNING on stderr.
+BWRAP_AA=()
+[ -z "$AA_WHY" ] && BWRAP_AA=(--security-opt apparmor=unconfined)
+if [ "$SYS" = linux ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] && [ ! -w /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+  skip systempaths-bwrap "host sets apparmor_restrict_unprivileged_userns=1"
+else
+  t systempaths-bwrap "bwrap-ok" bash -c '
+    d=$1; shift
+    aa=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)
+    err=$(mktemp)
+    aa_changed=0
+    cleanup() {
+      rm -f "$err"
+      if [ "$aa_changed" = 1 ]; then
+        echo 1 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+        aa_changed=0
+      fi
+    }
+    trap cleanup EXIT INT TERM
+    if [ "$aa" = 1 ] && [ -w /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+      echo 0 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      aa_changed=1
+    fi
+    out=$("$d" run --rm --security-opt no-new-privileges:true --security-opt seccomp=unconfined --security-opt systempaths=unconfined "$@" alpine sh -c '\''timeout 40 apk add -q bubblewrap >/dev/null 2>&1; timeout 10 su nobody -s /bin/sh -c "bwrap --die-with-parent --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev true && echo bwrap-ok" 2>&1'\'' 2>"$err")
+    if [ "$aa_changed" = 1 ]; then
+      echo 1 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      aa_changed=0
+    fi
+    if [ -n "$out" ]; then
+      printf "%s\n" "$out"
+    else
+      grep -v "^WARNING:" "$err" || true
+    fi
+  ' _ "$D" ${BWRAP_AA[@]+"${BWRAP_AA[@]}"}
+fi
 
 section "UDP ports"
 $D run -d --name dns -p 15354:53/udp -p 15354:53/tcp alpine sh -c 'apk add -q dnsmasq >/dev/null 2>&1; dnsmasq -k --address=/kiri.test/10.9.8.7' >/dev/null
