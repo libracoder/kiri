@@ -484,17 +484,17 @@ fn menu_entries(state: &MenuState, lang: &str) -> (Vec<MenuEntry>, Vec<String>) 
             enabled: false,
         });
     }
-    for (i, (id, name, url)) in state.running.iter().take(MAX_CONTAINERS).enumerate() {
-        let title = match url {
-            Some(u) => format!("{name}  ·  {}", u.trim_start_matches("http://")),
-            None => name.clone(),
+    for (i, c) in state.running.iter().take(MAX_CONTAINERS).enumerate() {
+        let title = match &c.url {
+            Some(u) => format!("{}  ·  {}", c.name, u.trim_start_matches("http://")),
+            None => c.name.clone(),
         };
         items.push(MenuEntry::Item {
             id: ID_CONTAINER + i as i32,
             label: title,
             enabled: true,
         });
-        shown.push(id.clone());
+        shown.push(c.id.clone());
     }
     if state.running.len() > MAX_CONTAINERS {
         items.push(MenuEntry::Item {
@@ -606,7 +606,7 @@ fn handle_menu_method(
     let trigger = |id: i32| {
         let mut ids = shown.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if ids.is_empty() {
-            ids = menu_state().running.iter().take(MAX_CONTAINERS).map(|(c, _, _)| c.clone()).collect();
+            ids = menu_state().running.iter().take(MAX_CONTAINERS).map(|c| c.id.clone()).collect();
         }
         match action_for_id(id, &ids) {
             Some(MenuAction::OpenWindow) => on_open(),
@@ -726,6 +726,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use super::super::MenuContainer;
 
     /// `AVAILABLE` is one static shared by every test in the process.
     static TRAY_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -798,10 +799,13 @@ mod tests {
             ]
         );
 
-        let running: Vec<(String, String, Option<String>)> = (0..14)
-            .map(|i| {
-                let url = (i == 0).then(|| "http://web.kiri.localhost".to_owned());
-                (format!("cid-{i}"), format!("app-{i}"), url)
+        let running: Vec<MenuContainer> = (0..14)
+            .map(|i| MenuContainer {
+                id: format!("cid-{i}"),
+                name: format!("app-{i}"),
+                project: None,
+                service: None,
+                url: (i == 0).then(|| "http://web.kiri.localhost".to_owned()),
             })
             .collect();
         let busy_state = MenuState { vm: "Running", running };
@@ -1091,7 +1095,13 @@ mod tests {
         // 3. GetLayout(0, -1, []) over real GDBus returns the live menu tree.
         *menu_state() = MenuState {
             vm: "Running",
-            running: vec![("abc123def".into(), "nginx".into(), Some("http://nginx.kiri.localhost".into()))],
+            running: vec![MenuContainer {
+                id: "abc123def".into(),
+                name: "nginx".into(),
+                project: None,
+                service: None,
+                url: Some("http://nginx.kiri.localhost".into()),
+            }],
         };
         let layout_reply = call_async(
             &watcher_conn,
