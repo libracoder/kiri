@@ -185,7 +185,7 @@ fn local_name(c: &serde_json::Value) -> Option<String> {
     let label = |k: &str| c["Labels"][k].as_str().unwrap_or("");
     let host = if !label("dev.kiri.domain").trim().is_empty() {
         crate::weburl::chosen_domain(label("dev.kiri.domain"))
-    } else if !label("com.docker.compose.project").is_empty() {
+    } else if !label("com.docker.compose.project").is_empty() && !label("com.docker.compose.service").is_empty() {
         format!("{}.{}", label("com.docker.compose.service"), label("com.docker.compose.project")).to_ascii_lowercase()
     } else {
         c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_ascii_lowercase()
@@ -2083,6 +2083,10 @@ mod tests {
         assert_eq!(local_name(&c(serde_json::json!({"dev.kiri.domain": "Api.MyApp.kiri.local, b"}), "x")).as_deref(), Some("api.myapp"));
         assert_eq!(local_name(&c(serde_json::json!({"com.docker.compose.project": "shop", "com.docker.compose.service": "web"}), "x")).as_deref(), Some("web.shop"));
         assert_eq!(local_name(&c(serde_json::json!({}), "My_App")).as_deref(), Some("my_app"));
+        assert_eq!(local_name(&c(serde_json::json!({"com.docker.compose.project": "shop"}), "My_App")).as_deref(), Some("my_app"));
+        assert_eq!(local_name(&c(serde_json::json!({"com.docker.compose.project": "shop", "com.docker.compose.service": ""}), "My_App")).as_deref(), Some("my_app"));
+        assert_eq!(local_name(&c(serde_json::json!({"dev.kiri.domain": "chosen", "com.docker.compose.project": "shop", "com.docker.compose.service": "web"}), "x")).as_deref(), Some("chosen"));
+        assert_eq!(local_name(&c(serde_json::json!({"com.docker.compose.project": "shop"}), "bad name")), None);
         for hostile in ["outside.example/#", "x@outside.example", "outside.example?", "\"><img src=x onerror=alert(1)>", "a b"] {
             assert_eq!(local_name(&c(serde_json::json!({"dev.kiri.domain": hostile}), "web")), None, "{hostile:?}");
         }

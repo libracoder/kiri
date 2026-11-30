@@ -34,11 +34,15 @@ t("a plain label, a Compose name and a typed suffix make an address", () => {
   eq(localUrl(C("a", { "dev.kiri.domain": "Api.Shop.kiri.localhost, other" }), "a"), "http://api.shop.kiri.localhost", "typed suffix, upper case");
   eq(localUrl(C("a", { "com.docker.compose.project": "shop", "com.docker.compose.service": "web" }), "a"), "http://web.shop.kiri.localhost", "compose");
   eq(localUrl(C("a", {}), "My_App"), "http://my_app.kiri.localhost", "container name");
+  eq(localUrl(C("a", { "com.docker.compose.project": "shop" }), "My_App"), "http://my_app.kiri.localhost", "project only");
+  eq(localUrl(C("a", { "com.docker.compose.project": "shop", "com.docker.compose.service": "" }), "My_App"), "http://my_app.kiri.localhost", "empty service");
+  eq(localUrl(C("a", { "dev.kiri.domain": "chosen", "com.docker.compose.project": "shop", "com.docker.compose.service": "web" }), "a"), "http://chosen.kiri.localhost", "explicit precedence");
 });
 t("a hostile label makes no address", () => {
   for (const [k, v] of Object.entries(HOSTILE)) eq(localUrl(C("a", { "dev.kiri.domain": v }), "a"), "", k);
   eq(localUrl(C("a", { "com.docker.compose.project": "shop", "com.docker.compose.service": "w/#x" }), "a"), "", "compose service");
   eq(localUrl(C("a", {}), "a b"), "", "container name");
+  eq(localUrl(C("a", { "com.docker.compose.project": "shop" }), "a b"), "", "project-only invalid container name");
 });
 t("the list shows the good addresses only", () => {
   eq(opens(row("good")).some((u) => new URL(u).host === "api.myapp.kiri.localhost"), true, "good row");

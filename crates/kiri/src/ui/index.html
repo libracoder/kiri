@@ -4174,9 +4174,9 @@ function localUrl(c, name) {
   const scheme = ui.https ? "https" : "http", r = ui.rports?.[scheme];
   if (r && (r.running === false || r.serving === false)) return "";
   const label = String(c.Labels?.["dev.kiri.domain"] || "").trim();
-  const project = c.Labels?.["com.docker.compose.project"];
+  const project = c.Labels?.["com.docker.compose.project"], service = c.Labels?.["com.docker.compose.service"];
   const host = (label ? label.split(",")[0].trim().toLowerCase().replace(/\.kiri\.local(host)?$/, "")
-    : project ? `${c.Labels["com.docker.compose.service"]}.${project}` : String(name || "")).toLowerCase();
+    : project && service ? `${service}.${project}` : String(name || "")).toLowerCase();
   if (!plainName(host)) return "";
   const pn = Number(r?.port), port = r && pn && r.port !== r.default ? `:${pn}` : "";
   return `${scheme}://${host}.${ui.suffix}${port}`;
