@@ -7603,11 +7603,12 @@ document.addEventListener("change", (ev) => {
 // Back to the window (it doesn't tick while hidden): ask at once rather than at the next 15 s.
 document.addEventListener("visibilitychange", () => { if (!document.hidden && ui.view === "builds" && ui.vm !== "stopped") send("builds"); });
 // While the view is open: every 15 s, or every 2 s during a build.
-setInterval(() => {
+function buildsPoll() {
   if (ui.view !== "builds" || document.hidden || ui.vm === "stopped") return;
   const busy = ui.bl.items?.some((x) => blKind(x.status) === "run");
   if (busy || (Date.now() / 1000 | 0) % 15 < 2) send("builds");
-}, 2000);
+}
+setInterval(buildsPoll, 2000);
 
 // Feedback goes to the repo's GitHub issues; the app's "open" handler allows exactly this address.
 const FEEDBACK_URL = "https://github.com/libracoder/kiri/issues/new";

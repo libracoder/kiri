@@ -415,3 +415,4 @@ crates/kiri/src/ui/mod.rs	#1031	containers with a Compose project label and a mi
 tests/ui/compose-no-compose-file.js	#1031	projects carrying only com.docker.compose.project without config_files or working_dir showed the missing-compose-file warning instead of a plain notice
 tests/ui/compose-label-only-services.js	#1031	containers carrying com.docker.compose.project without com.docker.compose.service produced a phantom empty-name service in project_row and a Not created row in cmpUnmade
 tests/ui/compose-no-compose-file-actions.js	#1031	projects made without a compose file sent Start/Stop/Restart/Remove and Logs through docker compose -p (skipping containers without service labels), offered Show in compose file on member rows, and blanked svc in label_by_service
+crates/kiri/src/singleflight.rs	#1016	build-history queries could overlap, drop refreshes while in flight, hang without a timeout, or query builder aliases of the same node twice

@@ -14,8 +14,44 @@ use serde_json::{Value, json};
 
 use crate::flavor::{CONTEXT, Name};
 
+#[path = "singleflight.rs"]
+pub(crate) mod singleflight;
+
 /// Kiri's BuildKit builder, a docker-container one on Kiri's context.
 pub const BUILDER: Name = Name("kiri-build", "kiri-dev-build");
+
+/// Time limit for polled `docker buildx` list queries so a hung subprocess
+/// cannot wedge the Builds view (#1016).
+const BUILDX_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Time limit for `docker buildx ls` when buildx is older than 0.32.0 and runs
+/// without `--timeout`: buildx waits its own 20 s for an unresponsive builder
+/// before returning the rest of the list (#1016).
+const BUILDX_LS_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Time limit for one-shot `docker buildx` reads (`history logs` and
+/// `history inspect attachment`), which can stream larger payloads (#1016).
+const BUILDX_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Arguments to `docker buildx ls`: `--timeout 5s` bounds unreachable remote
+/// builders well under [`BUILDX_POLL_TIMEOUT`] (buildx's default is 20 s) (#1016).
+const BUILDX_LS_ARGS: &[&str] = &["ls", "--timeout", "5s", "--format", "json"];
+
+/// Fallback arguments when the host's buildx plugin is older than 0.32.0 and
+/// does not recognize `--timeout` (#1016).
+const BUILDX_LS_ARGS_NO_TIMEOUT: &[&str] = &["ls", "--format", "json"];
+
+/// Remembered for the life of the process once `buildx ls` rejects `--timeout`
+/// so later polls do not pay for a failing attempt (#1016).
+static BUILDX_LS_NO_TIMEOUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// How long a `docker buildx version` check is reused instead of spawning on
+/// every poll (#1016).
+const BUILDX_VERSION_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+static BUILDX_VERSION: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(unix)]
 fn kiri_host() -> io::Result<String> {
@@ -38,19 +74,126 @@ fn buildx_command(args: &[&str]) -> io::Result<Command> {
     // implicit "default" builder (used by `docker compose build`) resolves to
     // Kiri's engine while named builders on Kiri's context still work.
     cmd.env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", host).arg("buildx").args(args).stdin(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     Ok(cmd)
 }
 
 fn buildx(args: &[&str]) -> io::Result<(String, String)> {
-    let out = buildx_command(args)?.output()?;
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-    if !out.status.success() {
-        let msg = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("buildx failed").trim_start_matches("ERROR: ").to_owned();
-        return Err(io::Error::other(msg));
+    run_with_timeout(buildx_command(args)?, BUILDX_POLL_TIMEOUT)
+}
+
+fn buildx_read(args: &[&str]) -> io::Result<(String, String)> {
+    run_with_timeout(buildx_command(args)?, BUILDX_READ_TIMEOUT)
+}
+
+fn buildx_ls() -> io::Result<(String, String)> {
+    buildx_ls_run(&BUILDX_LS_NO_TIMEOUT, |args, limit| {
+        let (status, stdout, stderr) = run_with_timeout_output(buildx_command(args)?, limit)?;
+        Ok((status.success(), stdout, stderr))
+    })
+}
+
+fn is_unknown_timeout_flag(stderr: &str) -> bool {
+    stderr.contains("unknown flag: --timeout")
+}
+
+fn buildx_error_message(stderr: &str) -> String {
+    stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("buildx failed")
+        .trim_start_matches("ERROR: ")
+        .to_owned()
+}
+
+fn buildx_ls_run(
+    no_timeout: &std::sync::atomic::AtomicBool,
+    mut run: impl FnMut(&[&str], std::time::Duration) -> io::Result<(bool, String, String)>,
+) -> io::Result<(String, String)> {
+    let finish = |ok: bool, stdout: String, stderr: String| {
+        if ok {
+            Ok((stdout, stderr))
+        } else {
+            Err(io::Error::other(buildx_error_message(&stderr)))
+        }
+    };
+    if no_timeout.load(std::sync::atomic::Ordering::Acquire) {
+        let (ok, stdout, stderr) = run(BUILDX_LS_ARGS_NO_TIMEOUT, BUILDX_LS_FALLBACK_TIMEOUT)?;
+        return finish(ok, stdout, stderr);
+    }
+    let (ok, stdout, stderr) = run(BUILDX_LS_ARGS, BUILDX_POLL_TIMEOUT)?;
+    if ok {
+        return Ok((stdout, stderr));
+    }
+    if is_unknown_timeout_flag(&stderr) {
+        no_timeout.store(true, std::sync::atomic::Ordering::Release);
+        let (ok, stdout, stderr) = run(BUILDX_LS_ARGS_NO_TIMEOUT, BUILDX_LS_FALLBACK_TIMEOUT)?;
+        return finish(ok, stdout, stderr);
+    }
+    Err(io::Error::other(buildx_error_message(&stderr)))
+}
+
+fn run_with_timeout(cmd: Command, limit: std::time::Duration) -> io::Result<(String, String)> {
+    let (status, stdout, stderr) = run_with_timeout_output(cmd, limit)?;
+    if !status.success() {
+        return Err(io::Error::other(buildx_error_message(&stderr)));
     }
     Ok((stdout, stderr))
+}
+
+fn run_with_timeout_output(
+    mut cmd: Command,
+    limit: std::time::Duration,
+) -> io::Result<(std::process::ExitStatus, String, String)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn()?;
+    let read_pipe = |pipe: Option<Box<dyn io::Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut r) = pipe {
+                let _ = r.read_to_end(&mut b);
+            }
+            let _ = tx.send(b);
+        });
+        rx
+    };
+    let out_rx = read_pipe(
+        child
+            .stdout
+            .take()
+            .map(|o| Box::new(o) as Box<dyn io::Read + Send>),
+    );
+    let err_rx = read_pipe(
+        child
+            .stderr
+            .take()
+            .map(|e| Box::new(e) as Box<dyn io::Read + Send>),
+    );
+    let until = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break Some(s),
+            None if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            None => {
+                kill_tree(&mut child);
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "buildx timed out"));
+    };
+    let grace = std::time::Duration::from_secs(5);
+    let stdout =
+        String::from_utf8_lossy(&out_rx.recv_timeout(grace).unwrap_or_default()).into_owned();
+    let stderr =
+        String::from_utf8_lossy(&err_rx.recv_timeout(grace).unwrap_or_default()).into_owned();
+    Ok((status, stdout, stderr))
 }
 
 /// What `buildx` prints to stderr within `limit`, then the command and the
@@ -121,43 +264,123 @@ fn endpoint_is_kiri(endpoint: Option<&str>, kiri_context: &str, kiri_host: &str)
     false
 }
 
-fn builders_from(buildx_ls: &[Value], containers: &Value, kiri_context: &str, kiri_host: &str) -> Vec<String> {
-    let have: Vec<String> = containers
+fn builders_from(
+    buildx_ls: &[Value],
+    containers: &Value,
+    kiri_context: &str,
+    kiri_host: &str,
+    primary: &str,
+) -> Vec<String> {
+    let have: HashSet<String> = containers
         .as_array()
         .into_iter()
         .flatten()
-        .flat_map(|c| c["Names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(|n| n.trim_start_matches('/').to_owned())))
+        .flat_map(|c| {
+            c["Names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str().map(|n| n.trim_start_matches('/').to_owned()))
+        })
         .collect();
-    let mut found = Vec::new();
+    let mut candidates: Vec<(String, bool, Vec<String>)> = Vec::new();
     for b in buildx_ls {
         if b["Driver"] != "docker-container" {
             continue;
         }
-        let on_kiri = b["Nodes"].as_array().into_iter().flatten().any(|n| {
-            endpoint_is_kiri(n["Endpoint"].as_str(), kiri_context, kiri_host)
-                && n["Name"].as_str().is_some_and(|name| have.iter().any(|c| *c == format!("buildx_buildkit_{name}")))
-        });
-        if on_kiri
-            && let Some(name) = b["Name"].as_str()
-            && !name.is_empty()
-            && !found.iter().any(|existing| existing == name)
-        {
-            found.push(name.to_owned());
+        let Some(name) = b["Name"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let nodes: Vec<String> = b["Nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|n| endpoint_is_kiri(n["Endpoint"].as_str(), kiri_context, kiri_host))
+            .filter_map(|n| n["Name"].as_str().filter(|s| !s.is_empty()))
+            .filter(|node| have.contains(&format!("buildx_buildkit_{node}")))
+            .map(str::to_owned)
+            .collect();
+        if !nodes.is_empty() {
+            candidates.push((name.to_owned(), b["Current"] == true, nodes));
         }
     }
+    // Prefer the primary builder, then Current, then first-seen order, so
+    // aliases sharing a BuildKit node container are queried only once (#1016).
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by_key(|&i| {
+        let (ref name, current, _) = candidates[i];
+        if name == primary {
+            0u8
+        } else if current {
+            1u8
+        } else {
+            2u8
+        }
+    });
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_nodes: HashSet<String> = HashSet::new();
+    let mut found = Vec::new();
+    for i in order {
+        let (ref name, _, ref nodes) = candidates[i];
+        if seen_names.contains(name) || nodes.iter().all(|n| seen_nodes.contains(n)) {
+            continue;
+        }
+        seen_names.insert(name.clone());
+        seen_nodes.extend(nodes.iter().cloned());
+        found.push(name.clone());
+    }
     found
+}
+
+fn buildx_version_cached(
+    cache: &std::sync::Mutex<Option<(std::time::Instant, bool)>>,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    probe: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, available)) = *guard
+            && now.saturating_duration_since(at) < ttl
+        {
+            return Ok(available);
+        }
+    }
+    match probe() {
+        Ok(()) => {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, true));
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
+        Err(_) => {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, false));
+            Ok(false)
+        }
+    }
 }
 
 /// The docker-container builders on Kiri's engine whose BuildKit container exists.
 /// No buildx plugin (a distribution's plain docker CLI) means no builds yet, not an error.
 fn builders() -> io::Result<Vec<String>> {
     // Without the plugin, docker reads `buildx` as an unknown command or flag.
-    if buildx(&["version"]).is_err() {
+    // Check at most once every 5 minutes instead of spawning on every poll (#1016).
+    if !buildx_version_cached(
+        &BUILDX_VERSION,
+        std::time::Instant::now(),
+        BUILDX_VERSION_TTL,
+        || buildx(&["version"]).map(|_| ()),
+    )? {
         return Ok(Vec::new());
     }
-    let (out, _) = buildx(&["ls", "--format", "json"])?;
+    let (out, _) = buildx_ls()?;
     let containers = crate::client::get_background("/containers/json?all=1")?;
-    Ok(builders_from(&values(&out), &containers, CONTEXT.get(), &kiri_host()?))
+    Ok(builders_from(
+        &values(&out),
+        &containers,
+        CONTEXT.get(),
+        &kiri_host()?,
+        BUILDER.get(),
+    ))
 }
 
 fn list_from(builders: Vec<String>, primary: &str, mut history: impl FnMut(&str) -> Option<String>) -> Vec<Value> {
@@ -224,7 +447,7 @@ pub fn detail(builder: &str, id: &str) -> io::Result<Value> {
         id,
         &info,
         || buildx_stderr_for(&logs_args, std::time::Duration::from_secs(2)).unwrap_or_default(),
-        || buildx(&logs_args).map(|(_, e)| e).unwrap_or_default(),
+        || buildx_read(&logs_args).map(|(_, e)| e).unwrap_or_default(),
     )
 }
 
@@ -323,7 +546,15 @@ pub fn layers(builder: &str, id: &str) -> io::Result<Value> {
         if !ok {
             return Err(io::Error::other("not a digest"));
         }
-        let (out, _) = buildx(&["history", "inspect", "attachment", "--builder", builder, id, digest])?;
+        let (out, _) = buildx_read(&[
+            "history",
+            "inspect",
+            "attachment",
+            "--builder",
+            builder,
+            id,
+            digest,
+        ])?;
         serde_json::from_str(&out).map_err(io::Error::other)
     };
     let mut images = Vec::new();
@@ -688,7 +919,7 @@ mod tests {
             {"Names": ["/buildx_buildkit_orb-builder0"], "Image": "moby/buildkit:buildx-stable-1"},
             {"Names": ["/buildx_buildkit_other-sock0"], "Image": "moby/buildkit:buildx-stable-1"},
         ]);
-        let found = builders_from(&buildx_ls, &containers, "kiri", host);
+        let found = builders_from(&buildx_ls, &containers, "kiri", host, "kiri-build");
         assert_eq!(found, vec!["kiri-build", "default", "compose-url", "custom-kiri"]);
     }
 
@@ -703,7 +934,7 @@ mod tests {
             {"Names": ["/buildx_buildkit_default"]},
             {"Names": ["/buildx_buildkit_other-pipe0"]},
         ]);
-        assert_eq!(builders_from(&buildx_ls, &containers, "kiri", host), vec!["default"]);
+        assert_eq!(builders_from(&buildx_ls, &containers, "kiri", host, "kiri-build"), vec!["default"]);
     }
 
     #[test]
@@ -798,6 +1029,497 @@ mod tests {
         let d = detail_from("kiri-build", "b1", &done_info, || panic!("bounded reader called for completed"), || raw_event).unwrap();
         assert_eq!(d["status"], "completed");
         assert_eq!(d["steps"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn aliases_of_one_node_give_one_history_query() {
+        let host = "unix:///Users/alice/.kiri/run/docker.sock";
+        let buildx_ls = vec![
+            json!({"Current": false, "Name": "kiri", "Driver": "docker-container", "Nodes": [{"Name": "kiri-build0", "Endpoint": "kiri"}]}),
+            json!({"Current": true, "Name": "kiri-build", "Driver": "docker-container", "Nodes": [{"Name": "kiri-build0", "Endpoint": "kiri"}]}),
+            json!({"Current": false, "Name": "default", "Driver": "docker-container", "Nodes": [{"Name": "default", "Endpoint": "default"}]}),
+            json!({"Current": false, "Name": "alias-a", "Driver": "docker-container", "Nodes": [{"Name": "shared0", "Endpoint": "kiri"}]}),
+            json!({"Current": false, "Name": "alias-b", "Driver": "docker-container", "Nodes": [{"Name": "shared0", "Endpoint": "kiri"}]}),
+        ];
+        let containers = json!([
+            {"Names": ["/buildx_buildkit_kiri-build0"]},
+            {"Names": ["/buildx_buildkit_default"]},
+            {"Names": ["/buildx_buildkit_shared0"]},
+        ]);
+        let found = builders_from(&buildx_ls, &containers, "kiri", host, "kiri-build");
+        let mut queried = Vec::new();
+        let _ = list_from(found, "kiri-build", |b| {
+            queried.push(b.to_owned());
+            Some(String::new())
+        });
+        assert_eq!(queried, vec!["kiri-build", "default", "alias-a"]);
+    }
+
+    #[test]
+    fn buildx_ls_args_carry_five_second_timeout_and_named_limits() {
+        assert_eq!(BUILDX_LS_ARGS.first().copied(), Some("ls"));
+        assert!(
+            BUILDX_LS_ARGS.windows(2).any(|w| w == ["--timeout", "5s"]),
+            "buildx ls must pass --timeout 5s: {BUILDX_LS_ARGS:?}"
+        );
+        assert!(
+            BUILDX_LS_ARGS.windows(2).any(|w| w == ["--format", "json"]),
+            "buildx ls must request json output: {BUILDX_LS_ARGS:?}"
+        );
+        assert_eq!(BUILDX_POLL_TIMEOUT, std::time::Duration::from_secs(15));
+        assert_eq!(
+            BUILDX_LS_FALLBACK_TIMEOUT,
+            std::time::Duration::from_secs(25)
+        );
+        assert_eq!(BUILDX_READ_TIMEOUT, std::time::Duration::from_secs(120));
+    }
+
+    #[test]
+    fn buildx_ls_uses_15s_with_timeout_flag_and_25s_without() {
+        let to_strings = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // Modern buildx (>= 0.32.0): runs with --timeout 5s under the 15 s poll limit.
+        let modern = std::sync::atomic::AtomicBool::new(false);
+        let mut modern_calls = Vec::new();
+        let (out, _) = buildx_ls_run(&modern, |args, limit| {
+            modern_calls.push((to_strings(args), limit));
+            Ok((true, "{}".to_owned(), String::new()))
+        })
+        .unwrap();
+        assert_eq!(out, "{}");
+        assert!(!modern.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            modern_calls,
+            vec![(
+                to_strings(BUILDX_LS_ARGS),
+                std::time::Duration::from_secs(15),
+            )]
+        );
+
+        // Older buildx (< 0.32.0): first attempt uses 15 s with --timeout 5s,
+        // then the retry and later polls without --timeout use 25 s.
+        let legacy = std::sync::atomic::AtomicBool::new(false);
+        let mut legacy_calls = Vec::new();
+        let mut run_legacy = |args: &[&str], limit: std::time::Duration| {
+            legacy_calls.push((to_strings(args), limit));
+            if args.contains(&"--timeout") {
+                Ok((false, String::new(), "unknown flag: --timeout\n".to_owned()))
+            } else {
+                Ok((true, "{}".to_owned(), String::new()))
+            }
+        };
+        buildx_ls_run(&legacy, &mut run_legacy).unwrap();
+        buildx_ls_run(&legacy, &mut run_legacy).unwrap();
+        assert!(legacy.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            legacy_calls,
+            vec![
+                (
+                    to_strings(BUILDX_LS_ARGS),
+                    std::time::Duration::from_secs(15),
+                ),
+                (
+                    to_strings(BUILDX_LS_ARGS_NO_TIMEOUT),
+                    std::time::Duration::from_secs(25),
+                ),
+                (
+                    to_strings(BUILDX_LS_ARGS_NO_TIMEOUT),
+                    std::time::Duration::from_secs(25),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn timed_out_buildx_kills_child_returns_error_and_clears_guard() {
+        const ROLE_ENV: &str = "KIRI_TEST_BUILDX_SLEEP_ROLE";
+        const ADDR_ENV: &str = "KIRI_TEST_BUILDX_SLEEP_ADDR";
+        const TEST_NAME: &str =
+            "builds::tests::timed_out_buildx_kills_child_returns_error_and_clears_guard";
+
+        // Child / grandchild mode: connect to the parent test's listener so
+        // the parent can prove both processes started and were killed when the
+        // timeout fires (closing their TCP sockets).
+        if let Ok(role) = std::env::var(ROLE_ENV) {
+            let addr = std::env::var(ADDR_ENV).expect("ping addr");
+            let mut grandchild = if role == "child" {
+                let exe = std::env::current_exe().expect("current_exe");
+                Some(
+                    Command::new(exe)
+                        .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+                        .env(ROLE_ENV, "grandchild")
+                        .env(ADDR_ENV, &addr)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("spawn grandchild"),
+                )
+            } else {
+                None
+            };
+            let mut stream = std::net::TcpStream::connect(&addr).expect("connect parent");
+            let tag = if role == "child" { b'c' } else { b'g' };
+            let _ = io::Write::write_all(&mut stream, &[tag]);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(stream);
+            if let Some(ref mut g) = grandchild {
+                let _ = g.kill();
+                let _ = g.wait();
+            }
+            std::process::exit(0);
+        }
+
+        static FLIGHT: singleflight::SingleFlight = singleflight::SingleFlight::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("local_addr").to_string();
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let accept_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept_done_t = std::sync::Arc::clone(&accept_done);
+        let acceptor = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !accept_done_t.load(std::sync::atomic::Ordering::Acquire) || conns.len() < 2 {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut tag = [0u8; 1];
+                        if io::Read::read_exact(&mut s, &mut tag).is_ok() {
+                            conns.push((tag[0], s));
+                            if conns.len() == 2 {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if accept_done_t.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            conns
+        });
+
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let addr_child = addr.clone();
+        assert!(FLIGHT.spawn(move || {
+            let exe = std::env::current_exe().expect("current_exe");
+            let mut cmd = Command::new(exe);
+            cmd.args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+                .env(ROLE_ENV, "child")
+                .env(ADDR_ENV, &addr_child)
+                .stdin(Stdio::null());
+            let res = run_with_timeout(cmd, std::time::Duration::from_secs(2));
+            let _ = res_tx.send(res);
+        }));
+
+        let res = res_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("timed-out job returned");
+        accept_done.store(true, std::sync::atomic::Ordering::Release);
+        let conns = acceptor.join().expect("acceptor joined");
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        let err = res.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        assert!(
+            conns.iter().any(|(t, _)| *t == b'c'),
+            "child process did not connect before timeout"
+        );
+        assert!(
+            conns.iter().any(|(t, _)| *t == b'g'),
+            "grandchild process did not connect before timeout"
+        );
+        for (tag, mut stream) in conns {
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut buf = [0u8; 1];
+            match io::Read::read(&mut stream, &mut buf) {
+                Ok(0) => {}
+                Err(e)
+                    if e.kind() != io::ErrorKind::WouldBlock
+                        && e.kind() != io::ErrorKind::TimedOut => {}
+                other => panic!("process {} survived kill_tree: {:?}", tag as char, other),
+            }
+        }
+
+        // Guard clears after timeout so a follow-up spawn runs immediately.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while FLIGHT.is_busy() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "guard stayed busy after timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (after_tx, after_rx) = std::sync::mpsc::channel();
+        assert!(FLIGHT.spawn(move || {
+            let _ = after_tx.send(());
+        }));
+        after_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("follow-up spawn ran");
+    }
+
+    #[test]
+    fn buildx_version_is_cached_for_five_minutes() {
+        let cache = std::sync::Mutex::new(None);
+        let t0 = std::time::Instant::now();
+        let ttl = BUILDX_VERSION_TTL;
+        let mut calls = 0usize;
+
+        let ok1 = buildx_version_cached(&cache, t0, ttl, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ok1);
+        assert_eq!(calls, 1);
+
+        // Within 5 minutes: cached, no extra probe.
+        let ok2 = buildx_version_cached(
+            &cache,
+            t0 + std::time::Duration::from_secs(299),
+            ttl,
+            || {
+                calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ok2);
+        assert_eq!(calls, 1);
+
+        // At 5 minutes: expires and probes again.
+        let ok3 = buildx_version_cached(
+            &cache,
+            t0 + std::time::Duration::from_secs(300),
+            ttl,
+            || {
+                calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ok3);
+        assert_eq!(calls, 2);
+
+        // A timeout returns an error and does not poison the cache.
+        let fresh_cache = std::sync::Mutex::new(None);
+        let err = buildx_version_cached(&fresh_cache, t0, ttl, || {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "buildx timed out"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let after_timeout = buildx_version_cached(
+            &fresh_cache,
+            t0 + std::time::Duration::from_secs(1),
+            ttl,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(after_timeout);
+
+        // Missing plugin (non-timeout error) caches `false` for 5 minutes.
+        let missing_cache = std::sync::Mutex::new(None);
+        let mut missing_calls = 0usize;
+        let m1 = buildx_version_cached(&missing_cache, t0, ttl, || {
+            missing_calls += 1;
+            Err(io::Error::other("unknown command"))
+        })
+        .unwrap();
+        assert!(!m1);
+        let m2 = buildx_version_cached(
+            &missing_cache,
+            t0 + std::time::Duration::from_secs(60),
+            ttl,
+            || {
+                missing_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!m2);
+        assert_eq!(missing_calls, 1);
+    }
+
+    #[test]
+    fn buildx_ls_retries_without_timeout_flag_and_remembers() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("kiri-fake-docker-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let log_path = dir.0.join("calls.log");
+
+        #[cfg(unix)]
+        let fake_docker = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = dir.0.join("docker");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"$KIRI_FAKE_DOCKER_LOG\"\n\
+                 if [ \"$KIRI_FAKE_DOCKER_FAIL\" = \"1\" ]; then\n\
+                   printf 'ERROR: cannot connect to the Docker daemon\\n' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"--timeout\" ]; then\n\
+                     printf 'unknown flag: --timeout\\n\\nUsage:  docker buildx ls\\n\\nRun '\''docker buildx ls --help'\'' for more information\\n' >&2\n\
+                     exit 125\n\
+                   fi\n\
+                 done\n\
+                 if [ \"$KIRI_FAKE_DOCKER_SLEEP\" = \"1\" ]; then\n\
+                   sleep 30\n\
+                 fi\n\
+                 printf '{\"Name\":\"kiri-build\",\"Driver\":\"docker-container\",\"Nodes\":[{\"Name\":\"kiri-build0\",\"Endpoint\":\"kiri\"}]}\\n'\n\
+                 exit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        #[cfg(windows)]
+        let fake_docker = {
+            let p = dir.0.join("docker.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\n\
+                 echo %*>> \"%KIRI_FAKE_DOCKER_LOG%\"\r\n\
+                 if \"%KIRI_FAKE_DOCKER_FAIL%\"==\"1\" (\r\n\
+                   >&2 echo ERROR: cannot connect to the Docker daemon\r\n\
+                   exit /b 1\r\n\
+                 )\r\n\
+                 :argloop\r\n\
+                 if \"%~1\"==\"\" goto doneargs\r\n\
+                 if \"%~1\"==\"--timeout\" (\r\n\
+                   >&2 echo unknown flag: --timeout\r\n\
+                   >&2 echo.\r\n\
+                   >&2 echo Usage:  docker buildx ls\r\n\
+                   >&2 echo.\r\n\
+                   >&2 echo Run 'docker buildx ls --help' for more information\r\n\
+                   exit /b 125\r\n\
+                 )\r\n\
+                 shift\r\n\
+                 goto argloop\r\n\
+                 :doneargs\r\n\
+                 if \"%KIRI_FAKE_DOCKER_SLEEP%\"==\"1\" (\r\n\
+                   ping -n 31 127.0.0.1 >nul\r\n\
+                 )\r\n\
+                 echo {\"Name\":\"kiri-build\",\"Driver\":\"docker-container\",\"Nodes\":[{\"Name\":\"kiri-build0\",\"Endpoint\":\"kiri\"}]}\r\n\
+                 exit /b 0\r\n",
+            )
+            .unwrap();
+            p
+        };
+
+        let make_cmd = |extra_env: Option<(&'static str, &'static str)>| {
+            let docker = fake_docker.clone();
+            let log = log_path.clone();
+            move |args: &[&str]| -> io::Result<Command> {
+                let mut cmd = Command::new(&docker);
+                #[cfg(windows)]
+                std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+                cmd.arg("buildx")
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .env("KIRI_FAKE_DOCKER_LOG", &log);
+                if let Some((k, v)) = extra_env {
+                    cmd.env(k, v);
+                }
+                Ok(cmd)
+            }
+        };
+
+        let read_calls = || -> Vec<String> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+
+        let run_fake = |extra_env: Option<(&'static str, &'static str)>,
+                        cap: Option<std::time::Duration>| {
+            let make = make_cmd(extra_env);
+            move |args: &[&str], limit: std::time::Duration| -> io::Result<(bool, String, String)> {
+                let (status, stdout, stderr) =
+                    run_with_timeout_output(make(args)?, cap.unwrap_or(limit))?;
+                Ok((status.success(), stdout, stderr))
+            }
+        };
+
+        let no_timeout = std::sync::atomic::AtomicBool::new(false);
+
+        // First poll: tries --timeout 5s, gets exit 125 "unknown flag: --timeout",
+        // retries without --timeout, succeeds, and remembers for later polls.
+        let (out1, _) = buildx_ls_run(&no_timeout, run_fake(None, None)).unwrap();
+        assert_eq!(values(&out1)[0]["Name"], "kiri-build");
+        assert!(no_timeout.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            read_calls(),
+            vec![
+                "buildx ls --timeout 5s --format json",
+                "buildx ls --format json",
+            ]
+        );
+
+        // Second poll: goes straight to `ls --format json` without paying twice.
+        let (out2, _) = buildx_ls_run(&no_timeout, run_fake(None, None)).unwrap();
+        assert_eq!(values(&out2)[0]["Name"], "kiri-build");
+        assert_eq!(
+            read_calls(),
+            vec![
+                "buildx ls --timeout 5s --format json",
+                "buildx ls --format json",
+                "buildx ls --format json",
+            ]
+        );
+
+        // With the flag absent, the timeout limit still kills a hung command.
+        let started = std::time::Instant::now();
+        let err = buildx_ls_run(
+            &no_timeout,
+            run_fake(
+                Some(("KIRI_FAKE_DOCKER_SLEEP", "1")),
+                Some(std::time::Duration::from_millis(500)),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        // An unrelated buildx error does not retry or set the fallback flag.
+        let fresh_flag = std::sync::atomic::AtomicBool::new(false);
+        let calls_before = read_calls().len();
+        let err = buildx_ls_run(
+            &fresh_flag,
+            run_fake(Some(("KIRI_FAKE_DOCKER_FAIL", "1")), None),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cannot connect to the Docker daemon");
+        assert!(!fresh_flag.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(read_calls().len(), calls_before + 1);
     }
 }
 

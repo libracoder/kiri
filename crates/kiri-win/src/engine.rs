@@ -1148,6 +1148,17 @@ fn builds_event() -> String {
     .to_string()
 }
 
+static BUILDS: crate::builds::singleflight::SingleFlight =
+    crate::builds::singleflight::SingleFlight::new();
+
+/// Builds view: reads BuildKit's build history single-flight with one
+/// coalesced re-run so slow Buildx queries never pile up child processes or
+/// drop a refresh asked for mid-flight (#1016). The page asks only while the
+/// Builds view is open and visible.
+fn spawn_builds() {
+    BUILDS.spawn(|| emit(builds_event()));
+}
+
 /// Which builder docker build uses, as chosen (crate::buildwith). An older
 /// Kiri named its builder in the user's BUILDX_BUILDER, which sent every
 /// build to Kiri whatever docker used: that goes, as Kiri's.
@@ -1493,6 +1504,26 @@ mod tests {
     fn npipe_host_formats_pipe_url() {
         assert_eq!(super::npipe_host(r"\\.\pipe\kiri"), "npipe:////./pipe/kiri");
     }
+
+    #[test]
+    fn fresh_page_ready_on_containers_does_not_query_builds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static BUILDS_QUERIES: AtomicUsize = AtomicUsize::new(0);
+        fn count_builds() {
+            BUILDS_QUERIES.fetch_add(1, Ordering::AcqRel);
+        }
+        fn noop_ready() {}
+
+        BUILDS_QUERIES.store(0, Ordering::Release);
+        super::page_gone();
+        super::on_message_with(r#"{"cmd":"ready"}"#, count_builds, noop_ready);
+        assert_eq!(BUILDS_QUERIES.load(Ordering::Acquire), 0);
+        assert!(!super::BUILDS.is_busy());
+
+        super::on_message_with(r#"{"cmd":"builds"}"#, count_builds, noop_ready);
+        assert_eq!(BUILDS_QUERIES.load(Ordering::Acquire), 1);
+    }
 }
 
 /// The page's "fonts" event, made once (the window asks each time Settings
@@ -1502,9 +1533,73 @@ fn fonts_event() -> &'static str {
     EVENT.get_or_init(|| json!({"type": "fonts", "families": crate::app::font_families(false), "mono": crate::app::font_families(true)}).to_string())
 }
 
+fn ready_background() {
+    // Run ready's disk/registry/process queries off the Win32 UI thread
+    // so `WebMessageReceived` returns immediately.
+    let _ = std::thread::Builder::new().name("kiri-ready".into()).spawn(|| {
+        // Listing the fonts is slow the first time: done off-thread,
+        // shortly after ready, so Settings has them at once.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            fonts_event();
+        });
+        let current_prefs = prefs();
+        emit_coalesced("prefs", json!({"type": "prefs", "prefs": current_prefs}).to_string());
+        // KIRI_STAR_PROMPT=1 shows the star card now, as on the Mac.
+        if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
+            emit(r#"{"type":"starprompt"}"#.to_owned());
+        }
+        let dns_installed = crate::dns::installed();
+        let dns_serving = crate::dns::serving();
+        emit_coalesced(
+            "domains",
+            json!({
+                "type": "domains",
+                "on": dns_installed && dns_serving,
+                "suffix": if dns_installed && dns_serving { "kiri.local" } else { "kiri.localhost" },
+                "https": false,
+            })
+            .to_string(),
+        );
+        emit_docker_state();
+        std::thread::spawn(crate::storage::emit_report);
+        ask_language();
+        // The first time, offer <name>.kiri.local, as the Mac does.
+        if !dns_installed && dns_serving && current_prefs["domainsAsked"] != true {
+            set_pref("domainsAsked", json!(true));
+            emit(r#"{"type":"welcome"}"#.to_owned());
+        }
+        // Which builder docker build uses: made so, and asked once with
+        // another engine here (the Mac's welcome comes first, as there).
+        std::thread::spawn(|| {
+            build_with();
+            if let Some(engine) = crate::buildwith::ask() {
+                emit(json!({"type": "buildask", "engine": engine}).to_string());
+            }
+            emit(crate::buildwith::event());
+        });
+        send(Cmd::Refresh);
+        // Opening the window starts Kiri, unless it was stopped: that waits
+        // for Start (except when quitting stopped it with stopOnQuit).
+        send(if current_prefs["stopOnQuit"] == true { Cmd::Start } else { Cmd::Launch });
+        // Anything newer than this build, and a staged update not yet in.
+        crate::update::check_now(false);
+        // For checking the page by hand in a debug build.
+        if cfg!(debug_assertions)
+            && let Ok(js) = std::env::var("KIRI_UI_EVAL")
+        {
+            Handle.eval(js);
+        }
+    });
+}
+
 /// Handles one message from the page, on the window's thread: quick things
 /// here, the rest on the engine thread or a thread of their own.
 pub fn on_message(msg: &str) {
+    on_message_with(msg, spawn_builds, ready_background);
+}
+
+fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
     let Ok(c) = serde_json::from_str::<PageCmd>(msg) else { return };
     // Ids and container names are plain tokens; anything else is not from
     // the page as written, and never reaches a request line.
@@ -1515,65 +1610,7 @@ pub fn on_message(msg: &str) {
     match c.cmd.as_str() {
         // An uncaught error in the page (the shim in app.rs reports it).
         "jserror" => crate::serve::log(&format!("page: {}", c.name.chars().take(300).collect::<String>())),
-        "ready" => {
-            // Run ready's disk/registry/process queries off the Win32 UI thread
-            // so `WebMessageReceived` returns immediately.
-            let _ = std::thread::Builder::new().name("kiri-ready".into()).spawn(|| {
-                // Listing the fonts is slow the first time: done off-thread,
-                // shortly after ready, so Settings has them at once.
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_secs(3));
-                    fonts_event();
-                });
-                let current_prefs = prefs();
-                emit_coalesced("prefs", json!({"type": "prefs", "prefs": current_prefs}).to_string());
-                // KIRI_STAR_PROMPT=1 shows the star card now, as on the Mac.
-                if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
-                    emit(r#"{"type":"starprompt"}"#.to_owned());
-                }
-                let dns_installed = crate::dns::installed();
-                let dns_serving = crate::dns::serving();
-                emit_coalesced(
-                    "domains",
-                    json!({
-                        "type": "domains",
-                        "on": dns_installed && dns_serving,
-                        "suffix": if dns_installed && dns_serving { "kiri.local" } else { "kiri.localhost" },
-                        "https": false,
-                    })
-                    .to_string(),
-                );
-                emit_docker_state();
-                std::thread::spawn(crate::storage::emit_report);
-                ask_language();
-                // The first time, offer <name>.kiri.local, as the Mac does.
-                if !dns_installed && dns_serving && current_prefs["domainsAsked"] != true {
-                    set_pref("domainsAsked", json!(true));
-                    emit(r#"{"type":"welcome"}"#.to_owned());
-                }
-                // Which builder docker build uses: made so, and asked once with
-                // another engine here (the Mac's welcome comes first, as there).
-                std::thread::spawn(|| {
-                    build_with();
-                    if let Some(engine) = crate::buildwith::ask() {
-                        emit(json!({"type": "buildask", "engine": engine}).to_string());
-                    }
-                    emit(crate::buildwith::event());
-                });
-                send(Cmd::Refresh);
-                // Opening the window starts Kiri, unless it was stopped: that waits
-                // for Start (except when quitting stopped it with stopOnQuit).
-                send(if current_prefs["stopOnQuit"] == true { Cmd::Start } else { Cmd::Launch });
-                // Anything newer than this build, and a staged update not yet in.
-                crate::update::check_now(false);
-                // For checking the page by hand in a debug build.
-                if cfg!(debug_assertions)
-                    && let Ok(js) = std::env::var("KIRI_UI_EVAL")
-                {
-                    Handle.eval(js);
-                }
-            });
-        }
+        "ready" => ready_bg(),
         "start" => send(Cmd::Start),
         "stop" => send(Cmd::Stop),
         "refresh" => send(Cmd::Refresh),
@@ -1814,7 +1851,7 @@ pub fn on_message(msg: &str) {
         "usbattach" | "usbdetach" | "usbinstall" => crate::usb::handle(if c.cmd == "usbattach" { "usbattach" } else if c.cmd == "usbdetach" { "usbdetach" } else { "usbinstall" }, c.name),
         // The Builds view: BuildKit's history, read only while the view is open.
         "builds" => {
-            std::thread::spawn(|| emit(builds_event()));
+            spawn_builds_fn();
         }
         "build" => {
             std::thread::spawn(move || {
@@ -1906,7 +1943,7 @@ pub fn on_message(msg: &str) {
                 if let Err(e) = crate::builds::remove(&c.name, &c.id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
-                emit(builds_event());
+                spawn_builds_fn();
             });
         }
         // Settings → Storage: where WSL keeps Kiri's VHDX, and moving it.

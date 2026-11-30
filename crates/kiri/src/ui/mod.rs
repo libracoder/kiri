@@ -909,6 +909,27 @@ fn spawn_volume_sizes() {
     });
 }
 
+static BUILDS: crate::builds::singleflight::SingleFlight =
+    crate::builds::singleflight::SingleFlight::new();
+
+fn emit_builds() {
+    emit(
+        match crate::builds::list() {
+            Ok(b) => serde_json::json!({"type": "builds", "builds": b}),
+            Err(e) => serde_json::json!({"type": "builds", "error": e.to_string()}),
+        }
+        .to_string(),
+    );
+}
+
+/// Builds view: reads BuildKit's build history single-flight with one
+/// coalesced re-run so slow `docker buildx` queries never pile up or drop a
+/// refresh asked for mid-flight (#1016). The page asks only while the Builds
+/// view is open and visible.
+fn spawn_builds() {
+    BUILDS.spawn(emit_builds);
+}
+
 /// Validates a proposed storage folder and emits `storagecheck` to the page.
 fn storage_check(path: Option<String>, fresh: bool, reset: bool) {
     let mut body = serde_json::json!({"fresh": fresh});
@@ -2395,11 +2416,164 @@ mod tests {
         assert!(super::brands::IMAGES.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(super::brands::BRANDS.windows(2).all(|w| w[0].0 < w[1].0));
     }
+
+    #[test]
+    fn fresh_page_ready_on_containers_does_not_query_builds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static BUILDS_QUERIES: AtomicUsize = AtomicUsize::new(0);
+        fn count_builds() {
+            BUILDS_QUERIES.fetch_add(1, Ordering::AcqRel);
+        }
+        fn noop_ready(_: &super::Sender<super::Cmd>, _: bool) {}
+
+        BUILDS_QUERIES.store(0, Ordering::Release);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut emitted = Vec::new();
+
+        super::page_gone();
+        super::handle_with(
+            r#"{"cmd":"ready"}"#,
+            &tx,
+            false,
+            Some("containers"),
+            |ev| emitted.push(ev),
+            count_builds,
+            noop_ready,
+        );
+        assert_eq!(emitted, vec![r#"{"type":"view","view":"containers"}"#]);
+        assert_eq!(BUILDS_QUERIES.load(Ordering::Acquire), 0);
+        assert!(!super::BUILDS.is_busy());
+
+        // Default view (None -> page starts on Containers) also runs no builds query.
+        emitted.clear();
+        super::handle_with(
+            r#"{"cmd":"ready"}"#,
+            &tx,
+            false,
+            None,
+            |ev| emitted.push(ev),
+            count_builds,
+            noop_ready,
+        );
+        assert!(emitted.is_empty());
+        assert_eq!(BUILDS_QUERIES.load(Ordering::Acquire), 0);
+        assert!(!super::BUILDS.is_busy());
+
+        // Explicit "builds" request through the same handler still triggers it.
+        super::handle_with(
+            r#"{"cmd":"builds"}"#,
+            &tx,
+            false,
+            Some("containers"),
+            |ev| emitted.push(ev),
+            count_builds,
+            noop_ready,
+        );
+        assert_eq!(BUILDS_QUERIES.load(Ordering::Acquire), 1);
+    }
 }
 
 /// A command from the page. `autostart` and `view` are the window's: the
 /// page's "ready" acts on them.
 fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
+    handle_with(text, tx, autostart, view, emit, spawn_builds, ready_background);
+}
+
+fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
+    // Listing the fonts takes a second or two the first time: done
+    // now, off the main thread, so Settings has them at once.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(3));
+        fonts_event();
+    });
+    emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
+    // KIRI_STAR_PROMPT=1 shows the star card now, asked before or not (for testing).
+    if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
+        emit(r#"{"type":"starprompt"}"#.to_owned());
+    }
+    ask_language();
+    // The first time the app opens: ask, once, whether to use *.kiri.local (the Mac only, so far).
+    if cfg!(target_os = "macos") && !crate::flavor::dev() && !crate::daemon::dns::installed() && prefs()["domainsAsked"] != true {
+        set_pref("domainsAsked", true.into());
+        emit(r#"{"type":"welcome"}"#.to_owned());
+    }
+    std::thread::spawn(storage_status);
+    // A crash since the window last opened, for the page to
+    // offer a report; crash files go if the person allowed it.
+    std::thread::spawn(|| {
+        if let Some(crash) = diag::report::last_crash() {
+            emit(crash.to_string());
+        }
+    });
+    diag::report::spawn_crash_sender(Duration::from_secs(5), None);
+    // A newer release, checked when the window opens and every 6
+    // hours after (recheck.rs), quietly; one already downloaded; an
+    // engine still on an older build.
+    std::thread::spawn(|| update_check(false));
+    recheck::start(|| {
+        feed_check(false);
+        forge_check_bg(false);
+    });
+    // Another engine is here and nobody has chosen: ask once which
+    // builder docker build uses (after the welcome, if that shows).
+    std::thread::spawn(|| {
+        if let Some(engine) = crate::buildwith::ask() {
+            emit(serde_json::json!({"type": "buildask", "engine": engine}).to_string());
+        }
+        emit(crate::buildwith::event());
+    });
+    // Subprocess and socket probes run off the main UI thread so the
+    // window stays responsive from its first frame.
+    let tx = tx.clone();
+    let _ = std::thread::Builder::new().name("kiri-ready".into()).spawn(move || {
+        // Kiri Lite: fetch the docker CLI, Compose and buildx the
+        // first time, unless this Mac already has a docker CLI.
+        if crate::tools::lite() && !crate::tools::installed() && !other_docker_cli() {
+            setup_tools();
+        }
+        emit(domains_event());
+        emit_docker_state();
+        // Linux: Kiri checks it can run containers for this account
+        // first; until it can, the page shows the setup checklist and
+        // nothing starts (its Open Kiri sends "onbopen").
+        #[cfg(target_os = "linux")]
+        {
+            let checks = linux::onboarding::checks();
+            if linux::onboarding::needed(&checks) {
+                emit(checks.to_string());
+                return;
+            }
+        }
+        // The Mac: the first launch's steps that failed wait in the same
+        // checklist, over a window that works (the engine starts anyway).
+        #[cfg(target_os = "macos")]
+        {
+            let checks = macsetup::checks();
+            if macsetup::needed(&checks) {
+                emit(checks.to_string());
+            }
+        }
+        let _ = tx.send(Cmd::Refresh);
+        // Opening the window reaches the engine (starting its service if it
+        // isn't running) but doesn't wake it: asleep, it reads Ready, and the
+        // next docker command or action wakes it. One someone stopped waits
+        // for Start, unless quitting stopped it (stopOnQuit).
+        if (autostart || cfg!(target_os = "macos") || stop_on_quit()) && (!engine_stopped() || stop_on_quit()) {
+            let _ = tx.send(Cmd::Connect);
+        }
+    });
+}
+
+fn handle_with(
+    text: &str,
+    tx: &Sender<Cmd>,
+    autostart: bool,
+    view: Option<&str>,
+    mut emit_ev: impl FnMut(String),
+    spawn_builds_fn: fn(),
+    ready_bg: fn(&Sender<Cmd>, bool),
+) {
     let msg = match serde_json::from_str::<PageCmd>(text) {
         Ok(m) => m,
         // Said, not dropped quietly: a command the page sent wrong did nothing.
@@ -2550,12 +2724,7 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
         }
         // The Builds view: BuildKit's history, read only while the view is open.
         "builds" => {
-            std::thread::spawn(|| {
-                emit(match crate::builds::list() {
-                    Ok(b) => serde_json::json!({"type": "builds", "builds": b}),
-                    Err(e) => serde_json::json!({"type": "builds", "error": e.to_string()}),
-                }.to_string())
-            });
+            spawn_builds_fn();
             Ok(())
         }
         "build" => {
@@ -2751,10 +2920,7 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
                 if let Err(e) = crate::builds::remove(&builder, &id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
-                emit(match crate::builds::list() {
-                    Ok(b) => serde_json::json!({"type": "builds", "builds": b}),
-                    Err(e) => serde_json::json!({"type": "builds", "error": e.to_string()}),
-                }.to_string())
+                spawn_builds_fn();
             });
             Ok(())
         }
@@ -3216,94 +3382,13 @@ fn handle(text: &str, tx: &Sender<Cmd>, autostart: bool, view: Option<&str>) {
         }
         // The page is loaded, so events sent from now on will land.
         "ready" => {
-            // Listing the fonts takes a second or two the first time: done
-            // now, off the main thread, so Settings has them at once.
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(3));
-                fonts_event();
-            });
             if let Some(v) = view {
                 let mut ev = String::from(r#"{"type":"view","view":"#);
                 json_str(&mut ev, v);
                 ev.push('}');
-                emit(ev);
+                emit_ev(ev);
             }
-            emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
-            // KIRI_STAR_PROMPT=1 shows the star card now, asked before or not (for testing).
-            if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
-                emit(r#"{"type":"starprompt"}"#.to_owned());
-            }
-            ask_language();
-            // The first time the app opens: ask, once, whether to use *.kiri.local (the Mac only, so far).
-            if cfg!(target_os = "macos") && !crate::flavor::dev() && !crate::daemon::dns::installed() && prefs()["domainsAsked"] != true {
-                set_pref("domainsAsked", true.into());
-                emit(r#"{"type":"welcome"}"#.to_owned());
-            }
-            std::thread::spawn(storage_status);
-            // A crash since the window last opened, for the page to
-            // offer a report; crash files go if the person allowed it.
-            std::thread::spawn(|| {
-                if let Some(crash) = diag::report::last_crash() {
-                    emit(crash.to_string());
-                }
-            });
-            diag::report::spawn_crash_sender(Duration::from_secs(5), None);
-            // A newer release, checked when the window opens and every 6
-            // hours after (recheck.rs), quietly; one already downloaded; an
-            // engine still on an older build.
-            std::thread::spawn(|| update_check(false));
-            recheck::start(|| {
-                feed_check(false);
-                forge_check_bg(false);
-            });
-            // Another engine is here and nobody has chosen: ask once which
-            // builder docker build uses (after the welcome, if that shows).
-            std::thread::spawn(|| {
-                if let Some(engine) = crate::buildwith::ask() {
-                    emit(serde_json::json!({"type": "buildask", "engine": engine}).to_string());
-                }
-                emit(crate::buildwith::event());
-            });
-            // Subprocess and socket probes run off the main UI thread so the
-            // window stays responsive from its first frame.
-            let tx = tx.clone();
-            let _ = std::thread::Builder::new().name("kiri-ready".into()).spawn(move || {
-                // Kiri Lite: fetch the docker CLI, Compose and buildx the
-                // first time, unless this Mac already has a docker CLI.
-                if crate::tools::lite() && !crate::tools::installed() && !other_docker_cli() {
-                    setup_tools();
-                }
-                emit(domains_event());
-                emit_docker_state();
-                // Linux: Kiri checks it can run containers for this account
-                // first; until it can, the page shows the setup checklist and
-                // nothing starts (its Open Kiri sends "onbopen").
-                #[cfg(target_os = "linux")]
-                {
-                    let checks = linux::onboarding::checks();
-                    if linux::onboarding::needed(&checks) {
-                        emit(checks.to_string());
-                        return;
-                    }
-                }
-                // The Mac: the first launch's steps that failed wait in the same
-                // checklist, over a window that works (the engine starts anyway).
-                #[cfg(target_os = "macos")]
-                {
-                    let checks = macsetup::checks();
-                    if macsetup::needed(&checks) {
-                        emit(checks.to_string());
-                    }
-                }
-                let _ = tx.send(Cmd::Refresh);
-                // Opening the window reaches the engine (starting its service if it
-                // isn't running) but doesn't wake it: asleep, it reads Ready, and the
-                // next docker command or action wakes it. One someone stopped waits
-                // for Start, unless quitting stopped it (stopOnQuit).
-                if (autostart || cfg!(target_os = "macos") || stop_on_quit()) && (!engine_stopped() || stop_on_quit()) {
-                    let _ = tx.send(Cmd::Connect);
-                }
-            });
+            ready_bg(tx, autostart);
             Ok(())
         }
         // The Linux setup checklist: check again, fix one or "all", open the
