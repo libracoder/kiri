@@ -178,7 +178,11 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
   alone (`kiri machine delete` removes it)
 - **The app**: `cargo xtask app` builds `Kiri.app` with the `docker` CLI,
   Compose and buildx inside; opening it runs `kiri setup` (docker context,
-  LaunchAgent, build builder) and the window; `kiri update` installs new
+  LaunchAgent, build builder, and linking Compose and buildx into
+  `~/.docker/cli-plugins` only when no plugin of that name is already
+  installed, leaving other engines' plugins untouched and removing any earlier
+  Kiri entry from `cliPluginsExtraDirs`; `kiri setup --uninstall` removes
+  Kiri's plugin links) and the window; `kiri update` installs new
   releases after checking their SHA-256 and signature
 - **Linux hosts**: the same `kiri` with no VM — the agent runs on the host's
   kernel (`cargo xtask linux`, `contrib/linux/kiri.service`); arm64 and

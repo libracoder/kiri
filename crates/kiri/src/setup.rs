@@ -4,6 +4,9 @@
 //! - a `kiri` docker context (`--use` also makes it the current one)
 //! - a LaunchAgent that starts `kiri daemon` at login (`--no-agent` skips it)
 //! - the app's bundled `docker`, Compose and buildx, when run from Kiri.app
+//!   (Compose and buildx are linked into `~/.docker/cli-plugins` only when the
+//!   Docker CLI would find no plugin of that name; any earlier Kiri entry in
+//!   `cliPluginsExtraDirs` is removed)
 //! - `docker` and `kiri` in `~/.kiri/bin`, which a marked line in the shell
 //!   profiles (zsh's, bash's, and fish's if used) adds to the end of PATH
 //!   once (`--no-profiles` skips the profile edits and takes back any Kiri
@@ -208,6 +211,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
     if flag("--use") && !dev() {
         let path = docker_dir().map(|d| d.join("config.json")).map_err(step("making kiri docker's current context"))?;
         let mut cfg = read_json(&path).map_err(step("making kiri docker's current context"))?;
+        if !cfg.is_object() {
+            return Err(step("making kiri docker's current context")(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: not a JSON object", path.display()),
+            )));
+        }
         cfg["currentContext"] = CONTEXT.get().into();
         write_json(&path, &cfg).map_err(step("making kiri docker's current context"))?;
         println!("docker now uses Kiri by default (`docker context use default` to switch back)");
@@ -544,8 +553,8 @@ pub fn after_tools() -> io::Result<()> {
 }
 
 /// After Settings → Storage moved the data folder from `old`: Kiri Lite's
-/// docker link (`~/.kiri/bin/docker`) and docker's plugin folder, which
-/// point into the data folder, point into the new one.
+/// docker link (`~/.kiri/bin/docker`) and its `~/.docker/cli-plugins` links,
+/// which point into the data folder, point into the new one.
 pub fn relink_cli(old: &Path) -> io::Result<()> {
     let new = kiri_image::Store::default_root()?;
     let link = bin_dir()?.join("docker");
@@ -553,12 +562,7 @@ pub fn relink_cli(old: &Path) -> io::Result<()> {
         std::fs::remove_file(&link)?;
         std::os::unix::fs::symlink(to, &link)?;
     }
-    let path = docker_dir()?.join("config.json");
-    let mut cfg = read_json(&path)?;
-    if repoint_plugin_dirs(&mut cfg, old, &new) {
-        write_json(&path, &cfg)?;
-    }
-    Ok(())
+    relink_cli_plugins_in(&docker_dir()?, old, &new)
 }
 
 /// `path` under `new` instead of `old`, if it was under `old`.
@@ -566,16 +570,26 @@ fn moved(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
     path.strip_prefix(old).ok().map(|rest| new.join(rest))
 }
 
-/// Moves docker's plugin folders under `old` to `new`; whether any moved.
-fn repoint_plugin_dirs(cfg: &mut Value, old: &Path, new: &Path) -> bool {
-    let mut changed = false;
-    for d in cfg["cliPluginsExtraDirs"].as_array_mut().into_iter().flatten() {
-        if let Some(to) = d.as_str().and_then(|s| moved(Path::new(s), old, new)) {
-            *d = to.to_string_lossy().into_owned().into();
-            changed = true;
+/// Repoints any symlinks in `docker_dir/cli-plugins` under `old` to `new`, and
+/// drops any legacy Kiri `cliPluginsExtraDirs` entry left in `config.json`.
+fn relink_cli_plugins_in(docker_dir: &Path, old: &Path, new: &Path) -> io::Result<()> {
+    let user_plugins_dir = docker_dir.join("cli-plugins");
+    if let Ok(entries) = std::fs::read_dir(&user_plugins_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = std::fs::read_link(&path)
+                && let Some(to) = moved(&resolve_link_target(&path, &target), old, new)
+            {
+                replace_symlink(&to, &path)?;
+            }
         }
     }
-    changed
+    let old_plugins = old.join("cli/cli-plugins");
+    let new_plugins = new.join("cli/cli-plugins");
+    let _ = clean_kiri_plugin_dirs_in_config(&docker_dir.join("config.json"), None, &[old_plugins, new_plugins])?;
+    Ok(())
 }
 
 /// The context, as `docker context create kiri --docker host=…` writes it.
@@ -629,8 +643,10 @@ fn ensure_forge_cli_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>)
 }
 
 /// Links `kiri` and the app's `docker` into `~/.kiri/bin`, puts that
-/// directory on PATH, and adds docker's plugins (Compose, buildx) to the
-/// CLI's plugin search path. An existing `docker` on PATH is left alone.
+/// directory on PATH, links Kiri's Compose and buildx plugins into
+/// `~/.docker/cli-plugins` only where no plugin of that name is already found,
+/// and removes any earlier Kiri entry from `cliPluginsExtraDirs`. An existing
+/// `docker` on PATH and existing plugins from other engines are left alone.
 /// The docker CLI, Compose and buildx are bundled in Kiri.app, or in Kiri
 /// Lite downloaded to tools::dir() (nothing yet if not downloaded); `kiri`
 /// is linked either way.
@@ -670,20 +686,268 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
         return Ok(());
     }
     default_context()?;
-    let plugins = bin.join("cli-plugins").to_string_lossy().into_owned();
-    let path = docker_dir()?.join("config.json");
-    let mut cfg = read_json(&path)?;
-    let mut dirs: Vec<Value> = cfg["cliPluginsExtraDirs"].as_array().cloned().unwrap_or_default();
-    if !dirs.iter().any(|d| d.as_str() == Some(plugins.as_str())) {
-        dirs.push(plugins.into());
-    }
-    cfg["cliPluginsExtraDirs"] = dirs.into();
-    write_json(&path, &cfg)?;
+    let plugins = bin.join("cli-plugins");
+    let extra_kiri = extra_kiri_plugin_dirs();
+    let system_dirs: Vec<&Path> = SYSTEM_PLUGIN_DIRS.iter().map(Path::new).collect();
+    setup_cli_plugins_in(&docker_dir()?, &plugins, &extra_kiri, &system_dirs, &mut io::stdout())?;
     if brew_linked || home().is_ok_and(|h| no_profiles_file(&h).exists()) {
         println!("docker and kiri commands: {}", ours.display());
     } else {
         println!("docker and kiri commands: {} (on PATH in new terminal windows)", ours.display());
     }
+    Ok(())
+}
+
+/// The Docker CLI plugins Kiri ships in `Resources/bin/cli-plugins` (or Kiri
+/// Lite's `tools::dir()/cli-plugins`).
+const CLI_PLUGINS: [&str; 2] = ["docker-compose", "docker-buildx"];
+
+/// The standard system directories the Docker CLI searches for plugins on
+/// Unix (`cli-plugins/manager/manager_unix.go` in docker/cli), after
+/// `cliPluginsExtraDirs` and `~/.docker/cli-plugins`.
+const SYSTEM_PLUGIN_DIRS: [&str; 4] = [
+    "/usr/local/lib/docker/cli-plugins",
+    "/usr/local/libexec/docker/cli-plugins",
+    "/usr/lib/docker/cli-plugins",
+    "/usr/libexec/docker/cli-plugins",
+];
+
+fn extra_kiri_plugin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(root) = kiri_image::Store::default_root() {
+        dirs.push(root.join("cli/cli-plugins"));
+    }
+    dirs
+}
+
+/// Lexically normalizes a path (collapsing `.` and `..`, dropping trailing
+/// slashes) without touching the filesystem, so dangling symlinks resolve too.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves a symlink target relative to `link`'s parent directory, lexically.
+fn resolve_link_target(link: &Path, target: &Path) -> PathBuf {
+    if target.is_relative() {
+        normalize_path(&link.parent().map_or_else(|| target.to_path_buf(), |p| p.join(target)))
+    } else {
+        normalize_path(target)
+    }
+}
+
+/// Whether `norm` (already lexically normalized) has the shape of a Kiri app
+/// bundle's `cli-plugins` folder: `<bundle>.app/Contents/Resources/bin/cli-plugins`
+/// where `<bundle>` is a Kiri app (its name contains `kiri`, case-insensitively,
+/// or `<bundle>/Contents/MacOS/kiri` exists on disk).
+fn is_kiri_app_plugins_dir(norm: &Path) -> bool {
+    let Some(bin) = norm.parent().filter(|_| norm.file_name() == Some(std::ffi::OsStr::new("cli-plugins"))) else {
+        return false;
+    };
+    let Some(resources) = bin.parent().filter(|_| bin.file_name() == Some(std::ffi::OsStr::new("bin"))) else {
+        return false;
+    };
+    let Some(contents) = resources.parent().filter(|_| resources.file_name() == Some(std::ffi::OsStr::new("Resources"))) else {
+        return false;
+    };
+    let Some(bundle) = contents.parent().filter(|_| contents.file_name() == Some(std::ffi::OsStr::new("Contents"))) else {
+        return false;
+    };
+    let Some(name) = bundle.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".app") && (lower.contains("kiri") || contents.join("MacOS/kiri").is_file())
+}
+
+/// Whether `dir` is a Kiri `cli-plugins` folder: the current `our_plugins`,
+/// any `extra_kiri_dirs` (such as a moved Kiri Lite data folder), any Kiri
+/// `.app` bundle's `Contents/Resources/bin/cli-plugins`, or Kiri Lite's
+/// default `Library/Application Support/Kiri/cli/cli-plugins`.
+fn is_kiri_plugin_dir(dir: &Path, our_plugins: Option<&Path>, extra_kiri_dirs: &[PathBuf]) -> bool {
+    let norm = normalize_path(dir);
+    if our_plugins.is_some_and(|p| normalize_path(p) == norm) {
+        return true;
+    }
+    if extra_kiri_dirs.iter().any(|p| normalize_path(p) == norm) {
+        return true;
+    }
+    is_kiri_app_plugins_dir(&norm)
+        || norm.to_string_lossy().ends_with("/Library/Application Support/Kiri/cli/cli-plugins")
+}
+
+/// Whether a symlink at `link` pointing to `target` points into Kiri's
+/// `cli-plugins` folder.
+fn is_kiri_plugin_target(link: &Path, target: &Path, our_plugins: Option<&Path>, extra_kiri_dirs: &[PathBuf]) -> bool {
+    let resolved = resolve_link_target(link, target);
+    resolved.parent().is_some_and(|p| is_kiri_plugin_dir(p, our_plugins, extra_kiri_dirs))
+}
+
+/// Where an existing plugin at `path` comes from: its resolved symlink target
+/// if `path` is a symlink, otherwise `path` itself.
+fn plugin_origin(path: &Path) -> PathBuf {
+    match std::fs::read_link(path) {
+        Ok(target) => resolve_link_target(path, &target),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Atomically installs or replaces symlink `dst` pointing to `src`.
+fn replace_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    let dir = dst.parent().unwrap_or(Path::new("."));
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("plugin");
+    let tmp = dir.join(format!(".{name}.lnk-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(src, &tmp)?;
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Removes Kiri's own entries from `cliPluginsExtraDirs` in `config_path`
+/// (dropping the key when the list becomes empty), leaving every other entry
+/// and every other key untouched. When nothing needs removing (or
+/// `config.json` is missing), the file is never written so unknown keys and
+/// formatting stay byte-for-byte identical. Returns the remaining non-Kiri
+/// directories from `cliPluginsExtraDirs`.
+fn clean_kiri_plugin_dirs_in_config(config_path: &Path, our_plugins: Option<&Path>, extra_kiri_dirs: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let bytes = match std::fs::read(config_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let raw = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let mut cfg: Value = serde_json::from_slice(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", config_path.display())))?;
+    let Some(obj) = cfg.as_object_mut() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a JSON object", config_path.display())));
+    };
+    let mut changed = false;
+    let mut remaining = Vec::new();
+    let mut drop_key = false;
+    if let Some(dirs) = obj.get_mut("cliPluginsExtraDirs").and_then(Value::as_array_mut) {
+        let before = dirs.len();
+        dirs.retain(|d| !d.as_str().is_some_and(|s| is_kiri_plugin_dir(Path::new(s), our_plugins, extra_kiri_dirs)));
+        changed = dirs.len() != before;
+        for d in dirs.iter() {
+            if let Some(s) = d.as_str().filter(|s| !s.is_empty()) {
+                remaining.push(PathBuf::from(s));
+            }
+        }
+        if changed && dirs.is_empty() {
+            drop_key = true;
+        }
+    }
+    if drop_key {
+        obj.remove("cliPluginsExtraDirs");
+    }
+    if changed {
+        write_json(config_path, &cfg)?;
+    }
+    Ok(remaining)
+}
+
+/// Removes any Kiri entry left in `cliPluginsExtraDirs` by an earlier setup,
+/// then links each plugin Kiri ships into `docker_dir/cli-plugins` only when
+/// the Docker CLI would find no plugin of that name. An existing non-Kiri
+/// plugin is left untouched and reported in one plain line.
+fn setup_cli_plugins_in(
+    docker_dir: &Path,
+    plugins_src: &Path,
+    extra_kiri_dirs: &[PathBuf],
+    system_dirs: &[&Path],
+    out: &mut impl io::Write,
+) -> io::Result<()> {
+    let config_path = docker_dir.join("config.json");
+    let extra_dirs = clean_kiri_plugin_dirs_in_config(&config_path, Some(plugins_src), extra_kiri_dirs)?;
+    let user_plugins_dir = docker_dir.join("cli-plugins");
+
+    for name in CLI_PLUGINS {
+        let src = plugins_src.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = user_plugins_dir.join(name);
+
+        let existing_kiri_target = match std::fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    && let Ok(target) = std::fs::read_link(&dst)
+                    && is_kiri_plugin_target(&dst, &target, Some(plugins_src), extra_kiri_dirs)
+                {
+                    Some(target)
+                } else {
+                    let origin = plugin_origin(&dst);
+                    writeln!(out, "{name}: keeping existing plugin ({})", origin.display())?;
+                    continue;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+
+        let found_elsewhere = extra_dirs
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(system_dirs.iter().copied())
+            .map(|dir| dir.join(name))
+            .find(|cand| {
+                if !cand.is_file() {
+                    return false;
+                }
+                if let Ok(target) = std::fs::read_link(cand)
+                    && is_kiri_plugin_target(cand, &target, Some(plugins_src), extra_kiri_dirs)
+                {
+                    return false;
+                }
+                true
+            });
+        if let Some(existing) = found_elsewhere {
+            if existing_kiri_target.is_some() {
+                std::fs::remove_file(&dst)?;
+            }
+            let origin = plugin_origin(&existing);
+            writeln!(out, "{name}: keeping existing plugin ({})", origin.display())?;
+            continue;
+        }
+
+        if existing_kiri_target.as_deref() == Some(src.as_path()) {
+            continue;
+        }
+        std::fs::create_dir_all(&user_plugins_dir)?;
+        replace_symlink(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// Removes Kiri's symlinks in `docker_dir/cli-plugins` (and only those) and
+/// removes Kiri's entries from `cliPluginsExtraDirs` in `docker_dir/config.json`.
+fn uninstall_cli_plugins_in(docker_dir: &Path, our_plugins: Option<&Path>, extra_kiri_dirs: &[PathBuf]) -> io::Result<()> {
+    let user_plugins_dir = docker_dir.join("cli-plugins");
+    if let Ok(entries) = std::fs::read_dir(&user_plugins_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = std::fs::read_link(&path)
+                && is_kiri_plugin_target(&path, &target, our_plugins, extra_kiri_dirs)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = clean_kiri_plugin_dirs_in_config(&docker_dir.join("config.json"), our_plugins, extra_kiri_dirs)?;
     Ok(())
 }
 
@@ -982,6 +1246,9 @@ fn default_context() -> io::Result<()> {
         || Path::new("/Applications/Docker.app").exists();
     let path = docker_dir()?.join("config.json");
     let mut cfg = read_json(&path)?;
+    if !cfg.is_object() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a JSON object", path.display())));
+    }
     if other || cfg["currentContext"].as_str().is_some_and(|c| !c.is_empty() && c != "default") {
         return Ok(());
     }
@@ -1204,23 +1471,20 @@ fn uninstall() -> io::Result<()> {
         std::fs::remove_dir_all(&dir)?;
         println!("removed docker context `{CONTEXT}`");
     }
-    let path = docker_dir()?.join("config.json");
-    let mut cfg = read_json(&path)?;
-    let mut changed = false;
-    if cfg["currentContext"].as_str() == Some(CONTEXT.get()) {
-        if let Some(o) = cfg.as_object_mut() {
+    let docker = docker_dir()?;
+    let path = docker.join("config.json");
+    if path.exists() {
+        let mut cfg = read_json(&path)?;
+        if let Some(o) = cfg.as_object_mut()
+            && o.get("currentContext").and_then(Value::as_str) == Some(CONTEXT.get())
+        {
             o.remove("currentContext");
+            write_json(&path, &cfg)?;
         }
-        changed = true;
     }
-    // `get_mut`: indexing would add the key to a config that lacks it.
-    if let Some(dirs) = cfg.get_mut("cliPluginsExtraDirs").and_then(Value::as_array_mut) {
-        let before = dirs.len();
-        dirs.retain(|d| !d.as_str().is_some_and(|s| s.contains("Kiri.app/Contents/Resources/bin")));
-        changed |= dirs.len() != before;
-    }
-    if changed {
-        write_json(&path, &cfg)?;
+    if !dev() {
+        let bundle_plugins = bundle_contents().map(|c| c.join("Resources/bin/cli-plugins"));
+        uninstall_cli_plugins_in(&docker, bundle_plugins.as_deref(), &extra_kiri_plugin_dirs())?;
     }
     // Docker's builder back as it was, before Kiri's goes.
     if let Err(e) = crate::buildwith::places().and_then(|p| p.uninstall()) {
@@ -1285,17 +1549,38 @@ mod tests {
         d
     }
 
-    /// Settings → Storage moved the data folder: Kiri Lite's plugin folder
-    /// follows it, and other plugin folders stay.
+    /// Settings → Storage moved the data folder: Kiri Lite's plugin links in
+    /// `~/.docker/cli-plugins` follow it, other engines' links stay, and any
+    /// legacy Kiri `cliPluginsExtraDirs` entry is cleaned up.
     #[test]
     fn plugin_folders_follow_the_data_folder() {
         use std::path::Path;
-        let (old, new) = (Path::new("/Users/u/Library/Application Support/Kiri"), Path::new("/Volumes/External/kiri"));
-        let mut cfg = serde_json::json!({"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins", "/Users/u/Library/Application Support/Kiri/cli/cli-plugins"]});
-        assert!(super::repoint_plugin_dirs(&mut cfg, old, new));
-        assert_eq!(cfg["cliPluginsExtraDirs"], serde_json::json!(["/opt/homebrew/lib/docker/cli-plugins", "/Volumes/External/kiri/cli/cli-plugins"]));
-        assert!(!super::repoint_plugin_dirs(&mut cfg, old, new), "nothing left to move");
-        assert_eq!(super::moved(Path::new("/elsewhere/docker"), old, new), None);
+        let h = scratch("relink-plugins");
+        let docker_dir = h.join(".docker");
+        let cli_plugins = docker_dir.join("cli-plugins");
+        std::fs::create_dir_all(&cli_plugins).unwrap();
+        let old = h.join("Library/Application Support/Kiri");
+        let new = h.join("Volumes/External/kiri");
+        std::os::unix::fs::symlink(old.join("cli/cli-plugins/docker-compose"), cli_plugins.join("docker-compose")).unwrap();
+        let orb_buildx = std::path::PathBuf::from("/Applications/OrbStack.app/Contents/MacOS/xbin/docker-buildx");
+        std::os::unix::fs::symlink(&orb_buildx, cli_plugins.join("docker-buildx")).unwrap();
+
+        let cfg_path = docker_dir.join("config.json");
+        crate::dockerctx::write_json(
+            &cfg_path,
+            &serde_json::json!({"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins", old.join("cli/cli-plugins").to_string_lossy()]}),
+        )
+        .unwrap();
+
+        super::relink_cli_plugins_in(&docker_dir, &old, &new).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), new.join("cli/cli-plugins/docker-compose"));
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), orb_buildx);
+        assert_eq!(
+            crate::dockerctx::read_json(&cfg_path).unwrap()["cliPluginsExtraDirs"],
+            serde_json::json!(["/opt/homebrew/lib/docker/cli-plugins"])
+        );
+        assert_eq!(super::moved(Path::new("/elsewhere/docker"), &old, &new), None);
+        let _ = std::fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -1711,5 +1996,398 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), ext);
         assert_eq!(std::fs::read_link(&kfg_link).unwrap(), ext_kfg);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn make_fake_plugins(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        for name in ["docker-compose", "docker-buildx"] {
+            let p = dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // #1042: another engine's plugins already linked in ~/.docker/cli-plugins
+    // (or in a system plugin folder) are left untouched, config.json does not
+    // gain cliPluginsExtraDirs, and one plain line per kept plugin names it
+    // and where it comes from.
+    #[test]
+    fn issue_1042_preserves_other_engines_linked_plugins() {
+        let h = scratch("1042-other-engine");
+        let docker_dir = h.join(".docker");
+        let cli_plugins = docker_dir.join("cli-plugins");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        let orb_plugins = h.join("Applications/OrbStack.app/Contents/MacOS/xbin");
+        make_fake_plugins(&kiri_plugins);
+        make_fake_plugins(&orb_plugins);
+        std::fs::create_dir_all(&cli_plugins).unwrap();
+        std::os::unix::fs::symlink(orb_plugins.join("docker-compose"), cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(orb_plugins.join("docker-buildx"), cli_plugins.join("docker-buildx")).unwrap();
+
+        let raw_cfg = "{\n  \"currentContext\": \"orbstack\",\n  \"auths\": {}\n}\n";
+        let cfg_path = docker_dir.join("config.json");
+        std::fs::write(&cfg_path, raw_cfg).unwrap();
+
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
+
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), raw_cfg.as_bytes(), "config.json must stay untouched");
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), orb_plugins.join("docker-compose"));
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), orb_plugins.join("docker-buildx"));
+        let printed = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(lines.len(), 2, "one line per kept plugin: {printed:?}");
+        assert!(lines[0].contains("docker-compose") && lines[0].contains(&orb_plugins.join("docker-compose").display().to_string()), "{lines:?}");
+        assert!(lines[1].contains("docker-buildx") && lines[1].contains(&orb_plugins.join("docker-buildx").display().to_string()), "{lines:?}");
+
+        // System plugin folder (e.g. /usr/local/lib/docker/cli-plugins): a plugin
+        // already found there is left alone (not shadowed in ~/.docker/cli-plugins),
+        // while a missing plugin is linked to Kiri's.
+        let h2 = scratch("1042-system-dir");
+        let docker2 = h2.join(".docker");
+        let sys_dir = h2.join("usr/local/lib/docker/cli-plugins");
+        let desktop_compose = h2.join("Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose");
+        std::fs::create_dir_all(desktop_compose.parent().unwrap()).unwrap();
+        std::fs::write(&desktop_compose, "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::os::unix::fs::symlink(&desktop_compose, sys_dir.join("docker-compose")).unwrap();
+
+        let mut out2 = Vec::new();
+        super::setup_cli_plugins_in(&docker2, &kiri_plugins, &[], &[sys_dir.as_path()], &mut out2).unwrap();
+        assert!(docker2.join("cli-plugins/docker-compose").symlink_metadata().is_err(), "must not shadow system docker-compose");
+        assert_eq!(std::fs::read_link(docker2.join("cli-plugins/docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        let printed2 = String::from_utf8(out2).unwrap();
+        let lines2: Vec<&str> = printed2.lines().collect();
+        assert_eq!(lines2.len(), 1, "{printed2:?}");
+        assert!(lines2[0].contains("docker-compose") && lines2[0].contains(&desktop_compose.display().to_string()), "{lines2:?}");
+
+        let _ = std::fs::remove_dir_all(&h);
+        let _ = std::fs::remove_dir_all(&h2);
+    }
+
+    // #1042: on a fresh machine with no ~/.docker and no system plugins, setup
+    // links Kiri's plugins into ~/.docker/cli-plugins without creating config.json.
+    #[test]
+    fn fresh_machine_links_kiris_plugins_without_cli_plugins_extra_dirs() {
+        let h = scratch("1042-fresh");
+        let docker_dir = h.join(".docker");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
+
+        assert!(!docker_dir.join("config.json").exists(), "plugin setup must not create config.json");
+        assert_eq!(std::fs::read_link(docker_dir.join("cli-plugins/docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
+        assert_eq!(std::fs::read_link(docker_dir.join("cli-plugins/docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        assert!(out.is_empty(), "no kept-plugin lines on fresh machine: {}", String::from_utf8_lossy(&out));
+
+        // Second run is idempotent and prints nothing.
+        let mut out2 = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out2).unwrap();
+        assert!(out2.is_empty(), "idempotent rerun prints nothing: {}", String::from_utf8_lossy(&out2));
+        assert!(!docker_dir.join("config.json").exists());
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    // #1042: removes Kiri's own cliPluginsExtraDirs entry left by an earlier
+    // setup, dropping the key when empty while keeping other entries and keys.
+    #[test]
+    fn removes_earlier_kiri_cli_plugins_extra_dirs_entry() {
+        let h = scratch("1042-earlier-entry");
+        let docker_dir = h.join(".docker");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        let cfg_path = docker_dir.join("config.json");
+
+        // Only Kiri's entry -> key is dropped completely, other keys kept.
+        let before = serde_json::json!({
+            "auths": {"ghcr.io": {"auth": "dG9rZW4="}},
+            "cliPluginsExtraDirs": ["/Applications/Kiri.app/Contents/Resources/bin/cli-plugins"],
+            "experimental": "enabled",
+            "custom": {"nested": [1, 2]}
+        });
+        crate::dockerctx::write_json(&cfg_path, &before).unwrap();
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
+
+        let after = crate::dockerctx::read_json(&cfg_path).unwrap();
+        assert!(after.get("cliPluginsExtraDirs").is_none(), "empty cliPluginsExtraDirs key must be dropped: {after}");
+        assert_eq!(after["auths"], before["auths"]);
+        assert_eq!(after["experimental"], before["experimental"]);
+        assert_eq!(after["custom"], before["custom"]);
+
+        // Kiri's entry (both Kiri.app and Kiri Lite) alongside Homebrew's -> only Kiri's removed.
+        let brew_plugins = h.join("opt/homebrew/lib/docker/cli-plugins");
+        std::fs::create_dir_all(&brew_plugins).unwrap();
+        std::fs::write(brew_plugins.join("docker-compose"), "#!/bin/sh\n").unwrap();
+        let _ = std::fs::remove_dir_all(docker_dir.join("cli-plugins"));
+        let before2 = serde_json::json!({
+            "auths": {"docker.io": {}},
+            "cliPluginsExtraDirs": [
+                brew_plugins.to_string_lossy(),
+                "/Applications/Kiri.app/Contents/Resources/bin/cli-plugins",
+                "/Users/u/Library/Application Support/Kiri/cli/cli-plugins"
+            ]
+        });
+        crate::dockerctx::write_json(&cfg_path, &before2).unwrap();
+        let mut out2 = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out2).unwrap();
+
+        let after2 = crate::dockerctx::read_json(&cfg_path).unwrap();
+        assert_eq!(after2["cliPluginsExtraDirs"], serde_json::json!([brew_plugins.to_string_lossy()]));
+        assert_eq!(after2["auths"], before2["auths"]);
+        assert!(docker_dir.join("cli-plugins/docker-compose").symlink_metadata().is_err(), "must not shadow remaining cliPluginsExtraDirs entry");
+        assert_eq!(std::fs::read_link(docker_dir.join("cli-plugins/docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        let printed2 = String::from_utf8(out2).unwrap();
+        assert!(printed2.contains("docker-compose") && printed2.contains(&brew_plugins.display().to_string()), "{printed2:?}");
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    // #1042: a config.json with unknown keys and odd formatting is kept
+    // byte-for-byte when untouched (no Kiri entry in cliPluginsExtraDirs).
+    #[test]
+    fn untouched_config_with_unknown_keys_and_odd_formatting_kept_byte_for_byte() {
+        let h = scratch("1042-byte-for-byte");
+        let docker_dir = h.join(".docker");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        let cfg_path = docker_dir.join("config.json");
+
+        for raw in [
+            "{\r\n\t\"z_unknown\" :  [ 1,  2 , 3 ] ,\r\n  \"auths\":{}\r\n}",
+            "{\"weird\":true,   \"cliPluginsExtraDirs\":[\"/opt/homebrew/lib/docker/cli-plugins\"],\"a\":1}",
+        ] {
+            std::fs::write(&cfg_path, raw).unwrap();
+            let mut out = Vec::new();
+            super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
+            assert_eq!(std::fs::read(&cfg_path).unwrap(), raw.as_bytes(), "untouched config.json must be byte-for-byte identical");
+        }
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    // #1042: a broken config.json is left untouched with an error, and a
+    // missing config.json succeeds without creating one.
+    #[test]
+    fn broken_or_missing_config_json_is_handled_safely() {
+        let h = scratch("1042-broken-config");
+        let docker_dir = h.join(".docker");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        let cfg_path = docker_dir.join("config.json");
+
+        // Missing config.json -> succeeds and does not create it.
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
+        assert!(!cfg_path.exists());
+
+        // Broken / non-object config.json -> Err(InvalidData), file kept byte-for-byte.
+        for bad in ["{not valid json\n", "[1, 2, 3]", "\"a string\"", "null"] {
+            std::fs::write(&cfg_path, bad).unwrap();
+            let mut out = Vec::new();
+            let err = super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad:?}: {err}");
+            assert_eq!(std::fs::read(&cfg_path).unwrap(), bad.as_bytes(), "broken config.json must stay untouched");
+        }
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    // #1042: a dangling link pointing into a removed Kiri install is replaced,
+    // while someone else's link (even dangling) or regular file is never replaced.
+    #[test]
+    fn replaces_dangling_kiri_link_but_never_someone_elses() {
+        let h = scratch("1042-dangling");
+        let docker_dir = h.join(".docker");
+        let cli_plugins = docker_dir.join("cli-plugins");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+        std::fs::create_dir_all(&cli_plugins).unwrap();
+
+        // Dangling Kiri.app and Kiri Lite links -> both replaced with current Kiri.
+        std::os::unix::fs::symlink("/Volumes/Gone/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose", cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink("/Users/u/Library/Application Support/Kiri/cli/cli-plugins/docker-buildx", cli_plugins.join("docker-buildx")).unwrap();
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+
+        // Someone else's dangling link + someone else's regular file -> never replaced.
+        std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
+        std::fs::remove_file(cli_plugins.join("docker-buildx")).unwrap();
+        let foreign_dangling = std::path::PathBuf::from("/Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose");
+        std::os::unix::fs::symlink(&foreign_dangling, cli_plugins.join("docker-compose")).unwrap();
+        std::fs::write(cli_plugins.join("docker-buildx"), b"custom-buildx").unwrap();
+
+        let mut out2 = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out2).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), foreign_dangling);
+        assert_eq!(std::fs::read(cli_plugins.join("docker-buildx")).unwrap(), b"custom-buildx");
+        let printed2 = String::from_utf8(out2).unwrap();
+        assert_eq!(printed2.lines().count(), 2, "{printed2:?}");
+        assert!(printed2.contains("docker-compose") && printed2.contains("OrbStack.app"), "{printed2:?}");
+        assert!(printed2.contains("docker-buildx") && printed2.contains(&cli_plugins.join("docker-buildx").display().to_string()), "{printed2:?}");
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    // #1042: uninstall removes Kiri's plugin links and Kiri's cliPluginsExtraDirs
+    // entry (dropping the key when empty), leaving other engines' links/files
+    // and entries untouched.
+    #[test]
+    fn uninstall_removes_only_kiri_plugin_links_and_extra_dirs() {
+        let h = scratch("1042-uninstall");
+        let docker_dir = h.join(".docker");
+        let cli_plugins = docker_dir.join("cli-plugins");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        let orb_plugins = h.join("Applications/OrbStack.app/Contents/MacOS/xbin");
+        make_fake_plugins(&kiri_plugins);
+        make_fake_plugins(&orb_plugins);
+        std::fs::create_dir_all(&cli_plugins).unwrap();
+
+        std::os::unix::fs::symlink(kiri_plugins.join("docker-compose"), cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(orb_plugins.join("docker-buildx"), cli_plugins.join("docker-buildx")).unwrap();
+        std::fs::write(cli_plugins.join("docker-custom"), b"user-plugin").unwrap();
+
+        let cfg_path = docker_dir.join("config.json");
+        crate::dockerctx::write_json(
+            &cfg_path,
+            &serde_json::json!({
+                "auths": {"ghcr.io": {}},
+                "cliPluginsExtraDirs": ["/Applications/Kiri.app/Contents/Resources/bin/cli-plugins"]
+            }),
+        )
+        .unwrap();
+
+        super::uninstall_cli_plugins_in(&docker_dir, None, &[]).unwrap();
+
+        assert!(cli_plugins.join("docker-compose").symlink_metadata().is_err(), "Kiri's link must be removed");
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), orb_plugins.join("docker-buildx"), "OrbStack's link must stay");
+        assert_eq!(std::fs::read(cli_plugins.join("docker-custom")).unwrap(), b"user-plugin", "user file must stay");
+        let after = crate::dockerctx::read_json(&cfg_path).unwrap();
+        assert!(after.get("cliPluginsExtraDirs").is_none(), "empty cliPluginsExtraDirs key must be dropped: {after}");
+        assert_eq!(after["auths"], serde_json::json!({"ghcr.io": {}}));
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    // #1042: uninstall removes links and cliPluginsExtraDirs entries created
+    // from a renamed or moved .app bundle (both via the current bundle's
+    // plugin folder and by Kiri app bundle shape), while leaving other apps'
+    // plugins untouched.
+    #[test]
+    fn uninstall_removes_renamed_and_moved_kiri_bundle_plugins() {
+        let h = scratch("1042-uninstall-renamed");
+        let docker_dir = h.join(".docker");
+        let cli_plugins = docker_dir.join("cli-plugins");
+        let renamed_plugins = h.join("Applications/CustomName.app/Contents/Resources/bin/cli-plugins");
+        let moved_kiri_plugins = h.join("Downloads/Kiri 2.app/Contents/Resources/bin/cli-plugins");
+        let on_disk_renamed = h.join("Applications/MyContainer.app/Contents");
+        let on_disk_renamed_plugins = on_disk_renamed.join("Resources/bin/cli-plugins");
+        let other_app_plugins = h.join("Applications/OtherEngine.app/Contents/Resources/bin/cli-plugins");
+        make_fake_plugins(&renamed_plugins);
+        make_fake_plugins(&other_app_plugins);
+        std::fs::create_dir_all(on_disk_renamed.join("MacOS")).unwrap();
+        std::fs::write(on_disk_renamed.join("MacOS/kiri"), b"").unwrap();
+        std::fs::create_dir_all(&cli_plugins).unwrap();
+
+        // Links from: (1) current renamed bundle, (2) moved/dangling Kiri 2.app,
+        // (3) on-disk renamed bundle with Contents/MacOS/kiri, (4) unrelated app.
+        std::os::unix::fs::symlink(renamed_plugins.join("docker-compose"), cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(moved_kiri_plugins.join("docker-buildx"), cli_plugins.join("docker-buildx")).unwrap();
+        std::os::unix::fs::symlink(on_disk_renamed_plugins.join("docker-kiri-extra"), cli_plugins.join("docker-kiri-extra")).unwrap();
+        std::os::unix::fs::symlink(other_app_plugins.join("docker-other"), cli_plugins.join("docker-other")).unwrap();
+
+        let cfg_path = docker_dir.join("config.json");
+        crate::dockerctx::write_json(
+            &cfg_path,
+            &serde_json::json!({
+                "cliPluginsExtraDirs": [
+                    renamed_plugins.to_string_lossy(),
+                    moved_kiri_plugins.to_string_lossy(),
+                    on_disk_renamed_plugins.to_string_lossy(),
+                    other_app_plugins.to_string_lossy()
+                ]
+            }),
+        )
+        .unwrap();
+
+        super::uninstall_cli_plugins_in(&docker_dir, Some(&renamed_plugins), &[]).unwrap();
+
+        assert!(cli_plugins.join("docker-compose").symlink_metadata().is_err(), "current renamed bundle link must be removed");
+        assert!(cli_plugins.join("docker-buildx").symlink_metadata().is_err(), "moved Kiri 2.app link must be removed by shape");
+        assert!(cli_plugins.join("docker-kiri-extra").symlink_metadata().is_err(), "renamed Kiri bundle with MacOS/kiri must be removed by shape");
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-other")).unwrap(), other_app_plugins.join("docker-other"), "non-Kiri app link must stay");
+        let after = crate::dockerctx::read_json(&cfg_path).unwrap();
+        assert_eq!(after["cliPluginsExtraDirs"], serde_json::json!([other_app_plugins.to_string_lossy()]));
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    // #1042: when a non-Kiri plugin later appears in remaining
+    // cliPluginsExtraDirs or a system folder, setup removes Kiri's existing
+    // link in ~/.docker/cli-plugins so it no longer hides the new plugin, and
+    // prints the same kept-plugin line.
+    #[test]
+    fn removes_existing_kiri_link_when_plugin_appears_in_extra_or_system_dir() {
+        let h = scratch("1042-unshadow");
+        let docker_dir = h.join(".docker");
+        let cli_plugins = docker_dir.join("cli-plugins");
+        let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        let sys_dir = h.join("usr/local/lib/docker/cli-plugins");
+        let brew_dir = h.join("opt/homebrew/lib/docker/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+
+        // Fresh setup links both plugins to Kiri.
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[sys_dir.as_path()], &mut out).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        assert!(out.is_empty());
+
+        // Later, Docker Desktop installs docker-compose into a system folder.
+        let desktop_compose = h.join("Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose");
+        std::fs::create_dir_all(desktop_compose.parent().unwrap()).unwrap();
+        std::fs::write(&desktop_compose, "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::os::unix::fs::symlink(&desktop_compose, sys_dir.join("docker-compose")).unwrap();
+
+        let mut out2 = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[sys_dir.as_path()], &mut out2).unwrap();
+        assert!(cli_plugins.join("docker-compose").symlink_metadata().is_err(), "Kiri link must be removed so system docker-compose is not hidden");
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"), "unshadowed Kiri link must stay");
+        let printed2 = String::from_utf8(out2).unwrap();
+        let lines2: Vec<&str> = printed2.lines().collect();
+        assert_eq!(lines2.len(), 1, "{printed2:?}");
+        assert!(lines2[0].contains("docker-compose") && lines2[0].contains(&desktop_compose.display().to_string()), "{lines2:?}");
+
+        // Later still, docker-buildx appears in a remaining cliPluginsExtraDirs entry.
+        std::fs::create_dir_all(&brew_dir).unwrap();
+        let brew_buildx = brew_dir.join("docker-buildx");
+        std::fs::write(&brew_buildx, "#!/bin/sh\n").unwrap();
+        crate::dockerctx::write_json(
+            &docker_dir.join("config.json"),
+            &serde_json::json!({"cliPluginsExtraDirs": [brew_dir.to_string_lossy()]}),
+        )
+        .unwrap();
+
+        let mut out3 = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[sys_dir.as_path()], &mut out3).unwrap();
+        assert!(cli_plugins.join("docker-buildx").symlink_metadata().is_err(), "Kiri link must be removed when plugin appears in cliPluginsExtraDirs");
+        let printed3 = String::from_utf8(out3).unwrap();
+        let lines3: Vec<&str> = printed3.lines().collect();
+        assert_eq!(lines3.len(), 2, "{printed3:?}");
+        assert!(lines3[0].contains("docker-compose") && lines3[0].contains(&desktop_compose.display().to_string()), "{lines3:?}");
+        assert!(lines3[1].contains("docker-buildx") && lines3[1].contains(&brew_buildx.display().to_string()), "{lines3:?}");
+
+        let _ = std::fs::remove_dir_all(&h);
     }
 }
