@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Ime te datoteke uporablja {vars}. Kiri uporablja ime mape, {name}, da nikoli ne postavi skrivnosti v ime.",
   "Kiri doesn't know that action": "Kiri tega dejanja ne pozna",
   "Kiri can't find this project's compose file.": "Kiri ne najde datoteke compose tega projekta.",
+  "Made without a compose file.": "Ustvarjeno brez datoteke compose.",
+  "Logs, Start, Stop and Remove work.": "Dnevniki, Zaženi, Ustavi in Odstrani delujejo.",
   "ports": "vrata",
   "Newest container created {time}": "Najnovejši vsebnik ustvarjen {time}",
   "Compose file": "Datoteka compose",

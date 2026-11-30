@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Bu fayl nomida {vars} ishlatilgan. Kiri jild nomidan ({name}) foydalanadi, shunda nomga hech qachon maxfiy maʼlumot tushmaydi.",
   "Kiri doesn't know that action": "Kiri bu amalni bilmaydi",
   "Kiri can't find this project's compose file.": "Kiri bu loyihaning compose faylini topa olmayapti.",
+  "Made without a compose file.": "Compose faylisiz yaratilgan.",
+  "Logs, Start, Stop and Remove work.": "Jurnallar, “Ishga tushirish”, “Toʻxtatish” va “Oʻchirish” ishlaydi.",
   "ports": "portlar",
   "Newest container created {time}": "Eng yangi konteyner {time} yaratilgan",
   "Compose file": "Compose fayli",

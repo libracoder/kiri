@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Šio failo pavadinime naudojamas {vars}. Kiri naudoja aplanko pavadinimą, {name}, kad niekada neįdėtų paslapties į pavadinimą.",
   "Kiri doesn't know that action": "Kiri nežino šio veiksmo",
   "Kiri can't find this project's compose file.": "Kiri neranda šio projekto compose failo.",
+  "Made without a compose file.": "Sukurta be compose failo.",
+  "Logs, Start, Stop and Remove work.": "Žurnalai, Paleisti, Stabdyti ir Pašalinti veikia.",
   "ports": "prievadai",
   "Newest container created {time}": "Naujausias konteineris sukurtas {time}",
   "Compose file": "Compose failas",

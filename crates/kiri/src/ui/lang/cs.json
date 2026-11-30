@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Název tohoto souboru používá {vars}. Kiri používá název složky, {name}, aby do názvu nikdy nedal tajnou hodnotu.",
   "Kiri doesn't know that action": "Kiri tuto akci nezná",
   "Kiri can't find this project's compose file.": "Kiri nemůže najít compose soubor tohoto projektu.",
+  "Made without a compose file.": "Vytvořeno bez compose souboru.",
+  "Logs, Start, Stop and Remove work.": "Protokoly, Spustit, Zastavit a Odebrat fungují.",
   "ports": "porty",
   "Newest container created {time}": "Nejnovější kontejner vytvořen {time}",
   "Compose file": "Soubor compose",

@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "نام این فایل از {vars} استفاده می‌کند. Kiri از نام پوشه، {name}، استفاده می‌کند تا هرگز رازی را در نامی نگذارد.",
   "Kiri doesn't know that action": "Kiri این کار را نمی‌شناسد",
   "Kiri can't find this project's compose file.": "Kiri فایل compose این پروژه را پیدا نمی‌کند.",
+  "Made without a compose file.": "بدون فایل compose ساخته شده است.",
+  "Logs, Start, Stop and Remove work.": "لاگ‌ها، شروع، توقف و حذف کار می‌کنند.",
   "ports": "پورت‌ها",
   "Newest container created {time}": "جدیدترین کانتینر {time} ساخته شد",
   "Compose file": "فایل Compose",

@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Nama file ini memakai {vars}. Kiri memakai nama folder, {name}, agar tidak pernah menaruh rahasia dalam nama.",
   "Kiri doesn't know that action": "Kiri tidak mengenal tindakan itu",
   "Kiri can't find this project's compose file.": "Kiri tidak menemukan file compose proyek ini.",
+  "Made without a compose file.": "Dibuat tanpa file compose.",
+  "Logs, Start, Stop and Remove work.": "Log, Mulai, Hentikan, dan Hapus berfungsi.",
   "ports": "port",
   "Newest container created {time}": "Kontainer terbaru dibuat {time}",
   "Compose file": "File Compose",

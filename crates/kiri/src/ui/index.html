@@ -4026,7 +4026,7 @@ function renderDetail() {
       ${up ? lbtn("restart", tr("Restart"), `data-c="restart" data-id="${esc(c.Id)}"`) : ""}
       ${up ? lbtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(c.Id)}"`, "halt") : lbtn("play", tr("Start"), `data-c="start" data-id="${esc(c.Id)}"`, "go")}
       ${isKiriK8s(c) || project ? "" : lbtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(c.Id)}"`, "danger")}
-      ${btn("⋯", `data-more="${esc(c.Id)}"${project ? ` data-noremove data-mfile="${pe}" data-svc="${esc(c.Labels?.["com.docker.compose.service"] || "")}"` : ""} title="${tr("More")}" aria-label="${tr("More actions for {name}", { name: esc(d.name) })}" aria-haspopup="menu"`, "more")}
+      ${btn("⋯", `data-more="${esc(c.Id)}"${project ? ` data-noremove${cmpProject(project)?.error === CMP_NO_COMPOSE_FILE ? "" : ` data-mfile="${pe}" data-svc="${esc(c.Labels?.["com.docker.compose.service"] || "")}"`}` : ""} title="${tr("More")}" aria-label="${tr("More actions for {name}", { name: esc(d.name) })}" aria-haspopup="menu"`, "more")}
     </span></div>
     ${c.State === "exited" && c.KiriOOMKilled ? oomLine(tr("Stopped: out of memory"), c.KiriFinishedAt ? tr("{time} ago, when the VM's {mem} ran out.", { time: since(c.KiriFinishedAt), mem: memText(ui.mem?.ceiling || 0) }) : tr("when the VM's {mem} ran out.", { mem: memText(ui.mem?.ceiling || 0) }),
       btn(tr("Start again"), `data-c="start" data-id="${esc(c.Id)}"`) + btn(tr("More memory"), "data-memmore")) : ""}
@@ -5720,7 +5720,8 @@ function groupedRows(items, o = {}) {
     rows.push(groupRow(project, members, o.group?.(project, members)));
     if (ui.collapsed.has(project)) return;
     const lead = o.lead?.(project, members) || [], more = o.extra?.(project, members) || [], k = lead.length, n = k + members.length + more.length;
-    rows.push(...lead.map((f, i) => f(i === n - 1)), ...members.map((m, i) => containerRow(m, k + i === n - 1 ? "last" : true, o.row)), ...more.map((f, i) => f(k + members.length + i === n - 1)));
+    const rowOpts = typeof o.row === "function" ? o.row(project) : o.row;
+    rows.push(...lead.map((f, i) => f(i === n - 1)), ...members.map((m, i) => containerRow(m, k + i === n - 1 ? "last" : true, rowOpts)), ...more.map((f, i) => f(k + members.length + i === n - 1)));
   };
   for (const c of items) {
     const project = c.Labels?.["com.docker.compose.project"];
@@ -5756,7 +5757,8 @@ function groupRow(project, members, o = {}) {
 
 function projectAction(project, action) {
   // In Compose: Compose itself, by the project's name: depends_on order, and Remove takes its network too.
-  const compose = ui.view === "compose" && !!cmpProject(project);
+  // A project made without a compose file has no service labels for Compose to match: act on its containers directly.
+  const p = cmpProject(project), compose = ui.view === "compose" && !!p && p.error !== CMP_NO_COMPOSE_FILE;
   groupActing(project, action, compose);
   if (compose) { send("composeaction", { name: project, value: { action } }); return render(); }
   const members = ui.containers.filter((c) => c.Labels?.["com.docker.compose.project"] === project);
@@ -5770,7 +5772,7 @@ function projectAction(project, action) {
 function groupActing(project, action, compose) {
   const was = Object.fromEntries(ui.containers.filter((c) => cmpOf(c) === project).map((c) => [c.Id, c.State + c.Status]));
   clearTimeout(ui.gacting.get(project)?.t);
-  ui.gacting.set(project, { action, was, t: setTimeout(() => { if (ui.gacting.delete(project)) render(); }, compose ? 300000 : 20000) });
+  ui.gacting.set(project, { action, compose, was, t: setTimeout(() => { if (ui.gacting.delete(project)) render(); }, compose ? 300000 : 20000) });
 }
 function groupActed(project) {
   for (const [p, a] of ui.gacting) {
@@ -5779,7 +5781,10 @@ function groupActed(project) {
     const done = project != null || (a.action === "remove" ? !ms.length : a.action === "stop" ? !ms.some(up)
       : a.action === "start" ? ms.length && ms.every(up) && !cmpUnmade(cmpProject(p)).length
       : Object.entries(a.was).filter(([, w]) => /^(running|paused)/.test(w)).every(([id, w]) => { const c = ms.find((x) => x.Id === id); return !c || c.State + c.Status !== w; }));
-    if (done) { clearTimeout(a.t); ui.gacting.delete(p); }
+    if (done) {
+      clearTimeout(a.t); ui.gacting.delete(p);
+      if (project == null && !a.compose && a.action === "remove" && ui.view === "compose") { cmp.asked = 0; toast("ok", tr("Removed {name}", { name: p })); }
+    }
   }
 }
 
@@ -5831,7 +5836,7 @@ function cmpCounts(p) {
   return { all: cs.length, run: cs.filter((c) => c.State === "running").length };
 }
 // The services the page lists (Services tab): those with a container and those without; — when Kiri couldn't read the file.
-const cmpSvcCount = (p) => new Set([...ui.containers.filter((c) => cmpOf(c) === p.name).map((c) => c.Labels?.["com.docker.compose.service"]), ...cmpUnmade(p).map((s) => s.name)]).size || (p.error ? "—" : 0);
+const cmpSvcCount = (p) => new Set([...ui.containers.filter((c) => cmpOf(c) === p.name).map((c) => c.Labels?.["com.docker.compose.service"]).filter(Boolean), ...cmpUnmade(p).map((s) => s.name)]).size || (p.error ? "—" : 0);
 function cmpPill(p) {
   const pill = (k, full) => `<span class="pill ${k}" title="${esc(full)}">${esc(full)}</span>`;
   if (cmp.applying?.name === p.name) return pill("busy", tr("Applying…"));
@@ -5898,7 +5903,7 @@ function cmpOpen(name, focus = null) {
 // with no container, services with no container, a project's notices, by name, and its file.
 const cmpOf = (c) => c.Labels?.["com.docker.compose.project"];
 // A project's services with no container yet. By name, Compose can't list them.
-const cmpUnmade = (p) => (p?.byname ? [] : (p?.services || []).filter((s) => !ui.containers.some((c) => cmpOf(c) === p.name && c.Labels?.["com.docker.compose.service"] === s.name)));
+const cmpUnmade = (p) => (p?.byname ? [] : (p?.services || []).filter((s) => s.name && !ui.containers.some((c) => cmpOf(c) === p.name && c.Labels?.["com.docker.compose.service"] === s.name)));
 // A service with no container: a container's row, its tile the service's, its state Not created, its Start Apply's.
 // `member`: under its project in the list (its tree line; the row opens the project's Services tab); on that tab, none.
 function cmpSvcRow(p, s, member) {
@@ -5921,8 +5926,8 @@ function cmpSvcRow(p, s, member) {
 const CMP_INFILE = new Set(["reqUnset", "rejectReal", "yamlLine", "yamlIn", "yamlInc", "hiddenCheck", "nameSecret", "nameFolder"]);
 function cmpNotes(p) {
   const vars = (e) => e.errkey === "yamlIn" || e.errkey === "yamlInc" ? [] : [...new Set(Object.values(e.errargs || {}).flat().join(" ").match(/\$\{?[A-Za-z_]\w*|^[A-Za-z_]\w*$/g) || [])].map((v) => v.replace(/^\$\{?/, ""));
-  const out = [], add = (text, e = {}) => text && out.push({ text, info: e.errkey === "byName", file: CMP_INFILE.has(e.errkey), line: e.errkey === "yamlLine" ? +e.errargs?.n || 0 : 0, vars: vars(e) });
-  if (p.error) add(p.error === CMP_NO_FILE ? cmpNoFile(p.error) : p.error, p);
+  const out = [], add = (text, e = {}) => text && out.push({ text, info: e.errkey === "byName" || e.errkey === "noComposeFile" || e.error === CMP_NO_COMPOSE_FILE, file: CMP_INFILE.has(e.errkey), line: e.errkey === "yamlLine" ? +e.errargs?.n || 0 : 0, vars: vars(e) });
+  if (p.error) add(p.error === CMP_NO_FILE || p.error === CMP_NO_COMPOSE_FILE ? cmpNoFile(p.error) : p.error, p);
   if (p.warn && !p.error) add(cmpErr({ ...p.warn, error: p.warn.text }), p.warn);
   if (p.namewarn) add(cmpErr({ ...p.namewarn, error: p.namewarn.text }), p.namewarn);
   if (p.namefolder) add(cmpErr({ ...p.namefolder, error: p.namefolder.text }), p.namefolder);
@@ -5953,7 +5958,7 @@ function renderCompose() {
   const own = (name) => kept("compose").filter((c) => cmpOf(c) === name), drawn = new Set(items.map(cmpOf));
   const idle = projects.filter((p) => !drawn.has(p.name) && (unmade(p).length || (all && match(p.name) && !own(p.name).length))).map((p) => p.name);
   const rows = groupedRows(items, {
-    row: { view: "compose", remove: false, file: true },
+    row: (name) => ({ view: "compose", remove: false, file: cmpProject(name)?.error !== CMP_NO_COMPOSE_FILE }),
     // No container of a started project matches: its line still counts all of them; "not started" is for one with none.
     group: (name, ms) => { const p = cmpProject(name), cs = ms.length ? ms : own(name);
       return { view: "compose", gopen: true, idle: !cs.length && cmpUnmade(p).length ? cmpIdleStart() : "",
@@ -5969,7 +5974,10 @@ function renderCompose() {
 
 // The engine's words when a project's file is gone, or isn't one it will read: plain, and what still works.
 const CMP_NO_FILE = "Kiri can't find this project's compose file";
-const cmpNoFile = (e) => e === CMP_NO_FILE ? `${tr("Kiri can't find this project's compose file.")} ${tr("Its logs, Start, Stop and Remove still work.")}` : tr("The compose file isn't on this computer: {error}", { error: esc(e) });
+const CMP_NO_COMPOSE_FILE = "Made without a compose file";
+const cmpNoFile = (e) => e === CMP_NO_FILE ? `${tr("Kiri can't find this project's compose file.")} ${tr("Its logs, Start, Stop and Remove still work.")}`
+  : e === CMP_NO_COMPOSE_FILE ? `${tr("Made without a compose file.")} ${tr("Logs, Start, Stop and Remove work.")}`
+  : tr("The compose file isn't on this computer: {error}", { error: esc(e) });
 const CMP_TABS = [["structure", "Structure"], ["services", "Services"], ["file", "Compose file"], ["logs", "Logs"]];
 /* i18n */ void [tr("Structure"), tr("Services"), tr("Compose file"), tr("Logs")];
 const cmpDirty = () => cmp.file && cmp.draft != null && cmp.draft !== cmp.file.text;
@@ -6003,7 +6011,8 @@ function renderComposePage() {
   // A file read since that found it: the list's "can't find" is stale.
   // By name, the file's tab says it where the plan would be: not twice.
   const pw = cmpWarns(p).filter((w) => !(p.byname && cmp.tab === "file" && w === CMP_ERR.byName()));
-  const warn = p.error && !(p.error === CMP_NO_FILE && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? `<p class="warn">${p.error === CMP_NO_FILE ? cmpNoFile(p.error) : tr("Kiri can't read the compose file: {error}", { error: esc(p.error) })}</p>${pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}` : pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("");
+  const noFileErr = p.error === CMP_NO_FILE || p.error === CMP_NO_COMPOSE_FILE;
+  const warn = p.error && !(noFileErr && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? `<p class="${p.error === CMP_NO_COMPOSE_FILE ? "muted cmp-asedited" : "warn"}">${noFileErr ? cmpNoFile(p.error) : tr("Kiri can't read the compose file: {error}", { error: esc(p.error) })}</p>${pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}` : pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("");
   // The file's tab keeps its editor while the lists refresh: only the head, actions and warning change.
   if (cmp.key === key && $("cmp-tab")) {
     morph($("cmp-head"), head); morph($("cmp-tabs"), `${tabs}<span class="spacer"></span><span class="dacts" id="cmp-acts">${cmpActs()}</span>`); setHTML($("cmp-warn"), warn);
@@ -6020,7 +6029,7 @@ function renderComposePage() {
 }
 function cmpTab(p) {
   const el = $("cmp-tab");
-  if (cmp.tab === "structure" && p.byname && !p.services.length) morph(el, `<div class="empty"><p>${tr("No services")}</p></div>`);
+  if (cmp.tab === "structure" && (p.byname || p.error === CMP_NO_COMPOSE_FILE) && !p.services.length) morph(el, `<div class="empty"><p>${tr("No services")}</p></div>`);
   else if (cmp.tab === "structure") {
     const draft = (cmpDirty() || p.fresh) && cmp.plan?.services;
     const svcs = draft ? cmp.plan.services.map((s) => ({ ...s, tech: p.services.find((x) => x.name === s.name)?.tech })) : p.services;
@@ -6036,7 +6045,7 @@ function cmpTab(p) {
   } else if (cmp.tab === "services") {
     // The project's rows as the list draws them, without the project's own row: its containers, then its services with none.
     const f = cmp.sfilter, cs = sortBy(ui.containers.filter((c) => cmpOf(c) === p.name && (f === "all" || ctrState(c) === f)), "cmpsvcs", CONTAINER_SORT);
-    const rows = [...cs.map((c) => containerRow(c, false, { view: "compose", remove: false, file: true })), ...(f === "all" ? cmpUnmade(p).map((s) => cmpSvcRow(p, s, false)) : [])];
+    const rows = [...cs.map((c) => containerRow(c, false, { view: "compose", remove: false, file: p.error !== CMP_NO_COMPOSE_FILE })), ...(f === "all" ? cmpUnmade(p).map((s) => cmpSvcRow(p, s, false)) : [])];
     const svcHtml = rows.length ? `<table data-view="cmpsvcs"><thead><tr>${heads(CTR_COLS(), "cmpsvcs")}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty"><p>${tr("No services")}</p></div>`;
     if (svcHtml === el._svcHtml && el.firstElementChild) return;
     morph(el, svcHtml);
@@ -6204,7 +6213,7 @@ function cmpHl(text, saved, bad) {
 }
 function cmpFileTab(p, el) {
   if (!cmp.file) return setHTML(el, `<p>${cmpSpin()}</p>`);
-  if (cmp.file.error) return setHTML(el, `<p class="warn">${cmpNoFile(cmp.file.error)}</p>`);
+  if (cmp.file.error) return setHTML(el, `<p class="${cmp.file.error === CMP_NO_COMPOSE_FILE ? "muted" : "warn"}">${cmpNoFile(cmp.file.error)}</p>`);
   if (cmp.draft == null) cmp.draft = cmp.file.text;
   el.innerHTML = `<div id="cmp-conflict"></div><div class="cmp-file"><div class="outline" id="cmp-outline"></div>
     <div class="cmp-edcol"><div class="edhead">${svgOf("logs")}<span class="path" title="${esc(cmp.file.path)}">${esc(cmp.file.path)}</span><span class="state" id="cmp-edstate"></span></div>
@@ -6329,6 +6338,7 @@ const CMP_ERR = {
   noCli: () => tr("Kiri can't find the docker CLI. Restart Kiri to set it up again."),
   noAction: () => tr("Kiri doesn't know that action"),
   noFile: () => tr("Kiri can't find this project's compose file."),
+  noComposeFile: () => tr("Made without a compose file."),
   badImage: (a) => tr("The image name from {name} isn't valid", a),
   byName: () => tr("Kiri can't check this file's variables, so it manages this project by name. Apply changes from a terminal."),
   namesShown: () => tr("Names Docker shows may contain secret values."),
@@ -6345,10 +6355,12 @@ const CMP_ERR = {
 const cmpList = (xs) => { try { return new Intl.ListFormat(document.documentElement.lang || "en", { type: "conjunction" }).format(xs); } catch { return xs.join(", "); } };
 const cmpErr = (e) => (e?.errkey && Object.hasOwn(CMP_ERR, e.errkey)) ? CMP_ERR[e.errkey](e.errargs || {}) : (e?.error || "");
 function cmpEvent(e) {
-  // Said once, as the event comes in; "can't find this project's file" keeps its own words (cmpNoFile).
-  if (e.errkey && e.error !== CMP_NO_FILE) e.error = cmpErr(e);
-  for (const p of e.type === "composeprojects" ? e.projects || [] : []) if (p.errkey && p.error !== CMP_NO_FILE) p.error = cmpErr(p);
+  // Said once, as the event comes in; "can't find this project's file" and "made without a compose file" keep their own words (cmpNoFile).
+  const keepRaw = (x) => x === CMP_NO_FILE || x === CMP_NO_COMPOSE_FILE;
+  if (e.errkey && !keepRaw(e.error)) e.error = cmpErr(e);
+  for (const p of e.type === "composeprojects" ? e.projects || [] : []) if (p.errkey && !keepRaw(p.error)) p.error = cmpErr(p);
   if (e.type === "composeplan" && e.error?.text === CMP_NO_FILE) e.error.errkey = "noFile";
+  if (e.type === "composeplan" && e.error?.text === CMP_NO_COMPOSE_FILE) e.error.errkey = "noComposeFile";
   if (e.type === "composeplan" && e.error?.errkey) e.error.text = cmpErr({ ...e.error, error: e.error.text });
   // The same list again (each refresh sends it): nothing to draw.
   let same = false;
@@ -6388,7 +6400,7 @@ function cmpEvent(e) {
   if (e.type === "composeaction" && ui.gacting.has(e.name)) { groupActed(e.name); render(); }
   if (e.type === "composeaction" && e.error) toast("error", tr("Couldn't change {name}: {error}", { name: e.name, error: e.error }));
   else if (e.type === "composeaction" && e.removed) toast("ok", tr("Removed {name}", { name: e.name }));
-  else if (e.type === "composerestored" && e.name === cmp.open) { if (e.error) toast("error", e.error === CMP_NO_FILE ? CMP_ERR.noFile() : e.error); else { cmp.unapplied = null; cmp.file = null; cmp.key = ""; cmp.plan = null; } }
+  else if (e.type === "composerestored" && e.name === cmp.open) { if (e.error) toast("error", e.error === CMP_NO_FILE ? CMP_ERR.noFile() : e.error === CMP_NO_COMPOSE_FILE ? CMP_ERR.noComposeFile() : e.error); else { cmp.unapplied = null; cmp.file = null; cmp.key = ""; cmp.plan = null; } }
   else if (e.type === "composeplan" && e.name === cmp.open && e.seq === cmp.seq) {
     // The saved file runs as it says (put right by hand): no failed Apply is left to tell.
     if (e.runs && cmp.unapplied?.name === e.name) { cmp.unapplied = null; if (cmp.file) cmp.file.restore = false; }
@@ -6535,7 +6547,7 @@ function openMenu(button, id, project) {
   if (c.State === "running") items.push([tr("Pause"), `data-c="pause" data-id="${esc(id)}"`]);
   if (c.State === "paused") items.push([tr("Resume"), `data-c="unpause" data-id="${esc(id)}"`]);
   // A row drawn without Remove (Compose) has none here either; one of a project's can show its service in the file.
-  if (button.dataset.mfile != null) items.push([tr("Show in compose file"), `data-mfile="${esc(button.dataset.mfile)}" data-svc="${esc(button.dataset.svc || "")}"`]);
+  if (button.dataset.mfile != null && cmpProject(button.dataset.mfile)?.error !== CMP_NO_COMPOSE_FILE) items.push([tr("Show in compose file"), `data-mfile="${esc(button.dataset.mfile)}" data-svc="${esc(button.dataset.svc || "")}"`]);
   // kiri-k8s goes with Kubernetes, in Settings, not from here.
   if (!isKiriK8s(c) && button.dataset.noremove == null) items.push([tr("Remove"), `data-c="remove" data-id="${esc(id)}"`, "danger"]);
   showMenu(button, items);

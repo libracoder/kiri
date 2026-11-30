@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "このファイルの名前は {vars} を使っています。Kiri は名前にシークレットを入れないよう、フォルダー名 {name} を使います。",
   "Kiri doesn't know that action": "Kiri はその操作を知りません",
   "Kiri can't find this project's compose file.": "Kiri はこのプロジェクトの compose ファイルを見つけられません。",
+  "Made without a compose file.": "compose ファイルなしで作成されました。",
+  "Logs, Start, Stop and Remove work.": "ログ、起動、停止、削除は使えます。",
   "ports": "ポート",
   "Newest container created {time}": "最新のコンテナーの作成: {time}",
   "Compose file": "Compose ファイル",

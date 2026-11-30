@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Numele acestui fișier folosește {vars}. Kiri folosește numele dosarului, {name}, ca să nu pună niciodată un secret într-un nume.",
   "Kiri doesn't know that action": "Kiri nu cunoaște această acțiune",
   "Kiri can't find this project's compose file.": "Kiri nu găsește fișierul compose al acestui proiect.",
+  "Made without a compose file.": "Creat fără fișier compose.",
+  "Logs, Start, Stop and Remove work.": "Jurnalele, Pornește, Oprește și Elimină funcționează.",
   "ports": "porturi",
   "Newest container created {time}": "Cel mai nou container a fost creat {time}",
   "Compose file": "Fișier Compose",

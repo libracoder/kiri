@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Navnet på denne filen bruker {vars}. Kiri bruker mappens navn, {name}, så den aldri legger en hemmelighet i et navn.",
   "Kiri doesn't know that action": "Kiri kjenner ikke den handlingen",
   "Kiri can't find this project's compose file.": "Kiri finner ikke compose-filen til dette prosjektet.",
+  "Made without a compose file.": "Laget uten compose-fil.",
+  "Logs, Start, Stop and Remove work.": "Logger, Start, Stopp og Fjern virker.",
   "ports": "porter",
   "Newest container created {time}": "Nyeste container opprettet {time}",
   "Compose file": "Compose-fil",

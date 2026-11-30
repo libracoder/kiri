@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "此檔案的名稱使用了 {vars}。Kiri 使用資料夾的名稱 {name}，因此絕不會把機密放進名稱裡。",
   "Kiri doesn't know that action": "Kiri 不認得該操作",
   "Kiri can't find this project's compose file.": "Kiri 找不到此專案的 compose 檔案。",
+  "Made without a compose file.": "未使用 compose 檔案建立。",
+  "Logs, Start, Stop and Remove work.": "記錄、啟動、停止和移除皆可使用。",
   "ports": "連接埠",
   "Newest container created {time}": "最新容器建立於 {time}",
   "Compose file": "Compose 檔案",

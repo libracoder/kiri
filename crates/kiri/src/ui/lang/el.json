@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Το όνομα αυτού του αρχείου χρησιμοποιεί το {vars}. Το Kiri χρησιμοποιεί το όνομα του φακέλου, {name}, ώστε να μη βάζει ποτέ μυστικό σε όνομα.",
   "Kiri doesn't know that action": "Το Kiri δεν γνωρίζει αυτήν την ενέργεια",
   "Kiri can't find this project's compose file.": "Το Kiri δεν βρίσκει το αρχείο compose αυτού του έργου.",
+  "Made without a compose file.": "Δημιουργήθηκε χωρίς αρχείο compose.",
+  "Logs, Start, Stop and Remove work.": "Τα αρχεία καταγραφής, η Εκκίνηση, η Διακοπή και η Αφαίρεση λειτουργούν.",
   "ports": "θύρες",
   "Newest container created {time}": "Το νεότερο κοντέινερ δημιουργήθηκε {time}",
   "Compose file": "Αρχείο Compose",

@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Бұл файлдың аты {vars} қолданады. Kiri атқа ешқашан құпия салмау үшін қалтаның атын, {name}, қолданады.",
   "Kiri doesn't know that action": "Kiri бұл әрекетті білмейді",
   "Kiri can't find this project's compose file.": "Kiri осы жобаның compose файлын таба алмайды.",
+  "Made without a compose file.": "Compose файлынсыз жасалған.",
+  "Logs, Start, Stop and Remove work.": "Журналдар, Іске қосу, Тоқтату және Жою жұмыс істейді.",
   "ports": "порттар",
   "Newest container created {time}": "Ең жаңа контейнер жасалды: {time}",
   "Compose file": "Compose файлы",

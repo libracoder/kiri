@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "ناوی ئەم فایلە {vars} بەکاردێنێت. Kiri ناوی بوخچەکە، {name}، بەکاردێنێت، بۆ ئەوەی هەرگیز نهێنییەک نەخاتە ناو ناوێکەوە.",
   "Kiri doesn't know that action": "Kiri ئەو کردارە ناناسێت",
   "Kiri can't find this project's compose file.": "Kiri ناتوانێت فایلی compose ی ئەم پرۆژەیە بدۆزێتەوە.",
+  "Made without a compose file.": "بێ فایلی compose دروست کراوە.",
+  "Logs, Start, Stop and Remove work.": "لۆگەکان، دەستپێکردن، ڕاگرتن و لابردن کار دەکەن.",
   "ports": "پۆرتەکان",
   "Newest container created {time}": "نوێترین کۆنتەینەر دروستکرا {time}",
   "Compose file": "فایلی Compose",

@@ -114,6 +114,9 @@ fn find(name: &str, store: Store) -> io::Result<Project> {
 
 /// What the window says when a project's file isn't one Kiri will read or write.
 pub const NO_FILE: &str = "Kiri can't find this project's compose file";
+/// What the window says when a project's containers carry neither compose-file
+/// nor working-directory labels (created outside Compose).
+pub const NO_COMPOSE_FILE: &str = "Made without a compose file";
 
 /// A path as a person and the docker CLI write it: Windows' canonical form
 /// `\\?\C:\x` is `C:\x`, and `\\?\UNC\server\share\x` is
@@ -666,10 +669,11 @@ fn regular_or_none(f: &Path) -> bool {
 }
 
 /// The project with its files checked ([`valid_file`]) and named as they
-/// really are, and a directory that is absolute; else [`NO_FILE`].
+/// really are, and a directory that is absolute; else [`NO_COMPOSE_FILE`]
+/// (neither compose-file nor working-directory labels) or [`NO_FILE`].
 fn checked_files(mut p: Project, store: Store) -> Result<Project, String> {
     if p.files.is_empty() {
-        return Err(NO_FILE.into());
+        return Err(if p.dir.is_empty() { NO_COMPOSE_FILE } else { NO_FILE }.into());
     }
     // A network path only when the person opened that file themselves.
     let picked = opened(store);
@@ -2024,6 +2028,7 @@ pub fn error_key(e: &str) -> Option<(&'static str, Value)> {
         ("pick a .yaml or .yml compose file", "notCompose"),
         (NOT_COMPOSE, "notComposeFile"),
         (NO_FILE, "noFile"),
+        (NO_COMPOSE_FILE, "noComposeFile"),
         ("Kiri has no state folder", "noState"),
         ("The file changed outside Kiri since Apply saved it", "changedSinceApply"),
         ("The file changed outside Kiri", "changed"),
@@ -3740,7 +3745,8 @@ fn project_row(cli: Cli, store: Store, p: Project, containers: &Value, image_ids
     let names: Vec<String> = match &model {
         Ok(m) => start_order(m),
         Err(_) => {
-            let mut n: Vec<String> = p.members.iter().map(|m| m.service.clone()).collect();
+            let mut n: Vec<String> = p.members.iter().filter(|m| !m.service.is_empty()).map(|m| m.service.clone()).collect();
+            n.sort();
             n.dedup();
             n
         }
@@ -3774,7 +3780,7 @@ fn project_row(cli: Cli, store: Store, p: Project, containers: &Value, image_ids
 /// for a project whose file is gone. Nothing of the file is read but the
 /// variables of its own `name:` (from its text).
 fn by_name_row(p: Project, text: &str, containers: &Value, image_ids: &HashMap<String, String>, slugs: &mut Vec<String>) -> Value {
-    let mut names: Vec<String> = p.members.iter().map(|m| m.service.clone()).collect();
+    let mut names: Vec<String> = p.members.iter().filter(|m| !m.service.is_empty()).map(|m| m.service.clone()).collect();
     names.sort();
     names.dedup();
     let services: Vec<Value> = names
@@ -4562,20 +4568,36 @@ fn watch_with(mut list: impl FnMut() -> Option<Value>, project: &str, touched: &
     }
 }
 
+/// True when a project's containers carry neither compose-file nor
+/// working-directory labels (created outside Compose).
+pub fn is_no_compose_file(p: &Project) -> bool {
+    p.files.is_empty() && p.dir.is_empty()
+}
+
 /// `{type: "composelogs", name, lines}`: the project's last lines, each
 /// service's interleaved by time, as `docker compose logs` gives them.
+/// A project made without a compose file reads its member containers' logs
+/// directly and labels each line with the container's name.
 pub fn logs_event(cli: Cli, store: Store, name: &str) -> String {
     let r = find(name, store).map_err(|e| Fault::Own(e.to_string())).and_then(|p| {
-        // The file gone: the project's name alone, as `docker compose -p` reads it from its containers.
-        let p = checked(p.clone(), store).unwrap_or(Project { dir: String::new(), files: Vec::new(), env_files: Vec::new(), ..p });
+        let no_file = is_no_compose_file(&p);
         let hider = hider_of(cli, store, name);
-        // By the project's name, from its containers: the file is never
-        // read, so one Kiri can only check with its secrets hidden still
-        // gives its logs.
-        let out = logs_out(cli, &p.name).map_err(|e| Fault::Said(hider.hide(&e)))?;
-        let mut lines = log_lines(&String::from_utf8_lossy(&out));
-        engine_lines(&mut lines, &hider);
-        label_by_service(&mut lines, &p);
+        let lines = if no_file {
+            let mut lines = member_logs(&p).map_err(|e| Fault::Said(hider.hide(&e)))?;
+            engine_lines(&mut lines, &hider);
+            lines
+        } else {
+            // The file gone: the project's name alone, as `docker compose -p` reads it from its containers.
+            let p = checked(p.clone(), store).unwrap_or(Project { dir: String::new(), files: Vec::new(), env_files: Vec::new(), ..p });
+            // By the project's name, from its containers: the file is never
+            // read, so one Kiri can only check with its secrets hidden still
+            // gives its logs.
+            let out = logs_out(cli, &p.name).map_err(|e| Fault::Said(hider.hide(&e)))?;
+            let mut lines = log_lines(&String::from_utf8_lossy(&out));
+            engine_lines(&mut lines, &hider);
+            label_by_service(&mut lines, &p);
+            lines
+        };
         Ok(lines)
     });
     let ev = match r {
@@ -4588,6 +4610,68 @@ pub fn logs_event(cli: Cli, store: Store, name: &str) -> String {
     }
     .to_string();
     untoken_event(&ev)
+}
+
+/// Decodes a `/containers/{id}/logs` body: raw when `tty`, else strips
+/// Docker's 8-byte multiplexed stream frames (`[stream, 0, 0, 0, len BE]`).
+fn demux_logs(body: &[u8], tty: bool) -> String {
+    if tty {
+        return String::from_utf8_lossy(body).into_owned();
+    }
+    let mut text = Vec::with_capacity(body.len());
+    let mut rest = body;
+    while rest.len() >= 8 {
+        let len = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]) as usize;
+        let end = (8 + len).min(rest.len());
+        text.extend_from_slice(&rest[8..end]);
+        rest = &rest[end..];
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+/// Splits an RFC 3339 timestamp prefix from a log line, if present.
+fn split_timestamp(l: &str) -> (&str, &str) {
+    match l.split_once(' ') {
+        Some((t, x)) if t.len() >= 19 && t.as_bytes().get(4) == Some(&b'-') && t.contains('T') => (t, x),
+        _ => ("", l),
+    }
+}
+
+/// Container logs for a project made without a compose file: each member's
+/// lines parsed and labelled by its container name, interleaved in time order.
+pub fn member_log_lines(entries: &[(&str, &[u8], bool)]) -> Vec<Value> {
+    let mut v: Vec<Value> = Vec::new();
+    for &(label, body, tty) in entries {
+        for raw in demux_logs(body, tty).lines() {
+            let (t, text) = split_timestamp(raw);
+            if text.trim().is_empty() {
+                continue;
+            }
+            v.push(json!({"svc": label, "t": t, "text": text}));
+        }
+    }
+    v.sort_by(|a, b| a["t"].as_str().unwrap_or_default().cmp(b["t"].as_str().unwrap_or_default()));
+    v
+}
+
+/// Reads each member container's last 200 log lines via the container API.
+fn member_logs(p: &Project) -> Result<Vec<Value>, String> {
+    let mut collected: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    for m in &p.members {
+        let id = super::needs::esc(&m.id);
+        let tty = client::get_background(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
+        let r = client::request("GET", &format!("/containers/{id}/logs?stdout=1&stderr=1&timestamps=1&tail=200"), None).map_err(|e| e.to_string())?;
+        if r.status == 404 {
+            continue;
+        }
+        if !r.ok() {
+            return Err(r.error());
+        }
+        let label = if !m.name.is_empty() { m.name.clone() } else { m.id.clone() };
+        collected.push((label, r.body, tty));
+    }
+    let refs: Vec<(&str, &[u8], bool)> = collected.iter().map(|(l, b, t)| (l.as_str(), b.as_slice(), *t)).collect();
+    Ok(member_log_lines(&refs))
 }
 
 /// What `docker compose logs` ([`logs_args`]) says, run in a folder of its own ([`EmptyDir`]).
@@ -4631,12 +4715,17 @@ pub fn engine_lines(lines: &mut [Value], hider: &Hider) {
 
 /// `docker compose logs` labels a line by its container (`web-1`, or a
 /// `container_name:` as it is): each is labelled by its service instead.
+/// A member without a service label keeps its container name.
 pub fn label_by_service(lines: &mut [Value], p: &Project) {
     for l in lines {
         let c = l["svc"].as_str().unwrap_or_default().to_owned();
         let short = |m: &Member| m.name.strip_prefix(&p.name).and_then(|r| r.strip_prefix(['-', '_'])).map(str::to_owned);
         if let Some(m) = p.members.iter().find(|m| m.name == c || short(m).as_deref() == Some(c.as_str())) {
-            l["svc"] = m.service.clone().into();
+            if !m.service.is_empty() {
+                l["svc"] = m.service.clone().into();
+            } else if c.is_empty() && !m.name.is_empty() {
+                l["svc"] = m.name.clone().into();
+            }
         }
     }
 }
@@ -4749,10 +4838,7 @@ impl Drop for EmptyDir {
 /// `web-1  | 2026-11-16T13:02:01.5Z listening` → {svc, t, text}.
 fn log_line(l: &str) -> Value {
     let (svc, rest) = l.split_once(" | ").or_else(|| l.split_once("| ")).map_or(("", l), |(a, b)| (a.trim(), b));
-    let (t, text) = match rest.split_once(' ') {
-        Some((t, x)) if t.len() >= 19 && t.as_bytes().get(4) == Some(&b'-') && t.contains('T') => (t, x),
-        _ => ("", rest),
-    };
+    let (t, text) = split_timestamp(rest);
     json!({"svc": svc, "t": t, "text": text})
 }
 
@@ -9255,5 +9341,129 @@ mod tests {
         assert_eq!(by("shop").files, [r"C:\Users\simone\shop\compose.yaml"]);
         assert_eq!(by("svc").dir, r"\\wsl.localhost\Ubuntu\home\simone\svc");
         assert_eq!(by("svc").files, [r"\\wsl.localhost\Ubuntu\home\simone\svc\compose.yaml"]);
+    }
+
+    #[test]
+    fn label_only_project_without_file_or_workdir_is_marked_made_without_compose_file() {
+        let no_cli: Cli = || Err(io::Error::other("no docker CLI found"));
+        // Label-only project (neither config_files nor working_dir): made outside Compose.
+        let ctrs = json!([{
+            "Id": "lo1", "Names": ["/label-only"], "Image": "alpine", "State": "running", "Status": "Up", "Created": 10,
+            "Labels": {PROJECT: "demo"}
+        }]);
+        let p = projects(&ctrs).into_iter().next().unwrap();
+        assert!(is_no_compose_file(&p));
+        assert_eq!(checked_files(p.clone(), tstore).unwrap_err(), "Made without a compose file");
+        assert_eq!(error_key("Made without a compose file"), Some(("noComposeFile", json!({}))));
+        let r = project_row(no_cli, tstore, p, &ctrs, &HashMap::new(), &mut Vec::new());
+        assert_eq!(r["readable"], false);
+        assert_eq!(r["error"], "Made without a compose file");
+        assert_eq!(r["errkey"], "noComposeFile");
+
+        // Project with working_dir (even without config_files) keeps NO_FILE.
+        let with_dir = Project { name: "hasdir".into(), dir: "/nonexistent/dir".into(), ..Project::default() };
+        assert!(!is_no_compose_file(&with_dir));
+        assert_eq!(checked_files(with_dir, tstore).unwrap_err(), NO_FILE);
+
+        // Project with missing config_files keeps NO_FILE.
+        let missing_file = Project {
+            name: "gone".into(),
+            dir: "/nonexistent/dir".into(),
+            files: vec!["/nonexistent/dir/compose.yaml".into()],
+            ..Project::default()
+        };
+        assert!(!is_no_compose_file(&missing_file));
+        assert_eq!(checked_files(missing_file, tstore).unwrap_err(), NO_FILE);
+    }
+
+    #[test]
+    fn label_only_containers_without_service_label_produce_no_phantom_service() {
+        let no_cli: Cli = || Err(io::Error::other("no docker CLI found"));
+        let ctrs = json!([
+            {
+                "Id": "c1", "Names": ["/supabase_kong_my-project"], "Image": "library/kong:2.8.1", "State": "running", "Status": "Up", "Created": 10,
+                "Labels": {PROJECT: "my-project", "com.supabase.cli.project": "my-project", "com.supabase.cli.workdir": "/tmp/my-project"}
+            },
+            {
+                "Id": "c2", "Names": ["/supabase_auth_my-project"], "Image": "public.ecr.aws/supabase/gotrue:v2", "State": "running", "Status": "Up", "Created": 11,
+                "Labels": {PROJECT: "my-project", "com.supabase.cli.project": "my-project", "com.supabase.cli.workdir": "/tmp/my-project"}
+            },
+            {
+                "Id": "c3", "Names": ["/supabase_db_my-project"], "Image": "supabase/postgres:15", "State": "running", "Status": "Up", "Created": 12,
+                "Labels": {PROJECT: "my-project", "com.supabase.cli.project": "my-project", "com.supabase.cli.workdir": "/tmp/my-project"}
+            }
+        ]);
+        let p = projects(&ctrs).into_iter().next().unwrap();
+        let r = project_row(no_cli, tstore, p.clone(), &ctrs, &HashMap::new(), &mut Vec::new());
+        assert_eq!(r["services"], json!([]), "no phantom empty-name service from gotrue: {r}");
+        assert_eq!(r["containers"].as_array().map(Vec::len), Some(3));
+
+        // by_name_row also skips members without a service label.
+        let bn = by_name_row(p, "", &ctrs, &HashMap::new(), &mut Vec::new());
+        assert_eq!(bn["services"], json!([]), "by_name_row skips empty service: {bn}");
+
+        // A missing-file Compose project whose containers DO carry service labels still lists them.
+        let composed = json!([
+            {
+                "Id": "d1", "Names": ["/shop-db-1"], "Image": "postgres:16", "State": "running", "Status": "Up", "Created": 10,
+                "Labels": {PROJECT: "shop", SERVICE: "db", WORKDIR: "/missing/shop", FILES: "/missing/shop/compose.yaml"}
+            },
+            {
+                "Id": "d2", "Names": ["/shop-extra"], "Image": "alpine", "State": "running", "Status": "Up", "Created": 11,
+                "Labels": {PROJECT: "shop"}
+            }
+        ]);
+        let sp = projects(&composed).into_iter().next().unwrap();
+        let sr = project_row(no_cli, tstore, sp, &composed, &HashMap::new(), &mut Vec::new());
+        let svc_names: Vec<&str> = sr["services"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+        assert_eq!(svc_names, ["db"]);
+    }
+
+    #[test]
+    fn label_by_service_keeps_container_name_when_service_label_missing() {
+        let p = Project {
+            name: "demo".into(),
+            members: vec![
+                Member { service: String::new(), id: "c1".into(), name: "demo_a".into(), ..Member::default() },
+                Member { service: "web".into(), id: "c2".into(), name: "demo-web-1".into(), ..Member::default() },
+            ],
+            ..Project::default()
+        };
+        let mut lines = vec![
+            json!({"svc": "demo_a", "t": "2026-11-30T04:00:01Z", "text": "hello"}),
+            json!({"svc": "web-1", "t": "2026-11-30T04:00:02Z", "text": "listening"}),
+        ];
+        label_by_service(&mut lines, &p);
+        assert_eq!(lines[0]["svc"], "demo_a", "empty service label must not blank svc");
+        assert_eq!(lines[1]["svc"], "web", "named service label still replaces container name");
+    }
+
+    #[test]
+    fn member_log_lines_demuxes_and_interleaves_with_container_names() {
+        let frame = |stream: u8, s: &str| {
+            let mut f = vec![stream, 0, 0, 0];
+            f.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            f.extend_from_slice(s.as_bytes());
+            f
+        };
+        let mut framed = frame(1, "2026-11-30T04:00:02.000Z alpha ready\n");
+        framed.extend(frame(2, "2026-11-30T04:00:04.000Z \n"));
+        framed.extend(frame(2, "2026-11-30T04:00:05.000Z alpha stderr\n"));
+        let tty = b"2026-11-30T04:00:01.000Z beta boot\r\n2026-11-30T04:00:03.000Z beta ready\r\n";
+
+        let lines = member_log_lines(&[("demo_a", &framed, false), ("demo_b", tty, true)]);
+        let got: Vec<(&str, &str, &str)> = lines
+            .iter()
+            .map(|l| (l["svc"].as_str().unwrap(), l["t"].as_str().unwrap(), l["text"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("demo_b", "2026-11-30T04:00:01.000Z", "beta boot"),
+                ("demo_a", "2026-11-30T04:00:02.000Z", "alpha ready"),
+                ("demo_b", "2026-11-30T04:00:03.000Z", "beta ready"),
+                ("demo_a", "2026-11-30T04:00:05.000Z", "alpha stderr"),
+            ]
+        );
     }
 }

@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Tên của tệp này dùng {vars}. Kiri dùng tên thư mục, {name}, để không bao giờ đặt bí mật vào một cái tên.",
   "Kiri doesn't know that action": "Kiri không biết thao tác đó",
   "Kiri can't find this project's compose file.": "Kiri không tìm thấy tệp compose của dự án này.",
+  "Made without a compose file.": "Tạo không có tệp compose.",
+  "Logs, Start, Stop and Remove work.": "Nhật ký, Khởi động, Dừng và Xóa đều dùng được.",
   "ports": "cổng",
   "Newest container created {time}": "Vùng chứa mới nhất được tạo {time}",
   "Compose file": "Tệp Compose",

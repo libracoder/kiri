@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Emri i këtij skedari përdor {vars}. Kiri përdor emrin e dosjes, {name}, që të mos vërë kurrë një sekret në një emër.",
   "Kiri doesn't know that action": "Kiri nuk e njeh këtë veprim",
   "Kiri can't find this project's compose file.": "Kiri nuk e gjen skedarin compose të këtij projekti.",
+  "Made without a compose file.": "Krijuar pa skedar compose.",
+  "Logs, Start, Stop and Remove work.": "Regjistrat, Nis, Ndalo dhe Hiq funksionojnë.",
   "ports": "portat",
   "Newest container created {time}": "Kontejneri më i ri u krijua {time}",
   "Compose file": "Skedari Compose",

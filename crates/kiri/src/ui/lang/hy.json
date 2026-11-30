@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Այս ֆայլի անունն օգտագործում է՝ {vars}։ Kiri-ն օգտագործում է թղթապանակի անունը ({name}), որպեսզի գաղտնիքը երբեք անվան մեջ չհայտնվի։",
   "Kiri doesn't know that action": "Kiri-ին անծանոթ գործողություն է",
   "Kiri can't find this project's compose file.": "Kiri-ն չի գտնում այս նախագծի Compose ֆայլը։",
+  "Made without a compose file.": "Ստեղծվել է առանց Compose ֆայլի։",
+  "Logs, Start, Stop and Remove work.": "Մատյանները, «Գործարկել», «Կանգնեցնել» և «Հեռացնել» գործողությունները աշխատում են։",
   "ports": "պորտեր",
   "Newest container created {time}": "Ամենանոր կոնտեյները ստեղծվել է՝ {time}",
   "Compose file": "Compose ֆայլ",

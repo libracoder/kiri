@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "ຊື່ຂອງໄຟລ໌ນີ້ໃຊ້ {vars}. Kiri ໃຊ້ຊື່ຂອງໂຟນເດີ, {name}, ເພື່ອບໍ່ໃສ່ຄວາມລັບໃນຊື່ເລີຍ.",
   "Kiri doesn't know that action": "Kiri ບໍ່ຮູ້ຈັກການກະທຳນັ້ນ",
   "Kiri can't find this project's compose file.": "Kiri ຊອກບໍ່ພົບໄຟລ໌ compose ຂອງໂປຣເຈັກນີ້.",
+  "Made without a compose file.": "ສ້າງໂດຍບໍ່ມີໄຟລ໌ compose.",
+  "Logs, Start, Stop and Remove work.": "ບັນທຶກ, ເລີ່ມ, ຢຸດ ແລະ ລຶບ ໃຊ້ໄດ້.",
   "ports": "ພອດ",
   "Newest container created {time}": "ຄອນເທນເນີໃໝ່ສຸດສ້າງເມື່ອ {time}",
   "Compose file": "ໄຟລ໌ Compose",

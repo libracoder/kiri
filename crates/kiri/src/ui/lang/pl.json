@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Nazwa tego pliku używa {vars}. Kiri używa nazwy folderu, {name}, aby nigdy nie umieścić sekretu w nazwie.",
   "Kiri doesn't know that action": "Kiri nie zna tej czynności",
   "Kiri can't find this project's compose file.": "Kiri nie może znaleźć pliku compose tego projektu.",
+  "Made without a compose file.": "Utworzono bez pliku compose.",
+  "Logs, Start, Stop and Remove work.": "Logi, Uruchom, Zatrzymaj i Usuń działają.",
   "ports": "porty",
   "Newest container created {time}": "Najnowszy kontener utworzono {time}",
   "Compose file": "Plik Compose",

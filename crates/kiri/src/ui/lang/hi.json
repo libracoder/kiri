@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "इस फ़ाइल का नाम {vars} का उपयोग करता है। Kiri फ़ोल्डर का नाम, {name}, उपयोग करता है, ताकि किसी नाम में कभी कोई रहस्य न जाए।",
   "Kiri doesn't know that action": "Kiri यह काम नहीं जानता",
   "Kiri can't find this project's compose file.": "Kiri को इस प्रोजेक्ट की compose फ़ाइल नहीं मिल रही।",
+  "Made without a compose file.": "compose फ़ाइल के बिना बनाया गया।",
+  "Logs, Start, Stop and Remove work.": "लॉग, शुरू करें, रोकें और हटाएँ काम करते हैं।",
   "ports": "पोर्ट",
   "Newest container created {time}": "सबसे नया कंटेनर {time} बनाया गया",
   "Compose file": "Compose फ़ाइल",

@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "இந்தக் கோப்பின் பெயர் {vars} ஐப் பயன்படுத்துகிறது. பெயரில் ஒருபோதும் ரகசியம் வராமல் இருக்க Kiri கோப்புறையின் பெயரான {name} ஐப் பயன்படுத்துகிறது.",
   "Kiri doesn't know that action": "Kiri-க்கு அந்தச் செயல் தெரியாது",
   "Kiri can't find this project's compose file.": "இந்த ப்ராஜெக்டின் compose கோப்பை Kiri-ஆல் கண்டுபிடிக்க முடியவில்லை.",
+  "Made without a compose file.": "compose கோப்பு இல்லாமல் உருவாக்கப்பட்டது.",
+  "Logs, Start, Stop and Remove work.": "லாக்குகள், தொடங்கு, நிறுத்து, அகற்று வேலை செய்யும்.",
   "ports": "போர்ட்கள்",
   "Newest container created {time}": "புதிய கொள்கலன் உருவாக்கப்பட்டது {time}",
   "Compose file": "Compose கோப்பு",

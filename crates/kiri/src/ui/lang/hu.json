@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "A fájl neve ezt használja: {vars}. A Kiri a mappa nevét, {name}, használja, így soha nem tesz titkot egy névbe.",
   "Kiri doesn't know that action": "A Kiri nem ismeri ezt a műveletet",
   "Kiri can't find this project's compose file.": "A Kiri nem találja a projekt compose fájlját.",
+  "Made without a compose file.": "Compose fájl nélkül készült.",
+  "Logs, Start, Stop and Remove work.": "A naplók, az Indítás, a Leállítás és az Eltávolítás működik.",
   "ports": "portok",
   "Newest container created {time}": "A legújabb konténer létrehozva: {time}",
   "Compose file": "Compose fájl",

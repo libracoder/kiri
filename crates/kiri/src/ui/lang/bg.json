@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Името на този файл използва {vars}. Kiri използва името на папката, {name}, за да не слага никога тайна в име.",
   "Kiri doesn't know that action": "Kiri не познава това действие",
   "Kiri can't find this project's compose file.": "Kiri не може да намери compose файла на този проект.",
+  "Made without a compose file.": "Създаден без compose файл.",
+  "Logs, Start, Stop and Remove work.": "Журналите, Стартиране, Спиране и Премахване работят.",
   "ports": "портове",
   "Newest container created {time}": "Най-новият контейнер е създаден {time}",
   "Compose file": "Compose файл",

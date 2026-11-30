@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "El nom d’aquest fitxer usa {vars}. Kiri usa el nom de la carpeta, {name}, perquè mai no posa un secret en un nom.",
   "Kiri doesn't know that action": "El Kiri no coneix aquesta acció",
   "Kiri can't find this project's compose file.": "Kiri no troba el fitxer compose d'aquest projecte.",
+  "Made without a compose file.": "Creat sense fitxer compose.",
+  "Logs, Start, Stop and Remove work.": "Els registres, Inicia, Atura i Elimina funcionen.",
   "ports": "ports",
   "Newest container created {time}": "El contenidor més recent es va crear {time}",
   "Compose file": "Fitxer Compose",

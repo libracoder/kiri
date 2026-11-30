@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "የዚህ ፋይል ስም {vars}ን ይጠቀማል። Kiri የአቃፊውን ስም {name}ን ይጠቀማል፤ ስለዚህ ምስጢር በስም ውስጥ አያስገባም።",
   "Kiri doesn't know that action": "Kiri ያንን ተግባር አያውቅም",
   "Kiri can't find this project's compose file.": "Kiri የዚህን ፕሮጀክት compose ፋይል ማግኘት አልቻለም።",
+  "Made without a compose file.": "ያለ compose ፋይል የተሰራ።",
+  "Logs, Start, Stop and Remove work.": "ምዝግብ ማስታወሻዎች፣ ጀምር፣ አቁም እና አስወግድ ይሰራሉ።",
   "ports": "ፖርቶች",
   "Newest container created {time}": "አዲሱ ኮንቴይነር የተፈጠረው {time}",
   "Compose file": "የCompose ፋይል",

@@ -1800,6 +1800,8 @@
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "ఈ ఫైల్ పేరు {vars} ను ఉపయోగిస్తుంది. పేరులో ఎప్పుడూ రహస్యం పెట్టకుండా Kiri ఫోల్డర్ పేరు {name} ను ఉపయోగిస్తుంది.",
   "Kiri doesn't know that action": "Kiri కి ఆ చర్య తెలియదు",
   "Kiri can't find this project's compose file.": "ఈ ప్రాజెక్ట్ compose ఫైల్‌ను Kiri కనుగొనలేకపోతోంది.",
+  "Made without a compose file.": "compose ఫైల్ లేకుండా సృష్టించబడింది.",
+  "Logs, Start, Stop and Remove work.": "లాగ్‌లు, ప్రారంభించు, ఆపు, తీసివేయి పనిచేస్తాయి.",
   "ports": "పోర్ట్‌లు",
   "Newest container created {time}": "కొత్త కంటైనర్ సృష్టించబడింది {time}",
   "Compose file": "Compose ఫైల్",
