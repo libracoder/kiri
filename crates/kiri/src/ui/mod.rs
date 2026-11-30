@@ -168,14 +168,31 @@ fn menu_state() -> std::sync::MutexGuard<'static, MenuState> {
 /// A container's local address, as the page builds it: its chosen
 /// `dev.kiri.domain`, else Compose's service.project, else its name. None
 /// unless that is a plain host name (weburl::plain_name): a label is
-/// anyone's text, and the address is opened from the menu.
-fn local_url(c: &serde_json::Value) -> Option<String> {
+/// anyone's text, and the address is opened from the menu. When HTTPS is on,
+/// names `tls::ours` refuses fall back to HTTP if the HTTP router serves,
+/// else None.
+fn local_url(c: &serde_json::Value, rports: Option<&serde_json::Value>) -> Option<String> {
+    let suffix = if crate::daemon::dns::installed() { "kiri.local" } else { "kiri.localhost" };
+    local_url_with(c, suffix, crate::daemon::tls::trusted(), rports)
+}
+
+fn local_url_with(c: &serde_json::Value, suffix: &str, https: bool, rports: Option<&serde_json::Value>) -> Option<String> {
     if c["Ports"].as_array().is_none_or(|p| p.is_empty()) {
         return None;
     }
-    let suffix = if crate::daemon::dns::installed() { "kiri.local" } else { "kiri.localhost" };
-    let scheme = if crate::daemon::tls::trusted() { "https" } else { "http" };
-    Some(format!("{scheme}://{}.{suffix}", local_name(c)?))
+    let fqdn = format!("{}.{suffix}", local_name(c)?);
+    let scheme = if https && crate::daemon::tls::ours(&fqdn) { "https" } else { "http" };
+    let r = rports.and_then(|v| v.get(scheme)).filter(|v| v.is_object());
+    if r.is_some_and(|r| r["running"].as_bool() == Some(false) || r["serving"].as_bool() == Some(false)) {
+        return None;
+    }
+    let port = r
+        .and_then(|r| {
+            let p = r["port"].as_u64()?;
+            (p > 0 && r["default"].as_u64() != Some(p)).then(|| format!(":{p}"))
+        })
+        .unwrap_or_default();
+    Some(format!("{scheme}://{fqdn}{port}"))
 }
 
 /// The name part of [`local_url`], lower-cased, or None when it is not a
@@ -1708,12 +1725,19 @@ fn refresh(connected: &mut bool) {
     })();
     match lists {
         Ok(v) => {
+            let rports = client::get_background("/kiri/domains").ok();
             menu_state().running = v["containers"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|c| c["State"] == "running")
-                .map(|c| (c["Id"].as_str().unwrap_or("").to_owned(), c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_owned(), local_url(c)))
+                .map(|c| {
+                    (
+                        c["Id"].as_str().unwrap_or("").to_owned(),
+                        c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_owned(),
+                        local_url(c, rports.as_ref()),
+                    )
+                })
                 .collect();
             emit(v.to_string());
             vm_panel(connected);
@@ -2091,6 +2115,71 @@ mod tests {
             assert_eq!(local_name(&c(serde_json::json!({"dev.kiri.domain": hostile}), "web")), None, "{hostile:?}");
         }
         assert_eq!(local_name(&c(serde_json::json!({"com.docker.compose.project": "shop", "com.docker.compose.service": "x/#"}), "x")), None);
+    }
+
+    /// The menu's full local URL path: mirrors `localUrl()` for project-only /
+    /// empty-service fallback, HTTPS vs HTTP fallback when `tls::ours` refuses
+    /// a host (`_`, label-edge `-`, or >253-byte FQDN), and router serving state.
+    #[test]
+    fn menu_local_url_matches_tls_and_router_rules() {
+        use super::local_url_with;
+        let c = |labels: serde_json::Value, name: &str| serde_json::json!({"Names": [format!("/{name}")], "Labels": labels, "Ports": [{"PrivatePort": 80}]});
+        let rp = |http_port: u16, http_run: bool, http_srv: bool, https_port: u16, https_run: bool, https_srv: bool| {
+            serde_json::json!({
+                "http": {"port": http_port, "default": 80, "running": http_run, "serving": http_srv},
+                "https": {"port": https_port, "default": 443, "running": https_run, "serving": https_srv},
+            })
+        };
+        let both = rp(80, true, true, 443, true, true);
+        let supa = c(serde_json::json!({"com.docker.compose.project": "my-project"}), "supabase_kong_my-project");
+        let empty_svc = c(serde_json::json!({"com.docker.compose.project": "shop", "com.docker.compose.service": ""}), "My_App");
+        let dot = c(serde_json::json!({"com.docker.compose.project": "my-project"}), "Lo.Dot");
+        let compose = c(serde_json::json!({"com.docker.compose.project": "shop", "com.docker.compose.service": "web"}), "x");
+        let lead_dash = c(serde_json::json!({}), "a.-b");
+        let trail_dash = c(serde_json::json!({}), "a-.b");
+        let no_ports = serde_json::json!({"Names": ["/web"], "Labels": {}, "Ports": []});
+
+        assert_eq!(local_url_with(&no_ports, "kiri.local", true, Some(&both)), None);
+
+        // HTTPS off: HTTP for all plain names.
+        assert_eq!(local_url_with(&supa, "kiri.localhost", false, Some(&both)).as_deref(), Some("http://supabase_kong_my-project.kiri.localhost"));
+        assert_eq!(local_url_with(&empty_svc, "kiri.localhost", false, Some(&both)).as_deref(), Some("http://my_app.kiri.localhost"));
+        assert_eq!(local_url_with(&dot, "kiri.localhost", false, Some(&both)).as_deref(), Some("http://lo.dot.kiri.localhost"));
+
+        // HTTPS on: TLS-refused names fall back to HTTP; dotted TLS-valid names use HTTPS.
+        assert_eq!(local_url_with(&supa, "kiri.local", true, Some(&both)).as_deref(), Some("http://supabase_kong_my-project.kiri.local"));
+        assert_eq!(local_url_with(&empty_svc, "kiri.local", true, Some(&both)).as_deref(), Some("http://my_app.kiri.local"));
+        assert_eq!(local_url_with(&lead_dash, "kiri.local", true, Some(&both)).as_deref(), Some("http://a.-b.kiri.local"));
+        assert_eq!(local_url_with(&trail_dash, "kiri.local", true, Some(&both)).as_deref(), Some("http://a-.b.kiri.local"));
+        assert_eq!(local_url_with(&dot, "kiri.local", true, Some(&both)).as_deref(), Some("https://lo.dot.kiri.local"));
+        assert_eq!(local_url_with(&compose, "kiri.local", true, Some(&both)).as_deref(), Some("https://web.shop.kiri.local"));
+        assert_eq!(local_url_with(&supa, "kiri.local", true, None).as_deref(), Some("http://supabase_kong_my-project.kiri.local"));
+
+        // Non-default router ports follow the selected scheme.
+        let custom = rp(8080, true, true, 8443, true, true);
+        assert_eq!(local_url_with(&supa, "kiri.local", true, Some(&custom)).as_deref(), Some("http://supabase_kong_my-project.kiri.local:8080"));
+        assert_eq!(local_url_with(&dot, "kiri.local", true, Some(&custom)).as_deref(), Some("https://lo.dot.kiri.local:8443"));
+
+        // HTTP router off or paused: TLS-refused names get no address, TLS-valid names keep HTTPS.
+        for http_down in [rp(80, false, false, 443, true, true), rp(80, true, false, 443, true, true)] {
+            assert_eq!(local_url_with(&supa, "kiri.local", true, Some(&http_down)), None);
+            assert_eq!(local_url_with(&lead_dash, "kiri.local", true, Some(&http_down)), None);
+            assert_eq!(local_url_with(&dot, "kiri.local", true, Some(&http_down)).as_deref(), Some("https://lo.dot.kiri.local"));
+        }
+
+        // HTTPS router paused while HTTP serves: HTTPS names get None, HTTP-fallback names still work.
+        let https_paused = rp(80, true, true, 443, true, false);
+        assert_eq!(local_url_with(&dot, "kiri.local", true, Some(&https_paused)), None);
+        assert_eq!(local_url_with(&supa, "kiri.local", true, Some(&https_paused)).as_deref(), Some("http://supabase_kong_my-project.kiri.local"));
+
+        // Name valid as plain_name (<=253) whose full FQDN exceeds 253 bytes (refused by tls::ours).
+        let long_host = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(53));
+        let long_c = c(serde_json::json!({}), &long_host);
+        assert_eq!(
+            local_url_with(&long_c, "kiri.localhost", true, Some(&both)).as_deref(),
+            Some(format!("http://{long_host}.kiri.localhost").as_str()),
+        );
+        assert_eq!(local_url_with(&long_c, "kiri.localhost", true, Some(&rp(80, true, false, 443, true, true))), None);
     }
 
     /// Stop on a stopped container, or Start on a running one (a second

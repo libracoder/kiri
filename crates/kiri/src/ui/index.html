@@ -4167,19 +4167,28 @@ function filesView(d) {
 // A plain host name, as weburl.rs's plain_name: letters, digits, "-" and "_"
 // in dot-separated parts of 1 to 63, 253 in all, no dot or dash at either end.
 const plainName = (n) => n.length <= 253 && !/^[.-]|[.-]$/.test(n) && n.split(".").every((p) => /^[a-z0-9_-]{1,63}$/.test(p));
+// Same TLS host rule as crates/kiri/src/daemon/tls.rs's ours(): a Kiri suffix,
+// 253 bytes at most, every label 1 to 63 of [a-z0-9-] not starting or ending with "-".
+const tlsHost = (h) => {
+  const s = String(h || "").replace(/\.$/, "").toLowerCase();
+  return s.length > 0 && s.length <= 253 && /\.kiri\.local(?:host)?$/.test(s)
+    && s.split(".").every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
+};
 // A container's local address, or "" (no Open button, no chip) when its name
-// is not a plain host name: dev.kiri.domain is anyone's text. The Mac menu's
-// local_url (mod.rs) and the engine (own_name) apply the same rule.
+// is not a plain host name: dev.kiri.domain is anyone's text. When HTTPS is on,
+// names the TLS resolver refuses fall back to HTTP if the HTTP router serves.
+// The Mac menu's local_url (mod.rs) and the engine (own_name) apply the same rule.
 function localUrl(c, name) {
-  const scheme = ui.https ? "https" : "http", r = ui.rports?.[scheme];
-  if (r && (r.running === false || r.serving === false)) return "";
   const label = String(c.Labels?.["dev.kiri.domain"] || "").trim();
   const project = c.Labels?.["com.docker.compose.project"], service = c.Labels?.["com.docker.compose.service"];
   const host = (label ? label.split(",")[0].trim().toLowerCase().replace(/\.kiri\.local(host)?$/, "")
     : project && service ? `${service}.${project}` : String(name || "")).toLowerCase();
   if (!plainName(host)) return "";
+  const fqdn = `${host}.${ui.suffix}`;
+  const scheme = ui.https && tlsHost(fqdn) ? "https" : "http", r = ui.rports?.[scheme];
+  if (r && (r.running === false || r.serving === false)) return "";
   const pn = Number(r?.port), port = r && pn && r.port !== r.default ? `:${pn}` : "";
-  return `${scheme}://${host}.${ui.suffix}${port}`;
+  return `${scheme}://${fqdn}${port}`;
 }
 
 /* The tiny Kiri: the mark's body, lid and eyes. */
