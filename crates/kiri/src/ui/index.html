@@ -6805,24 +6805,31 @@ function stepTextSize(step) {
 /* The containers made from an image: Docker won't remove an image while one
    exists, running or not, since it couldn't start again without it. */
 const usersOf = (img) => ui.containers.filter((c) => c.ImageID === img.Id);
+/* The containers a volume or network is in use by: a volume through a
+   container's Mounts, a network by name (or id) in its NetworkSettings. */
+const volumeUsers = (v) => ui.containers.filter((c) => (c.Mounts || []).some((m) => m.Type === "volume" && m.Name === v.Name));
+const networkUsers = (n) => ui.containers.filter((c) => Object.keys(c.NetworkSettings?.Networks || {}).some((k) => k === n.Name || k === n.Id));
 const cname = (c) => c.Names[0].replace(/^\//, "");
 /* Phosphor's cube, drawn as strokes so a light can run round its edge; `i`
    is a lit box's place in the list, for the spark's stagger. */
 const CUBE_E = "M128 24 216 72V184L128 232 40 184V72Z M40 72 128 120 216 72 M128 120V232";
 const cube = (st, i = 0) => `<svg class="cube ${st}" viewBox="0 0 256 256"${st === "run" ? ` style="--i:${Math.min(i, 14)}"` : ""} aria-hidden="true"><path class="f" d="M40 72 128 24 216 72 128 120Z"/><path class="e" d="${CUBE_E}"/>`
   + `${st === "run" ? '<path class="sp" pathLength="1" d="M128 24 216 72V184L128 232 40 184V72Z"/>' : ""}</svg>`;
-/* An image's Used by cell: "3 containers", then a box and count per state.
-   The words are its tooltip. `lit` counts the green boxes so far. */
-function usedCell(i, lit) {
-  const users = usersOf(i), n = users.length, by = { running: 0, stopped: 0, failed: 0 };
+/* A Used by cell: "3 containers", then a box and count per state. The words
+   are its tooltip, with the containers' names when asked. `lit` counts the
+   green boxes so far. */
+function usedByCell(users, lit, emptyTitle = "", withNames = false) {
+  const n = users.length, by = { running: 0, stopped: 0, failed: 0 };
   for (const c of users) by[ctrState(c)]++;
   const groups = [["running", "run"], ["stopped", "stop"], ["failed", "fail"]].filter(([s]) => by[s]);
   const ctrs = (k) => trn(k, "{n} container", "{n} containers");
-  if (!n) return `<td class="used" title="${tr("Not in use: no container was made from it")}"><div class="l1">${cube("off")}<span class="off">${tr("not in use")}</span></div></td>`;
+  if (!n) return `<td class="used"${emptyTitle ? ` title="${emptyTitle}"` : ""}><div class="l1">${cube("off")}<span class="off">${tr("not in use")}</span></div></td>`;
   const words = groups.map(([s]) => s === "running" ? trn(by[s], "{n} running container", "{n} running containers") : s === "stopped" ? trn(by[s], "{n} stopped container", "{n} stopped containers") : trn(by[s], "{n} failed container", "{n} failed containers")).join(" · ");
+  const names = withNames ? ` · ${tr("used by {names}", { names: users.map((c) => esc(cname(c))).join(", ") })}` : "";
   const boxes = groups.map(([s, k]) => `<span>${cube(k, k === "run" ? lit.n++ : 0)}${by[s]}</span>`).join("<i>·</i>");
-  return `<td class="used" title="${words}"><div class="l1">${ctrs(n)}</div><div class="l2">${boxes}</div></td>`;
+  return `<td class="used" title="${words}${names}"><div class="l1">${ctrs(n)}</div><div class="l2">${boxes}</div></td>`;
 }
+const usedCell = (i, lit) => usedByCell(usersOf(i), lit, tr("Not in use: no container was made from it"));
 
 /* Remove on an image: straight away when nothing uses it; otherwise a dialog
    that offers to remove the stopped containers with it, or says which running
@@ -7040,6 +7047,7 @@ function volumeSizeCell(v) {
 const VOLUME_SORT = {
   name: (v) => v.Name || "",
   driver: (v) => v.Driver || "",
+  used: (v) => volumeUsers(v).length,
   size: (v) => { const s = volumeSizeOf(v); return typeof s === "number" && Number.isFinite(s) && s >= 0 ? s : -1; },
   created: (v) => (v.CreatedAt ? Date.parse(v.CreatedAt) || 0 : 0),
 };
@@ -7047,9 +7055,11 @@ function renderVolumes() {
   const items = sortBy(listed("volumes"), "volumes", VOLUME_SORT);
   if (!kept("volumes").length) return renderEmpty("volumes");
   if (!items.length) return noMatch();
-  table([[tr("Name"), "", "name"], [tr("Driver"), "", "driver"], [tr("Size"), "r", "size"], [tr("Created"), "", "created"]], items.map((v) => `<tr class="row${chosen("volumes", v)}" data-key="${esc(v.Name)}"${pickAt("volumes", v)}>
+  const lit = { n: 0 };
+  table([[tr("Name"), "", "name"], [tr("Driver"), "", "driver"], [tr("Used by"), "", "used"], [tr("Size"), "r", "size"], [tr("Created"), "", "created"]], items.map((v) => `<tr class="row${chosen("volumes", v)}" data-key="${esc(v.Name)}"${pickAt("volumes", v)}>
     ${pickCell("volumes", v)}<td><div class="name">${tile(null, "database")}<span class="${v.Name.length > 40 ? "mono" : ""}">${esc(v.Name.length > 40 ? short(v.Name) : v.Name)}</span></div></td>
     <td class="muted">${esc(v.Driver)}</td>
+    ${usedByCell(volumeUsers(v), lit, "", true)}
     ${volumeSizeCell(v)}
     <td class="muted">${v.CreatedAt ? ago(Date.parse(v.CreatedAt) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${ibtn("trash", tr("Remove"), `data-rmvol="${esc(v.Name)}"`, "danger")}</div></td></tr>`), "volumes");
@@ -7207,9 +7217,11 @@ function renderNetworks() {
   const items = listed("networks");
   if (!kept("networks").length) return renderEmpty("networks");
   if (!items.length) return noMatch();
-  table([[tr("Name")], [tr("Driver")], [tr("Subnet")], [tr("Created")]], items.map((n) => `<tr class="row${chosen("networks", n)}" data-key="${esc(n.Id)}"${pickAt("networks", n)}>
+  const lit = { n: 0 };
+  table([[tr("Name")], [tr("Driver")], [tr("Used by")], [tr("Subnet")], [tr("Created")]], items.map((n) => `<tr class="row${chosen("networks", n)}" data-key="${esc(n.Id)}"${pickAt("networks", n)}>
     ${pickCell("networks", n)}<td><div class="name">${tile(null, "network")}${esc(n.Name)}</div></td>
     <td class="muted">${esc(n.Driver)}</td>
+    ${usedByCell(networkUsers(n), lit, "", true)}
     <td class="mono muted">${esc(n.IPAM?.Config?.[0]?.Subnet || "—")}</td>
     <td class="muted">${n.Created && !n.Created.startsWith("1970") ? ago(Date.parse(n.Created) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${BUILTIN_NETS.has(n.Name) ? "" : ibtn("trash", tr("Remove"), `data-rmnet="${esc(n.Id)}"`, "danger")}</div></td></tr>`), "networks");
