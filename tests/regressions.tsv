@@ -429,3 +429,4 @@ tests/ui/compose-no-compose-file-actions.js	#1031	projects made without a compos
 crates/kiri/src/singleflight.rs	#1016	build-history queries could overlap, drop refreshes while in flight, hang without a timeout, or query builder aliases of the same node twice
 crates/kiri/src/daemon/health.rs	#1052	Health::next_wait slept the full start_interval (5s by default) even when less of start_period remained, delaying the first probe and regular interval past start_period
 health-start-interval-capped	#1052	a healthcheck with --health-interval 2s --health-start-period 2s waited 5s (default start_interval) instead of probing within the 2s start_period
+tests/ui/volume-network-used.js	#1062	Volumes and Networks views lacked a Used by column showing attached containers per state and container names in tooltips

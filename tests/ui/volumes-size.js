@@ -16,7 +16,7 @@ const volSizeCount = () => sent.filter((m) => m.type === "volumesizes").length;
 const sizeText = (name) => {
   const row = document.querySelector(`#content tr[data-key="${name}"]`);
   if (!row) throw new Error(`missing row ${name}`);
-  return row.cells[3].textContent.trim();
+  return row.cells[4].textContent.trim();
 };
 
 sent.length = 0;
@@ -26,10 +26,10 @@ t("opening Volumes renders all rows immediately with … and requests volumesize
   eq(volSizeCount(), 0, "no request before visiting Volumes");
   show("volumes");
   const heads = [...document.querySelectorAll("#content thead th")].map((th) => th.textContent.replace(/[↑↓]/g, "").trim()).filter(Boolean);
-  eq(heads, ["Name", "Driver", "Size", "Created", "Actions"], "table headers");
+  eq(heads, ["Name", "Driver", "Used by", "Size", "Created", "Actions"], "table headers");
   eq(volSizeCount(), 1, "requested volumesizes once");
   for (const v of baseVolumes) {
-    const cell = document.querySelector(`#content tr[data-key="${v.Name}"]`).cells[3];
+    const cell = document.querySelector(`#content tr[data-key="${v.Name}"]`).cells[4];
     if (!cell.classList.contains("muted") || !cell.classList.contains("num")) {
       throw new Error(`Size cell for ${v.Name} missing muted/num classes: ${cell.className}`);
     }
