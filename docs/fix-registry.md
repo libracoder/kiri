@@ -13,6 +13,54 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1098 Images, guest kernel & machines: legacy `RootFS` load, push gzip cache, loop write/MD5, and loop partition sync (unreleased)
+- Fixes: #1064 (`docker load` rejected archives with legacy uppercase `"RootFS"` or omitted `"type"` and did not reuse verified local store layers on 0-byte placeholders), #1035 (`kiri-image` archive test fixture directory names contained `:` and failed on Windows), #1056 / #1094 (`guest/kernel/kiri.config` lacked `CONFIG_BLK_DEV_WRITE_MOUNTED=y`, causing `mount -o loop` to fail with `EBUSY`), #1074 / #1075 (`guest/kernel/kiri.config` lacked `CONFIG_CRYPTO_MD5=y` for `dm-crypt` loop-AES LMK mappings), #1070 (`Client::push` re-gzipped unchanged plain-tar layers on every push instead of checking `HEAD` from cached `(gzip_digest, gzip_size)` stamps), #977 (`/dev/loopNpM` partition block nodes did not appear or disappear dynamically in privileged Kiri machines across `losetup -P` and `losetup -d`)
+- Caused: none known
+- Caused by: -
+- Check: `load-legacy-rootfs-and-layer-reuse`, `guest-kernel-write-mounted`, `guest-kernel-loopaes-md5`, `machine-loop-partitions`, `crates/kiri-image/src/archive.rs`, `crates/kiri-image/src/compress.rs`, `crates/kiri-init/src/linux/devsync.rs`
+
+### #1097 Daemon, guest & DNS: close-on-exec sockets, `ENTRYPOINT [""]`, PAX newline xattrs, and VPN split-DNS (unreleased)
+- Fixes: #1089 (`kiri-forge worker` inherited bound TCP/UDP listening sockets without `FD_CLOEXEC`, blocking published port recreation with `409 port is already allocated`), #1091 (images built with `ENTRYPOINT [""]` failed to start instead of clearing `Entrypoint` and running `CMD`), #1068 (`kiri-init` failed with `"malformed pax extension"` when a binary `SCHILY.xattr.*` record contained `0x0a`, and `tar-rs` allowed embedded newlines in non-path PAX records), #1067 (`mac_resolvers` missed `scutil --dns` `Supplemental` VPN split-DNS resolvers when a security NetworkExtension activated `prefer_relay`)
+- Caused: none known
+- Caused by: -
+- Check: `publish-recreate-after-forge-build`, `entrypoint-image-empty`, `pax-xattr-newline`, `crates/kiri/src/fdclean.rs`, `crates/kiri/src/forge_mgr.rs`, `crates/kiri-init/src/linux/tarnum.rs`, `crates/kiri/src/daemon/dns.rs`
+
+### #1078 Linux: recover from stalled user fontconfig cache in `kiri ui` and report in `kiri doctor` (unreleased)
+- Fixes: #1078 Linux: blank window caused by a stale user fontconfig cache (`WebKitWebProcess` spins at 100% CPU) - not fixed by #791
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/fontconfig.rs`, `crates/kiri/src/doctor.rs`
+
+### #1033 UI: fix type-checker-flagged issues in `crates/kiri/src/ui/index.html` (unreleased)
+- Fixes: #638 (`setRail` passed a boolean to `setAttribute("aria-pressed")`, `dgTime` called `isNaN` on a `Date`, and `[data-smore]` chained `void` `closeMenu()` / `showMenu()` with `||`)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/window-script-types.js`
+
+### #1093 Builder & daemon: proxy relay in HTTP clients, buildx plugin discovery, atomic `/etc` writes, and vsock half-close fix (unreleased)
+- Fixes: #1034 (generated per-container `/etc` files were written in place instead of atomically via `create_new` + `rename` without following symlinks), #1065 (`kiri build` BuildKit fallback missed `docker-buildx` installed under `cliPluginsExtraDirs`, system plugin directories, or Kiri's bundled `cli-plugins` folder), #1077 (`host.docker.internal`, outbound egress, and SSH agent vsock relays hung waiting for guest EOF when the host closed first on macOS `Virtualization.framework`, and `VsockStream::drop` did not call `VZVirtioSocketConnection::close` on the VM queue), #1086 (Forge, updater, tools, scanner, and `buildfetch` HTTP clients ignored Kiri's configured proxy and Windows WSL loopback proxy relay)
+- Caused: none known
+- Caused by: -
+- Check: `host-internal-server-close`, `crates/kiri/src/daemon/hostetc.rs`, `crates/kiri/src/forge_mgr.rs`, `crates/kiri/src/kiribuild.rs`, `crates/kiri-vmm/src/apple.rs`
+
+### #1092 Daemon & images: network disconnect `none`, `IpcMode`/`UTSMode`, healthcheck cap, and image reference parity (unreleased)
+- Fixes: #1018 (`Reference::parse` kept legacy `index.docker.io` as a separate registry instead of normalising it to `docker.io`), #1019 (`docker images --filter reference=` matched at most one `*`, supported neither `?` nor character classes, and let `*` cross `/`), #1052 (`Health::next_wait` slept the full `start_interval` even when less of `start_period` remained), #1066 (`HostConfig.IpcMode` defaulted to `""` instead of `"private"`, inspect dropped explicit `--ipc` and `--uts` modes, and `kiri-init` did not enforce IPC/UTS namespace modes), #1084 (`docker network disconnect none` was refused with `400 Bad Request`, preventing `--network none` containers from joining another network)
+- Caused: none known
+- Caused by: -
+- Check: `image-index-docker-io`, `image-ls-reference-glob`, `disconnect-none-join`, `ipc-mode-inspect`, `ipc-mode-shareable`, `health-start-interval-capped`, `crates/kiri-image/src/reference.rs`, `crates/kiri/src/daemon/api.rs`, `crates/kiri/src/daemon/engine.rs`, `crates/kiri/src/daemon/hostopts.rs`, `crates/kiri-init/src/linux/hostopts.rs`, `crates/kiri/src/daemon/health.rs`
+
+### #1060 Builds: one build-history query at a time, with a time limit (unreleased)
+- Fixes: #1016 (overlapping `buildx` build-history queries could pile up without a timeout, drop queued refreshes, or query duplicate builder aliases of the same node)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/singleflight.rs`
+
+### #1059 UI: Compose view projects made without a compose file (unreleased)
+- Fixes: #1031 (Compose groups whose containers carried only `com.docker.compose.project` without a compose file or service label showed a false missing-file warning and phantom uncreated row, and sent actions through `docker compose -p`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/mod.rs`, `tests/ui/compose-no-compose-file.js`, `tests/ui/compose-label-only-services.js`, `tests/ui/compose-no-compose-file-actions.js`
+
 ### #1029 Guest kernel: repair unfinished L4 checksums on unflagged virtio-net RX frames (unreleased)
 - Fixes: #1029 macOS: containers can't reach another VM on the same Mac: its TCP replies arrive with unfinished checksums and are dropped
 - Caused: none known
