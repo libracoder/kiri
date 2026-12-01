@@ -3271,19 +3271,27 @@ fn console_size(v: &Value) -> Option<(u16, u16)> {
 /// `--entrypoint ""` reach here as `[""]`: Docker counts that as given, so the
 /// image's Cmd is dropped, then clears it, so only the request's Cmd runs, and
 /// with none there is nothing to run. Kept as `[""]`, the empty name was looked
-/// up on PATH and came back as the first PATH directory.
+/// up on PATH and came back as the first PATH directory. An image built with
+/// `ENTRYPOINT [""]` holds `[""]` too: Docker clears it after taking the
+/// image's, so the Cmd runs alone.
 fn command(entry: Option<Vec<String>>, cmd: Option<Vec<String>>, image_entry: &[String], image_cmd: &[String]) -> Result<(Vec<String>, Vec<String>), Error> {
-    let cmd = cmd.unwrap_or_default();
-    Ok(match entry {
-        Some(e) if e.len() == 1 && e[0].is_empty() => {
+    let mut cmd = cmd.unwrap_or_default();
+    let entry = match entry {
+        Some(e) if !e.is_empty() => e,
+        e => {
             if cmd.is_empty() {
-                return Err(Error::BadRequest("no command specified".into()));
+                cmd = image_cmd.to_vec();
             }
-            (vec![], cmd)
+            e.unwrap_or_else(|| image_entry.to_vec())
         }
-        Some(e) if !e.is_empty() => (e, cmd),
-        e => (e.unwrap_or_else(|| image_entry.to_vec()), if cmd.is_empty() { image_cmd.to_vec() } else { cmd }),
-    })
+    };
+    if entry != [""] {
+        return Ok((entry, cmd));
+    }
+    if cmd.is_empty() {
+        return Err(Error::BadRequest("no command specified".into()));
+    }
+    Ok((vec![], cmd))
 }
 
 /// The primary network when NetworkMode is empty, `default` or `bridge`: the first
@@ -6200,6 +6208,17 @@ mod tests {
         assert_eq!(command(Some(s(&[""])), Some(s(&["/bin/sh", "-c", "echo ok"])), &ie, &ic).ok(), Some((vec![], s(&["/bin/sh", "-c", "echo ok"]))));
         assert!(matches!(command(Some(s(&[""])), None, &ie, &ic), Err(Error::BadRequest(m)) if m == "no command specified"));
         assert!(matches!(command(Some(s(&[""])), Some(vec![]), &ie, &ic), Err(Error::BadRequest(_))));
+        // An image built or committed with ENTRYPOINT [""] has no entrypoint either (#1091):
+        // its Cmd, or the request's, runs alone, and --entrypoint overrides it cleanly.
+        let empty = s(&[""]);
+        assert_eq!(command(None, None, &empty, &ic).ok(), Some((vec![], ic.clone())));
+        assert_eq!(command(None, Some(vec![]), &empty, &ic).ok(), Some((vec![], ic.clone())));
+        assert_eq!(command(None, Some(s(&["x", "y"])), &empty, &ic).ok(), Some((vec![], s(&["x", "y"]))));
+        assert_eq!(command(Some(vec![]), None, &empty, &ic).ok(), Some((vec![], ic.clone())));
+        assert_eq!(command(Some(s(&["/bin/echo"])), None, &empty, &ic).ok(), Some((s(&["/bin/echo"]), vec![])));
+        assert_eq!(command(Some(s(&["/bin/echo"])), Some(s(&["hi"])), &empty, &ic).ok(), Some((s(&["/bin/echo"]), s(&["hi"]))));
+        assert!(matches!(command(None, None, &empty, &[]), Err(Error::BadRequest(m)) if m == "no command specified"));
+        assert!(matches!(command(None, Some(vec![]), &empty, &[]), Err(Error::BadRequest(m)) if m == "no command specified"));
     }
 
     // #461: the CLI sends `docker import - my/rootfs:1` as `repo=my/rootfs:1`.

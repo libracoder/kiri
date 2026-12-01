@@ -1972,6 +1972,9 @@ t build-runs "from context" $D run --rm kiri-test/built
 t build-arg "hello" $D run --rm kiri-test/built
 needs buildx t build-cached "CACHED" bash -c "cd $BD && BUILDX_BUILDER=$BX $D build --progress plain --build-arg MSG=hello -t kiri-test/built . 2>&1"
 t build-network "curl" bash -c "cd $BD && printf 'FROM $FA\nRUN apk add --no-cache curl\n' > Dockerfile.net && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build -f Dockerfile.net -t kiri-test/net . >/dev/null 2>&1 && $D run --rm kiri-test/net curl --version"
+# An image built with ENTRYPOINT [""] has no entrypoint and runs its CMD, as on
+# Docker: the builder writes [""] into the image as is (#1091).
+t entrypoint-image-empty "hi" bash -c "cd $BD && printf 'FROM $FA\nENTRYPOINT [\"\"]\nCMD [\"echo\",\"hi\"]\n' > Dockerfile.noentry && if [ -n \"${NO_BUILDX:-}\" ]; then perl -e 'alarm 300; exec @ARGV' $D build -f Dockerfile.noentry -t kiri-test/noentry . >/dev/null 2>&1; else BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build -f Dockerfile.noentry -t kiri-test/noentry . >/dev/null 2>&1; fi && $D run --rm kiri-test/noentry; $D rmi kiri-test/noentry >/dev/null 2>&1"
 # Build steps keep Kiri's resolver (and with it the Mac's): no 8.8.8.8. On a
 # Linux host, the default bridge's, the host's resolvers (DEFAULT_NS).
 needs buildx t build-resolvconf "nameserver $DEFAULT_NS" bash -c "cd $BD && printf 'FROM $FA\nRUN cat /etc/resolv.conf\n' > Dockerfile.dns && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.dns . 2>&1"
