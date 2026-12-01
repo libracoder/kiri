@@ -53,6 +53,54 @@ def nonce(i):
     return f(f".kiri-test-{hashlib.sha1(NONCE + bytes([i % 256])).hexdigest()[:12]}", data=NONCE + str(i).encode())
 
 
+def pax_record(key, val_bytes):
+    rest = len(key) + len(val_bytes) + 3
+    n = rest + 1
+    while rest + len(str(n)) != n:
+        n = rest + len(str(n))
+    return f"{n} {key}=".encode() + val_bytes + b"\n"
+
+
+def pax_xattr_layer(i):
+    """PAX layer with binary 0x0a inside SCHILY.xattr.* records (#1068)."""
+    acl_gid_10 = (
+        b"\x02\x00\x00\x00"
+        b"\x01\x00\x07\x00\xff\xff\xff\xff"
+        b"\x08\x00\x05\x00\x0a\x00\x00\x00"
+        b"\x10\x00\x05\x00\xff\xff\xff\xff"
+        b"\x20\x00\x00\x00\xff\xff\xff\xff"
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as t:
+        def add_with_raw_pax(name, kind, mode, body, records):
+            pax_bytes = b"".join(pax_record(k, v) for k, v in records)
+            xh = tarfile.TarInfo(f"PaxHeader/{os.path.basename(name.rstrip('/'))}")
+            xh.type = tarfile.XHDTYPE
+            xh.size = len(pax_bytes)
+            t.addfile(xh, io.BytesIO(pax_bytes))
+            ti = tarfile.TarInfo(name)
+            ti.type = kind
+            ti.mode = mode
+            ti.mtime = T0
+            ti.size = len(body) if body is not None else 0
+            t.addfile(ti, io.BytesIO(body) if body is not None else None)
+
+        add_with_raw_pax("var/log/journal", tarfile.DIRTYPE, 0o755, None, [
+            ("SCHILY.xattr.system.posix_acl_access", acl_gid_10),
+            ("SCHILY.xattr.user.test", b"a\nb"),
+            ("mtime", b"1700000000.5"),
+        ])
+        add_with_raw_pax("pax-file", tarfile.REGTYPE, 0o644, b"ok", [
+            ("SCHILY.xattr.user.spoof", b"line1\nline2\n13 path=evil"),
+            ("uid", b"3000000"),
+            ("gid", b"3000001"),
+        ])
+        e = nonce(i)
+        ti = tarfile.TarInfo(e["name"]); ti.size = len(e["data"]); ti.mtime = T0
+        t.addfile(ti, io.BytesIO(e["data"]))
+    return buf.getvalue()
+
+
 def layer(entries):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as t:
@@ -153,7 +201,7 @@ def crafted(name, n):
                f("deep2/a", T2),
                h("hl2link", "ac1")]
         return [one, two]
-    if name in ("fresh", "nolayers"):
+    if name in ("fresh", "nolayers", "paxxattr"):
         return []
     raise SystemExit(f"layer-image.py: no scenario {name}")
 
@@ -200,7 +248,7 @@ def main():
     if name == "fresh":
         blayers = [renewed(raw, i) for i, raw in enumerate(blayers)]
     top = crafted(name, max(0, n - len(blayers)))
-    layers = blayers + [layer(e + [nonce(i)]) for i, e in enumerate(top)]
+    layers = blayers + ([pax_xattr_layer(0)] if name == "paxxattr" else [layer(e + [nonce(i)]) for i, e in enumerate(top)])
     diff_ids = ["sha256:" + hashlib.sha256(raw).hexdigest() for raw in layers]
     conf = dict(bcfg.get("config") or {})
     conf["Cmd"] = ["/nothing"] if name == "nolayers" else ["/bin/sh"]

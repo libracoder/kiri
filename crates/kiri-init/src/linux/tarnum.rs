@@ -3,9 +3,17 @@
 //! ("numeric field was not a number"), and some image builders leave a
 //! directory's size, uid and gid empty, so their layers did not unpack (#618).
 
+use std::cell::RefCell;
+use std::ffi::CString;
 use std::io::{self, Read};
+use std::rc::Rc;
 
 const BLOCK: usize = 512;
+
+/// Shared slot receiving the unmodified raw PAX `'x'` payload for each unpacked
+/// archive entry so `layers::entry_xattrs` can parse length-prefixed binary
+/// `SCHILY.xattr.*` values containing `0x0a` (#1068).
+pub type RawPaxSlot = Rc<RefCell<Option<Vec<u8>>>>;
 
 /// The size field, which tar-rs reads in every header, as (start, end).
 const SIZE: (usize, usize) = (124, 136);
@@ -36,17 +44,122 @@ pub struct GoNumbers<R> {
     data: u64,
     /// A GNU sparse extension block comes next.
     sparse_ext: bool,
-    /// The data of the PAX `x` entry being read, and how many unpadded bytes
-    /// of it remain (tar-rs skips the block padding after it).
-    pax: Option<(Vec<u8>, u64)>,
+    /// Active PAX `'x'` payload capture and streaming newline scrubber.
+    pax: Option<PaxCapture>,
+    /// Unmodified raw PAX `'x'` bytes waiting for the entry header they describe.
+    pending_raw_pax: Option<Vec<u8>>,
+    /// Optional caller slot updated when each non-extension entry header is read.
+    pax_out: Option<RawPaxSlot>,
     /// The size a PAX `x` entry gave the entry after it.
     pax_size: Option<u64>,
     passthrough: bool,
 }
 
+/// Captures unmodified PAX `'x'` bytes for length-prefixed xattr parsing while
+/// replacing interior `0x0a` bytes inside non-path record values with `0x00` in
+/// the stream passed to `tar-rs`, whose `PaxExtensions` splits on `\n` (#1068).
+struct PaxCapture {
+    raw: Vec<u8>,
+    scrubbed: Vec<u8>,
+    left: u64,
+    state: PaxScrub,
+}
+
+enum PaxScrub {
+    Len { digits: usize, len: u64 },
+    Key { rem: u64, key_buf: [u8; 9], key_len: usize },
+    Value { rem: u64, scrub_nl: bool },
+    Broken,
+}
+
+impl PaxCapture {
+    fn new(size: u64) -> Self {
+        Self {
+            raw: Vec::new(),
+            scrubbed: Vec::new(),
+            left: size,
+            state: PaxScrub::Len { digits: 0, len: 0 },
+        }
+    }
+
+    fn feed(&mut self, chunk: &mut [u8]) {
+        self.raw.extend_from_slice(chunk);
+        for b in chunk.iter_mut() {
+            let after = self.left - 1;
+            self.state = match self.state {
+                PaxScrub::Len { digits, len } => {
+                    if b.is_ascii_digit() && digits < 20 {
+                        match len.checked_mul(10).and_then(|v| v.checked_add(u64::from(*b - b'0'))) {
+                            Some(next) => PaxScrub::Len { digits: digits + 1, len: next },
+                            None => PaxScrub::Broken,
+                        }
+                    } else if *b == b' ' && digits > 0 {
+                        match len.checked_sub(digits as u64 + 1) {
+                            Some(rem) if rem >= 2 && rem <= after => PaxScrub::Key { rem, key_buf: [0; 9], key_len: 0 },
+                            _ => PaxScrub::Broken,
+                        }
+                    } else {
+                        PaxScrub::Broken
+                    }
+                }
+                PaxScrub::Key { rem, mut key_buf, mut key_len } => {
+                    if *b == b'=' {
+                        let k = &key_buf[..key_len];
+                        let is_path = k == b"path" || k == b"linkpath";
+                        PaxScrub::Value { rem: rem - 1, scrub_nl: !is_path }
+                    } else if *b == b'\n' || rem <= 2 {
+                        PaxScrub::Broken
+                    } else {
+                        if key_len < key_buf.len() {
+                            key_buf[key_len] = *b;
+                            key_len += 1;
+                        }
+                        PaxScrub::Key { rem: rem - 1, key_buf, key_len }
+                    }
+                }
+                PaxScrub::Value { rem, scrub_nl } => {
+                    if rem > 1 {
+                        if scrub_nl && *b == b'\n' {
+                            *b = 0;
+                        }
+                        PaxScrub::Value { rem: rem - 1, scrub_nl }
+                    } else if *b == b'\n' {
+                        PaxScrub::Len { digits: 0, len: 0 }
+                    } else {
+                        PaxScrub::Broken
+                    }
+                }
+                PaxScrub::Broken => PaxScrub::Broken,
+            };
+            self.left -= 1;
+        }
+        self.scrubbed.extend_from_slice(chunk);
+    }
+}
+
 impl<R: Read> GoNumbers<R> {
+    #[allow(dead_code)]
     pub fn new(inner: R) -> GoNumbers<R> {
-        GoNumbers { inner, block: [0; BLOCK], len: 0, at: 0, data: 0, sparse_ext: false, pax: None, pax_size: None, passthrough: false }
+        GoNumbers {
+            inner,
+            block: [0; BLOCK],
+            len: 0,
+            at: 0,
+            data: 0,
+            sparse_ext: false,
+            pax: None,
+            pending_raw_pax: None,
+            pax_out: None,
+            pax_size: None,
+            passthrough: false,
+        }
+    }
+
+    pub fn with_pax(inner: R, pax_out: RawPaxSlot) -> GoNumbers<R> {
+        GoNumbers {
+            pax_out: Some(pax_out),
+            ..Self::new(inner)
+        }
     }
 
     /// The next block, read whole if the stream has one.
@@ -107,16 +220,21 @@ impl<R: Read> GoNumbers<R> {
             self.passthrough = true;
             return;
         };
-        if !continues
-            && let Some(pax) = self.pax_size.take()
-            && !extension
-        {
-            size = pax;
+        if !continues {
+            let raw_pax = self.pending_raw_pax.take();
+            if let Some(slot) = &self.pax_out {
+                *slot.borrow_mut() = if extension { None } else { raw_pax };
+            }
+            if let Some(pax) = self.pax_size.take()
+                && !extension
+            {
+                size = pax;
+            }
         }
         self.sparse_ext = sparse && h[482] == 1;
         self.data = size.div_ceil(BLOCK as u64).saturating_mul(BLOCK as u64);
         if kind == b'x' && (ustar || gnu) {
-            self.pax = Some((Vec::new(), size));
+            self.pax = Some(PaxCapture::new(size));
             self.end_of_data();
         }
     }
@@ -124,9 +242,10 @@ impl<R: Read> GoNumbers<R> {
     /// An entry's data has all gone: a PAX entry's records take effect.
     fn end_of_data(&mut self) {
         if self.data == 0
-            && let Some((pax, _)) = self.pax.take()
+            && let Some(cap) = self.pax.take()
         {
-            self.pax_size = pax_size(&pax);
+            self.pax_size = pax_size(&cap.scrubbed);
+            self.pending_raw_pax = Some(cap.raw);
         }
     }
 }
@@ -157,10 +276,9 @@ impl<R: Read> Read for GoNumbers<R> {
                 if n == 0 {
                     return Ok(0);
                 }
-                if let Some((pax, left)) = &mut self.pax {
-                    let take = (n as u64).min(*left) as usize;
-                    pax.extend_from_slice(&buf[..take]);
-                    *left -= take as u64;
+                if let Some(cap) = &mut self.pax {
+                    let take = (n as u64).min(cap.left) as usize;
+                    cap.feed(&mut buf[..take]);
                 }
                 self.data -= n as u64;
                 self.end_of_data();
@@ -213,6 +331,56 @@ fn pax_size(data: &[u8]) -> Option<u64> {
         }
     }
     None
+}
+
+fn malformed_pax() -> io::Error {
+    io::Error::other("malformed pax extension")
+}
+
+type PaxRecord<'a> = ((&'a [u8], &'a [u8]), &'a [u8]);
+
+/// Parses one length-prefixed POSIX PAX record (`"<len> <key>=<value>\n"`),
+/// advancing strictly by `<len>` bytes so binary values containing `0x0a`,
+/// `0x00`, or `'='` are preserved whole (#1068).
+fn next_pax_record(rest: &[u8]) -> io::Result<Option<PaxRecord<'_>>> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let sp = rest.iter().position(|&b| b == b' ').ok_or_else(malformed_pax)?;
+    if sp == 0 || sp > 20 || !rest[..sp].iter().all(u8::is_ascii_digit) {
+        return Err(malformed_pax());
+    }
+    let len: usize = std::str::from_utf8(&rest[..sp])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(malformed_pax)?;
+    if len <= sp + 2 || len > rest.len() || rest[len - 1] != b'\n' {
+        return Err(malformed_pax());
+    }
+    let kv = &rest[sp + 1..len - 1];
+    let eq = kv.iter().position(|&b| b == b'=').ok_or_else(malformed_pax)?;
+    let key = &kv[..eq];
+    if key.is_empty() || key.contains(&b'\n') {
+        return Err(malformed_pax());
+    }
+    Ok(Some(((key, &kv[eq + 1..]), &rest[len..])))
+}
+
+/// Extracts allowed `SCHILY.xattr.*` records from raw PAX `'x'` data by
+/// decimal record length rather than splitting on `0x0a` (#1068).
+pub fn pax_xattrs(data: &[u8], allow: fn(&[u8]) -> bool) -> io::Result<Vec<(CString, Vec<u8>)>> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while let Some(((key, value), tail)) = next_pax_record(rest)? {
+        rest = tail;
+        let Some(name) = key.strip_prefix(b"SCHILY.xattr.") else { continue };
+        if name.is_empty() || !allow(name) {
+            continue;
+        }
+        let k = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        out.push((k, value.to_vec()));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -599,5 +767,120 @@ mod tests {
         entry.read_to_end(&mut body).unwrap();
         assert_eq!(body, b"world");
         assert!(list.next().is_none());
+    }
+
+    #[test]
+    fn pax_xattrs_with_embedded_newlines_and_posix_acl_unpack_cleanly() {
+        // #1068: POSIX ACL for gid 10 encodes 0x0a 00 00 00, and xattr values
+        // may hold newlines, NULs, `=`, and spoofed `\n13 path=evil` text.
+        let acl_gid_10: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00, // ACL_EA_VERSION
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ rwx
+            0x08, 0x00, 0x05, 0x00, 0x0a, 0x00, 0x00, 0x00, // ACL_GROUP gid=10 r-x
+            0x10, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_MASK r-x
+            0x20, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER ---
+        ];
+        let spoof_val = b"a\nb\x00=z\n13 path=evil\n12 size=999";
+
+        let mut b = tar::Builder::new(Vec::new());
+        // Entry 1: directory `var/log/journal` with binary ACL + user.test + mtime + uid/gid.
+        b.append_pax_extensions([
+            ("SCHILY.xattr.system.posix_acl_access", acl_gid_10),
+            ("SCHILY.xattr.trusted.overlay.opaque", &b"y\nnope"[..]),
+            ("SCHILY.xattr.user.test", &b"a\nb"[..]),
+            ("mtime", &b"1700000000.25"[..]),
+            ("uid", &b"3000000"[..]),
+            ("gid", &b"3000001"[..]),
+        ])
+        .unwrap();
+        let d = header("var/log/journal", tar::EntryType::Directory, 0);
+        b.append(&d, io::empty()).unwrap();
+
+        // Entry 2: regular file with spoofed path/size inside xattr value before real uid/gid/size,
+        // plus a GNU long name in between `x` and the file header.
+        b.append_pax_extensions([
+            ("SCHILY.xattr.user.spoof", &spoof_val[..]),
+            ("uid", &b"4242424"[..]),
+            ("gid", &b"4242425"[..]),
+            ("size", &b"7"[..]),
+        ])
+        .unwrap();
+        let mut f = header("real/file.txt", tar::EntryType::Regular, 0);
+        f.set_cksum();
+        let mut raw = b.into_inner().unwrap();
+        raw.truncate(raw.len() - 2 * BLOCK);
+        raw.extend_from_slice(f.as_bytes());
+        let mut fblock = [0u8; BLOCK];
+        fblock[..7].copy_from_slice(b"payload");
+        raw.extend_from_slice(&fblock);
+        // Entry 3: plain file with no PAX header, proving slot resets to None.
+        raw.extend_from_slice(header("plain.txt", tar::EntryType::Regular, 0).as_bytes());
+        raw.extend_from_slice(&[0u8; 2 * BLOCK]);
+
+        // Test under 1-byte short reads as well as whole-block reads.
+        struct ShortReads<'a> {
+            bytes: &'a [u8],
+            step: usize,
+        }
+        impl Read for ShortReads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.step).min(self.bytes.len());
+                buf[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Ok(n)
+            }
+        }
+
+        for step in [1usize, 13, 512, 4096] {
+            let slot: RawPaxSlot = Rc::new(RefCell::new(None));
+            let reader = ShortReads { bytes: &raw, step };
+            let mut ar = tar::Archive::new(GoNumbers::with_pax(reader, Rc::clone(&slot)));
+            let mut items = Vec::new();
+            for entry in ar.entries().unwrap() {
+                let mut e = entry.unwrap_or_else(|err| panic!("step {step}: {err}"));
+                let px = slot.borrow_mut().take();
+                let xattrs = match px.as_deref() {
+                    Some(bytes) => pax_xattrs(bytes, |n| !n.starts_with(b"trusted.")).unwrap(),
+                    None => Vec::new(),
+                };
+                let mut body = Vec::new();
+                e.read_to_end(&mut body).unwrap();
+                items.push((
+                    e.path().unwrap().to_string_lossy().into_owned(),
+                    e.header().uid().unwrap(),
+                    e.header().gid().unwrap(),
+                    body,
+                    xattrs,
+                ));
+            }
+            assert_eq!(items.len(), 3, "step {step}");
+            assert_eq!(items[0].0, "var/log/journal");
+            assert_eq!((items[0].1, items[0].2), (3_000_000, 3_000_001));
+            assert_eq!(
+                items[0].4,
+                vec![
+                    (CString::new("system.posix_acl_access").unwrap(), acl_gid_10.to_vec()),
+                    (CString::new("user.test").unwrap(), b"a\nb".to_vec()),
+                ]
+            );
+            assert_eq!(items[1].0, "real/file.txt", "embedded path=evil in xattr value must not spoof path");
+            assert_eq!((items[1].1, items[1].2), (4_242_424, 4_242_425));
+            assert_eq!(items[1].3, b"payload");
+            assert_eq!(items[1].4, vec![(CString::new("user.spoof").unwrap(), spoof_val.to_vec())]);
+            assert_eq!(items[2].0, "plain.txt");
+            assert!(items[2].4.is_empty());
+        }
+
+        // Genuinely malformed PAX records are cleanly rejected without panic or overflow.
+        for bad in [
+            &b"99 SCHILY.xattr.user.test=a\nb\n"[..],
+            &b"0 SCHILY.xattr.user.test=a\n"[..],
+            &b"99999999999999999999999999999999 SCHILY.xattr.user.test=a\n"[..],
+            &b"12 no_equals\n"[..],
+            &b"28 SCHILY.xattr.user.test=abcX"[..],
+            &b"29 SCHILY.xattr.user\0bad=abc\n"[..],
+        ] {
+            assert!(pax_xattrs(bad, |_| true).is_err(), "expected error for {bad:?}");
+        }
     }
 }

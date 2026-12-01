@@ -395,6 +395,8 @@ crates/kiri/src/daemon/builder.rs	#1013	managed privileged BuildKit container tr
 crates/kiri/src/fdclean.rs	#1089	kiri-forge worker and daemon helper subprocesses inherited published-port listening sockets and vsock descriptors without FD_CLOEXEC, preventing recreated containers from rebinding their host ports
 publish-recreate-after-forge-build	#1089	recreating a container on the same published host port after spawning kiri-forge worker failed with 409 port is already allocated
 entrypoint-image-empty	#1091	an image built with ENTRYPOINT [""] kept [""] and failed to start: executable file not found in $PATH
+crates/kiri-init/src/linux/layers.rs	#1068	layer unpack split PAX SCHILY.xattr.* records on 0x0a instead of reading each record by its decimal length prefix, failing with malformed pax extension when an xattr or POSIX ACL value contained 0x0a
+pax-xattr-newline	#1068	unpacking an image layer with 0x0a inside a PAX SCHILY.xattr.* value failed container creation with malformed pax extension
 crates/kiri-init/src/linux/rmtree.rs	#1013	deep directory removal in kiri-init used recursive remove_dir_all, exhausting stack or file descriptors and failing on deep read-only trees
 crates/kiri-init/src/linux/tarnum.rs	#993	layer unpack failed on zero-mtime PAX XGlobalHeader entries and leading-NUL octal tar header fields
 bind-share-ancestors-and-proc-refused	#1013	macOS bind mounts did not block VM root/ancestors of /mnt/mac, /proc/<pid>/root/mnt/mac traversals, or symlinks escaping MAC_SHARES, nor revalidate stored mounts on start and cp

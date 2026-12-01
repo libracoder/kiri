@@ -571,8 +571,11 @@ pub(super) fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
 fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::Result<u64> {
     // Only looked at once a device or fifo entry turns up.
     let mut userns = None;
-    // Empty numbers in headers read as 0, as in Docker (#618).
-    let mut archive = tar::Archive::new(super::tarnum::GoNumbers::new(reader));
+    let raw_pax: super::tarnum::RawPaxSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    // Empty numbers in headers read as 0, as in Docker (#618); raw PAX `'x'`
+    // payloads are captured side-by-side so binary xattr values containing
+    // `0x0a` parse by length prefix instead of splitting on `\n` (#1068).
+    let mut archive = tar::Archive::new(super::tarnum::GoNumbers::with_pax(reader, std::rc::Rc::clone(&raw_pax)));
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
     archive.set_preserve_mtime(true);
@@ -588,6 +591,7 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
     let mut dir_times = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
+        let entry_pax = raw_pax.borrow_mut().take();
         let path = entry.path()?.into_owned();
         let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
         if let Some(hidden) = name.strip_prefix(b".wh.") {
@@ -647,7 +651,7 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
             }
             make_special(dest, &path, entry.header(), kind, userns)?;
         } else {
-            let xattrs = entry_xattrs(&mut entry)?;
+            let xattrs = entry_xattrs(entry_pax.as_deref())?;
             if unpack_replacing(&mut entry, dest, &path)? {
                 keep_zero_time(dest, &path, entry.header())?;
                 set_xattrs(dest, &path, &xattrs)?;
@@ -677,21 +681,13 @@ pub fn xattr_from_input(name: &[u8]) -> bool {
     !name.starts_with(b"trusted.")
 }
 
-/// An entry's `SCHILY.xattr.*` records, trusted.* left out.
-fn entry_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(CString, Vec<u8>)>> {
-    let mut out = Vec::new();
-    if let Some(exts) = entry.pax_extensions()? {
-        for ext in exts {
-            let ext = ext?;
-            let Some(name) = ext.key_bytes().strip_prefix(b"SCHILY.xattr.") else { continue };
-            if !xattr_from_input(name) {
-                continue;
-            }
-            let k = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-            out.push((k, ext.value_bytes().to_vec()));
-        }
+/// An entry's `SCHILY.xattr.*` records, trusted.* left out, parsed from its
+/// raw length-prefixed PAX `'x'` payload (#1068).
+fn entry_xattrs(raw_pax: Option<&[u8]>) -> io::Result<Vec<(CString, Vec<u8>)>> {
+    match raw_pax {
+        Some(bytes) => super::tarnum::pax_xattrs(bytes, xattr_from_input),
+        None => Ok(Vec::new()),
     }
-    Ok(out)
 }
 
 /// Sets xattrs on what an entry unpacked, found inside the layer the way
@@ -2848,5 +2844,52 @@ mod tests {
         });
         assert!(unpack_streamed(&mut &bad[..], &bad_digest, ZSTD, &root).is_err(), "bytes after the last frame");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pax_xattrs_with_newline_and_posix_acl_unpack_into_layer() {
+        // #1068: unpacking a layer whose PAX `SCHILY.xattr.*` values contain
+        // `0x0a` (both `user.test = "a\nb"` and `system.posix_acl_access` for
+        // gid 10 = `0a 00 00 00`) alongside `mtime` and `uid` succeeds without
+        // failing on "malformed pax extension".
+        let acl_gid_10: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff,
+            0x08, 0x00, 0x05, 0x00, 0x0a, 0x00, 0x00, 0x00,
+            0x10, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff,
+            0x20, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([
+            ("SCHILY.xattr.system.posix_acl_access", acl_gid_10),
+            ("SCHILY.xattr.user.test", &b"a\nb"[..]),
+            ("mtime", &b"1700000000.5"[..]),
+            ("uid", &b"0"[..]),
+        ])
+        .unwrap();
+        let mut dh = header(0, 0o755);
+        dh.set_entry_type(tar::EntryType::Directory);
+        b.append_data(&mut dh, "var/log/journal/", &[][..]).unwrap();
+
+        b.append_pax_extensions([
+            ("SCHILY.xattr.user.test", &b"line1\nline2\n13 path=evil"[..]),
+            ("mtime", &b"1700000001"[..]),
+        ])
+        .unwrap();
+        b.append_data(&mut header(3, 0o644), "var/log/journal/ok", &b"hi\n"[..]).unwrap();
+
+        let dest = scratch("pax-xattr-nl");
+        untar(&b.into_inner().unwrap()[..], &dest).expect("layer with 0x0a in SCHILY.xattr must unpack");
+        assert!(dest.join("var/log/journal").is_dir());
+        assert!(!dest.join("evil").exists());
+        assert_eq!(fs::read(dest.join("var/log/journal/ok")).unwrap(), b"hi\n");
+        if let Some(got) = xattr_of(&dest.join("var/log/journal"), c"user.test") {
+            assert_eq!(got, b"a\nb");
+            assert_eq!(
+                xattr_of(&dest.join("var/log/journal/ok"), c"user.test"),
+                Some(b"line1\nline2\n13 path=evil".to_vec())
+            );
+        }
+        let _ = fs::remove_dir_all(&dest);
     }
 }

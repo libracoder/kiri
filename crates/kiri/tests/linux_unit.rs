@@ -6,6 +6,11 @@
 
 use std::path::Path;
 
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "../../kiri-init/src/linux/tarnum.rs"]
+mod tarnum;
+
 fn service(rel: &str) -> Vec<(String, String)> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));

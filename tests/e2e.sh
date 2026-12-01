@@ -1928,6 +1928,13 @@ $D rmi $LT:retype2 >/dev/null 2>&1
 li special $LT:special
 t layer-special-files "character special file 1:3 1000000000 block special file 7:0 1000000000 fifo 0:0 1000000000 regular file 0:0 0 directory 0:0 0 symbolic link 0:0 0" \
   $D run --rm $LT:special sh -c 'stat -c "%F %t:%T %Y" /spec/null /spec/blk /spec/fifo /spec/zero /zdir /zlink | tr "\n" " "'
+# PAX SCHILY.xattr.* records are length-prefixed, so binary values containing
+# 0x0a (such as POSIX ACLs for gid 10 or multiline user.* xattrs) unpack
+# without failing on "malformed pax extension" or losing uid/gid (#1068).
+li paxxattr $LT:paxxattr
+t pax-xattr-newline "dir=directory file=3000000:3000001:ok evil=gone" \
+  $D run --rm $LT:paxxattr sh -c 'printf "dir=%s file=%s:%s:%s evil=%s\n" "$(stat -c %F /var/log/journal)" "$(stat -c %u /pax-file)" "$(stat -c %g /pax-file)" "$(cat /pax-file)" "$([ -e /evil ] && echo there || echo gone)"'
+$D rmi $LT:paxxattr >/dev/null 2>&1
 # An image with no layers at all starts, and fails as Docker's does, on the
 # missing command (#685); no buildx needed.
 t load-no-layers-run "stat /nothing: no such file" bash -c "$LI nolayers $LT:none --no-base --arch $LA | $D load -q >/dev/null && $D image inspect -f 'layers={{len .RootFS.Layers}}' $LT:none && $D run --rm $LT:none 2>&1 | tr A-Z a-z"
