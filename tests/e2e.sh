@@ -1429,6 +1429,7 @@ t health-start-interval "healthy" $D inspect -f '{{.State.Health.Status}}' hc-st
 t health-filter-unhealthy "hc-bad" $D ps --filter health=unhealthy --format '{{.Names}}'
 t health-filter-healthy "hc-ok" $D ps --filter health=healthy --format '{{.Names}}'
 $D rm -f hc-ok hc-bad hc-slow hc-start >/dev/null
+t health-start-interval-capped "healthy" bash -c "t0=\$(perl -MTime::HiRes=time -e 'printf \"%.3f\", time'); $D run -d --name hc-cap --health-cmd true --health-interval 2s --health-start-period 2s alpine sleep 120 >/dev/null && for _ in \$(seq 38); do [ \"\$($D inspect -f '{{.State.Health.Status}}' hc-cap)\" = healthy ] && break; sleep 0.1; done; st=\$($D inspect -f '{{.State.Health.Status}}' hc-cap); $D rm -f hc-cap >/dev/null 2>&1; perl -MTime::HiRes=time -e 'exit((time - \$ARGV[0]) < 4.0 ? 0 : 1)' \"\$t0\" && echo \"\$st\" || echo \"too-slow:\$st\""
 HC=$(mktemp -d); mkdir -p "$HC/app" "$HC/shared"
 # FROM a registry-qualified alpine: BuildKit asks the registry for a FROM
 # image's metadata even when the engine has it, and plain alpine is Docker Hub.

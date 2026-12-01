@@ -197,10 +197,17 @@ impl Health {
         }
     }
 
-    /// The wait before the next probe: the start interval while starting
-    /// inside the start period, the interval otherwise.
+    /// The wait before the next probe: while starting inside the start
+    /// period, the start interval capped to what remains of the start period
+    /// (floored at 1 ms so clock skew never spins), and the interval
+    /// otherwise.
     pub fn next_wait(&self, since_start: Duration, check: &Healthcheck) -> Duration {
-        if since_start < check.start_period() && self.status == STARTING { check.start_interval() } else { check.interval() }
+        const MIN_REMAINING: Duration = Duration::from_millis(1);
+        if let Some(remaining) = check.start_period().checked_sub(since_start).filter(|r| !r.is_zero() && self.status == STARTING) {
+            check.start_interval().min(remaining.max(MIN_REMAINING))
+        } else {
+            check.interval()
+        }
     }
 
     /// What `docker ps` puts in brackets after "Up …".
@@ -350,6 +357,44 @@ mod tests {
         assert_eq!(h.next_wait(Duration::from_secs(11), &check), DEFAULT_INTERVAL);
         h.record(probe(1), Duration::from_secs(11), &check);
         assert_eq!(h.status, UNHEALTHY);
+    }
+
+    #[test]
+    fn start_interval_is_capped_by_remaining_start_period() {
+        // #1052 / moby#52317: default start_interval (5s) > start_period (2s)
+        // must probe at 2s, not 5s.
+        let short_start = Healthcheck { interval: 2_000_000_000, start_period: 2_000_000_000, ..Default::default() };
+        let h = Health::default();
+        assert_eq!(h.next_wait(Duration::ZERO, &short_start), Duration::from_secs(2));
+        assert_eq!(h.next_wait(Duration::from_millis(500), &short_start), Duration::from_millis(1500));
+        assert_eq!(h.next_wait(Duration::from_secs(2), &short_start), Duration::from_secs(2));
+
+        // start_period = 7s with default start_interval = 5s: 5s first, then 2s remaining, then 30s interval.
+        let seven = Healthcheck { start_period: 7_000_000_000, ..Default::default() };
+        let mut h = Health::default();
+        assert_eq!(h.next_wait(Duration::ZERO, &seven), Duration::from_secs(5));
+        h.record(probe(1), Duration::from_secs(5), &seven);
+        assert_eq!(h.status, STARTING);
+        assert_eq!(h.next_wait(Duration::from_secs(5), &seven), Duration::from_secs(2));
+        assert_eq!(h.next_wait(Duration::from_secs(7), &seven), DEFAULT_INTERVAL);
+
+        // Explicit start_interval shorter than remaining is used until remaining shrinks below it.
+        let explicit = Healthcheck { interval: 30_000_000_000, start_period: 10_000_000_000, start_interval: 1_000_000_000, ..Default::default() };
+        let mut h = Health::default();
+        assert_eq!(h.next_wait(Duration::from_secs(3), &explicit), Duration::from_secs(1));
+        assert_eq!(h.next_wait(Duration::from_millis(9400), &explicit), Duration::from_millis(600));
+        // Sub-millisecond remaining floors at 1ms instead of busy-spinning, then transitions to interval.
+        assert_eq!(h.next_wait(Duration::from_nanos(9_999_999_900), &explicit), Duration::from_millis(1));
+        assert_eq!(h.next_wait(Duration::from_secs(10), &explicit), Duration::from_secs(30));
+
+        // Once healthy inside start_period, regular interval applies immediately.
+        h.record(probe(0), Duration::from_secs(2), &explicit);
+        assert_eq!(h.status, HEALTHY);
+        assert_eq!(h.next_wait(Duration::from_secs(2), &explicit), Duration::from_secs(30));
+
+        // start_period == 0 ignores start_interval and uses interval immediately.
+        let zero_period = Healthcheck { interval: 12_000_000_000, start_period: 0, start_interval: 1_000_000_000, ..Default::default() };
+        assert_eq!(Health::default().next_wait(Duration::ZERO, &zero_period), Duration::from_secs(12));
     }
 
     #[test]
