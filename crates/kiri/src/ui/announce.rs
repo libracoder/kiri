@@ -67,13 +67,15 @@ fn data_url(bytes: &[u8], sha256: &str) -> Option<String> {
 /// where it leads was not), and the whole fetch has a time limit, since the
 /// update check waits for it.
 fn fetch(url: &str) -> io::Result<Vec<u8>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let mut cfg = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(20)))
         .user_agent(concat!("kiri/", env!("CARGO_PKG_VERSION")))
-        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()))
-        .build()
-        .into();
+        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()));
+    if let Some(p) = crate::daemon::proxy::ureq_for_url(url) {
+        cfg = cfg.proxy(p);
+    }
+    let agent: ureq::Agent = cfg.build().into();
     agent.get(url).call().map_err(io::Error::other)?.body_mut().with_config().limit(MAX_IMAGE).read_to_vec().map_err(io::Error::other)
 }
 

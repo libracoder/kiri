@@ -101,16 +101,27 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 /// `kiri update`'s feed check or download forever.
 const STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    agent_for(FEED)
+}
+
+fn agent_for(url: &str) -> ureq::Agent {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(10)))
         .timeout_per_read(Some(STALL))
         .user_agent(concat!("kiri/", env!("CARGO_PKG_VERSION")))
         // The system's roots merged with webpki's, like the registry client
         // (#303); the feed often sits behind a corporate proxy's CA.
-        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()))
-        .build()
-        .into()
+        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()));
+    #[cfg(unix)]
+    if let Some(p) = crate::daemon::proxy::ureq_for_url(url) {
+        cfg = cfg.proxy(p);
+    }
+    #[cfg(not(unix))]
+    let _ = url;
+    cfg.build().into()
 }
 
 fn feed_url(env_override: Option<&str>) -> &str {
@@ -124,7 +135,7 @@ pub fn latest() -> io::Result<Release> {
 
 fn latest_from(url: &str) -> io::Result<Release> {
     let release = (|| -> io::Result<Release> {
-        let body = agent().get(url).call().map_err(io::Error::other)?.body_mut().with_config().limit(64 << 10).read_to_vec().map_err(io::Error::other)?;
+        let body = agent_for(url).get(url).call().map_err(io::Error::other)?.body_mut().with_config().limit(64 << 10).read_to_vec().map_err(io::Error::other)?;
         serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{url}: {e}")))
     })();
     #[cfg(unix)]
@@ -179,7 +190,7 @@ pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), c
 fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> io::Result<()> {
     // Download, hashing as it streams to disk.
     let tgz = dir.join("Kiri.tar.gz");
-    let mut resp = agent().get(&release.url).call().map_err(io::Error::other)?;
+    let mut resp = agent_for(&release.url).get(&release.url).call().map_err(io::Error::other)?;
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let mut body = resp.body_mut().with_config().limit(MAX_DOWNLOAD).reader();
     let mut out = std::fs::File::create(&tgz)?;

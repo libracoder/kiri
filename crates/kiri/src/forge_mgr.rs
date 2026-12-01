@@ -703,14 +703,16 @@ pub fn clear_cached_update() {
 
 // ---- Independent Release Feed & Verified Atomic Installer ----
 
-fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn http_agent_for(url: &str) -> ureq::Agent {
+    let mut cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_per_read(Some(Duration::from_secs(60)))
         .user_agent(concat!("kiri/", env!("CARGO_PKG_VERSION")))
-        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()))
-        .build()
-        .into()
+        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()));
+    if let Some(p) = crate::daemon::proxy::ureq_for_url(url) {
+        cfg = cfg.proxy(p);
+    }
+    cfg.build().into()
 }
 
 fn is_loopback_http(url: &str) -> bool {
@@ -814,7 +816,7 @@ pub fn fetch_latest_release() -> io::Result<ForgeRelease> {
     let override_url = env_nonempty("KIRI_FORGE_UPDATE_URL");
     let feed_url = override_url.as_deref().unwrap_or(DEFAULT_FEED);
     validate_feed_or_download_url(feed_url, override_url.as_deref())?;
-    let body = http_agent()
+    let body = http_agent_for(feed_url)
         .get(feed_url)
         .call()
         .map_err(io::Error::other)?
@@ -1516,7 +1518,7 @@ fn fetch_bounded_https(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
             format!("refusing non-HTTPS release checksum URL: {url}"),
         ));
     }
-    let bytes = http_agent()
+    let bytes = http_agent_for(url)
         .get(url)
         .call()
         .map_err(io::Error::other)?
@@ -1566,7 +1568,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
     let _cleanup = StagingCleanup(staging.clone());
 
     let archive_path = staging.join("download.bin");
-    let mut resp = http_agent().get(&rel.url).call().map_err(io::Error::other)?;
+    let mut resp = http_agent_for(&rel.url).get(&rel.url).call().map_err(io::Error::other)?;
     let mut reader = resp.body_mut().with_config().limit(MAX_FORGE_DOWNLOAD + 1).reader();
     let mut out = fs::OpenOptions::new()
         .write(true)
@@ -2130,6 +2132,271 @@ aZpjwjTqlQim0SoR4FehVGlZ
         assert!(is_kiri_multicall(&link));
         assert!(probe_binary(&link).is_none());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn spawn_connect_proxy() -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::BufRead as _;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let seen_conn = std::sync::Arc::clone(&seen_srv);
+                std::thread::spawn(move || {
+                    let Ok(mut client_write) = client.try_clone() else { return };
+                    let mut reader = BufReader::new(client);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    if parts.next() != Some("CONNECT") {
+                        let _ = client_write.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    let Some(target) = parts.next().map(str::to_owned) else { return };
+                    seen_conn.lock().unwrap().push(target.clone());
+                    let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                        let _ = client_write.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+                        return;
+                    };
+                    if client_write.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+                        return;
+                    }
+                    let buffered = reader.buffer().to_vec();
+                    if !buffered.is_empty() && upstream.write_all(&buffered).is_err() {
+                        return;
+                    }
+                    let mut client_read = reader.into_inner();
+                    let Ok(mut upstream_read) = upstream.try_clone() else { return };
+                    let t = std::thread::spawn(move || {
+                        let _ = io::copy(&mut upstream_read, &mut client_write);
+                        let _ = client_write.shutdown(std::net::Shutdown::Write);
+                    });
+                    let _ = io::copy(&mut client_read, &mut upstream);
+                    let _ = upstream.shutdown(std::net::Shutdown::Write);
+                    let _ = t.join();
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn honours_relayed_daemon_proxy_custom_settings_no_proxy_and_cli_env() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::daemon::proxy::reset_for_test();
+        let tmp = std::env::temp_dir().join(format!("kiri-forge-proxy-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let prev_vars: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "KIRI_FORGE_DIR",
+            "KIRI_FORGE_BIN",
+            "KIRI_FORGE_UPDATE_URL",
+            "KIRI_FORGE_PUBLIC_KEY",
+            "KIRI_FORGE_ALLOW_LOOPBACK_HTTP",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_hex: String = kp.public_key().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+        let script = b"#!/bin/sh\nif [ \"$1\" = \"version\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"name\":\"kiri-forge\",\"version\":\"0.4.1\",\"protocol\":1}\\n'\n  exit 0\nfi\nexit 1\n";
+        let archive = make_tgz("bin/kiri-forge", script);
+        let sha256: String = Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
+        let sig = b64::encode(kp.sign(&archive).as_ref());
+
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_port = origin_addr.port();
+        let base = format!("http://{origin_addr}");
+        let feed_body = json!({
+            "version": "0.4.1",
+            "url": format!("{base}/kiri-forge.tar.gz"),
+            "sha256": sha256,
+            "signature": sig,
+            "notes": "Proxy support",
+        })
+        .to_string();
+        let archive_srv = archive.clone();
+        std::thread::spawn(move || {
+            for mut stream in origin.incoming().flatten() {
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                if head.starts_with("GET /feed.json") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed_body}",
+                        feed_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if head.starts_with("GET /kiri-forge.tar.gz") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive_srv.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&archive_srv);
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        // Reserve a guaranteed-closed port to stand in for Windows' unreachable 127.0.0.1:7890 inside WSL2.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let (relay_port, relay_seen) = spawn_connect_proxy();
+        let (custom_port, custom_seen) = spawn_connect_proxy();
+        let (env_port, env_seen) = spawn_connect_proxy();
+
+        let install_dir = tmp.join("forge-install");
+        // SAFETY: serialized under `TEST_ENV_LOCK` in unit tests.
+        unsafe {
+            for k in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "KIRI_FORGE_BIN"] {
+                std::env::remove_var(k);
+            }
+            std::env::set_var("KIRI_FORGE_DIR", &install_dir);
+            std::env::set_var("KIRI_FORGE_UPDATE_URL", format!("{base}/feed.json"));
+            std::env::set_var("KIRI_FORGE_PUBLIC_KEY", &pub_hex);
+        }
+
+        // 1. Relayed Windows/daemon proxy (`set_host` + `set_relay`) with env vars unset:
+        //    routes feed check, archive install, and `tools::download` through `relay_port`.
+        crate::daemon::proxy::set_host(crate::daemon::proxy::Effective {
+            http: Some(format!("http://127.0.0.1:{dead_port}")),
+            https: Some(format!("http://127.0.0.1:{dead_port}")),
+            no_proxy: vec![],
+            pac: false,
+        });
+        crate::daemon::proxy::set_relay(HashMap::from([(dead_port, relay_port)]));
+        assert_eq!(
+            crate::daemon::proxy::effective_dialled().https.as_deref(),
+            Some(format!("http://127.0.0.1:{relay_port}").as_str())
+        );
+
+        let chk = check_update().unwrap();
+        assert_eq!(chk.latest, "0.4.1");
+        let installed = install_latest().unwrap();
+        assert_eq!(installed.version, "0.4.1");
+        let tool_dest = tmp.join("tool.tgz");
+        crate::tools::download(&crate::tools::agent(), &format!("{base}/kiri-forge.tar.gz"), &tool_dest, &mut |_| {}).unwrap();
+        assert_eq!(fs::read(&tool_dest).unwrap(), archive);
+        let relayed = relay_seen.lock().unwrap().clone();
+        assert_eq!(
+            relayed,
+            vec![origin_addr.to_string(), origin_addr.to_string(), origin_addr.to_string(), origin_addr.to_string()],
+            "check_update, install_latest (feed + archive), and tools::download must all tunnel through the WSL relay: {relayed:?}"
+        );
+
+        // 2. Custom proxy in Settings -> Network routes feed check and archive install through `custom_port`.
+        crate::daemon::proxy::reset_for_test();
+        let proxy_json = tmp.join("proxy.json");
+        crate::daemon::proxy::set_test_path(Some(proxy_json.clone()));
+        crate::daemon::proxy::save(&json!({
+            "mode": "custom",
+            "http": format!("127.0.0.1:{custom_port}"),
+            "https": format!("http://127.0.0.1:{custom_port}"),
+            "no_proxy": "",
+            "containers": false,
+        }))
+        .unwrap();
+        let _ = fs::remove_dir_all(&install_dir);
+        invalidate_probe_cache();
+        assert_eq!(check_update().unwrap().latest, "0.4.1");
+        assert_eq!(install_latest().unwrap().version, "0.4.1");
+        assert_eq!(custom_seen.lock().unwrap().len(), 3, "feed check + install feed + archive through custom proxy");
+
+        // 3. `no_proxy` matching target host (both `host:port` and bare host) bypasses a dead proxy.
+        for rule in [format!("127.0.0.1:{origin_port}"), "127.0.0.1".to_owned()] {
+            crate::daemon::proxy::save(&json!({
+                "mode": "custom",
+                "http": format!("http://127.0.0.1:{dead_port}"),
+                "https": format!("http://127.0.0.1:{dead_port}"),
+                "no_proxy": format!("example.corp, {rule}"),
+                "containers": false,
+            }))
+            .unwrap();
+            assert_eq!(check_update().unwrap().latest, "0.4.1", "no_proxy rule {rule} must bypass dead proxy");
+        }
+        // Non-matching port in `no_proxy` must NOT bypass the proxy (so dead_port fails).
+        crate::daemon::proxy::save(&json!({
+            "mode": "custom",
+            "http": format!("http://127.0.0.1:{dead_port}"),
+            "https": format!("http://127.0.0.1:{dead_port}"),
+            "no_proxy": format!("127.0.0.1:{}", origin_port.wrapping_add(1)),
+            "containers": false,
+        }))
+        .unwrap();
+        assert!(check_update().is_err(), "non-matching host:port in no_proxy must still use proxy");
+
+        // 4. Settings -> Network `"mode": "none"` overrides `HTTPS_PROXY` from the environment.
+        unsafe {
+            std::env::set_var("HTTPS_PROXY", format!("http://127.0.0.1:{dead_port}"));
+            std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{dead_port}"));
+        }
+        crate::daemon::proxy::save(&json!({
+            "mode": "none",
+            "http": "",
+            "https": "",
+            "no_proxy": "",
+            "containers": false,
+        }))
+        .unwrap();
+        assert_eq!(check_update().unwrap().latest, "0.4.1", "mode=none must disable env proxy");
+
+        // 5. Standalone CLI path (no daemon proxy state) honours `HTTPS_PROXY` and `NO_PROXY` from env.
+        crate::daemon::proxy::reset_for_test();
+        unsafe {
+            std::env::set_var("HTTPS_PROXY", format!("http://127.0.0.1:{env_port}"));
+            std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{env_port}"));
+            std::env::remove_var("NO_PROXY");
+        }
+        let _ = fs::remove_dir_all(&install_dir);
+        invalidate_probe_cache();
+        assert_eq!(check_update().unwrap().latest, "0.4.1");
+        assert_eq!(install_latest().unwrap().version, "0.4.1");
+        assert_eq!(env_seen.lock().unwrap().len(), 3, "standalone CLI must honour HTTPS_PROXY/HTTP_PROXY");
+
+        unsafe {
+            std::env::set_var("HTTPS_PROXY", format!("http://127.0.0.1:{dead_port}"));
+            std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{dead_port}"));
+            std::env::set_var("NO_PROXY", format!("localhost,127.0.0.1:{origin_port}"));
+        }
+        assert_eq!(check_update().unwrap().latest, "0.4.1", "standalone CLI must honour NO_PROXY");
+
+        crate::daemon::proxy::reset_for_test();
+        unsafe {
+            for (k, v) in prev_vars {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

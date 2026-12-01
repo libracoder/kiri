@@ -39,6 +39,10 @@ pub fn lite() -> bool {
 const STALL: Duration = Duration::from_secs(60);
 
 pub(crate) fn agent() -> ureq::Agent {
+    agent_with_proxy(crate::daemon::proxy::ureq_proxy())
+}
+
+fn agent_with_proxy(proxy: Option<Option<ureq::Proxy>>) -> ureq::Agent {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(STALL))
@@ -46,9 +50,8 @@ pub(crate) fn agent() -> ureq::Agent {
         // The system's roots merged with webpki's, like the registry client
         // (#303); downloads run behind the same corporate proxies.
         .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()));
-    let e = crate::daemon::proxy::effective();
-    if let Some(p) = e.https.or(e.http).and_then(|u| ureq::Proxy::new(&u).ok()) {
-        cfg = cfg.proxy(Some(p));
+    if let Some(p) = proxy {
+        cfg = cfg.proxy(p);
     }
     cfg.build().into()
 }
@@ -80,7 +83,14 @@ pub fn verify(path: &Path, want: &str) -> io::Result<()> {
 
 /// One download into `to`, reporting percent as it goes.
 pub(crate) fn download(agent: &ureq::Agent, url: &str, to: &Path, progress: &mut dyn FnMut(u8)) -> io::Result<()> {
-    let resp = agent.get(url).call().map_err(|e| io::Error::other(format!("{url}: {e}")))?;
+    let bypass;
+    let use_agent = if agent.config().proxy().is_some() && matches!(crate::daemon::proxy::ureq_for_url(url), Some(None)) {
+        bypass = agent_with_proxy(Some(None));
+        &bypass
+    } else {
+        agent
+    };
+    let resp = use_agent.get(url).call().map_err(|e| io::Error::other(format!("{url}: {e}")))?;
     let total: Option<u64> = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     let mut body = resp.into_body().into_reader();
     let mut out = std::fs::File::create(to)?;

@@ -9233,16 +9233,20 @@ mod resources_disk_tests {
         }
 
         // GET /kiri/proxy from Caller::Wsl and Caller::Container redacts credentials.
-        super::super::proxy::set_host(super::super::proxy::Effective {
-            http: Some("http://user:topsecret@127.0.0.1:8080".into()),
-            https: Some("http://user:topsecret@127.0.0.1:8443".into()),
-            no_proxy: vec![],
-            pac: false,
-        });
-        let wsl_rep = super::super::proxy::report_for(&Caller::Wsl("Ubuntu".into())).to_string();
-        let ctr_rep = super::super::proxy::report_for(&Caller::Container).to_string();
-        assert!(!wsl_rep.contains("topsecret"), "{wsl_rep}");
-        assert!(!ctr_rep.contains("topsecret"), "{ctr_rep}");
+        {
+            let _proxy_guard = crate::forge_mgr::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            super::super::proxy::set_host(super::super::proxy::Effective {
+                http: Some("http://user:topsecret@127.0.0.1:8080".into()),
+                https: Some("http://user:topsecret@127.0.0.1:8443".into()),
+                no_proxy: vec![],
+                pac: false,
+            });
+            let wsl_rep = super::super::proxy::report_for(&Caller::Wsl("Ubuntu".into())).to_string();
+            let ctr_rep = super::super::proxy::report_for(&Caller::Container).to_string();
+            super::super::proxy::reset_for_test();
+            assert!(!wsl_rep.contains("topsecret"), "{wsl_rep}");
+            assert!(!ctr_rep.contains("topsecret"), "{ctr_rep}");
+        }
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);

@@ -30,7 +30,8 @@ pub use connect::tls_config;
 pub use mirror::Mirror;
 pub use reference::Reference;
 pub use registry::{
-    Client, ConfigSource, Credentials, LooseCredentials, Platform, Progress, PushProgress, set_config_source,
-    set_proxy_source,
+    Client, ConfigSource, Credentials, LooseCredentials, Platform, Progress, ProxyChoice, PushProgress,
+    configured_proxy_for_url, has_proxy_source, no_proxy_matches_url, set_config_source, set_proxy_source, ureq_proxy,
+    ureq_proxy_for_url,
 };
 pub use store::{Image, Layer, RunConfig, Store};

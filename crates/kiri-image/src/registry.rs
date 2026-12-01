@@ -411,6 +411,11 @@ pub fn set_proxy_source(f: ProxySource) {
     let _ = PROXY_SOURCE.set(f);
 }
 
+/// Whether a daemon [`ProxySource`] has been installed for this process.
+pub fn has_proxy_source() -> bool {
+    PROXY_SOURCE.get().is_some()
+}
+
 /// Where the program reads daemon.json's registry settings
 /// (`insecure-registries`, `registry-mirrors`), installed once at startup as
 /// the proxy source is. Without one (the CLI's own pulls, tests) there are
@@ -423,9 +428,12 @@ pub fn set_config_source(f: ConfigSource) {
     let _ = CONFIG_SOURCE.set(f);
 }
 
-type ProxyChoice = Option<Option<(String, Vec<String>)>>;
+pub type ProxyChoice = Option<Option<(String, Vec<String>)>>;
 
-fn proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
+/// Converts a [`ProxyChoice`] (`None`: leave `ureq` environment defaults;
+/// `Some(None)`: disable proxy; `Some(Some((url, skip)))`: explicit proxy with
+/// `no_proxy` bypass rules) into `ureq`'s proxy configuration.
+pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
     let Some((url, skip)) = chosen? else { return Some(None) };
     let parsed = ureq::Proxy::new(&url).ok()?;
     let mut b = ureq::Proxy::builder(parsed.protocol()).host(parsed.host()).port(parsed.port());
@@ -435,10 +443,86 @@ fn proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
     if let Some(p) = parsed.password() {
         b = b.password(p);
     }
-    for s in &skip {
+    for s in skip.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         b = b.no_proxy(s);
     }
     b.build().ok().map(Some)
+}
+
+/// Whether `url` matches any `no_proxy` entry in `skip`, supporting exact
+/// hosts, `*.domain` and `.domain` suffixes, IPv6 bracketed literals, `*`, and
+/// `host:port` rules (which `ureq::Proxy` does not match on its own because
+/// `Uri::host()` omits the port).
+pub fn no_proxy_matches_url(url: &str, skip: &[String]) -> bool {
+    let Some((_, url_host, url_port)) = origin_of(url) else { return false };
+    for raw in skip {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let Ok(want_port) = named_port(&entry) else { continue };
+        if let Some(p) = want_port
+            && p != url_port
+        {
+            continue;
+        }
+        let pat_raw = without_port(&entry);
+        let pat = crate::config::canonical(pat_raw).unwrap_or_else(|| pat_raw.to_owned());
+        if pat == url_host {
+            return true;
+        }
+        if let Some(suf) = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.'))
+            && !suf.is_empty()
+            && url_host.len() > suf.len() + 1
+            && url_host.ends_with(suf)
+            && url_host.as_bytes()[url_host.len() - suf.len() - 1] == b'.'
+        {
+            return true;
+        }
+        if let Some(pre) = pat.strip_suffix('*')
+            && !pre.is_empty()
+            && url_host.starts_with(pre)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Like [`ureq_proxy`], additionally bypassing the proxy when `url` matches a
+/// `no_proxy` rule (including `host:port` entries, or `NO_PROXY` from the
+/// environment when `chosen` is `None`).
+pub fn ureq_proxy_for_url(chosen: ProxyChoice, url: &str) -> Option<Option<ureq::Proxy>> {
+    match chosen {
+        None => {
+            let env_skip = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).ok();
+            if let Some(raw) = env_skip {
+                let list: Vec<String> = raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+                if no_proxy_matches_url(url, &list) {
+                    return Some(None);
+                }
+            }
+            None
+        }
+        Some(None) => Some(None),
+        Some(Some((proxy_url, skip))) => {
+            if no_proxy_matches_url(url, &skip) {
+                Some(None)
+            } else {
+                ureq_proxy(Some(Some((proxy_url, skip))))
+            }
+        }
+    }
+}
+
+/// Returns the `ureq` proxy configured via [`set_proxy_source`] for `url`, or
+/// `None` when no daemon proxy source was installed.
+pub fn configured_proxy_for_url(url: &str) -> Option<Option<ureq::Proxy>> {
+    let f = PROXY_SOURCE.get()?;
+    ureq_proxy_for_url(f(), url)
 }
 
 /// The `host[:port]` a URL names, lowercase.
@@ -617,7 +701,7 @@ fn cached_agent(slot: &Mutex<Option<(ProxyChoice, u64, ureq::Agent)>>, insecure:
     } else {
         cfg = cfg.tls_config(crate::tls_config(&crate::roots::trusted()));
     }
-    if let Some(p) = proxy(chosen.clone()) {
+    if let Some(p) = ureq_proxy(chosen.clone()) {
         cfg = cfg.proxy(p);
     }
     // Happy Eyeballs rather than ureq's one address after another, so an

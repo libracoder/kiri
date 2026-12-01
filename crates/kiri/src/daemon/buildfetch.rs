@@ -24,9 +24,9 @@ struct Bounds {
 /// An agent for one request of a build: its connections are made by
 /// [`Tcp`], so the build's cancel ends a connect, and closes a connection
 /// at once (`while_not_cancelled` shuts it down; dropped, it is reset).
-fn agent_with(bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
+fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
     use ureq::unversioned::transport::{ConnectProxyConnector, Connector as _, RustlsConnector};
-    let config = ureq::Agent::config_builder()
+    let mut cfg = ureq::Agent::config_builder()
         // Any status is the core's to judge (`invalid response status N`).
         .http_status_as_error(false)
         // At most 10, as Go's client follows them.
@@ -39,8 +39,13 @@ fn agent_with(bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
         .timeout_global(bounds.global)
         .timeout_per_read(bounds.per_read)
         .user_agent(concat!("kiri/", env!("CARGO_PKG_VERSION")))
-        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()))
-        .build();
+        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()));
+    if url.parse::<ureq::http::Uri>().ok().and_then(|u| host_name_addr(&u)).is_some() {
+        cfg = cfg.proxy(None);
+    } else if let Some(p) = kiri_image::configured_proxy_for_url(url) {
+        cfg = cfg.proxy(p);
+    }
+    let config = cfg.build();
     // ureq's own chain (a CONNECT proxy, TCP, TLS), with the TCP step ours.
     let connector = ().chain(ConnectProxyConnector::default()).chain(Tcp { cancel: cancel.clone() }).chain(RustlsConnector::default());
     if cfg!(target_os = "macos") {
@@ -384,7 +389,7 @@ fn fetch(url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Ca
     if cancel.is_cancelled() {
         return Err(Error::Io(canceled()));
     }
-    let agent = agent_with(bounds, cancel);
+    let agent = agent_with(url, bounds, cancel);
     let got = while_not_cancelled(&agent, cancel, || -> Result<HttpReply, Error> {
         let mut resp = agent.get(url).call().map_err(|e| failed(&e))?;
         let status = resp.status().as_u16();

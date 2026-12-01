@@ -100,8 +100,14 @@ fn command_in(root: &Path, args: &[&str]) -> Command {
     c.args(args)
         .env("GRYPE_DB_CACHE_DIR", root.join("scanner/db"))
         .env("GRYPE_CHECK_FOR_APP_UPDATE", "false");
-    let p = crate::daemon::proxy::effective();
-    if let Some(u) = &p.https {
+    if crate::daemon::proxy::is_disabled() {
+        for k in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"] {
+            c.env_remove(k);
+        }
+        return c;
+    }
+    let p = crate::daemon::proxy::effective_dialled();
+    if let Some(u) = p.https.as_deref().or(p.http.as_deref()) {
         c.env("HTTPS_PROXY", u);
     }
     if let Some(u) = &p.http {
