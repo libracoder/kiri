@@ -621,6 +621,7 @@ impl Store {
         if let Ok(h) = digest_hex(digest) {
             self.with_stamps(|s| s.remove(h));
         }
+        crate::compress::forget_gzip_meta(&self.root, &[digest.to_owned()]);
         let dropped = self.drop_images_naming(&[digest.to_owned()]).unwrap_or_default();
         log_error(&format!("removed damaged blob {digest} ({why}){}", dropped_text(&dropped)));
     }
@@ -742,6 +743,7 @@ impl Store {
                             self.remove_layer_tar(d);
                         }
                         self.with_stamps(|s| s.remove(hex));
+                        crate::compress::forget_gzip_meta(&self.root, &[d.to_owned()]);
                         bad.push(d.to_owned());
                     }
                 }
@@ -1095,6 +1097,7 @@ impl Store {
             }
         }
         self.forget_diff_ids(&deleted);
+        crate::compress::forget_gzip_meta(&self.root, &deleted);
     }
 
     /// Deletes the blob `digest` if no image uses it and nothing holds it,
@@ -1104,7 +1107,9 @@ impl Store {
         let _lock = self.lock_index()?;
         let images = self.read_locked()?;
         if !images.iter().any(|i| i.referenced_digests().any(|r| r == digest)) && self.remove_unpinned(digest) {
-            self.forget_diff_ids(&[digest.to_owned()]);
+            let deleted = [digest.to_owned()];
+            self.forget_diff_ids(&deleted);
+            crate::compress::forget_gzip_meta(&self.root, &deleted);
         }
         Ok(())
     }

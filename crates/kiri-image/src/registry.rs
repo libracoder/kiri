@@ -2024,26 +2024,17 @@ impl Client {
         let _held = crate::archive::hold(store, std::slice::from_ref(image))?;
         let config_path = store.verified_blob_path(&image.config_digest)?;
         let config_size = std::fs::metadata(&config_path)?.len();
-        // Layers go out as BuildKit pushes them: plain-tar ones gzipped
-        // (compress.rs); the temporary copies go when `out` does.
-        let out: Vec<crate::compress::Outgoing> = image.layers.iter().map(|l| crate::compress::outgoing(store, l)).collect::<io::Result<_>>()?;
-        let blobs: Vec<(String, u64, std::path::PathBuf)> = out
-            .iter()
-            .map(|o| (o.layer.digest.clone(), o.layer.size, o.path.clone()))
-            .chain(std::iter::once((image.config_digest.clone(), config_size, config_path)))
-            .collect();
-        for (digest, size, path) in &blobs {
+        let blob_exists = |digest: &str| -> Result<bool, Error> {
             let url = format!("{base}/v2/{repo}/blobs/{digest}");
             let owner = url_host(&url).unwrap_or_default();
             // Redirects (to where the registry keeps the blob) are followed
             // hop by hop, as a GET's are: the blob is there only if the
             // last answer says so.
             let head = self.authed(target, "pull,push", |auth| self.head_following(&url, &owner, auth))?;
-            if head.status().as_u16() == 200 {
-                progress(PushProgress::Exists { digest: digest.clone() });
-                continue;
-            }
-            progress(PushProgress::Uploading { digest: digest.clone(), size: *size });
+            Ok(head.status().as_u16() == 200)
+        };
+        let upload_blob = |digest: &str, size: u64, path: &std::path::Path| -> Result<(), Error> {
+            progress(PushProgress::Uploading { digest: digest.to_owned(), size });
             // Start an upload session, then send the blob in one PUT.
             let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
             let started = self.authed(target, "pull,push", |auth| {
@@ -2077,13 +2068,57 @@ impl Client {
                 req.send(ureq::SendBody::from_reader(&mut f))
             })?;
             ok(put, &put_url)?;
-            progress(PushProgress::Pushed { digest: digest.clone() });
+            progress(PushProgress::Pushed { digest: digest.to_owned() });
+            Ok(())
+        };
+
+        // Layers go out as BuildKit pushes them: plain-tar ones gzipped
+        // (compress.rs). When a plain-tar layer already has a cached gzip
+        // digest stamp (#1070), probe HEAD first and skip recompressing it
+        // whenever the registry already holds the blob.
+        let mut pushed_layers = Vec::with_capacity(image.layers.len());
+        for l in &image.layers {
+            if !crate::compress::will_gzip(store, l) {
+                let path = store.verified_blob_path(&l.digest)?;
+                if blob_exists(&l.digest)? {
+                    progress(PushProgress::Exists { digest: l.digest.clone() });
+                } else {
+                    upload_blob(&l.digest, l.size, &path)?;
+                }
+                pushed_layers.push(l.clone());
+            } else if let Some(cached) = crate::compress::cached_outgoing_layer(store, l)? {
+                if blob_exists(&cached.digest)? {
+                    progress(PushProgress::Exists { digest: cached.digest.clone() });
+                    pushed_layers.push(cached);
+                } else {
+                    let out = crate::compress::outgoing(store, l)?;
+                    if out.layer.digest != cached.digest && blob_exists(&out.layer.digest)? {
+                        progress(PushProgress::Exists { digest: out.layer.digest.clone() });
+                    } else {
+                        upload_blob(&out.layer.digest, out.layer.size, &out.path)?;
+                    }
+                    pushed_layers.push(out.layer.clone());
+                }
+            } else {
+                let out = crate::compress::outgoing(store, l)?;
+                if blob_exists(&out.layer.digest)? {
+                    progress(PushProgress::Exists { digest: out.layer.digest.clone() });
+                } else {
+                    upload_blob(&out.layer.digest, out.layer.size, &out.path)?;
+                }
+                pushed_layers.push(out.layer.clone());
+            }
+        }
+        if blob_exists(&image.config_digest)? {
+            progress(PushProgress::Exists { digest: image.config_digest.clone() });
+        } else {
+            upload_blob(&image.config_digest, config_size, &config_path)?;
         }
         let manifest = serde_json::json!({
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST,
             "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": image.config_digest, "size": config_size},
-            "layers": out.iter().map(|o| serde_json::json!({"mediaType": oci_layer_type(&o.layer.media_type), "digest": o.layer.digest, "size": o.layer.size})).collect::<Vec<_>>(),
+            "layers": pushed_layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
         });
         let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?;
         let url = format!("{base}/v2/{repo}/manifests/{}", target.reference);
@@ -3002,6 +3037,184 @@ mod tests {
         assert_eq!(sent[..10], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
         assert!(sent.len() < tar.len() / 4);
         assert!(!blobs.contains_key(&layer), "the plain tar was pushed");
+        assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_push_probes_head_from_gzip_stamp_without_recompressing_and_lazily_compresses_on_404() {
+        use std::io::Write as _;
+        use std::sync::{Arc, Mutex};
+
+        type StatefulLog = (Arc<Mutex<HashMap<String, Vec<u8>>>>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u8>>>);
+        fn stateful_push_server() -> (String, std::thread::JoinHandle<()>, StatefulLog) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+            let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+            let puts: Arc<Mutex<Vec<String>>> = Arc::default();
+            let manifest: Arc<Mutex<Vec<u8>>> = Arc::default();
+            let (b2, h2, p2, m2) = (blobs.clone(), heads.clone(), puts.clone(), manifest.clone());
+            let served = std::thread::spawn(move || {
+                'conns: for c in listener.incoming() {
+                    let c = c.unwrap();
+                    let mut first = [0u8; 1];
+                    if c.peek(&mut first).unwrap_or(0) == 1 && first[0] == 0x16 {
+                        let _ = std::io::Write::write_all(&mut &c, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                    let mut c = std::io::BufReader::new(c);
+                    loop {
+                        let mut head = String::new();
+                        let mut line = String::new();
+                        while line != "\r\n" {
+                            line.clear();
+                            if std::io::BufRead::read_line(&mut c, &mut line).unwrap_or(0) == 0 {
+                                continue 'conns;
+                            }
+                            head.push_str(&line);
+                        }
+                        let first = head.lines().next().unwrap_or_default().to_owned();
+                        if first.starts_with("QUIT") {
+                            break 'conns;
+                        }
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        let mut body = vec![0u8; len];
+                        c.read_exact(&mut body).unwrap();
+                        let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+                        if first.starts_with("GET /v2/ ") {
+                            let _ = c.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                            continue 'conns;
+                        }
+                        let reply = if first.starts_with("HEAD ") {
+                            let digest = path.rsplit('/').next().unwrap_or_default().to_owned();
+                            h2.lock().unwrap().push(digest.clone());
+                            if let Some(existing) = b2.lock().unwrap().get(&digest) {
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", existing.len())
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
+                            }
+                        } else if first.starts_with("POST ") {
+                            "HTTP/1.1 202 Accepted\r\nLocation: /v2/t/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        } else if path.contains("/manifests/") {
+                            *m2.lock().unwrap() = body;
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        } else {
+                            let digest = path.split("digest=").nth(1).unwrap_or_default().to_owned();
+                            p2.lock().unwrap().push(digest.clone());
+                            b2.lock().unwrap().insert(digest, body);
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        };
+                        c.get_mut().write_all(reply.as_bytes()).unwrap();
+                    }
+                }
+            });
+            (host, served, (blobs, heads, puts, manifest))
+        }
+
+        let root = std::env::temp_dir().join(format!("kiri-push-stamp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        store.use_native_checks();
+        let put = |s: &Store, bytes: &[u8]| {
+            let mut w = s.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+
+        let base_tar = crate::diffid::testing::layer_tar("bin/sh", b"pulled-base\n");
+        let base_gz = crate::diffid::testing::gzip(&base_tar);
+        let (base_digest, base_sz) = put(&store, &base_gz);
+        let l_pulled = Layer { digest: base_digest.clone(), size: base_sz, media_type: crate::compress::GZIP_LAYER.into() };
+
+        let plain1_bytes = crate::diffid::testing::layer_tar("opt/deps1", &"pip-wheel-data\n".repeat(4000).into_bytes());
+        let plain2_bytes = crate::diffid::testing::layer_tar("opt/deps2", &"npm-module-data\n".repeat(4000).into_bytes());
+        let (p1_digest, p1_sz) = put(&store, &plain1_bytes);
+        let (p2_digest, p2_sz) = put(&store, &plain2_bytes);
+        let l_plain1 = Layer { digest: p1_digest.clone(), size: p1_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let l_plain2 = Layer { digest: p2_digest.clone(), size: p2_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+
+        let cfg_v1_val = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [sha256_digest(&base_tar), &p1_digest, &p2_digest]},
+        });
+        let (cfg_v1, _) = put(&store, &serde_json::to_vec(&cfg_v1_val).unwrap());
+        let img_v1 = crate::archive::from_config("app:v1".into(), &cfg_v1, &cfg_v1_val, vec![l_pulled.clone(), l_plain1.clone(), l_plain2.clone()]);
+        store.put_image(img_v1.clone()).unwrap();
+
+        let (host1, srv1, (blobs1, heads1, puts1, man1)) = stateful_push_server();
+        let target1 = Reference::parse(&format!("{host1}/t:1")).unwrap();
+
+        // 1. First push compresses the 2 plain-tar layers once, uploads all 4 blobs, and writes stamps.
+        test_client().push(&store, &img_v1, &target1, &|_| {}).unwrap();
+        assert_eq!(crate::compress::layers_gzipped(&store), 2);
+        assert_eq!(puts1.lock().unwrap().len(), 4);
+        assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+
+        // 2. Simulate daemon restart + incremental build adding a small top layer;
+        //    unchanged base plain-tar layers hit HEAD -> 200 with 0 recompressions!
+        crate::compress::reset_gzip_cache_for_test();
+        let store2 = Store::open(&root).unwrap();
+        store2.use_native_checks();
+        assert_eq!(crate::compress::layers_gzipped(&store2), 0);
+
+        let top_bytes = crate::diffid::testing::layer_tar("stamp.txt", b"2026-12-01\n");
+        let (top_digest, top_sz) = put(&store2, &top_bytes);
+        let l_top = Layer { digest: top_digest.clone(), size: top_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let cfg_v2_val = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [sha256_digest(&base_tar), &p1_digest, &p2_digest, &top_digest]},
+        });
+        let (cfg_v2, _) = put(&store2, &serde_json::to_vec(&cfg_v2_val).unwrap());
+        let img_v2 = crate::archive::from_config(
+            "app:v2".into(),
+            &cfg_v2,
+            &cfg_v2_val,
+            vec![l_pulled.clone(), l_plain1.clone(), l_plain2.clone(), l_top.clone()],
+        );
+        store2.put_image(img_v2.clone()).unwrap();
+
+        heads1.lock().unwrap().clear();
+        puts1.lock().unwrap().clear();
+        let events = Mutex::new(Vec::new());
+        test_client().push(&store2, &img_v2, &target1, &|p| events.lock().unwrap().push(p)).unwrap();
+        // Only the 1 new top layer was compressed; the 2 unchanged plain-tar layers compressed 0 bytes!
+        assert_eq!(crate::compress::layers_gzipped(&store2), 1);
+        assert_eq!(heads1.lock().unwrap().len(), 5);
+        assert_eq!(puts1.lock().unwrap().len(), 2, "only top layer + v2 config uploaded");
+        let exists_count = events.lock().unwrap().iter().filter(|e| matches!(e, PushProgress::Exists { .. })).count();
+        assert_eq!(exists_count, 3);
+        let man1_bytes = man1.lock().unwrap().clone();
+
+        // 3. Pushing img_v2 to a second empty registry sees HEAD -> 404, lazily compresses all 3
+        //    plain-tar layers on demand, and uploads an identical manifest and verified blobs.
+        let (host2, srv2, (blobs2, _heads2, puts2, man2)) = stateful_push_server();
+        let target2 = Reference::parse(&format!("{host2}/t:1")).unwrap();
+        test_client().push(&store2, &img_v2, &target2, &|_| {}).unwrap();
+        assert_eq!(crate::compress::layers_gzipped(&store2), 1 + 3);
+        assert_eq!(puts2.lock().unwrap().len(), 5);
+        assert_eq!(*man2.lock().unwrap(), man1_bytes);
+        for (d, b) in blobs2.lock().unwrap().iter() {
+            assert_eq!(&sha256_digest(b), d);
+            assert_eq!(blobs1.lock().unwrap().get(d), Some(b));
+        }
+
+        quit(&host1);
+        quit(&host2);
+        srv1.join().unwrap();
+        srv2.join().unwrap();
+
+        // Removing both images cleans up blobs and gzip stamps cleanly.
+        store2.remove_image("app:v1").unwrap();
+        store2.remove_image("app:v2").unwrap();
+        assert_eq!(std::fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }

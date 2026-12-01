@@ -9,14 +9,18 @@
 //! tar always gives the same bytes, so a pushed layer keeps its digest from
 //! one push to the next.
 
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::store::{Layer, Store};
+use crate::stamps::Stat;
+use crate::store::{Layer, Store, digest_hex};
 
 /// The media type of a layer that goes out gzipped.
 pub const GZIP_LAYER: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
@@ -100,6 +104,174 @@ pub fn is_plain_tar(media_type: &str) -> bool {
     matches!(media_type, "application/vnd.oci.image.layer.v1.tar" | "application/vnd.docker.image.rootfs.diff.tar")
 }
 
+/// Whether [`outgoing`] will gzip `layer` on its way out of `store`.
+pub fn will_gzip(store: &Store, layer: &Layer) -> bool {
+    is_plain_tar(&layer.media_type) && store.native_checks()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GzipMeta {
+    stat: Stat,
+    gzip_digest: String,
+    gzip_size: u64,
+}
+
+#[derive(Debug, Default)]
+struct GzipRecords {
+    by_hex: HashMap<String, GzipMeta>,
+    lines: usize,
+    file_stamp: Option<(u64, Option<SystemTime>)>,
+    compressed: u64,
+}
+
+static GZIP_META: Mutex<Option<HashMap<PathBuf, GzipRecords>>> = Mutex::new(None);
+
+fn gzip_stamps_path(root: &Path) -> PathBuf {
+    root.join("blobs/gzip-stamps")
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+fn line_check(body: &str) -> String {
+    crate::store::hex_of(&Sha256::digest(body.as_bytes())[..8])
+}
+
+fn format_gzip_line(plain_hex: &str, m: &GzipMeta) -> String {
+    let body = format!(
+        "{plain_hex} {} {} {} {} {} {}",
+        m.stat.size, m.stat.mtime_ns, m.stat.ctime_ns, m.stat.ino, m.gzip_digest, m.gzip_size
+    );
+    let sum = line_check(&body);
+    format!("{body} {sum}\n")
+}
+
+fn parse_gzip_line(line: &str) -> Option<(String, GzipMeta)> {
+    let (body, sum) = line.rsplit_once(' ')?;
+    if line_check(body) != sum {
+        return None;
+    }
+    let f: Vec<&str> = body.split(' ').collect();
+    let [plain_hex, size, mtime, ctime, ino, gz_digest, gz_size] = f[..] else {
+        return None;
+    };
+    if plain_hex.len() != 64
+        || !plain_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !crate::diffid::is_lowercase_sha256(gz_digest)
+    {
+        return None;
+    }
+    let stat = Stat {
+        size: size.parse().ok()?,
+        mtime_ns: mtime.parse().ok()?,
+        ctime_ns: ctime.parse().ok()?,
+        ino: ino.parse().ok()?,
+    };
+    Some((
+        plain_hex.to_owned(),
+        GzipMeta {
+            stat,
+            gzip_digest: gz_digest.to_owned(),
+            gzip_size: gz_size.parse().ok()?,
+        },
+    ))
+}
+
+fn with_gzip_records<T>(root: &Path, f: impl FnOnce(&mut GzipRecords) -> T) -> T {
+    let mut guard = GZIP_META.lock().unwrap_or_else(|e| e.into_inner());
+    let path = gzip_stamps_path(root);
+    let now = file_stamp(&path);
+    let r = guard.get_or_insert_default().entry(root.to_owned()).or_default();
+    if r.file_stamp != now {
+        r.by_hex.clear();
+        r.lines = 0;
+        if let Ok(bytes) = fs::read(&path) {
+            for l in String::from_utf8_lossy(&bytes).lines() {
+                r.lines += 1;
+                if let Some((h, m)) = parse_gzip_line(l) {
+                    r.by_hex.insert(h, m);
+                }
+            }
+        }
+        r.file_stamp = now;
+        if r.lines > 2 * r.by_hex.len() + 64 {
+            compact_gzip_records(&path, r);
+        }
+    }
+    f(r)
+}
+
+fn compact_gzip_records(path: &Path, r: &mut GzipRecords) {
+    let mut lines: Vec<String> = r.by_hex.iter().map(|(h, m)| format_gzip_line(h, m)).collect();
+    lines.sort();
+    if crate::jsonfile::replace(path, lines.concat().as_bytes(), crate::jsonfile::Durable::Later).is_ok() {
+        r.lines = r.by_hex.len();
+    }
+    r.file_stamp = file_stamp(path);
+}
+
+fn record_gzip_meta(root: &Path, plain_hex: &str, meta: GzipMeta) {
+    let path = gzip_stamps_path(root);
+    with_gzip_records(root, |r| {
+        if r.by_hex.get(plain_hex) == Some(&meta) {
+            return;
+        }
+        let l = format_gzip_line(plain_hex, &meta);
+        r.by_hex.insert(plain_hex.to_owned(), meta);
+        let _ = OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(l.as_bytes()));
+        r.lines += 1;
+        r.file_stamp = file_stamp(&path);
+        if r.lines > 2 * r.by_hex.len() + 64 {
+            compact_gzip_records(&path, r);
+        }
+    });
+}
+
+pub(crate) fn forget_gzip_meta(root: &Path, digests: &[String]) {
+    let gone: HashSet<&str> = digests.iter().filter_map(|d| digest_hex(d).ok()).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let path = gzip_stamps_path(root);
+    with_gzip_records(root, |r| {
+        let before = r.by_hex.len();
+        r.by_hex.retain(|h, _| !gone.contains(h.as_str()));
+        if r.by_hex.len() != before {
+            compact_gzip_records(&path, r);
+        }
+    });
+}
+
+/// Returns the cached outgoing gzip descriptor `(digest, size, media_type)` for a verified
+/// plain-tar layer when its on-disk `Stat` still matches the stamp from a previous compression
+/// (`#1070`), allowing `Client::push` to `HEAD` the registry before compressing anything.
+pub fn cached_outgoing_layer(store: &Store, layer: &Layer) -> io::Result<Option<Layer>> {
+    if !will_gzip(store, layer) {
+        return Ok(None);
+    }
+    let plain_hex = digest_hex(&layer.digest)?;
+    let src = store.verified_blob_path(&layer.digest)?;
+    let stat = Stat::of(&src)?;
+    Ok(with_gzip_records(store.root(), |r| {
+        r.by_hex.get(plain_hex).filter(|m| m.stat == stat).map(|m| Layer {
+            digest: m.gzip_digest.clone(),
+            size: m.gzip_size,
+            media_type: GZIP_LAYER.into(),
+        })
+    }))
+}
+
+#[cfg(test)]
+pub fn layers_gzipped(store: &Store) -> u64 {
+    with_gzip_records(store.root(), |r| r.compressed)
+}
+
+#[cfg(test)]
+pub fn reset_gzip_cache_for_test() {
+    *GZIP_META.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// A layer as it leaves the store: its descriptor and the file to send.
 #[derive(Debug)]
 pub struct Outgoing {
@@ -143,9 +315,10 @@ pub fn outgoing(store: &Store, layer: &Layer) -> io::Result<Outgoing> {
     let src = store.verified_blob_path(&layer.digest)?;
     // With the builder switched off, every layer leaves as it is kept, as
     // it did before the builder.
-    if !is_plain_tar(&layer.media_type) || !store.native_checks() {
+    if !will_gzip(store, layer) {
         return Ok(Outgoing { layer: layer.clone(), path: src, temporary: false });
     }
+    let stat_before = Stat::of(&src).ok();
     // In the store's own tmp folder (same disk), named so a crash leaves
     // something the store's cleanup recognises.
     let path = store.root().join("tmp").join(format!("gzip.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
@@ -162,8 +335,22 @@ pub fn outgoing(store: &Store, layer: &Layer) -> io::Result<Outgoing> {
         gz.finish()?;
     }
     sink.flush()?;
+    with_gzip_records(store.root(), |r| r.compressed += 1);
     let digest = format!("sha256:{}", hex(&sink.hasher.finalize()));
     let size = sink.written;
+    if let (Ok(plain_hex), Some(stat)) = (digest_hex(&layer.digest), stat_before)
+        && Stat::of(&src).ok().as_ref() == Some(&stat)
+    {
+        record_gzip_meta(
+            store.root(),
+            plain_hex,
+            GzipMeta {
+                stat,
+                gzip_digest: digest.clone(),
+                gzip_size: size,
+            },
+        );
+    }
     let mut out = out;
     out.layer = Layer { digest, size, media_type: GZIP_LAYER.into() };
     Ok(out)
