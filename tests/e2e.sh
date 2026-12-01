@@ -2990,7 +2990,7 @@ t loop-partscan-keeps-perms "kept=660:0:6 same-inode=yes" bash -c "
     losetup -d \\\"\\\$l2\\\"
     sleep 0.4
     after=\\\$(stat -c '%a:%u:%g:%i' '\${l}p1')
-    losetup -d '$l'
+    losetup -d '\$l'
     perms=\\\${after%:*}
     same=no
     [ \\\"\\\$before\\\" = \\\"\\\$after\\\" ] && same=yes
