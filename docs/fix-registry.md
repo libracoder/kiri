@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1122 Refuse container starts and execs whose user or command cannot be found (unreleased)
+- Fixes: #1121 (`docker run` with an unknown user or a missing bare command on `$PATH` and `docker exec -u` with an unknown user or group started a process that wrote the reason to its stderr and exited 127 instead of refusing the request with Docker's API error)
+- Caused: none known
+- Caused by: -
+- Check: `missing-start-error`, `missing-said-once`, `run-user-unknown`, `run-user-unknown-said-once`, `init-missing-127`, `exec-user-unknown`, `exec-user-unknown-exit`, `exec-user-unknown-said-once`, `exec-missing-127`, `crates/kiri-init/src/linux/container.rs::a_refused_start_is_the_reason_alone`, `crates/kiri-init/src/linux/container.rs::an_exec_status_pipe_says_why_it_was_refused`, `crates/kiri-init/src/linux/container.rs::a_command_on_no_path_directory_is_not_found`, `crates/kiri/src/daemon/engine.rs::an_exec_with_an_unknown_user_is_a_bad_request`, `crates/kiri/src/daemon/engine.rs::an_exec_user_is_looked_up_as_docker_looks`
+
 ### #1117 Enable Landlock in the macOS guest kernel (unreleased)
 - Fixes: #1114 (`guest/kernel/kiri.config` omitted `CONFIG_SECURITY_LANDLOCK=y`, so unprivileged containers received `ENOSYS` when installing Landlock filesystem restrictions)
 - Caused: none known

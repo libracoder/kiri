@@ -380,6 +380,15 @@ t missing-msg "executable file not found" $D run --rm alpine no-such-binary
 code exit-126-not-executable 126 $D run --rm alpine /etc/passwd
 t not-executable-msg 'exec: "/etc/passwd": permission denied' $D run --rm alpine /etc/passwd
 code exit-127-missing-path 127 $D run --rm alpine /no/such/file
+# A command not found and a user that names no entry fail the start itself,
+# as Docker's do: an error from the start request, and nothing written
+# by the program, so a client that prints both does not say it twice (#1121).
+t missing-start-error "Error response from daemon" $D run --rm alpine no-such-binary
+t missing-said-once "said 1" bash -c "echo said \$($D run --rm alpine no-such-binary 2>&1 | grep -c 'executable file not found')"
+t run-user-unknown "Error response from daemon: unable to find user nosuchuser: no matching entries in passwd file" $D run --rm -u nosuchuser alpine true
+t run-user-unknown-said-once "said 1" bash -c "echo said \$($D run --rm -u nosuchuser alpine true 2>&1 | grep -c nosuchuser)"
+# Under --init, tini starts the program, and Docker's start goes on.
+code init-missing-127 127 $D run --rm --init alpine no-such-binary
 t stderr "to-err" $D run --rm alpine sh -c 'echo to-err >&2'
 t big-output "100000" bash -c "$D run --rm alpine sh -c 'seq 1 100000' | tail -1"
 t output-bytes "5488895" bash -c "$D run --rm alpine sh -c 'seq 1 800000' | wc -c | tr -d ' '"
@@ -557,6 +566,13 @@ t exec "nginx version" $D exec web nginx -v
 code exec-exit 3 $D exec web sh -c 'exit 3'
 t exec-env "e-val" $D exec -e E=e-val web sh -c 'echo $E'
 t exec-user "nginx" $D exec -u nginx web id -un
+# An exec whose user names no entry is refused when it is made, as Docker
+# refuses it; a command not found is the exec's own, on its stream, and
+# exits 127 (#1121).
+t exec-user-unknown "Error response from daemon: unable to find user nosuchuser: no matching entries in passwd file" $D exec -u nosuchuser web true
+code exec-user-unknown-exit 1 $D exec -u nosuchuser web true
+t exec-user-unknown-said-once "said 1" bash -c "echo said \$($D exec -u nosuchuser web true 2>&1 | grep -c nosuchuser)"
+code exec-missing-127 127 $D exec web no-such-binary
 t exec-workdir "/etc" $D exec -w /etc web pwd
 t exec-workdir-leaked-fd "started 0" bash -c "s=0; for n in \$(seq 3 25); do $D exec -w /proc/self/fd/\$n web true >/dev/null 2>&1 && s=\$((s+1)); done; echo started \$s"
 t exec-stdin "into exec" bash -c "echo 'into exec' | $D exec -i web cat"

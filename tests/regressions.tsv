@@ -460,3 +460,17 @@ crates/kiri/src/fontconfig.rs::bypass_stamp_persists_while_unchanged_and_retires
 crates/kiri-init/src/linux/disk.rs::repairs_dirty_ext4_grows_sparse_super2_and_grows_online_when_root	#1118	an ext4 data disk with EXT4_ERROR_FS or sparse_super2 stayed stuck at 64 GiB when KIRI_DISK_GB or vm.json raised data.img, and VM shutdown skipped swapoff and umount on /var/lib/kiri
 crates/kiri/src/guest/disk.rs::wait_unlocked_and_grow_waits_for_flock_holder_releases_lock_and_times_out	#1118	kiri engine restart raced Virtualization.framework's retiring XPC helper for O_EXLOCK on vm/data.img instead of waiting for an exclusive flock before growing and reattaching the disk
 landlock-default	#1114	the bundled macOS guest kernel omitted Landlock, so unprivileged containers could not install filesystem restrictions
+missing-start-error	#1121	a command not found started the container, which wrote the reason to its own stream and exited 127, instead of failing the start
+missing-said-once	#1121	a command not found printed the error both on the container's stream and as an API error instead of once
+run-user-unknown	#1121	a user that names no entry started the container, which wrote the reason to its own stream and exited 127, instead of failing the start
+run-user-unknown-said-once	#1121	an unknown container user printed the error more than once instead of only as an API error
+init-missing-127	#1121	a missing command under --init must still be left to tini and exit 127
+exec-user-unknown	#1121	an exec whose user names no entry started, wrote the reason to its own stream and exited 127, instead of being refused
+exec-user-unknown-exit	#1121	docker exec -u with an unknown user exited 127 instead of 1
+exec-user-unknown-said-once	#1121	docker exec -u with an unknown user printed the error more than once instead of only as an API error
+exec-missing-127	#1121	an exec with a missing command must remain on the exec's stream and exit 127
+crates/kiri-init/src/linux/container.rs::a_refused_start_is_the_reason_alone	#1121	the guest agent prefixed refused container and exec start errors with run <id>: or exec in <id>: instead of returning Docker's words alone
+crates/kiri-init/src/linux/container.rs::an_exec_status_pipe_says_why_it_was_refused	#1121	exec start did not report a vanished user on a close-on-exec status pipe before execve
+crates/kiri-init/src/linux/container.rs::a_command_on_no_path_directory_is_not_found	#1121	container start did not refuse bare commands missing from $PATH or skip same-named directories on $PATH
+crates/kiri/src/daemon/engine.rs::an_exec_with_an_unknown_user_is_a_bad_request	#1121	exec_start mapped an unknown user or group error to HTTP 500 instead of HTTP 400 Bad Request
+crates/kiri/src/daemon/engine.rs::an_exec_user_is_looked_up_as_docker_looks	#1121	exec_create did not validate named users and groups against the container's /etc/passwd and /etc/group before exec_start upgraded the connection

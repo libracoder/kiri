@@ -117,6 +117,9 @@ pub struct Process {
     /// daemon's `AwaitStart` with it and tears the container down, with no
     /// `Exited`, as a start that fails within `ROOT_READY_WAIT` is.
     ended_before_ready: Option<String>,
+    /// That reason is a start Docker refuses in its own words (see
+    /// `sys::START_REFUSED`): the daemon's error is the reason alone.
+    refused: bool,
     /// Its child said it is filling a new volume (`FILLING`): from then on
     /// until its root is in place it is never killed (see `wait_root`).
     filling: bool,
@@ -216,8 +219,9 @@ impl Process {
                 self.starting = None;
                 // Written before it exited, and not forwarded while it was
                 // starting: still in the pipe.
-                let why = self.stderr.as_ref().and_then(|f| child_report(f.as_raw_fd()));
-                self.ended_before_ready = Some(why.unwrap_or_else(|| NOT_READY.to_owned()));
+                let (why, refused) = self.stderr.as_ref().and_then(|f| child_report(f.as_raw_fd())).unwrap_or_else(|| (NOT_READY.to_owned(), false));
+                self.ended_before_ready = Some(why);
+                self.refused = refused;
                 Root::Ended
             }
         }
@@ -241,6 +245,14 @@ impl Process {
         self.ended_before_ready.as_deref()
     }
 
+    /// The daemon's error for its failed start (see `start_failure`):
+    /// `run <id>: <reason>`, or the reason alone for a start Docker refuses
+    /// in its own words.
+    pub fn start_error(&self) -> String {
+        let why = self.start_failure().unwrap_or_default();
+        if self.refused { why.to_owned() } else { format!("run {}: {why}", self.id) }
+    }
+
     /// Releases a child started with `run_flags::HOLD_EXEC` so it proceeds to exec.
     pub fn start_exec(&mut self) -> io::Result<()> {
         if let Some(go) = self.exec_go.take() {
@@ -255,6 +267,29 @@ impl Process {
 
 /// A child that ended before its root was in place and said nothing.
 const NOT_READY: &str = "the container exited before its root was ready";
+
+/// A start Docker refuses with an error of its own words (an unknown user,
+/// a command not found), as an `io::Error`'s payload: the agent gives the
+/// daemon these words alone, with nothing of its own before them.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The daemon's error for a run or exec that failed: `<what>: <error>`, or
+/// Docker's own words alone for a start it refuses (see `Refused`).
+pub fn start_error(what: &str, e: &io::Error) -> String {
+    match e.get_ref().and_then(|r| r.downcast_ref::<Refused>()) {
+        Some(Refused(why)) => why.clone(),
+        None => format!("{what}: {e}"),
+    }
+}
 
 /// What a started container gives the DNS server (see `spawn`).
 struct Names {
@@ -286,6 +321,7 @@ impl Process {
             teardown: None,
             starting: None,
             ended_before_ready: None,
+            refused: false,
             filling: false,
             cancelled: false,
             exec_go: None,
@@ -386,6 +422,15 @@ struct Prepared {
     /// When `run_flags::HOLD_EXEC` is set, the child waits here (after TTY and
     /// root setup, before seccomp and exec) until `Msg::StartExec` releases it.
     exec_ready: Option<OwnedFd>,
+    /// An exec's (not a build step's): the child's end of a pipe that
+    /// closes at its execve (or when its descriptors are closed before
+    /// it). A user or group that names no entry is said there (see
+    /// `sys::child_refuse`), and the agent fails the exec's start with it,
+    /// as Docker refuses the exec, instead of reporting a run that wrote
+    /// the reason and exited 127. Its other failures (a command not found)
+    /// are the program's, on its stderr, as Docker writes them to the
+    /// exec's stream.
+    exec_status: Option<OwnedFd>,
 }
 
 /// The parts of [`super::hostopts::HostOpts`] the child applies itself.
@@ -484,8 +529,9 @@ fn root_word(fd: RawFd, wait: Option<std::time::Duration>, filling: &mut bool) -
 }
 
 /// What the child said before it ended, if it could not start (see
-/// `sys::child_fail`): read from where it reports, without waiting.
-fn child_report(fd: RawFd) -> Option<String> {
+/// `sys::child_fail`), and whether that is a start Docker refuses (see
+/// `sys::child_refuse`): read from where it reports, without waiting.
+fn child_report(fd: RawFd) -> Option<(String, bool)> {
     let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     // SAFETY: one valid pollfd, no wait.
     if unsafe { libc::poll(&mut ready, 1, 0) } != 1 || ready.revents & libc::POLLIN == 0 {
@@ -497,12 +543,22 @@ fn child_report(fd: RawFd) -> Option<String> {
     if n <= 0 {
         return None;
     }
-    start_failure(&String::from_utf8_lossy(&buf[..n as usize])).map(str::to_owned)
+    child_said(&String::from_utf8_lossy(&buf[..n as usize])).map(|(why, refused)| (why.to_owned(), refused))
 }
 
 /// The reason in a child's "kiri: cannot start container: <reason>" line.
+#[cfg(test)]
 fn start_failure(said: &str) -> Option<&str> {
-    said.lines().find_map(|l| l.strip_prefix("kiri: cannot start container: ")).map(str::trim).filter(|why| !why.is_empty())
+    child_said(said).map(|(why, _)| why)
+}
+
+/// The reason in a child's "kiri: cannot start container: <reason>" or
+/// "kiri: start refused: <reason>" line, and whether it is the latter.
+fn child_said(said: &str) -> Option<(&str, bool)> {
+    said.lines()
+        .find_map(|l| l.strip_prefix("kiri: cannot start container: ").map(|why| (why, false)).or_else(|| l.strip_prefix(sys::START_REFUSED).map(|why| (why, true))))
+        .map(|(why, refused)| (why.trim(), refused))
+        .filter(|(why, _)| !why.is_empty())
 }
 
 fn stdio(p: &Prepared) -> io::Result<(ParentStdio, ChildStdio)> {
@@ -905,7 +961,8 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
         undo_now(&undo, remove);
         match own {
-            Some(why) => io::Error::new(e.kind(), why),
+            Some((why, true)) => io::Error::new(e.kind(), Refused(why)),
+            Some((why, false)) => io::Error::new(e.kind(), why),
             None => e,
         }
     };
@@ -1085,6 +1142,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         teardown: Some(Teardown { base, cgroup, remove, loop_mounts }),
         starting: starting.get().then_some(root_ready),
         ended_before_ready: None,
+        refused: false,
         filling: filling.get(),
         cancelled: false,
         exec_go,
@@ -1300,6 +1358,15 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
     prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, apparmor: host.apparmor, ..Default::default() };
     // An exec runs under its container's profile, not the default.
     prepared.profile = profile.to_vec();
+    // Closed at the child's execve, or said on before it fails (see
+    // `Prepared::exec_status`). A build step's execs report as steps do.
+    let status = if prepared.step {
+        None
+    } else {
+        let (r, w) = sys::pipe()?;
+        prepared.exec_status = Some(w);
+        Some(r)
+    };
     let (parent_io, child_io) = stdio(&prepared)?;
     // The child waits here until the agent has moved it into its cgroup, for
     // a start that clone3 could not place there itself.
@@ -1343,10 +1410,12 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
     if let Ok(c) = &cloned
         && c.pid == 0
     {
-        exec_child(&prepared, &namespaces, &child_io, !c.into_cgroup);
+        exec_child(&prepared, &namespaces, &child_io, !c.into_cgroup, status.as_ref().map(AsRawFd::as_raw_fd));
     }
     let restored = sys::setns(own_pid_ns.as_raw_fd(), libc::CLONE_NEWPID);
     drop(prepared.cgroup_ready.take());
+    // Only the child holds the write end now: its execve closes it.
+    drop(prepared.exec_status.take());
     let child = cloned?;
     let pid = child.pid;
     if let Err(e) = restored {
@@ -1382,6 +1451,16 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         }
         e
     })?;
+    if let Some(why) = status.and_then(|s| exec_refused(s.as_raw_fd(), EXEC_STATUS_WAIT)) {
+        // It said why and exited: reaped here, as it never becomes a Process.
+        // SAFETY: reaping (after a kill, should it still be on its way out)
+        // the child we just cloned.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        return Err(io::Error::other(Refused(why)));
+    }
     Ok(Process {
         id: spec.exec_id.to_owned(),
         container: Some(spec.container_id.to_owned()),
@@ -1399,11 +1478,50 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         teardown: None,
         starting: None,
         ended_before_ready: None,
+        refused: false,
         filling: false,
         cancelled: false,
         exec_go: None,
         devsync_loop: false,
     })
+}
+
+/// How long an exec's start waits for its child to reach its execve (see
+/// `Prepared::exec_status`), which takes a few milliseconds. Past that
+/// (a frozen cgroup, a stalled /etc/passwd) the start goes on, and a
+/// failure after it is reported on the exec's stderr, as before.
+const EXEC_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What an exec's child said on its status pipe (`fd`, the read end)
+/// before it failed: None once the pipe closed at its execve, or when it
+/// says nothing within `wait`.
+fn exec_refused(fd: RawFd, wait: std::time::Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut said = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd. Rounded up: poll counts whole milliseconds.
+        let n = unsafe { libc::poll(&mut pfd, 1, left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            return None;
+        }
+        // SAFETY: reading into a local buffer from a pipe that has data or is closed.
+        let got = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if got < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if got <= 0 || said.len() > 64 << 10 {
+            break;
+        }
+        said.extend_from_slice(&buf[..got as usize]);
+    }
+    let said = String::from_utf8_lossy(&said);
+    child_said(&said).filter(|(_, refused)| *refused).map(|(why, _)| why.to_owned())
 }
 
 /// The cgroup v2 directory (under `cgroup_root`) where `pid` lives, and
@@ -1717,6 +1835,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         root_ready: None,
         cgroup_ready: None,
         exec_ready: None,
+        exec_status: None,
     })
 }
 
@@ -3142,6 +3261,8 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         root_ready,
         cgroup_ready,
         exec_ready,
+        // Execs only, which keep every descriptor until `finish_child`.
+        exec_status: _,
     } = p;
     let mut fds = match io {
         ChildStdio::Tty { sock } => vec![sock.as_raw_fd()],
@@ -3307,6 +3428,21 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
     if p.net_none {
         sys::loopback_up().unwrap_or_else(|e| fail("loopback", e));
     }
+    // Docker fails the start of a container whose user or command cannot be
+    // found, and its program writes nothing. Looked for here, before the
+    // root is said to be in place, either ends the start as a failed start
+    // (see `Process::root`), not as a run that wrote the reason and exited
+    // 127. `finish_child` looks again, as the user, before the exec.
+    if !p.step {
+        if let Err(e) = resolve_user(&p.user) {
+            sys::child_refuse(err, &user_error(&p.user, &e), err);
+        }
+        // Under `--init` the program is tini's to start, and Docker's start
+        // goes on: tini says it could not run it, and the container exits.
+        if let Some(why) = command_not_found(p).filter(|_| !p.init) {
+            sys::child_refuse(err, &why, err);
+        }
+    }
     if let Some(done) = &p.root_ready {
         // SAFETY: one byte to a pipe we own: root, mounts and namespaces
         // are in place, so an exec can join them now.
@@ -3328,7 +3464,14 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
 /// namespaces (the PID namespace was set before clone), then execs.
 /// `fallback`: clone3 was blocked, so it waits until the agent has moved it
 /// into the container's cgroup.
-fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildStdio, fallback: bool) -> ! {
+/// `status_reader`: the agent's end of `Prepared::exec_status`, closed at
+/// once, so that a failure said after the agent stopped waiting finds no
+/// reader and goes to stderr instead (see `sys::child_refuse`).
+fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildStdio, fallback: bool, status_reader: Option<RawFd>) -> ! {
+    if let Some(fd) = status_reader {
+        // SAFETY: closing this child's copy of a descriptor; the agent's stays open.
+        unsafe { libc::close(fd) };
+    }
     let err = report_fd(io);
     if fallback
         && let Some(ready) = &p.cgroup_ready
@@ -3475,7 +3618,16 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         super::seccomp::install_profile(&p.profile)
     }
     .unwrap_or_else(|e| fail("seccomp", e));
-    let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| if p.step { sys::step_start_fail(2, &buildkit_user_error(&p.user, &e)) } else { fail("user", e) });
+    let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| {
+        if p.step {
+            sys::step_start_fail(2, &user_error(&p.user, &e))
+        }
+        // An exec's, as Docker's exec is refused (see `Prepared::exec_status`).
+        if let Some(status) = &p.exec_status {
+            sys::child_refuse(status.as_raw_fd(), &user_error(&p.user, &e), 2);
+        }
+        fail("user", e)
+    });
     // The user's group, /etc/group memberships and --group-add, as Docker gives them.
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
     give_stdio([0, 1, 2], uid).unwrap_or_else(|e| fail("stdio", e));
@@ -4068,9 +4220,9 @@ fn chown_refused(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EPERM | libc::EROFS))
 }
 
-/// A USER that names no entry, worded as BuildKit's executor words it
-/// (moby/sys/user via executor/oci/user.go GetUser).
-fn buildkit_user_error(user: &str, e: &io::Error) -> String {
+/// A USER that names no entry, worded as Docker and BuildKit's executor
+/// word it (moby/sys/user via executor/oci/user.go GetUser).
+fn user_error(user: &str, e: &io::Error) -> String {
     let (u, g) = user.split_once(':').map_or((user, ""), |(u, g)| (u, g));
     if e.to_string().starts_with("unknown group") {
         format!("unable to find group {g}: no matching entries in group file")
@@ -4123,8 +4275,33 @@ fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
     })
 }
 
+/// Docker's error for a command that names no program on `$PATH`.
+fn not_found_in_path(name: &CStr) -> String {
+    format!("{}exec: \"{}\": executable file not found in $PATH", sys::CANNOT_START_PROCESS, name.to_string_lossy())
+}
+
+/// Docker's error for a container whose command, a bare name, is on no
+/// `$PATH` directory. A path is left to the exec, which words what it
+/// finds there, and so is a `$PATH` with a relative directory, which is
+/// looked for from the working directory, not entered yet.
+fn command_not_found(p: &Prepared) -> Option<String> {
+    let name = p.argv.first()?;
+    let absolute = p.path_dirs.iter().all(|d| d.first() == Some(&b'/'));
+    (absolute && !name.as_bytes().contains(&b'/') && find_executable(p).is_none()).then(|| not_found_in_path(name))
+}
+
+fn is_executable_file(path: &CStr) -> bool {
+    // SAFETY: valid NUL-terminated path and zeroed stat buffer.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::stat(path.as_ptr(), &mut st) == 0
+            && st.st_mode & libc::S_IFMT != libc::S_IFDIR
+            && libc::access(path.as_ptr(), libc::X_OK) == 0
+    }
+}
+
 fn find_executable(p: &Prepared) -> Option<CString> {
-    let name = p.argv[0].as_bytes();
+    let name = p.argv.first()?.as_bytes();
     // An empty name is no program: joined to a PATH directory it would name
     // the directory itself and fail with a misleading "is a directory".
     if name.is_empty() {
@@ -4139,8 +4316,7 @@ fn find_executable(p: &Prepared) -> Option<CString> {
         full.push(b'/');
         full.extend_from_slice(name);
         let c = CString::new(full).ok()?;
-        // SAFETY: valid NUL-terminated path.
-        (unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0).then_some(c)
+        is_executable_file(&c).then_some(c)
     })
 }
 
@@ -4918,6 +5094,106 @@ mod tests {
         let said = format!("kiri: cannot start container: {}\n", super::sys::one_line("user: unknown user a\nb"));
         assert_eq!(super::start_failure(&said), Some("user: unknown user a b"));
         assert_eq!(super::start_failure(""), None);
+    }
+
+    /// A start Docker refuses (#1121) is told apart from other failures, so
+    /// the daemon's error is its reason alone, in Docker's words.
+    #[test]
+    fn a_refused_start_is_the_reason_alone() {
+        let said = format!("{}unable to find user nosuchuser: no matching entries in passwd file\n", super::sys::START_REFUSED);
+        assert_eq!(super::child_said(&said), Some(("unable to find user nosuchuser: no matching entries in passwd file", true)));
+        assert_eq!(super::child_said("kiri: cannot start container: mount: boom\n"), Some(("mount: boom", false)));
+        assert_eq!(super::child_said(&format!("{} \n", super::sys::START_REFUSED)), None);
+        let refused = std::io::Error::other(super::Refused("unable to find user x: no matching entries in passwd file".into()));
+        assert_eq!(super::start_error("exec in c1", &refused), "unable to find user x: no matching entries in passwd file");
+        let other = std::io::Error::other("no command to run");
+        assert_eq!(super::start_error("exec in c1", &other), "exec in c1: no command to run");
+        // Kept through the kind a failed spawn gives it.
+        let kept = std::io::Error::new(std::io::ErrorKind::NotFound, super::Refused("why".into()));
+        assert_eq!(super::start_error("run c1", &kept), "why");
+    }
+
+    /// An exec's status pipe (#1121): what its child said before it ended,
+    /// nothing when the pipe closed at its execve, and nothing from a child
+    /// that has not got that far within the wait.
+    #[test]
+    fn an_exec_status_pipe_says_why_it_was_refused() {
+        use std::os::fd::AsRawFd;
+        let wait = std::time::Duration::from_millis(200);
+        let (r, w) = super::sys::pipe().unwrap();
+        let said = format!("{}unable to find user nosuchuser: no matching entries in passwd file\n", super::sys::START_REFUSED);
+        // SAFETY: writing a valid buffer to a pipe we own.
+        assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
+        drop(w);
+        wait_all_writers_gone(r.as_raw_fd());
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
+        let (r, w) = super::sys::pipe().unwrap();
+        drop(w);
+        wait_all_writers_gone(r.as_raw_fd());
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None, "closed at its execve");
+        let (r, _w) = super::sys::pipe().unwrap();
+        let begun = std::time::Instant::now();
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None, "still on its way");
+        assert!(begun.elapsed() >= wait);
+        // Only a refusal counts: anything else is the program's to report.
+        let (r, w) = super::sys::pipe().unwrap();
+        let said = b"kiri: cannot start container: mount: boom\n";
+        // SAFETY: writing a valid buffer to a pipe we own.
+        unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) };
+        drop(w);
+        wait_all_writers_gone(r.as_raw_fd());
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None);
+    }
+
+    /// A container whose command is on no `$PATH` directory fails its start
+    /// (#1121); a directory on `$PATH` with the command's name is skipped
+    /// rather than mistaken for an executable; a path, or a `$PATH` with a
+    /// relative directory, is left to the exec.
+    #[test]
+    fn a_command_on_no_path_directory_is_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("kiri-no-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing = base.join("missing");
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(dir_a.join("app")).unwrap();
+        std::fs::set_permissions(dir_a.join("app"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let real_app = dir_b.join("app");
+        std::fs::write(&real_app, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prepared = |argv: &str, path: &str| {
+            let mut buf = Vec::new();
+            let net = Net { bridge: "kiri1", ip: [10, 5, 0, 2], prefix: 24, gateway: [10, 5, 0, 1], extra_hosts: &[], dns_names: &[], opts: &[] };
+            let env = format!("PATH={path}");
+            encode_run(&mut buf, "c1", &[], &[argv], &[env.as_str()], "/", "", "c1", 0, net, &[], &Limits::default(), 0, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
+            super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap()
+        };
+        let dir = missing.display().to_string();
+        assert_eq!(
+            super::command_not_found(&prepared("nocommandbythatname", &dir)).as_deref(),
+            Some("unable to start container process: exec: \"nocommandbythatname\": executable file not found in $PATH")
+        );
+        // A searchable directory named `app` on $PATH is not an executable file.
+        let a_only = dir_a.display().to_string();
+        assert_eq!(
+            super::command_not_found(&prepared("app", &a_only)).as_deref(),
+            Some("unable to start container process: exec: \"app\": executable file not found in $PATH")
+        );
+        // When a later $PATH entry has a real executable `app`, the earlier directory is skipped.
+        let a_then_b = format!("{}:{}", dir_a.display(), dir_b.display());
+        assert_eq!(super::command_not_found(&prepared("app", &a_then_b)), None);
+        assert_eq!(
+            super::find_executable(&prepared("app", &a_then_b)),
+            Some(std::ffi::CString::new(real_app.to_string_lossy().as_bytes()).unwrap())
+        );
+        assert_eq!(super::command_not_found(&prepared("sh", &format!("{dir}:/bin:/usr/bin"))), None);
+        assert_eq!(super::command_not_found(&prepared("/no/such/file", &dir)), None);
+        assert_eq!(super::command_not_found(&prepared("nocommandbythatname", &format!("{dir}:bin"))), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// `network connect` to a user network (#449): the embedded DNS becomes

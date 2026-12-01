@@ -7100,6 +7100,31 @@ impl Engine {
         if config.argv.is_empty() {
             return Err(Error::BadRequest("no exec command specified".into()));
         }
+        // Docker looks up the user when the exec is made, so `docker exec -u
+        // nosuchuser` fails with Docker's words, not at its start (#1121):
+        // the CLI's start upgrades the connection and keeps no error's text.
+        if !config.internal && needs_user_lookup(&config.user) {
+            let gate = st.containers.get(&container_id).map(|c| c.start_gate.clone());
+            drop(st);
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            let read = |path: &str| self.read_container_file(&container_id, path);
+            if let Some(why) = unknown_exec_user(&config.user, read) {
+                return Err(Error::BadRequest(why));
+            }
+            st = self.lock();
+            match st.containers.get(&container_id) {
+                None => return Err(gone(&container_id)),
+                Some(c) if c.status != Status::Running => {
+                    return Err(Error::Conflict(format!("container {} is not running", &container_id[..12])));
+                }
+                Some(c) if c.paused && !is_builder(c) => {
+                    return Err(Error::Conflict(format!("Container {} is paused, unpause the container before exec", &container_id[..12])));
+                }
+                _ => {}
+            }
+        }
         let id = random_hex(32);
         let cmd = config.argv.join(" ");
         let internal = config.internal;
@@ -7109,6 +7134,28 @@ impl Engine {
             self.emit_container(&format!("exec_create: {cmd}"), &container_id, &[("execID", id.clone())]);
         }
         Ok(id)
+    }
+
+    /// A whole small file from a running container's root, its mounts
+    /// included, as an exec sees it: `Some("")` when it is not there, None
+    /// when it could not be read (the exec's own start then looks).
+    fn read_container_file(&self, container_id: &str, path: &str) -> Option<String> {
+        let vm = self.awake()?;
+        let mut text = Vec::new();
+        // The guest gives at most 512 KiB a read; a passwd file of 4 MiB is
+        // more than any image has.
+        loop {
+            if text.len() >= 4 << 20 {
+                return None;
+            }
+            match vm.fs_read(container_id, path, text.len() as u64, 512 << 10) {
+                Ok(d) if d.is_empty() => break,
+                Ok(d) => text.extend_from_slice(&d),
+                Err(e) if e.to_string().contains("No such file or directory") => break,
+                Err(_) => return None,
+            }
+        }
+        Some(String::from_utf8_lossy(&text).into_owned())
     }
 
     /// `docker exec` step two: start it. Output arrives on the receiver
@@ -7230,7 +7277,7 @@ impl Engine {
             }
             drop(st);
             self.changed.notify_all();
-            return Err(Error::Io(e));
+            return Err(exec_start_error(e));
         }
         if let (true, Some((rows, cols))) = (config.tty, console)
             && let Ok(vm) = self.vm()
@@ -7516,6 +7563,54 @@ fn start_exit_code(err: &str) -> i32 {
         126
     } else {
         128
+    }
+}
+
+/// Whether `user` (`name`, `uid`, `name:group`, `uid:gid`) contains a
+/// non-numeric user or group name that must be looked up in `/etc/passwd`
+/// or `/etc/group`.
+fn needs_user_lookup(user: &str) -> bool {
+    let (u, g) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
+    (!u.is_empty() && u.parse::<u32>().is_err())
+        || g.is_some_and(|g| !g.is_empty() && g.parse::<u32>().is_err())
+}
+
+/// Docker's error for an exec whose user (`name`, `uid`, `name:group`,
+/// `uid:gid`) names no entry in the container's /etc/passwd or /etc/group,
+/// as moby/sys/user words it. `read` gives a file's text, `Some("")` when
+/// it is missing; None (it could not be read) skips the look.
+fn unknown_exec_user(user: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let (u, g) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
+    let listed = |text: &str, name: &str| {
+        text.lines().any(|l| {
+            if l.trim_start().starts_with('#') {
+                return false;
+            }
+            let mut f = l.split(':');
+            f.next() == Some(name) && f.nth(1).and_then(|id| id.parse::<u32>().ok()).is_some()
+        })
+    };
+    if !u.is_empty() && u.parse::<u32>().is_err() && !listed(&read("/etc/passwd")?, u) {
+        return Some(format!("unable to find user {u}: no matching entries in passwd file"));
+    }
+    match g {
+        Some(g) if !g.is_empty() && g.parse::<u32>().is_err() && !listed(&read("/etc/group")?, g) => {
+            Some(format!("unable to find group {g}: no matching entries in group file"))
+        }
+        _ => None,
+    }
+}
+
+/// The error for an exec the guest would not start. A user or group that
+/// names no entry is the request's fault, as Docker refuses the exec with
+/// it (moby's `ContainerExecCreate`: an invalid parameter); the guest gives
+/// it in Docker's words alone.
+fn exec_start_error(e: io::Error) -> Error {
+    let why = e.to_string();
+    if why.starts_with("unable to find user ") || why.starts_with("unable to find group ") {
+        Error::BadRequest(why)
+    } else {
+        Error::Io(e)
     }
 }
 
@@ -9442,6 +9537,46 @@ mod start_exit_tests {
         assert_eq!(super::start_exit_code(&io("exec /app: Permission denied (os error 13)")), 126);
         assert_eq!(super::start_exit_code(&format!("{:?}", super::Error::Conflict("no free address left on network n".into()))), 128);
         assert_eq!(super::start_exit_code(&format!("{:?}", super::Error::NotFound("network x not found".into()))), 128);
+    }
+
+    /// An exec whose user names no entry is refused as Docker refuses it,
+    /// with a 400 (#1121); any other failure to start stays a 500.
+    #[test]
+    fn an_exec_with_an_unknown_user_is_a_bad_request() {
+        let err = |m: &str| super::exec_start_error(std::io::Error::other(m.to_owned()));
+        assert!(matches!(err("unable to find user nosuchuser: no matching entries in passwd file"), super::Error::BadRequest(m) if m == "unable to find user nosuchuser: no matching entries in passwd file"));
+        assert!(matches!(err("unable to find group g: no matching entries in group file"), super::Error::BadRequest(_)));
+        assert!(matches!(err("exec in c1: container c1 is not running"), super::Error::Io(_)));
+    }
+
+    /// `docker exec -u` is refused when the exec is made, as Docker refuses
+    /// it, for a name /etc/passwd or /etc/group does not list (#1121).
+    #[test]
+    fn an_exec_user_is_looked_up_as_docker_looks() {
+        let files = |path: &str| {
+            Some(match path {
+                "/etc/passwd" => "#commented:x:1001:1001::/:/bin/sh\nbadid:x:notnum:0::/:/bin/sh\nroot:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n".to_owned(),
+                "/etc/group" => "#commented:x:1001:\nnogroup:x:65534:\nroot:x:0:\n".to_owned(),
+                _ => String::new(),
+            })
+        };
+        assert_eq!(super::unknown_exec_user("nosuchuser", files).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
+        assert_eq!(super::unknown_exec_user("#commented", files).as_deref(), Some("unable to find user #commented: no matching entries in passwd file"));
+        assert_eq!(super::unknown_exec_user("badid", files).as_deref(), Some("unable to find user badid: no matching entries in passwd file"));
+        assert_eq!(super::unknown_exec_user("nobody:nosuchgroup", files).as_deref(), Some("unable to find group nosuchgroup: no matching entries in group file"));
+        assert!(!super::needs_user_lookup(""));
+        assert!(!super::needs_user_lookup("1000:1000"));
+        assert!(super::needs_user_lookup("nobody"));
+        assert!(super::needs_user_lookup("1000:nogroup"));
+        for ok in ["nobody", "1000", "1000:1000", "nobody:nogroup", "root:0", "0:nogroup"] {
+            assert_eq!(super::unknown_exec_user(ok, files), None, "{ok}");
+        }
+        // No /etc/passwd at all: a name is unknown, a uid still runs.
+        let empty = |_: &str| Some(String::new());
+        assert!(super::unknown_exec_user("www-data", empty).is_some());
+        assert_eq!(super::unknown_exec_user("33", empty), None);
+        // Could not be read: left to the exec's start.
+        assert_eq!(super::unknown_exec_user("nosuchuser", |_: &str| None), None);
     }
 }
 

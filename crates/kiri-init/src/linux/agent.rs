@@ -560,7 +560,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         admit(&mut conn, &mut dns, procs, new_proc(run, received_ns, cloned_ns))?;
                         reconcile_devsync(&mut devsync, procs);
                     }
-                    Err(e) => Msg::Error(&format!("run {}: {e}", spec.id)).encode(&mut out),
+                    Err(e) => Msg::Error(&container::start_error(&format!("run {}", spec.id), &e)).encode(&mut out),
                 },
                 Ok(Msg::AwaitStart { id }) => match await_start(procs, &mut failed_starts, id) {
                     Ok((pid, starting)) => {
@@ -583,7 +583,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                                 Msg::Started { id: &run.id, pid: run.pid as u32, starting: false }.encode(&mut out);
                                 admit(&mut conn, &mut dns, procs, new_proc(run, received_ns, cloned_ns))?;
                             }
-                            Err(e) => Msg::Error(&format!("exec in {}: {e}", spec.container_id)).encode(&mut out),
+                            Err(e) => Msg::Error(&container::start_error(&format!("exec in {}", spec.container_id), &e)).encode(&mut out),
                         },
                     }
                 }
@@ -1143,8 +1143,7 @@ fn settle_roots(procs: &mut HashMap<libc::pid_t, Proc>, dns: &mut super::dns::Dn
     }
     for pid in ended {
         let p = procs.remove(&pid).expect("listed above");
-        let why = format!("run {}: {}", p.run.id, p.run.start_failure().unwrap_or_default());
-        failed.insert(p.run.id.clone(), why);
+        failed.insert(p.run.id.clone(), p.run.start_error());
         drop_failed_start(dns, procs, p);
     }
 }
