@@ -446,3 +446,5 @@ tests/ui/volume-network-used.js	#1062	Volumes and Networks views lacked a Used b
 tests/ui/window-script-types.js	#1033	setRail passed a boolean to setAttribute("aria-pressed"), dgTime called global isNaN on a Date, and [data-smore] chained void closeMenu()/showMenu() with ||
 tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only display lines oldest-first without a toggle to view newest lines at the top
 crates/kiri/src/fontconfig.rs	#1078	stale or corrupt user ~/.cache/fontconfig files on Linux trapped WebKitWebProcess in a 100% CPU loop before first paint with a blank window and no diagnostic warning
+bind-dir-rename	#1044	a folder renamed, deleted or replaced on the Mac stayed visible in a container under its old name, with its old contents, until Apple's one-second cache timeout: /proc/kiri-fsnotify skipped directories
+crates/kiri/src/daemon/watch.rs	#1044	the Mac's watcher sent nothing when another folder took a folder's name (rm -rf and mkdir, or mv onto it), so the guest kept the old folder's cached name
