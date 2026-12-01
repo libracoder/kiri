@@ -8982,6 +8982,30 @@ mod leave_first_network_tests {
         assert!(!filter_has("probe-net"));
         assert!(!filter_has("none"));
         assert!(engine.network_members("none").is_empty());
+
+        // `#1084`: a container created with `--network none` shows `none` until
+        // disconnected from `none`, and can then join `probe-net` or `bridge`.
+        let none_spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": "test:1", "image_id": "sha256:0123", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let nid = engine.create(Some("from-none".into()), none_spec, &image).unwrap();
+        assert_eq!(names(&container_inspect(&engine, &nid).unwrap()["NetworkSettings"]["Networks"]), ["none"]);
+        assert_eq!(engine.network_members("none").len(), 1);
+        assert!(matches!(engine.connect("probe-net", &nid, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
+
+        engine.disconnect("none", &nid).unwrap();
+        assert!(names(&container_inspect(&engine, &nid).unwrap()["NetworkSettings"]["Networks"]).is_empty());
+        assert!(engine.network_members("none").is_empty());
+        assert!(matches!(engine.disconnect("none", &nid), Err(Error::NotFound(_))));
+
+        engine.connect("probe-net", &nid, vec!["joined".into()], String::new(), String::new(), String::new()).unwrap();
+        let inspected = container_inspect(&engine, &nid).unwrap();
+        assert_eq!(inspected["HostConfig"]["NetworkMode"], "probe-net");
+        assert_eq!(names(&inspected["NetworkSettings"]["Networks"]), ["probe-net"]);
+        assert_eq!(inspected["NetworkSettings"]["Networks"]["probe-net"]["Aliases"], json!(["joined"]));
+
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
