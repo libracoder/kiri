@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "I container in esecuzione restano invariati",
   "Not yet installed": "Non ancora installato",
   "What's new in Kiri Forge {version}": "Novità di Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Si aggiorna sul posto — non serve riavviare i container o Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Si aggiorna sul posto — non serve riavviare i container o Kiri.",
+  "Newest first": "Più recenti prima",
+  "Oldest first": "Più vecchi prima"
 }

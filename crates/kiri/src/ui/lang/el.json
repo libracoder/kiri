@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "Τα ενεργά κοντέινερ παραμένουν ανέπαφα",
   "Not yet installed": "Δεν έχει εγκατασταθεί ακόμη",
   "What's new in Kiri Forge {version}": "Τι νέο υπάρχει στο Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Ενημερώνεται επιτόπου — δεν απαιτείται επανεκκίνηση κοντέινερ ή Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Ενημερώνεται επιτόπου — δεν απαιτείται επανεκκίνηση κοντέινερ ή Kiri.",
+  "Newest first": "Νεότερα πρώτα",
+  "Oldest first": "Παλαιότερα πρώτα"
 }

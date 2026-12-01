@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "Veikiantys konteineriai lieka nepaliesti",
   "Not yet installed": "Dar neįdiegta",
   "What's new in Kiri Forge {version}": "Kas naujo Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Atnaujinama vietoje — nereikia iš naujo paleisti nei konteinerių, nei Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Atnaujinama vietoje — nereikia iš naujo paleisti nei konteinerių, nei Kiri.",
+  "Newest first": "Naujausi pirmiau",
+  "Oldest first": "Seniausi pirmiau"
 }

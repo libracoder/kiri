@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "Delujoči kontejnerji ostanejo nedotaknjeni",
   "Not yet installed": "Še ni nameščeno",
   "What's new in Kiri Forge {version}": "Novosti v Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Posodobi se na mestu — ponovni zagon kontejnerjev ali Kiri ni potreben."
+  "Updates in place — no container or Kiri restart needed.": "Posodobi se na mestu — ponovni zagon kontejnerjev ali Kiri ni potreben.",
+  "Newest first": "Najnovejši najprej",
+  "Oldest first": "Najstarejši najprej"
 }

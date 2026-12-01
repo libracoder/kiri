@@ -431,3 +431,4 @@ crates/kiri/src/daemon/health.rs	#1052	Health::next_wait slept the full start_in
 health-start-interval-capped	#1052	a healthcheck with --health-interval 2s --health-start-period 2s waited 5s (default start_interval) instead of probing within the 2s start_period
 tests/ui/volume-network-used.js	#1062	Volumes and Networks views lacked a Used by column showing attached containers per state and container names in tooltips
 tests/ui/window-script-types.js	#1033	setRail passed a boolean to setAttribute("aria-pressed"), dgTime called global isNaN on a Date, and [data-smore] chained void closeMenu()/showMenu() with ||
+tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only display lines oldest-first without a toggle to view newest lines at the top

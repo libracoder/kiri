@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "کۆنتەینەرە چالاکەکان دەستکاری ناکرێن",
   "Not yet installed": "هێشتا دانەمەزراوە",
   "What's new in Kiri Forge {version}": "چی نوێیە لە Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "لە شوێنی خۆی نوێ دەبێتەوە — پێویست بە دەستپێکردنەوەی کۆنتەینەر یان Kiri ناکات."
+  "Updates in place — no container or Kiri restart needed.": "لە شوێنی خۆی نوێ دەبێتەوە — پێویست بە دەستپێکردنەوەی کۆنتەینەر یان Kiri ناکات.",
+  "Newest first": "نوێترین سەرەتا",
+  "Oldest first": "کۆنترین سەرەتا"
 }

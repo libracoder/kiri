@@ -3678,7 +3678,7 @@ function openDetail(id) {
   if (ui.view !== ctrHome(c)) { const nav = navState(), was = nav.going; nav.going = true; try { show(ctrHome(c)); } finally { nav.going = was; } }
   closeDetail();
   const name = c.Names[0].replace(/^\//, "");
-  ui.detail = { id, name, tab: "overview", info: null, logsOn: false, follow: true, logFilter: "", logLevel: "",
+  ui.detail = { id, name, tab: "overview", info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
                 term: { history: [], at: -1, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
   logEl.textContent = ""; logEl._shown = 0;
   termEl.querySelector("#term-out").textContent = "";
@@ -3806,12 +3806,14 @@ function levelOf(line) {
 }
 const shown = (div, f, lvl) => (!f || div.textContent.toLowerCase().includes(f)) && (!lvl || div.dataset.lvl === lvl);
 const LOG_LEVEL_OPTS = () => [["", tr("All levels")], ["error", tr("Error")], ["warn", tr("Warn")], ["info", tr("Info")], ["debug", tr("Debug")]];
-function logToolbarHtml({ prefix, filter, level, follow, left = "", right = "", reloadAttr = "", clearAttr }) {
+const logSortInner = (newest) => `${newest ? tr("Newest first") : tr("Oldest first")} <span aria-hidden="true">${newest ? "↓" : "↑"}</span>`;
+const logSortBtn = (newest, attr) => btn(logSortInner(newest), `${attr} aria-pressed="${Boolean(newest)}"`);
+function logToolbarHtml({ prefix, filter, level, follow, newest = false, sortAttr = "", left = "", right = "", reloadAttr = "", clearAttr }) {
   return `<div class="logbar">${left}<input class="field" id="${prefix}-filter" placeholder="${tr("Find in logs")}" spellcheck="false" value="${esc(filter)}">
     <select id="${prefix}-level" aria-label="${tr("Level")}">${LOG_LEVEL_OPTS().map(([v, l]) => `<option value="${v}"${level === v ? " selected" : ""}>${l}</option>`).join("")}</select>
     <span class="logcount" id="${prefix}-count"></span>
     <span class="spacer" style="flex:1"></span>
-    ${right}<label class="toggle"><input type="checkbox" id="${prefix}-follow"${follow ? " checked" : ""}> ${tr("Follow")}</label>${reloadAttr ? btn(tr("Reload"), reloadAttr) : ""}${btn(tr("Clear"), clearAttr)}</div>`;
+    ${right}<label class="toggle"><input type="checkbox" id="${prefix}-follow"${follow ? " checked" : ""}> ${tr("Follow")}</label>${sortAttr ? logSortBtn(newest, sortAttr) : ""}${reloadAttr ? btn(tr("Reload"), reloadAttr) : ""}${btn(tr("Clear"), clearAttr)}</div>`;
 }
 function updateLogCount(el, countId, d) {
   const cnt = $(countId);
@@ -3821,7 +3823,9 @@ function updateLogCount(el, countId, d) {
   cnt.textContent = d.logFilter || d.logLevel ? tr("{showing} of {all} lines", { showing: showing.toLocaleString(), all: all.toLocaleString() }) : tr("{all} lines", { all: all.toLocaleString() });
 }
 function appendLogParts(el, countId, d, partial, nextN, parts) {
-  const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  const newest = Boolean(d.logNewest);
+  const pinned = newest ? el.scrollTop < 40 : el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  const prevHeight = el.scrollHeight, prevTop = el.scrollTop;
   const filter = d.logFilter.toLowerCase(), level = d.logLevel;
   const frag = document.createDocumentFragment();
   let addedShown = 0;
@@ -3839,16 +3843,24 @@ function appendLogParts(el, countId, d, partial, nextN, parts) {
       div.dataset.n = nextN();
       if (shown(div, filter, level)) addedShown++;
       else div.classList.add("hide");
-      frag.append(div);
+      if (newest) frag.prepend(div);
+      else frag.append(div);
     }
   }
   el._shown = (el._shown ?? el.childElementCount) + addedShown;
-  el.append(frag);
+  if (newest) el.prepend(frag);
+  else el.append(frag);
   while (el.childElementCount > LOG_MAX) {
-    if (!el.firstElementChild.classList.contains("hide")) el._shown--;
-    el.firstElementChild.remove();
+    const drop = newest ? el.lastElementChild : el.firstElementChild;
+    if (!drop.classList.contains("hide")) el._shown--;
+    drop.remove();
   }
-  if (d.follow && atEnd || d.follow && parts.length > 50) el.scrollTop = el.scrollHeight;
+  if (newest) {
+    if (d.follow && (pinned || parts.length > 50)) el.scrollTop = 0;
+    else if (prevTop > 0) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+  } else if (d.follow && pinned || d.follow && parts.length > 50) {
+    el.scrollTop = el.scrollHeight;
+  }
   updateLogCount(el, countId, d);
 }
 function applyLogFilter(el, countId, d) {
@@ -3862,12 +3874,27 @@ function applyLogFilter(el, countId, d) {
   el._shown = visCount;
   updateLogCount(el, countId, d);
 }
-function appendLogEnd(el, text) {
+function appendLogEnd(el, text, newest = false) {
   const div = document.createElement("div");
   div.className = "quiet";
   div.textContent = text;
   el._shown = (el._shown ?? el.childElementCount) + 1;
-  el.append(div);
+  if (newest) el.prepend(div);
+  else el.append(div);
+}
+function toggleLogSort(el, d, btnEl) {
+  if (!d) return;
+  d.logNewest = !d.logNewest;
+  if (el.childElementCount > 1) {
+    const frag = document.createDocumentFragment(), nodes = [...el.children];
+    for (let i = nodes.length - 1; i >= 0; i--) frag.append(nodes[i]);
+    el.append(frag);
+  }
+  if (btnEl) {
+    btnEl.setAttribute("aria-pressed", String(Boolean(d.logNewest)));
+    setHTML(btnEl, logSortInner(d.logNewest));
+  }
+  el.scrollTop = d.logNewest || !d.follow ? 0 : el.scrollHeight;
 }
 function clearLogConsole(el, countId, d, partial, resetN) {
   el.textContent = "";
@@ -4065,14 +4092,14 @@ function renderDetail() {
     if (keepLogs) logCount();
     else {
       body.dataset.tab = "logs"; body.dataset.logs = c.Id; body._ovHtml = ""; body._fvHtml = ""; body._termBar = "";
-      body.innerHTML = logToolbarHtml({ prefix: "log", filter: d.logFilter, level: d.logLevel, follow: d.follow, clearAttr: "data-logclear" });
+      body.innerHTML = logToolbarHtml({ prefix: "log", filter: d.logFilter, level: d.logLevel, follow: d.follow, newest: d.logNewest, sortAttr: "data-logsort", clearAttr: "data-logclear" });
       body.append(logEl);
       logCount();
       $("log-filter").addEventListener("input", (ev) => { d.logFilter = ev.target.value; filterLogs(); });
       $("log-level").addEventListener("change", (ev) => { d.logLevel = ev.target.value; filterLogs(); });
-      $("log-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) logEl.scrollTop = logEl.scrollHeight; });
-      if (d.follow) logEl.scrollTop = logEl.scrollHeight;
-      else if (d._logTop) logEl.scrollTop = d._logTop;
+      $("log-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) logEl.scrollTop = d.logNewest ? 0 : logEl.scrollHeight; });
+      if (d.follow) logEl.scrollTop = d.logNewest ? 0 : logEl.scrollHeight;
+      else if (d._logTop != null) logEl.scrollTop = d._logTop;
     }
   } else if (d.tab === "terminal") {
     const toolbar = running
@@ -5796,7 +5823,7 @@ function groupActed(project) {
 // What each service is made of (its logo, language and role) is the engine's work
 // (ui/composetech.rs); the page only draws it. Each logo goes into the page once,
 // as a <symbol>, and every tile points at it.
-const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "" };
+const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, logNewest: false, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "" };
 const LOGO_HEX = {};
 function cmpLogos(logos) {
   let host = document.getElementById("cmp-logos");
@@ -6054,15 +6081,18 @@ function cmpTab(p) {
   } else if (cmp.tab === "logs") {
     if (!cmp.logs) { send("composelogs", { name: p.name }); cmp.logs = { loading: true }; }
     const lines = cmp.logs.lines || [], svcs = [...new Set(lines.map((l) => l.svc))];
-    const logHtml = `<div class="logbar"><span class="spacer" style="flex:1"></span>${btn(tr("Refresh"), "data-cmplogs")}</div><div class="cmp-logs">${cmp.logs.loading ? `<p>${cmpSpin()}</p>` : cmp.logs.error ? `<p class="warn">${esc(cmp.logs.error)}</p>` : !lines.length ? `<p class="muted">${tr("No logs yet.")}</p>`
-      : lines.map((l) => `<div><span class="t">${esc(l.t.slice(11, 19))}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${esc(l.svc)}">${esc(l.svc)}</span>${esc(l.text)}</div>`).join("")}</div>`;
+    const shown = cmp.logNewest ? [...lines].reverse() : lines;
+    const logHtml = `<div class="logbar"><span class="spacer" style="flex:1"></span>${logSortBtn(cmp.logNewest, "data-cmplogsort")}${btn(tr("Refresh"), "data-cmplogs")}</div><div class="cmp-logs">${cmp.logs.loading ? `<p>${cmpSpin()}</p>` : cmp.logs.error ? `<p class="warn">${esc(cmp.logs.error)}</p>` : !shown.length ? `<p class="muted">${tr("No logs yet.")}</p>`
+      : shown.map((l) => `<div><span class="t">${esc(l.t.slice(11, 19))}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${esc(l.svc)}">${esc(l.svc)}</span>${esc(l.text)}</div>`).join("")}</div>`;
     if (logHtml === el._cmpLogHtml && el.querySelector(".cmp-logs")) return;
     const prev = el.querySelector(".cmp-logs"), lTop = prev?.scrollTop || 0, lLeft = prev?.scrollLeft || 0;
+    const sortFlipped = cmp._logSortFlip; cmp._logSortFlip = false;
     morph(el, logHtml);
     el._cmpLogHtml = logHtml;
     const now = el.querySelector(".cmp-logs");
     cmpFill(now);
-    if (prev && now) { now.scrollTop = lTop; now.scrollLeft = lLeft; }
+    if (sortFlipped && now) { now.scrollTop = 0; now.scrollLeft = lLeft; }
+    else if (prev && now) { now.scrollTop = lTop; now.scrollLeft = lLeft; }
   } else cmpFileTab(p, el);
 }
 
@@ -6484,6 +6514,7 @@ function composeClick(t) {
     });
   }
   else if (t("[data-cmplogs]")) { cmp.logs = null; render(); }
+  else if (t("[data-cmplogsort]")) { cmp.logNewest = !cmp.logNewest; cmp._logSortFlip = true; render(); }
   else if ((el = t("[data-cmplogof]"))) openDetailLogs(el.dataset.cmplogof);
   else return false;
   return true;
@@ -9637,7 +9668,7 @@ window.kiri = {
       case "stats": if (ui.detail?.id === e.id) { e.at = Date.now(); addSample(e); } break;
       case "stats-end": if (ui.detail?.id === e.id) ui.detail.statsOn = false; break;
       case "logs": if (ui.detail?.id === e.id) addLogs(e.parts); break;
-      case "logs-end": if (ui.detail?.id === e.id) { appendLogEnd(logEl, tr("— the log stream ended —")); ui.detail.logsOn = false; } break;
+      case "logs-end": if (ui.detail?.id === e.id) { appendLogEnd(logEl, tr("— the log stream ended —"), ui.detail.logNewest); ui.detail.logsOn = false; } break;
       case "exec-out": if (ui.detail?.id === e.id) streamExec(e); break;
       case "exec": if (ui.detail?.id === e.id) finishExec(e); break;
       case "files": if (ui.detail?.name === e.name) { Object.assign(ui.detail.files, { path: e.path, entries: e.entries, error: e.error, loading: false }); render(); } break;
@@ -9832,6 +9863,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-file]"))) { ui.detail.files.selected = el.dataset.file; ui.detail.files.preview = null; send("preview", { name: ui.detail.name, path: el.dataset.file }); render(); }
   else if ((el = t("[data-reveal]"))) send("reveal", { name: ui.detail.name, path: el.dataset.reveal });
   else if ((el = t("[data-terminal]"))) send("terminal", { name: ui.detail.name });
+  else if ((el = t("[data-logsort]"))) toggleLogSort(logEl, ui.detail, el);
   else if ((el = t("[data-logclear]"))) clearLogConsole(logEl, "log-count", ui.detail, ui.partial, () => { ui.logN = 0; });
   else if ((el = t("[data-save]"))) send("download", { name: ui.detail.name, path: el.dataset.save });
 });
@@ -10030,7 +10062,7 @@ function k8sOn(e) {
     case "k8slogs": if (d?.logKey === e.key) addKLogs(e.parts); break;
     case "k8slogs-end":
       if (d?.logKey === e.key) {
-        appendLogEnd(klogEl, d.previous ? tr("— the end of the run before the last restart —") : tr("— the log stream ended —"));
+        appendLogEnd(klogEl, d.previous ? tr("— the end of the run before the last restart —") : tr("— the log stream ended —"), d.logNewest);
         d.logsOn = false;
       }
       break;
@@ -10261,7 +10293,7 @@ const klogEl = makeLogConsole();
 function openPod(key, tab = "info") {
   closePod();
   const [ns, name] = key.split("/");
-  k8s.detail = { ns, name, tab: "info", container: "", previous: false, follow: true, logFilter: "", logLevel: "", logsOn: false, logKey: "" };
+  k8s.detail = { ns, name, tab: "info", container: "", previous: false, follow: true, logNewest: false, logFilter: "", logLevel: "", logsOn: false, logKey: "" };
   clearLogConsole(klogEl, "klog-count", k8s.detail, k8s.partial, () => { k8s.logN = 0; });
   if (tab === "logs") podTab("logs"); else render();
   $("content").scrollTop = 0;
@@ -10297,7 +10329,7 @@ function bindPodLogBar(d) {
   $("klog-previous")?.addEventListener("change", (ev) => { d.previous = ev.target.checked; podLogs(); });
   $("klog-filter").addEventListener("input", (ev) => { d.logFilter = ev.target.value; filterKLogs(); });
   $("klog-level").addEventListener("change", (ev) => { d.logLevel = ev.target.value; filterKLogs(); });
-  $("klog-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) klogEl.scrollTop = klogEl.scrollHeight; });
+  $("klog-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) klogEl.scrollTop = d.logNewest ? 0 : klogEl.scrollHeight; });
 }
 
 function renderPod() {
@@ -10342,11 +10374,11 @@ function renderPod() {
   const picker = p.containers.length > 1 ? `<select id="klog-container" aria-label="${tr("Container")}">${p.containers.map((c) => `<option${c.name === d.container ? " selected" : ""}>${esc(c.name)}</option>`).join("")}</select>` : "";
   const restarted = p.containers.find((c) => c.name === d.container)?.restarts > 0;
   const prevToggle = restarted || d.previous ? `<label class="toggle" title="${tr("The run before the container's last restart")}"><input type="checkbox" id="klog-previous"${d.previous ? " checked" : ""}> ${tr("Previous run")}</label>` : "";
-  const barSig = `${p.containers.map((c) => c.name).join("\0")}|${d.container}|${restarted || d.previous ? 1 : 0}`;
+  const barSig = `${p.containers.map((c) => c.name).join("\0")}|${d.container}|${restarted || d.previous ? 1 : 0}|${d.logNewest ? 1 : 0}`;
   const keepLogs = body.dataset.tab === "logs" && klogEl.parentNode === body;
   if (keepLogs) {
     if (barSig !== body._barSig && !$("klog-filter")?.matches(":focus")) {
-      body.firstElementChild.outerHTML = logToolbarHtml({ prefix: "klog", filter: d.logFilter, level: d.logLevel, follow: d.follow, left: picker, right: prevToggle, reloadAttr: "data-klogreload", clearAttr: "data-klogclear" });
+      body.firstElementChild.outerHTML = logToolbarHtml({ prefix: "klog", filter: d.logFilter, level: d.logLevel, follow: d.follow, newest: d.logNewest, sortAttr: "data-klogsort", left: picker, right: prevToggle, reloadAttr: "data-klogreload", clearAttr: "data-klogclear" });
       bindPodLogBar(d);
       body._barSig = barSig;
     }
@@ -10354,12 +10386,12 @@ function renderPod() {
     return;
   }
   body.dataset.tab = "logs"; body._infoHtml = ""; body._barSig = barSig;
-  body.innerHTML = logToolbarHtml({ prefix: "klog", filter: d.logFilter, level: d.logLevel, follow: d.follow, left: picker, right: prevToggle, reloadAttr: "data-klogreload", clearAttr: "data-klogclear" });
+  body.innerHTML = logToolbarHtml({ prefix: "klog", filter: d.logFilter, level: d.logLevel, follow: d.follow, newest: d.logNewest, sortAttr: "data-klogsort", left: picker, right: prevToggle, reloadAttr: "data-klogreload", clearAttr: "data-klogclear" });
   body.append(klogEl);
   klogCount();
   bindPodLogBar(d);
-  if (d.follow) klogEl.scrollTop = klogEl.scrollHeight;
-  else if (d._logTop) klogEl.scrollTop = d._logTop;
+  if (d.follow) klogEl.scrollTop = d.logNewest ? 0 : klogEl.scrollHeight;
+  else if (d._logTop != null) klogEl.scrollTop = d._logTop;
 }
 
 /* A container in a pod: its state in a word, as a pill, and since when. */
@@ -10693,6 +10725,7 @@ $("content").addEventListener("click", (ev) => {
   else if (t("[data-k8smanifests]")) send("k8s", { action: "manifests" });
   else if (t("[data-k8sdelete]")) deleteCluster();
   else if (t("[data-klogreload]")) podLogs(true);
+  else if ((el = t("[data-klogsort]"))) { toggleLogSort(klogEl, k8s.detail, el); if ($("dbody")) $("dbody")._barSig = `${podOf(k8s.detail)?.containers.map((c) => c.name).join("\0") || ""}|${k8s.detail.container}|${podOf(k8s.detail)?.containers.find((c) => c.name === k8s.detail.container)?.restarts > 0 || k8s.detail.previous ? 1 : 0}|${k8s.detail.logNewest ? 1 : 0}`; }
   else if (t("[data-klogclear]")) clearLogConsole(klogEl, "klog-count", k8s.detail, k8s.partial, () => { k8s.logN = 0; });
 });
 $("title").addEventListener("click", (ev) => { if (ev.target.closest("[data-kback]")) { closePod(); render(); } });

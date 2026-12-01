@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "A futó konténerek érintetlenek maradnak",
   "Not yet installed": "Még nincs telepítve",
   "What's new in Kiri Forge {version}": "A Kiri Forge {version} újdonságai",
-  "Updates in place — no container or Kiri restart needed.": "Helyben frissül — sem a konténerek, sem a Kiri újraindítása nem szükséges."
+  "Updates in place — no container or Kiri restart needed.": "Helyben frissül — sem a konténerek, sem a Kiri újraindítása nem szükséges.",
+  "Newest first": "Legújabb elöl",
+  "Oldest first": "Legrégebbi elöl"
 }

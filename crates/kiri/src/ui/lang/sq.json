@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "Kontejnerët aktivë nuk preken",
   "Not yet installed": "Ende i painstaluar",
   "What's new in Kiri Forge {version}": "Çfarë ka të re në Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Përditësohet në vend — nuk ka nevojë të rinisen kontejnerët apo Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Përditësohet në vend — nuk ka nevojë të rinisen kontejnerët apo Kiri.",
+  "Newest first": "Më të rejat në krye",
+  "Oldest first": "Më të vjetrat në krye"
 }

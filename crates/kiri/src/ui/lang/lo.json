@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "ຄອນເທນເນີທີ່ກຳລັງແລ່ນບໍ່ຖືກກະທົບ",
   "Not yet installed": "ຍັງບໍ່ໄດ້ຕິດຕັ້ງ",
   "What's new in Kiri Forge {version}": "ມີຫຍັງໃໝ່ໃນ Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "ອັບເດດຢູ່ກັບທີ່ — ບໍ່ຈຳເປັນຕ້ອງເລີ່ມຄອນເທນເນີ ຫຼື Kiri ໃໝ່."
+  "Updates in place — no container or Kiri restart needed.": "ອັບເດດຢູ່ກັບທີ່ — ບໍ່ຈຳເປັນຕ້ອງເລີ່ມຄອນເທນເນີ ຫຼື Kiri ໃໝ່.",
+  "Newest first": "ໃໝ່ສຸດກ່ອນ",
+  "Oldest first": "ເກົ່າສຸດກ່ອນ"
 }

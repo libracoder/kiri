@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "የሚሠሩ ኮንቴይነሮች አይነኩም",
   "Not yet installed": "ገና አልተጫነም",
   "What's new in Kiri Forge {version}": "በKiri Forge {version} ውስጥ ምን አዲስ ነገር አለ",
-  "Updates in place — no container or Kiri restart needed.": "በቦታው ይዘምናል — ኮንቴይነር ወይም Kiri ዳግም ማስጀመር አያስፈልግም።"
+  "Updates in place — no container or Kiri restart needed.": "በቦታው ይዘምናል — ኮንቴይነር ወይም Kiri ዳግም ማስጀመር አያስፈልግም።",
+  "Newest first": "አዲሱ መጀመሪያ",
+  "Oldest first": "የቆየው መጀመሪያ"
 }

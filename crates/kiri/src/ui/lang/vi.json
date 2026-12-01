@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "Các container đang chạy không bị ảnh hưởng",
   "Not yet installed": "Chưa cài đặt",
   "What's new in Kiri Forge {version}": "Có gì mới trong Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Cập nhật tại chỗ — không cần khởi động lại container hay Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Cập nhật tại chỗ — không cần khởi động lại container hay Kiri.",
+  "Newest first": "Mới nhất trước",
+  "Oldest first": "Cũ nhất trước"
 }

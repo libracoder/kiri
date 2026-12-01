@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "執行中的容器不受影響",
   "Not yet installed": "尚未安裝",
   "What's new in Kiri Forge {version}": "Kiri Forge {version} 新功能",
-  "Updates in place — no container or Kiri restart needed.": "原地即時更新 — 無需重新啟動容器或 Kiri。"
+  "Updates in place — no container or Kiri restart needed.": "原地即時更新 — 無需重新啟動容器或 Kiri。",
+  "Newest first": "最新的在前",
+  "Oldest first": "最舊的在前"
 }

@@ -2059,5 +2059,7 @@
   "Running containers stay untouched": "Spuštěné kontejnery zůstanou nedotčené",
   "Not yet installed": "Zatím nenainstalováno",
   "What's new in Kiri Forge {version}": "Novinky v Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Aktualizuje se na místě — není třeba restartovat kontejnery ani Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Aktualizuje se na místě — není třeba restartovat kontejnery ani Kiri.",
+  "Newest first": "Od nejnovějších",
+  "Oldest first": "Od nejstarších"
 }
