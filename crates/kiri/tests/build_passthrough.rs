@@ -295,3 +295,155 @@ fn a_native_build_with_a_stdin_context_leaves_stdin_to_docker() {
     assert!(!ran.requests.iter().any(|r| r.starts_with("POST /kiri/build ")), "{:?}", ran.requests);
     let _ = std::fs::remove_dir_all(&env.dir);
 }
+
+const FAKE_DOCKER_NO_BUILDX: &str = r#"#!/bin/sh
+if [ "$1" = buildx ]; then
+  exit 1
+fi
+exit 99
+"#;
+
+const FAKE_STANDALONE_BUILDX: &str = r#"#!/bin/sh
+if [ "$1" = version ]; then
+  printf 'github.com/docker/buildx v0.38.1\n'
+  exit 0
+fi
+if [ "$1" = build ]; then
+  printf 'standalone-buildx\n' > "$KB_OUT/runner"
+  for a in "$@"; do printf '%s\0' "$a"; done > "$KB_OUT/argv"
+  for a in "$@"; do
+    case "$a" in
+      --iidfile=*)
+        f="${a#--iidfile=}"
+        printf 'sha256:4567' > "$f" ;;
+      id=tok,src=*)
+        s="${a#id=tok,src=}"
+        cat "$s" > "$KB_OUT/secret" ;;
+    esac
+  done
+  exit 0
+fi
+exit 1
+"#;
+
+fn run_kiri_custom(
+    env: &Env,
+    args: &[&str],
+    path_dir: &std::path::Path,
+    docker_config: Option<&std::path::Path>,
+) -> (i32, Vec<String>, String) {
+    let _ = std::fs::remove_file(env.out.join("argv"));
+    let _ = std::fs::remove_file(env.out.join("runner"));
+    let _ = std::fs::remove_file(env.out.join("secret"));
+    let empty_sys = env.dir.join("empty-system-plugins");
+    std::fs::create_dir_all(&empty_sys).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kiri"));
+    cmd.arg("build")
+        .args(args)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", path_dir.display()))
+        .env("HOME", env.dir.join("home"))
+        .env("KIRI_SOCKET", &env.socket)
+        .env("KB_OUT", &env.out)
+        .env("BUILDX_BUILDER", "kb-test")
+        .env("KIRI_CLI_PLUGIN_SYSTEM_DIRS", &empty_sys);
+    if let Some(dc) = docker_config {
+        cmd.env("DOCKER_CONFIG", dc);
+    }
+    let out = cmd.current_dir(&env.dir).stdin(Stdio::null()).output().unwrap();
+    let argv = std::fs::read(env.out.join("argv"))
+        .map(|b| b.split(|&c| c == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+        .unwrap_or_default();
+    (out.status.code().unwrap_or(1), argv, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// #1065: When `docker buildx version` fails on the `docker` CLI, `kiri build`
+/// discovers `docker-buildx` in `cliPluginsExtraDirs` (`$DOCKER_CONFIG/config.json`)
+/// and in Kiri's own bundled `Contents/Resources/bin/cli-plugins`, forwarding
+/// `--secret` cleanly, and prints a clear error when missing everywhere.
+#[test]
+fn fallback_discovers_buildx_in_extra_dirs_and_bundled_plugins_or_reports_clearly() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = setup(Engine { native: true, build_answer: r#"{"fallback":"--secret"}"# });
+    let ctx = env.ctx.display().to_string();
+    let secret_file = env.dir.join("my-secret.txt");
+    std::fs::write(&secret_file, b"super-secret-token").unwrap();
+    let secret_spec = format!("id=tok,src={}", secret_file.display());
+
+    // Replace `bin/docker` with a `docker` that has no buildx plugin of its own.
+    let plain_docker = env.dir.join("bin/docker");
+    std::fs::write(&plain_docker, FAKE_DOCKER_NO_BUILDX).unwrap();
+    std::fs::set_permissions(&plain_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Missing everywhere: clear single-line error naming `--secret` and `buildx plugin`,
+    //    without telling the user to copy a bundled plugin that is not there.
+    let (code, argv, stderr) = run_kiri_custom(&env, &["--secret", &secret_spec, "--pull", &ctx], &env.dir.join("bin"), None);
+    assert_eq!(code, 1, "expected failure when buildx is missing everywhere: {stderr}");
+    assert!(argv.is_empty());
+    assert!(stderr.contains("--secret needs docker's buildx plugin"), "{stderr}");
+    assert!(!stderr.contains("Contents/Resources/bin/cli-plugins"), "{stderr}");
+
+    // 2. `docker-buildx` only in `cliPluginsExtraDirs` from `$DOCKER_CONFIG/config.json`:
+    //    fallback succeeds and forwards the held `--secret` file!
+    let custom_cfg = env.dir.join("custom-docker-cfg");
+    let extra_plugins = env.dir.join("extra-cli-plugins");
+    std::fs::create_dir_all(&custom_cfg).unwrap();
+    std::fs::create_dir_all(&extra_plugins).unwrap();
+    std::fs::write(
+        custom_cfg.join("config.json"),
+        serde_json::json!({ "cliPluginsExtraDirs": [extra_plugins.to_string_lossy()] }).to_string(),
+    )
+    .unwrap();
+    let extra_bx = extra_plugins.join("docker-buildx");
+    std::fs::write(&extra_bx, FAKE_STANDALONE_BUILDX).unwrap();
+    std::fs::set_permissions(&extra_bx, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (code, argv, stderr) = run_kiri_custom(
+        &env,
+        &["--secret", &secret_spec, "--pull", &ctx],
+        &env.dir.join("bin"),
+        Some(&custom_cfg),
+    );
+    assert_eq!(code, 0, "expected cliPluginsExtraDirs fallback to succeed: {stderr}");
+    assert_eq!(std::fs::read_to_string(env.out.join("runner")).unwrap().trim(), "standalone-buildx");
+    assert_eq!(argv[0], "build");
+    assert!(argv.contains(&"--pull".to_owned()), "{argv:?}");
+    assert_eq!(std::fs::read(env.out.join("secret")).unwrap(), b"super-secret-token");
+
+    // 3. `docker-buildx` only in Kiri's own bundled `Contents/Resources/bin/cli-plugins`
+    //    beside `~/.kiri/bin/docker -> .../Contents/Resources/bin/docker`, with empty
+    //    `~/.docker/cli-plugins` and no `cliPluginsExtraDirs`: fallback still succeeds!
+    let app_bin = env.dir.join("Kiri.app/Contents/Resources/bin");
+    let app_plugins = app_bin.join("cli-plugins");
+    let kiri_bin = env.dir.join("home/.kiri/bin");
+    std::fs::create_dir_all(&app_plugins).unwrap();
+    std::fs::create_dir_all(&kiri_bin).unwrap();
+    let app_docker = app_bin.join("docker");
+    std::fs::write(&app_docker, FAKE_DOCKER_NO_BUILDX).unwrap();
+    std::fs::set_permissions(&app_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&app_docker, kiri_bin.join("docker")).unwrap();
+    let bundled_bx = app_plugins.join("docker-buildx");
+    std::fs::write(&bundled_bx, FAKE_STANDALONE_BUILDX).unwrap();
+    std::fs::set_permissions(&bundled_bx, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (code, argv, stderr) = run_kiri_custom(&env, &["--secret", &secret_spec, "--pull", &ctx], &kiri_bin, None);
+    assert_eq!(code, 0, "expected bundled cli-plugins fallback to succeed: {stderr}");
+    assert_eq!(std::fs::read_to_string(env.out.join("runner")).unwrap().trim(), "standalone-buildx");
+    assert_eq!(argv[0], "build");
+    assert_eq!(std::fs::read(env.out.join("secret")).unwrap(), b"super-secret-token");
+
+    // 4. Engine-returned fallback (`POST /kiri/build` -> `{"fallback":"--secret"}`) also routes
+    //    through bundled `docker-buildx` and records `POST /kiri/build-path`.
+    env.requests.lock().unwrap().clear();
+    let (code, argv, stderr) = run_kiri_custom(&env, &["--secret", &secret_spec, &ctx], &kiri_bin, None);
+    assert_eq!(code, 0, "expected engine-returned fallback to succeed: {stderr}");
+    assert_eq!(argv[0], "build");
+    assert_eq!(std::fs::read(env.out.join("secret")).unwrap(), b"super-secret-token");
+    assert!(
+        env.requests.lock().unwrap().iter().any(|r| r.starts_with("POST /kiri/build-path ") && r.contains("sha256:4567")),
+        "{:?}",
+        env.requests.lock().unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&env.dir);
+}

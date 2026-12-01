@@ -40,17 +40,50 @@ pub fn run(args: &[String]) -> io::Result<()> {
 /// `docker <args>` against Kiri's daemon, as [`run`] runs it.
 #[cfg(unix)]
 pub fn command(args: &[String]) -> io::Result<std::process::Command> {
-    let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found; open Kiri once to set it up"))?;
+    let first = args.first().map(String::as_str);
+    let docker = client::docker_cli();
     let socket = client::socket()?;
     client::check_alive()?;
-    let mut cmd = std::process::Command::new(docker);
-    cmd.args(args).env("DOCKER_HOST", format!("unix://{}", socket.display())).env_remove("DOCKER_CONTEXT");
+    let mut cmd = if matches!(first, Some("build" | "buildx"))
+        && !buildkit_disabled()
+        && docker.as_deref().is_none_or(|d| !has_buildx(d))
+        && let Some(BuildxBackend::Standalone { plugin, mode }) = resolve_buildx(docker.as_deref())
+    {
+        let mut c = std::process::Command::new(plugin);
+        match (first, mode) {
+            (Some("build"), StandaloneInvoke::Direct) => {
+                c.args(args).env_remove("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND");
+            }
+            (Some("build"), StandaloneInvoke::PluginReexec) => {
+                c.arg("buildx").args(args).env("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND", "docker");
+            }
+            (_, StandaloneInvoke::Direct) => {
+                c.args(&args[1..]).env_remove("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND");
+            }
+            (_, StandaloneInvoke::PluginReexec) => {
+                c.args(args).env("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND", "docker");
+            }
+        }
+        c
+    } else {
+        let docker = docker.ok_or_else(|| io::Error::other("no docker CLI found; open Kiri once to set it up"))?;
+        let mut c = std::process::Command::new(docker);
+        c.args(args);
+        c
+    };
+    cmd.env("DOCKER_HOST", format!("unix://{}", socket.display())).env_remove("DOCKER_CONTEXT");
     // With DOCKER_HOST and no context, buildx would pick the endpoint's own
     // docker-driver builder, which needs BuildKit inside the engine: name
     // Kiri's, if buildx knows it (the window sets it up) and the person
     // hasn't picked one.
-    if std::env::var_os("BUILDX_BUILDER").is_none() && buildx_knows(crate::builds::BUILDER.get()) {
+    if std::env::var_os("BUILDX_BUILDER").is_none()
+        && !has_builder_arg(args)
+        && let Some(bx_dir) = buildx_instance_dir(crate::builds::BUILDER.get())
+    {
         cmd.env("BUILDX_BUILDER", crate::builds::BUILDER.get());
+        if std::env::var_os("BUILDX_CONFIG").is_none() && std::env::var_os("DOCKER_CONFIG").is_some() {
+            cmd.env("BUILDX_CONFIG", bx_dir);
+        }
     }
     Ok(cmd)
 }
@@ -96,21 +129,260 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
 /// the plugin but without Kiri's builder, buildx picks the engine's own
 /// docker-driver builder, which Kiri does not serve: every build fails.
 #[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandaloneInvoke {
+    Direct,
+    PluginReexec,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BuildxBackend {
+    DockerCli(std::path::PathBuf),
+    Standalone {
+        plugin: std::path::PathBuf,
+        mode: StandaloneInvoke,
+    },
+}
+
+#[cfg(unix)]
+const DEFAULT_SYSTEM_PLUGIN_DIRS: &[&str] = &[
+    "/opt/homebrew/lib/docker/cli-plugins",
+    "/usr/local/lib/docker/cli-plugins",
+    "/usr/local/libexec/docker/cli-plugins",
+    "/usr/lib/docker/cli-plugins",
+    "/usr/libexec/docker/cli-plugins",
+];
+
+#[cfg(unix)]
+fn buildkit_disabled() -> bool {
+    std::env::var("DOCKER_BUILDKIT").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+}
+
+#[cfg(unix)]
+pub fn has_builder_arg(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--builder" || a.starts_with("--builder="))
+}
+
+#[cfg(unix)]
+pub fn has_any_buildx() -> bool {
+    resolve_buildx(client::docker_cli().as_deref()).is_some()
+}
+
+#[cfg(unix)]
+pub fn buildkit_missing_for(needs: Option<&str>, explicit_builder: bool) -> Option<String> {
+    let docker = client::docker_cli();
+    let backend = resolve_buildx(docker.as_deref());
+    if docker.is_none() && backend.is_none() {
+        return Some("no docker CLI or docker-buildx plugin found; open Kiri once (or run `kiri setup`) to set it up".into());
+    }
+    let builder = explicit_builder
+        || std::env::var_os("BUILDX_BUILDER").is_some()
+        || buildx_instance_dir(crate::builds::BUILDER.get()).is_some();
+    buildkit_gap(docker.as_deref().unwrap_or_else(|| std::path::Path::new("docker")), backend.is_some(), builder, needs)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
 pub fn buildkit_missing(needs: Option<&str>) -> Option<String> {
-    let docker = client::docker_cli()?;
-    let builder = std::env::var_os("BUILDX_BUILDER").is_some() || buildx_knows(crate::builds::BUILDER.get());
-    buildkit_gap(&docker, has_buildx(&docker), builder, needs)
+    buildkit_missing_for(needs, false)
 }
 
 /// The docker CLI builds with buildx: the plugin answers, and
 /// DOCKER_BUILDKIT does not ask for the legacy builder.
 #[cfg(unix)]
 fn has_buildx(docker: &std::path::Path) -> bool {
-    if std::env::var("DOCKER_BUILDKIT").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")) {
+    if buildkit_disabled() {
         return false;
     }
     let quiet = std::process::Stdio::null;
     std::process::Command::new(docker).args(["buildx", "version"]).stdin(quiet()).stdout(quiet()).stderr(quiet()).status().is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+fn expand_tilde(raw: &str, home: Option<&std::path::Path>) -> std::path::PathBuf {
+    if raw == "~"
+        && let Some(h) = home
+    {
+        return h.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(h) = home
+    {
+        return h.join(rest);
+    }
+    std::path::PathBuf::from(raw)
+}
+
+#[cfg(unix)]
+fn extra_plugin_dirs_from_config(config_path: &std::path::Path, home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let Ok(bytes) = std::fs::read(config_path) else {
+        return Vec::new();
+    };
+    let raw = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    cfg["cliPluginsExtraDirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(|s| expand_tilde(s, home))
+        .collect()
+}
+
+#[cfg(unix)]
+fn candidate_buildx_dirs(
+    docker: Option<&std::path::Path>,
+    current_exe: Option<&std::path::Path>,
+    docker_config: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    system_dirs: &[std::path::PathBuf],
+    extra_bundled: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: std::path::PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(cfg_dir) = docker_config.filter(|d| !d.as_os_str().is_empty()) {
+        for d in extra_plugin_dirs_from_config(&cfg_dir.join("config.json"), home) {
+            push(d);
+        }
+        push(cfg_dir.join("cli-plugins"));
+    }
+    if let Some(h) = home.filter(|h| !h.as_os_str().is_empty()) {
+        let def_cfg = h.join(".docker");
+        if docker_config != Some(def_cfg.as_path()) {
+            for d in extra_plugin_dirs_from_config(&def_cfg.join("config.json"), Some(h)) {
+                push(d);
+            }
+            push(def_cfg.join("cli-plugins"));
+        }
+    }
+    for sys in system_dirs {
+        push(sys.clone());
+    }
+    for bin in [docker.map(std::path::Path::to_path_buf), docker.and_then(|d| d.canonicalize().ok())].into_iter().flatten() {
+        if let Some(parent) = bin.parent() {
+            push(parent.join("cli-plugins"));
+            push(parent.join("../Resources/bin/cli-plugins"));
+            push(parent.join("../lib/docker/cli-plugins"));
+            push(parent.join("../libexec/docker/cli-plugins"));
+        }
+    }
+    for exe in [current_exe.map(std::path::Path::to_path_buf), current_exe.and_then(|e| e.canonicalize().ok())].into_iter().flatten() {
+        if let Some(parent) = exe.parent() {
+            push(parent.join("../Resources/bin/cli-plugins"));
+            push(parent.join("cli-plugins"));
+            push(parent.join("bin/cli-plugins"));
+        }
+    }
+    for d in extra_bundled {
+        push(d.clone());
+    }
+    dirs
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(unix)]
+fn probe_standalone_buildx(plugin: &std::path::Path) -> Option<StandaloneInvoke> {
+    if !is_executable_file(plugin) {
+        return None;
+    }
+    let quiet = std::process::Stdio::null;
+    let direct_ok = std::process::Command::new(plugin)
+        .arg("version")
+        .env_remove("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND")
+        .stdin(quiet())
+        .stdout(quiet())
+        .stderr(quiet())
+        .status()
+        .is_ok_and(|s| s.success());
+    if direct_ok {
+        return Some(StandaloneInvoke::Direct);
+    }
+    let reexec_ok = std::process::Command::new(plugin)
+        .args(["buildx", "version"])
+        .env("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND", "docker")
+        .stdin(quiet())
+        .stdout(quiet())
+        .stderr(quiet())
+        .status()
+        .is_ok_and(|s| s.success());
+    reexec_ok.then_some(StandaloneInvoke::PluginReexec)
+}
+
+#[cfg(unix)]
+fn system_plugin_dirs() -> Vec<std::path::PathBuf> {
+    if let Some(override_dirs) = std::env::var_os("KIRI_CLI_PLUGIN_SYSTEM_DIRS") {
+        return std::env::split_paths(&override_dirs).filter(|p| !p.as_os_str().is_empty()).collect();
+    }
+    let mut out = Vec::new();
+    if let Some(bp) = std::env::var_os("HOMEBREW_PREFIX").filter(|p| !p.is_empty()) {
+        out.push(std::path::PathBuf::from(bp).join("lib/docker/cli-plugins"));
+    }
+    out.extend(DEFAULT_SYSTEM_PLUGIN_DIRS.iter().map(std::path::PathBuf::from));
+    out
+}
+
+#[cfg(unix)]
+fn extra_bundled_plugin_dirs() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Ok(d) = crate::tools::dir() {
+        out.push(d.join("cli-plugins"));
+    }
+    #[cfg(target_os = "linux")]
+    for p in ["/usr/libexec/kiri/cli-plugins", "/usr/lib/kiri/cli-plugins"] {
+        out.push(std::path::PathBuf::from(p));
+    }
+    out
+}
+
+#[cfg(unix)]
+pub(crate) fn resolve_buildx(docker: Option<&std::path::Path>) -> Option<BuildxBackend> {
+    if buildkit_disabled() {
+        return None;
+    }
+    if let Some(d) = docker
+        && has_buildx(d)
+    {
+        return Some(BuildxBackend::DockerCli(d.to_path_buf()));
+    }
+    let exe = std::env::current_exe().ok();
+    let docker_cfg = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let dirs = candidate_buildx_dirs(
+        docker,
+        exe.as_deref(),
+        docker_cfg.as_deref(),
+        home.as_deref(),
+        &system_plugin_dirs(),
+        &extra_bundled_plugin_dirs(),
+    );
+    for dir in dirs {
+        let cand = dir.join("docker-buildx");
+        if let Some(mode) = probe_standalone_buildx(&cand) {
+            return Some(BuildxBackend::Standalone { plugin: cand, mode });
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("docker-buildx");
+            if let Some(mode) = probe_standalone_buildx(&cand) {
+                return Some(BuildxBackend::Standalone { plugin: cand, mode });
+            }
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -123,23 +395,28 @@ fn buildkit_gap(docker: &std::path::Path, buildx: bool, builder: bool, needs: Op
     }
     match needs {
         Some(what) if !buildx => Some(format!(
-            "{what} needs docker's buildx plugin, and {} has none (`docker buildx version` fails); put docker-buildx in ~/.docker/cli-plugins ({} has it in Contents/Resources/bin/cli-plugins)",
+            "{what} needs docker's buildx plugin, and {} has none (`docker buildx version` fails and no `docker-buildx` was found in cli-plugins or cliPluginsExtraDirs); run `kiri setup` or install `docker-buildx` in ~/.docker/cli-plugins",
             docker.display(),
-            crate::flavor::APP
         )),
         _ => None,
     }
 }
 
-/// buildx has a builder of this name: its instance file, in BUILDX_CONFIG,
-/// else DOCKER_CONFIG/buildx, else ~/.docker/buildx.
+/// buildx store directory containing an instance of `name`: checks
+/// `BUILDX_CONFIG`, then `DOCKER_CONFIG/buildx`, then `~/.docker/buildx`.
 #[cfg(unix)]
-fn buildx_knows(name: &str) -> bool {
-    let dir = std::env::var_os("BUILDX_CONFIG")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("DOCKER_CONFIG").map(|d| std::path::PathBuf::from(d).join("buildx")))
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".docker/buildx")));
-    dir.is_some_and(|d| d.join("instances").join(name).is_file())
+fn buildx_instance_dir(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(bx) = std::env::var_os("BUILDX_CONFIG").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        return bx.join("instances").join(name).is_file().then_some(bx);
+    }
+    if let Some(dc) = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        let bx = dc.join("buildx");
+        if bx.join("instances").join(name).is_file() {
+            return Some(bx);
+        }
+    }
+    let bx = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".docker/buildx");
+    bx.join("instances").join(name).is_file().then_some(bx)
 }
 
 #[cfg(all(test, unix))]
@@ -176,6 +453,67 @@ mod tests {
         for line in [no_plugin, no_builder] {
             assert!(!line.contains('\n'), "{line}");
         }
+    }
+
+    #[test]
+    fn discovers_buildx_across_extra_dirs_system_dirs_and_bundled_app_dirs() {
+        let dir = std::env::temp_dir().join(format!("kiri-buildx-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let docker_cfg = dir.join("custom-docker");
+        let extra1 = dir.join("extra-one");
+        let extra_tilde = home.join("tilde-plugins");
+        let sys_brew = dir.join("homebrew/lib/docker/cli-plugins");
+        let app_res_bin = dir.join("Kiri.app/Contents/Resources/bin");
+        let app_plugins = app_res_bin.join("cli-plugins");
+        let kiri_bin = home.join(".kiri/bin");
+        for d in [&home.join(".docker"), &docker_cfg, &extra1, &extra_tilde, &sys_brew, &app_plugins, &kiri_bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            docker_cfg.join("config.json"),
+            serde_json::json!({ "cliPluginsExtraDirs": [extra1.to_string_lossy(), "~/tilde-plugins"] }).to_string(),
+        )
+        .unwrap();
+        let bundled_docker = app_res_bin.join("docker");
+        std::fs::write(&bundled_docker, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bundled_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let linked_docker = kiri_bin.join("docker");
+        std::os::unix::fs::symlink(&bundled_docker, &linked_docker).unwrap();
+
+        let cands = candidate_buildx_dirs(
+            Some(&linked_docker),
+            None,
+            Some(&docker_cfg),
+            Some(&home),
+            std::slice::from_ref(&sys_brew),
+            &[],
+        );
+        let canon_app_plugins = app_plugins.canonicalize().unwrap();
+        let i_extra1 = cands.iter().position(|p| p == &extra1).expect("extra1");
+        let i_tilde = cands.iter().position(|p| p == &extra_tilde).expect("tilde expanded");
+        let i_cfg_plugins = cands.iter().position(|p| p == &docker_cfg.join("cli-plugins")).expect("DOCKER_CONFIG/cli-plugins");
+        let i_home_plugins = cands.iter().position(|p| p == &home.join(".docker/cli-plugins")).expect("~/.docker/cli-plugins");
+        let i_brew = cands.iter().position(|p| p == &sys_brew).expect("system brew");
+        let i_bundled = cands.iter().position(|p| p == &canon_app_plugins).expect("bundled Kiri.app cli-plugins via canonicalized docker symlink");
+        assert!(i_extra1 < i_tilde && i_tilde < i_cfg_plugins && i_cfg_plugins < i_home_plugins && i_home_plugins < i_brew && i_brew < i_bundled);
+
+        // Probe both standalone direct (`version`) and plugin-reexec (`buildx version`) plugins.
+        let direct_plugin = extra1.join("docker-buildx");
+        std::fs::write(&direct_plugin, "#!/bin/sh\n[ \"$1\" = version ] && [ -z \"$DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND\" ] && exit 0\nexit 1\n").unwrap();
+        std::fs::set_permissions(&direct_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_standalone_buildx(&direct_plugin), Some(StandaloneInvoke::Direct));
+
+        let reexec_plugin = app_plugins.join("docker-buildx");
+        std::fs::write(
+            &reexec_plugin,
+            "#!/bin/sh\n[ \"$1\" = buildx ] && [ \"$2\" = version ] && [ \"$DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND\" = docker ] && exit 0\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&reexec_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_standalone_buildx(&reexec_plugin), Some(StandaloneInvoke::PluginReexec));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
