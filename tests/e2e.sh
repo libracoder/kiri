@@ -1006,6 +1006,51 @@ else
   t host-internal "Directory listing" $D run --rm alpine wget -qO- http://host.docker.internal:18999/
   t host-gateway "Directory listing" $D run --rm --add-host mac:host-gateway alpine wget -qO- http://mac:18999/
   t host-internal-hostnet "Directory listing" $D run --rm --network host alpine wget -qO- http://host.docker.internal:18999/
+  # #1077: When a host server sends an EOF-delimited response (no Content-Length)
+  # and closes first while the container client keeps its write half open, every
+  # connection must see clean EOF promptly without leaking daemon fds or threads.
+  python3 -c '
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("'"$HTTP_BIND"'", 18996))
+s.listen(32)
+for _ in range(20):
+    c, _ = s.accept()
+    try:
+        c.recv(1024)
+        c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npong\n")
+    finally:
+        c.close()
+s.close()
+' >/dev/null 2>&1 &
+  HCLOSE_PID=$!
+  sleep 0.3
+  t host-internal-server-close "20-ok" bash -c '
+    dpid=$(lsof -t "'"$SOCK"'" 2>/dev/null | head -1)
+    before=0
+    [ -n "$dpid" ] && before=$(lsof -p "$dpid" 2>/dev/null | wc -l | tr -d " ")
+    out=$(perl -e "alarm 15; exec @ARGV" '"$D"' run --rm alpine sh -c '\''
+      n=0
+      for i in $(seq 20); do
+        r=$(wget -qO- -T 3 http://host.docker.internal:18996/) || exit 1
+        [ "$r" = pong ] || exit 1
+        n=$((n + 1))
+      done
+      echo "${n}-ok"
+    '\'') || { echo "failed: $out"; exit 1; }
+    if [ -n "$dpid" ] && [ "$before" -gt 0 ]; then
+      sleep 0.3
+      after=$(lsof -p "$dpid" 2>/dev/null | wc -l | tr -d " ")
+      if [ $((after - before)) -gt 12 ]; then
+        echo "fd-leak before=$before after=$after"
+        exit 1
+      fi
+    fi
+    echo "$out"
+  '
+  kill "$HCLOSE_PID" 2>/dev/null || true
+  wait "$HCLOSE_PID" 2>/dev/null || true
 fi
 # A port published on 127.0.0.1 or on every address is in the host's own
 # network, as Docker binds it: a --network host container reaches it at

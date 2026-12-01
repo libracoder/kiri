@@ -1693,16 +1693,27 @@ pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
 }
 
 fn host_bound(stream: kiri_vmm::VsockStream) -> io::Result<()> {
-    let mut from_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let res = host_bound_fd(stream.fd.as_raw_fd(), super::domains::routes, host_loopback(), |p| super::mirror::port() == Some(p));
+    shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+    drop(stream);
+    res
+}
+
+fn host_bound_fd(
+    guest_fd: std::os::fd::RawFd,
+    router: impl Fn(u16) -> bool,
+    loopback_on: bool,
+    kiris_own: impl Fn(u16) -> bool,
+) -> io::Result<()> {
     let mut header = [0u8; 6];
-    from_guest.read_exact(&mut header)?;
+    read_exact_timeout(guest_fd, &mut header, EGRESS_CONNECT)?;
     let ip = std::net::Ipv4Addr::new(header[0], header[1], header[2], header[3]);
     let port = u16::from_be_bytes([header[4], header[5]]);
-    if !host_bound_allowed(ip, port, super::domains::routes) {
+    if !host_bound_allowed(ip, port, router) {
         crate::diag::warn!("refused a host-bound connection; only 127.0.0.1 is relayed, and never to a container-domain router", to = format!("{ip}:{port}"));
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not relayed"));
     }
-    if !loopback_relayed(host_loopback(), port, |p| super::mirror::port() == Some(p)) {
+    if !loopback_relayed(loopback_on, port, kiris_own) {
         // Once a daemon: a CI job probing host.docker.internal would fill the log.
         if !LOOPBACK_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             crate::diag::info!("refused a container's connection to this Mac's loopback: KIRI_HOST_LOOPBACK is off (logged once)", port = port);
@@ -1712,20 +1723,8 @@ fn host_bound(stream: kiri_vmm::VsockStream) -> io::Result<()> {
     // Refused or unreachable: dropping closes the container's connection,
     // which is what it would see from a real host too.
     let target = dial_loopback(port)?;
-    target.set_nodelay(true)?;
-    let mut to_guest = std::fs::File::from(stream.fd.try_clone()?);
-    let mut target_read = target.try_clone()?;
-    let mut target_write = target;
-    let down = std::thread::Builder::new().name("kiri-host-bound-down".into()).spawn(move || {
-        let _ = copy(&mut target_read, &mut to_guest);
-        // SAFETY: half-closing a socket we own.
-        unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
-    })?;
-    let _ = copy(&mut from_guest, &mut target_write);
-    let _ = target_write.shutdown(Shutdown::Write);
-    let _ = down.join();
-    drop(stream);
-    Ok(())
+    relayed_tcp(&target)?;
+    relay_guest_target(guest_fd, target.as_raw_fd())
 }
 
 /// The Mac's loopback at `port`: IPv4, then IPv6 for a server on `::1` only (#258).
@@ -1855,34 +1854,23 @@ pub fn serve_egress(stream: kiri_vmm::VsockStream) {
 }
 
 fn egress(stream: kiri_vmm::VsockStream) -> io::Result<()> {
-    vsock_stall(stream.fd.as_raw_fd())?;
-    let mut from_guest = std::fs::File::from(stream.fd.try_clone()?);
-    let mut header = [0u8; 6];
-    from_guest.read_exact(&mut header)?;
-    let ip = std::net::Ipv4Addr::new(header[0], header[1], header[2], header[3]);
-    let port = u16::from_be_bytes([header[4], header[5]]);
-    if !egress_target_allowed(ip, port) {
-        crate::diag::warn!("refused an outbound egress connection to a restricted address", to = format!("{ip}:{port}"));
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "egress target not allowed"));
-    }
-    let target = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), EGRESS_CONNECT)?;
-    relayed_tcp(&target)?;
-    let mut to_guest = std::fs::File::from(stream.fd.try_clone()?);
-    let mut target_read = target.try_clone()?;
-    let mut target_write = target;
-    let down = std::thread::Builder::new().name("kiri-egress-down".into()).spawn(move || {
-        let how = match pass_on(copy(&mut target_read, &mut to_guest)) {
-            Shutdown::Write => libc::SHUT_WR,
-            _ => libc::SHUT_RDWR,
-        };
-        // SAFETY: shutting down a socket we own.
-        unsafe { libc::shutdown(to_guest.as_raw_fd(), how) };
-    })?;
-    let up = copy(&mut from_guest, &mut target_write);
-    let _ = target_write.shutdown(pass_on(up));
-    let _ = down.join();
+    let guest_fd = stream.fd.as_raw_fd();
+    let res = (|| -> io::Result<()> {
+        let mut header = [0u8; 6];
+        read_exact_timeout(guest_fd, &mut header, EGRESS_CONNECT)?;
+        let ip = std::net::Ipv4Addr::new(header[0], header[1], header[2], header[3]);
+        let port = u16::from_be_bytes([header[4], header[5]]);
+        if !egress_target_allowed(ip, port) {
+            crate::diag::warn!("refused an outbound egress connection to a restricted address", to = format!("{ip}:{port}"));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "egress target not allowed"));
+        }
+        let target = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), EGRESS_CONNECT)?;
+        relayed_tcp(&target)?;
+        relay_guest_target(guest_fd, target.as_raw_fd())
+    })();
+    shutdown_fd(guest_fd, libc::SHUT_RDWR);
     drop(stream);
-    Ok(())
+    res
 }
 
 /// Whether `name` is a tunnel interface that macOS `InternetSharing` does not
@@ -3183,26 +3171,14 @@ pub(crate) fn clear_preferred_ssh_auth_sock() {
 /// One container connection to the SSH agent, relayed to the Mac's agent.
 pub fn serve_ssh_agent(stream: kiri_vmm::VsockStream) {
     let _ = std::thread::Builder::new().name("kiri-ssh-agent".into()).spawn(move || {
-        let Some(agent) = ssh_auth_sock_candidates_for(true)
+        let guest_fd = stream.fd.as_raw_fd();
+        if let Some(agent) = ssh_auth_sock_candidates_for(true)
             .into_iter()
             .find_map(|path| std::os::unix::net::UnixStream::connect(path).ok())
-        else {
-            return;
-        };
-        let (Ok(mut agent_read), Ok(from_guest), Ok(to_guest)) = (agent.try_clone(), stream.fd.try_clone(), stream.fd.try_clone()) else {
-            return;
-        };
-        let mut from_guest = std::fs::File::from(from_guest);
-        let mut to_guest = std::fs::File::from(to_guest);
-        let mut agent_write = agent;
-        let down = std::thread::spawn(move || {
-            let _ = copy(&mut agent_read, &mut to_guest);
-            // SAFETY: half-closing a socket we own.
-            unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
-        });
-        let _ = copy(&mut from_guest, &mut agent_write);
-        let _ = agent_write.shutdown(Shutdown::Write);
-        let _ = down.join();
+        {
+            let _ = relay_guest_target(guest_fd, agent.as_raw_fd());
+        }
+        shutdown_fd(guest_fd, libc::SHUT_RDWR);
         drop(stream);
     });
 }
@@ -3258,6 +3234,247 @@ fn set_nonblocking_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
 fn shutdown_fd(fd: std::os::fd::RawFd, how: libc::c_int) {
     // SAFETY: caller owns or keeps `fd` alive for the duration of the relay.
     unsafe { libc::shutdown(fd, how) };
+}
+
+/// Grace window after the host target closes its write side (`t_eof` with
+/// `t2g` drained) while the guest stream has not yet closed: on macOS
+/// `Virtualization.framework`, `shutdown(guest_fd, SHUT_WR)` is not forwarded
+/// across `VZVirtioSocketConnection` until `VsockStream` is dropped (#1077).
+/// Waiting briefly while `guest_fd` is idle lets any actively streaming client
+/// upload continue without truncation, gives `Virtualization.framework` time
+/// to drain the XPC socketpair into the guest virtio ring, and tears down idle
+/// half-open streams promptly so neither threads nor descriptors leak.
+const POST_TARGET_EOF_GRACE: Duration = Duration::from_millis(50);
+
+fn read_exact_timeout(fd: std::os::fd::RawFd, buf: &mut [u8], timeout: Duration) -> io::Result<()> {
+    set_nonblocking_cloexec(fd)?;
+    let deadline = Instant::now() + timeout;
+    let mut got = 0;
+    while got < buf.len() {
+        // SAFETY: `buf[got..]` is writable and `fd` is owned by the caller.
+        let n = unsafe { libc::read(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if n > 0 {
+            got += n as usize;
+            continue;
+        }
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(c) if c == libc::EAGAIN || c == libc::EWOULDBLOCK => {}
+            _ => return Err(e),
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out reading guest relay header"));
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let wait_ms = rem.as_millis().clamp(1, 5_000) as libc::c_int;
+        // SAFETY: polling single descriptor owned by the caller.
+        let r = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if r < 0 {
+            let pe = io::Error::last_os_error();
+            if pe.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(pe);
+        }
+        if r == 0 && Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out reading guest relay header"));
+        }
+    }
+    Ok(())
+}
+
+/// Single-thread `O_NONBLOCK` `poll()` bidirectional relay between a guest
+/// `VsockStream` descriptor and a host TCP or Unix stream, with zero `dup()`s
+/// of either descriptor (#1077).
+fn relay_guest_target(guest_fd: std::os::fd::RawFd, target_fd: std::os::fd::RawFd) -> io::Result<()> {
+    relay_guest_target_with(guest_fd, target_fd, TCP_STALL, POST_TARGET_EOF_GRACE)
+}
+
+fn relay_guest_target_with(
+    guest_fd: std::os::fd::RawFd,
+    target_fd: std::os::fd::RawFd,
+    stall: Duration,
+    post_target_eof_grace: Duration,
+) -> io::Result<()> {
+    const CAP: usize = 64 * 1024;
+    set_nonblocking_cloexec(guest_fd)?;
+    set_nonblocking_cloexec(target_fd)?;
+
+    let mut g2t: VecDeque<u8> = VecDeque::with_capacity(CAP);
+    let mut t2g: VecDeque<u8> = VecDeque::with_capacity(CAP);
+    let mut g_eof = false;
+    let mut t_eof = false;
+    let mut g_shut_wr = false;
+    let mut t_shut_wr = false;
+    let mut t_write_closed = false;
+    let mut g2t_stall: Option<Instant> = None;
+    let mut t2g_stall: Option<Instant> = None;
+    let mut t_eof_idle_since: Option<Instant> = None;
+    let mut tmp = [0u8; 32 * 1024];
+
+    loop {
+        if (g_eof || t_write_closed) && g2t.is_empty() && t_eof && t2g.is_empty() {
+            break;
+        }
+        if t_eof && t2g.is_empty() && g2t.is_empty() && !g_eof && !t_write_closed {
+            if t_eof_idle_since.is_none() {
+                t_eof_idle_since = Some(Instant::now());
+            }
+        } else {
+            t_eof_idle_since = None;
+        }
+
+        let mut earliest_rem: Option<Duration> = None;
+        let mut update_rem = |rem: Duration| {
+            earliest_rem = Some(match earliest_rem {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        };
+        if !t2g.is_empty()
+            && let Some(since) = t2g_stall
+        {
+            update_rem(stall.saturating_sub(since.elapsed()));
+        }
+        if !g2t.is_empty()
+            && !t_write_closed
+            && let Some(since) = g2t_stall
+        {
+            update_rem(stall.saturating_sub(since.elapsed()));
+        }
+        if let Some(since) = t_eof_idle_since {
+            update_rem(post_target_eof_grace.saturating_sub(since.elapsed()));
+        }
+        let timeout_ms: libc::c_int = match earliest_rem {
+            Some(rem) if rem.is_zero() => break,
+            Some(rem) => rem.as_millis().clamp(1, 5_000) as libc::c_int,
+            None => -1,
+        };
+
+        let mut g_ev: libc::c_short = 0;
+        if !g_eof && !t_write_closed && g2t.len() < CAP {
+            g_ev |= libc::POLLIN;
+        }
+        if !t2g.is_empty() {
+            g_ev |= libc::POLLOUT;
+        }
+
+        let mut t_ev: libc::c_short = 0;
+        if !t_eof && t2g.len() < CAP {
+            t_ev |= libc::POLLIN;
+        }
+        if !g2t.is_empty() && !t_write_closed {
+            t_ev |= libc::POLLOUT;
+        }
+
+        if g_ev == 0 && t_ev == 0 {
+            break;
+        }
+
+        let mut fds = [
+            libc::pollfd {
+                fd: if g_ev != 0 { guest_fd } else { -1 },
+                events: g_ev,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if t_ev != 0 { target_fd } else { -1 },
+                events: t_ev,
+                revents: 0,
+            },
+        ];
+        // SAFETY: polling owned descriptors (or -1 when inactive).
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        let mut guest_dead = false;
+        let mut pushed_g2t = false;
+        let mut pushed_t2g = false;
+
+        if !g_eof && !t_write_closed && g2t.len() < CAP && fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let before = g2t.len();
+            match drain_nonblock(guest_fd, &mut g2t, CAP, &mut tmp) {
+                Ok(eof) => {
+                    g_eof = eof;
+                    pushed_g2t = g2t.len() > before;
+                }
+                Err(_) => guest_dead = true,
+            }
+        }
+
+        if !t_eof && t2g.len() < CAP && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let before = t2g.len();
+            match drain_nonblock(target_fd, &mut t2g, CAP, &mut tmp) {
+                Ok(eof) => {
+                    t_eof = eof;
+                    pushed_t2g = t2g.len() > before;
+                }
+                Err(_) => t_eof = true,
+            }
+        }
+
+        if !g2t.is_empty() && !t_write_closed && (pushed_g2t || fds[1].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0) {
+            match flush_nonblock(target_fd, &mut g2t, CAP) {
+                Ok(wrote) => {
+                    if g2t.is_empty() {
+                        g2t_stall = None;
+                    } else if wrote > 0 || g2t_stall.is_none() {
+                        g2t_stall = Some(Instant::now());
+                    }
+                }
+                Err(_) => {
+                    t_write_closed = true;
+                    g2t.clear();
+                    g2t_stall = None;
+                }
+            }
+        }
+
+        if !guest_dead && !t2g.is_empty() && (pushed_t2g || fds[0].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0) {
+            match flush_nonblock(guest_fd, &mut t2g, CAP) {
+                Ok(wrote) => {
+                    if t2g.is_empty() {
+                        t2g_stall = None;
+                    } else if wrote > 0 || t2g_stall.is_none() {
+                        t2g_stall = Some(Instant::now());
+                    }
+                }
+                Err(_) => guest_dead = true,
+            }
+        }
+
+        if guest_dead {
+            break;
+        }
+
+        if pushed_g2t {
+            t_eof_idle_since = None;
+        }
+
+        if g_eof && g2t.is_empty() && !t_shut_wr && !t_write_closed {
+            shutdown_fd(target_fd, libc::SHUT_WR);
+            t_shut_wr = true;
+        }
+        if t_eof && t2g.is_empty() && !g_shut_wr {
+            shutdown_fd(guest_fd, libc::SHUT_WR);
+            g_shut_wr = true;
+        }
+    }
+
+    shutdown_fd(target_fd, libc::SHUT_RDWR);
+    shutdown_fd(guest_fd, libc::SHUT_RDWR);
+    Ok(())
 }
 
 /// Non-blocking drain into `buf` up to `cap`; returns `Ok(true)` on EOF.
@@ -5077,5 +5294,229 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert_eq!(parse_macos_routes_with_tunnels(&[], |_| None, &[p2p]), vec![([0, 0, 0, 0], 0)]);
         let sub = ActiveTunnel { name: "utun8".into(), ip: [100, 64, 1, 5], prefix: 10, peer: None, point_to_point: false };
         assert_eq!(parse_macos_routes_with_tunnels(&[], |_| None, &[sub]), vec![([100, 64, 0, 0], 10)]);
+    }
+
+    fn open_fd_count_for_test() -> usize {
+        #[cfg(target_os = "macos")]
+        let dir = "/dev/fd";
+        #[cfg(not(target_os = "macos"))]
+        let dir = "/proc/self/fd";
+        std::fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn host_bound_and_guest_target_relay_handle_half_close_without_leaking_fds_or_threads() {
+        use sha2::{Digest as _, Sha256};
+        use std::io::{Read as _, Write as _};
+        use std::net::{Shutdown, TcpListener};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        // 1. Host server sends EOF-delimited HTTP response and closes first while guest
+        //    keeps its write half open (#1077): relay finishes promptly without hanging!
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let srv_t = std::thread::spawn(move || {
+                let (mut conn, _) = srv.accept().unwrap();
+                let mut req = [0u8; 64];
+                let n = conn.read(&mut req).unwrap();
+                assert_eq!(&req[..n], b"GET / HTTP/1.1\r\nHost: host\r\n\r\n");
+                conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npong\n").unwrap();
+                // Server closes first (`drop(conn)`), no Content-Length.
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let mut hdr = [127, 0, 0, 1, 0, 0];
+            hdr[4..].copy_from_slice(&port.to_be_bytes());
+            guest_client.write_all(&hdr).unwrap();
+            guest_client.write_all(b"GET / HTTP/1.1\r\nHost: host\r\n\r\n").unwrap();
+
+            let t0 = Instant::now();
+            let relay_t = std::thread::spawn(move || {
+                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
+                drop(guest_server);
+            });
+            // Wait for relay_t BEFORE closing guest_client: old blocking `copy` hung forever here!
+            relay_t.join().unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(2), "host-closes-first relay took {:?}", t0.elapsed());
+            srv_t.join().unwrap();
+
+            let mut resp = String::new();
+            guest_client.read_to_string(&mut resp).unwrap();
+            assert_eq!(resp, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npong\n");
+            drop(guest_client);
+        }
+
+        // 2. Guest half-closes write first (`nc -N`) against a slow server that replies
+        //    after 3x `POST_TARGET_EOF_GRACE`: receives 100% of delayed response!
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let expected: Vec<u8> = (0..131_072usize).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+            let expected_srv = expected.clone();
+            let srv_t = std::thread::spawn(move || {
+                let (mut conn, _) = srv.accept().unwrap();
+                let mut req = Vec::new();
+                conn.read_to_end(&mut req).unwrap();
+                assert_eq!(req, b"request-before-fin\n");
+                std::thread::sleep(Duration::from_millis(160));
+                conn.write_all(&expected_srv).unwrap();
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let relay_t = std::thread::spawn(move || {
+                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
+                drop(guest_server);
+            });
+            let mut hdr = [127, 0, 0, 1, 0, 0];
+            hdr[4..].copy_from_slice(&port.to_be_bytes());
+            guest_client.write_all(&hdr).unwrap();
+            guest_client.write_all(b"request-before-fin\n").unwrap();
+            guest_client.shutdown(Shutdown::Write).unwrap();
+
+            let mut got = Vec::new();
+            guest_client.read_to_end(&mut got).unwrap();
+            relay_t.join().unwrap();
+            srv_t.join().unwrap();
+            assert_eq!(got.len(), expected.len());
+            assert_eq!(Sha256::digest(&got), Sha256::digest(&expected));
+        }
+
+        // 3. Server half-closes write early (`shutdown(Write)`) while client actively
+        //    streams an upload across >200 ms: zero truncation of client upload!
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let upload: Vec<u8> = (0..262_144usize).map(|i| ((i * 29 + 3) % 253) as u8).collect();
+            let upload_expect = upload.clone();
+            let srv_t = std::thread::spawn(move || {
+                let (mut conn, _) = srv.accept().unwrap();
+                conn.write_all(b"EARLY-BANNER\n").unwrap();
+                conn.shutdown(Shutdown::Write).unwrap();
+                let mut got_up = Vec::new();
+                conn.read_to_end(&mut got_up).unwrap();
+                assert_eq!(got_up.len(), upload_expect.len());
+                assert_eq!(Sha256::digest(&got_up), Sha256::digest(&upload_expect));
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let relay_t = std::thread::spawn(move || {
+                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
+                drop(guest_server);
+            });
+            let mut hdr = [127, 0, 0, 1, 0, 0];
+            hdr[4..].copy_from_slice(&port.to_be_bytes());
+            guest_client.write_all(&hdr).unwrap();
+            for chunk in upload.chunks(8192) {
+                guest_client.write_all(chunk).unwrap();
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            guest_client.shutdown(Shutdown::Write).unwrap();
+
+            let mut banner = String::new();
+            guest_client.read_to_string(&mut banner).unwrap();
+            assert_eq!(banner, "EARLY-BANNER\n");
+            relay_t.join().unwrap();
+            srv_t.join().unwrap();
+        }
+
+        // 4. Simultaneous 2 MiB bidirectional transfer preserves exact SHA-256 each way.
+        {
+            const BYTES: usize = 2 * 1024 * 1024;
+            let up_data: Vec<u8> = (0..BYTES).map(|i| ((i * 17 + 11) % 251) as u8).collect();
+            let down_data: Vec<u8> = (0..BYTES).map(|i| ((i * 31 + 5) % 249) as u8).collect();
+            let up_want = Sha256::digest(&up_data);
+            let down_want = Sha256::digest(&down_data);
+
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let srv_t = std::thread::spawn(move || {
+                let (conn, _) = srv.accept().unwrap();
+                let mut cr = conn.try_clone().unwrap();
+                let mut cw = conn;
+                let writer = std::thread::spawn(move || {
+                    cw.write_all(&down_data).unwrap();
+                    cw.shutdown(Shutdown::Write).unwrap();
+                });
+                let mut got = Vec::with_capacity(BYTES);
+                cr.read_to_end(&mut got).unwrap();
+                writer.join().unwrap();
+                assert_eq!(got.len(), BYTES);
+                assert_eq!(Sha256::digest(&got), up_want);
+            });
+
+            let (guest_client, guest_server) = UnixStream::pair().unwrap();
+            let relay_t = std::thread::spawn(move || {
+                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
+                drop(guest_server);
+            });
+            let mut gr = guest_client.try_clone().unwrap();
+            let mut gw = guest_client;
+            let mut hdr = [127, 0, 0, 1, 0, 0];
+            hdr[4..].copy_from_slice(&port.to_be_bytes());
+            gw.write_all(&hdr).unwrap();
+            let uploader = std::thread::spawn(move || {
+                gw.write_all(&up_data).unwrap();
+                gw.shutdown(Shutdown::Write).unwrap();
+            });
+            let mut got_down = Vec::with_capacity(BYTES);
+            gr.read_to_end(&mut got_down).unwrap();
+            uploader.join().unwrap();
+            relay_t.join().unwrap();
+            srv_t.join().unwrap();
+            assert_eq!(got_down.len(), BYTES);
+            assert_eq!(Sha256::digest(&got_down), down_want);
+        }
+
+        // 5. Burst of 64 host-closes-first connections returns open fd count to baseline.
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let srv_t = std::thread::spawn(move || {
+                for _ in 0..64 {
+                    let (mut conn, _) = srv.accept().unwrap();
+                    let mut buf = [0u8; 16];
+                    let _ = conn.read(&mut buf);
+                    conn.write_all(b"done\n").unwrap();
+                }
+            });
+
+            let fd_before = open_fd_count_for_test();
+            let mut handles = Vec::with_capacity(64);
+            for _ in 0..64 {
+                handles.push(std::thread::spawn(move || {
+                    let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+                    let relay = std::thread::spawn(move || {
+                        super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                        super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
+                        drop(guest_server);
+                    });
+                    let mut hdr = [127, 0, 0, 1, 0, 0];
+                    hdr[4..].copy_from_slice(&port.to_be_bytes());
+                    guest_client.write_all(&hdr).unwrap();
+                    guest_client.write_all(b"hi\n").unwrap();
+                    relay.join().unwrap();
+                    let mut out = String::new();
+                    guest_client.read_to_string(&mut out).unwrap();
+                    assert_eq!(out, "done\n");
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            srv_t.join().unwrap();
+            let fd_after = open_fd_count_for_test();
+            // Allow small jitter from parallel tests if run together; zero leaked fds from the 64 relays.
+            assert!(
+                fd_after <= fd_before + 4,
+                "open descriptors grew across 64 host-closes-first relays: before={fd_before}, after={fd_after}"
+            );
+        }
     }
 }

@@ -280,7 +280,13 @@ impl std::fmt::Debug for VsockStream {
 impl Drop for VsockStream {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.queue.exec_async(move || drop(conn));
+            self.queue.exec_async(move || {
+                // SAFETY: on the VM's queue, as the framework requires; closes
+                // the framework's own descriptor even when VZVirtioSocketDevice
+                // still retains an accepted guest connection (#1077).
+                unsafe { conn.0.close() };
+                drop(conn);
+            });
         }
     }
 }
