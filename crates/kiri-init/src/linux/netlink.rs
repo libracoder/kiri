@@ -1909,6 +1909,17 @@ pub fn remove_nat() -> io::Result<()> {
 /// Mac reaches over the NAT network, so they match only connections from
 /// the uplink's gateway `gateway` (the Mac itself): other VMs on the NAT
 /// network, or the LAN routed through the Mac, never reach a container.
+/// One host-egress rule in `prerouting` and `output`, ordered longest-prefix
+/// first: `bypass = true` emits `accept` (exempting a narrower non-tunnel LAN
+/// route inside a broader VPN prefix, #1085); `bypass = false` emits
+/// `redirect to :<egress_port>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressRule {
+    pub net: [u8; 4],
+    pub prefix: u8,
+    pub bypass: bool,
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn install_nat_with_egress(
@@ -1924,7 +1935,11 @@ pub fn install_nat_with_egress(
     egress_routes: &[([u8; 4], u8)],
     egress_skip: &[([u8; 4], u8)],
 ) -> io::Result<()> {
-    install_nat_full(uplink_index, host_addr, host_port, redirect, dnat, gateway, bridges, &[], local, egress_port, egress_routes, egress_skip, None, &[], true)
+    let rules: Vec<EgressRule> = egress_routes
+        .iter()
+        .map(|&(net, prefix)| EgressRule { net, prefix, bypass: false })
+        .collect();
+    install_nat_full(uplink_index, host_addr, host_port, redirect, dnat, gateway, bridges, &[], local, egress_port, &rules, egress_skip, None, &[], true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1939,7 +1954,7 @@ pub fn install_nat_full(
     internal: &[InternalBridge],
     local: Option<&[[u8; 4]]>,
     egress_port: u16,
-    egress_routes: &[([u8; 4], u8)],
+    egress_routes: &[EgressRule],
     egress_skip: &[([u8; 4], u8)],
     wsl_host: Option<[u8; 4]>,
     bridge_subnets: &[([u8; 4], u8)],
@@ -1978,7 +1993,7 @@ fn build_nat_batch(
     internal: &[InternalBridge],
     local: Option<&[[u8; 4]]>,
     egress_port: u16,
-    egress_routes: &[([u8; 4], u8)],
+    egress_routes: &[EgressRule],
     egress_skip: &[([u8; 4], u8)],
     wsl_host: Option<[u8; 4]>,
     bridge_subnets: &[([u8; 4], u8)],
@@ -2030,7 +2045,7 @@ fn build_nat_batch(
 
     let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
     end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
-    let have_egress = egress_port != 0 && !egress_routes.is_empty();
+    let have_egress = egress_port != 0 && egress_routes.iter().any(|r| !r.bypass);
     if !redirect {
         // A Linux host: no host.docker.internal redirect, but its published
         // ports are DNATed here (prerouting for the LAN when kernel forwarding
@@ -2060,8 +2075,12 @@ fn build_nat_batch(
             for &(subnet, prefix) in egress_skip {
                 msgs.push(accept_prefix_rule("prerouting", subnet, prefix, true));
             }
-            for &(dst, prefix) in egress_routes {
-                msgs.push(redirect_prefix_rule("prerouting", dst, prefix, egress_port, true));
+            for r in egress_routes {
+                if r.bypass {
+                    msgs.push(accept_prefix_rule("prerouting", r.net, r.prefix, true));
+                } else {
+                    msgs.push(redirect_prefix_rule("prerouting", r.net, r.prefix, egress_port, true));
+                }
             }
         }
         msgs.push(end);
@@ -2103,9 +2122,14 @@ fn build_nat_batch(
             msgs.push(accept_prefix_rule("prerouting", subnet, prefix, true));
             msgs.push(accept_prefix_rule("output", subnet, prefix, false));
         }
-        for &(dst, prefix) in egress_routes {
-            msgs.push(redirect_prefix_rule("prerouting", dst, prefix, egress_port, true));
-            msgs.push(redirect_prefix_rule("output", dst, prefix, egress_port, false));
+        for r in egress_routes {
+            if r.bypass {
+                msgs.push(accept_prefix_rule("prerouting", r.net, r.prefix, true));
+                msgs.push(accept_prefix_rule("output", r.net, r.prefix, false));
+            } else {
+                msgs.push(redirect_prefix_rule("prerouting", r.net, r.prefix, egress_port, true));
+                msgs.push(redirect_prefix_rule("output", r.net, r.prefix, egress_port, false));
+            }
         }
     }
     if has_uplink && dnat.iter().any(|d| !d.udp && d.host_ip != LOOPBACK) {
@@ -2473,7 +2497,7 @@ mod tests {
             &[],
             None,
             1038,
-            &[([0, 0, 0, 0], 0)],
+            &[EgressRule { net: [0, 0, 0, 0], prefix: 0, bypass: false }],
             &[([127, 0, 0, 0], 8)],
             None,
             &[],
@@ -2668,7 +2692,7 @@ mod tests {
                 &internal,
                 None,
                 1038,
-                &[([0, 0, 0, 0], 0)],
+                &[EgressRule { net: [0, 0, 0, 0], prefix: 0, bypass: false }],
                 &[([127, 0, 0, 0], 8)],
                 (!redirect).then_some([192, 168, 65, 254]),
                 &[([172, 17, 0, 0], 16)],
@@ -2808,6 +2832,42 @@ mod tests {
             // DNS rules are emitted [tcp 53, udp 53] so head-insertion leaves [udp 53, tcp 53].
             assert_eq!(get(&attrs(&adds[3].buf[20..]), 2), b"INPUT\0");
             assert_eq!(get(&attrs(&adds[4].buf[20..]), 2), b"INPUT\0");
+        }
+    }
+
+    #[test]
+    fn egress_bypass_rules_emit_accept_before_broader_redirects_in_prerouting_and_output() {
+        let egress = [
+            EgressRule { net: [10, 0, 1, 200], prefix: 32, bypass: false },
+            EgressRule { net: [10, 0, 1, 0], prefix: 24, bypass: true },
+            EgressRule { net: [10, 0, 0, 0], prefix: 12, bypass: false },
+        ];
+        let batch = build_nat_batch(
+            2,
+            [198, 19, 248, 254],
+            1026,
+            true,
+            &[],
+            [192, 168, 64, 1],
+            &["kiri0".into()],
+            &[],
+            None,
+            1038,
+            &egress,
+            &[([127, 0, 0, 0], 8)],
+            None,
+            &[],
+            true,
+        );
+        let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
+        let newrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE;
+        let chain_of = |r: &Msg| nl_str(get(&attrs(&r.buf[20..]), 2));
+        for chain in ["prerouting", "output"] {
+            let tail: Vec<&Msg> = batch.iter().filter(|m| msg_ty(m) == newrule && chain_of(m) == chain).collect();
+            let last3 = &tail[tail.len() - 3..];
+            assert!(names(last3[0]).contains(&"redir".to_owned()), "{chain}: /32 tunnel route redirects first");
+            assert_eq!(verdict(last3[1]), libc::NF_ACCEPT as u32, "{chain}: /24 LAN bypass accepts second");
+            assert!(names(last3[2]).contains(&"redir".to_owned()), "{chain}: /12 tunnel route redirects third");
         }
     }
 }

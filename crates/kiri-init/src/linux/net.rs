@@ -604,8 +604,8 @@ struct BridgeRecord {
 }
 
 static NAT: std::sync::Mutex<Option<Nat>> = std::sync::Mutex::new(None);
-/// Egress IPv4 CIDR prefixes redirected to `EGRESS_RELAY_PORT`.
-static EGRESS_ROUTES: std::sync::Mutex<Vec<([u8; 4], u8)>> = std::sync::Mutex::new(Vec::new());
+/// Egress IPv4 CIDR rules (`redirect` and narrower `!cidr` `accept` bypasses).
+static EGRESS_ROUTES: std::sync::Mutex<Vec<netlink::EgressRule>> = std::sync::Mutex::new(Vec::new());
 /// Active bridges with their IPv4/IPv6 gateways and `--internal` status.
 static BRIDGE_SUBNETS: std::sync::Mutex<Vec<BridgeRecord>> = std::sync::Mutex::new(Vec::new());
 /// The VM uplink's IPv4 subnet `(network, prefix)`, exempt from egress redirect.
@@ -652,27 +652,45 @@ pub fn parse_cidr(s: &str) -> Option<([u8; 4], u8)> {
     Some((netlink::mask_ipv4(ip, prefix), prefix))
 }
 
-pub fn parse_egress_routes(list: kiri_proto::StrList<'_>) -> Vec<([u8; 4], u8)> {
+pub fn parse_egress_routes(list: kiri_proto::StrList<'_>) -> Vec<netlink::EgressRule> {
+    parse_egress_route_strs(list.iter())
+}
+
+fn parse_egress_route_strs<'a>(list: impl IntoIterator<Item = &'a str>) -> Vec<netlink::EgressRule> {
     let mut out = Vec::new();
-    for s in list.iter() {
-        if let Some(c) = parse_cidr(s)
-            && !out.contains(&c)
-        {
-            out.push(c);
+    for raw in list {
+        let s = raw.trim();
+        let (bypass, cidr) = match s.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        if let Some((net, prefix)) = parse_cidr(cidr) {
+            let rule = netlink::EgressRule { net, prefix, bypass };
+            if !out.contains(&rule) {
+                out.push(rule);
+            }
         }
     }
+    // Longest prefix first so narrower non-tunnel LAN exemptions (`!10.0.1.0/24`)
+    // match ahead of broader VPN prefixes (`10.0.0.0/12`), while an even narrower
+    // VPN host route (`10.0.1.200/32`) still matches ahead of the `/24` (#1085).
+    out.sort_by(|a, b| b.prefix.cmp(&a.prefix).then_with(|| b.bypass.cmp(&a.bypass)).then_with(|| a.net.cmp(&b.net)));
     out
+}
+
+pub fn has_active_egress(routes: &[netlink::EgressRule]) -> bool {
+    routes.iter().any(|r| !r.bypass)
 }
 
 /// Whether `routes` includes full host egress (`0.0.0.0/0`), in which case
 /// guest upstream DNS lookups should go straight through the host DNS relay.
-pub fn egress_prefers_dns_relay(routes: &[([u8; 4], u8)]) -> bool {
-    routes.iter().any(|&(_, prefix)| prefix == 0)
+pub fn egress_prefers_dns_relay(routes: &[netlink::EgressRule]) -> bool {
+    routes.iter().any(|r| !r.bypass && r.prefix == 0)
 }
 
-/// Updates the IPv4 CIDR prefixes redirected to the host egress dialer and
-/// rebuilds Kiri's IPv4 nftables table.
-pub fn set_egress_routes(routes: Vec<([u8; 4], u8)>) -> io::Result<()> {
+/// Updates the IPv4 CIDR rules redirected to (or exempted from) the host
+/// egress dialer and rebuilds Kiri's IPv4 nftables table.
+pub fn set_egress_routes(routes: Vec<netlink::EgressRule>) -> io::Result<()> {
     *EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()) = routes;
     refresh_nat()
 }
@@ -690,7 +708,7 @@ fn install_nat(nat: Nat) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let bridges = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let egress = EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let skip = if egress.is_empty() { Vec::new() } else { egress_skip_subnets() };
+    let skip = if !has_active_egress(&egress) { Vec::new() } else { egress_skip_subnets() };
     let any_addr = nat.dnat.iter().any(|d| d.host_ip == [0; 4]);
     let wsl_host = (!nat.redirect && is_wsl()).then_some(WSL_HOST_ADDR);
     let (internal, bridge_subnets) = {
@@ -1888,5 +1906,29 @@ mod tests {
         assert_eq!(probe_abstract_lock(name.as_bytes(), me), LockProbe::TransientBusy);
         let rebound = try_bind_abstract_socket(name.as_bytes()).expect("rebind succeeds once first fd closes");
         drop(rebound);
+    }
+
+    #[test]
+    fn parse_egress_routes_orders_longest_prefix_first_and_supports_bypass_prefixes() {
+        let rules = parse_egress_route_strs(["10.0.0.0/12", "!10.0.1.0/24", "10.0.1.200/32", "198.18.0.0/15", "!10.0.1.0/24"]);
+        assert_eq!(
+            rules,
+            vec![
+                netlink::EgressRule { net: [10, 0, 1, 200], prefix: 32, bypass: false },
+                netlink::EgressRule { net: [10, 0, 1, 0], prefix: 24, bypass: true },
+                netlink::EgressRule { net: [198, 18, 0, 0], prefix: 15, bypass: false },
+                netlink::EgressRule { net: [10, 0, 0, 0], prefix: 12, bypass: false },
+            ]
+        );
+        assert!(has_active_egress(&rules));
+        assert!(!egress_prefers_dns_relay(&rules));
+
+        let bypass_only = parse_egress_route_strs(["!0.0.0.0/0"]);
+        assert!(!has_active_egress(&bypass_only));
+        assert!(!egress_prefers_dns_relay(&bypass_only));
+
+        let full = parse_egress_route_strs(["0.0.0.0/0", "!10.0.1.0/24"]);
+        assert!(has_active_egress(&full));
+        assert!(egress_prefers_dns_relay(&full));
     }
 }

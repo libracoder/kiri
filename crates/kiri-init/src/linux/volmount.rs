@@ -449,17 +449,76 @@ fn validate_volume_mount(kind: &str, device: &str, flags: libc::c_ulong, data: &
     Ok(())
 }
 
-/// Mounts the volume at `path` unless something already is: `kind` is the
-/// filesystem (`none` for a bind), `flags_hex` and `data` are `o` split as
-/// mount(2) takes it. Errors read as Docker's.
-pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str) -> io::Result<()> {
+/// A validated network-filesystem volume mount (`nfs`, `nfs4`, `cifs`, `smb3`)
+/// deferred from `container::spawn` into the container's setup child before
+/// `unshare(CLONE_NEWNS)` (#1085), so a slow or unreachable NAS never blocks
+/// `agent::serve_loop` and can be interrupted immediately by `CancelStart`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredMount {
+    pub path: String,
+    pub kind: String,
+    pub device: String,
+    pub flags_hex: String,
+    pub data: String,
+}
+
+impl DeferredMount {
+    /// Mounts this network volume in the caller's mount and network namespace
+    /// under `/run/kiri/volmount.lock` so concurrent container starts sharing
+    /// the same volume serialise cleanly without duplicate `mount(2)` calls.
+    pub fn mount_locked(&self) -> io::Result<()> {
+        with_mount_lock_at(Path::new("/run/kiri/volmount.lock"), || {
+            ensure(&self.path, &self.kind, &self.device, &self.flags_hex, &self.data)
+        })
+    }
+}
+
+fn with_mount_lock_at<T>(lock_path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(lock_path)?;
+    loop {
+        // SAFETY: `flock` on an owned descriptor.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    f()
+}
+
+fn is_network_volume_fs(kind: &str, flags: libc::c_ulong) -> bool {
+    flags & libc::MS_BIND == 0 && matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3")
+}
+
+/// Validates a volume mount and either runs it now or (when `defer_network` is
+/// set and the filesystem is an unmounted `nfs`/`nfs4`/`cifs`/`smb3` volume)
+/// returns a [`DeferredMount`] for the child to execute off `agent::serve_loop`.
+pub fn prepare_or_ensure(
+    path: &str,
+    kind: &str,
+    device: &str,
+    flags_hex: &str,
+    data: &str,
+    defer_network: bool,
+) -> io::Result<Option<DeferredMount>> {
     if !path.starts_with(ROOT) || path.split('/').any(|c| c == "..") || has_wire_sep(path) {
         return Err(invalid("volume mount outside the volume store"));
     }
     let flags = u64::from_str_radix(flags_hex, 16).map_err(|_| invalid("bad volume mount flags"))? as libc::c_ulong;
     validate_volume_mount(kind, device, flags, data)?;
     if mounted(path) {
-        return Ok(());
+        return Ok(None);
     }
     let fail = |msg: String| io::Error::other(format!("error while mounting volume '{path}': {msg}"));
     if kind.starts_with("nfs")
@@ -474,6 +533,15 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
     let c = |s: &str| CString::new(s).map_err(|_| invalid("volume option contains NUL"));
     let (src, target, fstype) = (c(device)?, c(path)?, c(if bind { "none" } else { kind })?);
     let data_c = c(data)?;
+    if defer_network && is_network_volume_fs(kind, flags) {
+        return Ok(Some(DeferredMount {
+            path: path.to_owned(),
+            kind: kind.to_owned(),
+            device: device.to_owned(),
+            flags_hex: flags_hex.to_owned(),
+            data: data.to_owned(),
+        }));
+    }
     let mount = |flags: libc::c_ulong, data: Option<&CString>| {
         // SAFETY: valid NUL-terminated strings, or null for no data.
         let r = unsafe { libc::mount(src.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, data.map_or(std::ptr::null(), |d| d.as_ptr().cast())) };
@@ -499,7 +567,15 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
         }
         msg.push_str(&format!(": {}", super::hostopts::errno_text(&e)));
         io::Error::new(e.kind(), format!("error while mounting volume '{path}': {msg}"))
-    })
+    })?;
+    Ok(None)
+}
+
+/// Mounts the volume at `path` unless something already is: `kind` is the
+/// filesystem (`none` for a bind), `flags_hex` and `data` are `o` split as
+/// mount(2) takes it. Errors read as Docker's.
+pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str) -> io::Result<()> {
+    prepare_or_ensure(path, kind, device, flags_hex, data, false).map(|_| ())
 }
 
 fn hide_password(data: &str) -> String {
@@ -746,5 +822,71 @@ mod tests {
 ";
         assert!(mounted_in(mi, K8S_VOLUME_DATA));
         assert!(!mounted_in(mi, "/var/lib/kiri/volumes/kiri-k8s"));
+    }
+
+    #[test]
+    fn deferred_network_volume_validates_upfront_and_serialises_concurrent_mounts() {
+        let p = "/var/lib/kiri/volumes/nfsdata/_data";
+        // Network volume types return DeferredMount without calling mount(2).
+        for (kind, dev, data) in [
+            ("nfs", ":/mnt/user/data", "addr=10.0.1.10,nfsvers=4,soft,timeo=100,retrans=3"),
+            ("nfs4", "10.0.1.10:/export", "soft"),
+            ("cifs", "//10.0.1.10/share", "username=u,password=p,vers=3.0"),
+            ("smb3", "//10.0.1.10/share", ""),
+        ] {
+            let got = prepare_or_ensure(p, kind, dev, "0", data, true).unwrap();
+            assert_eq!(
+                got,
+                Some(DeferredMount {
+                    path: p.to_owned(),
+                    kind: kind.to_owned(),
+                    device: dev.to_owned(),
+                    flags_hex: "0".to_owned(),
+                    data: data.to_owned(),
+                })
+            );
+        }
+
+        // Unresolvable NFS hostnames and invalid devices still fail synchronously before clone.
+        let unres = prepare_or_ensure(p, "nfs", ":/export", "0", "addr=missing.nas", true).unwrap_err();
+        assert!(unres.to_string().contains("lookup missing.nas: no such host"), "{unres}");
+        let bad_dev = prepare_or_ensure(p, "nfs", "/dev/vda:/export", "0", "addr=10.0.1.10", true).unwrap_err();
+        assert_eq!(bad_dev.kind(), io::ErrorKind::InvalidInput);
+        // Bind mounts (`MS_BIND = 0x1000`) are never classified as network volume filesystems.
+        assert!(!is_network_volume_fs("nfs", libc::MS_BIND));
+        assert!(!is_network_volume_fs("tmpfs", 0));
+
+        // Concurrent `with_mount_lock_at` across forked processes never overlaps.
+        let dir = std::env::temp_dir().join(format!("kiri-volmount-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("volmount.lock");
+        let log_path = dir.join("order.log");
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            with_mount_lock_at(&lock_path, || {
+                let mut f = OpenOptions::new().create(true).append(true).open(&log_path)?;
+                io::Write::write_all(&mut f, b"A1\n")?;
+                std::thread::sleep(Duration::from_millis(40));
+                io::Write::write_all(&mut f, b"A2\n")?;
+                Ok(())
+            })
+            .unwrap();
+            unsafe { libc::_exit(0) };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        with_mount_lock_at(&lock_path, || {
+            let mut f = OpenOptions::new().create(true).append(true).open(&log_path)?;
+            io::Write::write_all(&mut f, b"B1\n")?;
+            io::Write::write_all(&mut f, b"B2\n")?;
+            Ok(())
+        })
+        .unwrap();
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let text = fs::read_to_string(&log_path).unwrap();
+        assert!(text == "A1\nA2\nB1\nB2\n" || text == "B1\nB2\nA1\nA2\n", "interleaved under lock: {text:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

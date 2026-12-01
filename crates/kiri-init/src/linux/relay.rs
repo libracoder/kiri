@@ -413,10 +413,6 @@ pub fn egress_dst_allowed(ip: [u8; 4], port: u16, host_addr: [u8; 4]) -> bool {
 /// two. Direct connections not redirected by netfilter are dropped by
 /// `host_relay_guard` in the input chain and rejected here if their
 /// destination is local or forbidden.
-pub fn accept_egress(listener: &OwnedFd, host_addr: [u8; 4]) -> Option<Relay> {
-    accept_egress_with(listener, host_addr, || dial_host(EGRESS_VSOCK_PORT))
-}
-
 pub fn accept_egress_with(
     listener: &OwnedFd,
     host_addr: [u8; 4],
@@ -524,7 +520,12 @@ pub fn accept_egress_with(
 /// chain redirects), are relayed: one made to the listener directly (from
 /// the LAN, or from a `--network host` container dialling `127.0.0.1:relay_port`
 /// or `[::1]:relay_port`) would reach the host's loopback.
-pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], relay_port: u16) -> Option<Relay> {
+pub fn accept_host_bound_with(
+    listener: &OwnedFd,
+    host_addr: [u8; 4],
+    relay_port: u16,
+    dial: impl FnOnce() -> io::Result<OwnedFd>,
+) -> Option<Relay> {
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
@@ -535,7 +536,7 @@ pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], relay_port: u16
     let Some(port) = original_dst_port(client.as_raw_fd(), host_addr, relay_port) else {
         return Some(Relay::dead_one(client));
     };
-    let Ok(host) = dial_host(HOST_VSOCK_PORT) else { return Some(Relay::dead_one(client)) };
+    let Ok(host) = dial() else { return Some(Relay::dead_one(client)) };
     // The Mac connects to its own loopback: services bound to 127.0.0.1 work.
     let mut header = [127, 0, 0, 1, 0, 0];
     header[4..].copy_from_slice(&port.to_be_bytes());
@@ -757,6 +758,219 @@ pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
         return Some(Relay::dead_one(client));
     }
     Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+}
+
+static VM_RELAYS_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Forked child serving the VM's `host_bound` (`:1026`) and `egress` (`:1038`)
+/// TCP-to-vsock relays independently of `agent::serve_loop` (#1085). Keeping
+/// these in a separate process preserves the agent's single-threaded `clone3`
+/// invariant while ensuring kernel-originated connections (such as `mount(2)`
+/// for an NFS or CIFS volume redirected in `output`) and interactive starts
+/// never deadlock against the agent's own poll loop.
+pub struct VmRelays {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pid: libc::pid_t,
+    _alive: OwnedFd,
+}
+
+impl VmRelays {
+    #[cfg(test)]
+    pub fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+}
+
+impl Drop for VmRelays {
+    fn drop(&mut self) {
+        let _ = VM_RELAYS_PID.compare_exchange(
+            self.pid,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// Records when `reap` collects a child: if it was the VM relay worker, marks
+/// it gone so `agent::serve_loop` can spawn a replacement.
+pub fn exited(pid: libc::pid_t) {
+    if pid > 0 {
+        let _ = VM_RELAYS_PID.compare_exchange(
+            pid,
+            -1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// True once if the VM relay worker exited unexpectedly while `VmRelays` was held.
+pub fn take_vm_relays_crash() -> bool {
+    VM_RELAYS_PID
+        .compare_exchange(-1, 0, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Relaxed)
+        .is_ok()
+}
+
+pub fn start_vm_relays(host_addr: [u8; 4], host_port: u16, egress_port: u16) -> io::Result<VmRelays> {
+    let host_listener = listen_host_bound(host_port)?;
+    let egress_listener = listen_host_bound(egress_port)?;
+    let worker = start_vm_relays_with(
+        host_listener,
+        egress_listener,
+        host_addr,
+        host_port,
+        || dial_host(HOST_VSOCK_PORT),
+        || dial_host(EGRESS_VSOCK_PORT),
+    )?;
+    VM_RELAYS_PID.store(worker.pid, std::sync::atomic::Ordering::Release);
+    Ok(worker)
+}
+
+pub fn start_vm_relays_with(
+    host_listener: OwnedFd,
+    egress_listener: OwnedFd,
+    host_addr: [u8; 4],
+    host_port: u16,
+    mut dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
+    mut dial_egress: impl FnMut() -> io::Result<OwnedFd>,
+) -> io::Result<VmRelays> {
+    let (alive_r, alive_w) = sys::pipe()?;
+    let (ready_r, ready_w) = sys::pipe()?;
+    let ranges = sys::close_ranges(&[
+        host_listener.as_raw_fd(),
+        egress_listener.as_raw_fd(),
+        alive_r.as_raw_fd(),
+        ready_w.as_raw_fd(),
+    ]);
+    // SAFETY: the agent is single-threaded, so fork creates a consistent copy;
+    // the child closes every other descriptor before signalling readiness.
+    match unsafe { libc::fork() } {
+        0 => {
+            drop(alive_w);
+            drop(ready_r);
+            let ok = close_worker_fds(&ranges);
+            let b = [if ok { b'1' } else { b'0' }];
+            // SAFETY: writing one byte to the parent over our owned pipe.
+            unsafe { libc::write(ready_w.as_raw_fd(), b.as_ptr().cast(), 1) };
+            drop(ready_w);
+            if !ok {
+                // SAFETY: exiting child without running parent destructors.
+                unsafe { libc::_exit(1) };
+            }
+            // Restore default signal mask (the parent blocks SIGCHLD for signalfd)
+            // and name the worker process for ps / diagnostics.
+            // SAFETY: valid zeroed sigset and static NUL-terminated name in single-threaded child.
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+                libc::prctl(libc::PR_SET_NAME, c"kiri-relay".as_ptr());
+            }
+            vm_relays_loop(&host_listener, &egress_listener, &alive_r, host_addr, host_port, &mut dial_host_bound, &mut dial_egress);
+            // SAFETY: exiting child without running parent destructors.
+            unsafe { libc::_exit(0) }
+        }
+        pid if pid < 0 => Err(io::Error::last_os_error()),
+        pid => {
+            drop((host_listener, egress_listener, alive_r, ready_w));
+            let mut b = [0u8; 1];
+            let n = loop {
+                // SAFETY: reading one byte into a local buffer.
+                let n = unsafe { libc::read(ready_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+                if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break n;
+            };
+            if n != 1 || b[0] != b'1' {
+                // SAFETY: killing and reaping our own failed child.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+                return Err(io::Error::other("the VM relay worker could not close the agent's descriptors"));
+            }
+            Ok(VmRelays { pid, _alive: alive_w })
+        }
+    }
+}
+
+fn close_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
+    for &(first, last) in ranges {
+        // SAFETY: closing unused inherited descriptors in the forked worker.
+        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } == 0 {
+            continue;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+            return false;
+        }
+        let high = std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .and_then(|list| list.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<libc::c_uint>().ok())).max());
+        let Some(high) = high else { return false };
+        for fd in first..=last.min(high) {
+            // SAFETY: closing individual unused descriptors on pre-5.9 kernels.
+            unsafe { libc::close(fd as RawFd) };
+        }
+    }
+    true
+}
+
+fn vm_relays_loop(
+    host_listener: &OwnedFd,
+    egress_listener: &OwnedFd,
+    alive: &OwnedFd,
+    host_addr: [u8; 4],
+    host_port: u16,
+    dial_host_bound: &mut impl FnMut() -> io::Result<OwnedFd>,
+    dial_egress: &mut impl FnMut() -> io::Result<OwnedFd>,
+) {
+    let mut relays: Vec<Relay> = Vec::new();
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
+    loop {
+        fds.clear();
+        fds.push(libc::pollfd { fd: alive.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: host_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: egress_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        for r in &relays {
+            r.interest(&mut fds);
+        }
+        // SAFETY: `fds` is a valid pollfd slice.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if fds[0].revents != 0 {
+            return;
+        }
+        if fds[1].revents != 0 {
+            while let Some(r) = accept_host_bound_with(host_listener, host_addr, host_port, &mut *dial_host_bound) {
+                if !r.dead {
+                    relays.push(r);
+                }
+            }
+        }
+        if fds[2].revents != 0 {
+            while let Some(r) = accept_egress_with(egress_listener, host_addr, &mut *dial_egress) {
+                if !r.dead {
+                    relays.push(r);
+                }
+            }
+        }
+        for pfd in &fds[3..] {
+            if pfd.revents == 0 {
+                continue;
+            }
+            if let Some(r) = relays.iter_mut().find(|r| r.owns(pfd.fd)) {
+                r.step();
+            }
+        }
+        relays.retain(|r| !r.dead);
+    }
 }
 
 #[cfg(test)]
@@ -1098,5 +1312,152 @@ mod tests {
             }
         }
         assert!(ended && up.shut && down.shut, "the relay waits for a frame that cannot fit");
+    }
+
+    /// Outbound TCP sockets originated by the VM itself (such as the kernel's
+    /// NFSv4 client during `mount(2)`, redirected in `output` to `:1038` or
+    /// `:1026`) complete their handshake and RPC exchange through the forked
+    /// `VmRelays` worker even while the parent agent thread is blocked (#1085).
+    #[test]
+    fn forked_vm_relays_pump_output_redirected_rpc_while_parent_blocks() {
+        use crate::linux::{net, netlink, sys};
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let sock_dir = std::env::temp_dir().join(format!("kiri-vm-relays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let egress_sock = sock_dir.join("h1038.sock");
+        let host_sock = sock_dir.join("h1026.sock");
+
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(2);
+                }
+            }
+            let mut nl = netlink::Netlink::open(libc::NETLINK_ROUTE).unwrap();
+            netlink::set_up(&mut nl, 1).unwrap();
+            netlink::create_bridge(&mut nl, "eth0").unwrap();
+            let eth0 = netlink::index_of("eth0").unwrap();
+            netlink::add_address(&mut nl, eth0, [192, 168, 64, 2], 24).unwrap();
+            netlink::set_up(&mut nl, eth0).unwrap();
+            netlink::add_default_route(&mut nl, eth0, [192, 168, 64, 1]).unwrap();
+            sys::write_file("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+
+            let skip = [([127, 0, 0, 0], 8), ([192, 168, 64, 0], 24)];
+            netlink::install_nat_with_egress(
+                eth0,
+                net::HOST_ADDR,
+                net::HOST_RELAY_PORT,
+                true,
+                &[],
+                [192, 168, 64, 1],
+                &[],
+                None,
+                net::EGRESS_RELAY_PORT,
+                &[([10, 0, 0, 0], 12)],
+                &skip,
+            )
+            .unwrap();
+
+            let mock_egress = UnixListener::bind(&egress_sock).unwrap();
+            let mock_host = UnixListener::bind(&host_sock).unwrap();
+            // Separate mock Mac host process answering the 6-byte header + 44-byte RPC NULL.
+            let host_srv = unsafe { libc::fork() };
+            assert!(host_srv >= 0);
+            if host_srv == 0 {
+                let (mut stream, _) = mock_egress.accept().unwrap();
+                let mut hdr = [0u8; 6];
+                stream.read_exact(&mut hdr).unwrap();
+                assert_eq!(hdr, [10, 0, 2, 10, 0x08, 0x01], "expected 10.0.2.10:2049");
+                let mut rpc_call = [0u8; 44];
+                stream.read_exact(&mut rpc_call).unwrap();
+                assert_eq!(&rpc_call[..4], b"\x80\x00\x00\x28");
+                stream.write_all(&[0x80, 0x00, 0x00, 0x14, 0x28, 0xb0, 0xf2, 0x05, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+                drop(stream);
+
+                let (mut hstream, _) = mock_host.accept().unwrap();
+                let mut hhdr = [0u8; 6];
+                hstream.read_exact(&mut hhdr).unwrap();
+                assert_eq!(hhdr, [127, 0, 0, 1, 0x08, 0x01], "expected host.docker.internal:2049 -> 127.0.0.1:2049");
+                let mut ping = [0u8; 4];
+                hstream.read_exact(&mut ping).unwrap();
+                assert_eq!(&ping, b"nfs4");
+                hstream.write_all(b"ok24").unwrap();
+                drop(hstream);
+                unsafe { libc::_exit(0) };
+            }
+            drop((mock_egress, mock_host));
+
+            // Extra descriptor in the parent agent that the relay worker must NOT keep open.
+            let (leak_r, leak_w) = sys::pipe().unwrap();
+
+            let host_l = super::listen_host_bound(net::HOST_RELAY_PORT).unwrap();
+            let egress_l = super::listen_host_bound(net::EGRESS_RELAY_PORT).unwrap();
+            let host_path = host_sock.clone();
+            let egress_path = egress_sock.clone();
+            let worker = super::start_vm_relays_with(
+                host_l,
+                egress_l,
+                net::HOST_ADDR,
+                net::HOST_RELAY_PORT,
+                move || UnixStream::connect(&host_path).map(OwnedFd::from),
+                move || UnixStream::connect(&egress_path).map(OwnedFd::from),
+            )
+            .unwrap();
+            let worker_pid = worker.pid();
+
+            // Verify worker closed `leak_w`: dropping parent's `leak_w` yields immediate EOF on `leak_r`.
+            drop(leak_w);
+            let mut probe = [0u8; 1];
+            assert_eq!(unsafe { libc::read(leak_r.as_raw_fd(), probe.as_mut_ptr().cast(), 1) }, 0, "worker must not hold parent descriptors");
+
+            // Parent blocks synchronously (never calling `relay.step()`), simulating `libc::mount` for NFSv4!
+            let mut nfs = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([10, 0, 2, 10], 2049)),
+                std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+            nfs.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut call = [0u8; 44];
+            call[..8].copy_from_slice(&[0x80, 0x00, 0x00, 0x28, 0x28, 0xb0, 0xf2, 0x05]);
+            nfs.write_all(&call).unwrap();
+            let mut reply = [0u8; 24];
+            nfs.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply[..8], &[0x80, 0x00, 0x00, 0x14, 0x28, 0xb0, 0xf2, 0x05]);
+            drop(nfs);
+
+            // Also verify `host.docker.internal:2049` (`output` -> `:1026`) works while parent blocks.
+            let mut host_nfs = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((net::HOST_ADDR, 2049)),
+                std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+            host_nfs.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            host_nfs.write_all(b"nfs4").unwrap();
+            let mut hreply = [0u8; 4];
+            host_nfs.read_exact(&mut hreply).unwrap();
+            assert_eq!(&hreply, b"ok24");
+            drop(host_nfs);
+
+            drop(worker);
+            let mut wstatus: libc::c_int = 0;
+            assert_eq!(unsafe { libc::waitpid(worker_pid, &mut wstatus, 0) }, worker_pid);
+            assert!(libc::WIFEXITED(wstatus) && libc::WEXITSTATUS(wstatus) == 0);
+            let mut hstatus: libc::c_int = 0;
+            assert_eq!(unsafe { libc::waitpid(host_srv, &mut hstatus, 0) }, host_srv);
+            assert!(libc::WIFEXITED(hstatus) && libc::WEXITSTATUS(hstatus) == 0);
+            unsafe { libc::_exit(0) };
+        }
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed with status {status}");
     }
 }

@@ -336,6 +336,14 @@ struct Prepared {
     /// Generated /etc files to bind over the image's: (source, target relative to the root).
     etc_files: Vec<(CString, CString)>,
     mounts: Vec<Mount>,
+    /// Unmounted network volumes (`nfs`, `nfs4`, `cifs`, `smb3`) mounted by the
+    /// child in the agent's mount and network namespaces before `unshare(CLONE_NEWNS)`
+    /// (#1085), so a slow or unreachable server never blocks `agent::serve_loop`.
+    net_volumes: Vec<super::volmount::DeferredMount>,
+    /// Agent's network namespace (`/proc/self/ns/net`) when `CLONE_NEWNET` is
+    /// set and `net_volumes` is non-empty, used briefly to mount `net_volumes`
+    /// in the engine's network namespace before switching back.
+    agent_net_ns: Option<fs::File>,
     /// For a bridged container: the child waits here until the agent has
     /// set up its network, so the program never starts without it.
     net_ready: Option<OwnedFd>,
@@ -679,11 +687,11 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
     let nameserver = embedded_dns.then(|| embedded_address(spec)).or_else(|| host_network_resolver(spec, net.bridges, net.dns));
     prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver).map_err(cleanup)?;
-    prepared.mounts = if spec.flags & run_flags::STEP != 0 {
+    (prepared.mounts, prepared.net_volumes) = if spec.flags & run_flags::STEP != 0 {
         let lines = super::stepmounts::prepare(spec.mounts.iter().map(str::to_owned), &base, &paths.layers).map_err(cleanup)?;
-        parse_mount_lines(lines.iter().map(String::as_str))
+        parse_mount_lines_opts(lines.iter().map(String::as_str), true)
     } else {
-        parse_mounts(spec.mounts)
+        parse_mount_lines_opts(spec.mounts.iter(), true)
     }
     .map_err(cleanup)?;
     let loop_mounts: Vec<String> = prepared.mounts.iter().filter_map(|m| m.loop_mount.clone()).collect();
@@ -787,7 +795,10 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             eprintln!("kiri: Rosetta mark of {}: {e}", spec.id);
         }
     }
-    let mut flags = libc::CLONE_NEWNS as u64 | CLONE_INTO_CGROUP;
+    let mut flags = CLONE_INTO_CGROUP;
+    if prepared.net_volumes.is_empty() {
+        flags |= libc::CLONE_NEWNS as u64;
+    }
     if !prepared.uts_host {
         flags |= libc::CLONE_NEWUTS as u64;
     }
@@ -799,6 +810,9 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     }
     if spec.flags & run_flags::NET_HOST == 0 && prepared.net_join.is_none() {
         flags |= libc::CLONE_NEWNET as u64;
+        if !prepared.net_volumes.is_empty() {
+            prepared.agent_net_ns = Some(fs::File::open("/proc/self/ns/net").map_err(cleanup)?);
+        }
     }
     // `--pid host` keeps the agent's PID namespace, `--pid container:` takes
     // the other container's; otherwise the container gets its own.
@@ -825,10 +839,11 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if let Ok(c) = &cloned
         && c.pid == 0
     {
-        container_child(&prepared, &rootfs_c, &child_io, &close_first, !c.into_cgroup);
+        container_child(&mut prepared, &rootfs_c, &child_io, &close_first, !c.into_cgroup);
     }
     let restored = own_pid_ns.map_or(Ok(()), |own| sys::setns(own.as_raw_fd(), libc::CLONE_NEWPID));
     drop(pid_join);
+    drop(prepared.agent_net_ns.take());
     let cloned = cloned.map_err(cleanup)?;
     let pid = cloned.pid;
     if let Err(e) = restored {
@@ -1676,6 +1691,8 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         ipc_join: None,
         etc_files: Vec::new(),
         mounts: Vec::new(),
+        net_volumes: Vec::new(),
+        agent_net_ns: None,
         net_ready: None,
         cwd: c(if cwd.is_empty() { "/" } else { cwd })?,
         user: user.to_owned(),
@@ -2185,7 +2202,15 @@ pub(super) fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
 }
 
 fn parse_mount_lines<'a>(list: impl Iterator<Item = &'a str>) -> io::Result<Vec<Mount>> {
+    parse_mount_lines_opts(list, false).map(|(mounts, _)| mounts)
+}
+
+fn parse_mount_lines_opts<'a>(
+    list: impl Iterator<Item = &'a str>,
+    defer_net: bool,
+) -> io::Result<(Vec<Mount>, Vec<super::volmount::DeferredMount>)> {
     let mut out = Vec::new();
+    let mut deferred = Vec::new();
     let release_acquired = |mounts: &[Mount]| {
         for m in mounts {
             if let Some(path) = &m.loop_mount {
@@ -2201,8 +2226,8 @@ fn parse_mount_lines<'a>(list: impl Iterator<Item = &'a str>) -> io::Result<Vec<
             }
             // Three fields: source, target, flags. Seven: the same, then a
             // volume's driver options (`type`, `device`, flags, data). Any other
-            // count is a separator inside a field — a target alone comes from an
-            // image's VOLUME line — and is refused here as well as at the host.
+            // count is a separator inside a field: a target alone comes from an
+            // image's VOLUME line, and is refused here as well as at the host.
             let f: Vec<&str> = m.split('\t').collect();
             if f.len() != 3 && f.len() != 7 {
                 return Err(bad());
@@ -2245,7 +2270,12 @@ fn parse_mount_lines<'a>(list: impl Iterator<Item = &'a str>) -> io::Result<Vec<
             }
             let mut loop_mount = None;
             if f.len() == 7 && !f[3].is_empty() {
-                super::volmount::ensure(src, f[3], f[4], f[5], f[6])?;
+                if let Some(dm) = super::volmount::prepare_or_ensure(src, f[3], f[4], f[5], f[6], defer_net)? {
+                    if fs::symlink_metadata(src).is_err() {
+                        fs::create_dir_all(src)?;
+                    }
+                    deferred.push(dm);
+                }
             } else if super::volmount::ensure_k8s_ext4(src)? {
                 loop_mount = Some(src.to_owned());
             }
@@ -2301,7 +2331,7 @@ fn parse_mount_lines<'a>(list: impl Iterator<Item = &'a str>) -> io::Result<Vec<
     // `-v` in no set order, and `/app/node_modules` mounted before `/app`
     // would be hidden by it. The sort is stable, so equal depths keep theirs.
     out.sort_by_key(|m| depth(&m.target));
-    Ok(out)
+    Ok((out, deferred))
 }
 
 #[cfg(test)]
@@ -3086,6 +3116,8 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         ipc_join,
         etc_files: _,
         mounts: _,
+        net_volumes: _,
+        agent_net_ns,
         net_ready,
         cwd: _,
         user: _,
@@ -3121,6 +3153,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
     };
     fds.extend(net_join.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(ipc_join.as_ref().map(AsRawFd::as_raw_fd));
+    fds.extend(agent_net_ns.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(net_ready.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(root_ready.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(cgroup_ready.as_ref().map(AsRawFd::as_raw_fd));
@@ -3132,7 +3165,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
 /// and cgroup. Never returns: it execs or exits 127 with a message.
 /// `fallback`: clone3 was blocked, so clone(2) made this child: it is not
 /// in its cgroup yet and has no cgroup namespace of its own.
-fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[(libc::c_uint, libc::c_uint)], fallback: bool) -> ! {
+fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[(libc::c_uint, libc::c_uint)], fallback: bool) -> ! {
     // First of all: the clone gave this child a copy of every descriptor
     // the agent had open, and filling a new volume can take seconds while
     // the agent goes on. Held here, a network's DNS socket keeps its
@@ -3161,6 +3194,26 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[
         if !p.cgroupns_host {
             sys::unshare(libc::CLONE_NEWCGROUP).unwrap_or_else(|e| fail("cgroup namespace", e));
         }
+    }
+
+    // Mount deferred network volumes (`nfs`, `nfs4`, `cifs`, `smb3`) in the
+    // agent's mount and network namespaces before unsharing `CLONE_NEWNS` (#1085).
+    if !p.net_volumes.is_empty() {
+        let child_net = if let Some(agent_net) = p.agent_net_ns.take() {
+            let own = fs::File::open("/proc/self/ns/net").unwrap_or_else(|e| fail("network volume", e));
+            sys::setns(agent_net.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| fail("network volume", e));
+            drop(agent_net);
+            Some(own)
+        } else {
+            None
+        };
+        for nv in &p.net_volumes {
+            nv.mount_locked().unwrap_or_else(|e| fail("", e));
+        }
+        if let Some(own) = child_net {
+            sys::setns(own.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| fail("network volume", e));
+        }
+        sys::unshare(libc::CLONE_NEWNS).unwrap_or_else(|e| fail("mount namespace", e));
     }
 
     // Mount events must not leak back into the agent's namespace.

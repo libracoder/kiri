@@ -416,7 +416,9 @@ crates/kiri-init/src/linux/rmtree.rs	#1013	deep directory removal in kiri-init u
 crates/kiri-init/src/linux/tarnum.rs	#993	layer unpack failed on zero-mtime PAX XGlobalHeader entries and leading-NUL octal tar header fields
 bind-share-ancestors-and-proc-refused	#1013	macOS bind mounts did not block VM root/ancestors of /mnt/mac, /proc/<pid>/root/mnt/mac traversals, or symlinks escaping MAC_SHARES, nor revalidate stored mounts on start and cp
 volume-driver-allowlist	#1013	local volume options accepted arbitrary filesystem types and /dev/* block devices such as type=ext4,device=/dev/vda
-crates/kiri-init/src/linux/volmount.rs	#1013	host and VM local volume mount validation lacked strict filesystem type, device, and mount-option allowlists
+crates/kiri-init/src/linux/volmount.rs	#1013	host and VM local volume mount validation lacked strict filesystem type, device, and mount-option allowlists, and synchronous network-volume mounts blocked the agent loop (#1085)
+crates/kiri-init/src/linux/relay.rs	#1085	macOS NFS and CIFS volume mounts whose server matched a host egress or host-bound redirect deadlocked inside mount(2) for 40 s because the VM relay shared the single-threaded agent loop, and broader split-tunnel VPN prefixes captured narrower non-tunnel LAN routes
+nfs-volume-host-relay	#1085	mounting a macOS NFSv4 volume routed through the VM host relay blocked the agent loop instead of relaying the kernel's RPCs
 dns-and-domainname-control-chars-refused	#1013	Domainname, Dns, DnsSearch, DnsOptions, --link aliases, and build extrahosts accepted control characters or non-IP nameserver strings
 crates/kiri/src/daemon/proxy.rs	#1013	GET /kiri/proxy exposed cleartext proxy credentials to non-Host callers
 crates/kiri/src/daemon/hostetc.rs	#1034	generated /etc files were written in place instead of atomically via create_new + rename, exposing truncated reads during concurrent container starts and following symlinks at the target or temporary path

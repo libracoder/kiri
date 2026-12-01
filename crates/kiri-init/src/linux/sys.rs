@@ -643,7 +643,8 @@ pub fn cwd_inside_root() -> bool {
 /// Writes `msg` straight to `fd` and exits without unwinding or running any
 /// destructors. Only for the child between clone and exec.
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
-    let msg = format!("kiri: cannot start container: {}\n", one_line(&format!("{what}: {err}")));
+    let body = if what.is_empty() { err.to_string() } else { format!("{what}: {err}") };
+    let msg = format!("kiri: cannot start container: {}\n", one_line(&body));
     // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());

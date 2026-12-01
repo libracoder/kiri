@@ -1398,6 +1398,55 @@ $D rm -f -v hcm hcm2 >/dev/null 2>&1; $D volume rm thcm thcmro >/dev/null 2>&1
 only mac t guest-kernel-nfs-dmcrypt "nfs dm" $D run --rm --privileged alpine sh -c 'grep -qw nfs /proc/filesystems && grep -qw device-mapper /proc/devices && test -c /dev/mapper/control && echo "nfs dm"'
 # dm-crypt's loop-AES LMK IV generator uses the kernel md5 shash (#1074).
 only mac t guest-kernel-loopaes-md5 "md5" $D run --rm --privileged alpine sh -c 'grep -qw md5 /proc/crypto && echo md5'
+# An NFSv4 volume whose server goes through the VM's host/egress relay must not
+# block the agent loop during mount(2) (#1085): kiri-relay forwards the guest
+# kernel's ONC RPCs independently while container_child performs the mount.
+only mac t nfs-volume-host-relay "relayed" python3 -c '
+import socket, struct, subprocess, sys, threading, time
+D = sys.argv[1].split()
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(4)
+port = s.getsockname()[1]
+procs, stop = [], threading.Event()
+def serve():
+    s.settimeout(0.2)
+    def rx(c, n):
+        b = bytearray()
+        while len(b) < n:
+            d = c.recv(n - len(b))
+            if not d: return None
+            b.extend(d)
+        return bytes(b)
+    while not stop.is_set():
+        try: c, _ = s.accept()
+        except Exception: continue
+        c.settimeout(1.0)
+        while not stop.is_set():
+            try: rm = rx(c, 4)
+            except Exception: break
+            if not rm: break
+            msg = rx(c, struct.unpack(">I", rm)[0] & 0x7fffffff)
+            if not msg or len(msg) < 24: break
+            xid, _, _, _, _, proc = struct.unpack(">6I", msg[:24])
+            procs.append(proc)
+            rep = struct.pack(">8I", xid, 1, 0, 0, 0, 2, 3, 3)
+            c.sendall(struct.pack(">I", 0x80000000 | len(rep)) + rep)
+        c.close()
+    s.close()
+t = threading.Thread(target=serve, daemon=True)
+t.start()
+subprocess.run(D + ["volume", "rm", "-f", "tnfsrelay"], capture_output=True)
+subprocess.run(D + ["volume", "create", "--driver", "local", "--opt", "type=nfs", "--opt", f"o=addr=198.19.248.254,port={port},ro,nfsvers=4,soft,timeo=100,retrans=3", "--opt", "device=:/export", "tnfsrelay"], check=True, capture_output=True)
+t0 = time.monotonic()
+r = subprocess.run(D + ["run", "--rm", "-v", "tnfsrelay:/mnt", "alpine", "true"], capture_output=True, text=True)
+dt = time.monotonic() - t0
+stop.set()
+t.join(timeout=1)
+subprocess.run(D + ["volume", "rm", "-f", "tnfsrelay"], capture_output=True)
+ok = len(procs) >= 1 and "protocol not supported" in r.stderr.lower() and dt < 5.0
+print("relayed" if ok else f"procs={procs} dt={dt:.2f}s err={r.stderr.strip()}")
+' "$D"
 t anon-from-image "volume:/var/lib/postgresql/data" bash -c "$D run -d --name pgv -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Destination}}{{end}}' pgv"
 # Waits for the entrypoint's "init process complete" and then a working query,
 # not for pg_isready: on first start Postgres runs a temporary server to

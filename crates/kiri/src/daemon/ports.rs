@@ -1982,17 +1982,40 @@ pub fn parse_macos_routes(buf: &[u8], ifname_of: impl Fn(u16) -> Option<String>)
 ///   table contributes `0.0.0.0/0` when it is a `/32` (or `/0`)
 ///   point-to-point tunnel (NECP policy-routed VPN), or its own subnet when
 ///   it has a `1..=31` netmask.
+/// Tunnel prefixes that require host egress relay and narrower unscoped
+/// non-tunnel prefixes (`en0`, `en7`, `bridge0`, etc.) that override broader
+/// split-tunnel routes on macOS (#1085).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MacosEgressPlan {
+    pub tunnel_routes: Vec<([u8; 4], u8)>,
+    pub bypass_routes: Vec<([u8; 4], u8)>,
+}
+
+#[cfg(test)]
 pub fn parse_macos_routes_with_tunnels(
     buf: &[u8],
     ifname_of: impl Fn(u16) -> Option<String>,
     active_tunnels: &[ActiveTunnel],
 ) -> Vec<([u8; 4], u8)> {
+    parse_macos_egress_plan(buf, ifname_of, active_tunnels).tunnel_routes
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_macos_egress_plan(
+    buf: &[u8],
+    ifname_of: impl Fn(u16) -> Option<String>,
+    active_tunnels: &[ActiveTunnel],
+) -> MacosEgressPlan {
     const RTM_HDR_LEN: usize = 92;
     const RTM_VERSION: u8 = 5;
     const RTF_UP: i32 = 0x1;
     const RTF_HOST: i32 = 0x4;
+    const RTF_REJECT: i32 = 0x8;
     const RTF_LLINFO: i32 = 0x400;
+    const RTF_BLACKHOLE: i32 = 0x1000;
     const RTF_WASCLONED: i32 = 0x20000;
+    const RTF_BROADCAST: i32 = 0x400000;
+    const RTF_MULTICAST: i32 = 0x800000;
     const RTF_IFSCOPE: i32 = 0x1000000;
     const AF_INET_U8: u8 = libc::AF_INET as u8;
 
@@ -2000,6 +2023,7 @@ pub fn parse_macos_routes_with_tunnels(
     const _: () = assert!(std::mem::size_of::<libc::rt_msghdr>() == RTM_HDR_LEN);
 
     let mut entries: Vec<([u8; 4], u8, String, bool)> = Vec::new();
+    let mut non_tunnel_raw: Vec<([u8; 4], u8)> = Vec::new();
     let mut off = 0;
     while off + RTM_HDR_LEN <= buf.len() {
         let msglen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
@@ -2064,14 +2088,19 @@ pub fn parse_macos_routes_with_tunnels(
             mask_prefix.unwrap_or(0)
         };
         let Some(ifname) = ifname_of(ifindex).filter(|s| !s.is_empty()) else { continue };
-        if !is_tunnel_iface(&ifname) {
-            continue;
-        }
         let net = mask_ipv4(dst_ip, prefix);
         if is_tunnel_route_skippable(net, prefix) {
             continue;
         }
-        entries.push((net, prefix, ifname, is_ifscope));
+        if is_tunnel_iface(&ifname) {
+            entries.push((net, prefix, ifname, is_ifscope));
+        } else if !is_ifscope
+            && prefix > 0
+            && !ifname.starts_with("lo")
+            && flags & (RTF_REJECT | RTF_BLACKHOLE | RTF_BROADCAST | RTF_MULTICAST) == 0
+        {
+            non_tunnel_raw.push((net, prefix));
+        }
     }
 
     let is_active_tunnel = |name: &str| active_tunnels.iter().any(|t| t.name == name && is_tunnel_iface(&t.name) && is_routable_tunnel_ipv4(t.ip));
@@ -2119,7 +2148,31 @@ pub fn parse_macos_routes_with_tunnels(
             }
         }
     }
-    collapse_cidrs(routes)
+    let mut tunnel_routes = collapse_cidrs(routes.iter().copied());
+    // When split-tunnel prefixes (`prefix > 0`, no full-tunnel `/0`) are active,
+    // keep any unscoped non-tunnel subnet (`en0` `10.0.1.0/24`) that is strictly
+    // more specific than a covering tunnel prefix (`utun4` `10.0.0.0/12`, #1085)
+    // and not covered by an equal-or-narrower tunnel route.
+    let bypass_routes = if tunnel_routes.is_empty() || tunnel_routes.iter().any(|&(_, p)| p == 0) {
+        Vec::new()
+    } else {
+        let kept = non_tunnel_raw.into_iter().filter(|&(b_net, b_prefix)| {
+            tunnel_routes.iter().any(|&(t_net, t_prefix)| t_prefix < b_prefix && cidr_contains(t_net, t_prefix, b_net))
+                && !routes.iter().any(|&(t_net, t_prefix)| t_prefix >= b_prefix && cidr_contains(t_net, t_prefix, b_net))
+        });
+        collapse_cidrs(kept)
+    };
+    if !bypass_routes.is_empty() {
+        for &(t_net, t_prefix) in &routes {
+            if bypass_routes.iter().any(|&(b_net, b_prefix)| b_prefix < t_prefix && cidr_contains(b_net, b_prefix, t_net))
+                && !tunnel_routes.contains(&(t_net, t_prefix))
+            {
+                tunnel_routes.push((t_net, t_prefix));
+            }
+        }
+        tunnel_routes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    MacosEgressPlan { tunnel_routes, bypass_routes }
 }
 
 /// Whether `identifier` is a split-tunnel/mesh packet-tunnel extension known to
@@ -2419,11 +2472,23 @@ fn parse_cidr_str(s: &str) -> Option<([u8; 4], u8)> {
 /// - `has_net_ext`: whether an active third-party macOS NetworkExtension filter/proxy is enabled
 /// - `tunnel_routes`: IPv4 prefixes routed over tunnel interfaces (`utun*`, `ipsec*`, `ppp*`, `gpd*`, `feth*`)
 /// - `is_macos`: whether the host is macOS
+#[cfg(test)]
 pub fn host_egress_routes_with_nat(
     env_mode: Option<&str>,
     shared_nat: bool,
     has_net_ext: bool,
     tunnel_routes: &[([u8; 4], u8)],
+    is_macos: bool,
+) -> Vec<String> {
+    host_egress_routes_with_bypass(env_mode, shared_nat, has_net_ext, tunnel_routes, &[], is_macos)
+}
+
+pub fn host_egress_routes_with_bypass(
+    env_mode: Option<&str>,
+    shared_nat: bool,
+    has_net_ext: bool,
+    tunnel_routes: &[([u8; 4], u8)],
+    bypass_routes: &[([u8; 4], u8)],
     is_macos: bool,
 ) -> Vec<String> {
     let mode = env_mode.map(str::trim).unwrap_or("auto");
@@ -2434,11 +2499,30 @@ pub fn host_egress_routes_with_nat(
         return vec!["0.0.0.0/0".into()];
     }
     if mode.contains('/') {
-        let parsed: Vec<([u8; 4], u8)> = mode.split(',').filter_map(parse_cidr_str).collect();
-        return collapse_cidrs(parsed)
+        let mut inc = Vec::new();
+        let mut exc = Vec::new();
+        for tok in mode.split(',') {
+            let tok = tok.trim();
+            if let Some(rest) = tok.strip_prefix('!') {
+                if let Some(c) = parse_cidr_str(rest) {
+                    exc.push(c);
+                }
+            } else if let Some(c) = parse_cidr_str(tok) {
+                inc.push(c);
+            }
+        }
+        let mut out: Vec<String> = collapse_cidrs(inc)
             .into_iter()
             .map(|(ip, p)| format!("{}.{}.{}.{}/{p}", ip[0], ip[1], ip[2], ip[3]))
             .collect();
+        if !out.is_empty() {
+            out.extend(
+                collapse_cidrs(exc)
+                    .into_iter()
+                    .map(|(ip, p)| format!("!{}.{}.{}.{}/{p}", ip[0], ip[1], ip[2], ip[3])),
+            );
+        }
+        return out;
     }
     if !is_macos {
         return Vec::new();
@@ -2448,10 +2532,27 @@ pub fn host_egress_routes_with_nat(
     }
     let mut all = tunnel_routes.to_vec();
     all.push(FAKE_IP_CIDR);
-    collapse_cidrs(all)
+    let mut collapsed = collapse_cidrs(all);
+    if !bypass_routes.is_empty() {
+        for &(t_net, t_prefix) in tunnel_routes {
+            if bypass_routes.iter().any(|&(b_net, b_prefix)| b_prefix < t_prefix && cidr_contains(b_net, b_prefix, t_net))
+                && !collapsed.contains(&(t_net, t_prefix))
+            {
+                collapsed.push((t_net, t_prefix));
+            }
+        }
+        collapsed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    let mut out: Vec<String> = collapsed
         .into_iter()
         .map(|(ip, p)| format!("{}.{}.{}.{}/{p}", ip[0], ip[1], ip[2], ip[3]))
-        .collect()
+        .collect();
+    out.extend(
+        bypass_routes
+            .iter()
+            .map(|&(ip, p)| format!("!{}.{}.{}.{}/{p}", ip[0], ip[1], ip[2], ip[3])),
+    );
+    out
 }
 
 #[cfg(test)]
@@ -2578,18 +2679,25 @@ fn macos_active_ipv4_tunnels() -> Vec<ActiveTunnel> {
 pub fn current_egress_routes() -> Vec<String> {
     let env_mode = std::env::var("KIRI_HOST_EGRESS").ok();
     #[cfg(target_os = "macos")]
-    let (has_ext, tunnel_routes) = {
+    let (has_ext, plan) = {
         let ext = std::fs::read("/Library/SystemExtensions/db.plist")
             .ok()
             .is_some_and(|b| has_active_network_extension(&b));
         let active_tunnels = macos_active_ipv4_tunnels();
         let dump = dump_macos_route_table().unwrap_or_default();
-        let routes = parse_macos_routes_with_tunnels(&dump, macos_ifname, &active_tunnels);
-        (ext, routes)
+        let plan = parse_macos_egress_plan(&dump, macos_ifname, &active_tunnels);
+        (ext, plan)
     };
     #[cfg(not(target_os = "macos"))]
-    let (has_ext, tunnel_routes) = (false, Vec::new());
-    host_egress_routes_with_nat(env_mode.as_deref(), shared_nat_active(), has_ext, &tunnel_routes, cfg!(target_os = "macos"))
+    let (has_ext, plan) = (false, MacosEgressPlan::default());
+    host_egress_routes_with_bypass(
+        env_mode.as_deref(),
+        shared_nat_active(),
+        has_ext,
+        &plan.tunnel_routes,
+        &plan.bypass_routes,
+        cfg!(target_os = "macos"),
+    )
 }
 
 /// Sends the initial egress routes to `vm` and, on macOS, watches `PF_ROUTE`
@@ -5574,5 +5682,74 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         drop((rebound, tcp4, udp4));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn narrower_non_tunnel_lan_prefix_bypasses_broader_tailscale_route() {
+        const RTF_UP: i32 = 0x1;
+        const RTF_GATEWAY: i32 = 0x2;
+        const RTF_HOST: i32 = 0x4;
+        const RTF_STATIC: i32 = 0x800;
+        const RTF_IFSCOPE: i32 = 0x1000000;
+
+        let ifname = |idx: u16| match idx {
+            1 => Some("en0".into()),
+            2 => Some("utun4".into()),
+            3 => Some("lo0".into()),
+            _ => None,
+        };
+
+        // Exact routing layout from #1085: Tailscale advertises `10.0.0.0/12` +
+        // `100.64.0.0/10` on `utun4`, while `en0` carries the local LAN subnet
+        // `10.0.1.0/24` (plus the Mac's own `/32` on `en0` and `lo0`).
+        let mut dump = Vec::new();
+        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_GATEWAY | RTF_STATIC, [0, 0, 0, 0], Some(&[])));
+        dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_STATIC, [100, 64, 0, 0], Some(&[255, 192])));
+        dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_STATIC, [10, 0, 0, 0], Some(&[255, 240])));
+        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_STATIC, [10, 0, 1, 0], Some(&[255, 255, 255])));
+        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_HOST, [10, 0, 1, 5], None));
+        dump.extend_from_slice(&bsd_rtm(3, RTF_UP | RTF_HOST, [100, 100, 1, 2], None));
+        // Secondary interface-scoped route on `en0` (`RTF_IFSCOPE`) and disjoint LAN
+        // `192.168.1.0/24` must NOT produce spurious bypasses.
+        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_IFSCOPE, [10, 0, 9, 0], Some(&[255, 255, 255])));
+        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_STATIC, [192, 168, 1, 0], Some(&[255, 255, 255])));
+
+        let plan = super::parse_macos_egress_plan(&dump, ifname, &[]);
+        assert_eq!(plan.tunnel_routes, vec![([100, 64, 0, 0], 10), ([10, 0, 0, 0], 12)]);
+        assert_eq!(plan.bypass_routes, vec![([10, 0, 1, 0], 24)]);
+        assert_eq!(
+            super::host_egress_routes_with_bypass(None, true, false, &plan.tunnel_routes, &plan.bypass_routes, true),
+            vec!["100.64.0.0/10", "10.0.0.0/12", "198.18.0.0/15", "!10.0.1.0/24"]
+        );
+        // When `shared_nat` is disabled or a security NetworkExtension is active,
+        // full `0.0.0.0/0` host egress stays in effect without LAN bypasses.
+        assert_eq!(
+            super::host_egress_routes_with_bypass(None, false, false, &plan.tunnel_routes, &plan.bypass_routes, true),
+            vec!["0.0.0.0/0"]
+        );
+        assert_eq!(
+            super::host_egress_routes_with_bypass(None, true, true, &plan.tunnel_routes, &plan.bypass_routes, true),
+            vec!["0.0.0.0/0"]
+        );
+
+        // If `utun4` also carries an explicit `/32` inside `10.0.1.0/24` (`10.0.1.200/32`),
+        // that `/32` survives collapsing alongside `10.0.0.0/12` and `!10.0.1.0/24`.
+        dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_HOST, [10, 0, 1, 200], None));
+        let plan_with_host = super::parse_macos_egress_plan(&dump, ifname, &[]);
+        assert_eq!(
+            plan_with_host.tunnel_routes,
+            vec![([100, 64, 0, 0], 10), ([10, 0, 0, 0], 12), ([10, 0, 1, 200], 32)]
+        );
+        assert_eq!(plan_with_host.bypass_routes, vec![([10, 0, 1, 0], 24)]);
+        assert_eq!(
+            super::host_egress_routes_with_bypass(None, true, false, &plan_with_host.tunnel_routes, &plan_with_host.bypass_routes, true),
+            vec!["100.64.0.0/10", "10.0.0.0/12", "198.18.0.0/15", "10.0.1.200/32", "!10.0.1.0/24"]
+        );
+
+        // Explicit `KIRI_HOST_EGRESS` CIDR lists also accept `!cidr` exclusions.
+        assert_eq!(
+            super::host_egress_routes_with_bypass(Some("10.0.0.0/12,!10.0.1.0/24"), true, false, &[], &[], true),
+            vec!["10.0.0.0/12", "!10.0.1.0/24"]
+        );
     }
 }

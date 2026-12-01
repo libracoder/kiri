@@ -146,12 +146,16 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
     let mut dns = super::dns::Dns::default();
     dns.relay = !host_process;
     let forward = super::relay::listen()?;
-    // host.docker.internal's relay to the Mac (VM only). A Linux host maps
-    // that name to the bridge gateway and redirects nothing here, so the
-    // listener would only be a port open to the LAN and a clash with any
-    // host service on it.
-    let host_bound = if host_process { None } else { Some(super::relay::listen_host_bound(net::HOST_RELAY_PORT)?) };
-    let mut egress = if host_process { None } else { Some(super::relay::listen_host_bound(net::EGRESS_RELAY_PORT)?) };
+    // host.docker.internal (`:1026`) and host egress (`:1038`) relays to the
+    // Mac (VM only), served in a forked worker process (#1085) so kernel
+    // sockets (such as `mount(2)` for an NFS or CIFS volume) never deadlock
+    // against this single-threaded event loop. A Linux host maps
+    // host.docker.internal to the bridge gateway and redirects nothing here.
+    let mut vm_relays = if host_process {
+        None
+    } else {
+        Some(super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)?)
+    };
     let framed = super::relay::listen_framed()?;
     let ssh_agent = super::relay::listen_ssh_agent()?;
     // The engine's API for containers that mount the docker socket (VM only).
@@ -196,8 +200,6 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         dns.interest(&mut fds);
         fds.push(libc::pollfd { fd: forward.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: framed.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: host_bound.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: egress.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: engine_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: copies.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -374,18 +376,6 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 }
                 continue;
             }
-            if let Some(l) = host_bound.as_ref().filter(|l| l.as_raw_fd() == pfd.fd) {
-                while let Some(r) = super::relay::accept_host_bound(l, super::net::HOST_ADDR, super::net::HOST_RELAY_PORT) {
-                    relays.push(r);
-                }
-                continue;
-            }
-            if let Some(l) = egress.as_ref().filter(|l| l.as_raw_fd() == pfd.fd) {
-                while let Some(r) = super::relay::accept_egress(l, super::net::HOST_ADDR) {
-                    relays.push(r);
-                }
-                continue;
-            }
             if super::copy::on_readable(pfd.fd, paths) {
                 continue;
             }
@@ -456,6 +446,11 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         if fds[1].revents != 0 {
             drain_signals(&sigfd);
             reap(procs);
+        }
+        if !host_process && super::relay::take_vm_relays_crash() {
+            vm_relays = super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)
+                .inspect_err(|e| eprintln!("kiri-init: restarting VM host relays: {e}"))
+                .ok();
         }
 
         // Report processes that have exited and whose output is fully read,
@@ -726,9 +721,9 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 }
                 Ok(Msg::SetEgressRoutes(routes)) => {
                     let parsed = net::parse_egress_routes(routes);
-                    if !host_process && !parsed.is_empty() && egress.is_none() {
-                        egress = super::relay::listen_host_bound(net::EGRESS_RELAY_PORT)
-                            .inspect_err(|e| eprintln!("kiri-init: no egress relay listener: {e}"))
+                    if !host_process && net::has_active_egress(&parsed) && vm_relays.is_none() {
+                        vm_relays = super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)
+                            .inspect_err(|e| eprintln!("kiri-init: no VM host relays: {e}"))
                             .ok();
                     }
                     dns.prefer_relay = !host_process && net::egress_prefers_dns_relay(&parsed);
@@ -1506,6 +1501,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
             continue;
         };
         super::copy::exited(pid);
+        super::relay::exited(pid);
         if let Some(p) = procs.get_mut(&pid) {
             // A build step's ssh agent relays last as long as its process.
             super::stepssh::forget(&p.run.id);
