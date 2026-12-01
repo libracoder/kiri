@@ -3258,7 +3258,7 @@ fn shutdown_fd(fd: std::os::fd::RawFd, how: libc::c_int) {
 /// upload continue without truncation, gives `Virtualization.framework` time
 /// to drain the XPC socketpair into the guest virtio ring, and tears down idle
 /// half-open streams promptly so neither threads nor descriptors leak.
-const POST_TARGET_EOF_GRACE: Duration = Duration::from_millis(50);
+const POST_TARGET_EOF_GRACE: Duration = Duration::from_millis(200);
 
 fn read_exact_timeout(fd: std::os::fd::RawFd, buf: &mut [u8], timeout: Duration) -> io::Result<()> {
     set_nonblocking_cloexec(fd)?;
@@ -5426,9 +5426,9 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             let mut hdr = [127, 0, 0, 1, 0, 0];
             hdr[4..].copy_from_slice(&port.to_be_bytes());
             guest_client.write_all(&hdr).unwrap();
-            for chunk in upload.chunks(8192) {
+            for chunk in upload.chunks(32768) {
                 guest_client.write_all(chunk).unwrap();
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(3));
             }
             guest_client.shutdown(Shutdown::Write).unwrap();
 
