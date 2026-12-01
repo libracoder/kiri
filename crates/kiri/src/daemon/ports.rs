@@ -643,7 +643,12 @@ fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
 }
 
 fn bind_socket_on_if(addr: SocketAddr, udp: bool, bind_lo0: bool) -> io::Result<OwnedFd> {
-    let (family, ty) = (if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET }, if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM });
+    let family = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let base_ty = if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
+    #[cfg(target_os = "linux")]
+    let ty = base_ty | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let ty = base_ty;
     // SAFETY: plain socket creation; owned at once.
     let fd = unsafe { libc::socket(family, ty, 0) };
     if fd < 0 {
@@ -651,6 +656,11 @@ fn bind_socket_on_if(addr: SocketAddr, udp: bool, bind_lo0: bool) -> io::Result<
     }
     // SAFETY: `fd` is fresh and ours.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: F_SETFD on a descriptor we own; prevents daemon subprocesses
+    // such as `kiri-forge worker` from inheriting published-port sockets (#1089).
+    if unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let one: libc::c_int = 1;
     let set = |level, opt| {
         // SAFETY: setsockopt with an int of the stated size.
@@ -5518,5 +5528,47 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 "open descriptors grew across 64 host-closes-first relays: before={fd_before}, after={fd_after}"
             );
         }
+    }
+
+    #[test]
+    fn bound_sockets_set_close_on_exec_and_release_port_across_child_spawn() {
+        use std::net::{SocketAddr, TcpListener};
+        use std::os::fd::AsRawFd;
+
+        let has_cloexec = |fd: std::os::fd::RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 };
+
+        let tcp4 = super::bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        assert!(has_cloexec(tcp4.as_raw_fd()), "TCPv4 listener must carry FD_CLOEXEC");
+        let udp4 = super::bind_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        assert!(has_cloexec(udp4.as_raw_fd()), "UDPv4 socket must carry FD_CLOEXEC");
+
+        if let Ok(tcp6) = super::bind_socket("[::1]:0".parse().unwrap(), false) {
+            assert!(has_cloexec(tcp6.as_raw_fd()), "TCPv6 listener must carry FD_CLOEXEC");
+        }
+        if let Ok(udp6) = super::bind_socket("[::1]:0".parse().unwrap(), true) {
+            assert!(has_cloexec(udp6.as_raw_fd()), "UDPv6 socket must carry FD_CLOEXEC");
+        }
+
+        let (low_fd, _) = super::bind_with_macos_low_loopback("127.0.0.1:0".parse().unwrap(), 0, false, |_| false).unwrap();
+        assert!(has_cloexec(low_fd.as_raw_fd()));
+        let listener = TcpListener::from(low_fd);
+        let port = listener.local_addr().unwrap().port();
+
+        // Spawn a long-lived child while `listener` is bound, drop `listener`,
+        // and confirm `127.0.0.1:<port>` rebinds immediately (#1089).
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(listener);
+        assert!(child.try_wait().unwrap().is_none());
+        let rebound = super::bind_socket(SocketAddr::from(([127, 0, 0, 1], port)), false)
+            .expect("published port must rebind immediately while child process stays alive");
+        drop((rebound, tcp4, udp4));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

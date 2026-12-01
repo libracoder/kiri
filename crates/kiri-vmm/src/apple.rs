@@ -409,8 +409,8 @@ impl Connector {
             Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "vsock connect timed out")),
         };
         // SAFETY: the connection owns a valid descriptor while it is alive;
-        // the duplicate is ours and independent of it.
-        let fd = unsafe { libc::dup(conn.0.fileDescriptor()) };
+        // the duplicate is ours, close-on-exec, and independent of it.
+        let fd = unsafe { libc::fcntl(conn.0.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -639,7 +639,7 @@ define_class!(
             _device: &VZVirtioSocketDevice,
         ) -> Bool {
             // SAFETY: the connection owns a valid descriptor while it is alive.
-            let fd = unsafe { libc::dup(conn.fileDescriptor()) };
+            let fd = unsafe { libc::fcntl(conn.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
             if fd < 0 {
                 return Bool::NO;
             }
@@ -701,8 +701,8 @@ impl ListenerDelegate {
                 return false;
             }
             // SAFETY: the connection owns a valid descriptor while it is alive;
-            // the duplicate gives the caller its own independent reference.
-            let fd = unsafe { libc::dup(conn.fileDescriptor()) };
+            // the duplicate gives the caller its own close-on-exec reference.
+            let fd = unsafe { libc::fcntl(conn.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
             if fd < 0 {
                 return false;
             }

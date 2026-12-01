@@ -362,6 +362,7 @@ fn recv_fd(sock: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
                 let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
                 for i in 0..count {
                     let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>().add(i));
+                    libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
                     let owned = OwnedFd::from_raw_fd(raw);
                     // One is expected; any more are closed.
                     if fd.is_none() {

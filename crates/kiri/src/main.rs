@@ -72,6 +72,8 @@ mod engine_cli;
 mod domains_cli;
 mod flavor;
 #[cfg(unix)]
+mod fdclean;
+#[cfg(unix)]
 mod forge_mgr;
 #[cfg(unix)]
 mod forge_rpc;

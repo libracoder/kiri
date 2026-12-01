@@ -1000,6 +1000,10 @@ t port-exposed-stopped '{}' bash -c "$D stop -t 1 pubx >/dev/null; $D inspect -f
 t inspect-exposed-udp '{"132/sctp":{},"53/tcp":{},"53/udp":{},"5353/udp":{}} {"132/sctp":null,"53/tcp":null,"53/udp":null,"5353/udp":null}' bash -c "$D create --name pubudp-base alpine true >/dev/null && $D commit -c 'EXPOSE 53/udp 132/sctp' pubudp-base kiri-exp-udp:1 >/dev/null && $D run -d --name pubudp --expose 53 --expose 5353/udp kiri-exp-udp:1 sleep 60 >/dev/null && out=\$($D inspect -f '{{json .Config.ExposedPorts}} {{json .NetworkSettings.Ports}}' pubudp); $D rm -f pubudp pubudp-base >/dev/null 2>&1; $D rmi kiri-exp-udp:1 >/dev/null 2>&1; echo \"\$out\""
 $D rm -f pub pub2 puball pub6 pubx >/dev/null
 code port-closed-after-stop 7 curl -s -m 2 http://localhost:18180
+# Spawning kiri-forge worker while a container publishes a host port must not
+# inherit that listening socket (#1089): recreating the container on the same
+# host port binds cleanly and serves traffic.
+t publish-recreate-after-forge-build "Welcome to nginx" bash -c "$D rm -f pub-forge >/dev/null 2>&1; $D run -d --name pub-forge -p 127.0.0.1:18185:80 nginx:alpine >/dev/null && for _ in \$(seq 50); do curl -s -m 1 -o /dev/null http://127.0.0.1:18185 && break; sleep 0.2; done && d=\$(mktemp -d) && printf 'FROM alpine\nRUN true\n' > \"\$d/Dockerfile\" && if [ -x $(printf %q "$KIRI") ]; then pkill -f $(printf %q "$(dirname "$(dirname "$SOCK")")/build/forge.sock") >/dev/null 2>&1 || true; $(printf %q "$KIRI") build -q --builder kiri -t kiri-test/forge-fd \"\$d\" >/dev/null; else $D build -q -t kiri-test/forge-fd \"\$d\" >/dev/null; fi && rm -rf \"\$d\" && $D rmi kiri-test/forge-fd >/dev/null 2>&1 && $D rm -f pub-forge >/dev/null && $D run -d --name pub-forge -p 127.0.0.1:18185:80 nginx:alpine >/dev/null && for _ in \$(seq 50); do curl -s -m 2 http://127.0.0.1:18185 | grep -q 'Welcome to nginx' && { echo 'Welcome to nginx'; break; }; sleep 0.2; done; $D rm -f pub-forge >/dev/null 2>&1"
 
 section "host.docker.internal"
 # In the VM, host.docker.internal is relayed to the Mac's 127.0.0.1. On a

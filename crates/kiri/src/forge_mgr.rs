@@ -293,13 +293,13 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
     if is_kiri_multicall(path) {
         return None;
     }
-    let out = Command::new(path)
-        .args(["version", "--json"])
+    let mut cmd = Command::new(path);
+    cmd.args(["version", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::fdclean::close_extra_fds(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -493,15 +493,17 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
     }
     fs::create_dir_all(&build_state)?;
 
-    let mut child = Command::new(&bin.path)
-        .arg("worker")
+    let mut cmd = Command::new(&bin.path);
+    cmd.arg("worker")
         .arg("--socket")
         .arg(&sock_path)
         .arg("--state")
         .arg(&build_state)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    crate::fdclean::close_extra_fds(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("spawn {}: {e}", bin.path.display())))?;
 
@@ -2397,6 +2399,133 @@ aZpjwjTqlQim0SoR4FehVGlZ
                 }
             }
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn worker_does_not_inherit_listening_sockets() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::fs::PermissionsExt;
+
+        // Run in an isolated subprocess so stripping FD_CLOEXEC from `raw_listener`
+        // cannot race with unrelated tests spawning subprocesses on parallel threads.
+        const CHILD: &str = "KIRI_TEST_FORGE_FD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "forge_mgr::tests::worker_does_not_inherit_listening_sockets",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("kiri-forge-fd-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mock_bin = tmp.join("mock-kiri-forge");
+        let worker_py = r#"#!/usr/bin/env python3
+import json, os, socket, struct, sys
+args = sys.argv[1:]
+if args == ["version", "--json"]:
+    print(json.dumps({"name": "kiri-forge", "version": "0.9.9", "protocol": 1}))
+    sys.exit(0)
+sock_path = args[args.index("--socket") + 1]
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+running = True
+while running:
+    conn, _ = srv.accept()
+    with conn:
+        while True:
+            hdr = conn.recv(4)
+            if len(hdr) < 4:
+                break
+            (n,) = struct.unpack("<I", hdr)
+            buf = b""
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+            msg = json.loads(buf.decode())
+            op = msg.get("op")
+            if op == "ping":
+                rep = json.dumps({"ok": True, "protocol": 1, "version": "0.9.9"}).encode()
+                conn.sendall(struct.pack("<I", len(rep)) + rep)
+            elif op == "shutdown":
+                rep = json.dumps({"ok": True}).encode()
+                conn.sendall(struct.pack("<I", len(rep)) + rep)
+                running = False
+                break
+"#;
+        fs::write(&mock_bin, worker_py).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Create a raw TCP listener deliberately stripped of FD_CLOEXEC.
+        let (raw_listener, port) = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0);
+            let owned = OwnedFd::from_raw_fd(fd);
+            let one: libc::c_int = 1;
+            libc::setsockopt(
+                owned.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let mut sin: libc::sockaddr_in = std::mem::zeroed();
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            #[cfg(target_os = "macos")]
+            {
+                sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            assert_eq!(
+                libc::bind(
+                    owned.as_raw_fd(),
+                    (&sin as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                ),
+                0
+            );
+            assert_eq!(libc::listen(owned.as_raw_fd(), 8), 0);
+            assert_eq!(libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, 0), 0);
+            let mut bound: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(
+                libc::getsockname(owned.as_raw_fd(), (&mut bound as *mut libc::sockaddr_in).cast(), &mut len),
+                0
+            );
+            (owned, u16::from_be(bound.sin_port))
+        };
+
+        let bin = probe_binary_uncached(&mock_bin).expect("probe mock kiri-forge");
+        let state_dir = tmp.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let rpc_sock = connect_worker_with(&bin, &state_dir).expect("spawn mock kiri-forge worker");
+        drop(rpc_sock);
+
+        // Drop the parent's listener while the spawned kiri-forge worker stays alive (#1089).
+        drop(raw_listener);
+        assert!(worker_running(&state_dir), "kiri-forge worker must still be running");
+
+        let rebound = TcpListener::bind(("127.0.0.1", port))
+            .expect("published port must rebind cleanly while kiri-forge worker stays alive");
+        drop(rebound);
+
+        shutdown_worker_in(&state_dir);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
