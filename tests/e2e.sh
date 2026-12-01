@@ -1883,6 +1883,26 @@ only mac t guest-kernel-ext2-vfat "fs=ext2,ext3,ext4,vfat ext2=hello-ext2 vfat=h
   umount /mnt/vf && losetup -d \"\$l2\"
   echo \"fs=\$fs ext2=\$e2 vfat=\$vf\"
 '"
+# A block device mounts while it is open for writing, and opens for writing
+# while mounted, as on distro kernels. mount -o loop from util-linux 2.39
+# (Ubuntu 24.04, Debian 13) holds the loop device open read-write while it
+# mounts it, so it failed with EBUSY (#1056); the fd is held by hand here, as
+# newer util-linux no longer does.
+only mac t guest-kernel-write-mounted "mount-held=ok write=hello-loop rw-open=ok" bash -c "$D run --rm --privileged alpine sh -c '
+  set -e
+  apk add -q --no-cache e2fsprogs util-linux
+  truncate -s 8M /tmp/w.img
+  mkfs.ext4 -q -F /tmp/w.img
+  mkdir -p /mnt/w
+  l=\$(losetup -f --show /tmp/w.img)
+  held=\$( (exec 3<>\"\$l\"; mount \"\$l\" /mnt/w 2>/dev/null) && echo ok || echo busy)
+  mountpoint -q /mnt/w || mount \"\$l\" /mnt/w
+  echo hello-loop > /mnt/w/ok
+  w=\$(cat /mnt/w/ok)
+  rw=\$( (exec 3<>\"\$l\") 2>/dev/null && echo ok || echo busy)
+  umount /mnt/w && losetup -d \"\$l\"
+  echo \"mount-held=\$held write=\$w rw-open=\$rw\"
+'"
 # Images of 59 to 125 layers start, with their top and lowest layers in the
 # container (#253: from 60 the overlay's options did not fit in a page). The
 # 125-layer one is also the next check's.
