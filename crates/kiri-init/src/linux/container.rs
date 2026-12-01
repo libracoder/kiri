@@ -56,6 +56,8 @@ pub struct NetCtx<'a> {
     pub join_pid: Option<libc::pid_t>,
     /// For `--pid container:<id>`: that container's PID 1, if running.
     pub pid_join_pid: Option<libc::pid_t>,
+    /// For `--ipc container:<id>`: that container's PID 1, if running.
+    pub ipc_join_pid: Option<libc::pid_t>,
 }
 
 /// Where containers live under the data directory.
@@ -303,6 +305,14 @@ struct Teardown {
     loop_mounts: Vec<String>,
 }
 
+#[derive(Default)]
+enum ShmMount {
+    #[default]
+    Private,
+    None,
+    Bind(CString),
+}
+
 /// Everything the child needs, prepared before clone so the child does as
 /// little as possible between clone and exec.
 struct Prepared {
@@ -317,6 +327,9 @@ struct Prepared {
     /// `--network container:<id>`: that container's network namespace, joined
     /// instead of a new one.
     net_join: Option<fs::File>,
+    /// `--ipc container:<id>`: that container's IPC namespace, joined instead
+    /// of a new one.
+    ipc_join: Option<fs::File>,
     /// Generated /etc files to bind over the image's: (source, target relative to the root).
     etc_files: Vec<(CString, CString)>,
     mounts: Vec<Mount>,
@@ -341,10 +354,13 @@ struct Prepared {
     /// attached, so a device node an image's layers bring must not open.
     nodev_root: bool,
     shm_size: u64,
+    shm: ShmMount,
     /// `--init`: PID 1 supervises the program instead of being it.
     init: bool,
     /// `--cgroupns host`: no cgroup namespace of its own.
     cgroupns_host: bool,
+    /// `--uts host`: no UTS namespace of its own.
+    uts_host: bool,
     /// Timer slack in nanoseconds for the container's PID 1 (`timerslack_ns`).
     timer_slack_ns: Option<u64>,
     /// Ulimits, groups and device nodes from the `opts` lines.
@@ -596,6 +612,12 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
     }
+    if matches!(host.ipc, super::hostopts::IpcMode::Host) && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Ipc) {
+        return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "IPC sysctls are not allowed in the host IPC namespace")));
+    }
+    if host.uts_host && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Uts) {
+        return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "UTS sysctls are not allowed in the host UTS namespace")));
+    }
     // `--device` nodes are looked up now, so a missing one fails the start.
     let (nodes, device_rules) = super::hostopts::resolve_devices(&host).map_err(cleanup)?;
     // Deny block-device read/write (Docker's default device cgroup). If the
@@ -642,6 +664,11 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     }
     let (masked, readonly) = (host.masked.take(), host.readonly.take());
     prepared.cgroupns_host = host.cgroupns_host;
+    if host.uts_host {
+        prepared.uts_host = true;
+        prepared.hostname = None;
+        prepared.domainname = None;
+    }
     prepared.timer_slack_ns = host.timer_slack_ns;
     prepared.host = HostApplied { rlimits: host.rlimits.clone(), groups: host.groups.clone(), nodes, masked, readonly, apparmor: host.apparmor.clone() };
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
@@ -662,6 +689,41 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         undo_now(&undo, remove);
         e
     };
+    let user_shm = prepared.mounts.iter().any(|m| m.target.as_c_str() == c"dev/shm");
+    match &host.ipc {
+        super::hostopts::IpcMode::Private => {}
+        super::hostopts::IpcMode::None => prepared.shm = ShmMount::None,
+        super::hostopts::IpcMode::Host => {
+            if !user_shm {
+                prepared.shm = ShmMount::Bind(c"/dev/shm".to_owned());
+            }
+        }
+        super::hostopts::IpcMode::Shareable => {
+            let shm_dir = etc_dir.join("shm");
+            fs::create_dir_all(&shm_dir).map_err(cleanup)?;
+            let shm_c = sys::cstr(&shm_dir).map_err(cleanup)?;
+            let shm_opt = CString::new(format!("mode=1777,size={}k", prepared.shm_size.div_ceil(1024))).expect("no NUL");
+            sys::mount(c"shm", &shm_c, c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, Some(&shm_opt)).map_err(cleanup)?;
+            if !user_shm {
+                prepared.shm = ShmMount::Bind(shm_c);
+            }
+        }
+        super::hostopts::IpcMode::Container(target) => {
+            valid_id(target).map_err(cleanup)?;
+            let pid = net.ipc_join_pid.ok_or_else(|| cleanup(io::Error::other(format!("cannot join IPC of a non running container: {target}"))))?;
+            prepared.ipc_join = Some(fs::File::open(format!("/proc/{pid}/ns/ipc")).map_err(cleanup)?);
+            let donor_shm = PathBuf::from("/run/kiri").join(target).join("shm");
+            if !donor_shm.is_dir() {
+                return Err(cleanup(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("container {target}: non-shareable IPC (hint: use IpcMode:shareable for the donor container)"),
+                )));
+            }
+            if !user_shm {
+                prepared.shm = ShmMount::Bind(sys::cstr(&donor_shm).map_err(cleanup)?);
+            }
+        }
+    }
     // A network namespace of its own gets Docker's two defaults: any port
     // and ping without root. Host networking, and `--network container:`
     // (that container already has them), keep what they have.
@@ -722,7 +784,13 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             eprintln!("kiri: Rosetta mark of {}: {e}", spec.id);
         }
     }
-    let mut flags = (libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC) as u64 | CLONE_INTO_CGROUP;
+    let mut flags = libc::CLONE_NEWNS as u64 | CLONE_INTO_CGROUP;
+    if !prepared.uts_host {
+        flags |= libc::CLONE_NEWUTS as u64;
+    }
+    if !matches!(host.ipc, super::hostopts::IpcMode::Host) && prepared.ipc_join.is_none() {
+        flags |= libc::CLONE_NEWIPC as u64;
+    }
     if !prepared.cgroupns_host {
         flags |= libc::CLONE_NEWCGROUP as u64;
     }
@@ -1401,7 +1469,9 @@ fn undo_now(t: &Teardown, remove_files: bool) {
     // container's files, until it ends.
     super::roots::release(&t.base);
     if let Some(id) = t.base.file_name() {
-        let _ = super::rmtree::remove_tree(&PathBuf::from("/run/kiri").join(id));
+        let run_dir = PathBuf::from("/run/kiri").join(id);
+        let _ = sys::umount_lazy(&run_dir.join("shm"));
+        let _ = super::rmtree::remove_tree(&run_dir);
         // A step that did not start: its ssh agent relays end.
         if let Some(id) = id.to_str() {
             super::stepssh::forget(id);
@@ -1472,7 +1542,9 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
         }
         // systemd removes a stopped service's cgroups (#230), so this runs
         // whether or not the container's cgroup is still there.
-        let _ = super::rmtree::remove_tree(&PathBuf::from("/run/kiri").join(id));
+        let run_dir = PathBuf::from("/run/kiri").join(id);
+        let _ = sys::umount_lazy(&run_dir.join("shm"));
+        let _ = super::rmtree::remove_tree(&run_dir);
         if cg.is_dir() {
             remove_cgroup(&cg);
         }
@@ -1596,6 +1668,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         hostname: hostname.map(|h| h.as_bytes().to_vec()),
         domainname: None,
         net_join: None,
+        ipc_join: None,
         etc_files: Vec::new(),
         mounts: Vec::new(),
         net_ready: None,
@@ -1612,8 +1685,10 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         readonly_rootfs: flags & run_flags::READONLY_ROOTFS != 0,
         nodev_root: false,
         shm_size: 64 << 20,
+        shm: ShmMount::Private,
         init: flags & run_flags::INIT != 0,
         cgroupns_host: false,
+        uts_host: false,
         timer_slack_ns: None,
         step: flags & run_flags::STEP != 0,
         host: HostApplied::default(),
@@ -3003,6 +3078,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         hostname: _,
         domainname: _,
         net_join,
+        ipc_join,
         etc_files: _,
         mounts: _,
         net_ready,
@@ -3019,8 +3095,10 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         readonly_rootfs: _,
         nodev_root: _,
         shm_size: _,
+        shm: _,
         init: _,
         cgroupns_host: _,
+        uts_host: _,
         timer_slack_ns: _,
         // Paths, numbers and names only.
         host: HostApplied { rlimits: _, groups: _, nodes: _, masked: _, readonly: _, apparmor: _ },
@@ -3037,6 +3115,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         }
     };
     fds.extend(net_join.as_ref().map(AsRawFd::as_raw_fd));
+    fds.extend(ipc_join.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(net_ready.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(root_ready.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(cgroup_ready.as_ref().map(AsRawFd::as_raw_fd));
@@ -3084,6 +3163,9 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[
     if let Some(ns) = &p.net_join {
         sys::setns(ns.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| fail("join network container", e));
     }
+    if let Some(ns) = &p.ipc_join {
+        sys::setns(ns.as_raw_fd(), libc::CLONE_NEWIPC).unwrap_or_else(|e| fail("join IPC container", e));
+    }
     // SAFETY: `rootfs` is a valid NUL-terminated path.
     if unsafe { libc::chdir(rootfs.as_ptr()) } != 0 {
         fail("enter rootfs", io::Error::last_os_error());
@@ -3093,7 +3175,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[
     // A step's own mount on /dev/shm or /dev/mqueue takes the default's
     // place, as BuildKit's dedupMounts gives the later mount a destination.
     let replaced = |d: &CStr| p.step && p.mounts.iter().any(|m| m.target.as_c_str() == d);
-    mount_container_filesystems(p.privileged, p.shm_size, &p.host, &replaced).unwrap_or_else(|e| fail("mount", e));
+    mount_container_filesystems(p.privileged, p.shm_size, &p.shm, &p.host, &replaced).unwrap_or_else(|e| fail("mount", e));
     // Taken before user mounts can cover /dev, as the source for MaskedPaths.
     let null = (!p.privileged)
         .then(|| p.host.masked.as_ref().filter(|m| !m.is_empty()))
@@ -3450,7 +3532,7 @@ fn root_remount_flags(readonly: bool, nodev: bool) -> Option<libc::c_ulong> {
 /// /dev/pts, /dev/shm, /dev/mqueue and a read-only cgroup view. Relative
 /// paths: the current directory is the container root. A privileged
 /// container gets the VM's devices and writable /sys and cgroups instead.
-fn mount_container_filesystems(privileged: bool, shm_size: u64, host: &HostApplied, replaced: &dyn Fn(&CStr) -> bool) -> io::Result<()> {
+fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMount, host: &HostApplied, replaced: &dyn Fn(&CStr) -> bool) -> io::Result<()> {
     let nosuid_nodev_noexec = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let ro = if privileged { 0 } else { libc::MS_RDONLY };
     for d in [c"proc", c"sys", c"dev"] {
@@ -3497,13 +3579,25 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, host: &HostAppli
             libc::symlink(target.as_ptr(), link.as_ptr())
         };
     }
-    for d in [c"dev/pts", c"dev/shm", c"dev/mqueue"] {
+    for d in [c"dev/pts", c"dev/mqueue"] {
         sys::mkdir(d, 0o755);
     }
     sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
-    let shm = CString::new(format!("mode=1777,size={}k", shm_size.div_ceil(1024))).expect("no NUL");
-    if !replaced(c"dev/shm") {
-        sys::mount(c"shm", c"dev/shm", c"tmpfs", nosuid_nodev_noexec, Some(&shm))?;
+    match shm_mode {
+        ShmMount::Private => {
+            sys::mkdir(c"dev/shm", 0o755);
+            if !replaced(c"dev/shm") {
+                let shm = CString::new(format!("mode=1777,size={}k", shm_size.div_ceil(1024))).expect("no NUL");
+                sys::mount(c"shm", c"dev/shm", c"tmpfs", nosuid_nodev_noexec, Some(&shm))?;
+            }
+        }
+        ShmMount::None => {}
+        ShmMount::Bind(src) => {
+            sys::mkdir(c"dev/shm", 0o755);
+            if !replaced(c"dev/shm") {
+                sys::mount(src, c"dev/shm", c"none", libc::MS_BIND, None)?;
+            }
+        }
     }
     if !replaced(c"dev/mqueue") {
         sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
@@ -4068,10 +4162,12 @@ mod tests {
         assert_eq!(sorted(child_fds(&p, &pipes)), sorted(streams(&pipes)));
         // Every descriptor a start can hand it.
         let joined = std::fs::File::open("/dev/null").unwrap();
+        let ipc_joined = std::fs::File::open("/dev/null").unwrap();
         let (net_ready, go) = sys::pipe().unwrap();
         let (root_r, root_ready) = sys::pipe().unwrap();
-        let theirs = [joined.as_raw_fd(), net_ready.as_raw_fd(), root_ready.as_raw_fd()];
+        let theirs = [joined.as_raw_fd(), ipc_joined.as_raw_fd(), net_ready.as_raw_fd(), root_ready.as_raw_fd()];
         p.net_join = Some(joined);
+        p.ipc_join = Some(ipc_joined);
         p.net_ready = Some(net_ready);
         p.root_ready = Some(root_ready);
         assert_eq!(sorted(child_fds(&p, &pipes)), sorted([streams(&pipes), theirs.to_vec()].concat()));

@@ -3677,9 +3677,13 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     if seccomp_unconfined {
         warnings.push(SECCOMP_UNCONFINED_WARNING);
     }
-    // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add:
-    // refused now with Docker's error rather than at start.
-    let host_opts = super::hostopts::from_host(host);
+    // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add,
+    // --cgroupns, --ipc, --uts: refused now with Docker's error rather than at start.
+    let mut host_opts = super::hostopts::from_host(host);
+    if let Some(target) = host_opts["IpcMode"].as_str().and_then(|m| m.strip_prefix("container:")).filter(|t| !t.is_empty()) {
+        let id = engine.resolve(target).map_err(|e| missing_container(e, ""))?;
+        host_opts["IpcMode"] = json!(format!("container:{id}"));
+    }
     super::hostopts::guest_lines(&host_opts, network_mode == "host").map_err(Error::BadRequest)?;
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
     let limits = super::engine::Limits { shm_size: host["ShmSize"].as_u64().unwrap_or(0), ..limits_from(host, super::engine::Limits::default())? };
@@ -4271,6 +4275,8 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
         v["HostConfig"][key] = super::hostopts::system_paths(&c.spec.host_opts, key, c.spec.privileged);
     }
     v["HostConfig"]["CgroupnsMode"] = super::hostopts::inspect(&c.spec.host_opts, "CgroupnsMode");
+    v["HostConfig"]["IpcMode"] = super::hostopts::inspect(&c.spec.host_opts, "IpcMode");
+    v["HostConfig"]["UTSMode"] = super::hostopts::inspect(&c.spec.host_opts, "UTSMode");
     // Set apart: more keys in the macro above pass its recursion limit.
     v["HostConfig"]["MemorySwap"] = json!(c.spec.limits.memory_swap());
     let mounts = inspect_mounts(&c.spec, |name| anon_vols.iter().any(|a| a == name));
@@ -8176,6 +8182,7 @@ mod network_option_tests {
         };
         assert_eq!(create(json!({"VolumesFrom": ["nope"]}), "demo:local"), (400, "No such container: nope".to_owned()));
         assert_eq!(create(json!({"PidMode": "container:nope"}), "demo:local"), (400, "No such container: nope".to_owned()));
+        assert_eq!(create(json!({"IpcMode": "container:nope"}), "demo:local"), (400, "No such container: nope".to_owned()));
         assert_eq!(create(json!({"Links": ["nope:db"]}), "demo:local"), (400, "could not get container for nope: No such container: nope".to_owned()));
         assert_eq!(
             create(json!({"NetworkMode": "container:nope"}), "demo:local"),
@@ -8231,6 +8238,75 @@ mod network_option_tests {
             assert_eq!(super::status_of(make(json!({"CgroupnsMode": bad})).unwrap_err()), (400, want));
         }
         drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_and_uts_modes_default_persist_and_reject_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("kiri-ipc-uts-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_in = |engine: &Engine, name: Option<&str>, host: Value| {
+            let body = json!({"Image": "demo:local", "HostConfig": host});
+            let q: Vec<(&str, &str)> = name.into_iter().map(|n| ("name", n)).collect();
+            super::create(&Request::internal("POST", "/containers/create", &q, serde_json::to_vec(&body).unwrap()), engine)
+        };
+        let (default_id, share_id, host_id, none_id, join_id, uts_id) = {
+            let engine = super::super::engine::boot_without_vm(&dir);
+            let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+            let mut w = engine.store.ingest().unwrap();
+            io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let (digest, _) = w.finish().unwrap();
+            engine.store.put_image(kiri_image::archive::from_config("demo:local".into(), &digest, &cfg, Vec::new())).unwrap();
+
+            let default_id = make_in(&engine, None, json!({})).unwrap()["Id"].as_str().unwrap().to_owned();
+            let null_id = make_in(&engine, None, json!({"IpcMode": Value::Null, "UTSMode": Value::Null})).unwrap()["Id"].as_str().unwrap().to_owned();
+            let empty_id = make_in(&engine, None, json!({"IpcMode": "", "UTSMode": ""})).unwrap()["Id"].as_str().unwrap().to_owned();
+            let priv_id = make_in(&engine, None, json!({"IpcMode": "private"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            for id in [&default_id, &null_id, &empty_id, &priv_id] {
+                let hc = &super::container_inspect(&engine, id).unwrap()["HostConfig"];
+                assert_eq!((hc["IpcMode"].as_str(), hc["UTSMode"].as_str()), (Some("private"), Some("")), "{id}");
+            }
+
+            let share_id = make_in(&engine, Some("ipc-donor"), json!({"IpcMode": "shareable"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &share_id).unwrap()["HostConfig"]["IpcMode"], "shareable");
+            let host_id = make_in(&engine, None, json!({"IpcMode": "host"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &host_id).unwrap()["HostConfig"]["IpcMode"], "host");
+            let none_id = make_in(&engine, None, json!({"IpcMode": "none"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &none_id).unwrap()["HostConfig"]["IpcMode"], "none");
+            // `container:<name>` resolves to `container:<full id>` at create, matching Docker.
+            let join_id = make_in(&engine, None, json!({"IpcMode": "container:ipc-donor"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
+            let uts_id = make_in(&engine, None, json!({"UTSMode": "host"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
+
+            for bad in [json!("bogus"), json!("container:"), json!(123)] {
+                let want = match &bad {
+                    Value::String(s) => format!("invalid IPC mode: {s}"),
+                    other => format!("invalid IPC mode: {other}"),
+                };
+                assert_eq!(super::status_of(make_in(&engine, None, json!({"IpcMode": bad})).unwrap_err()), (400, want));
+            }
+            for bad in [json!("private"), json!("bogus"), json!(true)] {
+                let want = match &bad {
+                    Value::String(s) => format!("invalid UTS mode: {s}"),
+                    other => format!("invalid UTS mode: {other}"),
+                };
+                assert_eq!(super::status_of(make_in(&engine, None, json!({"UTSMode": bad})).unwrap_err()), (400, want));
+            }
+            (default_id, share_id, host_id, none_id, join_id, uts_id)
+        };
+
+        // Reload from disk (`containers.json`) to verify persistence across daemon restart.
+        let reloaded = super::super::engine::boot_without_vm(&dir);
+        assert_eq!(super::container_inspect(&reloaded, &default_id).unwrap()["HostConfig"]["IpcMode"], "private");
+        assert_eq!(super::container_inspect(&reloaded, &default_id).unwrap()["HostConfig"]["UTSMode"], "");
+        assert_eq!(super::container_inspect(&reloaded, &share_id).unwrap()["HostConfig"]["IpcMode"], "shareable");
+        assert_eq!(super::container_inspect(&reloaded, &host_id).unwrap()["HostConfig"]["IpcMode"], "host");
+        assert_eq!(super::container_inspect(&reloaded, &none_id).unwrap()["HostConfig"]["IpcMode"], "none");
+        assert_eq!(super::container_inspect(&reloaded, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
+        assert_eq!(super::container_inspect(&reloaded, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
+        drop(reloaded);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

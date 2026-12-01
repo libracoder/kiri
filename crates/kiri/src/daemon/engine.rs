@@ -4645,6 +4645,16 @@ impl Engine {
             }
             None => None,
         };
+        // `--ipc container:<id>`: that container's IPC namespace and /dev/shm;
+        // it has to be running and shareable, as with Docker.
+        let ipc_joined = match spec.host_opts["IpcMode"].as_str().and_then(|m| m.strip_prefix("container:")).map(|t| self.ipc_container(&id, t)) {
+            Some(Ok(target)) => Some(target),
+            Some(Err(e)) => {
+                self.fail_start(&id, &spec, &e);
+                return Err(e);
+            }
+            None => None,
+        };
         let mut flags = 0;
         if spec.pid_mode == "host" {
             flags |= run_flags::PID_HOST;
@@ -4826,6 +4836,10 @@ impl Engine {
                 return Err(e);
             }
         };
+        if let Some(target) = ipc_joined {
+            host_opts.retain(|l| !l.starts_with("ipc\tcontainer\t"));
+            host_opts.push(format!("ipc\tcontainer\t{target}"));
+        }
         let container_name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
         if let Some(opt) = k8s_timer_slack_opt(&container_name, &spec) {
             host_opts.push(opt);
@@ -5176,6 +5190,23 @@ impl Engine {
         }
         if st.containers.get(&target).is_none_or(|c| c.status != Status::Running) {
             return Err(Error::Conflict(format!("cannot join PID of a non running container: {target}")));
+        }
+        Ok(target)
+    }
+
+    /// For `--ipc container:<target>`: the target's id. It has to be running
+    /// and created with `IpcMode: "shareable"`, as with Docker.
+    fn ipc_container(&self, id: &str, target: &str) -> Result<String, Error> {
+        let st = self.lock();
+        let target = resolve(&st, target)?;
+        if target == id {
+            return Err(Error::BadRequest("cannot join own IPC".into()));
+        }
+        let Some(c) = st.containers.get(&target).filter(|c| c.status == Status::Running) else {
+            return Err(Error::Conflict(format!("cannot join IPC of a non running container: {target}")));
+        };
+        if c.spec.host_opts["IpcMode"].as_str() != Some("shareable") {
+            return Err(Error::BadRequest(format!("container {target}: non-shareable IPC (hint: use IpcMode:shareable for the donor container)")));
         }
         Ok(target)
     }
@@ -10680,6 +10711,44 @@ mod leave_first_network_tests {
         assert!(!s.left_all_networks && s.extra_networks.is_empty());
         connect(&engine, "bridge", &id, &[], "");
         assert_eq!(spec(&engine, &id).extra_networks.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["bridge"]);
+        done(engine, dir);
+    }
+
+    #[test]
+    fn ipc_container_requires_a_running_shareable_donor() {
+        let (engine, donor, dir) = engine("ipc-donor", &[]);
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "test:1".into(),
+            digest: "sha256:0123".into(),
+            index_digest: None,
+            config_digest: "sha256:0123".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let child_spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:1", "image_id": "sha256:0123", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let child = engine.create(Some("ipc-child".into()), child_spec, &image).unwrap();
+
+        // Joining own IPC is refused.
+        assert!(matches!(engine.ipc_container(&child, &child), Err(Error::BadRequest(m)) if m == "cannot join own IPC"));
+        // Stopped donor is a 409 Conflict.
+        assert!(matches!(engine.ipc_container(&child, &donor), Err(Error::Conflict(m)) if m.starts_with("cannot join IPC of a non running container:")));
+        // Running private donor is refused with Docker's shareable hint.
+        engine.lock().containers.get_mut(&donor).unwrap().status = Status::Running;
+        assert!(matches!(engine.ipc_container(&child, &donor), Err(Error::BadRequest(m)) if m.contains("non-shareable IPC")));
+        // Running shareable donor resolves to its full ID by name or short ID.
+        engine.lock().containers.get_mut(&donor).unwrap().spec.host_opts = serde_json::json!({"IpcMode": "shareable"});
+        assert_eq!(engine.ipc_container(&child, "probe").unwrap(), donor);
+        assert_eq!(engine.ipc_container(&child, &donor[..12]).unwrap(), donor);
         done(engine, dir);
     }
 

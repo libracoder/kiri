@@ -7,7 +7,18 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 8] = ["Ulimits", "Sysctls", "Devices", "DeviceCgroupRules", "GroupAdd", "MaskedPaths", "ReadonlyPaths", "CgroupnsMode"];
+const KEYS: [&str; 10] = [
+    "Ulimits",
+    "Sysctls",
+    "Devices",
+    "DeviceCgroupRules",
+    "GroupAdd",
+    "MaskedPaths",
+    "ReadonlyPaths",
+    "CgroupnsMode",
+    "IpcMode",
+    "UTSMode",
+];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
 const MASKED: [&str; 12] = [
@@ -92,8 +103,9 @@ pub fn from_host(host: &Value) -> Value {
 pub fn inspect(opts: &Value, key: &str) -> Value {
     match (&opts[key], key) {
         (Value::Null, "Ulimits" | "Devices") => json!([]),
-        (Value::Null, "CgroupnsMode") => json!("private"),
-        (Value::String(s), "CgroupnsMode") if s.is_empty() => json!("private"),
+        (Value::Null, "CgroupnsMode" | "IpcMode") => json!("private"),
+        (Value::String(s), "CgroupnsMode" | "IpcMode") if s.is_empty() => json!("private"),
+        (Value::Null, "UTSMode") => json!(""),
         (Value::Null, _) => Value::Null,
         (v, _) => v.clone(),
     }
@@ -186,10 +198,35 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     if !nofile {
         out.push(format!("rlimit\t7\t{DEFAULT_NOFILE}\t{DEFAULT_NOFILE}"));
     }
+    let mut ipc_line = None;
+    let mut ipc_host = false;
+    match &opts["IpcMode"] {
+        Value::Null => {}
+        Value::String(m) if m.is_empty() || m == "private" => {}
+        Value::String(m) if m == "shareable" => ipc_line = Some("ipc\tshareable".to_owned()),
+        Value::String(m) if m == "none" => ipc_line = Some("ipc\tnone".to_owned()),
+        Value::String(m) if m == "host" => {
+            ipc_host = true;
+            ipc_line = Some("ipc\thost".to_owned());
+        }
+        Value::String(m) if m.strip_prefix("container:").is_some_and(|t| !t.is_empty() && !t.contains(['\t', '\n', '\r', '\0'])) => {
+            ipc_line = Some(format!("ipc\tcontainer\t{}", &m["container:".len()..]));
+        }
+        Value::String(m) => return Err(format!("invalid IPC mode: {m}")),
+        other => return Err(format!("invalid IPC mode: {other}")),
+    }
+    let mut uts_host = false;
+    match &opts["UTSMode"] {
+        Value::Null => {}
+        Value::String(m) if m.is_empty() => {}
+        Value::String(m) if m == "host" => uts_host = true,
+        Value::String(m) => return Err(format!("invalid UTS mode: {m}")),
+        other => return Err(format!("invalid UTS mode: {other}")),
+    }
     if let Some(map) = opts["Sysctls"].as_object() {
         for (key, value) in map {
             let value = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
-            let (ns, path) = sysctl(key, net_host)?;
+            let (ns, path) = sysctl_for(key, net_host, ipc_host, uts_host)?;
             if value.contains(['\t', '\n']) {
                 return Err(format!("invalid value for sysctl {key:?}"));
             }
@@ -250,6 +287,12 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
         Value::String(m) => return Err(format!("invalid cgroup namespace mode: {m}")),
         other => return Err(format!("invalid cgroup namespace mode: {other}")),
     }
+    if let Some(line) = ipc_line {
+        out.push(line);
+    }
+    if uts_host {
+        out.push("uts\thost".to_owned());
+    }
     Ok(out)
 }
 
@@ -294,7 +337,7 @@ pub fn ipv6_disabled(opts: &Value, ifname: &str) -> bool {
 /// Which namespace a sysctl belongs to (`net`, `ipc` or `uts`) and its path
 /// under /proc/sys, or runc's error for one that is not namespaced: those
 /// would change the whole VM (or, on Linux, the host).
-fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
+fn sysctl_for(key: &str, net_host: bool, ipc_host: bool, uts_host: bool) -> Result<(&'static str, String), String> {
     let name = key.replace('/', ".");
     let path = if key.contains('/') { key.to_owned() } else { key.replace('.', "/") };
     if name.is_empty() || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@+".contains(&b)) {
@@ -302,9 +345,15 @@ fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
     }
     const IPC: [&str; 8] = ["kernel.msgmax", "kernel.msgmnb", "kernel.msgmni", "kernel.sem", "kernel.shmall", "kernel.shmmax", "kernel.shmmni", "kernel.shm_rmid_forced"];
     if IPC.contains(&name.as_str()) || name.starts_with("fs.mqueue.") {
+        if ipc_host {
+            return Err(format!("sysctl {name:?} not allowed in host ipc namespace"));
+        }
         return Ok(("ipc", path));
     }
     if name == "kernel.domainname" {
+        if uts_host {
+            return Err(format!("sysctl {name:?} not allowed in host uts namespace"));
+        }
         return Ok(("uts", path));
     }
     if name == "kernel.hostname" {
@@ -484,6 +533,45 @@ mod tests {
         }
         assert!(guest_lines(&from_host(&json!({"CgroupnsMode": 123})), false).is_err());
         assert!(guest_lines(&from_host(&json!({"CgroupnsMode": true})), false).is_err());
+    }
+
+    #[test]
+    fn ipc_and_uts_modes() {
+        assert_eq!(inspect(&json!({}), "IpcMode"), json!("private"));
+        assert_eq!(inspect(&from_host(&json!({"IpcMode": Value::Null})), "IpcMode"), json!("private"));
+        assert_eq!(inspect(&from_host(&json!({"IpcMode": ""})), "IpcMode"), json!("private"));
+        for m in ["private", "shareable", "host", "none", "container:0123456789ab"] {
+            assert_eq!(inspect(&from_host(&json!({"IpcMode": m})), "IpcMode"), json!(m));
+        }
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": Value::Null})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "private"})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "shareable"})), false).unwrap()[1..], ["ipc\tshareable"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "none"})), false).unwrap()[1..], ["ipc\tnone"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "host"})), false).unwrap()[1..], ["ipc\thost"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "container:0123456789ab"})), false).unwrap()[1..], ["ipc\tcontainer\t0123456789ab"]);
+        for bad in ["bogus", "container", "container:", "container:a\tb"] {
+            assert_eq!(guest_lines(&from_host(&json!({"IpcMode": bad})), false).unwrap_err(), format!("invalid IPC mode: {bad}"));
+        }
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": 123})), false).unwrap_err(), "invalid IPC mode: 123");
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": "host", "Sysctls": {"kernel.shmmax": "1024"}})), false).unwrap_err(),
+            "sysctl \"kernel.shmmax\" not allowed in host ipc namespace"
+        );
+
+        assert_eq!(inspect(&json!({}), "UTSMode"), json!(""));
+        assert_eq!(inspect(&from_host(&json!({"UTSMode": Value::Null})), "UTSMode"), json!(""));
+        assert_eq!(inspect(&from_host(&json!({"UTSMode": ""})), "UTSMode"), json!(""));
+        assert_eq!(inspect(&from_host(&json!({"UTSMode": "host"})), "UTSMode"), json!("host"));
+        assert_eq!(guest_lines(&from_host(&json!({"UTSMode": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"UTSMode": "host"})), false).unwrap()[1..], ["uts\thost"]);
+        for bad in ["private", "bogus", "container:abc"] {
+            assert_eq!(guest_lines(&from_host(&json!({"UTSMode": bad})), false).unwrap_err(), format!("invalid UTS mode: {bad}"));
+        }
+        assert_eq!(
+            guest_lines(&from_host(&json!({"UTSMode": "host", "Sysctls": {"kernel.domainname": "lan"}})), false).unwrap_err(),
+            "sysctl \"kernel.domainname\" not allowed in host uts namespace"
+        );
     }
 
     #[test]

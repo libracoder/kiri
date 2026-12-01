@@ -376,7 +376,10 @@ crates/kiri/src/daemon/vmlink.rs	#948	VmLink::call waited without a timeout and 
 crates/kiri-init/src/linux/container.rs	#948	finish_stdio called recv_fd with no timeout on single-threaded kiri-init and exec did not reap a killed child when TTY setup failed
 crates/kiri/src/daemon/engine.rs	#989	kiri-k8s caused mac_bind_sources to watch all of /Users and /Volumes via FSEvents, spawned kubectl every 3s for LoadBalancer polling, lacked timer coalescing for k3s's 100ms watch_progress tickers, Engine::route iterated HashMap in random order with equal priority (#1013), and disconnecting a container from the none network was refused (#1084)
 disconnect-none-join	#1084	docker network disconnect none was refused with 400 Bad Request, preventing --network none containers from detaching none and joining another network
-crates/kiri-init/src/linux/hostopts.rs	#989	kiri-init hostopts lacked timerslack_ns support to coalesce k3s background pollers across execve
+crates/kiri-init/src/linux/hostopts.rs	#989	kiri-init hostopts lacked timerslack_ns support to coalesce k3s background pollers across execve, and lacked ipc/uts host option parsing for IpcMode and UTSMode (#1066)
+crates/kiri/src/daemon/hostopts.rs	#1066	HostConfig.IpcMode and HostConfig.UTSMode were dropped at container create and omitted from inspect, reporting IpcMode="" instead of Docker's default "private"
+ipc-mode-inspect	#1066	docker inspect returned an empty HostConfig.IpcMode by default and dropped explicit --ipc and --uts modes
+ipc-mode-shareable	#1066	--ipc shareable, --ipc container: and --ipc none were not applied to container IPC namespaces and /dev/shm mounts
 crates/kiri/src/engine_cli.rs	#983	kiri CLI had no `kiri engine start | stop | restart | status [--json]` commands to stop, restart, or inspect the engine without waking a sleeping VM
 crates/kiri-win/src/refuse.rs	#983	Windows pipe gate did not handle `POST /kiri/stop` idempotently while stopped or synchronize `kiri-win` on external CLI stops
 crates/kiri/src/domains_cli.rs	#744	`kiri domains set` and `kiri domains reset` failed with a daemon-not-running error instead of updating `domains.json` offline when the daemon was stopped

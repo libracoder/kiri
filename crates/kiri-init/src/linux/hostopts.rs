@@ -54,6 +54,17 @@ pub struct Node {
     pub gid: u32,
 }
 
+/// Container IPC namespace mode (`--ipc`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum IpcMode {
+    #[default]
+    Private,
+    Shareable,
+    Host,
+    None,
+    Container(String),
+}
+
 #[derive(Debug, Default)]
 pub struct HostOpts {
     /// (RLIMIT_* resource, soft, hard); u64::MAX is unlimited.
@@ -70,6 +81,10 @@ pub struct HostOpts {
     /// `--cgroupns host`: share the agent's cgroup namespace instead of
     /// unsharing one rooted at the container's cgroup.
     pub cgroupns_host: bool,
+    /// `--ipc`: `Private` by default.
+    pub ipc: IpcMode,
+    /// `--uts host`: share the agent's UTS namespace instead of unsharing one.
+    pub uts_host: bool,
     /// Timer slack (`timerslack_ns`, in nanoseconds) applied to the container's
     /// init process so high-frequency background pollers coalesce cleanly (#989).
     pub timer_slack_ns: Option<u64>,
@@ -138,6 +153,14 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 *(if *kind == "masked" { &mut o.masked } else { &mut o.readonly }) = Some(paths);
             }
             ["cgroupns", "host"] => o.cgroupns_host = true,
+            ["ipc", "private"] => o.ipc = IpcMode::Private,
+            ["ipc", "shareable"] => o.ipc = IpcMode::Shareable,
+            ["ipc", "host"] => o.ipc = IpcMode::Host,
+            ["ipc", "none"] => o.ipc = IpcMode::None,
+            ["ipc", "container", id] if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {
+                o.ipc = IpcMode::Container((*id).to_owned());
+            }
+            ["uts", "host"] => o.uts_host = true,
             ["timerslack", ns] => {
                 let ns: u64 = ns.parse().map_err(|_| bad(line))?;
                 if ns == 0 || ns > 1_000_000_000 {
@@ -488,11 +511,16 @@ mod tests {
         assert_eq!(o.readonly, Some(vec![c"/proc/sys".to_owned(), c"/data".to_owned()]));
         assert!(o.cgroupns_host);
         assert_eq!(o.timer_slack_ns, None);
-        let buf = list(&["timerslack\t10000000", "apparmor\tkiri-default"]);
+        let buf = list(&["timerslack\t10000000", "apparmor\tkiri-default", "ipc\tshareable", "uts\thost"]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         let o = parse(l).unwrap();
         assert_eq!(o.timer_slack_ns, Some(10_000_000));
         assert_eq!(o.apparmor.as_deref(), Some("kiri-default"));
+        assert_eq!(o.ipc, IpcMode::Shareable);
+        assert!(o.uts_host);
+        let buf = list(&["ipc\tcontainer\t0123456789ab"]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        assert_eq!(parse(l).unwrap().ipc, IpcMode::Container("0123456789ab".into()));
         let buf = list(&["group\tvideo"]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         assert_eq!(parse(l).unwrap().apparmor, None);
@@ -513,6 +541,14 @@ mod tests {
             "cgroupns",
             "cgroupns\tprivate",
             "cgroupns\tbogus",
+            "ipc",
+            "ipc\tbogus",
+            "ipc\tcontainer",
+            "ipc\tcontainer\t",
+            "ipc\tcontainer\t../bad",
+            "uts",
+            "uts\tprivate",
+            "uts\tbogus",
             "timerslack",
             "timerslack\t0",
             "timerslack\t1000000001",

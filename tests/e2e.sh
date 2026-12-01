@@ -489,6 +489,20 @@ $D create --name cgns-p --cgroupns private alpine true >/dev/null
 $D create --name cgns-h --cgroupns host alpine true >/dev/null
 t cgroupns-mode-inspect "private private host" bash -c "$D inspect -f '{{.HostConfig.CgroupnsMode}}' cgns-d cgns-p cgns-h | paste -sd' ' -"
 $D rm -f cgns-d cgns-p cgns-h >/dev/null 2>&1
+# `--ipc` and `--uts`: default IpcMode is "private" and UTSMode is "", while
+# explicit modes ("private", "shareable", "host", "none", "container:<id>",
+# and `--uts host`) are kept in inspect and applied to the container (#1066).
+$D rm -f ipc-d ipc-p ipc-s ipc-h ipc-n ipc-j uts-h >/dev/null 2>&1
+$D create --name ipc-d alpine true >/dev/null
+$D create --name ipc-p --ipc private alpine true >/dev/null
+$D run -d --name ipc-s --ipc shareable alpine sleep 60 >/dev/null
+$D create --name ipc-h --ipc host alpine true >/dev/null
+$D create --name ipc-n --ipc none alpine true >/dev/null
+$D create --name ipc-j --ipc container:ipc-s alpine true >/dev/null
+$D create --name uts-h --uts host alpine true >/dev/null
+t ipc-mode-inspect "private: private: shareable: host: none: container:$($D inspect -f '{{.Id}}' ipc-s): private:host" bash -c "$D inspect -f '{{.HostConfig.IpcMode}}:{{.HostConfig.UTSMode}}' ipc-d ipc-p ipc-s ipc-h ipc-n ipc-j uts-h | paste -sd' ' -"
+t ipc-mode-shareable "shared no-shm" bash -c "$D exec ipc-s sh -c 'echo shared > /dev/shm/kiri-ipc' && got=\$($D run --rm --ipc container:ipc-s alpine cat /dev/shm/kiri-ipc) && noshm=\$($D run --rm --ipc none alpine sh -c 'test -e /dev/shm && echo has-shm || echo no-shm') && echo \"\$got \$noshm\""
+$D rm -f ipc-d ipc-p ipc-s ipc-h ipc-n ipc-j uts-h >/dev/null 2>&1
 t cgroupns-mode-invalid "invalid cgroup namespace mode: bogus" curl -s --unix-socket "$SOCK" -H 'Content-Type: application/json' -d '{"Image":"alpine","Cmd":["true"],"HostConfig":{"CgroupnsMode":"bogus"}}' http://d/v1.47/containers/create
 t cgroupns-private-default "0::/" $D run --rm alpine cat /proc/1/cgroup
 t cgroupns-host-view "host-ok" bash -c "a=\$($D run --rm --cgroupns host alpine sh -c 'printf \"%s %s\" \"\$(readlink /proc/1/ns/cgroup)\" \"\$(cat /proc/1/cgroup)\"'); b=\$($D run --rm --cgroupns host alpine readlink /proc/1/ns/cgroup); p=\$($D run --rm --cgroupns private alpine readlink /proc/1/ns/cgroup); ns=\${a%% *}; cg=\${a#* }; [ -n \"\$ns\" ] && [ \"\$ns\" = \"\$b\" ] && [ \"\$ns\" != \"\$p\" ] && [ \"\$cg\" != '0::/' ] && case \"\$cg\" in 0::/*) echo host-ok ;; *) echo \"bad:\$a\" ;; esac || echo \"ns=\$a b=\$b p=\$p\""
