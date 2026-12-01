@@ -43,6 +43,11 @@ const PINNED_CONFIGS: [&str; 2] = [
 /// The node container; the window reads the cluster through it.
 pub(crate) const NAME: &str = "kiri-k8s";
 const VOLUME: &str = "kiri-k8s";
+/// Removes `kiri-k8s` along with the three anonymous volumes `rancher/k3s`
+/// declares (`/var/lib/cni`, `/var/lib/kubelet`, `/var/log`), while leaving the
+/// named `kiri-k8s` state volume intact (#1103).
+const DELETE_NODE_PATH: &str = "/containers/kiri-k8s?force=1&v=1";
+const DELETE_VOLUME_PATH: &str = "/volumes/kiri-k8s?force=1";
 /// The API server's port in the node, and the port it is published on by default.
 const API_PORT: u16 = 6443;
 /// How many ports after the asked-for one a start tries before giving up.
@@ -517,7 +522,7 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
         let image = format!("{}:{}", IMAGE.0, cfg.version_tag());
         if image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str()) {
             say(&format!("recreating the node from the verified {DEFAULT_IMAGE} image…"));
-            ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+            ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
         } else if info["State"]["Running"] != true {
             // Settings changed while it was stopped (a node from before the label: its port).
             let stale = match info["Config"]["Labels"][CONFIG_LABEL].as_str() {
@@ -526,11 +531,11 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
             };
             if stale {
                 say("applying the changed settings (the cluster's state is kept)…");
-                ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+                ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
             } else if let Some(held) = bound_port(&info).filter(|&p| !port_free(p, cfg.lan)) {
                 let port = pick_port(want, cfg.lan)?;
                 say(&format!("port {held} is in use now; moving the API server to {port}…"));
-                ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+                ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
                 moved_to = Some(port);
             }
         }
@@ -566,7 +571,7 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
         if image == DEFAULT_IMAGE {
             let created = client::get(&format!("/containers/{NAME}/json"))?;
             if !is_pinned_config(created["Image"].as_str()) {
-                let _ = client::request("DELETE", &format!("/containers/{NAME}?force=1"), None);
+                let _ = client::request("DELETE", DELETE_NODE_PATH, None);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("refusing to start privileged {NAME}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
@@ -663,16 +668,23 @@ fn stop(say: &dyn Fn(&str)) -> io::Result<()> {
     Ok(())
 }
 
-/// `kiri k8s delete`: the node, its volume, the kubeconfig and the context.
-fn delete_cluster(say: &dyn Fn(&str)) -> io::Result<()> {
-    let _ = client::request("DELETE", &format!("/containers/{NAME}?force=1"), None)?;
+fn delete_engine_state_with(
+    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    let _ = request("DELETE", DELETE_NODE_PATH)?;
     // An explicit delete: forced, so a damaged container list (which makes
     // the engine refuse removals it can't vouch for) doesn't keep it; any
     // other refusal is said, not reported as deleted.
-    let r = client::request("DELETE", &format!("/volumes/{VOLUME}?force=1"), None)?;
+    let r = request("DELETE", DELETE_VOLUME_PATH)?;
     if !r.ok() && r.status != 404 {
         return Err(io::Error::other(format!("Kubernetes' state (volume {VOLUME}) was not deleted: {}", r.error())));
     }
+    Ok(())
+}
+
+/// `kiri k8s delete`: the node, its volume, the kubeconfig and the context.
+fn delete_cluster(say: &dyn Fn(&str)) -> io::Result<()> {
+    delete_engine_state_with(|method, path| client::request(method, path, None))?;
     let _ = std::fs::remove_file(state_dir()?.join("kubeconfig"));
     if let Err(e) = forget() {
         say(&format!("could not remove kubectl context `{}` ({e})", context()));
@@ -745,7 +757,7 @@ fn set(
         return Ok(());
     }
     say("recreating the node with them (the cluster's state is kept)…");
-    ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
     start(say)
 }
 
@@ -1090,5 +1102,25 @@ mod tests {
             assert!(super::is_pinned_config(Some(d)), "{d}");
         }
         assert!(!super::is_pinned_config(Some("sha256:bad")));
+    }
+
+    #[test]
+    fn delete_cluster_removes_node_with_anonymous_volumes_then_named_volume() {
+        assert_eq!(super::DELETE_NODE_PATH, format!("/containers/{}?force=1&v=1", super::NAME));
+        assert_eq!(super::DELETE_VOLUME_PATH, format!("/volumes/{}?force=1", super::VOLUME));
+
+        let mut calls = Vec::new();
+        super::delete_engine_state_with(|method, path| {
+            calls.push((method.to_owned(), path.to_owned()));
+            Ok(crate::client::Response { status: 204, body: Vec::new() })
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("DELETE".into(), "/containers/kiri-k8s?force=1&v=1".into()),
+                ("DELETE".into(), "/volumes/kiri-k8s?force=1".into()),
+            ]
+        );
     }
 }

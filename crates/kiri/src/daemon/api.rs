@@ -4052,11 +4052,15 @@ fn ipam_config(want4: &str, want6: &str) -> Value {
 fn container_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
     let id = engine.resolve(key)?;
     let health = engine.health(&id);
+    let exec_ids = engine.exec_ids(&id);
     let anon_vols: Vec<String> = engine.volume_list().into_iter().filter(|v| v.anonymous).map(|v| v.name).collect();
     engine.with(&id, |c| {
         let net = engine.lock_net();
         let networks = net.all();
         let mut v = inspect(c, networks, &anon_vols);
+        if !exec_ids.is_empty() {
+            v["ExecIDs"] = json!(exec_ids);
+        }
         v["NetworkSettings"]["Networks"] = endpoints(c, networks);
         // The old top-level fields describe the default bridge only.
         if c.spec.network_mode == "bridge" {
@@ -4273,6 +4277,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
         "NetworkSettings": network_settings(c, nets),
         "Mounts": c.spec.mount_info,
     });
+    v["ExecIDs"] = Value::Null;
     v["AppArmorProfile"] = json!(super::apparmor::inspect_profile(
         &c.spec.security_opt,
         c.spec.privileged,
@@ -9054,6 +9059,118 @@ mod network_option_tests {
             Err(Error::BadRequest(m)) => assert!(m.starts_with("Memory limit should be smaller than already set memoryswap limit"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn api_inspect_reports_exec_ids_drops_execs_on_stop_and_cleans_k8s_anon_volumes() {
+        use std::io::{Read, Write};
+        let root = std::env::temp_dir().join(format!("kiri-exec-k8s-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({
+            "created": "2026-11-20T00:00:00Z",
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {
+                "Cmd": ["server"],
+                "Volumes": {
+                    "/var/lib/cni": {},
+                    "/var/lib/kubelet": {},
+                    "/var/lib/rancher/k3s": {},
+                    "/var/log": {}
+                }
+            }
+        });
+        let mut w = engine.store.ingest().unwrap();
+        w.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("rancher/k3s:v1.37.1-k3s1".into(), &digest, &cfg, Vec::new())).unwrap();
+
+        let call = |method: &str, path: &str, body: Option<Value>| -> (u16, Value) {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            let payload = body.map(|b| b.to_string()).unwrap_or_default();
+            client
+                .write_all(
+                    format!(
+                        "{method} {path} HTTP/1.1\r\nHost: d\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            served.join().unwrap().unwrap();
+            let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+            let val = serde_json::from_str(rest).unwrap_or(Value::Null);
+            (status, val)
+        };
+
+        // 1) #1103: creating `kiri-k8s` with `kiri-k8s:/var/lib/rancher/k3s` creates 3 anonymous volumes;
+        //    `DELETE_NODE_PATH` (`?force=1&v=1`) deletes the 3 anonymous volumes while keeping `kiri-k8s`.
+        engine.volume_ensure("kiri-k8s", json!({"dev.kiri.k8s": "1"}), false).unwrap();
+        let (st, created) = call(
+            "POST",
+            "/v1.47/containers/create?name=kiri-k8s",
+            Some(json!({
+                "Image": "rancher/k3s:v1.37.1-k3s1",
+                "Cmd": ["server"],
+                "HostConfig": {"Binds": ["kiri-k8s:/var/lib/rancher/k3s"]},
+            })),
+        );
+        assert_eq!(st, 201, "{created}");
+        assert_eq!(engine.volume_list().len(), 4, "1 named + 3 anonymous volumes");
+        assert_eq!(engine.volume_list().iter().filter(|v| v.anonymous).count(), 3);
+
+        // 2) #1104: `ExecIDs` is null with no execs, lists created exec while running, and returns 404 after stop + restart.
+        let cid = created["Id"].as_str().unwrap().to_owned();
+        engine.set_status(&cid, Status::Running);
+        let (st, info0) = call("GET", "/v1.47/containers/kiri-k8s/json", None);
+        assert_eq!(st, 200);
+        assert!(info0.get("ExecIDs").is_some() && info0["ExecIDs"].is_null(), "{info0}");
+
+        let (st, ex) = call(
+            "POST",
+            "/v1.47/containers/kiri-k8s/exec",
+            Some(json!({"Cmd": ["true"], "AttachStdout": true})),
+        );
+        assert_eq!(st, 201, "{ex}");
+        let exec_id = ex["Id"].as_str().unwrap().to_owned();
+        let (_, info1) = call("GET", "/v1.47/containers/kiri-k8s/json", None);
+        assert_eq!(info1["ExecIDs"], json!([exec_id]));
+
+        engine.exit_for_test(&cid, 0);
+        let (_, info2) = call("GET", "/v1.47/containers/kiri-k8s/json", None);
+        assert!(info2["ExecIDs"].is_null(), "{info2}");
+        let (st_start_stopped, body_stopped) = call("POST", &format!("/v1.47/exec/{exec_id}/start"), Some(json!({"Detach": false})));
+        assert_eq!(st_start_stopped, 404, "{body_stopped}");
+        assert_eq!(body_stopped["message"], format!("No such exec instance: {exec_id}"));
+
+        engine.set_status(&cid, Status::Running);
+        let (st_start_restarted, body_restarted) = call("POST", &format!("/v1.47/exec/{exec_id}/start"), Some(json!({"Detach": false})));
+        assert_eq!(st_start_restarted, 404, "{body_restarted}");
+        let (st_inspect, body_inspect) = call("GET", &format!("/v1.47/exec/{exec_id}/json"), None);
+        assert_eq!(st_inspect, 404, "{body_inspect}");
+        assert_eq!(body_inspect["message"], format!("No such exec instance: {exec_id}"));
+        engine.exit_for_test(&cid, 0);
+
+        // Remove `kiri-k8s` using `k8s::DELETE_NODE_PATH`: 3 anonymous volumes go, named `kiri-k8s` stays.
+        let (st_del, _) = call("DELETE", &format!("/v1.47{}", crate::k8s::DELETE_NODE_PATH), None);
+        assert_eq!(st_del, 204);
+        let remaining: Vec<String> = engine.volume_list().into_iter().map(|v| v.name).collect();
+        assert_eq!(remaining, vec!["kiri-k8s".to_owned()]);
+        let (st_vol, _) = call("DELETE", "/v1.47/volumes/kiri-k8s?force=1", None);
+        assert_eq!(st_vol, 204);
+        assert!(engine.volume_list().is_empty());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

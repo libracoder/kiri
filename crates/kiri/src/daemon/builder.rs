@@ -857,7 +857,13 @@ fn copy_in(engine: &Engine, id: &str, path: &str, archive: &mut dyn Read) -> Res
 /// exit code and output.
 fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn Read) -> Result<(i32, String), Error> {
     let exec = engine.exec_create(id, internal_exec(argv, true, Vec::new()))?;
-    let (_, rx) = engine.exec_start(&exec)?;
+    let (_, rx) = match engine.exec_start(&exec) {
+        Ok(v) => v,
+        Err(e) => {
+            engine.forget_exec(&exec);
+            return Err(e);
+        }
+    };
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match input.read(&mut buf) {
@@ -1340,7 +1346,13 @@ pub fn cancel(req: &Request, engine: &Engine) -> Result<Value, Error> {
 #[allow(clippy::too_many_arguments)]
 fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<String>, env: Vec<String>, out: &mut Out<'_>, probe: &UnixStream) -> Result<Vec<kiri_image::Image>, String> {
     let exec = engine.exec_create(id, internal_exec(&argv, false, env)).map_err(|e| format!("{e:?}"))?;
-    let (_, rx) = engine.exec_start(&exec).map_err(|e| format!("{e:?}"))?;
+    let (_, rx) = match engine.exec_start(&exec) {
+        Ok(v) => v,
+        Err(e) => {
+            engine.forget_exec(&exec);
+            return Err(format!("{e:?}"));
+        }
+    };
     let mut cancelled = false;
     let mut tail: Vec<String> = Vec::new();
     let loaded = std::thread::scope(|s| {

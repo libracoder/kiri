@@ -1238,6 +1238,15 @@ impl Exec {
     }
 }
 
+/// Drops unstarted exec instances registered on `container_id`, as Docker's
+/// `Cleanup` unregisters `c.ExecCommands` when a container stops so an exec
+/// created before `docker stop` cannot run on a later `docker start` (#1104),
+/// while keeping finished execs (`exit_code.is_some()`) inspectable until the
+/// container is removed (#551).
+fn drop_unstarted_execs(execs: &mut HashMap<String, Exec>, container_id: &str) {
+    execs.retain(|_, e| !(e.container_id == container_id && !e.running && e.exit_code.is_none()));
+}
+
 /// What `docker logs` reads: the stored part, then (with `follow`) what comes after it.
 pub struct Logs {
     pub tty: bool,
@@ -2719,13 +2728,19 @@ impl Engine {
             internal: true,
         };
         let id = self.exec_create(key, config)?;
-        let (_, rx) = self.exec_start(&id)?;
+        let (_, rx) = match self.exec_start(&id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.forget_exec(&id);
+                return Err(e);
+            }
+        };
         let mut out = Vec::new();
         for (_, data) in rx {
             out.extend_from_slice(&data);
         }
         let code = self.with_exec(&id, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
-        self.lock().execs.remove(&id);
+        self.forget_exec(&id);
         Ok((code, String::from_utf8_lossy(&out).into_owned()))
     }
 
@@ -3769,7 +3784,10 @@ impl Engine {
                             removed_log = Some(c.log);
                             removed_layers = c.layers;
                         }
+                        st.execs.retain(|_, e| e.container_id != id);
                         note_removed(&mut st, id, code);
+                    } else if actor.is_some() {
+                        drop_unstarted_execs(&mut st.execs, id);
                     }
                     drop(st);
                     break (restart_in, persist, exited_name, actor, start_owed, remove, anon, removed_log, removed_layers, touched_volumes);
@@ -3897,6 +3915,7 @@ impl Engine {
                 st.vm_booted_at = None;
                 let delay = restart_backoff(st.vm_crashes.saturating_sub(1));
                 st.vm_recovery_at = st.containers.values().any(recover_after_vm_loss).then(|| std::time::Instant::now() + delay);
+                st.execs.retain(|_, e| e.running || e.exit_code.is_some());
                 for e in st.execs.values_mut() {
                     e.end_with_vm();
                 }
@@ -4586,6 +4605,7 @@ impl Engine {
             let exits = c.exits;
             c.start_owed = true;
             let out = (id.clone(), c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), (gate, exits));
+            drop_unstarted_execs(&mut st.execs, &id);
             // A volume is filled from the image by the first start that
             // finds it empty, while that start is under way. Collected
             // here, under the lock that shut the gate just above, and only
@@ -5333,7 +5353,10 @@ impl Engine {
         // "removed") before it reports the error; without it, it hung.
         let removed = if spec.auto_remove { st.containers.remove(id) } else { None };
         if removed.is_some() {
+            st.execs.retain(|_, e| e.container_id != id);
             note_removed(&mut st, id, code);
+        } else {
+            drop_unstarted_execs(&mut st.execs, id);
         }
         drop(st);
         self.changed.notify_all();
@@ -7099,15 +7122,22 @@ impl Engine {
                 let e = st.execs.get(exec_id).ok_or_else(|| Error::NotFound(format!("No such exec instance: {exec_id}")))?;
                 (e.running || e.exit_code.is_some(), e.container_id.clone())
             };
-            if already_ran {
-                return Err(Error::Conflict("exec has already run".into()));
-            }
             match st.containers.get(&container_id) {
-                None => return Err(Error::Conflict(format!("container {} is not running", &container_id[..12]))),
-                Some(c) if c.status != Status::Running => return Err(Error::Conflict(format!("container {} is not running", &container_id[..12]))),
+                None => {
+                    st.execs.remove(exec_id);
+                    return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
+                }
+                Some(c) if c.status != Status::Running => {
+                    if !already_ran {
+                        st.execs.remove(exec_id);
+                        return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
+                    }
+                    return Err(Error::Conflict(format!("container {} is not running", &container_id[..12])));
+                }
                 Some(c) if c.paused && !is_builder(c) => {
                     return Err(Error::Conflict(format!("Container {} is paused, unpause the container before exec", &container_id[..12])));
                 }
+                _ if already_ran => return Err(Error::Conflict("exec has already run".into())),
                 _ => {}
             }
             let e = st.execs.get_mut(exec_id).expect("checked above");
@@ -7149,26 +7179,43 @@ impl Engine {
         flags |= exec_security.0;
         let console = config.console_size;
         self.wait_for_start(&container_id);
-        let conflict = {
+        enum PostWait {
+            Ok,
+            Stopped,
+            Paused(String),
+        }
+        let post_wait = {
             let st = self.lock();
             match st.containers.get(&container_id) {
-                None => Some(format!("container {} is not running", &container_id[..12])),
-                Some(c) if c.status != Status::Running => Some(format!("container {} is not running", &container_id[..12])),
-                Some(c) if c.paused && !is_builder(c) => Some(format!("Container {} is paused, unpause the container before exec", &container_id[..12])),
-                _ => None,
+                None => PostWait::Stopped,
+                Some(c) if c.status != Status::Running => PostWait::Stopped,
+                Some(c) if c.paused && !is_builder(c) => {
+                    PostWait::Paused(format!("Container {} is paused, unpause the container before exec", &container_id[..12]))
+                }
+                _ => PostWait::Ok,
             }
         };
-        if let Some(msg) = conflict {
-            let mut st = self.lock();
-            if let Some(x) = st.execs.get_mut(exec_id) {
-                x.running = false;
-                x.attached.clear();
+        match post_wait {
+            PostWait::Ok => {}
+            PostWait::Stopped => {
+                self.lock().execs.remove(exec_id);
+                self.changed.notify_all();
+                return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
             }
-            drop(st);
-            self.changed.notify_all();
-            return Err(Error::Conflict(msg));
+            PostWait::Paused(msg) => {
+                let mut st = self.lock();
+                if let Some(x) = st.execs.get_mut(exec_id) {
+                    x.running = false;
+                    x.attached.clear();
+                }
+                drop(st);
+                self.changed.notify_all();
+                return Err(Error::Conflict(msg));
+            }
         }
-        let started = self.vm()?.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2);
+        let started = self.vm().and_then(|vm| {
+            vm.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2)
+        });
         if let Ok(pid) = started {
             if let Some(x) = self.lock().execs.get_mut(exec_id).filter(|x| x.exit_code.is_none()) {
                 x.pid = pid;
@@ -7185,8 +7232,10 @@ impl Engine {
             self.changed.notify_all();
             return Err(Error::Io(e));
         }
-        if let (true, Some((rows, cols))) = (config.tty, console) {
-            let _ = self.vm()?.resize(exec_id, rows, cols);
+        if let (true, Some((rows, cols))) = (config.tty, console)
+            && let Ok(vm) = self.vm()
+        {
+            let _ = vm.resize(exec_id, rows, cols);
         }
         if !config.internal {
             self.emit_container(&format!("exec_start: {}", config.argv.join(" ")), &container_id, &[("execID", exec_id.to_owned())]);
@@ -7210,6 +7259,20 @@ impl Engine {
     /// while it builds, for one): the managed builder isn't idle while any are.
     pub fn running_execs(&self, container_id: &str) -> usize {
         self.lock().execs.values().filter(|e| e.container_id == container_id && e.running).count()
+    }
+
+    /// Non-exited user exec instances on `container_id`, for `ExecIDs` in
+    /// `GET /containers/{id}/json` (#1104).
+    pub fn exec_ids(&self, container_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .lock()
+            .execs
+            .values()
+            .filter(|e| e.container_id == container_id && !e.config.internal && e.exit_code.is_none())
+            .map(|e| e.id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Drops a finished exec's record: Kiri's own, which nobody inspects.
@@ -9395,6 +9458,10 @@ impl Engine {
     pub(super) fn set_status(&self, id: &str, status: Status) {
         self.lock().containers.get_mut(id).unwrap().status = status;
     }
+
+    pub(super) fn exit_for_test(&self, id: &str, code: i32) {
+        self.on_event(Event::Exited { id, code, oom: false });
+    }
 }
 
 #[cfg(test)]
@@ -10106,7 +10173,7 @@ mod start_wait_tests {
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)), "its stream ended with the VM");
         assert_eq!(state(&lost), (false, Some(255)));
         assert_eq!(state(&exited), (false, Some(3)), "a finished exec keeps its own code");
-        assert_eq!(state(&never), (false, None));
+        assert!(matches!(engine.with_exec(&never, |_| ()), Err(Error::NotFound(_))), "an unstarted exec goes away when its container stops");
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -11859,6 +11926,71 @@ mod exit_forwards_tests {
         }
         assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), attempts_before, "paused exec_start must not touch VM");
         assert!(engine.with_exec(&exec_id, |e| !e.running && e.exit_code.is_none()).unwrap());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Regression test for #1104: unstarted exec instances are listed in
+    /// `exec_ids` while the container runs and are dropped when the container
+    /// stops so they cannot run after a subsequent start, finished execs stay
+    /// inspectable until container removal (#551), and `exec_capture` removes
+    /// its internal record when `exec_start` fails.
+    #[test]
+    fn unstarted_execs_drop_on_stop_exec_ids_tracks_active_and_exec_capture_cleans_up() {
+        let (engine, id, dir) = engine_running("exec-drop-on-stop");
+        let user_cfg = |cmd: &str| ExecConfig {
+            console_size: None,
+            argv: vec![cmd.into()],
+            env: Vec::new(),
+            cwd: "/".into(),
+            user: String::new(),
+            tty: false,
+            stdin: false,
+            privileged: false,
+            internal: false,
+        };
+        let internal_cfg = |cmd: &str| ExecConfig { internal: true, ..user_cfg(cmd) };
+
+        assert!(engine.exec_ids(&id).is_empty());
+        let unstarted = engine.exec_create(&id, user_cfg("echo")).unwrap();
+        let internal_unstarted = engine.exec_create(&id, internal_cfg("kubectl")).unwrap();
+        assert_eq!(engine.exec_ids(&id), vec![unstarted.clone()], "internal execs stay out of ExecIDs");
+
+        let finished = engine.exec_create(&id, user_cfg("/nonexistent")).unwrap();
+        engine.lock().execs.get_mut(&finished).unwrap().running = true;
+        let mut expected_active = vec![unstarted.clone(), finished.clone()];
+        expected_active.sort();
+        assert_eq!(engine.exec_ids(&id), expected_active);
+
+        engine.on_event(Event::Exited { id: &finished, code: 127, oom: false });
+        assert_eq!(engine.exec_ids(&id), vec![unstarted.clone()], "exited exec leaves ExecIDs");
+        assert_eq!(engine.with_exec(&finished, |e| (e.running, e.exit_code)).unwrap(), (false, Some(127)));
+
+        // `exec_capture` whose `exec_start` fails (engine stopped, no VM) must not leak an internal record.
+        engine.stopped.store(true, Ordering::SeqCst);
+        assert!(engine.exec_capture(&id, &["true"]).is_err());
+        assert_eq!(engine.lock().execs.len(), 3, "failed exec_capture must remove its own exec record");
+
+        // Stopping the container drops unstarted execs so neither inspect nor a later start sees them.
+        engine.on_event(Event::Exited { id: &id, code: 0, oom: false });
+        assert!(engine.exec_ids(&id).is_empty());
+        assert!(matches!(engine.exec_start(&unstarted), Err(Error::NotFound(m)) if m == format!("No such exec instance: {unstarted}")));
+        assert!(matches!(engine.with_exec(&unstarted, |_| ()), Err(Error::NotFound(m)) if m == format!("No such exec instance: {unstarted}")));
+        assert!(matches!(engine.with_exec(&internal_unstarted, |_| ()), Err(Error::NotFound(_))));
+        assert_eq!(engine.with_exec(&finished, |e| (e.running, e.exit_code)).unwrap(), (false, Some(127)));
+        assert!(matches!(engine.exec_start(&finished), Err(Error::Conflict(m)) if m.contains("is not running")));
+
+        // Starting the container again still refuses the dropped pre-stop exec with 404.
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        assert!(matches!(engine.exec_start(&unstarted), Err(Error::NotFound(m)) if m == format!("No such exec instance: {unstarted}")));
+        assert!(matches!(engine.with_exec(&unstarted, |_| ()), Err(Error::NotFound(m)) if m == format!("No such exec instance: {unstarted}")));
+        assert!(matches!(engine.exec_start(&finished), Err(Error::Conflict(m)) if m == "exec has already run"));
+
+        // Removing the container cleans up finished exec records too.
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
+        engine.remove(&id, false, false).unwrap();
+        assert!(matches!(engine.with_exec(&finished, |_| ()), Err(Error::NotFound(_))));
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

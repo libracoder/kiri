@@ -577,6 +577,33 @@ t ps-limit-latest "latest=ps-new recent=ps-new ps-old." bash -c "$D run --name p
   echo \"latest=\$latest recent=\$(printf '%s' \"\$recent\" | tr '\\n' ' ').\";
   $D rm -f ps-old ps-new >/dev/null 2>&1"
 code exec-stopped 1 $D exec web true
+# An exec created before `docker stop` is listed in ExecIDs while the container
+# runs and dropped when the container stops, never running after `docker start` (#1104).
+t exec-dropped-on-stop "listed=yes stopped=404 restarted=404 inspect=404" bash -c "
+  $D rm -f exdrop >/dev/null 2>&1 || true
+  $D run -d --name exdrop alpine sleep 300 >/dev/null
+  sq=$(printf %q "$SOCK")
+  id=\$(curl -sf --unix-socket \"\$sq\" -H 'Content-Type: application/json' \
+    -d '{\"Cmd\":[\"sh\",\"-c\",\"echo ran-after-restart\"],\"AttachStdout\":true}' \
+    'http://d/v1.47/containers/exdrop/exec' | sed -n 's/.*\"Id\":\"\([^\"]*\)\".*/\1/p')
+  listed=no
+  if [ -n \"\$id\" ] && curl -sf --unix-socket \"\$sq\" 'http://d/v1.47/containers/exdrop/json' | grep -qF \"\\\"ExecIDs\\\":[\\\"\$id\\\"]\"; then
+    listed=yes
+  fi
+  $D stop -t 0 exdrop >/dev/null
+  s1=\$(curl -s -w '\n%{http_code}' --unix-socket \"\$sq\" -H 'Content-Type: application/json' -d '{\"Detach\":false,\"Tty\":false}' \"http://d/v1.47/exec/\$id/start\")
+  stopped=bad
+  case \"\$s1\" in *'No such exec instance'*404) stopped=404 ;; esac
+  $D start exdrop >/dev/null
+  s2=\$(curl -s -w '\n%{http_code}' --unix-socket \"\$sq\" -H 'Content-Type: application/json' -d '{\"Detach\":false,\"Tty\":false}' \"http://d/v1.47/exec/\$id/start\")
+  restarted=bad
+  case \"\$s2\" in *ran-after-restart*) restarted=ran ;; *'No such exec instance'*404) restarted=404 ;; esac
+  s3=\$(curl -s -w '\n%{http_code}' --unix-socket \"\$sq\" \"http://d/v1.47/exec/\$id/json\")
+  inspect=bad
+  case \"\$s3\" in *'No such exec instance'*404) inspect=404 ;; esac
+  $D rm -f exdrop >/dev/null 2>&1
+  echo \"listed=\$listed stopped=\$stopped restarted=\$restarted inspect=\$inspect\"
+"
 t start "web" $D start web
 t restarted-running "true" $D inspect -f '{{.State.Running}}' web
 t restart "web" $D restart web
@@ -2869,7 +2896,7 @@ code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(s
 
 section "Linux machines"
 # The `kiri` CLI is $KIRI, found at the top ($KQ: as one shell word).
-MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-loop-partitions machine-bad-name"
+MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-loop-partitions loop-partscan-keeps-perms machine-bad-name"
 # The binary as one shell word, for commands passed to bash -c (app paths have spaces).
 KQ=$(printf %q "$KIRI")
 if [ -x "$KIRI" ]; then
@@ -2932,6 +2959,45 @@ t machine-loop-partitions "parts=ok other=isolated detach=gone" bash -c "
   $KQ machine rm e2e-loop >/dev/null 2>&1
   $D rm -f e2e-priv-noloop >/dev/null 2>&1
   echo \"parts=\$parts other=\$other detach=\$detach\"
+"
+# Later unrelated loop uevents keep the owner, mode and inode that udev or
+# chown/chmod gave an existing /dev/loopNpM partition node (#1102).
+t loop-partscan-keeps-perms "kept=660:0:6 same-inode=yes" bash -c "
+  $KQ machine rm e2e-loop-perms >/dev/null 2>&1 || true
+  curl -sf --unix-socket $(printf %q "$SOCK") -H 'Content-Type: application/json' \
+    -d '{\"Image\":\"alpine\",\"Cmd\":[\"sleep\",\"300\"],\"Labels\":{\"dev.kiri.machine\":\"e2e-loop-perms\"},\"HostConfig\":{\"Privileged\":true}}' \
+    'http://d/v1.47/containers/create?name=machine-e2e-loop-perms' >/dev/null
+  curl -sf --unix-socket $(printf %q "$SOCK") -X POST 'http://d/v1.47/containers/machine-e2e-loop-perms/start' >/dev/null
+  l=\$($D exec machine-e2e-loop-perms sh -c '
+    set -e
+    apk add -q --no-cache util-linux sfdisk
+    truncate -s 16M /tmp/p.img
+    printf \"label: dos\n2048,8192,83\n10240,8192,83\n\" | sfdisk -q /tmp/p.img
+    losetup -f --show -P /tmp/p.img
+  ')
+  for _ in \$(seq 50); do
+    $D exec machine-e2e-loop-perms sh -c \"[ -b '\${l}p1' ]\" && break
+    sleep 0.1
+  done
+  out=\$($D exec machine-e2e-loop-perms sh -c \"
+    set -e
+    chown 0:6 '\${l}p1'
+    chmod 0660 '\${l}p1'
+    before=\\\$(stat -c '%a:%u:%g:%i' '\${l}p1')
+    truncate -s 8M /tmp/x.img
+    l2=\\\$(losetup -f --show /tmp/x.img)
+    sleep 0.4
+    losetup -d \\\"\\\$l2\\\"
+    sleep 0.4
+    after=\\\$(stat -c '%a:%u:%g:%i' '\${l}p1')
+    losetup -d '$l'
+    perms=\\\${after%:*}
+    same=no
+    [ \\\"\\\$before\\\" = \\\"\\\$after\\\" ] && same=yes
+    echo \\\"kept=\\\$perms same-inode=\\\$same\\\"
+  \")
+  $KQ machine rm e2e-loop-perms >/dev/null 2>&1
+  echo \"\$out\"
 "
 code machine-bad-name 1 "$KIRI" machine create 'bad_name!'
 else

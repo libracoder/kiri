@@ -280,20 +280,19 @@ pub fn sync_dev_dir(
             continue;
         };
         let rdev = libc::makedev(maj, min);
-        let (mode, uid, gid) = node_attrs_for(host_dev, name);
         if let Some(st) = fstat_at_nofollow(dev_dir, &name_c)? {
             if (st.st_mode & libc::S_IFMT) != libc::S_IFBLK {
                 // Never overwrite a non-block entry placed in /dev.
                 continue;
             }
-            if st.st_rdev == rdev
-                && (st.st_mode & 0o777) == mode
-                && st.st_uid == uid
-                && st.st_gid == gid
-            {
+            if st.st_rdev == rdev {
+                // Keep existing block nodes whose major:minor has not changed so
+                // owner and mode set by udev or chown/chmod inside the machine
+                // survive unrelated loop events (#1102).
                 continue;
             }
         }
+        let (mode, uid, gid) = node_attrs_for(host_dev, name);
 
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = CString::new(format!(".kiri-devsync-{name}.{seq}")).expect("no NUL");
@@ -647,6 +646,30 @@ mod tests {
         assert_eq!(m_p2.mode() & 0o777, 0o660);
         assert_eq!((m_p2.uid(), m_p2.gid()), (0, 6));
         assert_eq!(fs::read(dev.join("loop99")).unwrap(), b"keep");
+
+        // 1b. Modifying owner/mode on an existing partition node (e.g. udev or
+        // chown/chmod on macOS where host /dev/loop0 is 0600 root:root) keeps
+        // its owner, mode and inode across unrelated loop events (#1102).
+        unsafe { assert_eq!(libc::chown(host_loop0.as_ptr(), 0, 0), 0) };
+        unsafe { assert_eq!(libc::chmod(host_loop0.as_ptr(), 0o600), 0) };
+        let p1_c = sys::cstr(&dev.join("loop0p1")).unwrap();
+        unsafe {
+            assert_eq!(libc::chown(p1_c.as_ptr(), 1000, 6), 0);
+            assert_eq!(libc::chmod(p1_c.as_ptr(), 0o660), 0);
+        }
+        let p1_before = fs::symlink_metadata(dev.join("loop0p1")).unwrap();
+        fs::create_dir_all(sys_block.join("loop1")).unwrap();
+        fs::write(sys_block.join("loop1/dev"), "7:1\n").unwrap();
+        let (dev_fd, _) = open_verified_dev(&root, fake_host_st_dev, Some(recorded_st_dev)).unwrap();
+        sync_dev_dir(dev_fd.as_fd(), &read_sysfs_loops(&sys_block), &host_dev).unwrap();
+        drop(dev_fd);
+        let p1_after_unrelated = fs::symlink_metadata(dev.join("loop0p1")).unwrap();
+        assert_eq!(p1_after_unrelated.ino(), p1_before.ino(), "unchanged rdev must keep inode");
+        assert_eq!(p1_after_unrelated.mode() & 0o777, 0o660, "unchanged rdev must keep mode");
+        assert_eq!((p1_after_unrelated.uid(), p1_after_unrelated.gid()), (1000, 6), "unchanged rdev must keep uid:gid");
+        let m_loop1 = fs::symlink_metadata(dev.join("loop1")).unwrap();
+        assert_eq!((m_loop1.mode() & 0o777, m_loop1.uid(), m_loop1.gid()), (0o600, 0, 0));
+        fs::remove_dir_all(sys_block.join("loop1")).unwrap();
 
         // 2. Repartitioning updates loop0p2 major:minor (259:8 -> 259:1) and detaching loop0p1 removes it.
         fs::remove_dir_all(sys_block.join("loop0p1")).unwrap();

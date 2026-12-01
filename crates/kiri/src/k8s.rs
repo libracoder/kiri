@@ -29,6 +29,11 @@ pub(crate) const DEFAULT_VERSION: &str = IMAGE.1;
 /// The node container; the window reads the cluster through it.
 pub(crate) const NAME: &str = "kiri-k8s";
 const VOLUME: &str = "kiri-k8s";
+/// Removes `kiri-k8s` along with the three anonymous volumes `rancher/k3s`
+/// declares (`/var/lib/cni`, `/var/lib/kubelet`, `/var/log`), while leaving the
+/// named `kiri-k8s` state volume intact (#1103).
+pub(crate) const DELETE_NODE_PATH: &str = "/containers/kiri-k8s?force=1&v=1";
+const DELETE_VOLUME_PATH: &str = "/volumes/kiri-k8s?force=1";
 
 fn home() -> io::Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))
@@ -434,7 +439,7 @@ fn set(args: &[String]) -> io::Result<()> {
         return Ok(());
     }
     println!("recreating the node with them (the cluster's state is kept)…");
-    ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
     start(false)
 }
 
@@ -709,7 +714,7 @@ fn start(use_context: bool) -> io::Result<()> {
         let image = cfg.image();
         if image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str()) {
             println!("recreating the node from the verified {DEFAULT_IMAGE} image…");
-            ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+            ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
         } else {
             let made_label = info["Config"]["Labels"][CONFIG_LABEL].as_str();
             let want_made = made_with_for(&cfg, zfs);
@@ -722,13 +727,13 @@ fn start(use_context: bool) -> io::Result<()> {
                 };
                 if stale {
                     println!("applying the changed settings (the cluster's state is kept)…");
-                    ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+                    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
                 } else if info["State"]["Running"] != true
                     && let Some(held) = bound_port(&info).filter(|&p| !port_free(p, cfg.lan))
                 {
                     let port = pick_port(want, cfg.lan)?;
                     println!("port {held} is in use now; moving the API server to {port}…");
-                    ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+                    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
                     moved_to = Some(port);
                 }
             }
@@ -766,7 +771,7 @@ fn start(use_context: bool) -> io::Result<()> {
         if image == DEFAULT_IMAGE {
             let created = client::get(&format!("/containers/{NAME}/json"))?;
             if !is_pinned_config(created["Image"].as_str()) {
-                let _ = client::request("DELETE", &format!("/containers/{NAME}?force=1"), None);
+                let _ = client::request("DELETE", DELETE_NODE_PATH, None);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("refusing to start privileged {NAME}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
@@ -1158,16 +1163,23 @@ fn status(json: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn delete() -> io::Result<()> {
-    ensure_daemon()?;
-    let _ = client::request("DELETE", &format!("/containers/{NAME}?force=1"), None)?;
+pub(crate) fn delete_engine_state_with(
+    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    let _ = request("DELETE", DELETE_NODE_PATH)?;
     // An explicit delete: forced, so a damaged container list (which makes
     // the engine refuse removals it can't vouch for) doesn't keep it; any
     // other refusal is said, not reported as deleted.
-    let r = client::request("DELETE", &format!("/volumes/{VOLUME}?force=1"), None)?;
+    let r = request("DELETE", DELETE_VOLUME_PATH)?;
     if !r.ok() && r.status != 404 {
         return Err(io::Error::other(format!("Kubernetes' state (volume {VOLUME}) was not deleted: {}", r.error())));
     }
+    Ok(())
+}
+
+fn delete() -> io::Result<()> {
+    ensure_daemon()?;
+    delete_engine_state_with(|method, path| client::request(method, path, None))?;
     let _ = std::fs::remove_file(home()?.join(crate::flavor::STATE.get()).join("kubeconfig"));
     forget();
     println!("Kubernetes deleted, with its state");
@@ -1664,5 +1676,43 @@ mod tests {
         assert!(!super::is_pinned_config(None));
         assert!(!super::is_pinned_config(Some("")));
         assert!(!super::is_pinned_config(Some("sha256:0000000000000000000000000000000000000000000000000000000000000000")));
+    }
+
+    #[test]
+    fn delete_cluster_removes_node_with_anonymous_volumes_then_named_volume() {
+        assert_eq!(super::DELETE_NODE_PATH, format!("/containers/{}?force=1&v=1", super::NAME));
+        assert_eq!(super::DELETE_VOLUME_PATH, format!("/volumes/{}?force=1", super::VOLUME));
+
+        let mut calls = Vec::new();
+        super::delete_engine_state_with(|method, path| {
+            calls.push((method.to_owned(), path.to_owned()));
+            Ok(crate::client::Response { status: 204, body: Vec::new() })
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("DELETE".into(), "/containers/kiri-k8s?force=1&v=1".into()),
+                ("DELETE".into(), "/volumes/kiri-k8s?force=1".into()),
+            ]
+        );
+
+        // Missing volume (404) is accepted on idempotent delete.
+        super::delete_engine_state_with(|_, path| {
+            let status = if path.starts_with("/volumes/") { 404 } else { 204 };
+            Ok(crate::client::Response { status, body: Vec::new() })
+        })
+        .unwrap();
+
+        // Refused volume removal (409) surfaces an error instead of claiming state was deleted.
+        let err = super::delete_engine_state_with(|_, path| {
+            if path.starts_with("/volumes/") {
+                Ok(crate::client::Response { status: 409, body: br#"{"message":"volume is in use"}"#.to_vec() })
+            } else {
+                Ok(crate::client::Response { status: 204, body: Vec::new() })
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("volume is in use"), "{err}");
     }
 }
