@@ -1232,6 +1232,16 @@ only mac t bind-nonroot-ro "ro-ok userns-ok" bash -c "mkdir -p $BIND/ro && print
 # chmod and owner/group/other permission checks, while host edits remain
 # immediately visible across close-to-open page caching (#382, #415).
 only mac t bind-chown-chmod "chown-ok edit-ok" bash -c "mkdir -p $BIND/ch && printf 'v1\n' > $BIND/ch/c && out=\$($D run --rm -v $BIND/ch:/w alpine sh -euc 'adduser -D -u 10001 probe; adduser -D -u 10002 other; echo hi > /w/f; chown 10001:10001 /w/f; [ \"\$(stat -c %u:%g /w/f)\" = 10001:10001 ]; su probe -c \"chmod 600 /w/f\"; [ \"\$(su probe -c \"cat /w/f\")\" = hi ]; su other -c \"cat /w/f\" 2>/dev/null && exit 1 || true; echo sec > /w/g; chmod 640 /w/g; chown 10001 /w/g; [ \"\$(su other -c \"stat -c %u:%g /w/g\")\" = 10001:0 ]; su other -c \"cat /w/g\" 2>/dev/null && exit 1 || true; printf \"chown-ok \"') && cid=\$($D run -d -v $BIND/ch:/w alpine sleep 60) && [ \"\$($D exec \$cid cat /w/c)\" = v1 ] && printf 'v2\n' > $BIND/ch/c && sleep 0.3 && [ \"\$($D exec \$cid cat /w/c)\" = v2 ] && $D rm -f \$cid >/dev/null && rm -rf $BIND/ch && echo \"\${out}edit-ok\""
+# Reading a macOS bind-mounted directory brings every entry's attributes
+# (READDIRPLUS), not only the first batch's, so a stat right after the
+# readdir needs no LOOKUP. Each entry it brought is a new dentry; before, a
+# 2,000-entry listing made about 25 (#1045, guest/kernel/patches/0014). The
+# files are in a new folder that no container has bound, so no change event
+# from the Mac looks them up before the listing does.
+only mac t bind-readdirplus-every-batch "rdplus-ok" bash -c "r=\$(mktemp -d) && (cd \$r && seq -f f%04g 2000 | xargs touch) && out=\$($D run --rm -v \$r:/w python:3.13-alpine python -c 'import os
+nd = lambda: int(open(\"/proc/sys/fs/dentry-state\").read().split()[0])
+a = nd(); n = len(os.listdir(\"/w\")); d = nd() - a
+print(\"rdplus-ok\" if n == 2000 and d >= 1500 else \"%d listed, %d new dentries\" % (n, d))' 2>&1); rm -rf \"\$r\"; echo \"\$out\""
 # Docker Desktop's SSH agent mount path (/run/host-services/ssh-auth.sock) works
 # through -v and --mount for non-root container users too, while inspect shows
 # the path asked for (#420).
