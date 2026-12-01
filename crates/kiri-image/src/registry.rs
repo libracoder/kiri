@@ -1472,7 +1472,11 @@ impl Client {
         }
         // Each layer unpacked on the way is kept only with the config's
         // diff_id; one the config does not name is given up.
-        let diff_ids = cfg.rootfs.as_ref().and_then(|r| r.diff_ids.clone()).unwrap_or_default();
+        let diff_ids: Vec<String> = crate::diffid::parse_config_diff_ids(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let sinks = sinks.into_inner().unwrap_or_else(|e| e.into_inner());
         std::thread::scope(|s| {
             for (digest, sink) in sinks {
@@ -2211,12 +2215,6 @@ struct ImageConfig {
     config: Option<ContainerConfig>,
     os: Option<String>,
     architecture: Option<String>,
-    rootfs: Option<RootFs>,
-}
-
-#[derive(Deserialize, Default)]
-struct RootFs {
-    diff_ids: Option<Vec<String>>,
 }
 
 /// Where a pull also sends each layer's blob as it arrives: an engine that

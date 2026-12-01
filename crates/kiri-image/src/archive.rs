@@ -104,7 +104,7 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
         // A docker-archive has manifest.json; an OCI layout has index.json. A
         // hybrid has both, and docker's wins: that keeps existing loads intact.
         if let Some(manifest) = manifest {
-            load_docker(store, &files, &manifest)
+            load_docker(store, &files, &manifest, &mut pins)
         } else if let Some(index) = index {
             load_oci(store, &files, &index, oci_layout.as_deref(), platforms)
         } else {
@@ -157,18 +157,36 @@ fn parse_docker_ref(tag: &str) -> io::Result<String> {
     Ok(r.short())
 }
 
-fn load_docker(store: &Store, files: &HashMap<String, (String, u64)>, manifest: &[u8]) -> io::Result<Vec<Image>> {
+fn load_docker(store: &Store, files: &HashMap<String, (String, u64)>, manifest: &[u8], pins: &mut Vec<crate::store::Pin>) -> io::Result<Vec<Image>> {
     let entries: Vec<Value> = serde_json::from_slice(manifest).map_err(|e| invalid(format!("manifest.json: {e}")))?;
     let mut loaded = Vec::new();
     for m in &entries {
         let (config_digest, _) = lookup(files, m["Config"].as_str().unwrap_or_default())?;
         let config: Value = serde_json::from_slice(&store.read_config(&config_digest)?)
             .map_err(|e| invalid(format!("image config: {e}")))?;
-        let mut layers = Vec::new();
-        for l in m["Layers"].as_array().into_iter().flatten() {
-            let (digest, size) = lookup(files, l.as_str().unwrap_or_default())?;
-            let media_type = media_type_of(&store.blob_path(&digest)?)?;
-            layers.push(Layer { digest, size, media_type: media_type.to_owned() });
+        let diff_ids = crate::diffid::parse_config_diff_ids(&config).map_err(invalid)?;
+        let raw_layers = m["Layers"].as_array().map_or(&[][..], Vec::as_slice);
+        if diff_ids.len() != raw_layers.len() {
+            return Err(invalid(format!("the image config lists {} layers, the image has {}", diff_ids.len(), raw_layers.len())));
+        }
+        let mut layers = Vec::with_capacity(raw_layers.len());
+        for (l, want_diff_id) in raw_layers.iter().zip(&diff_ids) {
+            let path = l.as_str().unwrap_or_default();
+            let (digest, size) = lookup(files, path)?;
+            // Spring Boot's ImageArchive and buildpack loaders emit zero-byte tar
+            // placeholders for base layers already present in the local daemon (#1064).
+            if size == 0 && *want_diff_id != digest {
+                let Some((reused, pin)) = store.resolve_layer_by_diff_id(want_diff_id)? else {
+                    return Err(invalid(format!(
+                        "layer {path} is an empty placeholder in archive and diff_id {want_diff_id} is not present in local store"
+                    )));
+                };
+                pins.push(pin);
+                layers.push(reused);
+            } else {
+                let media_type = media_type_of(&store.blob_path(&digest)?)?;
+                layers.push(Layer { digest, size, media_type: media_type.to_owned() });
+            }
         }
         store.check_diff_ids_with(&config, &layers, &|| false)?;
         let mut names = Vec::new();
@@ -514,7 +532,7 @@ fn media_type_of(path: &std::path::Path) -> io::Result<&'static str> {
 
 /// An image record from its config JSON.
 pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Vec<Layer>) -> Image {
-    let c = &config["config"];
+    let c = config.get("config").filter(|v| v.is_object()).unwrap_or(&config["Config"]);
     let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let os = config["os"].as_str().unwrap_or("linux");
@@ -609,7 +627,8 @@ mod tests {
         let dir = scratch();
         let store = Store::open(&dir).unwrap();
         let archive = |name: &str, cmd: &str| {
-            let src = Store::open(dir.join(format!("src-{name}"))).unwrap();
+            // An image name has a colon and a tag; Windows allows neither in a path.
+            let src = Store::open(dir.join(format!("src-{}", name.replace(':', "-")))).unwrap();
             let put = |bytes: &[u8]| {
                 let mut w = src.ingest().unwrap();
                 w.write_all(bytes).unwrap();
@@ -1437,6 +1456,136 @@ mod tests {
         let err = load(&target, oci_poly.into_inner().unwrap().as_slice()).unwrap_err();
         assert!(err.to_string().contains("magic bytes"), "{err}");
         assert_eq!(std::fs::read_dir(dir.join("target/blobs/sha256")).unwrap().count(), 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loads_legacy_uppercase_rootfs_without_type_and_preserves_config_digest() {
+        use crate::diffid::testing::{layer_tar, sha256};
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+
+        // Exact minimal #1064 reproduction: uppercase RootFS, omitted type, empty diff_ids.
+        let cfg_raw = b"{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{},\"RootFS\":{\"diff_ids\":[]}}\n";
+        let expected_id = sha256(cfg_raw);
+        let manifest = br#"[{"Config":"config.json","RepoTags":["kiri-load-repro:latest"],"Layers":[]}]"#;
+        let mut b = tar::Builder::new(Vec::new());
+        add_file(&mut b, "config.json", cfg_raw);
+        add_file(&mut b, "manifest.json", manifest);
+        let loaded = load(&store, b.into_inner().unwrap().as_slice()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "kiri-load-repro:latest");
+        assert_eq!(loaded[0].config_digest, expected_id);
+        assert_eq!(store.read_config(&loaded[0].config_digest).unwrap(), cfg_raw);
+        assert!(store.checked_diff_ids(&loaded[0]).unwrap().is_empty());
+
+        // Legacy RootFS with a real layer and omitted type also loads and round-trips through save.
+        let app = layer_tar("app.txt", b"spring\n");
+        let app_diff = sha256(&app);
+        let cfg2 = format!(
+            "{{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Cmd\":[\"/app\"]}},\"RootFS\":{{\"diff_ids\":[\"{app_diff}\"]}}}}"
+        );
+        let mut b2 = tar::Builder::new(Vec::new());
+        add_file(&mut b2, "config.json", cfg2.as_bytes());
+        add_file(&mut b2, "app.tar", &app);
+        add_file(
+            &mut b2,
+            "manifest.json",
+            br#"[{"Config":"config.json","RepoTags":["legacy-layer:1"],"Layers":["app.tar"]}]"#,
+        );
+        let loaded2 = load(&store, b2.into_inner().unwrap().as_slice()).unwrap();
+        assert_eq!(loaded2[0].config_digest, sha256(cfg2.as_bytes()));
+        assert_eq!(store.checked_diff_ids(&loaded2[0]).unwrap(), vec![app_diff]);
+
+        // Explicit unknown RootFS.type is still rejected.
+        let bad_cfg = br#"{"architecture":"amd64","os":"linux","config":{},"RootFS":{"type":"tar","diff_ids":[]}}"#;
+        let mut b_bad = tar::Builder::new(Vec::new());
+        add_file(&mut b_bad, "config.json", bad_cfg);
+        add_file(&mut b_bad, "manifest.json", br#"[{"Config":"config.json","RepoTags":["bad:1"],"Layers":[]}]"#);
+        let err = load(&store, b_bad.into_inner().unwrap().as_slice()).unwrap_err();
+        assert!(err.to_string().contains("rootfs.type"), "{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loads_spring_boot_zero_byte_layer_placeholders_from_local_store_and_rejects_missing() {
+        use crate::diffid::testing::{gzip, layer_tar, sha256};
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+
+        // Seed local store with a base image holding one gzipped layer and one plain-tar layer.
+        let base1_tar = layer_tar("cnb/base1", b"jammy-base\n");
+        let base1_gz = gzip(&base1_tar);
+        let base1_diff = sha256(&base1_tar);
+        let (base1_blob, base1_sz) = put(&store, &base1_gz);
+
+        let base2_tar = layer_tar("cnb/base2", b"lifecycle\n");
+        let base2_diff = sha256(&base2_tar);
+        let (base2_blob, base2_sz) = put(&store, &base2_tar);
+
+        let base_cfg = json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&base1_diff, &base2_diff]},
+        });
+        let (base_cfg_digest, _) = put(&store, &serde_json::to_vec(&base_cfg).unwrap());
+        let base_img = from_config(
+            "paketobuildpacks/builder:base".into(),
+            &base_cfg_digest,
+            &base_cfg,
+            vec![
+                Layer { digest: base1_blob.clone(), size: base1_sz, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() },
+                Layer { digest: base2_blob.clone(), size: base2_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() },
+            ],
+        );
+        store.put_image(base_img).unwrap();
+
+        // Spring Boot ImageArchive style tarball: base layers are 0-byte placeholders, top layer is real.
+        let app_tar = layer_tar("workspace/app.jar", b"jar-bytes\n");
+        let app_diff = sha256(&app_tar);
+        let builder_cfg = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {"Cmd": ["/cnb/process/web"]},
+            "RootFS": {"diff_ids": [&base1_diff, &base2_diff, &app_diff]},
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&json!([{
+            "Config": "config.json",
+            "RepoTags": ["pack.local/builder/spring:latest"],
+            "Layers": ["placeholder-0.tar", "placeholder-1.tar", "app.tar"],
+        }]))
+        .unwrap();
+        let mut sb = tar::Builder::new(Vec::new());
+        add_file(&mut sb, "config.json", &builder_cfg);
+        add_file(&mut sb, "placeholder-0.tar", b"");
+        add_file(&mut sb, "placeholder-1.tar", b"");
+        add_file(&mut sb, "app.tar", &app_tar);
+        add_file(&mut sb, "manifest.json", &manifest);
+        let archive_bytes = sb.into_inner().unwrap();
+
+        let loaded = load(&store, archive_bytes.as_slice()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].layers.len(), 3);
+        assert_eq!(loaded[0].layers[0].digest, base1_blob);
+        assert_eq!(loaded[0].layers[0].size, base1_sz);
+        assert_eq!(loaded[0].layers[0].media_type, "application/vnd.oci.image.layer.v1.tar+gzip");
+        assert_eq!(loaded[0].layers[1].digest, base2_blob);
+        assert_eq!(loaded[0].layers[1].size, base2_sz);
+        assert_eq!(loaded[0].layers[2].digest, sha256(&app_tar));
+        store.check_image(&loaded[0]).unwrap();
+        // Unused 0-byte sha256("") blob is cleaned up after load.
+        assert!(!store.blob_path(&sha256(b"")).unwrap().exists());
+
+        // Into an empty store lacking the base layers, the 0-byte placeholder is refused and cleaned up.
+        let empty = Store::open(dir.join("empty")).unwrap();
+        let err = load(&empty, archive_bytes.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("empty placeholder"), "{err}");
+        assert!(empty.images().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("empty/blobs/sha256")).unwrap().count(), 0);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

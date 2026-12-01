@@ -919,7 +919,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     // Docker's RootFS.Layers are the image config's uncompressed diff_ids,
     // not the manifest's compressed blob digests (scanners like Trivy match
     // them against the tar layers from `docker save`).
-    let rootfs_layers: Vec<Value> = match cfg["rootfs"]["diff_ids"].as_array() {
+    let rootfs_layers: Vec<Value> = match kiri_image::diffid::config_diff_ids(&cfg) {
         Some(ids) => ids.clone(),
         None => i.layers.iter().map(|l| Value::String(l.digest.clone())).collect(),
     };
@@ -934,7 +934,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
         "Os": "linux",
         "Config": Value::Object(config),
-        "RootFS": {"Type": cfg["rootfs"]["type"].as_str().unwrap_or("layers"), "Layers": rootfs_layers},
+        "RootFS": {"Type": kiri_image::diffid::config_rootfs_type(&cfg).unwrap_or("layers"), "Layers": rootfs_layers},
     }))
 }
 
@@ -7736,6 +7736,30 @@ mod tests {
             })
         );
         assert_eq!(inspected["Config"]["Healthcheck"]["Test"], json!(["CMD-SHELL", "true"]));
+
+        // Legacy uppercase RootFS without type (#1064) also inspects as Type="layers" with its diff_ids.
+        let legacy_cfg = json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {},
+            "RootFS": {
+                "diff_ids": [
+                    "sha256:9bd858237f92a7b58be7f21bc17a45578f2ba486be6968fe4bd975a312142db1"
+                ]
+            }
+        });
+        let mut w_leg = engine.store.ingest().unwrap();
+        w_leg.write_all(&serde_json::to_vec(&legacy_cfg).unwrap()).unwrap();
+        let (leg_digest, _) = w_leg.finish().unwrap();
+        let leg_img = kiri_image::archive::from_config("demo:legacy-rootfs".into(), &leg_digest, &legacy_cfg, vec![layers[0].clone()]);
+        engine.store.put_image(leg_img).unwrap();
+        assert_eq!(
+            image_inspect(&engine, "demo:legacy-rootfs").unwrap()["RootFS"],
+            json!({
+                "Type": "layers",
+                "Layers": ["sha256:9bd858237f92a7b58be7f21bc17a45578f2ba486be6968fe4bd975a312142db1"]
+            })
+        );
 
         // When the config blob is absent, fall back to the manifest's layer digests.
         let mut fallback = test_image("demo:no-cfg");

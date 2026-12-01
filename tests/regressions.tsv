@@ -358,6 +358,8 @@ crates/kiri/src/vm_cli.rs	#473	macOS low ports (<1024) on 127.0.0.1/::1 failed w
 finder-mount-nobrowse	#929	Finder showed an automatic < sidebar entry for the local NFS socket mount
 guest-kernel-ext2-vfat	#934	guest kernel lacked CONFIG_EXT4_USE_FOR_EXT2 and CONFIG_VFAT_FS so loop-mounted ext2 and FAT/EFI disk images failed to mount
 guest-kernel-nfs-dmcrypt	#494	guest kernel lacked CONFIG_NFS_FS / NFSv3 / NFSv4 client and CONFIG_DM_CRYPT / device-mapper so type=nfs volumes and LUKS dm-crypt devices failed in the macOS VM
+load-legacy-rootfs-and-layer-reuse	#1064	docker load rejected legacy uppercase RootFS image configs without rootfs.type and zero-byte layer placeholders referencing locally stored diff_ids
+crates/kiri-image/src/archive.rs	#1064	archive::load failed on legacy RootFS configs and zero-byte layer placeholders, and archive fixture directories used colons invalid on Windows (#1035)
 crates/kiri/src/machine.rs	#935	kiri machine create always pulled --image instead of probing local images first, and --systemd machines mounted /tmp and /run with noexec
 crates/kiri/src/daemon/localtime.rs	#938	Kiri WSL lacked /etc/localtime so `-v /etc/localtime:/etc/localtime:ro` created an empty directory there, breaking timezone bind mounts until self-healed and guarded against directory creation
 crates/kiri-init/src/linux/localtime.rs	#938	kiri-init on WSL did not self-heal a missing or empty-directory /etc/localtime on startup and parse_mounts could create a directory at /etc/localtime or /etc/timezone

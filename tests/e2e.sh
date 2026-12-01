@@ -1927,6 +1927,77 @@ t layer-special-files "character special file 1:3 1000000000 block special file 
 # An image with no layers at all starts, and fails as Docker's does, on the
 # missing command (#685); no buildx needed.
 t load-no-layers-run "stat /nothing: no such file" bash -c "$LI nolayers $LT:none --no-base --arch $LA | $D load -q >/dev/null && $D image inspect -f 'layers={{len .RootFS.Layers}}' $LT:none && $D run --rm $LT:none 2>&1 | tr A-Z a-z"
+# Legacy uppercase RootFS configs without rootfs.type and Spring Boot zero-byte
+# layer placeholders referencing local diff_ids load cleanly (#1064), while a
+# placeholder for an absent diff_id is refused.
+t load-legacy-rootfs-and-layer-reuse "empty=layers:0 run=reused-ok missing=refused" bash -c "
+  base_diff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' alpine)
+  python3 -c '
+import hashlib, io, json, sys, tarfile
+mode, tag, arch, base_diff = sys.argv[1:5]
+def add(tf, name, data):
+    ti = tarfile.TarInfo(name); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
+out = io.BytesIO()
+with tarfile.open(fileobj=out, mode=\"w\") as tf:
+    if mode == \"empty\":
+        cfg = json.dumps({\"architecture\": arch, \"os\": \"linux\", \"config\": {}, \"RootFS\": {\"diff_ids\": []}}).encode()
+        add(tf, \"config.json\", cfg)
+        add(tf, \"manifest.json\", json.dumps([{\"Config\": \"config.json\", \"RepoTags\": [tag], \"Layers\": []}]).encode())
+    elif mode == \"reuse\":
+        lb = io.BytesIO()
+        with tarfile.open(fileobj=lb, mode=\"w\") as lt:
+            add(lt, \"app.txt\", b\"reused-ok\\n\")
+        app = lb.getvalue()
+        app_diff = \"sha256:\" + hashlib.sha256(app).hexdigest()
+        cfg = json.dumps({\"architecture\": arch, \"os\": \"linux\", \"config\": {\"Cmd\": [\"/bin/cat\", \"/app.txt\"]}, \"RootFS\": {\"diff_ids\": [base_diff, app_diff]}}).encode()
+        add(tf, \"config.json\", cfg)
+        add(tf, \"base.tar\", b\"\")
+        add(tf, \"app.tar\", app)
+        add(tf, \"manifest.json\", json.dumps([{\"Config\": \"config.json\", \"RepoTags\": [tag], \"Layers\": [\"base.tar\", \"app.tar\"]}]).encode())
+    else:
+        cfg = json.dumps({\"architecture\": arch, \"os\": \"linux\", \"config\": {}, \"RootFS\": {\"diff_ids\": [\"sha256:\" + \"1\" * 64]}}).encode()
+        add(tf, \"config.json\", cfg)
+        add(tf, \"missing.tar\", b\"\")
+        add(tf, \"manifest.json\", json.dumps([{\"Config\": \"config.json\", \"RepoTags\": [tag], \"Layers\": [\"missing.tar\"]}]).encode())
+sys.stdout.buffer.write(out.getvalue())
+' empty $LT:leg-empty $LA \"\$base_diff\" | $D load -q >/dev/null
+  e=\$($D image inspect -f '{{.RootFS.Type}}:{{len .RootFS.Layers}}' $LT:leg-empty)
+  python3 -c '
+import hashlib, io, json, sys, tarfile
+tag, arch, base_diff = sys.argv[1:4]
+def add(tf, name, data):
+    ti = tarfile.TarInfo(name); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
+lb = io.BytesIO()
+with tarfile.open(fileobj=lb, mode=\"w\") as lt:
+    add(lt, \"app.txt\", b\"reused-ok\\n\")
+app = lb.getvalue()
+app_diff = \"sha256:\" + hashlib.sha256(app).hexdigest()
+out = io.BytesIO()
+with tarfile.open(fileobj=out, mode=\"w\") as tf:
+    cfg = json.dumps({\"architecture\": arch, \"os\": \"linux\", \"config\": {\"Cmd\": [\"/bin/cat\", \"/app.txt\"]}, \"RootFS\": {\"diff_ids\": [base_diff, app_diff]}}).encode()
+    add(tf, \"config.json\", cfg)
+    add(tf, \"base.tar\", b\"\")
+    add(tf, \"app.tar\", app)
+    add(tf, \"manifest.json\", json.dumps([{\"Config\": \"config.json\", \"RepoTags\": [tag], \"Layers\": [\"base.tar\", \"app.tar\"]}]).encode())
+sys.stdout.buffer.write(out.getvalue())
+' $LT:leg-reuse $LA \"\$base_diff\" | $D load -q >/dev/null
+  r=\$($D run --rm $LT:leg-reuse)
+  if python3 -c '
+import io, json, sys, tarfile
+tag, arch = sys.argv[1:3]
+def add(tf, name, data):
+    ti = tarfile.TarInfo(name); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
+out = io.BytesIO()
+with tarfile.open(fileobj=out, mode=\"w\") as tf:
+    cfg = json.dumps({\"architecture\": arch, \"os\": \"linux\", \"config\": {}, \"RootFS\": {\"diff_ids\": [\"sha256:\" + \"1\" * 64]}}).encode()
+    add(tf, \"config.json\", cfg)
+    add(tf, \"missing.tar\", b\"\")
+    add(tf, \"manifest.json\", json.dumps([{\"Config\": \"config.json\", \"RepoTags\": [tag], \"Layers\": [\"missing.tar\"]}]).encode())
+sys.stdout.buffer.write(out.getvalue())
+' $LT:leg-miss $LA | $D load -q >/dev/null 2>&1; then m=loaded; else m=refused; fi
+  $D rmi $LT:leg-empty $LT:leg-reuse >/dev/null 2>&1
+  echo \"empty=\$e run=\$r missing=\$m\"
+"
 # A docker rmi once a save of the image has sent its first byte, while the
 # rest waits for a slow reader: the save finishes whole and loads back (#661:
 # the removal deleted a layer the save was still sending).

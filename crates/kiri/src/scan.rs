@@ -327,7 +327,7 @@ fn image_lines(manifest: &Value, config: &Value, platform: &str) -> Vec<Value> {
 /// One row per vulnerability and package, worst first, each with the layer
 /// it's in: Grype names the layer by its diff ID, the config's rootfs order.
 fn summarize(report: &Value, lines: &[Value], config: &Value) -> Value {
-    let diff_ids: Vec<&str> = config["rootfs"]["diff_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let diff_ids: Vec<&str> = kiri_image::diffid::config_diff_ids(config).into_iter().flatten().filter_map(Value::as_str).collect();
     let rank = |s: &str| ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"].iter().position(|x| *x == s).unwrap_or(9);
     let mut seen = HashSet::new();
     let mut vulns: Vec<Value> = Vec::new();

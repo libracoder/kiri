@@ -325,12 +325,12 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let (new_layer, diff_id, layer_pin) = layer?;
     let new_layer_digest = new_layer.digest.clone();
-    if !cfg["rootfs"]["diff_ids"].is_array() {
-        cfg["rootfs"] = json!({"type": "layers", "diff_ids": []});
-    } else if cfg["rootfs"]["type"].as_str() != Some("layers") {
-        cfg["rootfs"]["type"] = "layers".into();
+    let mut next_diff_ids = kiri_image::diffid::config_diff_ids(&cfg).cloned().unwrap_or_default();
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.remove("RootFS");
     }
-    cfg["rootfs"]["diff_ids"].as_array_mut().expect("array").push(diff_id.into());
+    next_diff_ids.push(diff_id.into());
+    cfg["rootfs"] = json!({"type": "layers", "diff_ids": next_diff_ids});
     let now = time::rfc3339(std::time::SystemTime::now());
     let comment = req.query("comment").unwrap_or_default();
     let mut hist = cfg["history"].as_array().cloned().unwrap_or_default();

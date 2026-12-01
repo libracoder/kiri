@@ -620,7 +620,7 @@ impl Ports {
             }
             let Ok(bytes) = self.engine.store.read_config(&image.config_digest) else { continue };
             let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) else { continue };
-            let diff_ids = cfg["rootfs"]["diff_ids"].as_array().cloned().unwrap_or_default();
+            let diff_ids = kiri_image::diffid::config_diff_ids(&cfg).cloned().unwrap_or_default();
             if diff_ids.len() != image.layers.len() {
                 continue;
             }
@@ -1168,8 +1168,7 @@ impl Ports {
         }
 
         let cfg: Value = serde_json::from_slice(&image.config).map_err(|e| Error::Refused(format!("image config: {e}")))?;
-        let diff_ids: Vec<&str> = cfg["rootfs"]["diff_ids"]
-            .as_array()
+        let diff_ids: Vec<&str> = kiri_image::diffid::config_diff_ids(&cfg)
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         if diff_ids.len() != image.layers.len() {
@@ -1228,7 +1227,7 @@ impl Ports {
     fn resolved(&self, reference: &str, image: &kiri_image::Image) -> Result<ResolvedImage, Error> {
         let parse = |d: &str| Digest::parse(d).map_err(|_| bad_digest(d));
         let cfg: Value = serde_json::from_slice(&self.engine.store.read_config(&image.config_digest)?).map_err(|e| Error::Io(io::Error::other(e)))?;
-        let diff_ids = cfg["rootfs"]["diff_ids"].as_array().cloned().unwrap_or_default();
+        let diff_ids = kiri_image::diffid::config_diff_ids(&cfg).cloned().unwrap_or_default();
         if diff_ids.len() != image.layers.len() {
             return Err(Error::Mismatch(format!("{reference}: the config names {} layers, the manifest {}", diff_ids.len(), image.layers.len())));
         }

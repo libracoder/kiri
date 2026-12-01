@@ -402,12 +402,49 @@ impl Drop for Reading<'_> {
     }
 }
 
-/// Parses and validates `rootfs.type == "layers"` and `rootfs.diff_ids`.
+/// Returns the `rootfs` (or legacy Docker `RootFS`) object from an image config.
+pub fn config_rootfs(
+    config: &serde_json::Value,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    config
+        .get("rootfs")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| config.get("RootFS").and_then(serde_json::Value::as_object))
+}
+
+/// Returns the `diff_ids` (or legacy `Layers`) array from an image config's `rootfs`/`RootFS`.
+pub fn config_diff_ids(config: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    let r = config_rootfs(config)?;
+    r.get("diff_ids")
+        .or_else(|| r.get("Layers"))
+        .and_then(serde_json::Value::as_array)
+}
+
+/// Returns the non-empty `type` (or legacy `Type`) string from an image config's `rootfs`/`RootFS`.
+pub fn config_rootfs_type(config: &serde_json::Value) -> Option<&str> {
+    let r = config_rootfs(config)?;
+    r.get("type")
+        .or_else(|| r.get("Type"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Parses and validates `rootfs.type == "layers"` (or legacy `RootFS` with omitted `type`
+/// when `diff_ids` is an array) and `rootfs.diff_ids`.
 pub fn parse_config_diff_ids(config: &serde_json::Value) -> Result<Vec<&str>, String> {
-    if config["rootfs"]["type"].as_str() != Some("layers") {
+    let Some(rootfs) = config_rootfs(config) else {
         return Err("image config rootfs.type must be \"layers\"".into());
+    };
+    let diff_ids = rootfs.get("diff_ids").or_else(|| rootfs.get("Layers"));
+    match rootfs.get("type").or_else(|| rootfs.get("Type")) {
+        Some(serde_json::Value::String(t)) if t == "layers" => {}
+        None | Some(serde_json::Value::Null)
+            if matches!(diff_ids, Some(serde_json::Value::Array(_))) => {}
+        Some(serde_json::Value::String(t))
+            if t.is_empty() && matches!(diff_ids, Some(serde_json::Value::Array(_))) => {}
+        _ => return Err("image config rootfs.type must be \"layers\"".into()),
     }
-    match config["rootfs"].get("diff_ids") {
+    match diff_ids {
         None | Some(serde_json::Value::Null) => Ok(Vec::new()),
         Some(serde_json::Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
@@ -528,6 +565,85 @@ impl Store {
                 .filter(|c| (c.len, c.mtime_sec, c.mtime_nsec) == (len, sec, nsec))
                 .map(|c| c.diff_id.clone())
         })
+    }
+
+    /// Finds and verifies a stored layer blob whose uncompressed tar hashes to `want_diff_id`,
+    /// holding it pinned against concurrent removal (`#1064`).
+    pub fn resolve_layer_by_diff_id(&self, want_diff_id: &str) -> io::Result<Option<(Layer, Pin)>> {
+        if !is_lowercase_sha256(want_diff_id) {
+            return Ok(None);
+        }
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |d: String| {
+            if is_lowercase_sha256(&d) && seen.insert(d.clone()) {
+                candidates.push(d);
+            }
+        };
+        with_records(self.root(), |r| {
+            for (hex, c) in &r.seen {
+                if c.diff_id == want_diff_id {
+                    push(format!("sha256:{hex}"));
+                }
+            }
+        });
+        let stamps = self.diff_ids();
+        for img in self.images()? {
+            if let Ok(bytes) = self.read_config(&img.config_digest)
+                && let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(ids) = config_diff_ids(&cfg)
+                && ids.len() == img.layers.len()
+            {
+                for (layer, id) in img.layers.iter().zip(ids) {
+                    if id.as_str() == Some(want_diff_id) {
+                        push(layer.digest.clone());
+                    }
+                }
+            }
+            for layer in &img.layers {
+                if stamps.get(&layer.digest).as_deref() == Some(want_diff_id) {
+                    push(layer.digest.clone());
+                }
+            }
+        }
+        push(want_diff_id.to_owned());
+
+        for digest in candidates {
+            let pin = self.pin(&digest);
+            let Ok(path) = self.verified_blob_path(&digest) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(actual_diff_id) = self.diff_id(&digest) else {
+                continue;
+            };
+            if actual_diff_id != want_diff_id {
+                continue;
+            }
+            let Ok(fmt) = sniff(&path) else {
+                continue;
+            };
+            let media_type = match fmt {
+                LayerFormat::Gzip => "application/vnd.oci.image.layer.v1.tar+gzip",
+                LayerFormat::Zstd => "application/vnd.oci.image.layer.v1.tar+zstd",
+                LayerFormat::Tar => "application/vnd.oci.image.layer.v1.tar",
+            }
+            .to_owned();
+            return Ok(Some((
+                Layer {
+                    digest,
+                    size: meta.len(),
+                    media_type,
+                },
+                pin,
+            )));
+        }
+        Ok(None)
     }
 
     /// Verifies `rootfs.type == "layers"` and every layer's `diff_id` against `config`.
