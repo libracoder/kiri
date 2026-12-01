@@ -9,9 +9,10 @@
 //! asked of the Mac's own resolvers.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -135,9 +136,15 @@ fn relay_one(stream: &kiri_vmm::VsockStream) {
     if should_warn_gateway_dns(super::ports::shared_nat_active(), &SAID) {
         crate::diag::warn!("the VM's DNS at its gateway did not answer; container lookups go through the Mac");
     }
-    let name = question_name(query).unwrap_or_default();
-    let servers = mac_resolvers(&name, Path::new("/etc/resolv.conf"), Path::new("/etc/resolver"));
-    let reply = relay_query(query, &servers).unwrap_or_else(|| servfail(query));
+    let scutil = cached_scutil_dns();
+    let reply = resolve_relayed_query(
+        query,
+        Path::new("/etc/resolv.conf"),
+        Path::new("/etc/resolver"),
+        &scutil,
+        super::ports::host_port_53_published(),
+        Some(&SELF_LOOP_WARNED),
+    );
     let rlen = reply.len().min(usize::from(u16::MAX));
     let hdr = (rlen as u16).to_be_bytes();
     let _ = conn.write_all(&hdr).and_then(|()| conn.write_all(&reply[..rlen]));
@@ -280,17 +287,272 @@ fn question_name(q: &[u8]) -> Option<String> {
 
 static SELF_LOOP_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Where the Mac would send a lookup for `name`: the servers of the
-/// `/etc/resolver/<domain>` file with the longest domain that `name` is in
-/// (VPNs and tools such as dnsmasq set these up), else `/etc/resolv.conf`'s,
-/// which macOS keeps to its current primary DNS servers. Read on every
-/// lookup, so network changes are followed. Kiri's own `kiri.local` file is
-/// skipped: its server answers 127.0.0.1, the Mac's loopback, which means
-/// nothing in a container.
-fn mac_resolvers(name: &str, resolv_conf: &Path, resolver_dir: &Path) -> Vec<SocketAddr> {
-    mac_resolvers_with(name, resolv_conf, resolver_dir, super::ports::host_port_53_published(), Some(&SELF_LOOP_WARNED))
+/// How long parsed `scutil --dns` state stays cached before refreshing on the
+/// next relayed query; route changes via `PF_ROUTE` also invalidate it at once.
+#[cfg_attr(any(not(target_os = "macos"), test), allow(dead_code))]
+const SCUTIL_DNS_TTL: Duration = Duration::from_secs(5);
+static SCUTIL_DNS_CACHE: Mutex<Option<(Instant, ScutilDns)>> = Mutex::new(None);
+
+/// Invalidates the cached `scutil --dns` resolver snapshot when host routes
+/// change (for example, a VPN connecting or disconnecting).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn invalidate_scutil_cache() {
+    *SCUTIL_DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Domain-scoped and primary DNS configuration parsed from `scutil --dns` (#1067).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ScutilDns {
+    primary: Vec<SocketAddr>,
+    domains: Vec<ScutilDomain>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScutilDomain {
+    domain: String,
+    servers: Vec<SocketAddr>,
+    order: u32,
+    supplemental: bool,
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn cached_scutil_dns() -> ScutilDns {
+    {
+        let guard = SCUTIL_DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ref parsed)) = *guard
+            && at.elapsed() < SCUTIL_DNS_TTL
+        {
+            return parsed.clone();
+        }
+    }
+    let mut cmd = std::process::Command::new("/usr/sbin/scutil");
+    cmd.arg("--dns")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::fdclean::close_extra_fds(&mut cmd);
+    let parsed = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_scutil_dns(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    *SCUTIL_DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), parsed.clone()));
+    parsed
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn cached_scutil_dns() -> ScutilDns {
+    ScutilDns::default()
+}
+
+fn usable_nameserver_ip(s: &str) -> Option<IpAddr> {
+    let ip = s.trim().parse::<IpAddr>().ok()?;
+    if ip.is_unspecified() {
+        return None;
+    }
+    if let IpAddr::V6(v6) = ip
+        && v6.is_unicast_link_local()
+    {
+        return None;
+    }
+    Some(ip)
+}
+
+/// Parses `scutil --dns` output, extracting primary nameservers and domain-scoped
+/// (`Supplemental` VPN split-DNS) resolvers from the `DNS configuration` section
+/// while ignoring `mDNS`, `kiri.local`, and `DNS configuration (for scoped queries)` (#1067).
+fn parse_scutil_dns(text: &str) -> ScutilDns {
+    #[derive(Default)]
+    struct Stanza {
+        active: bool,
+        domain: Option<String>,
+        ips: Vec<IpAddr>,
+        port: Option<u16>,
+        order: Option<u32>,
+        supplemental: bool,
+        scoped: bool,
+        mdns: bool,
+    }
+
+    let mut out = ScutilDns::default();
+    let mut cur = Stanza::default();
+    let flush = |s: Stanza, out: &mut ScutilDns| {
+        if !s.active || s.mdns || (s.scoped && !s.supplemental) {
+            return;
+        }
+        let port = s.port.unwrap_or(53);
+        let mut servers = Vec::with_capacity(s.ips.len());
+        for ip in s.ips {
+            let sa = SocketAddr::new(ip, port);
+            if !servers.contains(&sa) {
+                servers.push(sa);
+            }
+        }
+        if let Some(domain) = s.domain.filter(|d| !d.is_empty() && d != SUFFIX) {
+            if !servers.is_empty() || s.supplemental {
+                out.domains.push(ScutilDomain {
+                    domain,
+                    servers,
+                    order: s.order.unwrap_or(200_000),
+                    supplemental: s.supplemental,
+                });
+            }
+        } else if out.primary.is_empty() && !servers.is_empty() {
+            out.primary = servers;
+        }
+    };
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("DNS configuration (") {
+            break;
+        }
+        if trimmed.starts_with("resolver #") {
+            flush(std::mem::take(&mut cur), &mut out);
+            cur.active = true;
+            continue;
+        }
+        if !cur.active {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key == "domain" {
+            let norm = val.trim_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                cur.domain = Some(norm);
+            }
+        } else if key == "nameserver" || key.starts_with("nameserver[") {
+            if let Some(ip) = usable_nameserver_ip(val) {
+                cur.ips.push(ip);
+            }
+        } else if key == "port" {
+            cur.port = val.parse::<u16>().ok().filter(|&p| p != 0);
+        } else if key == "order" {
+            cur.order = val.parse::<u32>().ok();
+        } else if key == "flags" {
+            for flag in val.split(',').map(str::trim) {
+                if flag.eq_ignore_ascii_case("Supplemental") {
+                    cur.supplemental = true;
+                } else if flag.eq_ignore_ascii_case("Scoped") {
+                    cur.scoped = true;
+                }
+            }
+        } else if key == "options" && val.split_whitespace().any(|o| o.eq_ignore_ascii_case("mdns")) {
+            cur.mdns = true;
+        }
+    }
+    flush(cur, &mut out);
+    out
+}
+
+fn resolve_relayed_query(
+    query: &[u8],
+    resolv_conf: &Path,
+    resolver_dir: &Path,
+    scutil: &ScutilDns,
+    skip_loopback_53: bool,
+    warn_once: Option<&AtomicBool>,
+) -> Vec<u8> {
+    let name = question_name(query).unwrap_or_default();
+    let (servers, system_supplemental) =
+        select_mac_resolvers(&name, resolv_conf, resolver_dir, scutil, skip_loopback_53, warn_once);
+    if !servers.is_empty()
+        && let Some(reply) = relay_query(query, &servers)
+    {
+        return reply;
+    }
+    if servers.is_empty()
+        && system_supplemental
+        && !skip_loopback_53
+        && let Some(reply) = system_resolve_reply(query, &name)
+    {
+        return reply;
+    }
+    servfail(query)
+}
+
+/// Synthesizes an `A` or `AAAA` response via macOS's system resolver when a
+/// `Supplemental` domain in `scutil --dns` carries no direct `nameserver` IP
+/// (such as an Apple `NEDNSSettings` DoH/DoT or `NEDNSProxyProvider` profile).
+fn system_resolve_reply(query: &[u8], name: &str) -> Option<Vec<u8>> {
+    if name.is_empty() || name == SUFFIX || name.ends_with(&format!(".{SUFFIX}")) {
+        return None;
+    }
+    let end = question_end(query)?;
+    let qtype = u16::from_be_bytes([query[end - 4], query[end - 3]]);
+    let qclass = u16::from_be_bytes([query[end - 2], query[end - 1]]);
+    if qclass != 1 || !matches!(qtype, 1 | 28) {
+        return None;
+    }
+    let addrs: Vec<SocketAddr> = (name, 0u16).to_socket_addrs().ok()?.collect();
+    if addrs.is_empty() {
+        return None;
+    }
+    let mut v4s = Vec::new();
+    let mut v6s = Vec::new();
+    for sa in addrs {
+        match sa.ip() {
+            IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !v4s.contains(&v4) => v4s.push(v4),
+            IpAddr::V6(v6)
+                if !v6.is_unspecified() && !v6.is_loopback() && !v6.is_unicast_link_local() && !v6s.contains(&v6) =>
+            {
+                v6s.push(v6);
+            }
+            _ => {}
+        }
+    }
+    if v4s.is_empty() && v6s.is_empty() {
+        return None;
+    }
+    let count = if qtype == 1 { v4s.len().min(32) } else { v6s.len().min(32) };
+    let mut r = Vec::with_capacity(end + count * 28);
+    r.extend_from_slice(&query[..2]);
+    r.push(0x80 | (query[2] & 0x01));
+    r.push(0x80); // RA=1, NOERROR (ancount=0 is NODATA when only the other family exists)
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&(count as u16).to_be_bytes());
+    r.extend_from_slice(&[0, 0, 0, 0]);
+    r.extend_from_slice(&query[12..end]);
+    if qtype == 1 {
+        for v4 in v4s.into_iter().take(count) {
+            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            r.extend_from_slice(&v4.octets());
+        }
+    } else {
+        for v6 in v6s.into_iter().take(count) {
+            r.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+            r.extend_from_slice(&v6.octets());
+        }
+    }
+    Some(r)
+}
+
+/// Where the Mac would send a lookup for `name`: the servers of the
+/// `/etc/resolver/<domain>` file or `scutil --dns` supplemental domain with the
+/// longest domain that `name` is in (VPNs such as NetBird, Tailscale, WireGuard
+/// and AnyConnect register split-DNS in `scutil --dns`, #1067), else
+/// `/etc/resolv.conf`'s (falling back to `scutil --dns`'s primary resolver).
+/// Kiri's own `kiri.local` resolver is skipped: its server answers 127.0.0.1,
+/// the Mac's loopback, which means nothing in a container.
+#[cfg_attr(not(test), allow(dead_code))]
+fn mac_resolvers(name: &str, resolv_conf: &Path, resolver_dir: &Path) -> Vec<SocketAddr> {
+    let scutil = cached_scutil_dns();
+    select_mac_resolvers(
+        name,
+        resolv_conf,
+        resolver_dir,
+        &scutil,
+        super::ports::host_port_53_published(),
+        Some(&SELF_LOOP_WARNED),
+    )
+    .0
+}
+
+#[cfg(test)]
 fn mac_resolvers_with(
     name: &str,
     resolv_conf: &Path,
@@ -298,28 +560,87 @@ fn mac_resolvers_with(
     skip_loopback_53: bool,
     warn_once: Option<&AtomicBool>,
 ) -> Vec<SocketAddr> {
-    let mut best: Option<(usize, Vec<SocketAddr>)> = None;
+    select_mac_resolvers(name, resolv_conf, resolver_dir, &ScutilDns::default(), skip_loopback_53, warn_once).0
+}
+
+fn select_mac_resolvers(
+    raw_name: &str,
+    resolv_conf: &Path,
+    resolver_dir: &Path,
+    scutil: &ScutilDns,
+    skip_loopback_53: bool,
+    warn_once: Option<&AtomicBool>,
+) -> (Vec<SocketAddr>, bool) {
+    let name = raw_name.trim_matches('.').to_ascii_lowercase();
+    let matches_domain = |dom: &str| !name.is_empty() && (name == dom || name.ends_with(&format!(".{dom}")));
+
+    let mut best_file: Option<(usize, Vec<SocketAddr>)> = None;
     for entry in std::fs::read_dir(resolver_dir).into_iter().flatten().flatten() {
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let file = entry.file_name().to_string_lossy().trim_matches('.').to_ascii_lowercase();
         let domain = text
             .lines()
-            .find_map(|l| l.trim().strip_prefix("domain").map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase()))
+            .find_map(|l| l.trim().strip_prefix("domain").map(|d| d.trim().trim_matches('.').to_ascii_lowercase()))
             .filter(|d| !d.is_empty())
             .unwrap_or(file);
-        if domain == SUFFIX {
+        if domain.is_empty() || domain == SUFFIX {
             continue;
         }
-        let inside = name == domain || name.ends_with(&format!(".{domain}"));
-        if !inside || best.as_ref().is_some_and(|(len, _)| *len >= domain.len()) {
+        if !matches_domain(&domain) || best_file.as_ref().is_some_and(|(len, _)| *len >= domain.len()) {
             continue;
         }
         let servers = parse_servers(&text);
         if !servers.is_empty() {
-            best = Some((domain.len(), servers));
+            best_file = Some((domain.len(), servers));
         }
     }
-    let mut servers = best.map(|(_, s)| s).unwrap_or_else(|| parse_servers(&std::fs::read_to_string(resolv_conf).unwrap_or_default()));
+
+    // Find the longest matching domain in `scutil --dns`, merging multiple stanzas
+    // for that same domain in ascending `order`.
+    let best_scutil_len = scutil
+        .domains
+        .iter()
+        .filter(|d| matches_domain(&d.domain))
+        .map(|d| d.domain.len())
+        .max();
+    let best_scutil = best_scutil_len.map(|max_len| {
+        let mut matching: Vec<&ScutilDomain> = scutil
+            .domains
+            .iter()
+            .filter(|d| d.domain.len() == max_len && matches_domain(&d.domain))
+            .collect();
+        matching.sort_by_key(|d| d.order);
+        let mut servers = Vec::new();
+        let mut any_supplemental = false;
+        for d in matching {
+            any_supplemental |= d.supplemental;
+            for &sa in &d.servers {
+                if !servers.contains(&sa) {
+                    servers.push(sa);
+                }
+            }
+        }
+        (max_len, servers, any_supplemental)
+    });
+
+    // Longest domain suffix wins; on an exact tie `/etc/resolver/<domain>` overrides `scutil --dns`.
+    let (mut servers, system_supplemental) = match (best_file, best_scutil) {
+        (Some((flen, fservers)), Some((slen, sservers, ssupp))) => {
+            if flen >= slen {
+                (fservers, false)
+            } else {
+                (sservers, ssupp)
+            }
+        }
+        (Some((_, fservers)), None) => (fservers, false),
+        (None, Some((_, sservers, ssupp))) => (sservers, ssupp),
+        (None, None) => {
+            let from_file = parse_servers(&std::fs::read_to_string(resolv_conf).unwrap_or_default());
+            let primary = if from_file.is_empty() { scutil.primary.clone() } else { from_file };
+            (primary, false)
+        }
+    };
+
     if skip_loopback_53 {
         let before = servers.len();
         servers.retain(|s| !(s.port() == 53 && s.ip().to_canonical().is_loopback()));
@@ -332,7 +653,7 @@ fn mac_resolvers_with(
             );
         }
     }
-    servers
+    (servers, system_supplemental)
 }
 
 /// `nameserver` lines (and a `port` line) of a resolv.conf-style file.
@@ -340,7 +661,7 @@ fn mac_resolvers_with(
 fn parse_servers(text: &str) -> Vec<SocketAddr> {
     let field = |key: &'static str| text.lines().filter_map(move |l| l.trim().strip_prefix(key).filter(|v| v.starts_with([' ', '\t'])).map(str::trim));
     let port = field("port").find_map(|p| p.parse::<u16>().ok()).unwrap_or(53);
-    field("nameserver").filter_map(|ip| ip.parse::<IpAddr>().ok()).map(|ip| SocketAddr::new(ip, port)).collect()
+    field("nameserver").filter_map(usable_nameserver_ip).map(|ip| SocketAddr::new(ip, port)).collect()
 }
 
 #[cfg(test)]
@@ -526,6 +847,171 @@ mod tests {
         // With only loopback :53 in resolv.conf, filtering returns empty (SERVFAIL) instead of looping.
         std::fs::write(&conf, "nameserver 127.0.0.1\nnameserver ::1\n").unwrap();
         assert!(super::mac_resolvers_with("example.com", &conf, &resolvers, true, None).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scutil_dns_supplemental_resolvers_route_vpn_split_dns_and_respect_precedence() {
+        // #1067: when CrowdStrike Falcon (or another security NetworkExtension)
+        // forces `prefer_relay` in the guest DNS agent, VPN split-DNS domains
+        // registered via `scutil --dns` (`Supplemental`, without `/etc/resolver/*`
+        // files) must still route to the VPN's nameservers instead of the LAN's.
+        let sample = "\
+DNS configuration
+
+resolver #1
+  search domain[0] : home.arpa
+  nameserver[0] : 192.168.1.1
+  nameserver[1] : fe80::1%en0
+  nameserver[2] : fe80::1
+  nameserver[3] : 2001:db8::53
+  if_index : 15 (en0)
+  flags    : Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+
+resolver #2
+  domain   : local
+  options  : mdns
+  timeout  : 5
+  flags    : Request A records
+  reach    : 0x00000000 (Not Reachable)
+  order    : 300000
+
+resolver #3
+  domain   : 254.169.in-addr.arpa
+  options  : mdns
+  timeout  : 5
+  flags    : Request A records
+  order    : 300200
+
+resolver #4
+  domain   : kiri.local
+  nameserver[0] : 127.0.0.1
+  port     : 53535
+  flags    : Request A records, Request AAAA records
+
+resolver #5
+  domain   : Corp.Internal.
+  nameserver[0] : 10.50.0.2
+  flags    : Supplemental, Request A records, Request AAAA records
+  order    : 101600
+
+resolver #6
+  domain   : corp.internal
+  nameserver[0] : 10.50.0.1
+  nameserver[1] : 10.50.0.2
+  if_index : 22 (utun3)
+  flags    : Supplemental, Request A records, Request AAAA records
+  order    : 101400
+
+resolver #7
+  domain   : prod.corp.internal
+  nameserver[0] : 100.90.0.1
+  if_index : 23 (utun4)
+  flags    : Supplemental, Request A records, Request AAAA records
+  order    : 101800
+
+resolver #8
+  domain   : tailnet-abc.ts.net
+  nameserver[0] : 100.100.100.100
+  nameserver[1] : fd7a:115c:a1e0::53
+  flags    : Supplemental, Request A records, Request AAAA records
+  order    : 102000
+
+resolver #9
+  domain   : consul.internal
+  nameserver[0] : 127.0.0.1
+  port     : 8600
+  flags    : Supplemental, Request A records
+  order    : 102200
+
+resolver #10
+  domain   : doh.corp.internal
+  flags    : Supplemental, Request A records, Request AAAA records
+  order    : 102400
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  domain   : scoped-only.internal
+  nameserver[0] : 10.99.99.99
+  if_index : 23 (utun4)
+  flags    : Scoped, Request A records
+";
+        let scutil = super::parse_scutil_dns(sample);
+        let strs = |list: Vec<std::net::SocketAddr>| list.into_iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(strs(scutil.primary.clone()), ["192.168.1.1:53", "[2001:db8::53]:53"]);
+        assert!(scutil.domains.iter().all(|d| d.domain != "local" && d.domain != "kiri.local" && d.domain != "scoped-only.internal"));
+
+        let dir = std::env::temp_dir().join(format!("kiri-scutil-dns-{}", std::process::id()));
+        let resolvers = dir.join("resolver");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&resolvers).unwrap();
+        let conf = dir.join("resolv.conf");
+        std::fs::write(&conf, "nameserver 192.168.1.1\n").unwrap();
+
+        let pick = |name: &str, skip_53: bool| {
+            let (s, sys_supp) = super::select_mac_resolvers(name, &conf, &resolvers, &scutil, skip_53, None);
+            (strs(s), sys_supp)
+        };
+
+        // Longest domain suffix wins (`prod.corp.internal` beats `corp.internal`).
+        assert_eq!(pick("host.prod.corp.internal", false).0, ["100.90.0.1:53"]);
+        assert_eq!(pick("HOST.PROD.CORP.INTERNAL.", false).0, ["100.90.0.1:53"]);
+        // Multiple Supplemental stanzas for `corp.internal` merge in ascending `order` without duplicates.
+        assert_eq!(pick("git.corp.internal", false).0, ["10.50.0.1:53", "10.50.0.2:53"]);
+        assert_eq!(pick("corp.internal", false).0, ["10.50.0.1:53", "10.50.0.2:53"]);
+        // Label boundary check: `notcorp.internal` must NOT match `corp.internal`.
+        assert_eq!(pick("notcorp.internal", false).0, ["192.168.1.1:53"]);
+        // Tailscale IPv4 + ULA IPv6 nameservers and custom port 8600.
+        assert_eq!(pick("node.tailnet-abc.ts.net", false).0, ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53"]);
+        assert_eq!(pick("api.consul.internal", true).0, ["127.0.0.1:8600"]);
+        // Supplemental resolver with no nameserver flags `system_supplemental = true`.
+        assert_eq!(pick("app.doh.corp.internal", false), (Vec::<String>::new(), true));
+        // Scoped-only section after `DNS configuration (for scoped queries)` is ignored.
+        assert_eq!(pick("a.scoped-only.internal", false).0, ["192.168.1.1:53"]);
+        // `kiri.local` never loops back to Kiri's host stub.
+        assert_eq!(pick("web.kiri.local", false).0, ["192.168.1.1:53"]);
+
+        // An explicit `/etc/resolver/corp.internal` file overrides `scutil --dns` on an exact domain tie,
+        // while `scutil --dns`'s more specific `prod.corp.internal` still wins for subdomains under `prod`.
+        std::fs::write(resolvers.join("corp.internal"), "nameserver 172.16.0.53\n").unwrap();
+        assert_eq!(pick("git.corp.internal", false).0, ["172.16.0.53:53"]);
+        assert_eq!(pick("host.prod.corp.internal", false).0, ["100.90.0.1:53"]);
+
+        // Empty `/etc/resolv.conf` falls back to `scutil --dns`'s primary resolver.
+        std::fs::write(&conf, "").unwrap();
+        assert_eq!(pick("registry-1.docker.io", false).0, ["192.168.1.1:53", "[2001:db8::53]:53"]);
+
+        // End-to-end relay check: LAN resolver answers NXDOMAIN while VPN supplemental resolver
+        // answers 100.64.1.42 for `host.dev.corp.internal`.
+        let lan_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let lan_addr = lan_sock.local_addr().unwrap();
+        let vpn_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let vpn_addr = vpn_sock.local_addr().unwrap();
+        std::fs::write(&conf, format!("nameserver {}\nport {}\n", lan_addr.ip(), lan_addr.port())).unwrap();
+        let live_scutil = super::parse_scutil_dns(&format!(
+            "DNS configuration\n\nresolver #7\n  domain : dev.corp.internal\n  nameserver[0] : {}\n  port : {}\n  flags : Supplemental, Request A records, Request AAAA records\n",
+            vpn_addr.ip(),
+            vpn_addr.port()
+        ));
+        let vpn_srv = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, from) = vpn_sock.recv_from(&mut buf).unwrap();
+            let mut rep = buf[..n].to_vec();
+            rep[2] = 0x81;
+            rep[3] = 0x80;
+            rep[6..8].copy_from_slice(&1u16.to_be_bytes());
+            rep.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 100, 64, 1, 42]);
+            vpn_sock.send_to(&rep, from).unwrap();
+        });
+        let q = query("host.dev.corp.internal", 1);
+        let reply = super::resolve_relayed_query(&q, &conf, &resolvers, &live_scutil, false, None);
+        vpn_srv.join().unwrap();
+        drop(lan_sock);
+        assert_eq!(reply[3] & 0x0f, 0, "must resolve via VPN supplemental server, not NXDOMAIN");
+        assert_eq!(&reply[reply.len() - 4..], &[100, 64, 1, 42]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

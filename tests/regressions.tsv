@@ -397,6 +397,7 @@ publish-recreate-after-forge-build	#1089	recreating a container on the same publ
 entrypoint-image-empty	#1091	an image built with ENTRYPOINT [""] kept [""] and failed to start: executable file not found in $PATH
 crates/kiri-init/src/linux/layers.rs	#1068	layer unpack split PAX SCHILY.xattr.* records on 0x0a instead of reading each record by its decimal length prefix, failing with malformed pax extension when an xattr or POSIX ACL value contained 0x0a
 pax-xattr-newline	#1068	unpacking an image layer with 0x0a inside a PAX SCHILY.xattr.* value failed container creation with malformed pax extension
+crates/kiri/src/daemon/dns.rs	#1067	macOS DNS relay read only /etc/resolver/* and /etc/resolv.conf, returning NXDOMAIN for VPN split-DNS Supplemental domains in scutil --dns when a security NetworkExtension activated prefer_relay
 crates/kiri-init/src/linux/rmtree.rs	#1013	deep directory removal in kiri-init used recursive remove_dir_all, exhausting stack or file descriptors and failing on deep read-only trees
 crates/kiri-init/src/linux/tarnum.rs	#993	layer unpack failed on zero-mtime PAX XGlobalHeader entries and leading-NUL octal tar header fields
 bind-share-ancestors-and-proc-refused	#1013	macOS bind mounts did not block VM root/ancestors of /mnt/mac, /proc/<pid>/root/mnt/mac traversals, or symlinks escaping MAC_SHARES, nor revalidate stored mounts on start and cp

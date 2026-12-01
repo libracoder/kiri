@@ -2640,6 +2640,10 @@ fn watch_macos_routes(weak: std::sync::Weak<VmLink>, mut last: Vec<String>) {
                     // Drain any burst of route messages before dumping once.
                     // SAFETY: non-blocking recv into a local buffer.
                     while unsafe { libc::recv(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
+                    // Refresh `scutil --dns` split-DNS resolvers immediately when
+                    // a VPN connects or disconnects, even if a security network
+                    // extension already kept `current_egress_routes()` at 0.0.0.0/0 (#1067).
+                    super::dns::invalidate_scutil_cache();
                 }
             }
             None => std::thread::sleep(Duration::from_secs(2)),
