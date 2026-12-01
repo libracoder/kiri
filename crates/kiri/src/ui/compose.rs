@@ -124,7 +124,7 @@ pub const NO_COMPOSE_FILE: &str = "Made without a compose file";
 pub fn plain_path(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
             return PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
         if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
@@ -164,7 +164,7 @@ pub fn wsl_unc(f: &str) -> Option<(String, String)> {
         return None;
     }
     let rest = if let Some(after_q) = f.strip_prefix(r"\\?\") {
-        if f.contains('/') || after_q.len() < 4 || !after_q[..4].eq_ignore_ascii_case(r"UNC\") {
+        if f.contains('/') || !after_q.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
             return None;
         }
         after_q[4..].to_owned()
@@ -6585,6 +6585,34 @@ mod tests {
         assert_eq!(plain_path(PathBuf::from("/w/shop/compose.yaml")), PathBuf::from("/w/shop/compose.yaml"));
         let a = project_args(&Project { name: "shop".into(), dir: plain_path(PathBuf::from(r"\\?\C:\w")).to_string_lossy().into(), files: vec![plain_path(PathBuf::from(r"\\?\C:\w\compose.yaml")).to_string_lossy().into()], members: vec![], env_files: Vec::new() }, None);
         assert!(!a.iter().any(|x| x.starts_with(r"\\?\")), "{a:?}");
+
+        // Multi-byte UTF-8 (2-, 3-, and 4-byte characters) right after `C:\` and `\\?\` (#1087).
+        for (raw, want) in [
+            (r"\\?\C:\é\compose.yaml", r"C:\é\compose.yaml"),
+            (r"\\?\C:\桥\compose.yaml", r"C:\桥\compose.yaml"),
+            (r"\\?\C:\桥-compose-repro\compose.yaml", r"C:\桥-compose-repro\compose.yaml"),
+            (r"\\?\d:\🐳\compose.yaml", r"d:\🐳\compose.yaml"),
+            (r"\\?\unc\server\share\桥\compose.yaml", r"\\server\share\桥\compose.yaml"),
+            (r"\\?\UNC\服务器\共享\桥\compose.yaml", r"\\服务器\共享\桥\compose.yaml"),
+            (r"\\?\桥\compose.yaml", r"\\?\桥\compose.yaml"),
+            (r"\\?\a桥\compose.yaml", r"\\?\a桥\compose.yaml"),
+            (r"\\?\ab桥\compose.yaml", r"\\?\ab桥\compose.yaml"),
+            (r"\\?\abc桥\compose.yaml", r"\\?\abc桥\compose.yaml"),
+            (r"\\?\ab🐳\compose.yaml", r"\\?\ab🐳\compose.yaml"),
+        ] {
+            assert_eq!(plain_path(PathBuf::from(raw)), PathBuf::from(want), "{raw}");
+            let _ = wsl_unc(raw);
+            let _ = remote_path(raw);
+            let _ = valid_file(raw);
+        }
+        assert!(!remote_path(r"\\?\C:\桥\compose.yaml"));
+        assert!(!remote_path(r"\\?\C:\🐳\compose.yaml"));
+        assert!(remote_path(r"\\?\unc\服务器\共享\桥\compose.yaml"));
+        assert_eq!(
+            wsl_unc(r"\\?\UNC\wsl.localhost\Ubuntu\home\桥\🐳\compose.yaml"),
+            Some(("Ubuntu".into(), "/home/桥/🐳/compose.yaml".into()))
+        );
+        assert!(!remote_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\桥\🐳\compose.yaml"));
     }
 
     #[test]

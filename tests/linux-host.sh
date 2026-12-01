@@ -617,7 +617,13 @@ t fwdrop-nft-warning-gone "gone" "docker info --format '{{json .Warnings}}' | gr
 # A flush of the whole ruleset (nftables.service starting or reloading)
 # takes Kiri's own table: it is built again, or containers had no NAT.
 t fwdrop-flush-rebuilt "Example Domain" "nft flush ruleset; sleep 1; docker run --rm alpine wget -qO- -T 10 http://example.com"
-t fwdrop-cleanup "ok" "pkill -f '[h]ttp.server 8080'; ip netns del vm; ip link del virbr0; echo ok"
+# WSL 2's kiri-linux (bare alpine-minirootfs) has no iptables binary while sharing
+# init_net with Docker Desktop's iptables-nft filter table (#761, #1100): Kiri
+# installs its DOCKER-USER and INPUT rules directly via nf_tables netlink.
+t dockerfw-no-iptables-setup "ok" "apk del -q ufw iptables ip6tables >/dev/null 2>&1; ! command -v iptables >/dev/null && ([ ! -f /proc/sys/net/bridge/bridge-nf-call-iptables ] || { cat /proc/sys/net/bridge/bridge-nf-call-iptables > /tmp/bnf.761 && echo 1 > /proc/sys/net/bridge/bridge-nf-call-iptables; }) && nft add table ip filter && nft add chain ip filter DOCKER-USER && nft add rule ip filter DOCKER-USER return && nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }' && nft add rule ip filter FORWARD jump DOCKER-USER && nft add rule ip filter FORWARD drop && nft add chain ip filter INPUT '{ type filter hook input priority 0; policy drop; }' && nft add rule ip filter INPUT iifname lo accept && nft add rule ip filter INPUT ct state established,related accept && sleep 1 && echo ok"
+t dockerfw-no-iptables-rules "3 2" "echo \$(nft list chain ip filter DOCKER-USER | grep -c 'comment \"kiri\"') \$(nft list chain ip filter INPUT | grep -c 'comment \"kiri\"')"
+t dockerfw-no-iptables-traffic "Welcome to nginx Example Domain" "docker network create fw761 >/dev/null && docker run -d --name fw761w --network fw761 nginx:alpine >/dev/null && for i in \$(seq 20); do docker exec fw761w wget -qO- http://127.0.0.1 >/dev/null 2>&1 && break; sleep 0.2; done && p=\$(docker run --rm --network fw761 alpine wget -qO- -T 5 http://fw761w | grep -o 'Welcome to nginx') && e=\$(docker run --rm --network fw761 alpine wget -qO- -T 10 http://example.com | grep -o 'Example Domain'); docker rm -f fw761w >/dev/null; docker network rm fw761 >/dev/null; echo \"\$p \$e\""
+t fwdrop-cleanup "ok" "nft delete table ip filter 2>/dev/null || true; [ ! -f /tmp/bnf.761 ] || { cat /tmp/bnf.761 > /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || true; rm -f /tmp/bnf.761; }; pkill -f '[h]ttp.server 8080'; ip netns del vm; ip link del virbr0; echo ok"
 # Directory accounts and NSS groups outside /etc/passwd and /etc/group (#349):
 # the static engine uses getent (with clean env and bounded duration), admits
 # local, directory, merged local+NSS, initgroups-only (including high signed

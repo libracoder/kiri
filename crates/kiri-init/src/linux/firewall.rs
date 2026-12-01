@@ -7,10 +7,12 @@
 //!
 //! - iptables' FORWARD with policy drop (or an unconditional trailing
 //!   `DROP`/`REJECT` rule): set by Docker when it turns ip_forward on, by
-//!   ufw (its default), or by hand. Kiri adds three rules (`kiri_rules`) with
-//!   the host's own iptables, into Docker's DOCKER-USER chain when it is
-//!   there, else at the top of FORWARD, and allows gateway DNS on INPUT when
-//!   INPUT's policy is drop (ufw).
+//!   ufw (its default), or by hand. Kiri adds three rules (`kiri_rules`),
+//!   using the host's own iptables when installed or directly via `nf_tables`
+//!   netlink when there is no iptables binary (such as Kiri Linux in WSL 2
+//!   sharing `init_net` with Docker Desktop), into Docker's DOCKER-USER chain
+//!   when it is there, else at the top of FORWARD, and allows gateway DNS on
+//!   INPUT when INPUT's policy is drop (ufw).
 //! - firewalld: Kiri's bridges go into a runtime `kiri` zone with target
 //!   ACCEPT plus a `kiri-forwarding` policy (`ANY -> kiri`, target ACCEPT) so
 //!   both outbound multi-NIC/VPN traffic and inbound published-port DNAT work;
@@ -276,6 +278,9 @@ struct State {
     iptables: [[Rules; 2]; 2],
     /// Whether Kiri installed INPUT DNS port 53 rules (nft/legacy x v4/v6).
     input_dns: [[bool; 2]; 2],
+    /// Whether Kiri touched `nf_tables`'s `filter` table (IPv4, IPv6) during
+    /// this run, so `Why::Stop` removes any remaining Kiri rules by handle.
+    nft_touched: [bool; 2],
     firewalld: Rules,
     /// The firewalld (by `Hook::firewalld`) that `firewalld` is about.
     firewalld_seen: Option<u64>,
@@ -335,6 +340,8 @@ pub fn sync(why: Why, rebuild: impl Fn([bool; 2])) {
         let want_dns = hook.input_drop[i];
         // iptables-nft: its filter table is in nf_tables, read above.
         let rules = &mut st.iptables[0][i];
+        let had_nft_fwd = matches!(*rules, Rules::In(_));
+        let had_nft_dns = st.input_dns[0][i];
         if let Rules::In(chain) = *rules {
             // Gone with a flush, `iptables -F`, a restore of saved rules, or Docker appearing (FORWARD -> DOCKER-USER).
             if nft_target != Some(chain) || netlink::rules_with(family, "filter", chain, b"kiri\0").unwrap_or(0) < 3 {
@@ -351,22 +358,30 @@ pub fn sync(why: Why, rebuild: impl Fn([bool; 2])) {
         {
             *rules = Rules::None;
         }
-        let need_nft = (matches!(*rules, Rules::None) && nft_target.is_some()) || (want_dns && !st.input_dns[0][i]);
+        let stale_nft = (had_nft_fwd && nft_target.is_none()) || (had_nft_dns && !want_dns);
+        let need_nft = (matches!(*rules, Rules::None) && nft_target.is_some()) || (want_dns && !st.input_dns[0][i]) || stale_nft;
         if need_nft {
-            match sbin(&format!("{tool}-nft")).or_else(|| sbin(tool)) {
-                Some(path) => {
-                    let (r, dns_ok) = iptables_sync(&path, None, nft_target, want_dns);
-                    if nft_target.is_some() {
+            let mut synced = false;
+            if let Some(path) = sbin(&format!("{tool}-nft")).or_else(|| sbin(tool)) {
+                let (r, dns_ok) = iptables_sync(&path, None, nft_target, want_dns);
+                let fwd_in_nft = nft_target.is_none_or(|t| netlink::rules_with(family, "filter", t, b"kiri\0").unwrap_or(0) >= 3);
+                let dns_in_nft = !want_dns || netlink::rules_with(family, "filter", INPUT, b"kiri\0").unwrap_or(0) >= 2;
+                if !r.failed() && (!want_dns || dns_ok) && fwd_in_nft && dns_in_nft {
+                    if nft_target.is_some() || had_nft_fwd {
                         *rules = r;
                     }
                     st.input_dns[0][i] = want_dns && dns_ok;
+                    st.nft_touched[i] |= nft_target.is_some() || want_dns;
+                    synced = true;
                 }
-                None => {
-                    if let Some(target) = nft_target {
-                        eprintln!("kiri-init: iptables' {target} chain drops forwarded traffic on this host, but there is no {tool} to let Kiri's containers through it");
-                        *rules = Rules::Failed(target);
-                    }
+            }
+            if !synced {
+                let (r, ok) = nft_filter_sync(family, tool, nft_target, want_dns);
+                if nft_target.is_some() || had_nft_fwd {
+                    *rules = r;
                 }
+                st.input_dns[0][i] = want_dns && ok;
+                st.nft_touched[i] |= !r.failed() && (nft_target.is_some() || want_dns);
             }
         }
         if rules.failed() {
@@ -473,6 +488,32 @@ fn iptables_sync(tool: &Path, listing: Option<&str>, target: Option<&'static str
         }
     };
     (r, ok)
+}
+
+/// Brings Kiri's rules in `iptables-nft`'s `filter` table of `family` in line
+/// directly over `NETLINK_NETFILTER` when no `iptables` binary is installed
+/// (such as Kiri Linux on WSL 2) or when `iptables` cannot update `nf_tables`.
+fn nft_filter_sync(family: u8, tool: &str, target: Option<&'static str>, allow_dns_input: bool) -> (Rules, bool) {
+    match netlink::sync_filter_rules(family, target, allow_dns_input) {
+        Ok(()) => {
+            let r = match target {
+                Some(t) => {
+                    eprintln!("kiri-init: the host's firewall drops forwarded traffic: Kiri's containers pass it by rules in {tool}' {t} chain (nf_tables)");
+                    Rules::In(t)
+                }
+                None => Rules::None,
+            };
+            (r, true)
+        }
+        Err(e) => {
+            if let Some(t) = target {
+                eprintln!("kiri-init: rules for Kiri's containers could not be added to {tool}' {t} chain via nf_tables: {e}");
+            } else if allow_dns_input {
+                eprintln!("kiri-init: DNS rules for Kiri's containers could not be added to {tool}' INPUT chain via nf_tables: {e}");
+            }
+            (target.map_or(Rules::None, Rules::Failed), false)
+        }
+    }
 }
 
 const ZONE_KIRI: &str = "kiri";
@@ -590,16 +631,25 @@ fn firewalld(st: &mut State, seen: Option<u64>, policies_hook: bool, why: Why, w
 /// and its bridges out of firewalld's zone, unless the administrator put
 /// them there for good (the permanent configuration).
 fn stop(st: &mut State) {
-    for (backend, suffix) in ["-nft", "-legacy"].into_iter().enumerate() {
-        for (i, tool) in ["iptables", "ip6tables"].into_iter().enumerate() {
-            if (matches!(st.iptables[backend][i], Rules::In(_)) || st.input_dns[backend][i])
-                && let Some(path) = sbin(&format!("{tool}{suffix}")).or_else(|| sbin(tool))
-            {
+    for (i, (family, tool)) in [(NFPROTO_IPV4, "iptables"), (NFPROTO_IPV6, "ip6tables")].into_iter().enumerate() {
+        if matches!(st.iptables[0][i], Rules::In(_)) || st.input_dns[0][i] || st.nft_touched[i] {
+            if let Some(path) = sbin(&format!("{tool}-nft")).or_else(|| sbin(tool)) {
                 iptables_sync(&path, None, None, false);
             }
-            st.iptables[backend][i] = Rules::None;
-            st.input_dns[backend][i] = false;
+            if let Err(e) = netlink::sync_filter_rules(family, None, false) {
+                eprintln!("kiri-init: {tool} rules for Kiri's containers could not all be removed via nf_tables: {e}");
+            }
         }
+        st.iptables[0][i] = Rules::None;
+        st.input_dns[0][i] = false;
+        st.nft_touched[i] = false;
+        if (matches!(st.iptables[1][i], Rules::In(_)) || st.input_dns[1][i])
+            && let Some(path) = sbin(&format!("{tool}-legacy")).or_else(|| sbin(tool))
+        {
+            iptables_sync(&path, None, None, false);
+        }
+        st.iptables[1][i] = Rules::None;
+        st.input_dns[1][i] = false;
     }
     if let Rules::In(zone) = st.firewalld
         && let Some(cmd) = sbin("firewall-cmd")
@@ -648,9 +698,16 @@ fn write_warnings(st: &mut State, text: String) {
     st.warnings = text;
 }
 
+#[cfg(test)]
+static FORCE_NO_IPTABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// An administrator's program (iptables) by name, wherever the host keeps
 /// it: the agent's PATH may lack the sbin folders.
 fn sbin(name: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if FORCE_NO_IPTABLES.load(std::sync::atomic::Ordering::Relaxed) && name.contains("tables") {
+        return None;
+    }
     let path = std::env::var("PATH").unwrap_or_default();
     path.split(':')
         .chain(["/usr/sbin", "/sbin", "/usr/local/sbin", "/usr/bin", "/bin"])
@@ -803,5 +860,253 @@ mod tests {
         assert!(compute_forwarding_blocked(true, false, false));
         assert!(compute_forwarding_blocked(false, true, false));
         assert!(compute_forwarding_blocked(false, false, true));
+    }
+
+    /// Real Linux network-namespace packet-forwarding test (#761, #1100):
+    /// reproduces WSL 2 `kiri-linux` sharing `init_net` with Docker Desktop's
+    /// `iptables-nft` `ip filter` (`FORWARD` policy `DROP`, `DOCKER-USER`,
+    /// `INPUT` policy `DROP`, `bridge-nf-call-iptables = 1`) and `ip nat`,
+    /// with no `/sbin/iptables` binary installed.
+    #[test]
+    fn wsl_nft_docker_user_and_input_drop_forwarding_without_iptables_binary() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use super::super::{net, sys};
+
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+
+        let spawn_netns_holder = || -> (libc::pid_t, std::fs::File) {
+            let mut pipe = [0; 2];
+            assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    libc::close(pipe[0]);
+                    if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                        libc::_exit(1);
+                    }
+                    let _ = libc::write(pipe[1], b"1".as_ptr().cast(), 1);
+                    libc::close(pipe[1]);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            unsafe { libc::close(pipe[1]) };
+            let mut b = [0u8; 1];
+            assert_eq!(unsafe { libc::read(pipe[0], b.as_mut_ptr().cast(), 1) }, 1);
+            unsafe { libc::close(pipe[0]) };
+            let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).expect("open child netns");
+            (pid, ns)
+        };
+
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                libc::alarm(25);
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(2);
+                }
+            }
+            netlink::reset_own_netns_cache();
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            FORCE_NO_IPTABLES.store(true, Ordering::SeqCst);
+
+            let _ = std::process::Command::new("modprobe").arg("br_netfilter").status();
+            sys::write_file("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+            let bridge_nf_path = Path::new("/proc/sys/net/bridge/bridge-nf-call-iptables");
+            let bridge_nf_active = bridge_nf_path.exists() && sys::write_file("/proc/sys/net/bridge/bridge-nf-call-iptables", "1").is_ok();
+
+            let (up_pid, up_ns) = spawn_netns_holder();
+            let (c1_pid, c1_ns) = spawn_netns_holder();
+            let (c2_pid, c2_ns) = spawn_netns_holder();
+
+            // Uplink veth pair: eth0 (192.0.2.1/24) in host netns <-> up0 (192.0.2.2/24) in up_ns.
+            // Note up_ns has NO route back to 10.89.7.0/24, so egress TCP only succeeds when masqueraded!
+            let mut nl = netlink::Netlink::open(libc::NETLINK_ROUTE).unwrap();
+            netlink::set_up(&mut nl, 1).unwrap();
+            netlink::create_veth_pair(&mut nl, "eth0", &up_ns, "up0").unwrap();
+            let eth0 = netlink::index_of("eth0").unwrap();
+            netlink::add_address(&mut nl, eth0, [192, 0, 2, 1], 24).unwrap();
+            netlink::set_up(&mut nl, eth0).unwrap();
+            netlink::add_default_route(&mut nl, eth0, [192, 0, 2, 2]).unwrap();
+            netlink::in_netns(&up_ns, || {
+                let mut unl = netlink::Netlink::open(libc::NETLINK_ROUTE)?;
+                netlink::set_up(&mut unl, 1)?;
+                let up0 = netlink::index_of("up0")?;
+                netlink::add_address(&mut unl, up0, [192, 0, 2, 2], 24)?;
+                netlink::set_up(&mut unl, up0)
+            })
+            .unwrap();
+
+            // Attach two containers on kiri7 (10.89.7.1/24) and install Kiri's ip kiri NAT/forward table.
+            let mut bridges = net::Bridges::default();
+            net::attach_container(&mut bridges, "kiri7", "kv7a", c1_pid, None, [10, 89, 7, 2], 24, [10, 89, 7, 1], None, None, net::Plug::default()).unwrap();
+            net::attach_container(&mut bridges, "kiri7", "kv7b", c2_pid, None, [10, 89, 7, 3], 24, [10, 89, 7, 1], None, None, net::Plug::default()).unwrap();
+            netlink::install_nat_full(
+                0,
+                net::HOST_ADDR,
+                net::HOST_RELAY_PORT,
+                false,
+                &[],
+                [0; 4],
+                &["kiri7".to_owned()],
+                &[],
+                None,
+                0,
+                &[],
+                &[],
+                None,
+                &[([10, 89, 7, 0], 24)],
+                true,
+            )
+            .unwrap();
+
+            // Install Docker Desktop's `ip filter` (FORWARD DROP -> DOCKER-USER, INPUT DROP) + `ip nat`.
+            netlink::install_test_docker_filter(true, true, true).unwrap();
+
+            let up_listener = netlink::in_netns(&up_ns, || TcpListener::bind("192.0.2.2:18080")).unwrap();
+            up_listener.set_nonblocking(true).unwrap();
+            let c2_listener = netlink::in_netns(&c2_ns, || TcpListener::bind("10.89.7.3:16379")).unwrap();
+            c2_listener.set_nonblocking(true).unwrap();
+            let gw_dns_udp = UdpSocket::bind("10.89.7.1:53").unwrap();
+            gw_dns_udp.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+            let gw_dns_tcp = TcpListener::bind("10.89.7.1:53").unwrap();
+            gw_dns_tcp.set_nonblocking(true).unwrap();
+            let gw_other_udp = UdpSocket::bind("10.89.7.1:19999").unwrap();
+            gw_other_udp.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+
+            let up_addr = SocketAddr::from(([192, 0, 2, 2], 18080));
+            let c2_addr = SocketAddr::from(([10, 89, 7, 3], 16379));
+            let gw_dns_addr = SocketAddr::from(([10, 89, 7, 1], 53));
+
+            // Before `firewall::sync`: egress (and same-bridge under br_netfilter, plus gateway DNS) are dropped!
+            assert!(
+                netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&up_addr, Duration::from_millis(150))).is_err(),
+                "egress must be dropped before firewall::sync"
+            );
+            if bridge_nf_active {
+                assert!(
+                    netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&c2_addr, Duration::from_millis(150))).is_err(),
+                    "same-bridge traffic must be dropped before firewall::sync when bridge-nf-call-iptables=1"
+                );
+            }
+            let c1_udp = netlink::in_netns(&c1_ns, || UdpSocket::bind("10.89.7.2:0")).unwrap();
+            c1_udp.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            c1_udp.send_to(b"pre", gw_dns_addr).unwrap();
+            let mut dbuf = [0u8; 16];
+            assert!(gw_dns_udp.recv_from(&mut dbuf).is_err(), "gateway UDP 53 must be dropped under INPUT DROP before sync");
+
+            // Sync with no iptables binary: Kiri installs rules directly via NETLINK_NETFILTER.
+            sync(Why::Start, |_| {});
+            assert!(!forwarding_blocked(), "forwarding must not be marked blocked after netlink filter sync");
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri\0").unwrap(), 3);
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri\0").unwrap(), 2);
+
+            // 1) Same-bridge Container A (10.89.7.2) -> Container B (10.89.7.3) TCP echo succeeds.
+            let mut c1_to_c2 = netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&c2_addr, Duration::from_secs(2))).expect("container-to-container TCP");
+            c1_to_c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut c2_peer, c2_from) = c2_listener.accept().expect("c2 accept");
+            assert_eq!(c2_from.ip(), Ipv4Addr::new(10, 89, 7, 2));
+            c2_peer.set_nonblocking(false).unwrap();
+            c2_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c1_to_c2.write_all(b"ping-peer").unwrap();
+            let mut buf9 = [0u8; 9];
+            c2_peer.read_exact(&mut buf9).unwrap();
+            assert_eq!(&buf9, b"ping-peer");
+            c2_peer.write_all(b"pong-peer").unwrap();
+            c1_to_c2.read_exact(&mut buf9).unwrap();
+            assert_eq!(&buf9, b"pong-peer");
+
+            // 2) Container A (10.89.7.2) -> Uplink peer (192.0.2.2) TCP echo via NAT masquerade succeeds.
+            let mut c1_to_up = netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&up_addr, Duration::from_secs(2))).expect("container egress TCP");
+            c1_to_up.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut up_peer, up_from) = up_listener.accept().expect("uplink accept");
+            assert_eq!(up_from.ip(), Ipv4Addr::new(192, 0, 2, 1), "egress source IP must be masqueraded to host uplink");
+            up_peer.set_nonblocking(false).unwrap();
+            up_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c1_to_up.write_all(b"ping-wan!").unwrap();
+            up_peer.read_exact(&mut buf9).unwrap();
+            assert_eq!(&buf9, b"ping-wan!");
+            up_peer.write_all(b"pong-wan!").unwrap();
+            c1_to_up.read_exact(&mut buf9).unwrap();
+            assert_eq!(&buf9, b"pong-wan!");
+
+            // 3) Container A -> Gateway (10.89.7.1:53) UDP and TCP DNS succeed under INPUT DROP, while port 19999 stays dropped.
+            gw_dns_udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c1_udp.send_to(b"dns-q", gw_dns_addr).unwrap();
+            let (n, dns_from) = gw_dns_udp.recv_from(&mut dbuf).expect("gateway UDP 53 recv");
+            assert_eq!(&dbuf[..n], b"dns-q");
+            gw_dns_udp.send_to(b"dns-a", dns_from).unwrap();
+            let (n, _) = c1_udp.recv_from(&mut dbuf).expect("container UDP 53 reply");
+            assert_eq!(&dbuf[..n], b"dns-a");
+
+            let mut c1_dns_tcp = netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&gw_dns_addr, Duration::from_secs(2))).expect("gateway TCP 53");
+            c1_dns_tcp.write_all(b"tcp53").unwrap();
+            let (mut gw_tcp_peer, _) = gw_dns_tcp.accept().expect("gateway TCP 53 accept");
+            gw_tcp_peer.set_nonblocking(false).unwrap();
+            gw_tcp_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf5 = [0u8; 5];
+            gw_tcp_peer.read_exact(&mut buf5).unwrap();
+            assert_eq!(&buf5, b"tcp53");
+
+            c1_udp.send_to(b"nope", SocketAddr::from(([10, 89, 7, 1], 19999))).unwrap();
+            assert!(gw_other_udp.recv_from(&mut dbuf).is_err(), "non-DNS host ports must remain blocked under INPUT DROP");
+
+            // 4) Re-sync on Event and Bridge is idempotent (never doubles rules).
+            sync(Why::Event, |_| {});
+            sync(Why::Bridge, |_| {});
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri\0").unwrap(), 3);
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri\0").unwrap(), 2);
+
+            // 5) `Why::Stop` removes every Kiri rule from DOCKER-USER and INPUT, and forwarding is dropped again.
+            drop(c1_to_c2);
+            drop(c2_peer);
+            drop(c1_to_up);
+            drop(up_peer);
+            sync(Why::Stop, |_| {});
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri").unwrap(), 0);
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", FORWARD, b"kiri").unwrap(), 0);
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri").unwrap(), 0);
+            assert!(
+                netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&up_addr, Duration::from_millis(150))).is_err(),
+                "egress must be dropped again after Why::Stop"
+            );
+
+            // 6) Target migration: starts in `FORWARD` (no `DOCKER-USER`), then moves cleanly to `DOCKER-USER` when Docker appears.
+            netlink::install_test_docker_filter(false, false, false).unwrap();
+            sync(Why::Start, |_| {});
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", FORWARD, b"kiri\0").unwrap(), 3);
+            assert!(netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&up_addr, Duration::from_secs(2))).is_ok());
+
+            netlink::install_test_docker_filter(true, false, false).unwrap();
+            // Simulate a crashed engine having left rules in FORWARD while DOCKER-USER also exists.
+            netlink::sync_filter_rules(NFPROTO_IPV4, Some(FORWARD), false).unwrap();
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", FORWARD, b"kiri\0").unwrap(), 3);
+            sync(Why::Start, |_| {});
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", FORWARD, b"kiri").unwrap(), 0, "stale FORWARD rules removed when moving to DOCKER-USER");
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri\0").unwrap(), 3);
+            assert!(netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&up_addr, Duration::from_secs(2))).is_ok());
+
+            sync(Why::Stop, |_| {});
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri").unwrap(), 0);
+
+            unsafe {
+                libc::kill(up_pid, libc::SIGKILL);
+                libc::kill(c1_pid, libc::SIGKILL);
+                libc::kill(c2_pid, libc::SIGKILL);
+                libc::_exit(0);
+            }
+        }
+
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "netns firewall test child failed: {status:#x}");
     }
 }

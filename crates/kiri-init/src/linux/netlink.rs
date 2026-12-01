@@ -314,6 +314,90 @@ pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std:
     }
 }
 
+#[cfg(test)]
+pub fn create_veth_pair(nl: &mut Netlink, host: &str, netns: &std::fs::File, peer: &str) -> io::Result<()> {
+    let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
+    m.raw(&ifinfo(0, libc::IFF_UP as u32, libc::IFF_UP as u32)).attr_str(IFLA_IFNAME, host);
+    m.nest(IFLA_LINKINFO).attr_str(IFLA_INFO_KIND, "veth");
+    m.nest(IFLA_INFO_DATA).nest(VETH_INFO_PEER);
+    m.raw(&ifinfo(0, 0, 0)).attr_str(IFLA_IFNAME, peer).attr_u32(IFLA_NET_NS_FD, netns.as_raw_fd() as u32);
+    m.end().end().end();
+    nl.request(&mut [m])
+}
+
+#[cfg(test)]
+pub fn install_test_docker_filter(with_docker_user: bool, input_drop: bool, with_ip_nat: bool) -> io::Result<()> {
+    let v4 = libc::NFPROTO_IPV4 as u8;
+    let mut begin = Msg::new(NFNL_MSG_BATCH_BEGIN, 0);
+    begin.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    let mut add_flt = nft_in(v4, NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
+    add_flt.attr_str(1, "filter");
+    let mut del_flt = nft_in(v4, NFT_MSG_DELTABLE, NLM_F_ACK);
+    del_flt.attr_str(1, "filter");
+    let mut new_flt = nft_in(v4, NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
+    new_flt.attr_str(1, "filter");
+
+    let mut input = nft_in(v4, NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
+    input.attr_str(1, "filter").attr_str(3, "INPUT");
+    input.nest(4).attr_be32(1, 1).attr_be32(2, 0).end();
+    input.attr_be32(5, if input_drop { libc::NF_DROP as u32 } else { libc::NF_ACCEPT as u32 }).attr_str(7, "filter");
+
+    let mut input_est = nft_in(v4, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    input_est.attr_str(1, "filter").attr_str(2, "INPUT");
+    input_est.nest(4);
+    let mask = CT_ESTABLISHED | CT_RELATED;
+    input_est.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 0).end().end();
+    input_est.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    input_est.nest(4).attr(1, &mask.to_ne_bytes()).end().nest(5).attr(1, &0u32.to_ne_bytes()).end().end().end();
+    input_est.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &0u32.to_ne_bytes()).end().end().end();
+    input_est.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    input_est.end();
+
+    let mut fwd = nft_in(v4, NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
+    fwd.attr_str(1, "filter").attr_str(3, "FORWARD");
+    fwd.nest(4).attr_be32(1, 2).attr_be32(2, 0).end();
+    fwd.attr_be32(5, libc::NF_DROP as u32).attr_str(7, "filter");
+
+    let mut msgs = vec![begin, add_flt, del_flt, new_flt, input, input_est, fwd];
+    if with_docker_user {
+        let mut du = nft_in(v4, NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
+        du.attr_str(1, "filter").attr_str(3, "DOCKER-USER");
+        let mut du_ret = nft_in(v4, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+        du_ret.attr_str(1, "filter").attr_str(2, "DOCKER-USER");
+        du_ret.nest(4);
+        du_ret.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, -5i32 as u32).end().end().end().end();
+        du_ret.end();
+        let mut jump = nft_in(v4, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+        jump.attr_str(1, "filter").attr_str(2, "FORWARD");
+        jump.nest(4);
+        jump.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, -3i32 as u32).attr_str(2, "DOCKER-USER").end().end().end().end();
+        jump.end();
+        msgs.extend([du, du_ret, jump]);
+    }
+    let mut fwd_drop = nft_in(v4, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    fwd_drop.attr_str(1, "filter").attr_str(2, "FORWARD");
+    fwd_drop.nest(4);
+    fwd_drop.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_DROP as u32).end().end().end().end();
+    fwd_drop.end();
+    msgs.push(fwd_drop);
+
+    if with_ip_nat {
+        let mut nat_tbl = nft_in(v4, NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
+        nat_tbl.attr_str(1, "nat");
+        let mut nat_post = nft_in(v4, NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
+        nat_post.attr_str(1, "nat").attr_str(3, "POSTROUTING");
+        nat_post.nest(4).attr_be32(1, 4).attr_be32(2, 100).end();
+        nat_post.attr_be32(5, libc::NF_ACCEPT as u32).attr_str(7, "nat");
+        msgs.extend([nat_tbl, nat_post]);
+    }
+
+    let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
+    end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    msgs.push(end);
+    let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
+    nl.request(&mut msgs)
+}
+
 /// `ip link set dev <name> type bridge_slave isolated on`: the bridge port
 /// forwards nothing to another isolated port, so containers on the same
 /// network cannot reach each other (Docker's `enable_icc=false`), while the
@@ -478,6 +562,11 @@ pub fn index_in(netns: &std::fs::File, name: &str) -> io::Result<i32> {
 
 thread_local! {
     static OWN_NETNS: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn reset_own_netns_cache() {
+    OWN_NETNS.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn own_netns_fd() -> io::Result<i32> {
@@ -1563,6 +1652,179 @@ pub fn has_unconditional_forward_drop(family: u8) -> io::Result<bool> {
     Ok(found)
 }
 
+/// `NFTA_RULE_USERDATA` TLV for `comment "kiri"` (`NFTNL_UDATA_RULE_COMMENT = 0`,
+/// length 5, `"kiri\0"`), understood by both `nft` and `iptables-nft`.
+pub const KIRI_RULE_COMMENT: &[u8] = &[0, 5, b'k', b'i', b'r', b'i', 0];
+
+fn udata_has_kiri_comment(mut b: &[u8]) -> bool {
+    while b.len() >= 2 {
+        let (ty, len) = (b[0], b[1] as usize);
+        let Some(val) = b.get(2..2 + len) else { break };
+        if ty == 0 && (val == b"kiri\0" || val == b"kiri") {
+            return true;
+        }
+        b = &b[2 + len..];
+    }
+    false
+}
+
+fn exprs_have_kiri_comment(exprs: &[u8]) -> bool {
+    attrs(exprs).any(|(_, elem)| {
+        let mut name = None;
+        let mut data = &[][..];
+        for (t, d) in attrs(elem) {
+            match t {
+                1 => name = Some(nl_str(d)),
+                2 => data = d,
+                _ => {}
+            }
+        }
+        if name.as_deref() != Some("match") {
+            return false;
+        }
+        let mut match_name = None;
+        let mut info = &[][..];
+        for (t, d) in attrs(data) {
+            match t {
+                1 => match_name = Some(nl_str(d)),
+                3 => info = d,
+                _ => {}
+            }
+        }
+        match_name.as_deref() == Some("comment") && info.starts_with(b"kiri\0")
+    })
+}
+
+/// Extracts `NFTA_RULE_HANDLE` from a `NFT_MSG_NEWRULE` payload (after the
+/// 16-byte `nlmsghdr`) when the rule carries Kiri's exact `"kiri"` comment in
+/// either `NFTA_RULE_USERDATA` or an `xt_comment` match expression.
+fn kiri_rule_handle(p: &[u8]) -> Option<u64> {
+    let mut handle = None;
+    let mut ours = false;
+    for (ty, data) in attrs(p.get(4..)?) {
+        match ty {
+            3 => handle = data.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes),
+            4 if exprs_have_kiri_comment(data) => ours = true,
+            7 if udata_has_kiri_comment(data) => ours = true,
+            _ => {}
+        }
+    }
+    ours.then_some(handle).flatten()
+}
+
+/// Builds an `NF_ACCEPT` rule inserted at the head of `chain` in `filter` of
+/// `family` (no `NLM_F_APPEND`, so `nf_tables` prepends at index 0), tagged
+/// with [`KIRI_RULE_COMMENT`].
+fn filter_accept_rule_head(family: u8, chain: &str, build: impl FnOnce(&mut Msg)) -> Msg {
+    let mut r = nft_in(family, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE);
+    r.attr_str(1, "filter").attr_str(2, chain);
+    r.nest(4);
+    build(&mut r);
+    r.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    r.end();
+    r.attr(7, KIRI_RULE_COMMENT);
+    r
+}
+
+/// Kiri's three forward rules for `DOCKER-USER` or `FORWARD` in `filter` of
+/// `family`, ordered last-to-first so prepending each at the head leaves:
+/// 1. `iifname "kiri*" oifname != "kiri*" accept`
+/// 2. `iifname "kiri*" ct state established,related accept`
+/// 3. `oifname "kiri*" accept`
+fn filter_forward_rules_head(family: u8, chain: &str) -> [Msg; 3] {
+    let into = filter_accept_rule_head(family, chain, |r| {
+        r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 7).end().end();
+        r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    });
+    let replies = filter_accept_rule_head(family, chain, |r| {
+        r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+        r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+        let mask = CT_ESTABLISHED | CT_RELATED;
+        r.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 0).end().end();
+        r.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+        r.nest(4).attr(1, &mask.to_ne_bytes()).end().nest(5).attr(1, &0u32.to_ne_bytes()).end().end().end();
+        r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &0u32.to_ne_bytes()).end().end().end();
+    });
+    let out = filter_accept_rule_head(family, chain, |r| {
+        r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+        r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+        r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 7).end().end();
+        r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    });
+    [into, replies, out]
+}
+
+/// Kiri's two DNS `INPUT` rules (`iifname "kiri*" meta l4proto { udp, tcp } th dport 53 accept`),
+/// ordered TCP-then-UDP so prepending at the head leaves UDP first and TCP second.
+fn filter_dns_input_rules_head(family: u8) -> [Msg; 2] {
+    let port_rule = |proto: u8| {
+        filter_accept_rule_head(family, "INPUT", |r| {
+            r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+            r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[proto]).end().end().end();
+            r.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
+            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
+        })
+    };
+    [port_rule(libc::IPPROTO_TCP as u8), port_rule(libc::IPPROTO_UDP as u8)]
+}
+
+fn del_filter_rule_handle(family: u8, chain: &str, handle: u64) -> Msg {
+    let mut m = nft_in(family, NFT_MSG_DELRULE, NLM_F_ACK);
+    m.attr_str(1, "filter").attr_str(2, chain).attr(3, &handle.to_be_bytes());
+    m
+}
+
+fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<&str>, allow_dns_input: bool) -> Vec<Msg> {
+    if existing.is_empty() && target.is_none() && !allow_dns_input {
+        return Vec::new();
+    }
+    let mut begin = Msg::new(NFNL_MSG_BATCH_BEGIN, 0);
+    begin.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    let mut msgs = vec![begin];
+    for &(chain, handle) in existing {
+        msgs.push(del_filter_rule_handle(family, chain, handle));
+    }
+    if let Some(chain) = target {
+        msgs.extend(filter_forward_rules_head(family, chain));
+    }
+    if allow_dns_input {
+        msgs.extend(filter_dns_input_rules_head(family));
+    }
+    let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
+    end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    msgs.push(end);
+    msgs
+}
+
+/// Atomically brings Kiri's rules in `iptables-nft`'s `filter` table of `family`
+/// (`DOCKER-USER`, `FORWARD`, and `INPUT`) in line via `NETLINK_NETFILTER`,
+/// without requiring an `iptables` or `ip6tables` binary in user space.
+pub fn sync_filter_rules(family: u8, target: Option<&str>, allow_dns_input: bool) -> io::Result<()> {
+    const MANAGED_CHAINS: [&str; 3] = ["DOCKER-USER", "FORWARD", "INPUT"];
+    for attempt in 0..2 {
+        let mut existing: Vec<(&'static str, u64)> = Vec::new();
+        for chain in MANAGED_CHAINS {
+            dump_chain_rules(family, "filter", chain, |p| {
+                if let Some(h) = kiri_rule_handle(p) {
+                    existing.push((chain, h));
+                }
+            })?;
+        }
+        let mut batch = build_filter_sync_batch(family, &existing, target, allow_dns_input);
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
+        match nl.request(&mut batch) {
+            Err(e) if attempt == 0 && e.raw_os_error() == Some(libc::ENOENT) => continue,
+            r => return r,
+        }
+    }
+    Ok(())
+}
+
 /// Opens a non-blocking, close-on-exec netlink multicast socket joined to `groups`.
 fn netlink_events(protocol: libc::c_int, groups: u32) -> io::Result<OwnedFd> {
     // SAFETY: plain socket creation; owned immediately.
@@ -2476,5 +2738,76 @@ mod tests {
 
         assert_eq!(names(v6_in[2]), ["meta", "cmp", "immediate"], "v4-only internal bridge drops all IPv6 input");
         assert_eq!(verdict(v6_in[2]), libc::NF_DROP as u32);
+    }
+
+    /// Native `nf_tables` `filter` sync (#761, #1100):
+    /// 1. Encodes `KIRI_RULE_COMMENT` as `NFTNL_UDATA_RULE_COMMENT = 0, len = 5, "kiri\0"`.
+    /// 2. Extracts `NFTA_RULE_HANDLE` from both `NFTA_RULE_USERDATA` and legacy `xt_comment`
+    ///    matches while ignoring rules commented with `"kiri-other"` or uncommented rules.
+    /// 3. Deletes stale handles across `FORWARD`, `DOCKER-USER`, and `INPUT`, and prepends
+    ///    new rules without `NLM_F_APPEND` in reverse order so `[out, replies, into]` and
+    ///    `[udp 53, tcp 53]` sit at the head of their chains for IPv4 and IPv6.
+    #[test]
+    fn filter_sync_batch_encodes_udata_comment_deletes_handles_and_prepends_in_order() {
+        assert_eq!(KIRI_RULE_COMMENT, &[0, 5, b'k', b'i', b'r', b'i', 0]);
+        assert!(udata_has_kiri_comment(KIRI_RULE_COMMENT));
+        assert!(!udata_has_kiri_comment(&[0, 10, b'k', b'i', b'r', b'i', b'-', b'u', b's', b'e', b'r', 0]));
+
+        let mut udata_rule = nft(NFT_MSG_NEWRULE, 0);
+        udata_rule.attr_str(1, "filter").attr_str(2, "DOCKER-USER").attr(3, &42u64.to_be_bytes());
+        udata_rule.nest(4).nest(1).attr_str(1, "counter").end().end();
+        udata_rule.attr(7, KIRI_RULE_COMMENT);
+        assert_eq!(kiri_rule_handle(&udata_rule.buf[16..]), Some(42));
+
+        let mut xt_info = [0u8; 32];
+        xt_info[..5].copy_from_slice(b"kiri\0");
+        let mut xt_rule = nft(NFT_MSG_NEWRULE, 0);
+        xt_rule.attr_str(1, "filter").attr_str(2, "FORWARD").attr(3, &99u64.to_be_bytes());
+        xt_rule.nest(4).nest(1).attr_str(1, "match").nest(2).attr_str(1, "comment").attr_be32(2, 0).attr(3, &xt_info).end().end().end();
+        assert_eq!(kiri_rule_handle(&xt_rule.buf[16..]), Some(99));
+
+        let mut foreign_rule = nft(NFT_MSG_NEWRULE, 0);
+        foreign_rule.attr_str(1, "filter").attr_str(2, "DOCKER-USER").attr(3, &7u64.to_be_bytes());
+        foreign_rule.nest(4).nest(1).attr_str(1, "counter").end().end();
+        foreign_rule.attr(7, &[0, 11, b'k', b'i', b'r', b'i', b'-', b'o', b't', b'h', b'e', b'r', 0]);
+        assert_eq!(kiri_rule_handle(&foreign_rule.buf[16..]), None);
+
+        assert!(build_filter_sync_batch(libc::NFPROTO_IPV4 as u8, &[], None, false).is_empty());
+
+        for family in [libc::NFPROTO_IPV4 as u8, libc::NFPROTO_IPV6 as u8] {
+            let existing = [("FORWARD", 11u64), ("INPUT", 22u64)];
+            let batch = build_filter_sync_batch(family, &existing, Some("DOCKER-USER"), true);
+            let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
+            let msg_flags = |m: &Msg| u16::from_ne_bytes([m.buf[6], m.buf[7]]);
+            let delrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELRULE;
+            let newrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE;
+
+            assert_eq!(msg_ty(&batch[0]), NFNL_MSG_BATCH_BEGIN);
+            assert_eq!(msg_ty(batch.last().unwrap()), NFNL_MSG_BATCH_END);
+
+            let dels: Vec<&Msg> = batch.iter().filter(|m| msg_ty(m) == delrule).collect();
+            assert_eq!(dels.len(), 2);
+            assert_eq!(get(&attrs(&dels[0].buf[20..]), 2), b"FORWARD\0");
+            assert_eq!(get(&attrs(&dels[0].buf[20..]), 3), &11u64.to_be_bytes());
+            assert_eq!(get(&attrs(&dels[1].buf[20..]), 2), b"INPUT\0");
+            assert_eq!(get(&attrs(&dels[1].buf[20..]), 3), &22u64.to_be_bytes());
+
+            let adds: Vec<&Msg> = batch.iter().filter(|m| msg_ty(m) == newrule).collect();
+            assert_eq!(adds.len(), 5);
+            for r in &adds {
+                assert_eq!(r.buf[16], family);
+                assert_eq!(msg_flags(r) & 0x800, 0, "must omit NLM_F_APPEND so rules insert at the head of the chain");
+                let top = attrs(&r.buf[20..]);
+                assert_eq!(get(&top, 1), b"filter\0");
+                assert_eq!(get(&top, 7), KIRI_RULE_COMMENT);
+            }
+            // Forward rules are emitted [into, replies, out] so head-insertion leaves [out, replies, into].
+            assert_eq!(get(&attrs(&adds[0].buf[20..]), 2), b"DOCKER-USER\0");
+            assert_eq!(get(&attrs(&adds[1].buf[20..]), 2), b"DOCKER-USER\0");
+            assert_eq!(get(&attrs(&adds[2].buf[20..]), 2), b"DOCKER-USER\0");
+            // DNS rules are emitted [tcp 53, udp 53] so head-insertion leaves [udp 53, tcp 53].
+            assert_eq!(get(&attrs(&adds[3].buf[20..]), 2), b"INPUT\0");
+            assert_eq!(get(&attrs(&adds[4].buf[20..]), 2), b"INPUT\0");
+        }
     }
 }

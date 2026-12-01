@@ -434,11 +434,12 @@ fn collapse_specs(specs: Vec<WatchSpec>) -> Vec<WatchSpec> {
             if path.len() < parent.len() {
                 return false;
             }
-            let head = &path[..parent.len()];
+            let (Some(head), Some(rest)) = (path.get(..parent.len()), path.get(parent.len()..)) else {
+                return false;
+            };
             if !head.eq_ignore_ascii_case(parent) {
                 return false;
             }
-            let rest = &path[parent.len()..];
             parent.ends_with('\\') || rest.is_empty() || rest.starts_with('\\')
         })
     };
@@ -919,6 +920,10 @@ mod tests {
             WatchSpec { dir: r"C:\Users\me\app".into(), recursive: false, only_file: Some(".env".into()) },
             WatchSpec { dir: r"C:\Users\me\application".into(), recursive: true, only_file: None },
             WatchSpec { dir: r"C:\Users\me".into(), recursive: false, only_file: Some(".env".into()) },
+            WatchSpec { dir: r"C:\ab".into(), recursive: true, only_file: None },
+            WatchSpec { dir: r"C:\a桥\sub".into(), recursive: true, only_file: None },
+            WatchSpec { dir: r"C:\桥".into(), recursive: true, only_file: None },
+            WatchSpec { dir: r"C:\桥\src".into(), recursive: true, only_file: None },
         ];
         let collapsed = collapse_specs(specs);
         assert_eq!(
@@ -927,6 +932,9 @@ mod tests {
                 WatchSpec { dir: r"C:\Users\me\app".into(), recursive: true, only_file: None },
                 WatchSpec { dir: r"C:\Users\me\application".into(), recursive: true, only_file: None },
                 WatchSpec { dir: r"C:\Users\me".into(), recursive: false, only_file: Some(".env".into()) },
+                WatchSpec { dir: r"C:\ab".into(), recursive: true, only_file: None },
+                WatchSpec { dir: r"C:\a桥\sub".into(), recursive: true, only_file: None },
+                WatchSpec { dir: r"C:\桥".into(), recursive: true, only_file: None },
             ]
         );
     }
