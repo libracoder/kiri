@@ -1706,6 +1706,7 @@ t tag-same-id "same" bash -c "[ \"\$($D images -q alpine:latest)\" = \"\$($D ima
 t save "manifest.json" bash -c "$D save -o $IMD/a.tar kiri-test/alp:v1 && tar -tf $IMD/a.tar"
 t rmi-tag-only "Untagged" $D rmi kiri-test/alp:v1
 t alpine-still-there "alpine" $D images --format '{{.Repository}}'
+t image-index-docker-io "Untagged: kiri-test/idx-hub:v1" bash -c "[ \"\$($D image inspect -f '{{.Id}}' index.docker.io/library/alpine:latest)\" = \"\$($D image inspect -f '{{.Id}}' alpine:latest)\" ] && $D tag index.docker.io/library/alpine:latest index.docker.io/kiri-test/idx-hub:v1 && [ \"\$($D image inspect -f '{{index .RepoTags 0}}' index.docker.io/kiri-test/idx-hub:v1)\" = 'kiri-test/idx-hub:v1' ] && $D rmi index.docker.io/kiri-test/idx-hub:v1"
 t load "Loaded image: kiri-test/alp:v1" $D load -i "$IMD/a.tar"
 t load-runs "3." $D run --rm kiri-test/alp:v1 cat /etc/alpine-release
 t load-stdin "Loaded image" bash -c "$D rmi kiri-test/alp:v1 >/dev/null; $D load < $IMD/a.tar"

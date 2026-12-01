@@ -5,6 +5,8 @@ use std::fmt;
 /// Docker Hub's name for itself in references, and the host its API lives on.
 const DOCKER_HUB: &str = "docker.io";
 const DOCKER_HUB_API: &str = "registry-1.docker.io";
+/// Docker Hub's old name, which Docker reads as `docker.io`.
+const LEGACY_DOCKER_HUB: &str = "index.docker.io";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Reference {
@@ -71,6 +73,7 @@ impl Reference {
         }
         // The first component is a registry only if it looks like a host.
         let (registry, repository) = match name.split_once('/') {
+            Some((LEGACY_DOCKER_HUB, rest)) => (DOCKER_HUB.to_owned(), rest.to_owned()),
             Some((first, rest)) if first.contains('.') || first.contains(':') || first == "localhost" => {
                 (first.to_owned(), rest.to_owned())
             }
@@ -194,6 +197,25 @@ mod tests {
         for s in [format!("alpine:@{d}"), format!("alpine:b@d@{d}")] {
             assert!(Reference::parse(&s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn index_docker_io_is_docker_hub() {
+        // Docker reads Docker Hub's old name as docker.io (splitDockerDomain):
+        // these are the images `docker pull alpine` and `bitnami/redis:7` keep.
+        let s = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+        assert_eq!(r("index.docker.io/library/alpine"), s("docker.io", "library/alpine", "latest"));
+        assert_eq!(r("index.docker.io/alpine:3.20"), s("docker.io", "library/alpine", "3.20"));
+        assert_eq!(r("index.docker.io/bitnami/redis:7"), s("docker.io", "bitnami/redis", "7"));
+        let d = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(r(&format!("index.docker.io/library/alpine:3.20@{d}")), s("docker.io", "library/alpine", &d));
+        assert_eq!(r(&format!("index.docker.io/library/alpine@{d}")), s("docker.io", "library/alpine", &d));
+        let hub = Reference::parse("index.docker.io/library/alpine:3.20").unwrap();
+        assert_eq!((hub.short().as_str(), hub.api_host()), ("alpine:3.20", "registry-1.docker.io"));
+        // Only that exact name: other hosts stay as written.
+        assert_eq!(r("registry.hub.docker.com/library/alpine"), s("registry.hub.docker.com", "library/alpine", "latest"));
+        assert_eq!(r("index.docker.io.evil.com/library/alpine"), s("index.docker.io.evil.com", "library/alpine", "latest"));
+        assert_eq!(r("localhost:5000/library/alpine"), s("localhost:5000", "library/alpine", "latest"));
     }
 
     #[test]

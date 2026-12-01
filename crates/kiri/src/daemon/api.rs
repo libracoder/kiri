@@ -8408,6 +8408,45 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn index_docker_io_resolves_stored_docker_hub_images() {
+        let dir = std::env::temp_dir().join(format!("kiri-index-docker-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["sh"]}});
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let mut w = store.ingest().unwrap();
+        io::Write::write_all(&mut w, &bytes).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        store.put_image(kiri_image::archive::from_config("alpine:latest".into(), &digest, &cfg, Vec::new())).unwrap();
+
+        let engine = Engine::boot(store).unwrap();
+        for name in ["index.docker.io/library/alpine", "index.docker.io/library/alpine:latest", "index.docker.io/alpine", "index.docker.io/alpine:latest"] {
+            assert_eq!(super::image_inspect(&engine, name).unwrap()["Id"], digest, "{name}");
+        }
+        for other in ["registry.hub.docker.com/library/alpine", "index.docker.io.evil.com/library/alpine", "localhost:5000/library/alpine"] {
+            assert!(matches!(super::image_inspect(&engine, other), Err(Error::NotFound(_))), "{other}");
+        }
+
+        let tag_req = Request::internal("POST", "/images/index.docker.io/library/alpine/tag", &[("repo", "index.docker.io/kiri-test/app"), ("tag", "1")], Vec::new());
+        super::image_tag(&tag_req, &engine, "index.docker.io/library/alpine").unwrap();
+        assert_eq!(super::image_inspect(&engine, "kiri-test/app:1").unwrap()["RepoTags"], json!(["kiri-test/app:1"]));
+        assert_eq!(super::image_inspect(&engine, "index.docker.io/kiri-test/app:1").unwrap()["Id"], digest);
+
+        let body = json!({"Image": "index.docker.io/library/alpine", "Cmd": ["true"], "HostConfig": {"NetworkMode": "none"}});
+        let created = super::create(&Request::internal("POST", "/containers/create", &[("name", "idx-c")], serde_json::to_vec(&body).unwrap()), &engine).unwrap();
+        let cid = created["Id"].as_str().unwrap();
+        assert_eq!(super::container_inspect(&engine, cid).unwrap()["Image"], digest);
+        engine.remove(cid, true, false).unwrap();
+
+        let removed = super::image_remove(&engine, "index.docker.io/kiri-test/app:1", false).unwrap();
+        assert_eq!(removed, json!([{"Untagged": "kiri-test/app:1"}]));
+        assert!(super::image_inspect(&engine, "alpine:latest").is_ok());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `docker images` with 200 labelled images, 50 times: prints the median.
     /// A measure, not a check (cargo test -p kiri images_listing_speed --
     /// --ignored --nocapture).
