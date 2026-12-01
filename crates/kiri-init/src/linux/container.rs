@@ -126,6 +126,8 @@ pub struct Process {
     /// Write end of `Prepared::exec_ready` when started with
     /// `run_flags::HOLD_EXEC` so secondary networks can be attached before PID 1 execs.
     exec_go: Option<OwnedFd>,
+    /// Keep `loopN` and `loopNpM` block device nodes synced in `/dev` (#977).
+    pub devsync_loop: bool,
 }
 
 /// Where a container's root stands (see [`Process::root`]).
@@ -287,6 +289,7 @@ impl Process {
             filling: false,
             cancelled: false,
             exec_go: None,
+            devsync_loop: false,
         }
     }
 
@@ -1070,6 +1073,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         filling: filling.get(),
         cancelled: false,
         exec_go,
+        devsync_loop: (spec.flags & run_flags::PRIVILEGED != 0) && host.devsync_loop,
     })
 }
 
@@ -1383,6 +1387,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         filling: false,
         cancelled: false,
         exec_go: None,
+        devsync_loop: false,
     })
 }
 

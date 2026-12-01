@@ -88,6 +88,9 @@ pub struct HostOpts {
     /// Timer slack (`timerslack_ns`, in nanoseconds) applied to the container's
     /// init process so high-frequency background pollers coalesce cleanly (#989).
     pub timer_slack_ns: Option<u64>,
+    /// Keep `/dev/loopN` and `/dev/loopNpM` block nodes in the machine's `/dev`
+    /// tmpfs synced with `/sys/class/block` on kernel uevents (#977).
+    pub devsync_loop: bool,
     /// The AppArmor profile the process runs under (see `apparmor`); none
     /// leaves it as the agent is.
     pub apparmor: Option<String>,
@@ -168,6 +171,7 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 }
                 o.timer_slack_ns = Some(ns);
             }
+            ["devsync", "loop"] => o.devsync_loop = true,
             ["apparmor", p] if valid_profile(p) => o.apparmor = Some((*p).to_owned()),
             _ => return Err(bad(line)),
         }
@@ -511,10 +515,11 @@ mod tests {
         assert_eq!(o.readonly, Some(vec![c"/proc/sys".to_owned(), c"/data".to_owned()]));
         assert!(o.cgroupns_host);
         assert_eq!(o.timer_slack_ns, None);
-        let buf = list(&["timerslack\t10000000", "apparmor\tkiri-default", "ipc\tshareable", "uts\thost"]);
+        let buf = list(&["timerslack\t10000000", "devsync\tloop", "apparmor\tkiri-default", "ipc\tshareable", "uts\thost"]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         let o = parse(l).unwrap();
         assert_eq!(o.timer_slack_ns, Some(10_000_000));
+        assert!(o.devsync_loop);
         assert_eq!(o.apparmor.as_deref(), Some("kiri-default"));
         assert_eq!(o.ipc, IpcMode::Shareable);
         assert!(o.uts_host);
@@ -553,6 +558,9 @@ mod tests {
             "timerslack\t0",
             "timerslack\t1000000001",
             "timerslack\tnope",
+            "devsync",
+            "devsync\tall",
+            "devsync\tloop\textra",
             "nope",
         ] {
             let buf = list(&[bad]);

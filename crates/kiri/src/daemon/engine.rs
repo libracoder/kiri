@@ -4844,6 +4844,9 @@ impl Engine {
         if let Some(opt) = k8s_timer_slack_opt(&container_name, &spec) {
             host_opts.push(opt);
         }
+        if let Some(opt) = machine_devsync_opt(&container_name, &spec) {
+            host_opts.push(opt);
+        }
         if let Err(e) = self.restore_layers(&vm, &layers) {
             self.fail_start(&id, &spec, &e);
             return Err(e);
@@ -11972,6 +11975,36 @@ mod exit_forwards_tests {
     }
 
     #[test]
+    fn privileged_machine_gets_devsync_loop_opt_and_regular_privileged_does_not() {
+        let (engine, app_id, dir) = engine_running("machine-devsync-opt");
+        {
+            let st = engine.lock();
+            let base = &st.containers.get(&app_id).unwrap().spec;
+
+            // Regular privileged container: no devsync opt (#28 preserved).
+            let mut reg = base.clone();
+            reg.privileged = true;
+            assert_eq!(super::machine_devsync_opt("app", &reg), None);
+
+            // Unprivileged machine: no devsync opt.
+            let mut unpriv_m = base.clone();
+            unpriv_m.labels = serde_json::json!({crate::machine::LABEL: "pmos"});
+            assert_eq!(super::machine_devsync_opt("machine-pmos", &unpriv_m), None);
+
+            // Mismatched container name vs dev.kiri.machine label: refused.
+            let mut mismatch = unpriv_m.clone();
+            mismatch.privileged = true;
+            assert_eq!(super::machine_devsync_opt("machine-other", &mismatch), None);
+
+            // Privileged machine with matching name and host-only label: gets devsync\tloop.
+            assert_eq!(super::machine_devsync_opt("machine-pmos", &mismatch).as_deref(), Some("devsync\tloop"));
+            assert_eq!(super::machine_devsync_opt("/machine-pmos", &mismatch).as_deref(), Some("devsync\tloop"));
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn domain_router_uses_deterministic_three_tier_precedence_and_skips_unroutable() {
         let dir = std::env::temp_dir().join(format!("kiri-domain-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -12087,6 +12120,19 @@ fn watches_host_binds(c: &Container) -> bool {
 
 fn k8s_timer_slack_opt(name: &str, spec: &Spec) -> Option<String> {
     is_k8s_node_spec(name, spec).then(|| format!("timerslack\t{K8S_TIMER_SLACK_NS}"))
+}
+
+fn is_privileged_machine_spec(name: &str, spec: &Spec) -> bool {
+    spec.privileged
+        && spec
+            .labels
+            .get(crate::machine::LABEL)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| !m.is_empty() && name.trim_start_matches('/') == format!("machine-{m}"))
+}
+
+fn machine_devsync_opt(name: &str, spec: &Spec) -> Option<String> {
+    is_privileged_machine_spec(name, spec).then(|| "devsync\tloop".to_owned())
 }
 
 /// Whether a guest `Run` error reports that an image layer was missing under

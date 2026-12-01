@@ -180,12 +180,14 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
     let mut chunk = vec![0u8; MAX_OUTPUT_CHUNK];
     let mut fs_buf = Vec::new();
     let mut fs_events = fsnotify::Pending::default();
+    let mut devsync = super::devsync::DevSync::default();
 
     loop {
         // Woken by a starting container's word (its pipe is polled below):
         // settled here, so its output is read from then on, or its failed
         // start torn down.
         settle_roots(procs, &mut dns, &mut failed_starts);
+        reconcile_devsync(&mut devsync, procs);
         fds.clear();
         fds.push(libc::pollfd { fd: conn.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: sigfd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -205,6 +207,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         fds.push(libc::pollfd { fd: term.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: firewall.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: link_events.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: devsync.fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: netns_lock.unwrap_or(-1), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: measuring.as_ref().map_or(-1, super::usage::Job::fd), events: libc::POLLIN, revents: 0 });
         super::copy::interest(&mut fds);
@@ -292,6 +295,10 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             }
             if let Some(l) = link_events.as_ref().filter(|l| l.as_raw_fd() == pfd.fd) {
                 net::link_route_changed(l);
+                continue;
+            }
+            if pfd.fd == devsync.fd() {
+                devsync.on_readable();
                 continue;
             }
             if netns_lock == Some(pfd.fd) {
@@ -556,11 +563,17 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         let cloned_ns = sys::boottime_ns();
                         Msg::Started { id: &run.id, pid: run.pid as u32, starting: !run.entered() }.encode(&mut out);
                         admit(&mut conn, &mut dns, procs, new_proc(run, received_ns, cloned_ns))?;
+                        reconcile_devsync(&mut devsync, procs);
                     }
                     Err(e) => Msg::Error(&format!("run {}: {e}", spec.id)).encode(&mut out),
                 },
                 Ok(Msg::AwaitStart { id }) => match await_start(procs, &mut failed_starts, id) {
-                    Ok((pid, starting)) => Msg::Started { id, pid, starting }.encode(&mut out),
+                    Ok((pid, starting)) => {
+                        if !starting {
+                            reconcile_devsync(&mut devsync, procs);
+                        }
+                        Msg::Started { id, pid, starting }.encode(&mut out);
+                    }
                     Err(e) => Msg::Error(&e).encode(&mut out),
                 },
                 Ok(Msg::Exec(spec)) => {
@@ -1203,6 +1216,15 @@ fn running_rootfs(procs: &HashMap<libc::pid_t, Proc>, paths: &Paths, id: &str) -
 
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
     Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None }
+}
+
+fn reconcile_devsync(devsync: &mut super::devsync::DevSync, procs: &HashMap<libc::pid_t, Proc>) {
+    devsync.reconcile(
+        procs
+            .iter()
+            .filter(|(_, p)| p.exited.is_none() && p.run.container.is_none() && p.run.devsync_loop)
+            .map(|(&pid, p)| (pid, p.run.id.as_str(), p.run.entered())),
+    );
 }
 
 /// Writes as much pending input as the process will take without blocking,

@@ -3,6 +3,7 @@ mod apparmor;
 mod cgroup;
 mod container;
 mod devices;
+mod devsync;
 mod disk;
 mod copy;
 mod dns;

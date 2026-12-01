@@ -1596,6 +1596,13 @@ pub fn link_route_events() -> io::Result<OwnedFd> {
     netlink_events(libc::NETLINK_ROUTE, (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE) as u32)
 }
 
+/// A socket in the kernel's kobject uevent multicast group (1), readable when
+/// block devices such as loop partitions (`loopNpM`) appear, change or go (#977).
+pub fn uevent_events() -> io::Result<OwnedFd> {
+    const UDEV_MONITOR_KERNEL: u32 = 1;
+    netlink_events(libc::NETLINK_KOBJECT_UEVENT, UDEV_MONITOR_KERNEL)
+}
+
 /// Reads and drops everything waiting on a `nftables_events` socket.
 pub fn drain(fd: &OwnedFd) {
     let mut buf = [0u8; 8192];

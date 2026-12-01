@@ -2855,7 +2855,7 @@ code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(s
 
 section "Linux machines"
 # The `kiri` CLI is $KIRI, found at the top ($KQ: as one shell word).
-MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-bad-name"
+MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-loop-partitions machine-bad-name"
 # The binary as one shell word, for commands passed to bash -c (app paths have spaces).
 KQ=$(printf %q "$KIRI")
 if [ -x "$KIRI" ]; then
@@ -2885,6 +2885,40 @@ t machine-start "Up" bash -c "$KQ machine start e2e-m && $KQ machine list"
 code machine-start-again 0 "$KIRI" machine start e2e-m
 t machine-delete "deleted" "$KIRI" machine delete e2e-m
 $D rmi "$MACHINE_IMG" >/dev/null 2>&1
+# Privileged machines keep /dev/loopNpM partition nodes synced with the kernel
+# across losetup -P and losetup -d (#977), while regular privileged containers
+# keep #28's static /dev snapshot.
+t machine-loop-partitions "parts=ok other=isolated detach=gone" bash -c "
+  $KQ machine rm e2e-loop >/dev/null 2>&1 || true
+  $D rm -f e2e-priv-noloop >/dev/null 2>&1 || true
+  $D run -d --name e2e-priv-noloop --privileged alpine sleep 300 >/dev/null
+  curl -sf --unix-socket $(printf %q "$SOCK") -H 'Content-Type: application/json' \
+    -d '{\"Image\":\"alpine\",\"Cmd\":[\"sleep\",\"300\"],\"Labels\":{\"dev.kiri.machine\":\"e2e-loop\"},\"HostConfig\":{\"Privileged\":true}}' \
+    'http://d/v1.47/containers/create?name=machine-e2e-loop' >/dev/null
+  curl -sf --unix-socket $(printf %q "$SOCK") -X POST 'http://d/v1.47/containers/machine-e2e-loop/start' >/dev/null
+  l=\$($D exec machine-e2e-loop sh -c '
+    set -e
+    apk add -q --no-cache util-linux sfdisk
+    truncate -s 16M /tmp/p.img
+    printf \"label: dos\n2048,8192,83\n10240,8192,83\n\" | sfdisk -q /tmp/p.img
+    losetup -f --show -P /tmp/p.img
+  ')
+  parts=missing
+  for _ in \$(seq 50); do
+    if $D exec machine-e2e-loop sh -c \"[ -b '\${l}p1' ] && [ -b '\${l}p2' ]\"; then parts=ok; break; fi
+    sleep 0.1
+  done
+  other=\$($D exec e2e-priv-noloop sh -c \"[ -e '\${l}p1' ] && echo leaked || echo isolated\")
+  $D exec machine-e2e-loop losetup -d \"\$l\"
+  detach=kept
+  for _ in \$(seq 50); do
+    if $D exec machine-e2e-loop sh -c \"[ ! -e '\${l}p1' ] && [ ! -e '\${l}p2' ]\"; then detach=gone; break; fi
+    sleep 0.1
+  done
+  $KQ machine rm e2e-loop >/dev/null 2>&1
+  $D rm -f e2e-priv-noloop >/dev/null 2>&1
+  echo \"parts=\$parts other=\$other detach=\$detach\"
+"
 code machine-bad-name 1 "$KIRI" machine create 'bad_name!'
 else
   for n in $MACHINE_TESTS; do skip_setup "$n" "no kiri CLI found: set KIRI=/path/to/kiri"; done

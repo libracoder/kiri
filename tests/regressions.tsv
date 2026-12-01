@@ -361,6 +361,8 @@ guest-kernel-nfs-dmcrypt	#494	guest kernel lacked CONFIG_NFS_FS / NFSv3 / NFSv4 
 guest-kernel-write-mounted	#1056	guest kernel lacked CONFIG_BLK_DEV_WRITE_MOUNTED, so mount -o loop failed with EBUSY and a mounted block device could not be opened for writing
 guest-kernel-loopaes-md5	#1074	guest kernel lacked CONFIG_CRYPTO_MD5, so dm-crypt loop-AES v2/v3 LMK mappings failed in the macOS VM
 crates/kiri-image/src/compress.rs	#1070	Client::push re-gzipped every plain-tar layer upfront before checking HEAD on the registry instead of caching deterministic gzip metadata per verified layer blob
+machine-loop-partitions	#977	partitions of a loop device attached with losetup -P inside a privileged kiri machine never appeared or updated in /dev
+crates/kiri-init/src/linux/devsync.rs	#977	kiri-init did not sync loopN and loopNpM block device nodes from /sys/class/block into a running privileged machine's /dev tmpfs on kernel uevents
 load-legacy-rootfs-and-layer-reuse	#1064	docker load rejected legacy uppercase RootFS image configs without rootfs.type and zero-byte layer placeholders referencing locally stored diff_ids
 crates/kiri-image/src/archive.rs	#1064	archive::load failed on legacy RootFS configs and zero-byte layer placeholders, and archive fixture directories used colons invalid on Windows (#1035)
 crates/kiri/src/machine.rs	#935	kiri machine create always pulled --image instead of probing local images first, and --systemd machines mounted /tmp and /run with noexec
