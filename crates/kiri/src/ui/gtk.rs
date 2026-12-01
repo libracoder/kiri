@@ -39,6 +39,9 @@ thread_local! {
     /// Scripts for a page made again, kept until it says `ready`: the tray
     /// menu's container items show the window and send at once.
     static QUEUED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    /// Set once the local HTML view finishes loading or posts its first bridge
+    /// message; left false when `WebKitWebProcess` stalls in fontconfig (#1078).
+    static INITIAL_LOAD_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Before the page's own scripts: which system this is.
@@ -93,9 +96,45 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     });
     window.show_all();
     WINDOW.with(|v| *v.borrow_mut() = Some(window));
+    if let Some(scan) = crate::fontconfig::watchdog_target_env() {
+        glib::timeout_add_seconds_local_once(5, move || {
+            if !INITIAL_LOAD_DONE.with(std::cell::Cell::get) {
+                recover_from_fontconfig_stall(&scan);
+            }
+        });
+    }
     gtk::main();
     let _ = engine.join();
     Ok(())
+}
+
+/// Self-heals when `WebKitWebProcess` stalls before loading the local window
+/// page due to a stale or corrupt user fontconfig cache (#1078): records a
+/// bypass stamp, spawns a clean `kiri-window` with `XDG_CACHE_HOME` isolated to
+/// `~/.kiri/cache/ui`, and tears down this stalled window cleanly.
+fn recover_from_fontconfig_stall(scan: &crate::fontconfig::CacheScan) {
+    if let Err(e) = crate::fontconfig::record_bypass_and_spawn(scan) {
+        crate::diag::warn!("failed to restart window with isolated fontconfig cache", error = e);
+        return;
+    }
+    WINDOW.with(|v| {
+        if let Some(window) = v.borrow().as_ref() {
+            if let Some(webview) = WEBVIEW.with(|w| w.borrow_mut().take()) {
+                window.remove(&webview);
+                // SAFETY: `webview` was just removed from `window` and taken
+                // out of `WEBVIEW`, so nothing touches it after destroy.
+                unsafe { webview.destroy() };
+                drop(webview);
+            }
+            window.hide();
+        }
+    });
+    PAGE_TX.with(|t| {
+        if let Some(tx) = t.borrow().as_ref() {
+            let _ = tx.send(Cmd::Quit);
+        }
+    });
+    gtk::main_quit();
 }
 
 /// The page, in a new WebKitGTK view.
@@ -104,6 +143,7 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
     content.add_script(&UserScript::new(SHIM, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
     content.register_script_message_handler("kiri");
     content.connect_script_message_received(Some("kiri"), move |_, message| {
+        INITIAL_LOAD_DONE.with(|d| d.set(true));
         if let Some(text) = message.js_value().map(|v| v.to_str()) {
             let text = text.to_string();
             // A page made again has loaded: what was sent meanwhile goes in now.
@@ -146,6 +186,11 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
         };
         if allow { decision.use_() } else { decision.ignore() }
         true
+    });
+    webview.connect_load_changed(|_, event| {
+        if matches!(event, webkit2gtk::LoadEvent::Finished) {
+            INITIAL_LOAD_DONE.with(|d| d.set(true));
+        }
     });
     HOST_LOAD.with(|h| h.set(true));
     webview.load_html(&super::assemble::page(PAGE, super::prefs()["lang"].as_str()), None);

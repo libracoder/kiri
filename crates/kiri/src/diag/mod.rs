@@ -416,6 +416,22 @@ fn fd_path(fd: i32) -> Option<PathBuf> {
     Some(PathBuf::from(format!("/proc/self/fd/{fd}")))
 }
 
+/// A fresh descriptor for the original stderr [`capture_stderr`] saved, so a
+/// re-spawned window process does not inherit this process's closing pipe.
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+pub fn dup_original_stderr() -> Option<File> {
+    let fd = ECHO.load(Ordering::Relaxed);
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is the saved stderr descriptor owned for the life of the
+    // process; `F_DUPFD_CLOEXEC` creates an independent descriptor, and
+    // `Command::stderr(Stdio::from(file))` clears CLOEXEC in the child when
+    // duplicating it onto fd 2.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    (copy >= 0).then(|| unsafe { File::from_raw_fd(copy) })
+}
+
 /// Sends fd 2 through a pipe: every line written to stderr (an
 /// `eprintln!`, a library's complaint, a child's output) lands in this
 /// part's log with a timestamp, and goes on to the original stderr with one.

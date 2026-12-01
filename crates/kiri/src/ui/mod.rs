@@ -491,7 +491,11 @@ fn path_escape(s: &str) -> String {
 /// Opens a URL, file or folder the way the system would on a double-click.
 pub(crate) fn open(target: impl AsRef<std::ffi::OsStr>) {
     let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener).arg(target).spawn();
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(target);
+    #[cfg(target_os = "linux")]
+    crate::fontconfig::restore_user_env(&mut cmd);
+    let _ = cmd.spawn();
 }
 
 /// Shows a file selected in its folder: Finder on the Mac, the file manager

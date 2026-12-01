@@ -131,6 +131,8 @@ pub fn captured(program: &Path, args: &[&str]) -> std::io::Result<super::weblogi
     let dirs = program.parent().map(Path::to_path_buf).into_iter().chain(tool_dirs()).chain(std::env::split_paths(&path));
     let path = std::env::join_paths(dirs).unwrap_or(path);
     cmd.env("PATH", path).env("TERM", "xterm-256color");
+    #[cfg(target_os = "linux")]
+    crate::fontconfig::restore_user_env(&mut cmd);
     if let Some(home) = std::env::var_os("HOME") {
         cmd.current_dir(home);
     }
@@ -367,6 +369,8 @@ fn open(id: &str, shell: &Path, cols: u16, rows: u16, emit: fn(String)) -> std::
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(tool_dirs().into_iter().chain(std::env::split_paths(&path))).unwrap_or(path);
     cmd.env("PATH", path).env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("TERM_PROGRAM", "Kiri").env_remove("TERM_PROGRAM_VERSION");
+    #[cfg(target_os = "linux")]
+    crate::fontconfig::restore_user_env(&mut cmd);
     if std::env::var_os("LANG").is_none() {
         cmd.env("LANG", "en_US.UTF-8");
     }

@@ -253,7 +253,10 @@ pub fn terminal(name: &str) -> io::Result<()> {
 fn linux_terminal(file: &std::path::Path) -> io::Result<()> {
     let tries: [(&str, &[&str]); 5] = [("x-terminal-emulator", &["-e"]), ("ptyxis", &["--new-window", "--"]), ("gnome-terminal", &["--"]), ("konsole", &["-e"]), ("xterm", &["-e"])];
     for (app, args) in tries {
-        match std::process::Command::new(app).args(args).arg(file).spawn() {
+        let mut cmd = std::process::Command::new(app);
+        cmd.args(args).arg(file);
+        crate::fontconfig::restore_user_env(&mut cmd);
+        match cmd.spawn() {
             Ok(_) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),

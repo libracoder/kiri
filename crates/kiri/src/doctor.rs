@@ -127,6 +127,10 @@ fn checks() -> Vec<Check> {
     }
     #[cfg(target_os = "macos")]
     out.push(names(crate::daemon::dns::installed()));
+    #[cfg(target_os = "linux")]
+    if !forwarded && let Some(detail) = crate::fontconfig::doctor_detail_env() {
+        out.push(check("ui", Status::Warn, detail));
+    }
     out
 }
 
@@ -1135,5 +1139,29 @@ mod tests {
             );
         }
         assert!(!crate::docker::handles("doctor"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_ui_fontconfig_bypass_renders_as_non_fatal_warn() {
+        let dir = std::env::temp_dir().join(format!("kiri-doc-fc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join(".kiri");
+        let fc = dir.join(".cache/fontconfig");
+        std::fs::create_dir_all(&fc).unwrap();
+        let mut valid = vec![0u8; 48];
+        valid[..4].copy_from_slice(&0xFC02_FC04_u32.to_ne_bytes());
+        std::fs::write(fc.join("roboto-le64.cache-9"), valid).unwrap();
+        let scan = crate::fontconfig::scan_dir(&fc).unwrap();
+        crate::fontconfig::record_bypass(&state, &scan).unwrap();
+
+        let detail = crate::fontconfig::doctor_detail(Some(&state), None, Some(&dir)).unwrap();
+        let checks = [check("engine", Status::Ok, "Kiri 0.3.0"), check("ui", Status::Warn, detail)];
+        let j = to_json(&checks);
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["checks"][1]["name"], "ui");
+        assert_eq!(j["checks"][1]["status"], "warn");
+        assert!(render(&checks).contains("fc-cache -rf"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,6 +37,10 @@ mod builderswitch;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod bridge;
+// Linux user fontconfig cache stall recovery and doctor check (#1078).
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod fontconfig;
 // Linux only (WSL's end of kiri-win's proxy relay); its tests run anywhere.
 #[cfg(unix)]
 mod hostrelay;
@@ -456,6 +460,10 @@ fn main() -> ExitCode {
     {
         let asking_help = args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
             || matches!(args.get(1).map(String::as_str), Some("help"));
+        #[cfg(all(target_os = "linux", feature = "window"))]
+        if !asking_help && matches!(args.first().map(String::as_str), Some("ui")) {
+            fontconfig::reexec_if_bypassed(&raw_args);
+        }
         diag::init(match args.first().map(String::as_str) {
             Some("daemon") if !asking_help && args.len() == 1 => diag::Part::Daemon,
             // Only a build with the window: elsewhere `kiri ui` is a plain
@@ -652,8 +660,11 @@ fn window(args: &[String]) -> std::io::Result<()> {
              kiri-lite and the ARM packages are the engine and CLI only",
         ));
     }
+    let mut cmd = std::process::Command::new(WINDOW);
+    cmd.args(args);
+    fontconfig::apply_if_bypassed(&mut cmd);
     // exec returns only when it failed.
-    Err(std::process::Command::new(WINDOW).args(args).exec())
+    Err(cmd.exec())
 }
 
 #[cfg(not(unix))]
