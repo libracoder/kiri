@@ -124,7 +124,7 @@ pub const NO_COMPOSE_FILE: &str = "Made without a compose file";
 pub fn plain_path(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\")) {
             return PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
         if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
@@ -6574,6 +6574,20 @@ mod tests {
         assert_eq!(file_hash(b"services: {}\n"), file_hash(b"services: {}\n"));
         assert_ne!(file_hash(b"services: {}\n"), file_hash(b"services: {}\r\n"));
         assert_eq!(file_hash(b"").len(), 16);
+    }
+
+    #[test]
+    fn windows_canonical_paths_accept_unicode_after_the_drive_root() {
+        assert_eq!(
+            plain_path(PathBuf::from(r"\\?\C:\桥\compose.yaml")),
+            PathBuf::from(r"C:\桥\compose.yaml")
+        );
+        assert_eq!(
+            plain_path(PathBuf::from(r"\\?\unc\server\share\桥\compose.yaml")),
+            PathBuf::from(r"\\server\share\桥\compose.yaml")
+        );
+        let device = PathBuf::from(r"\\?\ab桥\compose.yaml");
+        assert_eq!(plain_path(device.clone()), device);
     }
 
     #[test]
