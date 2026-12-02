@@ -49,6 +49,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: #1122
 - Check: `crates/kiri-win/src/wslsync.rs::engine_distro_install_sh_and_wsl_integration_match_linux_host`, `crates/kiri/src/tools.rs::linux_cli_installer_verifies_pins_replaces_stubs_and_preserves_external_docker`, `tests/ui/wsl-integration.js`, `crates/kiri/src/daemon/engine.rs::exec_during_shut_start_gate_skips_early_user_read_and_waits_out_concurrent_pause`
 
+### #1147 Seccomp: dispatch `AUDIT_ARCH_I386` to i386 syscall rules on x86-64 (unreleased)
+- Fixes: #1015 (on x86-64 Linux and WSL 2, `kiri-init`'s built-in seccomp filter and host `boundary()` rejected `AUDIT_ARCH_I386` with `EPERM`, causing every dynamic and static 32-bit process, including Android/redroid services under `seccomp=unconfined` and `--privileged`, to crash with `SIGSEGV`)
+- Caused: none known
+- Caused by: -
+- Check: `seccomp-i386-default`, `seccomp-i386-unconfined`, `seccomp-i386-privileged`, `crates/kiri-init/src/linux/seccomp.rs::i386_compat_matches_every_native_rule_and_x32_stays_refused`, `crates/kiri-init/src/linux/seccomp.rs::kernel_seccomp_executes_i386_elf_and_blocks_int80_escapes`
+
 ### #1130 Windows: excluded-port backoff, fallible thread spawns, NUL-clean distro, and non-empty errors (unreleased)
 - Fixes: no issue (Windows diagnostic reports: `ports.rs` retried `WSAEACCES` `10013` excluded ports every 3 s across every host interface without `winnat` guidance, bare `std::thread::spawn` panicked `kiri-win` under `ERROR_COMMITMENT_LIMIT` `1455`, legacy `setup.json` `"distro"` values with UTF-16 NUL bytes failed `wsl.exe` invocation, and `client::Response::error()` / `engine::expect_done` could surface empty errors or fail `stop` on vanished `--rm` containers as a follow-up to #590)
 - Caused: none known

@@ -230,6 +230,9 @@ seccomp-unconfined-colon-warns	#516	--security-opt seccomp:unconfined gave no wa
 seccomp-unconfined-api-warnings	#516	POST /containers/create returned empty Warnings when seccomp=unconfined was passed
 seccomp-default-no-warning	#516	a default container without seccomp=unconfined must return empty Warnings
 seccomp-unconfined-io-uring-blocked	#516	io_uring_setup must stay blocked with EPERM even under seccomp=unconfined
+seccomp-i386-default	#1015	32-bit i386 processes on x86-64 crashed with SIGSEGV because the built-in seccomp filter answered every AUDIT_ARCH_I386 syscall with EPERM
+seccomp-i386-unconfined	#1015	32-bit i386 processes crashed even under --security-opt seccomp=unconfined because boundary() also rejected AUDIT_ARCH_I386 with EPERM
+seccomp-i386-privileged	#1015	32-bit i386 processes inside --privileged containers (such as Android/redroid) crashed because boundary() rejected AUDIT_ARCH_I386 with EPERM
 import-empty-numbers	#618	a layer whose header left size, uid or gid empty did not unpack: "numeric field was not a number" (servicebus-emulator)
 cp-in-keeps-owner	#594	PUT /containers/{id}/archive and docker cp without -a gave files to root instead of keeping the archive's owners, so a mode-0600 file uploaded for a non-root user (DDEV's mkcert CA key) was unreadable to that user
 cp-in-keeps-dir-and-symlink-owner	#594	PUT /containers/{id}/archive without copyUIDGID must keep directory and symlink owners from the tar headers without chowning symlink targets

@@ -2924,6 +2924,66 @@ else:
 '
 t seccomp-unconfined-io-uring-blocked "-1 1" $D run --rm --security-opt seccomp=unconfined python:3.13-alpine python -c 'import ctypes; libc = ctypes.CDLL(None, use_errno=True); r = libc.syscall(425, 1, ctypes.create_string_buffer(120)); print(r, ctypes.get_errno())'
 t seccomp-privileged-boundary "Seccomp:	2" $D run --rm --privileged alpine grep Seccomp: /proc/self/status
+# 32-bit compat (`AUDIT_ARCH_I386`) on x86-64 Linux and WSL: `mmap2` and normal
+# 32-bit syscalls pass in default, `seccomp=unconfined`, and `--privileged`
+# modes while dangerous 32-bit syscalls (`mount`, `umount`, `reboot`, `unshare`,
+# `io_uring_setup`, `socket(AF_VSOCK)`) stay refused (#1015). Imported under its
+# own `linux/386` tag so `alpine` is never overwritten with a 386 manifest.
+if [ "$SYS" != mac ] && [ "$ARCH" = amd64 ]; then
+  python3 -c '
+import io, struct, sys, tarfile
+
+def probe(check_default):
+    base, hdr = 0x08048000, 84
+    code = bytearray()
+    def fail(err):
+        code.extend(b"\xbb" + struct.pack("<I", err) + b"\xb8\xfc\x00\x00\x00\xcd\x80")
+    # mmap2(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    code.extend(b"\xb8\xc0\x00\x00\x00\x31\xdb\xb9\x00\x10\x00\x00\xba\x03\x00\x00\x00"
+                b"\xbe\x22\x00\x00\x00\xbf\xff\xff\xff\xff\x31\xed\xcd\x80"
+                b"\x3d\x00\xf0\xff\xff\x72\x0c")
+    fail(1)
+    code.extend(b"\xc7\x00\x78\x56\x34\x12\x89\xc6")
+    # io_uring_setup(1, page) -> -EPERM (-1)
+    code.extend(b"\xb8\xa9\x01\x00\x00\xbb\x01\x00\x00\x00\x89\xf1\xcd\x80\x83\xf8\xff\x74\x0c")
+    fail(2)
+    # socket(AF_VSOCK=40, SOCK_STREAM=1, 0) -> -EAFNOSUPPORT (-97)
+    code.extend(b"\xb8\x67\x01\x00\x00\xbb\x28\x00\x00\x00\xb9\x01\x00\x00\x00\x31\xd2\xcd\x80"
+                b"\x3d\x9f\xff\xff\xff\x74\x0c")
+    fail(3)
+    if check_default:
+        for i, (nr, a0) in enumerate([(21, 0), (22, 0), (52, 0), (88, 0), (310, 0x10000000), (288, 0), (357, 0)]):
+            code.extend(b"\xb8" + struct.pack("<I", nr) + b"\xbb" + struct.pack("<I", a0)
+                        + b"\x31\xc9\x31\xd2\xcd\x80\x83\xf8\xff\x74\x0c")
+            fail(10 + i)
+    code.extend(b"\xc7\x06i386\xc7\x46\x04-ok\n\xb8\x04\x00\x00\x00\xbb\x01\x00\x00\x00"
+                b"\x89\xf1\xba\x08\x00\x00\x00\xcd\x80\x83\xf8\x08\x74\x0c")
+    fail(99)
+    code.extend(b"\x31\xdb\xb8\xfc\x00\x00\x00\xcd\x80")
+    total = hdr + len(code)
+    elf = (b"\x7fELF\x01\x01\x01" + b"\x00" * 9
+           + struct.pack("<HHIIIIIHHHHHH", 2, 3, 1, base + hdr, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+           + struct.pack("<IIIIIIII", 1, 0, base, base, total, total, 5, 0x1000)
+           + bytes(code))
+    return elf
+
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tf:
+    for name, chk in [("probe-default", True), ("probe-boundary", False)]:
+        b = probe(chk)
+        ti = tarfile.TarInfo(name)
+        ti.size = len(b)
+        ti.mode = 0o755
+        tf.addfile(ti, io.BytesIO(b))
+' | $D import --platform linux/386 - kiri-test/i386-probe:1 >/dev/null
+  t seccomp-i386-default "i386-ok" $D run --rm kiri-test/i386-probe:1 /probe-default
+  t seccomp-i386-unconfined "i386-ok" $D run --rm --security-opt seccomp=unconfined kiri-test/i386-probe:1 /probe-boundary
+  t seccomp-i386-privileged "i386-ok" $D run --rm --privileged kiri-test/i386-probe:1 /probe-boundary
+  $D rmi kiri-test/i386-probe:1 >/dev/null 2>&1
+else
+  skip seccomp-i386-default "x86-64 Linux and WSL only"
+  skip seccomp-i386-unconfined "x86-64 Linux and WSL only"
+  skip seccomp-i386-privileged "x86-64 Linux and WSL only"
+fi
 t vsock-unconfined "Address family not supported" $D run --rm --security-opt seccomp=unconfined python:3.13-alpine python -c 'import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)'
 t vsock-privileged "Address family not supported" $D run --rm --privileged python:3.13-alpine python -c 'import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)'
 t seccomp-exec "Seccomp:	2" bash -c "$D run -d --name sec alpine sleep 30 >/dev/null; $D exec sec grep Seccomp: /proc/self/status"
