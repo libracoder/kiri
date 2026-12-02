@@ -49,8 +49,8 @@ const INITIAL_FRAME_CAP: usize = 64 << 10;
 const MAX_FRAME_LIMIT: usize = 4 << 20;
 const MAX_SOLVE_BODY: usize = 16 << 20;
 const MAX_SOLVE_REQ_BYTES: usize = MAX_SOLVE_BODY;
-const MAX_TOTAL_SOLVE_REQ_BYTES: usize = 32 << 20;
-const MAX_CONCURRENT_SOLVE_STREAMS: usize = 16;
+const MAX_TOTAL_SOLVE_REQ_BYTES: usize = 64 << 20;
+const MAX_CONCURRENT_SOLVE_STREAMS: usize = 512;
 const MAX_CONTINUATION_FRAMES: usize = 32;
 const MAX_HEADER_BLOCK: usize = 1 << 20;
 const MAX_HPACK_TABLE_SIZE: usize = 1 << 20;
@@ -401,6 +401,12 @@ struct SolveRewrite {
 struct GrpcShared {
     solve_streams: HashMap<u32, Option<SolveRewrite>>,
     server_max_frame_size: usize,
+    peer_conn_window: i64,
+    peer_initial_window: u32,
+    peer_stream_windows: HashMap<u32, i64>,
+    absorb_conn_window: u64,
+    absorb_stream_windows: HashMap<u32, u64>,
+    closed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,19 +446,87 @@ where
         write_frame(sw, f)
     };
 
-    let shared = Mutex::new(GrpcShared {
-        solve_streams: HashMap::new(),
-        server_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
-    });
+    let shared = (
+        Mutex::new(GrpcShared {
+            solve_streams: HashMap::new(),
+            server_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            peer_conn_window: 65_535,
+            peer_initial_window: 65_535,
+            peer_stream_windows: HashMap::new(),
+            absorb_conn_window: 0,
+            absorb_stream_windows: HashMap::new(),
+            closed: false,
+        }),
+        Condvar::new(),
+    );
+
+    let write_server_data_paced = |sid: u32, data: &[u8], end_stream: bool, track_stream: bool| -> io::Result<()> {
+        if data.is_empty() {
+            if track_stream && end_stream {
+                let (mu, _) = &shared;
+                mu.lock().unwrap_or_else(|e| e.into_inner()).peer_stream_windows.remove(&sid);
+            }
+            return write_server_frame(&Frame {
+                ty: FRAME_DATA,
+                flags: if end_stream { FLAG_END_STREAM } else { 0 },
+                stream_id: sid,
+                payload: Vec::new(),
+            });
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let take = {
+                let (mu, cv) = &shared;
+                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.closed
+                    && (st.peer_conn_window <= 0
+                        || (track_stream
+                            && st.peer_stream_windows.get(&sid).copied().unwrap_or(st.peer_initial_window as i64) <= 0))
+                {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.closed {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "server stdout closed"));
+                }
+                let avail = if track_stream {
+                    let sw = st.peer_stream_windows.get(&sid).copied().unwrap_or(st.peer_initial_window as i64);
+                    st.peer_conn_window.min(sw) as usize
+                } else {
+                    st.peer_conn_window as usize
+                };
+                let chunk = (data.len() - off).min(st.server_max_frame_size.max(1)).min(avail).max(1);
+                st.peer_conn_window -= chunk as i64;
+                if track_stream {
+                    let init = st.peer_initial_window as i64;
+                    let sw = st.peer_stream_windows.entry(sid).or_insert(init);
+                    *sw -= chunk as i64;
+                    if end_stream && off + chunk == data.len() {
+                        st.peer_stream_windows.remove(&sid);
+                    }
+                }
+                chunk
+            };
+            let flags = if end_stream && off + take == data.len() { FLAG_END_STREAM } else { 0 };
+            write_server_frame(&Frame {
+                ty: FRAME_DATA,
+                flags,
+                stream_id: sid,
+                payload: data[off..off + take].to_vec(),
+            })?;
+            off += take;
+        }
+        Ok(())
+    };
 
     std::thread::scope(|scope| {
         let c2s = scope.spawn(|| -> io::Result<()> {
+            let (mu, _) = &shared;
             let mut hpack = HpackDecoder::new();
             let mut header_stream: Option<u32> = None;
             let mut header_end_stream = false;
             let mut header_continuations = 0usize;
             let mut header_block = Vec::new();
-            let mut solve_req_bufs: HashMap<u32, (Vec<u8>, usize)> = HashMap::new();
+            let mut solve_req_bufs: HashMap<u32, (Vec<u8>, usize, usize)> = HashMap::new();
             let mut total_solve_req_bytes = 0usize;
 
             let res = (|| -> io::Result<()> {
@@ -485,21 +559,26 @@ where
                             if frame.flags & FLAG_END_HEADERS != 0 {
                                 let headers = hpack.decode(&header_block)?;
                                 if header_end_stream {
-                                    if let Some((buf, _)) = solve_req_bufs.remove(&frame.stream_id) {
+                                    if let Some((buf, _, _)) = solve_req_bufs.remove(&frame.stream_id) {
                                         total_solve_req_bytes = total_solve_req_bytes.saturating_sub(buf.len());
                                     }
-                                    shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.remove(&frame.stream_id);
+                                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.solve_streams.remove(&frame.stream_id);
+                                    st.peer_stream_windows.remove(&frame.stream_id);
                                 } else if headers.iter().any(|(k, v)| k == b":path" && v == SOLVE_PATH.as_bytes()) {
-                                    let active_solves = shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.len();
+                                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    let active_solves = st.solve_streams.len();
                                     if !solve_req_bufs.contains_key(&frame.stream_id)
                                         && (solve_req_bufs.len() >= MAX_CONCURRENT_SOLVE_STREAMS || active_solves >= MAX_CONCURRENT_SOLVE_STREAMS)
                                     {
                                         return Err(io::Error::new(io::ErrorKind::InvalidData, "too many concurrent Solve streams"));
                                     }
-                                    if let Some((old_buf, _)) = solve_req_bufs.insert(frame.stream_id, (Vec::new(), 0)) {
+                                    if let Some((old_buf, _, _)) = solve_req_bufs.insert(frame.stream_id, (Vec::new(), 0, 0)) {
                                         total_solve_req_bytes = total_solve_req_bytes.saturating_sub(old_buf.len());
                                     }
-                                    shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.insert(frame.stream_id, None);
+                                    let init = st.peer_initial_window as i64;
+                                    st.peer_stream_windows.entry(frame.stream_id).or_insert(init);
+                                    st.solve_streams.insert(frame.stream_id, None);
                                 }
                                 header_stream = None;
                                 header_end_stream = false;
@@ -512,13 +591,14 @@ where
                             let sid = frame.stream_id;
                             let wire_len = frame.payload.len();
                             let unpadded = unpad_data(frame.flags, &frame.payload)?;
-                            let (buf, credited) = solve_req_bufs.get_mut(&sid).unwrap();
+                            let (buf, orig_wire, credited) = solve_req_bufs.get_mut(&sid).unwrap();
                             if buf.len().saturating_add(unpadded.len()) > MAX_SOLVE_REQ_BYTES
                                 || total_solve_req_bytes.saturating_add(unpadded.len()) > MAX_TOTAL_SOLVE_REQ_BYTES
                             {
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, "SolveRequest exceeds limit"));
                             }
                             buf.extend_from_slice(unpadded);
+                            *orig_wire = orig_wire.saturating_add(wire_len);
                             total_solve_req_bytes += unpadded.len();
                             let end_stream = frame.flags & FLAG_END_STREAM != 0;
                             if !end_stream {
@@ -532,35 +612,77 @@ where
                                 }
                                 continue;
                             }
-                            let (raw_grpc, credited) = solve_req_bufs.remove(&sid).unwrap();
+                            let (raw_grpc, orig_len, credited) = solve_req_bufs.remove(&sid).unwrap();
                             total_solve_req_bytes = total_solve_req_bytes.saturating_sub(raw_grpc.len());
-                            let orig_len = raw_grpc.len();
                             let (out_grpc, rewrite_state) = rewrite_grpc_solve_request(&raw_grpc, engine, host_net)?;
-                            if let Some(rw) = rewrite_state {
-                                shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.insert(sid, Some(rw));
-                            } else {
-                                shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.remove(&sid);
-                            }
-                            let max_frame = shared.lock().unwrap_or_else(|e| e.into_inner()).server_max_frame_size;
+                            let returned = out_grpc.len().saturating_add(credited);
                             {
-                                let mut guard = server_w.lock().unwrap_or_else(|e| e.into_inner());
-                                let sw = guard.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "server stdin closed"))?;
-                                write_data_frames(sw, sid, &out_grpc, max_frame, true)?;
+                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(rw) = rewrite_state {
+                                    st.solve_streams.insert(sid, Some(rw));
+                                } else {
+                                    st.solve_streams.remove(&sid);
+                                }
+                                // Absorb any credit already sent to `client` while buffering
+                                // plus any byte growth from exporter rewriting so `server`'s
+                                // subsequent `WINDOW_UPDATE` frames never inflate `client`'s window.
+                                if returned > orig_len {
+                                    let extra = (returned - orig_len) as u64;
+                                    st.absorb_conn_window = st.absorb_conn_window.saturating_add(extra);
+                                    let entry = st.absorb_stream_windows.entry(sid).or_insert(0);
+                                    *entry = entry.saturating_add(extra);
+                                }
                             }
+                            write_server_data_paced(sid, &out_grpc, true, true)?;
                             // If rewriting shrank the payload beyond what was already
                             // credited on non-final frames, return the difference to the
                             // client's connection window so long-lived connections never drift.
-                            let returned = out_grpc.len().saturating_add(credited);
                             if orig_len > returned {
                                 let delta = (orig_len - returned).min(0x7fff_ffff) as u32;
                                 write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &window_update_frame(0, delta))?;
                             }
                         }
+                        FRAME_DATA => {
+                            if frame.payload.is_empty() {
+                                write_server_frame(&frame)?;
+                            } else {
+                                let can_send_whole = {
+                                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    if frame.payload.len() <= st.server_max_frame_size
+                                        && st.peer_conn_window >= frame.payload.len() as i64
+                                    {
+                                        st.peer_conn_window -= frame.payload.len() as i64;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if can_send_whole {
+                                    write_server_frame(&frame)?;
+                                } else {
+                                    let wire_len = frame.payload.len();
+                                    let unpadded = unpad_data(frame.flags, &frame.payload)?;
+                                    let pad_overhead = wire_len.saturating_sub(unpadded.len());
+                                    write_server_data_paced(frame.stream_id, unpadded, frame.flags & FLAG_END_STREAM != 0, false)?;
+                                    if pad_overhead > 0 {
+                                        let delta = pad_overhead.min(0x7fff_ffff) as u32;
+                                        let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
+                                        write_frame(&mut *cw, &window_update_frame(0, delta))?;
+                                        write_frame(&mut *cw, &window_update_frame(frame.stream_id, delta))?;
+                                    }
+                                }
+                            }
+                        }
                         FRAME_RST_STREAM => {
-                            if let Some((buf, _)) = solve_req_bufs.remove(&frame.stream_id) {
+                            if let Some((buf, _, _)) = solve_req_bufs.remove(&frame.stream_id) {
                                 total_solve_req_bytes = total_solve_req_bytes.saturating_sub(buf.len());
                             }
-                            shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.remove(&frame.stream_id);
+                            {
+                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.solve_streams.remove(&frame.stream_id);
+                                st.peer_stream_windows.remove(&frame.stream_id);
+                                st.absorb_stream_windows.remove(&frame.stream_id);
+                            }
                             write_server_frame(&frame)?;
                         }
                         _ => {
@@ -579,24 +701,80 @@ where
         });
 
         let s2c = scope.spawn(|| -> io::Result<()> {
+            let (mu, cv) = &shared;
             let res = (|| -> io::Result<()> {
                 while let Some(frame) = read_frame(&mut server_r)? {
                     match frame.ty {
                         FRAME_SETTINGS if frame.flags & FLAG_ACK == 0 => {
-                            for chunk in frame.payload.as_chunks::<6>().0 {
-                                let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-                                let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-                                if id == SETTING_MAX_FRAME_SIZE && (DEFAULT_MAX_FRAME_SIZE..=0x00ff_ffff).contains(&(val as usize)) {
-                                    shared.lock().unwrap_or_else(|e| e.into_inner()).server_max_frame_size = (val as usize).min(MAX_FRAME_LIMIT);
+                            {
+                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut notify = false;
+                                for chunk in frame.payload.as_chunks::<6>().0 {
+                                    let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                                    let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                                    match id {
+                                        SETTING_INITIAL_WINDOW_SIZE if val <= 0x7fff_ffff => {
+                                            let delta = val as i64 - st.peer_initial_window as i64;
+                                            st.peer_initial_window = val;
+                                            for sw in st.peer_stream_windows.values_mut() {
+                                                *sw += delta;
+                                            }
+                                            notify = true;
+                                        }
+                                        SETTING_MAX_FRAME_SIZE if (DEFAULT_MAX_FRAME_SIZE..=0x00ff_ffff).contains(&(val as usize)) => {
+                                            st.server_max_frame_size = (val as usize).min(MAX_FRAME_LIMIT);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if notify {
+                                    cv.notify_all();
                                 }
                             }
                             write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                        }
+                        FRAME_WINDOW_UPDATE if frame.payload.len() == 4 => {
+                            let raw_inc = u32::from_be_bytes([frame.payload[0], frame.payload[1], frame.payload[2], frame.payload[3]]) & 0x7fff_ffff;
+                            if raw_inc == 0 {
+                                write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                            } else {
+                                let inc = u64::from(raw_inc);
+                                let forward_inc = {
+                                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    let rem = if frame.stream_id == 0 {
+                                        st.peer_conn_window += inc as i64;
+                                        let absorb = st.absorb_conn_window.min(inc);
+                                        st.absorb_conn_window -= absorb;
+                                        inc - absorb
+                                    } else {
+                                        if let Some(sw) = st.peer_stream_windows.get_mut(&frame.stream_id) {
+                                            *sw += inc as i64;
+                                        }
+                                        let absorb = if let Some(a) = st.absorb_stream_windows.get_mut(&frame.stream_id) {
+                                            let take = (*a).min(inc);
+                                            *a -= take;
+                                            if *a == 0 {
+                                                st.absorb_stream_windows.remove(&frame.stream_id);
+                                            }
+                                            take
+                                        } else {
+                                            0
+                                        };
+                                        inc - absorb
+                                    };
+                                    cv.notify_all();
+                                    rem.min(0x7fff_ffff) as u32
+                                };
+                                if forward_inc > 0 {
+                                    write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &window_update_frame(frame.stream_id, forward_inc))?;
+                                }
+                            }
                         }
                         FRAME_DATA => {
                             let sid = frame.stream_id;
                             let end_stream = frame.flags & FLAG_END_STREAM != 0;
                             let action = {
-                                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(Some(rw)) = st.solve_streams.get_mut(&sid) {
                                     if rw.resp_rewritten {
                                         None
@@ -632,10 +810,19 @@ where
                                         let _ = write_server_frame(&window_update_frame(0, delta));
                                     }
                                     if end {
-                                        shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.remove(&sid);
+                                        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.solve_streams.remove(&sid);
+                                        st.peer_stream_windows.remove(&sid);
+                                        st.absorb_stream_windows.remove(&sid);
                                     }
                                 }
                                 None => {
+                                    if end_stream {
+                                        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.solve_streams.remove(&sid);
+                                        st.peer_stream_windows.remove(&sid);
+                                        st.absorb_stream_windows.remove(&sid);
+                                    }
                                     write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
                                 }
                             }
@@ -643,7 +830,9 @@ where
                         FRAME_HEADERS if frame.flags & FLAG_END_STREAM != 0 => {
                             let sid = frame.stream_id;
                             let leftover = {
-                                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.peer_stream_windows.remove(&sid);
+                                st.absorb_stream_windows.remove(&sid);
                                 st.solve_streams
                                     .remove(&sid)
                                     .flatten()
@@ -657,7 +846,12 @@ where
                             write_frame(&mut *cw, &frame)?;
                         }
                         FRAME_RST_STREAM => {
-                            shared.lock().unwrap_or_else(|e| e.into_inner()).solve_streams.remove(&frame.stream_id);
+                            {
+                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.solve_streams.remove(&frame.stream_id);
+                                st.peer_stream_windows.remove(&frame.stream_id);
+                                st.absorb_stream_windows.remove(&frame.stream_id);
+                            }
                             write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
                         }
                         _ => {
@@ -667,6 +861,11 @@ where
                 }
                 Ok(())
             })();
+            {
+                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.closed = true;
+                cv.notify_all();
+            }
             let _ = server_w.lock().unwrap_or_else(|e| e.into_inner()).take();
             on_client_done();
             on_server_done();
@@ -2238,7 +2437,7 @@ mod tests {
             // Open stream 1, then immediately close it via END_STREAM HEADERS so its slot is freed.
             write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 1, payload: solve_hdr.clone() }).unwrap();
             write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: 1, payload: empty_end_hdr }).unwrap();
-            // Open MAX_CONCURRENT_SOLVE_STREAMS concurrent Solve streams (streams 3..=33), then one more (stream 35) to trigger the cap.
+            // Open MAX_CONCURRENT_SOLVE_STREAMS concurrent Solve streams, then one more to trigger the cap.
             for i in 0..=MAX_CONCURRENT_SOLVE_STREAMS {
                 let sid = (i as u32 + 1) * 2 + 1;
                 write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: sid, payload: solve_hdr.clone() }).unwrap();
@@ -2265,6 +2464,338 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("concurrent Solve streams"), "{err}");
         }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_grpc_handles_many_parallel_solve_and_status_streams_without_draining() {
+        const PARALLEL_SOLVES: usize = 32;
+        const STATUS_PATH: &str = "/moby.buildkit.v1.Control/Status";
+        const LIST_WORKERS_PATH: &str = "/moby.buildkit.v1.Control/ListWorkers";
+
+        let (engine, dir) = test_engine("parallel-32");
+
+        let (mut fake_srv_r, fake_srv_w) = UnixStream::pair().unwrap();
+        let (fake_reply_w, fake_reply_r) = UnixStream::pair().unwrap();
+        let (mut cli_send_req, cli_recv_req) = UnixStream::pair().unwrap();
+        let (mut cli_recv_resp, cli_send_resp) = UnixStream::pair().unwrap();
+
+        // Also run concurrent reverse-h2c `/session` bridges alongside the 32-stream `/grpc` mux.
+        let mut session_threads = Vec::new();
+        for idx in 0..4 {
+            session_threads.push(std::thread::spawn(move || {
+                let (mut srv_r, srv_w) = UnixStream::pair().unwrap();
+                let (srv_reply_w, srv_reply_r) = UnixStream::pair().unwrap();
+                let (mut cli_recv, cli_send) = UnixStream::pair().unwrap();
+                let payload = format!("session-context-{idx}").into_bytes();
+                let expected = payload.clone();
+                let bk = std::thread::spawn(move || {
+                    let mut pref = [0u8; 24];
+                    srv_r.read_exact(&mut pref).unwrap();
+                    assert_eq!(&pref, H2_PREFACE);
+                    let mut got = Vec::new();
+                    while let Some(f) = read_frame(&mut srv_r).unwrap() {
+                        if f.ty == FRAME_DATA && f.stream_id == 1 {
+                            if f.payload.len() >= 5 {
+                                got.extend_from_slice(&decode_bytes_message(&f.payload[5..]).unwrap());
+                            }
+                            if f.flags & FLAG_END_STREAM != 0 {
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(got, expected);
+                    let mut w = srv_reply_w;
+                    write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+                    let msg = wrap_grpc_message(&encode_bytes_message(&got));
+                    write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: 1, payload: msg }).unwrap();
+                    let _ = w.shutdown(Shutdown::Write);
+                    while read_frame(&mut srv_r).ok().flatten().is_some() {}
+                });
+                let hdrs = vec![("x-docker-expose-session-uuid".to_owned(), format!("sess-{idx}"))];
+                let cli_done = cli_send.try_clone().unwrap();
+                bridge_session(
+                    &hdrs,
+                    Cursor::new(payload.clone()),
+                    cli_send,
+                    srv_reply_r,
+                    srv_w,
+                    || {},
+                    move || {
+                        let _ = cli_done.shutdown(Shutdown::Write);
+                    },
+                )
+                .unwrap();
+                bk.join().unwrap();
+                let mut echoed = Vec::new();
+                cli_recv.read_to_end(&mut echoed).unwrap();
+                assert_eq!(echoed, payload);
+            }));
+        }
+
+        // Fake BuildKit HTTP/2 server enforcing strict RFC 9113 65,535 flow-control windows
+        // and holding all 32 Solve + 32 Status + 1 ListWorkers streams open concurrently
+        // before sending any SolveResponse.
+        let fake_buildkit = std::thread::spawn(move || {
+            let mut pref = [0u8; 24];
+            fake_srv_r.read_exact(&mut pref).unwrap();
+            assert_eq!(&pref, H2_PREFACE);
+
+            let mut w = fake_reply_w;
+            write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+
+            let mut dec = HpackDecoder::new();
+            let mut conn_window: i64 = 65_535;
+            let mut stream_windows: HashMap<u32, i64> = HashMap::new();
+            let mut stream_paths: HashMap<u32, String> = HashMap::new();
+            let mut stream_bodies: HashMap<u32, Vec<u8>> = HashMap::new();
+            let mut completed_reqs: HashSet<u32> = HashSet::new();
+            let expected_streams = PARALLEL_SOLVES * 2 + 1;
+
+            while completed_reqs.len() < expected_streams {
+                let f = read_frame(&mut fake_srv_r).unwrap().expect("expected client stream frames");
+                match f.ty {
+                    FRAME_HEADERS => {
+                        let hdrs = dec.decode(headers_fragment(f.flags, &f.payload).unwrap()).unwrap();
+                        let path = hdrs
+                            .iter()
+                            .find(|(k, _)| k == b":path")
+                            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+                            .unwrap_or_default();
+                        stream_paths.insert(f.stream_id, path);
+                        stream_windows.insert(f.stream_id, 65_535);
+                        stream_bodies.entry(f.stream_id).or_default();
+                        if f.flags & FLAG_END_STREAM != 0 {
+                            completed_reqs.insert(f.stream_id);
+                        }
+                    }
+                    FRAME_DATA => {
+                        let len = f.payload.len() as i64;
+                        conn_window -= len;
+                        assert!(conn_window >= 0, "HTTP/2 connection flow-control window overrun: {conn_window}");
+                        let sw = stream_windows.entry(f.stream_id).or_insert(65_535);
+                        *sw -= len;
+                        assert!(*sw >= 0, "HTTP/2 stream {} flow-control window overrun: {}", f.stream_id, *sw);
+
+                        if len > 0 {
+                            conn_window += len;
+                            *sw += len;
+                            write_frame(&mut w, &window_update_frame(0, len as u32)).unwrap();
+                            write_frame(&mut w, &window_update_frame(f.stream_id, len as u32)).unwrap();
+                        }
+                        let data = unpad_data(f.flags, &f.payload).unwrap();
+                        stream_bodies.entry(f.stream_id).or_default().extend_from_slice(data);
+                        if f.flags & FLAG_END_STREAM != 0 {
+                            completed_reqs.insert(f.stream_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // All 32 Solve streams + 32 Status streams + ListWorkers are concurrently active.
+            let mut solve_sids: Vec<u32> = stream_paths
+                .iter()
+                .filter(|(_, p)| p.as_str() == SOLVE_PATH)
+                .map(|(&sid, _)| sid)
+                .collect();
+            solve_sids.sort_unstable();
+            assert_eq!(solve_sids.len(), PARALLEL_SOLVES);
+
+            for (sid, path) in &stream_paths {
+                let body = &stream_bodies[sid];
+                if path == SOLVE_PATH {
+                    assert_eq!(body[0], 0);
+                    let msg_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                    assert_eq!(5 + msg_len, body.len());
+                    let fields = pb_split_fields(&body[5..]).unwrap();
+                    let exp = pb_decode_exporter(fields.iter().find(|f| f.num == 13).unwrap().val).unwrap();
+                    assert_eq!(exp.ty, "image");
+                    let mirror_name = exp.attrs.iter().find(|(k, _)| k == "name").unwrap().1.clone();
+                    assert!(mirror_name.contains("/load/") && mirror_name.ends_with("/image:out"));
+
+                    let mut resp_pb = Vec::new();
+                    pb_write_map_entry(&mut resp_pb, 1, "image.name", &mirror_name);
+                    pb_write_map_entry(&mut resp_pb, 1, "containerimage.digest", "sha256:manifest");
+                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: *sid, payload: hpack_encode_literal(&[(":status", "200")]) }).unwrap();
+                    write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: *sid, payload: wrap_grpc_message(&resp_pb) }).unwrap();
+                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: *sid, payload: hpack_encode_literal(&[("grpc-status", "0")]) }).unwrap();
+                } else {
+                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: *sid, payload: hpack_encode_literal(&[(":status", "200")]) }).unwrap();
+                    write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: *sid, payload: wrap_grpc_message(&[]) }).unwrap();
+                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: *sid, payload: hpack_encode_literal(&[("grpc-status", "0")]) }).unwrap();
+                }
+            }
+            let _ = w.shutdown(Shutdown::Write);
+        });
+
+        // Client thread respecting its own HTTP/2 send windows (starting at 65,535),
+        // opening ListWorkers + 32 Solve streams (including >65 KiB multi-frame SolveRequests)
+        // + 32 Status streams concurrently, while reading responses and WINDOW_UPDATEs.
+        let cli_state = Arc::new((Mutex::new((65_535i64, HashMap::<u32, i64>::new(), false)), Condvar::new()));
+        let cli_state_reader = cli_state.clone();
+
+        let client_reader = std::thread::spawn(move || {
+            let mut saw_goaway = false;
+            let mut saw_rst = false;
+            let mut solve_resps: HashMap<u32, Vec<u8>> = HashMap::new();
+            let mut ended_streams: HashSet<u32> = HashSet::new();
+            while let Some(f) = read_frame(&mut cli_recv_resp).unwrap() {
+                match f.ty {
+                    FRAME_GOAWAY => saw_goaway = true,
+                    FRAME_RST_STREAM => saw_rst = true,
+                    FRAME_WINDOW_UPDATE if f.payload.len() == 4 => {
+                        let inc = (u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]) & 0x7fff_ffff) as i64;
+                        let (mu, cv) = &*cli_state_reader;
+                        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        if f.stream_id == 0 {
+                            st.0 += inc;
+                            assert!(st.0 <= 0x7fff_ffff, "client conn window overflow: {}", st.0);
+                        } else if let Some(sw) = st.1.get_mut(&f.stream_id) {
+                            *sw += inc;
+                            assert!(*sw <= 0x7fff_ffff, "client stream {} window overflow: {}", f.stream_id, *sw);
+                        }
+                        cv.notify_all();
+                    }
+                    FRAME_DATA => {
+                        solve_resps.entry(f.stream_id).or_default().extend_from_slice(&f.payload);
+                        if f.flags & FLAG_END_STREAM != 0 {
+                            ended_streams.insert(f.stream_id);
+                        }
+                    }
+                    FRAME_HEADERS if f.flags & FLAG_END_STREAM != 0 => {
+                        ended_streams.insert(f.stream_id);
+                    }
+                    _ => {}
+                }
+            }
+            let (mu, cv) = &*cli_state_reader;
+            mu.lock().unwrap_or_else(|e| e.into_inner()).2 = true;
+            cv.notify_all();
+            (saw_goaway, saw_rst, solve_resps, ended_streams)
+        });
+
+        let cli_state_writer = cli_state.clone();
+        let client_writer = std::thread::spawn(move || {
+            let send_data_paced = |w: &mut UnixStream, sid: u32, payload: &[u8]| {
+                {
+                    let (mu, _) = &*cli_state_writer;
+                    mu.lock().unwrap_or_else(|e| e.into_inner()).1.insert(sid, 65_535);
+                }
+                let mut off = 0usize;
+                while off < payload.len() || off == 0 {
+                    let take = if payload.is_empty() {
+                        0
+                    } else {
+                        let (mu, cv) = &*cli_state_writer;
+                        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.2 && (st.0 <= 0 || st.1.get(&sid).copied().unwrap_or(65_535) <= 0) {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let avail = st.0.min(st.1.get(&sid).copied().unwrap_or(65_535)) as usize;
+                        let n = (payload.len() - off).min(DEFAULT_MAX_FRAME_SIZE).min(avail).max(1);
+                        st.0 -= n as i64;
+                        *st.1.get_mut(&sid).unwrap() -= n as i64;
+                        n
+                    };
+                    let flags = if off + take == payload.len() { FLAG_END_STREAM } else { 0 };
+                    write_frame(w, &Frame { ty: FRAME_DATA, flags, stream_id: sid, payload: payload[off..off + take].to_vec() }).unwrap();
+                    off += take;
+                    if payload.is_empty() {
+                        break;
+                    }
+                }
+            };
+
+            cli_send_req.write_all(H2_PREFACE).unwrap();
+            write_frame(&mut cli_send_req, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+
+            // Stream 1: ListWorkers
+            let lw_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", LIST_WORKERS_PATH), ("content-type", "application/grpc")]);
+            write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 1, payload: lw_hdr }).unwrap();
+            send_data_paced(&mut cli_send_req, 1, &wrap_grpc_message(&[]));
+
+            // Open all 32 Solve + 32 Status streams concurrently.
+            let solve_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH), ("content-type", "application/grpc")]);
+            let status_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", STATUS_PATH), ("content-type", "application/grpc")]);
+            for i in 0..PARALLEL_SOLVES {
+                let solve_sid = (i as u32) * 4 + 3;
+                let status_sid = solve_sid + 2;
+                let mut solve_req = Vec::new();
+                pb_write_string(&mut solve_req, 1, &format!("ref-{i}"));
+                // Give several streams >65 KiB payloads to exercise multi-frame buffering + server stream window pacing.
+                if i % 8 == 0 {
+                    pb_write_map_entry(&mut solve_req, 7, "dockerfile", &"A".repeat(72 * 1024));
+                } else {
+                    pb_write_map_entry(&mut solve_req, 7, "dockerfile", &"B".repeat(4096));
+                }
+                pb_write_bytes(
+                    &mut solve_req,
+                    13,
+                    &pb_encode_exporter(&ExporterSpec {
+                        ty: "moby".into(),
+                        attrs: vec![("name".into(), format!("docker.io/library/parbuild-s{}:latest", i + 1))],
+                    }),
+                );
+                write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: solve_sid, payload: solve_hdr.clone() }).unwrap();
+                send_data_paced(&mut cli_send_req, solve_sid, &wrap_grpc_message(&solve_req));
+
+                let mut status_req = Vec::new();
+                pb_write_string(&mut status_req, 1, &format!("ref-{i}"));
+                write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: status_sid, payload: status_hdr.clone() }).unwrap();
+                send_data_paced(&mut cli_send_req, status_sid, &wrap_grpc_message(&status_req));
+            }
+            // Wait for server EOF before closing client request stream.
+            let mut drain = [0u8; 16];
+            let _ = cli_send_req.read(&mut drain);
+        });
+
+        let fake_srv_w_done = fake_srv_w.try_clone().unwrap();
+        let cli_send_resp_done = cli_send_resp.try_clone().unwrap();
+        let cli_recv_req_done = cli_recv_req.try_clone().unwrap();
+        proxy_grpc(
+            cli_recv_req,
+            cli_send_resp,
+            fake_reply_r,
+            fake_srv_w,
+            &engine,
+            false,
+            move || {
+                let _ = fake_srv_w_done.shutdown(Shutdown::Write);
+            },
+            move || {
+                let _ = cli_send_resp_done.shutdown(Shutdown::Write);
+                let _ = cli_recv_req_done.shutdown(Shutdown::Both);
+            },
+        )
+        .unwrap();
+
+        fake_buildkit.join().unwrap();
+        client_writer.join().unwrap();
+        let (saw_goaway, saw_rst, solve_resps, ended_streams) = client_reader.join().unwrap();
+        for t in session_threads {
+            t.join().unwrap();
+        }
+
+        assert!(!saw_goaway, "must not emit GOAWAY ('the connection is draining') on 32 parallel builds");
+        assert!(!saw_rst, "must not reset any parallel build stream");
+        assert_eq!(ended_streams.len(), PARALLEL_SOLVES * 2 + 1);
+        for i in 0..PARALLEL_SOLVES {
+            let solve_sid = (i as u32) * 4 + 3;
+            let data = &solve_resps[&solve_sid];
+            let resp_map: HashMap<String, String> = pb_split_fields(&data[5..])
+                .unwrap()
+                .into_iter()
+                .filter(|f| f.num == 1)
+                .map(|f| pb_decode_map_entry(f.val).unwrap())
+                .collect();
+            let expected_tag = format!("docker.io/library/parbuild-s{}:latest", i + 1);
+            assert_eq!(resp_map.get("image.name").map(String::as_str), Some(expected_tag.as_str()));
+        }
+        // Final client connection window must match initial 65,535 (no drift or leak).
+        assert_eq!(cli_state.0.lock().unwrap().0, 65_535);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

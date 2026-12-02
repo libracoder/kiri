@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1082 Builder: raise `/grpc` concurrent `Solve` stream cap and pace rewritten `SolveRequest` HTTP/2 flow control (unreleased)
+- Fixes: #1082 (`docker compose build` with 17 or more services on the built-in builder failed with `Unavailable: the connection is draining` because `POST /grpc` capped concurrent `Control/Solve` streams at 16 and terminated the HTTP/2 connection with `GOAWAY`, and sent rewritten multi-frame `SolveRequest` `DATA` frames without pacing against `buildkitd`'s HTTP/2 receive windows or absorbing pre-credited `WINDOW_UPDATE` increments)
+- Caused: none known
+- Caused by: #899
+- Check: `compose-parallel-23-grpc`, `crates/kiri/src/daemon/grpc.rs::proxy_grpc_handles_many_parallel_solve_and_status_streams_without_draining`
+
 ### #1119 Save and reveal a diagnostics report on the Windows Desktop (unreleased)
 - Fixes: #1050 (diagnostics report saving in `kiri-win` and `kiri diag report` guessed `%USERPROFILE%\Desktop` instead of resolving `FOLDERID_Desktop`, and `win::resolve` looked for `explorer.exe` under `System32` instead of the Windows directory)
 - Caused: none known
@@ -315,7 +321,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #734 Builder: load images built by containerized Docker CLIs into Kiri's store (unreleased)
 - Fixes: #734 `docker build` from a `docker` CLI inside a container leaves the image out of Kiri's store
-- Caused: none known
+- Caused: #1082, `POST /grpc` capped concurrent `Control/Solve` streams at 16 (`MAX_CONCURRENT_SOLVE_STREAMS = 16`) and terminated the HTTP/2 connection with `GOAWAY` (`"the connection is draining"`) when `docker compose build` built 17 or more services in parallel
 - Caused by: -
 - Check: `crates/kiri/src/daemon/grpc.rs`
 
