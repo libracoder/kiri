@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1105 Guest kernel: a `chown` on a macOS bind mount outlives the file's guest inode (unreleased)
+- Fixes: #1105 (patch 0009 kept an explicit `chown` only on `struct fuse_inode`, which FUSE frees as soon as nothing references it: after `kiri_inject.c` dropped the file's dentry for a change the Mac reported, which `FSEvents` also sends for the container's own writes, or under memory pressure, the next lookup got a new node from Apple's server and so a new inode, owned by the caller: a file chowned and `chmod 600` became readable by other users; a chowned inode now holds a reference of its own until its file is deleted in the VM or the share unmounts)
+- Caused: none known
+- Caused by: -
+- Check: `bind-chown-after-evict`, `bind-chown-chmod`, `guest/kernel/patches/0015-virtiofs-chown-outlives-inode.patch`
+
 ### #1013 follow-up Windows: an unsigned Kiri installs updates again (unreleased)
 - Fixes: #1013 follow-up (no issue; #1013 made the Windows updater refuse every update when `kiri-win.exe` carries no Authenticode signature and was built without `KIRI_UPDATE_PUBLIC_KEY`, with `cannot verify update authenticity on an unsigned Kiri build`. The Windows release is unsigned and built without that key, so Kiri 0.3.0 and 0.3.1 could not update themselves at all. `download` and `verify_msi_trust` in `crates/kiri-win/src/update.rs` and the `-Update` step of `contrib/windows/kiri.ps1` now ask for a signature only when there is one to hold the update to: a signed `kiri-win.exe` still takes only an MSI signed by the same certificate, and a build with a feed key still requires the feed's Ed25519 signature. A build with neither installs on the HTTPS feed's SHA-256 and the MSI's own properties, as 0.2.2 did. Only a file with no signature at all counts as unsigned: a signature that is present but does not verify, on `kiri-win.exe` or on the MSI, is refused by both the app and the script)
 - Caused: none known
