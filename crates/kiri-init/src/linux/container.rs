@@ -287,7 +287,7 @@ impl std::error::Error for Refused {}
 pub fn start_error(what: &str, e: &io::Error) -> String {
     match e.get_ref().and_then(|r| r.downcast_ref::<Refused>()) {
         Some(Refused(why)) => why.clone(),
-        None => format!("{what}: {e}"),
+        None => format!("{what}: {}", kiri_proto::fmt_err_chain(e)),
     }
 }
 

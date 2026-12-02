@@ -19,6 +19,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri/src/update.rs::homebrew_formula_bundle_detection_normalization_and_self_update_guard`, `crates/kiri/src/setup.rs::homebrew_formula_bundle_normalizes_to_opt_across_upgrades_and_coexists_with_brew_services`, `crates/kiri/src/guest.rs::agent_binary_prefers_canonical_sibling_kiri_init_before_nixos_and_fhs_paths`, `crates/kiri/tests/nix_flake.rs::flake_nix_exports_packages_overlay_module_options_and_matches_kiri_service`
 
+### #1143 Layers & daemon: include the OS error when tar unpacking fails and guide recovery when the VM disk is full (unreleased)
+- Fixes: #1143 (`tar::Entry::unpack_in` places the underlying `io::Error` such as `No space left on device (os error 28)` in `Error::source()` behind `"failed to unpack \`...\`"`, which `{e}` and `e.to_string()` omitted across guest layer unpacking, `COPY_PORT` streaming unpacks, and daemon `Error::Io` responses, hiding full-disk failures and lacking VM/WSL disk recovery guidance)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-proto/src/lib.rs::fmt_err_chain_preserves_nested_os_errors_without_duplicates`, `crates/kiri-init/src/linux/layers.rs::layer_unpack_surfaces_enospc_os_cause_and_cleans_staging`, `crates/kiri/src/daemon/rofs.rs::nospace_guidance_preserves_os_error_and_ignores_container_tmpfs`
+
 ### #1132 macOS, guest & client: serialise `daemon.lock`, macOS read-only storage diagnostics, netlink `ENOBUFS` recovery, and idempotent stop (unreleased)
 - Fixes: #768 follow-up (when Mac SSD low free space caused sparse `vm/data.img` block allocation to fail and remounted `/var/lib/kiri` read-only inside the VM, macOS showed Linux `dmesg`/`fsck` instructions instead of Mac low-disk and `kiri engine restart` guidance), #590 follow-up (`Response::error()` returned `""` on empty error bodies and UI container `stop` surfaced `404` on an already auto-removed `--rm` container), plus macOS split-brain second daemon startup race (`daemon.lock`, 30 s LaunchAgent wait, and single-flight update guards) and guest `Netlink` `ENOBUFS` (`os error 105`) under `k3s` and multi-bridge dumps
 - Caused: none known

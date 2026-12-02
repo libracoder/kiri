@@ -54,7 +54,7 @@ impl fmt::Display for Error {
             }
             Error::Manifest(e) => write!(f, "unexpected manifest: {e}"),
             Error::NotFound(e) => write!(f, "{e}"),
-            Error::Io(e) => write!(f, "{e}"),
+            Error::Io(e) => f.write_str(&kiri_proto::fmt_err_chain(e)),
             Error::Cancelled => write!(f, "pull cancelled"),
         }
     }

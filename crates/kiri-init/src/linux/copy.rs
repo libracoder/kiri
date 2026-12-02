@@ -67,7 +67,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
                 let code = match job(sock, theirs, running, paths) {
                     Ok(()) => 0,
                     Err(e) => {
-                        eprintln!("kiri-init: copy: {e}");
+                        eprintln!("kiri-init: copy: {}", kiri_proto::fmt_err_chain(&e));
                         1
                     }
                 };
@@ -129,7 +129,7 @@ pub fn on_readable(fd: i32, paths: &Paths) -> bool {
                 ch.root = Some(root);
                 "+".to_owned()
             }
-            Err(e) => format!("-{e}"),
+            Err(e) => format!("-{}", kiri_proto::fmt_err_chain(&e)),
         };
         // A child gone meanwhile can't be answered: its root goes back when
         // it is reaped.
@@ -203,7 +203,7 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
         _ => {
             let mounts = match enter(&spec, running, paths, &chan) {
                 Ok(m) => m,
-                Err(e) => return reply_error(&mut conn, &format!("container {}: {e}", spec.id)),
+                Err(e) => return reply_error(&mut conn, &format!("container {}: {}", spec.id, kiri_proto::fmt_err_chain(&e))),
             };
             drop(chan);
             match spec.op {
@@ -216,7 +216,7 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
     };
     match result {
         Ok(()) => Ok(()),
-        Err(e) => reply_error(&mut conn, &e.to_string()),
+        Err(e) => reply_error(&mut conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 
@@ -1355,7 +1355,7 @@ fn step_layer(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Re
         }
         Err(e) => {
             conn.write_all(&0u32.to_le_bytes())?;
-            reply_error(conn, &e.to_string())
+            reply_error(conn, &kiri_proto::fmt_err_chain(&e))
         }
     }
 }
@@ -1441,7 +1441,7 @@ fn step_adopt_ephemeral(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths)
             conn.write_all(&0u32.to_le_bytes())?;
             done(conn)
         }
-        Err(e) => reply_error(conn, &e.to_string()),
+        Err(e) => reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 
@@ -1458,7 +1458,7 @@ fn sync_layers(mut conn: fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Re
             }
             res
         }
-        Err(e) => reply_error(&mut conn, &e.to_string()),
+        Err(e) => reply_error(&mut conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 
@@ -1521,7 +1521,7 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
         io::copy(&mut chunks, &mut io::sink())?;
         let diff_id = match diff_id {
             Ok(d) => d,
-            Err(e) => return reply_error(conn, &e.to_string()),
+            Err(e) => return reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
         };
         done(conn)?;
         conn.write_all(format!("{diff_id}\n").as_bytes())?;
@@ -1543,7 +1543,7 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
     }
     let (diff_id, folder) = match unpacked {
         Ok((d, f, _)) => (d, f),
-        Err(e) => return reply_error(conn, &e.to_string()),
+        Err(e) => return reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
     };
     done(conn)?;
     conn.write_all(format!("{diff_id}\n").as_bytes())?;
@@ -1558,7 +1558,7 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
         Ok(()) => done(conn),
         Err(e) => {
             let _ = super::rmtree::remove_all(&folder);
-            reply_error(conn, &e.to_string())
+            reply_error(conn, &kiri_proto::fmt_err_chain(&e))
         }
     }
 }
@@ -1575,7 +1575,7 @@ fn layer_delta(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::R
     let made = super::layers::receive_delta_opts(&mut chunks, base, new, &removed, &paths.layers, sync);
     match made {
         Ok(_) => done(conn),
-        Err(e) => reply_error(conn, &e.to_string()),
+        Err(e) => reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 

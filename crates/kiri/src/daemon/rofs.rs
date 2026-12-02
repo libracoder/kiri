@@ -347,6 +347,59 @@ pub fn rewrite_macos_readonly_error_with(
     is_guest_storage_readonly_error(msg, layer_store_op).then(|| macos_readonly_message(data_dir, free_bytes))
 }
 
+/// Whether `msg` is a guest `/var/lib/kiri` storage disk-full (`ENOSPC`) error
+/// rather than a container's own `--tmpfs` or tmpfs-volume exhaustion (#1143).
+pub fn is_guest_storage_nospace_error(msg: &str, layer_store_op: bool) -> bool {
+    msg.contains("No space left on device")
+        && (layer_store_op
+            || msg.contains("unpack ")
+            || msg.contains("/var/lib/kiri/")
+            || msg.contains("syncfs:"))
+}
+
+/// Appends concise macOS recovery guidance to `msg` when guest `/var/lib/kiri`
+/// runs out of disk space (`ENOSPC`), preserving `"No space left on device"` so
+/// Docker CLI and caller checks continue matching (#1143).
+pub fn macos_nospace_message(msg: &str, free_bytes: Option<u64>) -> String {
+    if msg.contains("docker system prune") {
+        return msg.to_owned();
+    }
+    match free_bytes {
+        Some(free) if free < MACOS_LOW_DISK_BYTES => {
+            let mib = free / (1024 * 1024);
+            format!(
+                "{msg} (your Mac is low on free disk space ({mib} MiB free); \
+                 free disk space on your Mac or prune unused images, containers, and build cache with `docker system prune`)"
+            )
+        }
+        _ => format!(
+            "{msg} (Kiri's VM disk is full: prune unused images, containers, and build cache with `docker system prune`, \
+             or raise the VM disk limit in Settings -> Resources)"
+        ),
+    }
+}
+
+/// Appends concise WSL 2 recovery guidance to `msg` when Kiri's `ext4.vhdx`
+/// storage runs out of space (`ENOSPC`), preserving `"No space left on device"` (#1143).
+pub fn wsl_nospace_message(msg: &str) -> String {
+    if msg.contains("docker system prune") {
+        return msg.to_owned();
+    }
+    format!(
+        "{msg} (Kiri's WSL2 disk is full: prune unused images, containers, and build cache with `docker system prune`, \
+         or reclaim/move storage in Settings -> Storage)"
+    )
+}
+
+/// Pure helper rewriting guest storage disk-full (`ENOSPC`) errors on macOS.
+pub fn rewrite_macos_nospace_error_with(
+    free_bytes: Option<u64>,
+    msg: &str,
+    layer_store_op: bool,
+) -> Option<String> {
+    is_guest_storage_nospace_error(msg, layer_store_op).then(|| macos_nospace_message(msg, free_bytes))
+}
+
 /// Unprivileged free bytes (`f_bavail * f_frsize`) on the Mac filesystem
 /// holding `path` (or its nearest existing ancestor).
 #[cfg(target_os = "macos")]
@@ -364,15 +417,30 @@ pub fn host_free_bytes(path: &Path) -> Option<u64> {
 }
 
 /// Rewrites `err` to actionable macOS guidance when it indicates the VM's
-/// `/var/lib/kiri` storage went read-only; returns `(err, matched)`.
+/// `/var/lib/kiri` storage went read-only or ran out of disk space; returns
+/// `(err, storage_became_readonly)`.
 #[cfg(target_os = "macos")]
 pub fn rewrite_macos_guest_error(data_dir: &Path, err: std::io::Error, layer_store_op: bool) -> (std::io::Error, bool) {
-    let text = err.to_string();
+    let text = kiri_proto::fmt_err_chain(&err);
     if is_guest_storage_readonly_error(&text, layer_store_op) {
         let msg = macos_readonly_message(data_dir, host_free_bytes(data_dir));
         (std::io::Error::new(err.kind(), msg), true)
+    } else if is_guest_storage_nospace_error(&text, layer_store_op) {
+        let msg = macos_nospace_message(&text, host_free_bytes(data_dir));
+        (std::io::Error::new(err.kind(), msg), false)
     } else {
         (err, false)
+    }
+}
+
+/// Appends actionable WSL 2 disk-full guidance on Linux when running in WSL 2.
+#[cfg(target_os = "linux")]
+pub fn rewrite_linux_guest_error(err: std::io::Error, layer_store_op: bool) -> std::io::Error {
+    let text = kiri_proto::fmt_err_chain(&err);
+    if is_wsl() && is_guest_storage_nospace_error(&text, layer_store_op) {
+        std::io::Error::new(err.kind(), wsl_nospace_message(&text))
+    } else {
+        err
     }
 }
 
@@ -522,5 +590,43 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0
 
         #[cfg(target_os = "macos")]
         assert!(host_free_bytes(std::env::temp_dir().as_path()).is_some());
+    }
+
+    #[test]
+    fn nospace_guidance_preserves_os_error_and_ignores_container_tmpfs() {
+        let unpack_msg = "unpack sha256:abcd: failed to unpack `/var/lib/kiri/layers/.tmp-abcd/usr/local/lib/node_modules/npm/index.js`: No space left on device (os error 28)";
+
+        // 1. macOS VM disk full (host SSD has plenty of room): keeps OS error + points to prune & Settings -> Resources.
+        let vm_full = rewrite_macos_nospace_error_with(Some(40 * MACOS_LOW_DISK_BYTES), unpack_msg, false)
+            .expect("unpack ENOSPC must append guidance");
+        assert!(vm_full.starts_with(unpack_msg), "{vm_full}");
+        assert!(vm_full.contains("No space left on device (os error 28)"), "{vm_full}");
+        assert!(vm_full.contains("docker system prune") && vm_full.contains("Settings -> Resources"), "{vm_full}");
+        // Idempotent when called twice.
+        assert_eq!(macos_nospace_message(&vm_full, Some(40 * MACOS_LOW_DISK_BYTES)), vm_full);
+
+        // 2. macOS host SSD low (< 1 GiB): names exact MiB free on Mac + keeps OS error.
+        let host_low = rewrite_macos_nospace_error_with(Some(256 * 1024 * 1024), unpack_msg, true)
+            .expect("host low disk ENOSPC must append guidance");
+        assert!(host_low.starts_with(unpack_msg), "{host_low}");
+        assert!(host_low.contains("(256 MiB free)") && host_low.contains("docker system prune"), "{host_low}");
+
+        // 3. WSL 2 disk full guidance preserves OS error + points to prune & Settings -> Storage.
+        let wsl_full = wsl_nospace_message(unpack_msg);
+        assert!(wsl_full.starts_with(unpack_msg), "{wsl_full}");
+        assert!(wsl_full.contains("docker system prune") && wsl_full.contains("Settings -> Storage"), "{wsl_full}");
+        assert_eq!(wsl_nospace_message(&wsl_full), wsl_full);
+
+        // 4. Container-scoped tmpfs / volume ENOSPC (`start-stall.sh` `mount /payload: No space left on device`) is left untouched.
+        for container_enospc in [
+            "run c1: mount /payload: No space left on device (os error 28)",
+            "write /tmp/scratch: No space left on device (os error 28)",
+        ] {
+            assert_eq!(
+                rewrite_macos_nospace_error_with(Some(0), container_enospc, false),
+                None,
+                "must not rewrite container-scoped ENOSPC: {container_enospc:?}"
+            );
+        }
     }
 }

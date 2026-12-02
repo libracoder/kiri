@@ -86,7 +86,7 @@ impl std::fmt::Display for Error {
             ),
             Error::Mismatch(m) => write!(f, "{m}"),
             Error::Cancelled => write!(f, "cancelled"),
-            Error::Io(e) => write!(f, "{e}"),
+            Error::Io(e) => f.write_str(&kiri_proto::fmt_err_chain(e)),
         }
     }
 }

@@ -198,7 +198,7 @@ pub fn error_to_json(e: &Error) -> Value {
         Error::Refused(m) => ("refused", m.clone()),
         Error::Mismatch(m) => ("mismatch", m.clone()),
         Error::Unsupported(m) => ("unsupported", m.clone()),
-        Error::Io(err) => ("io", err.to_string()),
+        Error::Io(err) => ("io", kiri_proto::fmt_err_chain(err)),
     };
     json!({ "kind": kind, "message": message })
 }

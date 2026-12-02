@@ -2379,7 +2379,11 @@ impl Engine {
             }
             err
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            super::rofs::rewrite_linux_guest_error(err, layer_store_op)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = layer_store_op;
             err
@@ -8631,7 +8635,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
 fn error_text(e: &Error) -> String {
     match e {
         Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) => m.clone(),
-        Error::Io(e) => e.to_string(),
+        Error::Io(e) => kiri_proto::fmt_err_chain(e),
     }
 }
 

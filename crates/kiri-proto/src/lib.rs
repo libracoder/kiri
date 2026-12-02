@@ -13,7 +13,29 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
+
+/// Formats `err` together with its [`core::error::Error::source`] chain so
+/// wrapper errors (such as `tar::Entry::unpack_in`'s `"failed to unpack \`...\`"`)
+/// preserve the underlying OS error (`"No space left on device (os error 28)"`,
+/// `"Read-only file system (os error 30)"`) without repeating text already
+/// present in the outer message (#1143).
+pub fn fmt_err_chain(err: &(dyn core::error::Error + 'static)) -> String {
+    let mut out = alloc::format!("{err}");
+    let mut cur = err.source();
+    for _ in 0..16 {
+        let Some(src) = cur else { break };
+        let part = alloc::format!("{src}");
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push_str(": ");
+            out.push_str(trimmed);
+        }
+        cur = src.source();
+    }
+    out
+}
 
 /// vsock port the host listens on; the guest dials it once it is ready.
 pub const HOST_PORT: u32 = 1024;
@@ -2580,5 +2602,64 @@ mod tests {
                 assert!(got.len() <= MAX_BODY && got.len() >= MAX_BODY - 3);
             }
         }
+    }
+
+    #[test]
+    fn fmt_err_chain_preserves_nested_os_errors_without_duplicates() {
+        #[derive(Debug)]
+        struct Wrapped {
+            outer: &'static str,
+            inner: std::io::Error,
+        }
+        impl core::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(self.outer)
+            }
+        }
+        impl core::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+                Some(&self.inner)
+            }
+        }
+
+        // Plain OS error has no `.source()` and stays verbatim.
+        let plain = std::io::Error::from_raw_os_error(28);
+        let plain_str = plain.to_string();
+        assert_eq!(fmt_err_chain(&plain), plain_str);
+
+        // `tar::Entry::unpack_in` pattern: `io::Error::new(kind, Wrapped { outer, inner: os_err })`.
+        for errno in [28, 30, 13] {
+            let os_err = std::io::Error::from_raw_os_error(errno);
+            let want_os = os_err.to_string();
+            let tar_like = std::io::Error::new(
+                os_err.kind(),
+                Wrapped {
+                    outer: "failed to unpack `/var/lib/kiri/layers/.tmp-abc/usr/local/lib/foo.js`",
+                    inner: os_err,
+                },
+            );
+            let got = fmt_err_chain(&tar_like);
+            assert_eq!(
+                got,
+                format!("failed to unpack `/var/lib/kiri/layers/.tmp-abc/usr/local/lib/foo.js`: {want_os}"),
+                "errno {errno}"
+            );
+        }
+
+        // Outer message that already includes the inner text does not repeat it, while still walking deeper sources.
+        let root_os = std::io::Error::from_raw_os_error(28);
+        let want_root = root_os.to_string();
+        let mid = std::io::Error::new(
+            root_os.kind(),
+            Wrapped { outer: "failed to unpack `/tmp/layer/a`", inner: root_os },
+        );
+        let dup_outer = Wrapped {
+            outer: "context: failed to unpack `/tmp/layer/a`",
+            inner: mid,
+        };
+        assert_eq!(
+            fmt_err_chain(&dup_outer),
+            format!("context: failed to unpack `/tmp/layer/a`: {want_root}")
+        );
     }
 }

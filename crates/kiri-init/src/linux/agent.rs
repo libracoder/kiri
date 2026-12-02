@@ -529,7 +529,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         diff_id: &stored.diff_id,
                     })
                     .encode(&mut out),
-                    Err(e) => Msg::Error(&format!("unpack {}: {e}", begin.digest)).encode(&mut out),
+                    Err(e) => Msg::Error(&format!("unpack {}: {}", begin.digest, kiri_proto::fmt_err_chain(&e))).encode(&mut out),
                 },
                 Ok(Msg::Run(spec)) => match {
                     // A container that wants the network must not start before the

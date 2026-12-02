@@ -126,7 +126,7 @@ fn status_of(e: Error) -> (u16, String) {
         Error::BadRequest(m) => (400, m),
         Error::Unauthorized(m) => (401, m),
         Error::Forbidden(m) => (403, m),
-        Error::Io(e) => (500, e.to_string()),
+        Error::Io(e) => (500, kiri_proto::fmt_err_chain(&e)),
     }
 }
 
