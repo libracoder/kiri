@@ -27,7 +27,6 @@ const MEMORY_HEADROOM_MIN: u64 = 512 << 20;
 const MEMORY_HEADROOM_MAX: u64 = 2 << 30;
 const MEMORY_FLOOR_IDLE: u64 = 256 << 20;
 const MEMORY_FLOOR_ACTIVE_MIN: u64 = 1 << 30;
-const COMMIT_OVERHEAD_MAX: u64 = 4 << 30;
 /// How much more the guest gets at once when it reports pressure.
 const MEMORY_GROW: u64 = 1 << 30;
 const MEMORY_SHRINK_STEP: u64 = 128 << 20;
@@ -65,16 +64,6 @@ fn live_memory_need(used: u64, mem_total: u64, mem_available: u64, balloon: Opti
     }
 }
 
-/// Committed address-space need `U_commit = min(committed_as, used + min(C / 2, 4 GiB)) + R`.
-/// The overhead cap keeps pathological sparse overcommits from pinning 100% of
-/// VM RAM indefinitely.
-fn committed_memory_need(used: u64, mem_total: u64, committed_as: Option<u64>, ceiling: u64) -> u64 {
-    let Some(committed) = committed_as else { return 0 };
-    let reserved = if mem_total > 0 { ceiling.saturating_sub(mem_total) } else { 0 };
-    let cap = used.saturating_add((ceiling / 2).min(COMMIT_OVERHEAD_MAX));
-    committed.min(cap).saturating_add(reserved)
-}
-
 #[derive(Clone, Copy)]
 struct BalloonPolicy {
     ceiling: u64,
@@ -105,10 +94,13 @@ struct MemorySample {
 /// The balloon's next target, in bytes, or None to leave it.
 ///
 /// The guest keeps proportional `MemAvailable` headroom `H(C)` beyond
-/// `need = max(U_live, U_commit, ws_peak)` — covering the boot-time kernel
-/// reserve (`ceiling` less `MemTotal`, mostly `struct page`), zone reclaim
-/// watermarks and `lowmem_reserve`, uncharged kernel memory, container memory,
-/// bounded `Committed_AS`, and the working-set peak (#509, #608, #891).
+/// `need = max(U_live, ws_peak)`, covering the boot-time kernel reserve
+/// (`ceiling` less `MemTotal`, mostly `struct page`), zone reclaim watermarks
+/// and `lowmem_reserve`, uncharged kernel memory, container memory, and the
+/// decayed working-set peak (#509, #608, #891, #1083). Unfaulted virtual
+/// `Committed_AS` (Go/V8/JVM arenas, per-thread malloc arenas and stacks) sits
+/// inside `MemAvailable` rather than adding a second multi-GiB floor above
+/// `U_live + H(C)` (#1083).
 ///
 /// When the guest reports its live balloon size (`balloon`), `ceiling` less
 /// `balloon + mem_available` is the exact live non-available total, independent
@@ -118,12 +110,12 @@ struct MemorySample {
 /// agent that reports no balloon size), `target` is never shrunk. Shrinks in
 /// 128 MiB steps, so the guest's caches go gradually, and grows at once.
 fn next_memory_target(sample: MemorySample, policy: BalloonPolicy, target: u64) -> Option<u64> {
+    let _ = sample.committed_as;
     let ceiling = policy.ceiling;
     let headroom = policy.headroom();
     let floor = policy.floor();
     let u_live = live_memory_need(sample.used, sample.mem_total, sample.mem_available, sample.balloon, ceiling);
-    let u_commit = committed_memory_need(sample.used, sample.mem_total, sample.committed_as, ceiling);
-    let need = u_live.max(u_commit).max(sample.ws_peak);
+    let need = u_live.max(sample.ws_peak);
     let want = need.saturating_add(headroom).clamp(floor, ceiling);
     let want = if sample.mem_total > 0 {
         let min_target = match sample.balloon {
@@ -242,10 +234,13 @@ impl BalloonState {
         }
 
         let u_live = live_memory_need(used, mem_total, mem_available, balloon, ceiling).min(ceiling);
-        let u_commit = committed_memory_need(used, mem_total, committed_as, ceiling);
+        let peak_cap = ceiling.saturating_sub(headroom);
+        let capped_live = u_live.min(peak_cap);
 
         // Hold working-set peak for `SHRINK_COOLDOWN` after any grow, pressure
         // event, or new peak, then decay gently (at most 64 MiB per 5 s).
+        // `ws_peak` is capped at `ceiling - headroom` so `ws_peak + headroom`
+        // cannot sit above `ceiling` and delay deflation after a startup spike (#1083).
         // During legacy fallback deflation lag (`PendingFallback::Grow`),
         // `used` is temporarily inflated by `ceiling - target`, so don't raise
         // `ws_peak` from that lag reading.
@@ -255,12 +250,12 @@ impl BalloonState {
             self.hold_until = Some(now + SHRINK_COOLDOWN);
             self.last_decay = None;
         }
-        if !legacy_grow_lag && u_live > self.ws_peak {
-            self.ws_peak = u_live;
+        if !legacy_grow_lag && (capped_live > self.ws_peak || (peak_cap > 0 && u_live >= peak_cap)) {
+            self.ws_peak = self.ws_peak.max(capped_live);
             self.hold_until = Some(now + SHRINK_COOLDOWN);
             self.last_decay = None;
         }
-        if !legacy_grow_lag && self.ws_peak > u_live {
+        if !legacy_grow_lag && self.ws_peak > capped_live {
             if let Some(hold_until) = self.hold_until {
                 if now >= hold_until {
                     let decay_from = self.last_decay.map_or(hold_until, |t| t.max(hold_until));
@@ -268,8 +263,8 @@ impl BalloonState {
                     let steps = (elapsed.as_nanos() / WS_PEAK_DECAY_INTERVAL.as_nanos()) as u64;
                     if steps > 0 {
                         let drop = steps.saturating_mul(WS_PEAK_DECAY_STEP);
-                        if self.ws_peak.saturating_sub(drop) <= u_live {
-                            self.ws_peak = u_live;
+                        if self.ws_peak.saturating_sub(drop) <= capped_live {
+                            self.ws_peak = capped_live;
                             self.last_decay = Some(now);
                         } else {
                             self.ws_peak -= drop;
@@ -306,9 +301,8 @@ impl BalloonState {
 
         if let Some(n) = next {
             if n > target {
-                let demand = u_live.max(u_commit).min(ceiling);
-                if demand.saturating_add(headroom) > target {
-                    self.ws_peak = self.ws_peak.max(demand);
+                if capped_live.saturating_add(headroom) > target {
+                    self.ws_peak = self.ws_peak.max(capped_live);
                 }
                 self.hold_until = Some(now + SHRINK_COOLDOWN);
                 self.last_decay = None;
@@ -8320,7 +8314,7 @@ mod memory_target_tests {
     /// Regression for #891: on an 8 GiB VM running SQL Server (~1.05 GiB anon,
     /// ~0.35 GiB kernel/watermarks, ~2.0 GiB Committed_AS), the balloon must
     /// keep MemAvailable >= 2 GiB (avoiding SQL Server Error 701) while still
-    /// returning ~3.8 GiB to macOS.
+    /// returning >= 3.5 GiB to macOS.
     #[test]
     fn sql_server_8gib_keeps_mem_available_above_2gib() {
         let policy = active_policy(CEILING);
@@ -8343,7 +8337,7 @@ mod memory_target_tests {
         }
         let balloon = CEILING - target;
         let mem_available = MEM_TOTAL.saturating_sub(balloon).saturating_sub(unavailable);
-        let expected_want = committed + reserved + memory_headroom(CEILING);
+        let expected_want = unavailable + reserved + memory_headroom(CEILING);
         assert!(
             target.abs_diff(expected_want) < MEMORY_DEADBAND,
             "target settled at {} MiB, expected ~{} MiB",
@@ -8360,32 +8354,142 @@ mod memory_target_tests {
         assert!(avail_no_commit >= 2 * GIB, "without Committed_AS, MemAvailable settled at {} MiB", avail_no_commit / MIB);
     }
 
-    /// Pathological sparse `Committed_AS` (e.g. huge untouched writable mappings)
-    /// is bounded by `used + min(C / 2, 4 GiB)` so it never pins 100% of VM RAM.
+    /// Unfaulted virtual `Committed_AS` (Go/V8/JVM arenas, per-thread malloc
+    /// arenas and stacks) sits inside `MemAvailable` rather than inflating
+    /// `target` above `U_live + H(C)` (#1083).
     #[test]
     fn sparse_committed_as_is_clamped_and_does_not_pin_ram() {
-        let used = 256 * MIB;
-        let unavailable = 356 * MIB;
-        for (ceiling, mem_total, expected_cap_overhead) in [
-            (4 * GIB, 4 * GIB - 96 * MIB, 2 * GIB),
-            (8 * GIB, MEM_TOTAL, 4 * GIB),
-            (24 * GIB, 24_656_160 * 1024, 4 * GIB),
+        for (ceiling, mem_total, used, unavailable) in [
+            (4 * GIB, 4 * GIB - 96 * MIB, 256 * MIB, 356 * MIB),
+            (8 * GIB, MEM_TOTAL, 256 * MIB, 356 * MIB),
+            (8 * GIB, MEM_TOTAL, 4 * GIB, 4 * GIB + 256 * MIB),
+            (12 * GIB, 12 * GIB - 208 * MIB, 6656 * MIB, 6912 * MIB),
+            (12 * GIB, 12 * GIB - 208 * MIB, 8396 * MIB, 8652 * MIB),
+            (24 * GIB, 24_656_160 * 1024, 256 * MIB, 356 * MIB),
         ] {
             let policy = active_policy(ceiling);
             let reserved = ceiling - mem_total;
-            let expected_want = (used + expected_cap_overhead + reserved + memory_headroom(ceiling)).clamp(policy.floor(), ceiling);
-            for huge_commit in [100 * GIB, u64::MAX] {
+            let expected_want = (unavailable + reserved + memory_headroom(ceiling)).clamp(policy.floor(), ceiling);
+            for huge_commit in [25 * GIB, 100 * GIB, u64::MAX] {
                 let target = settle_guest_with(policy, mem_total, used, unavailable, Some(huge_commit));
                 assert!(
                     target.abs_diff(expected_want) < MEMORY_DEADBAND,
-                    "ceiling {} GiB: target {} MiB vs expected ~{} MiB",
+                    "ceiling {} GiB, used {} MiB: target {} MiB vs expected ~{} MiB",
                     ceiling / GIB,
+                    used / MIB,
                     target / MIB,
                     expected_want / MIB,
                 );
-                assert!(target < ceiling, "ceiling {} GiB must not pin 100% of RAM", ceiling / GIB);
+                assert!(target < ceiling, "ceiling {} GiB, used {} MiB must not pin 100% of RAM", ceiling / GIB, used / MIB);
             }
         }
+    }
+
+    /// Regression for #1083: on a 12 GiB VM running a multi-service Compose
+    /// stack with large virtual `Committed_AS`, `KiriMemoryTarget` must deflate
+    /// from the 12 GiB ceiling down to `U_live + 2 GiB` within 5 minutes of
+    /// calm (both after a warm restart at ~6.5 GiB used and after a cold-compile
+    /// spike up to the ceiling settling at ~8.2 GiB used), without thrashing,
+    /// and must expand immediately on a renewed load spike.
+    #[test]
+    fn compose_stack_12gib_deflates_to_used_plus_headroom_and_regrows_on_spike() {
+        let ceiling = 12 * GIB;
+        let reserved = 208 * MIB;
+        let mem_total = ceiling - reserved;
+        let policy = BalloonPolicy { ceiling, active_containers: 35, memory_min: 0 };
+        let headroom = memory_headroom(ceiling);
+        assert_eq!(headroom, 2 * GIB);
+        let huge_commit = Some(28 * GIB);
+
+        // 1. Warm restart: ~6.5 GiB used, no spike above steady state.
+        let warm_used = 6656 * MIB;
+        let warm_unavail = warm_used + 200 * MIB;
+        let mut state = BalloonState::default();
+        let mut target = ceiling;
+        let t0 = Instant::now();
+        for sec in 0..120u64 {
+            let balloon = ceiling - target;
+            let avail = mem_total.saturating_sub(balloon).saturating_sub(warm_unavail);
+            let st = stats_sample(mem_total, avail, warm_used, Some(balloon), huge_commit);
+            if let Some(next) = state.next_target_at(&st, warm_used, policy, target, false, t0 + Duration::from_secs(sec)) {
+                assert!(next < target, "warm deflation must be monotonic");
+                target = next;
+            }
+        }
+        let expected_warm = warm_unavail + reserved + headroom;
+        assert!(
+            target.abs_diff(expected_warm) < MEMORY_DEADBAND,
+            "warm stack settled at {} MiB, expected ~{} MiB",
+            target / MIB,
+            expected_warm / MIB,
+        );
+        assert!(ceiling - target >= 3 * GIB, "expected >= 3 GiB reclaimed on warm stack, got {} MiB", (ceiling - target) / MIB);
+
+        // 2. Cold-compile spike into `[ceiling - headroom, ceiling]` (u_live = 11.7 GiB
+        //    for 30 s), then settling to ~8.2 GiB used for 5 minutes.
+        let mut state = BalloonState::default();
+        let mut target = ceiling;
+        let spike_used = 11_400 * MIB;
+        let spike_unavail = 11_700 * MIB;
+        for sec in 0..30u64 {
+            let avail = mem_total.saturating_sub(spike_unavail);
+            let st = stats_sample(mem_total, avail, spike_used, Some(0), huge_commit);
+            assert_eq!(state.next_target_at(&st, spike_used, policy, target, sec == 10, t0 + Duration::from_secs(sec)), None);
+        }
+        let calm_start = 30u64;
+        let calm_used = 8396 * MIB; // ~8.2 GiB
+        let calm_unavail = calm_used + 200 * MIB;
+        // Holds ceiling through the 60 s cooldown after the last ceiling-band sample (t=29s).
+        for sec in calm_start..(29 + 60) {
+            let balloon = ceiling - target;
+            let avail = mem_total.saturating_sub(balloon).saturating_sub(calm_unavail);
+            let st = stats_sample(mem_total, avail, calm_used, Some(balloon), huge_commit);
+            assert_eq!(
+                state.next_target_at(&st, calm_used, policy, target, false, t0 + Duration::from_secs(sec)),
+                None,
+                "must hold ceiling during 60 s cooldown at t={sec}s",
+            );
+        }
+        // Starts stepping down right at cooldown + 5 s (t=94s), proving ws_peak
+        // was capped at ceiling - headroom rather than stalling above ceiling.
+        let first_decay_sec = 29 + 60 + 5;
+        {
+            let balloon = ceiling - target;
+            let avail = mem_total.saturating_sub(balloon).saturating_sub(calm_unavail);
+            let st = stats_sample(mem_total, avail, calm_used, Some(balloon), huge_commit);
+            let shrunk = state
+                .next_target_at(&st, calm_used, policy, target, false, t0 + Duration::from_secs(first_decay_sec))
+                .expect("must start stepping down right after 60 s cooldown + 5 s");
+            assert_eq!(ceiling - shrunk, WS_PEAK_DECAY_STEP);
+            target = shrunk;
+        }
+        // Continue to 5 minutes idle after compilation ended (t = calm_start + 300s):
+        // monotonic deflation, zero grow reversals, settled at calm_unavail + reserved + headroom.
+        for sec in (first_decay_sec + 1)..=(calm_start + 300) {
+            let balloon = ceiling - target;
+            let avail = mem_total.saturating_sub(balloon).saturating_sub(calm_unavail);
+            let st = stats_sample(mem_total, avail, calm_used, Some(balloon), huge_commit);
+            if let Some(next) = state.next_target_at(&st, calm_used, policy, target, false, t0 + Duration::from_secs(sec)) {
+                assert!(next < target, "calm deflation must never thrash upward at t={sec}s");
+                target = next;
+            }
+        }
+        let expected_calm = calm_unavail + reserved + headroom;
+        assert!(
+            target.abs_diff(expected_calm) < MEMORY_DEADBAND,
+            "cold-then-idle stack settled at {} MiB, expected ~{} MiB",
+            target / MIB,
+            expected_calm / MIB,
+        );
+        let calm_avail = mem_total.saturating_sub(ceiling - target).saturating_sub(calm_unavail);
+        assert!(calm_avail >= headroom, "MemAvailable must stay >= 2 GiB, got {} MiB", calm_avail / MIB);
+
+        // 3. Renewed load spike expands back to ceiling in a single poll.
+        let balloon = ceiling - target;
+        let spike2_avail = mem_total.saturating_sub(balloon).saturating_sub(spike_unavail);
+        let st_spike2 = stats_sample(mem_total, spike2_avail, spike_used, Some(balloon), huge_commit);
+        let regrown = state.next_target_at(&st_spike2, spike_used, policy, target, false, t0 + Duration::from_secs(calm_start + 301));
+        assert_eq!(regrown, Some(ceiling));
     }
 
     /// Working-set peak `ws_peak` is held for `SHRINK_COOLDOWN` (60 s) after

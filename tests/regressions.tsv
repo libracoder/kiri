@@ -104,6 +104,8 @@ image-prune-all-label-keeps	#623	an image prune -a with a label filter deleted u
 network-prune-until	#623	a network prune did not read until as Docker does
 volume-prune-keeps-opts	#623	a volume prune deleted volumes made with driver options
 build-prune-until-date	#623	a build-cache prune did not take until as a date
+crates/kiri/src/daemon/engine.rs::compose_stack_12gib_deflates_to_used_plus_headroom_and_regrows_on_spike	#1083	KiriMemoryTarget stayed pinned at the 12 GiB ceiling while idle because unfaulted Committed_AS added up to 4 GiB above used + headroom and ws_peak grew above ceiling - headroom
+crates/kiri/src/daemon/engine.rs::sparse_committed_as_is_clamped_and_does_not_pin_ram	#1083	multi-service virtual Committed_AS pinned KiriMemoryTarget at 100% of the VM ceiling even when live usage plus 2 GiB headroom sat well below it
 dns-default-bridge-gateway	#624	on a host whose resolver is one of its own addresses (WSL), the default bridge got a loopback resolver
 dns-default-bridge-no-loopback	#624	on a host whose resolver is one of its own addresses (WSL), the default bridge got 127.0.0.11
 network-rm-init-gateway-dns	#248	a removed network's DNS listener stayed open in an --init container's PID 1, so the next network on that subnet had no DNS at its gateway (and, before #642, no container could start on it)
