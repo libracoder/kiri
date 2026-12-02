@@ -151,9 +151,20 @@ impl Response {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
 
-    /// The daemon's `{"message": …}` on failure, or the body as text.
+    /// The daemon's `{"message": …}` on failure, the body as text, or `HTTP <status>`.
     pub fn error(&self) -> String {
-        self.json()["message"].as_str().map(str::to_owned).unwrap_or_else(|| String::from_utf8_lossy(&self.body).into_owned())
+        let json = self.json();
+        if let Some(msg) = json["message"].as_str() {
+            if !msg.trim().is_empty() {
+                return msg.to_owned();
+            }
+            return format!("HTTP {}", self.status);
+        }
+        let text = String::from_utf8_lossy(&self.body);
+        if !text.trim().is_empty() {
+            return text.into_owned();
+        }
+        format!("HTTP {}", self.status)
     }
 
     pub fn ok(&self) -> bool {
@@ -1092,5 +1103,19 @@ mod tests {
         assert_eq!(chunks[0], "line1\r\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn response_error_falls_back_to_http_status_when_message_or_body_is_empty() {
+        use super::Response;
+
+        let resp = |status: u16, body: &[u8]| Response { status, body: body.to_vec() };
+        assert_eq!(resp(500, b"").error(), "HTTP 500");
+        assert_eq!(resp(502, b"   \r\n\t ").error(), "HTTP 502");
+        assert_eq!(resp(500, br#"{"message":""}"#).error(), "HTTP 500");
+        assert_eq!(resp(503, br#"{"message":"   "}"#).error(), "HTTP 503");
+        assert_eq!(resp(404, br#"{"message":"No such container: web"}"#).error(), "No such container: web");
+        assert_eq!(resp(400, b"plain failure").error(), "plain failure");
+        assert_eq!(resp(401, br#"{"error":"unauthorized"}"#).error(), r#"{"error":"unauthorized"}"#);
     }
 }

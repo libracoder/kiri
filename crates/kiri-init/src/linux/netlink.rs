@@ -110,6 +110,122 @@ impl Msg {
     }
 }
 
+const SOL_NETLINK: libc::c_int = 270;
+const NETLINK_CAP_ACK: libc::c_int = 10;
+const DEFAULT_NETLINK_RCVBUF: libc::c_int = 8 * 1024 * 1024;
+const RETRY_NETLINK_RCVBUF: libc::c_int = 16 * 1024 * 1024;
+
+fn set_rcvbuf(fd: libc::c_int, bytes: libc::c_int) {
+    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a valid socket descriptor and `bytes` is a valid `c_int`.
+    unsafe {
+        if libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, (&bytes as *const libc::c_int).cast(), len) != 0 {
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&bytes as *const libc::c_int).cast(), len);
+        }
+    }
+}
+
+fn enable_cap_ack(fd: libc::c_int) {
+    let one: libc::c_int = 1;
+    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a valid netlink socket descriptor and `one` is a valid `c_int`.
+    unsafe {
+        libc::setsockopt(fd, SOL_NETLINK, NETLINK_CAP_ACK, (&one as *const libc::c_int).cast(), len);
+    }
+}
+
+fn drain_nonblocking(fd: libc::c_int, buf: &mut [u8]) {
+    loop {
+        // SAFETY: draining pending datagrams with MSG_DONTWAIT into an owned buffer.
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if n > 0 {
+            continue;
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EINTR | libc::ENOBUFS)) {
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+fn dump_with(
+    next_seq: &mut u32,
+    msg: &mut Msg,
+    mut send_fn: impl FnMut(&[u8]) -> io::Result<()>,
+    mut recv_fn: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    mut on_enobufs_retry: impl FnMut(&mut [u8]),
+    mut each: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    // A dump's parts can be larger than an acknowledgement buffer.
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    for attempt in 0..2 {
+        payloads.clear();
+        let seq = *next_seq;
+        *next_seq = next_seq.wrapping_add(1);
+        let out = msg.finish(seq);
+        send_fn(out)?;
+        let done = loop {
+            let n = match recv_fn(&mut buf) {
+                Ok(n) => n,
+                Err(e) if attempt == 0 && e.raw_os_error() == Some(libc::ENOBUFS) => {
+                    on_enobufs_retry(&mut buf);
+                    break false;
+                }
+                Err(e) => return Err(io::Error::new(e.kind(), format!("netlink recv: {e}"))),
+            };
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "netlink recv: unexpected EOF"));
+            }
+            let mut off = 0;
+            let mut finished = false;
+            while off + 16 <= n {
+                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().expect("4")) as usize;
+                let ty = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().expect("2"));
+                let got = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().expect("4"));
+                if len < 16 || off + len > n {
+                    break;
+                }
+                if got == seq {
+                    match ty {
+                        NLMSG_DONE => {
+                            finished = true;
+                            break;
+                        }
+                        NLMSG_ERROR => {
+                            let code = if len >= 20 {
+                                i32::from_ne_bytes(buf[off + 16..off + 20].try_into().expect("4"))
+                            } else {
+                                -libc::EPROTO
+                            };
+                            if code == 0 {
+                                finished = true;
+                                break;
+                            }
+                            return Err(io::Error::from_raw_os_error(-code));
+                        }
+                        _ => payloads.push(buf[off + 16..off + len].to_vec()),
+                    }
+                }
+                off += (len + 3) & !3;
+            }
+            if finished {
+                break true;
+            }
+        };
+        if done {
+            for p in &payloads {
+                each(p);
+            }
+            return Ok(());
+        }
+    }
+    unreachable!("second attempt either returns Ok or returns Err directly")
+}
+
 pub struct Netlink {
     fd: OwnedFd,
     seq: u32,
@@ -123,6 +239,8 @@ impl Netlink {
         let fd = sys::check(unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol) } as _, "netlink")?;
         // SAFETY: `fd` is a fresh descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        set_rcvbuf(fd.as_raw_fd(), DEFAULT_NETLINK_RCVBUF);
+        enable_cap_ack(fd.as_raw_fd());
         Ok(Netlink { fd, seq: 1, buf: vec![0u8; 16 * 1024] })
     }
 
@@ -172,38 +290,34 @@ impl Netlink {
 
     /// Sends one dump request and hands each answer's payload (after the
     /// netlink header) to `each`, until the kernel says it is done.
-    pub fn dump(&mut self, msg: &mut Msg, mut each: impl FnMut(&[u8])) -> io::Result<()> {
-        let seq = self.seq;
-        self.seq += 1;
-        let out = msg.finish(seq);
-        // SAFETY: sending a buffer we own on a socket we own (to the kernel).
-        sys::check(unsafe { libc::send(self.fd.as_raw_fd(), out.as_ptr().cast(), out.len(), 0) } as _, "netlink send")?;
-        // A dump's parts can be larger than an acknowledgement buffer.
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            // SAFETY: receiving into a buffer we own.
-            let n = sys::check(unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) } as _, "netlink recv")? as usize;
-            let mut off = 0;
-            while off + 16 <= n {
-                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().expect("4")) as usize;
-                let ty = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().expect("2"));
-                let got = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().expect("4"));
-                if len < 16 || off + len > n {
-                    break;
+    pub fn dump(&mut self, msg: &mut Msg, each: impl FnMut(&[u8])) -> io::Result<()> {
+        let fd = self.fd.as_raw_fd();
+        let seq = &mut self.seq;
+        dump_with(
+            seq,
+            msg,
+            |out| {
+                // SAFETY: sending a buffer we own on a socket we own (to the kernel).
+                sys::check(unsafe { libc::send(fd, out.as_ptr().cast(), out.len(), 0) } as _, "netlink send").map(drop)
+            },
+            |buf| loop {
+                // SAFETY: receiving into a buffer we own on a socket we own.
+                let ret = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                if ret >= 0 {
+                    return Ok(ret as usize);
                 }
-                if got == seq {
-                    match ty {
-                        NLMSG_DONE => return Ok(()),
-                        NLMSG_ERROR => {
-                            let code = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().expect("4"));
-                            return if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(-code)) };
-                        }
-                        _ => each(&buf[off + 16..off + len]),
-                    }
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
                 }
-                off += (len + 3) & !3;
-            }
-        }
+                return Err(e);
+            },
+            |buf| {
+                drain_nonblocking(fd, buf);
+                set_rcvbuf(fd, RETRY_NETLINK_RCVBUF);
+            },
+            each,
+        )
     }
 }
 
@@ -2869,5 +2983,125 @@ mod tests {
             assert_eq!(verdict(last3[1]), libc::NF_ACCEPT as u32, "{chain}: /24 LAN bypass accepts second");
             assert!(names(last3[2]).contains(&"redir".to_owned()), "{chain}: /12 tunnel route redirects third");
         }
+    }
+
+    #[test]
+    fn netlink_open_enlarges_rcvbuf_enables_cap_ack_and_retries_enobufs_dump() {
+        // 1. Live netlink socket sets enlarged SO_RCVBUF and NETLINK_CAP_ACK = 1.
+        let nl = Netlink::open(libc::NETLINK_ROUTE).expect("open NETLINK_ROUTE");
+        let mut rcvbuf: libc::c_int = 0;
+        let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: reading integer socket options from our own netlink descriptor.
+        let rc_buf = unsafe {
+            libc::getsockopt(nl.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&mut rcvbuf as *mut libc::c_int).cast(), &mut optlen)
+        };
+        assert_eq!(rc_buf, 0);
+        assert!(rcvbuf > 0, "expected positive SO_RCVBUF, got {rcvbuf}");
+        // SAFETY: geteuid cannot fail; as root (`CAP_NET_ADMIN`) `SO_RCVBUFFORCE` sets >= 8 MiB.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(rcvbuf >= DEFAULT_NETLINK_RCVBUF, "expected SO_RCVBUF >= {DEFAULT_NETLINK_RCVBUF}, got {rcvbuf}");
+        }
+
+        let mut cap_ack: libc::c_int = 0;
+        optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: reading NETLINK_CAP_ACK from our own netlink descriptor.
+        let rc_ack = unsafe {
+            libc::getsockopt(nl.fd.as_raw_fd(), SOL_NETLINK, NETLINK_CAP_ACK, (&mut cap_ack as *mut libc::c_int).cast(), &mut optlen)
+        };
+        assert_eq!(rc_ack, 0);
+        assert_eq!(cap_ack, 1, "NETLINK_CAP_ACK must be enabled");
+
+        // 2. `drain_nonblocking` drains queued datagrams without blocking when empty.
+        let mut pair = [0; 2];
+        // SAFETY: creating a local AF_UNIX datagram socketpair for non-blocking drain verification.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are freshly created and owned here.
+        let (rx_sock, tx_sock) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        for pkt in [b"stale-1".as_slice(), b"stale-2".as_slice()] {
+            // SAFETY: sending owned slice on our datagram socketpair.
+            assert_eq!(unsafe { libc::send(tx_sock.as_raw_fd(), pkt.as_ptr().cast(), pkt.len(), 0) }, pkt.len() as isize);
+        }
+        let mut scratch = [0u8; 64];
+        drain_nonblocking(rx_sock.as_raw_fd(), &mut scratch);
+        // SAFETY: non-blocking check that queue is now empty.
+        assert_eq!(unsafe { libc::recv(rx_sock.as_raw_fd(), scratch.as_mut_ptr().cast(), scratch.len(), libc::MSG_DONTWAIT) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+
+        // 3. `dump_with` retries once on ENOBUFS with a fresh sequence number and never
+        // delivers partial items from the aborted first attempt to `each`.
+        let nlmsg = |ty: u16, seq: u32, payload: &[u8]| -> Vec<u8> {
+            let len = 16 + payload.len();
+            let mut m = Vec::with_capacity((len + 3) & !3);
+            m.extend_from_slice(&(len as u32).to_ne_bytes());
+            m.extend_from_slice(&ty.to_ne_bytes());
+            m.extend_from_slice(&0u16.to_ne_bytes());
+            m.extend_from_slice(&seq.to_ne_bytes());
+            m.extend_from_slice(&0u32.to_ne_bytes());
+            m.extend_from_slice(payload);
+            pad(&mut m);
+            m
+        };
+
+        let mut next_seq = 1u32;
+        let mut req = Msg::new(libc::RTM_GETROUTE, 0x300);
+        req.raw(&[0u8; 12]);
+        let mut sent_seqs = Vec::new();
+        let mut retries = 0usize;
+        let mut step = 0usize;
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+
+        dump_with(
+            &mut next_seq,
+            &mut req,
+            |out| {
+                sent_seqs.push(u32::from_ne_bytes(out[8..12].try_into().unwrap()));
+                Ok(())
+            },
+            |buf| {
+                let cur = step;
+                step += 1;
+                let frame = match cur {
+                    // Attempt 0 (seq 1): yields a partial item, then overflows with ENOBUFS.
+                    0 => nlmsg(24, 1, b"partial-from-seq1"),
+                    1 => return Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+                    // Attempt 1 (seq 2): stray seq 1 frame is ignored; seq 2 items + NLMSG_DONE succeed.
+                    2 => {
+                        let mut batch = nlmsg(24, 1, b"stale-seq1");
+                        batch.extend_from_slice(&nlmsg(24, 2, b"item-a"));
+                        batch.extend_from_slice(&nlmsg(24, 2, b"item-b"));
+                        batch
+                    }
+                    3 => nlmsg(NLMSG_DONE, 2, &[0, 0, 0, 0]),
+                    _ => unreachable!(),
+                };
+                buf[..frame.len()].copy_from_slice(&frame);
+                Ok(frame.len())
+            },
+            |_| retries += 1,
+            |p| seen.push(p.to_vec()),
+        )
+        .expect("dump succeeds after single ENOBUFS retry");
+
+        assert_eq!(sent_seqs, vec![1, 2], "retry must re-send dump with a fresh sequence number");
+        assert_eq!(next_seq, 3);
+        assert_eq!(retries, 1);
+        assert_eq!(
+            seen,
+            vec![b"item-a".to_vec(), b"item-b".to_vec()],
+            "`each` must receive only complete retry items and never partial attempt-0 items"
+        );
+
+        // 4. Persistent ENOBUFS on the retry surfaces a clear `netlink recv:` error.
+        let mut next_seq = 10u32;
+        let err = dump_with(
+            &mut next_seq,
+            &mut req,
+            |_| Ok(()),
+            |_| Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+            |_| {},
+            |_| panic!("each must not be called when dump fails"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().starts_with("netlink recv:"), "got {err}");
     }
 }

@@ -302,6 +302,80 @@ pub fn check_daemon_storage(store_root: Option<&Path>) -> Option<String> {
     kind.map(|k| format_readonly_error(k, is_wsl()))
 }
 
+/// Threshold below which macOS host disk space is reported as the root cause
+/// of sparse `vm/data.img` write errors remounting `/var/lib/kiri` read-only.
+pub const MACOS_LOW_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Actionable macOS diagnostic message when the VM's `/var/lib/kiri` storage
+/// goes read-only (`EROFS` / `emergency_ro`), distinguishing host APFS
+/// low-disk exhaustion (`< 1 GiB` free) from other VM disk write errors.
+pub fn macos_readonly_message(_data_dir: &Path, free_bytes: Option<u64>) -> String {
+    match free_bytes {
+        Some(free) if free < MACOS_LOW_DISK_BYTES => {
+            let mib = free / (1024 * 1024);
+            format!(
+                "Kiri's VM storage went read-only because your Mac is low on free disk space ({mib} MiB free). \
+                 Free disk space on your Mac, then restart Kiri's engine (kiri engine restart) so Kiri can repair and remount the VM disk automatically."
+            )
+        }
+        _ => "Kiri's VM storage (/var/lib/kiri) went read-only after a disk write error. \
+              Restart Kiri's engine (kiri engine restart) to check and remount the VM disk automatically; \
+              if the VM disk itself is full, prune unused images or volumes with docker system prune."
+            .to_owned(),
+    }
+}
+
+/// Whether `msg` is a guest `/var/lib/kiri` storage read-only error rather than
+/// a container's own `--read-only` rootfs or `:ro` mount refusal.
+pub fn is_guest_storage_readonly_error(msg: &str, layer_store_op: bool) -> bool {
+    msg.contains("/var/lib/kiri) is mounted read-only")
+        || msg.contains("/var/lib/kiri) was remounted read-only")
+        || msg.contains("syncfs: Read-only file system")
+        || (msg.contains("unpack ") && msg.contains("Read-only file system"))
+        || (msg.contains("/var/lib/kiri/") && msg.contains("Read-only file system"))
+        || (layer_store_op && msg.contains("Read-only file system"))
+}
+
+/// Pure helper rewriting guest storage read-only errors on macOS using the
+/// supplied `free_bytes` reading.
+pub fn rewrite_macos_readonly_error_with(
+    data_dir: &Path,
+    free_bytes: Option<u64>,
+    msg: &str,
+    layer_store_op: bool,
+) -> Option<String> {
+    is_guest_storage_readonly_error(msg, layer_store_op).then(|| macos_readonly_message(data_dir, free_bytes))
+}
+
+/// Unprivileged free bytes (`f_bavail * f_frsize`) on the Mac filesystem
+/// holding `path` (or its nearest existing ancestor).
+#[cfg(target_os = "macos")]
+pub fn host_free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let existing = path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists())?;
+    let c = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `st` is plain zero-initialised data; `c` is a valid C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    Some((st.f_bavail as u64).saturating_mul(unit))
+}
+
+/// Rewrites `err` to actionable macOS guidance when it indicates the VM's
+/// `/var/lib/kiri` storage went read-only; returns `(err, matched)`.
+#[cfg(target_os = "macos")]
+pub fn rewrite_macos_guest_error(data_dir: &Path, err: std::io::Error, layer_store_op: bool) -> (std::io::Error, bool) {
+    let text = err.to_string();
+    if is_guest_storage_readonly_error(&text, layer_store_op) {
+        let msg = macos_readonly_message(data_dir, host_free_bytes(data_dir));
+        (std::io::Error::new(err.kind(), msg), true)
+    } else {
+        (err, false)
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn check_daemon_storage(_store_root: Option<&Path>) -> Option<String> {
     None
@@ -390,5 +464,63 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0
         let ext4_root = "25 1 8:1 / / rw,relatime - ext4 /dev/nvme0n1p2 rw\n";
         assert_eq!(mountinfo_fstype(ext4_root, Path::new("/var/lib/kiri/volumes")), Some("ext4"));
         assert!(!is_zfs_mountinfo(ext4_root, Path::new("/var/lib/kiri/volumes")));
+    }
+
+    #[test]
+    fn macos_readonly_message_distinguishes_host_low_disk_and_ignores_container_ro_rootfs() {
+        let data_dir = Path::new("/Users/alice/Library/Application Support/Kiri");
+
+        // 1. Low Mac host disk (< 1 GiB): names exact MiB free and omits Linux `dmesg`/`fsck` advice.
+        let low = macos_readonly_message(data_dir, Some(312 * 1024 * 1024));
+        assert!(low.contains("low on free disk space (312 MiB free)"), "{low}");
+        assert!(low.contains("kiri engine restart"), "{low}");
+        assert!(!low.contains("dmesg") && !low.contains("run `fsck`"), "{low}");
+
+        // Zero bytes free also formats 0 MiB cleanly.
+        let zero = macos_readonly_message(data_dir, Some(0));
+        assert!(zero.contains("(0 MiB free)"), "{zero}");
+
+        // 2. Host has >= 1 GiB free (or unknown): points to `kiri engine restart` and `docker system prune`.
+        for plenty in [Some(MACOS_LOW_DISK_BYTES), Some(40 * MACOS_LOW_DISK_BYTES), None] {
+            let msg = macos_readonly_message(data_dir, plenty);
+            assert!(msg.contains("Kiri's VM storage (/var/lib/kiri) went read-only after a disk write error."), "{msg}");
+            assert!(msg.contains("kiri engine restart") && msg.contains("docker system prune"), "{msg}");
+            assert!(!msg.contains("dmesg") && !msg.contains("run `fsck`"), "{msg}");
+        }
+
+        // 3. Rewrites guest storage EROFS messages across run/start/unpack/syncfs.
+        for guest_err in [
+            "run c1: Kiri's container storage filesystem (/var/lib/kiri) is mounted read-only: check `dmesg`, restart Kiri, or run `fsck` on the VM data disk.",
+            "run c1: Kiri's container storage filesystem (/var/lib/kiri) was remounted read-only by Linux (emergency_ro) after a filesystem error: check `dmesg`, restart Kiri, or run `fsck` on the VM data disk.",
+            "unpack sha256:abcd: Read-only file system (os error 30)",
+            "syncfs: Read-only file system (os error 30)",
+            "mkdir /var/lib/kiri/volumes/db/_data: Read-only file system (os error 30)",
+        ] {
+            let rewritten = rewrite_macos_readonly_error_with(data_dir, Some(128 * 1024 * 1024), guest_err, false)
+                .unwrap_or_else(|| panic!("expected rewrite for {guest_err:?}"));
+            assert!(rewritten.contains("(128 MiB free)"), "{rewritten}");
+        }
+        assert!(
+            rewrite_macos_readonly_error_with(data_dir, Some(2 * MACOS_LOW_DISK_BYTES), "Read-only file system (os error 30)", true)
+                .is_some(),
+            "layer store COPY_PORT EROFS must be rewritten"
+        );
+
+        // 4. Never rewrites container `--read-only` rootfs or `:ro` volume errors.
+        for container_ro in [
+            "forbidden: container rootfs is marked read-only",
+            "forbidden: mounted volume is marked read-only",
+            "run c1: kiri: cannot start container: workdir /ro/sub: Read-only file system (os error 30)",
+            "rm: can't remove '/etc/hosts': Read-only file system",
+        ] {
+            assert_eq!(
+                rewrite_macos_readonly_error_with(data_dir, Some(0), container_ro, false),
+                None,
+                "must not rewrite container-scoped error: {container_ro:?}"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        assert!(host_free_bytes(std::env::temp_dir().as_path()).is_some());
     }
 }

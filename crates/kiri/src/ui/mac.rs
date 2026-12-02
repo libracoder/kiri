@@ -761,7 +761,7 @@ define_class!(
             }
             // Later: a downloaded update goes in as the window quits, and
             // the engine moves to it now, not at the next login.
-            if crate::update::staged().is_some() {
+            if !super::update_in_flight() && crate::update::staged().is_some() {
                 match crate::update::install_staged() {
                     Ok(version) => {
                         if !super::stop_on_quit()

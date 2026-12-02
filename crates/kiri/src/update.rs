@@ -23,7 +23,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(any(target_os = "macos", unix, test)), allow(unused_imports))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
@@ -161,11 +161,36 @@ fn stage_dir(app: &Path) -> io::Result<PathBuf> {
     Ok(app.parent().ok_or_else(|| io::Error::other("Kiri.app has no parent directory"))?.join(".kiri-update"))
 }
 
+/// RAII single-flight guard backed by an [`AtomicBool`], ensuring overlapping
+/// background update checks, downloads, staged installs, or engine restarts
+/// never run concurrently.
+#[cfg_attr(not(any(target_os = "macos", unix, test)), allow(dead_code))]
+pub(crate) struct SingleFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for SingleFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", unix, test)), allow(dead_code))]
+pub(crate) fn try_enter_single_flight(flag: &AtomicBool) -> Option<SingleFlightGuard<'_>> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| SingleFlightGuard(flag))
+}
+
+#[cfg(target_os = "macos")]
+static STAGE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
 /// Downloads `release`, checks it and stages it for `install_staged`.
 /// `progress` gets the bytes so far and the total when the server says;
 /// setting `cancel` stops the download.
 #[cfg(target_os = "macos")]
 pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> io::Result<()> {
+    let Some(_stage_guard) = try_enter_single_flight(&STAGE_IN_FLIGHT) else {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "an update download or install is already in progress"));
+    };
     let app = app()?;
     if !newer(&release.version, env!("CARGO_PKG_VERSION")) {
         return Err(io::Error::other(format!("Kiri {} is not newer than this {}", release.version, env!("CARGO_PKG_VERSION"))));
@@ -242,6 +267,9 @@ pub fn staged() -> Option<String> {
 /// the folder sat on disk since the download. Returns its version.
 #[cfg(target_os = "macos")]
 pub fn install_staged() -> io::Result<String> {
+    let Some(_stage_guard) = try_enter_single_flight(&STAGE_IN_FLIGHT) else {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "an update download or install is already in progress"));
+    };
     let app = app()?;
     let dir = stage_dir(&app)?;
     let Some(version) = staged() else {
@@ -295,8 +323,11 @@ pub fn restart_engine(expect: &str) -> io::Result<String> {
 /// without bringing the engine up (#602). Returns once it answers.
 #[cfg(target_os = "macos")]
 pub fn start_engine() -> io::Result<()> {
+    static START_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = START_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     start_engine_with(
         crate::client::alive,
+        || crate::client::socket().ok().is_some_and(|s| crate::daemon::is_daemon_locked(&s)),
         crate::setup::start_agent,
         spawn_daemon,
         std::thread::sleep,
@@ -305,8 +336,18 @@ pub fn start_engine() -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const AGENT_START_POLLS: usize = 600;
+#[cfg(any(target_os = "macos", test))]
+const DIRECT_SPAWN_POLLS: usize = 200;
+#[cfg(any(target_os = "macos", test))]
+const LOCKED_DAEMON_EXTRA_POLLS: usize = 600;
+#[cfg(any(target_os = "macos", test))]
+const ENGINE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(any(target_os = "macos", test))]
 fn start_engine_with(
     mut alive: impl FnMut() -> bool,
+    mut daemon_locked: impl FnMut() -> bool,
     start_agent: impl FnOnce() -> io::Result<bool>,
     spawn_daemon: impl FnOnce() -> io::Result<()>,
     mut sleep: impl FnMut(std::time::Duration),
@@ -315,24 +356,80 @@ fn start_engine_with(
     if alive() {
         return Ok(());
     }
-    #[cfg(unix)]
-    crate::diag::info!("starting the engine");
-    if start_agent().unwrap_or(false) {
-        for _ in 0..50 {
+    if daemon_locked() {
+        for _ in 0..AGENT_START_POLLS + LOCKED_DAEMON_EXTRA_POLLS {
             if alive() {
                 return Ok(());
             }
-            sleep(std::time::Duration::from_millis(50));
+            if !daemon_locked() {
+                break;
+            }
+            sleep(ENGINE_POLL_INTERVAL);
+        }
+        if alive() {
+            return Ok(());
+        }
+        if daemon_locked() {
+            return Err(io::Error::other(format!("kiri daemon did not start; see {}", log_display())));
+        }
+    }
+    #[cfg(unix)]
+    crate::diag::info!("starting the engine");
+    if start_agent().unwrap_or(false) {
+        for _ in 0..AGENT_START_POLLS {
+            if alive() {
+                return Ok(());
+            }
+            sleep(ENGINE_POLL_INTERVAL);
+        }
+        if alive() {
+            return Ok(());
+        }
+        // If `daemon.lock` is held, the LaunchAgent daemon is actively booting
+        // (for example restoring many containers): keep waiting for `alive()`
+        // instead of spawning a competing second daemon.
+        if daemon_locked() {
+            for _ in 0..LOCKED_DAEMON_EXTRA_POLLS {
+                sleep(ENGINE_POLL_INTERVAL);
+                if alive() {
+                    return Ok(());
+                }
+                if !daemon_locked() {
+                    break;
+                }
+            }
+            if alive() {
+                return Ok(());
+            }
+            if daemon_locked() {
+                return Err(io::Error::other(format!("kiri daemon did not start; see {}", log_display())));
+            }
         }
         #[cfg(unix)]
         crate::diag::warn!("LaunchAgent kickstart did not bring up engine; starting daemon directly");
     }
-    spawn_daemon()?;
-    for _ in 0..200 {
+    if !daemon_locked() {
+        spawn_daemon()?;
+    }
+    for _ in 0..DIRECT_SPAWN_POLLS {
         if alive() {
             return Ok(());
         }
-        sleep(std::time::Duration::from_millis(50));
+        sleep(ENGINE_POLL_INTERVAL);
+    }
+    if daemon_locked() {
+        for _ in 0..LOCKED_DAEMON_EXTRA_POLLS {
+            if alive() {
+                return Ok(());
+            }
+            if !daemon_locked() {
+                break;
+            }
+            sleep(ENGINE_POLL_INTERVAL);
+        }
+    }
+    if alive() {
+        return Ok(());
     }
     Err(io::Error::other(format!("kiri daemon did not start; see {}", log_display())))
 }
@@ -940,8 +1037,9 @@ mod tests {
     }
 
     /// Regression test for #602: when `launchctl kickstart` exits 0 without
-    /// actually starting the daemon, `start_engine` waits 2.5s (`50 * 50ms`),
-    /// then spawns the daemon directly and polls for up to 10s (`200 * 50ms`).
+    /// actually starting the daemon (`daemon_locked` stays false), `start_engine`
+    /// waits 30s (`600 * 50ms`), then spawns the daemon directly and polls for
+    /// up to 10s (`200 * 50ms`).
     #[test]
     fn start_engine_falls_back_to_direct_spawn_when_kickstart_leaves_daemon_down() {
         use std::cell::Cell;
@@ -956,6 +1054,7 @@ mod tests {
                 polls.set(n);
                 n >= 4
             },
+            || false,
             || Ok(true),
             || {
                 spawned.set(true);
@@ -975,11 +1074,12 @@ mod tests {
             || {
                 let n = polls.get() + 1;
                 polls.set(n);
-                spawned.get() && n >= 55
+                spawned.get() && n >= 606
             },
+            || false,
             || Ok(true),
             || {
-                assert_eq!(total_ms.get(), 2500, "fallback runs after 50 * 50ms");
+                assert_eq!(total_ms.get(), 30_000, "fallback runs after 600 * 50ms");
                 spawned.set(true);
                 Ok(())
             },
@@ -992,13 +1092,95 @@ mod tests {
         let total_ms = Cell::new(0u64);
         let err = super::start_engine_with(
             || false,
+            || false,
             || Ok(true),
             || Ok(()),
             |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
             || "/custom/daemon.log".into(),
         )
         .unwrap_err();
-        assert_eq!(total_ms.get(), 12_500);
+        assert_eq!(total_ms.get(), 40_000);
         assert!(err.to_string().contains("/custom/daemon.log"), "{err}");
+    }
+
+    #[test]
+    fn start_engine_waits_for_slow_launch_agent_and_held_daemon_lock() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        // 1. LaunchAgent takes ~7.5s (`150 * 50ms`, > old 2.5s cap) to bring up engine:
+        // must never spawn a second daemon.
+        let total_ms = Cell::new(0u64);
+        let spawned = Cell::new(false);
+        super::start_engine_with(
+            || total_ms.get() >= 7_500,
+            || total_ms.get() < 7_500,
+            || Ok(true),
+            || {
+                spawned.set(true);
+                Ok(())
+            },
+            |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
+            || "/tmp/daemon.log".into(),
+        )
+        .unwrap();
+        assert!(!spawned.get(), "slow LaunchAgent startup must never spawn a second daemon");
+        assert_eq!(total_ms.get(), 7_500);
+
+        // 2. Even past 30s (`42s`), if `daemon.lock` is held by the starting LaunchAgent
+        // daemon, `start_engine` keeps waiting for `alive()` instead of calling `spawn_daemon`.
+        let total_ms = Cell::new(0u64);
+        let spawned = Cell::new(false);
+        super::start_engine_with(
+            || total_ms.get() >= 42_000,
+            || true,
+            || Ok(true),
+            || {
+                spawned.set(true);
+                Ok(())
+            },
+            |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
+            || "/tmp/daemon.log".into(),
+        )
+        .unwrap();
+        assert!(!spawned.get(), "must never call spawn_daemon while daemon.lock is held");
+        assert_eq!(total_ms.get(), 42_000);
+
+        // 3. If `daemon.lock` is already held before `start_engine` begins, neither
+        // `start_agent` nor `spawn_daemon` runs while waiting for the starting daemon.
+        let total_ms = Cell::new(0u64);
+        let kicked = Cell::new(false);
+        let spawned = Cell::new(false);
+        super::start_engine_with(
+            || total_ms.get() >= 5_000,
+            || true,
+            || {
+                kicked.set(true);
+                Ok(true)
+            },
+            || {
+                spawned.set(true);
+                Ok(())
+            },
+            |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
+            || "/tmp/daemon.log".into(),
+        )
+        .unwrap();
+        assert!(!kicked.get() && !spawned.get());
+        assert_eq!(total_ms.get(), 5_000);
+    }
+
+    #[test]
+    fn single_flight_guard_blocks_overlapping_update_and_releases_on_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let flag = AtomicBool::new(false);
+        let first = super::try_enter_single_flight(&flag).expect("first caller acquires guard");
+        assert!(flag.load(Ordering::Acquire));
+        assert!(super::try_enter_single_flight(&flag).is_none(), "concurrent caller must be rejected");
+        drop(first);
+        assert!(!flag.load(Ordering::Acquire));
+        let second = super::try_enter_single_flight(&flag).expect("subsequent caller acquires guard after drop");
+        drop(second);
     }
 }

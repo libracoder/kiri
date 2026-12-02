@@ -2063,6 +2063,9 @@ pub struct Engine {
     cpus: std::sync::atomic::AtomicUsize,
     /// Data disk capacity in GiB the running VM booted with (macOS).
     disk_gb: std::sync::atomic::AtomicU64,
+    /// Set on macOS when a guest operation reports `/var/lib/kiri` read-only;
+    /// cleared when a fresh VM boots.
+    guest_storage_ro: std::sync::atomic::AtomicBool,
     /// Swap in MiB the running VM booted with (macOS).
     swap_mib: std::sync::atomic::AtomicU64,
     /// Whether the running macOS VM booted with `VZNATNetworkDeviceAttachment`.
@@ -2279,6 +2282,7 @@ impl Engine {
             ceiling: std::sync::atomic::AtomicU64::new(ceiling),
             cpus: std::sync::atomic::AtomicUsize::new(vm_cpus()),
             disk_gb: std::sync::atomic::AtomicU64::new(vm_disk_gb()),
+            guest_storage_ro: std::sync::atomic::AtomicBool::new(false),
             swap_mib: std::sync::atomic::AtomicU64::new(vm_swap_mib()),
             shared_nat: std::sync::atomic::AtomicBool::new(shared_nat()),
             balloon_enabled: std::sync::atomic::AtomicBool::new(balloon_enabled()),
@@ -2344,10 +2348,33 @@ impl Engine {
         self.records_damage.lock().unwrap_or_else(|e| e.into_inner()).message(&self.records).into_iter().collect()
     }
 
-    /// Actionable error when Kiri's Linux / WSL 2 storage filesystem is
-    /// mounted read-only (`ST_RDONLY`, `ro`, or ext4 `emergency_ro`, #768).
+    /// Actionable error when Kiri's storage filesystem is mounted read-only
+    /// (`ST_RDONLY`, `ro`, or ext4 `emergency_ro`, #768).
     pub fn storage_readonly(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if self.guest_storage_ro.load(std::sync::atomic::Ordering::Acquire) {
+            let root = self.store.root();
+            return Some(super::rofs::macos_readonly_message(root, super::rofs::host_free_bytes(root)));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = &self.guest_storage_ro;
         super::rofs::check_daemon_storage(Some(self.store.root()))
+    }
+
+    fn map_guest_rofs_io(&self, err: io::Error, layer_store_op: bool) -> io::Error {
+        #[cfg(target_os = "macos")]
+        {
+            let (err, matched) = super::rofs::rewrite_macos_guest_error(self.store.root(), err, layer_store_op);
+            if matched {
+                self.guest_storage_ro.store(true, std::sync::atomic::Ordering::Release);
+            }
+            err
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = layer_store_op;
+            err
+        }
     }
 
     /// Whether Kiri's Linux volumes directory sits on ZFS (#607).
@@ -2506,14 +2533,18 @@ impl Engine {
             swap_mib: Some(swap),
             ..Default::default()
         })
-        .map_err(|e| match self.storage_readonly() {
-            Some(ro) => io::Error::new(e.kind(), ro),
-            None => e,
+        .map_err(|e| {
+            let e = self.map_guest_rofs_io(e, false);
+            match self.storage_readonly() {
+                Some(ro) => io::Error::new(e.kind(), ro),
+                None => e,
+            }
         })
         .inspect_err(|e| {
             super::ports::set_shared_nat_active(None);
             crate::diag::error!("VM did not boot", error = e);
         })?;
+        self.guest_storage_ro.store(false, std::sync::atomic::Ordering::Release);
         self.disk_gb.store(crate::guest::disk::current_gb(), std::sync::atomic::Ordering::Relaxed);
         let (vm, conn) = guest.into_parts();
         let me = self.me.get().cloned().unwrap_or_default();
@@ -3418,7 +3449,7 @@ impl Engine {
     /// disk without stopping containers. Returns `(trimmed, in_use, capacity)`.
     #[cfg(target_os = "macos")]
     pub fn trim_disk(&self) -> io::Result<(u64, u64, u64)> {
-        self.vm()?.trim_disk()
+        self.vm()?.trim_disk().map_err(|e| self.map_guest_rofs_io(e, false))
     }
 
     /// Whether the VM is running right now.
@@ -4347,10 +4378,11 @@ impl Engine {
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         for (digest, expected_diff_id) in layers {
             let _blob_pin = self.store.pin(digest);
-            if !vm.has_layer(digest, expected_diff_id)? {
+            if !vm.has_layer(digest, expected_diff_id).map_err(|e| self.map_guest_rofs_io(e, true))? {
                 // Checked first: a blob changed on disk since it was
                 // verified is hashed again, and a damaged one is never sent.
-                vm.send_layer(digest, expected_diff_id, &self.store.verified_blob_path(digest)?)?;
+                vm.send_layer(digest, expected_diff_id, &self.store.verified_blob_path(digest)?)
+                    .map_err(|e| self.map_guest_rofs_io(e, true))?;
             }
         }
         Ok(())
@@ -4937,6 +4969,7 @@ impl Engine {
         // earlier failure above: an exec or a copy waiting on it then finds
         // the container as the failure left it, not half-way there.
         if let Err(e) = started {
+            let e = self.map_guest_rofs_io(e, false);
             crate::diag::warn!("container did not start", id = &id[..12], image = spec.image, error = e);
             match gate.0.cancelled_by() {
                 // Docker refuses a start that a removal got to first before
@@ -5663,7 +5696,7 @@ impl Engine {
         let result = match started {
             Err(e) => {
                 self.lock().steps.remove(step.id);
-                Err(Error::Io(e))
+                Err(Error::Io(self.map_guest_rofs_io(e, false)))
             }
             Ok(_) => {
                 // A cancelled build kills the step (its init, so the whole
@@ -5730,7 +5763,7 @@ impl Engine {
         let frame = super::api::guest_frame(&mut f)?;
         match kiri_proto::decode(&frame) {
             Ok(kiri_proto::Msg::CopyDone) => Ok(()),
-            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(self.map_guest_rofs_io(io::Error::other(m.to_owned()), true))),
             other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
         }
     }
@@ -5765,7 +5798,7 @@ impl Engine {
         let frame = super::api::guest_frame(&mut f)?;
         match kiri_proto::decode(&frame) {
             Ok(kiri_proto::Msg::CopyDone) => Ok(()),
-            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(self.map_guest_rofs_io(io::Error::other(m.to_owned()), true))),
             other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
         }
     }
@@ -5783,7 +5816,7 @@ impl Engine {
     /// or calling `syncfs`.
     pub fn unpack_build_tar(&self, digest: &str, blob_path: &std::path::Path) -> Result<(), Error> {
         let vm = self.vm()?;
-        if vm.has_layer(digest, digest)? {
+        if vm.has_layer(digest, digest).map_err(|e| self.map_guest_rofs_io(e, true))? {
             return Ok(());
         }
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
@@ -5804,7 +5837,7 @@ impl Engine {
         let frame = super::api::guest_frame(&mut f)?;
         match kiri_proto::decode(&frame) {
             Ok(kiri_proto::Msg::CopyDone) => {}
-            Ok(kiri_proto::Msg::Error(m)) => return Err(Error::Io(io::Error::other(m.to_owned()))),
+            Ok(kiri_proto::Msg::Error(m)) => return Err(Error::Io(self.map_guest_rofs_io(io::Error::other(m.to_owned()), true))),
             other => return Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
         }
         let mut line = Vec::with_capacity(80);
@@ -5825,7 +5858,7 @@ impl Engine {
         let frame2 = super::api::guest_frame(&mut f)?;
         match kiri_proto::decode(&frame2) {
             Ok(kiri_proto::Msg::CopyDone) if ok => Ok(()),
-            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(self.map_guest_rofs_io(io::Error::other(m.to_owned()), true))),
             _ => Err(Error::Io(io::Error::other(format!("layer {digest} unpacked as {got}")))),
         }
     }
@@ -5858,7 +5891,7 @@ impl Engine {
         let frame = super::api::guest_frame(&mut f)?;
         match kiri_proto::decode(&frame) {
             Ok(kiri_proto::Msg::CopyDone) => Ok(()),
-            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(self.map_guest_rofs_io(io::Error::other(m.to_owned()), true))),
             other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
         }
     }
@@ -5893,7 +5926,7 @@ impl Engine {
         let frame = super::api::guest_frame(&mut f)?;
         match kiri_proto::decode(&frame) {
             Ok(kiri_proto::Msg::CopyDone) => Ok(()),
-            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(self.map_guest_rofs_io(io::Error::other(m.to_owned()), true))),
             other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
         }
     }
