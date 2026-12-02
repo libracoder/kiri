@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "تازه‌های Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "در جا به‌روزرسانی می‌شود — نیازی به راه‌اندازی مجدد کانتینرها یا Kiri نیست.",
   "Newest first": "جدیدترین اول",
-  "Oldest first": "قدیمی‌ترین اول"
+  "Oldest first": "قدیمی‌ترین اول",
+  "This distro runs the engine.": "این توزیع موتور را اجرا می‌کند."
 }

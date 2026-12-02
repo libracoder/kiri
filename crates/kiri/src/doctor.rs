@@ -347,7 +347,7 @@ fn ours_unix(host: &str) -> Option<bool> {
         return Some(true);
     }
     #[cfg(target_os = "linux")]
-    if std::env::var_os("KIRI_SOCKET").is_none() {
+    if crate::daemon::allows_home_socket_alias(std::env::var_os("KIRI_SOCKET").as_deref()) {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         if let Ok(home_sock) = crate::daemon::home_socket_path()
             && let Ok(md) = std::fs::symlink_metadata(&home_sock)

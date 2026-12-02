@@ -238,6 +238,8 @@ enum Command<'a> {
     HostRelay(&'a [String]),
     #[cfg(target_os = "linux")]
     HostAccess(&'a [String]),
+    #[cfg(target_os = "linux")]
+    InstallCli(&'a [String]),
     #[cfg(unix)]
     RawHelp,
     #[cfg(unix)]
@@ -313,6 +315,8 @@ impl<'a> Command<'a> {
             Some("hostrelay") => Some(Command::HostRelay(&args[1..])),
             #[cfg(target_os = "linux")]
             Some("host-access") => Some(Command::HostAccess(&args[1..])),
+            #[cfg(target_os = "linux")]
+            Some("install-cli") => Some(Command::InstallCli(&args[1..])),
             #[cfg(unix)]
             Some("raw") => match args.get(1).map(String::as_str) {
                 Some("run") => Some(Command::RawRun(&args[2..])),
@@ -525,6 +529,8 @@ fn main() -> ExitCode {
             Ok(code) => return ExitCode::from(code),
             Err(e) => Err(e),
         },
+        #[cfg(target_os = "linux")]
+        Some(Command::InstallCli(rest)) => tools::run_install_cli(rest),
         #[cfg(unix)]
         Some(Command::RawHelp) => {
             println!("{RAW_USAGE}");

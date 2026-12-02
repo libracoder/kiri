@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "በKiri Forge {version} ውስጥ ምን አዲስ ነገር አለ",
   "Updates in place — no container or Kiri restart needed.": "በቦታው ይዘምናል — ኮንቴይነር ወይም Kiri ዳግም ማስጀመር አያስፈልግም።",
   "Newest first": "አዲሱ መጀመሪያ",
-  "Oldest first": "የቆየው መጀመሪያ"
+  "Oldest first": "የቆየው መጀመሪያ",
+  "This distro runs the engine.": "ይህ ስርጭት ሞተሩን ያስኬዳል።"
 }

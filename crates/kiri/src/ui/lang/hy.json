@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Kiri Forge {version} տարբերակի նորույթները",
   "Updates in place — no container or Kiri restart needed.": "Թարմացվում է տեղում — կոնտեյներների կամ Kiri-ի վերագործարկում պետք չէ։",
   "Newest first": "Նորերը՝ սկզբում",
-  "Oldest first": "Հները՝ սկզբում"
+  "Oldest first": "Հները՝ սկզբում",
+  "This distro runs the engine.": "Այս բաշխումն աշխատեցնում է շարժիչը։"
 }

@@ -579,7 +579,7 @@ pub fn real(p: &str) -> Option<Real> {
 pub fn engine_socket(src: &str) -> Option<String> {
     let own = super::socket_path().ok()?;
     let own = own.to_string_lossy();
-    let alias = if std::env::var_os("KIRI_SOCKET").is_none() {
+    let alias = if super::allows_home_socket_alias(std::env::var_os("KIRI_SOCKET").as_deref()) {
         super::home_socket_path().ok().filter(|p| p.as_os_str() != own.as_ref())
     } else {
         None

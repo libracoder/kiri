@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Novosti v Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Posodobi se na mestu — ponovni zagon kontejnerjev ali Kiri ni potreben.",
   "Newest first": "Najnovejši najprej",
-  "Oldest first": "Najstarejši najprej"
+  "Oldest first": "Najstarejši najprej",
+  "This distro runs the engine.": "Ta distribucija poganja pogon."
 }

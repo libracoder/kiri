@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Nytt i Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Oppdaterer på stedet — verken containere eller Kiri må startes på nytt.",
   "Newest first": "Nyeste først",
-  "Oldest first": "Eldste først"
+  "Oldest first": "Eldste først",
+  "This distro runs the engine.": "Denne distribusjonen kjører motoren."
 }

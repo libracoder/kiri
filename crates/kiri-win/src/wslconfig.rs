@@ -52,12 +52,21 @@ fn user_distros() -> Vec<String> {
     crate::wslsync::parse_wsl_distros(&out.stdout, crate::engine::distro().as_deref())
 }
 
+/// Longer timeout when enabling the engine distro itself, which may download
+/// and SHA-256-verify the pinned Linux `docker`, Compose and buildx binaries
+/// on first enable (#1125).
+const ENGINE_WSL_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+
 fn run_distro_script(distro: &str, script: &str) -> io::Result<String> {
+    run_distro_script_within(distro, script, crate::update::WSL_LIMIT)
+}
+
+fn run_distro_script_within(distro: &str, script: &str, limit: std::time::Duration) -> io::Result<String> {
     let mut cmd = crate::win::tool("wsl.exe");
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let out = crate::update::output_within(
         cmd.args(crate::wslsync::wsl_sh(distro, script)),
-        crate::update::WSL_LIMIT,
+        limit,
     )?;
     if !out.status.success() {
         let err = crate::wslsync::wsl_text(&out.stderr);
@@ -92,6 +101,7 @@ pub fn apply_wsl_integration(disabled: Option<&str>, background: bool) -> io::Re
     } else if !crate::client::alive_quick() {
         return Ok(());
     }
+    let engine_distro = crate::engine::distro();
     let available = user_distros();
     let mut active = Vec::new();
     let mut first_err: Option<io::Error> = None;
@@ -99,6 +109,16 @@ pub fn apply_wsl_integration(disabled: Option<&str>, background: bool) -> io::Re
         let Some(name) = available.iter().find(|a| a.eq_ignore_ascii_case(want)) else {
             continue;
         };
+        if crate::wslsync::is_user_engine_distro(name, engine_distro.as_deref()) {
+            let script = crate::wslsync::wsl_engine_enable_script("");
+            if let Err(e) = run_distro_script_within(name, &script, ENGINE_WSL_LIMIT) {
+                crate::serve::log(&format!("wsl engine integration ({name}): {e}"));
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            continue;
+        }
         let script = crate::wslsync::wsl_enable_script(name, "");
         match run_distro_script(name, &script) {
             Ok(out) => {
@@ -120,7 +140,11 @@ pub fn apply_wsl_integration(disabled: Option<&str>, background: bool) -> io::Re
         first_err = Some(e);
     }
     if let Some(off) = disabled {
-        let script = crate::wslsync::wsl_disable_script(off, "");
+        let script = if crate::wslsync::is_user_engine_distro(off, engine_distro.as_deref()) {
+            crate::wslsync::wsl_engine_disable_script("")
+        } else {
+            crate::wslsync::wsl_disable_script(off, "")
+        };
         if let Err(e) = run_distro_script(off, &script) {
             crate::serve::log(&format!("wsl integration disable ({off}): {e}"));
             if first_err.is_none() {
@@ -271,12 +295,17 @@ fn event() -> Value {
     let cpus = get(&text, "processors").and_then(|v| v.parse().ok()).unwrap_or(max_cpus).clamp(1, max_cpus);
     let memory = get(&text, "memory").and_then(|v| mib(&v)).unwrap_or(max_mib / 2);
     let now = running();
+    let engine_distro = crate::engine::distro();
     let enabled = enabled_distros();
     let wsl_distros: Vec<Value> = user_distros()
         .into_iter()
         .map(|name| {
             let on = enabled.iter().any(|e| e.eq_ignore_ascii_case(&name));
-            json!({ "name": name, "on": on })
+            if crate::wslsync::is_user_engine_distro(&name, engine_distro.as_deref()) {
+                json!({ "name": name, "on": on, "engine": true })
+            } else {
+                json!({ "name": name, "on": on })
+            }
         })
         .collect();
     json!({

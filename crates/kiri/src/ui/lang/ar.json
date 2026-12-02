@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "ما الجديد في Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "يتحدّث في مكانه — لا حاجة لإعادة تشغيل الحاويات أو Kiri.",
   "Newest first": "الأحدث أولًا",
-  "Oldest first": "الأقدم أولًا"
+  "Oldest first": "الأقدم أولًا",
+  "This distro runs the engine.": "تُشغِّل هذه التوزيعة المحرّك."
 }

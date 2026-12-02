@@ -5067,7 +5067,7 @@ function wslPane() {
     <div class="seg" role="group" aria-label="${tr("Windows bind-mount file events")}"><button data-watchbinds="0" aria-pressed="${!watchOn}">${tr("Off")}</button><button data-watchbinds="1" aria-pressed="${watchOn}">${tr("On")}</button></div></div>`;
   const distros = Array.isArray(list)
     ? (list.length
-      ? list.map((w) => `<div class="pref"><span class="t">${esc(w.name)}</span><span class="d">${tr("docker, Compose and Docker-socket tools reach Kiri")}</span>
+      ? list.map((w) => `<div class="pref"><span class="t">${esc(w.name)}${w.engine ? ` <span class="tag k8s">${tr("Engine")}</span>` : ""}</span><span class="d">${w.engine ? `${tr("This distro runs the engine.")} ${tr("docker, Compose and Docker-socket tools reach Kiri")}` : tr("docker, Compose and Docker-socket tools reach Kiri")}</span>
     <div class="seg" role="group" aria-label="${esc(w.name)}"><button data-wsldistro="${esc(w.name)}" data-wslon="0" aria-pressed="${!w.on}">${tr("Off")}</button><button data-wsldistro="${esc(w.name)}" data-wslon="1" aria-pressed="${!!w.on}">${tr("On")}</button></div></div>`).join("")
       : `<p class="muted">${tr("No other WSL distros installed.")}</p>`)
     : WIN ? `<p class="muted">${tr("Loading…")}</p>` : "";

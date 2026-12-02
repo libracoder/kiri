@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Τι νέο υπάρχει στο Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Ενημερώνεται επιτόπου — δεν απαιτείται επανεκκίνηση κοντέινερ ή Kiri.",
   "Newest first": "Νεότερα πρώτα",
-  "Oldest first": "Παλαιότερα πρώτα"
+  "Oldest first": "Παλαιότερα πρώτα",
+  "This distro runs the engine.": "Αυτή η διανομή εκτελεί τη μηχανή."
 }

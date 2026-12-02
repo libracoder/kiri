@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Kas naujo Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Atnaujinama vietoje — nereikia iš naujo paleisti nei konteinerių, nei Kiri.",
   "Newest first": "Naujausi pirmiau",
-  "Oldest first": "Seniausi pirmiau"
+  "Oldest first": "Seniausi pirmiau",
+  "This distro runs the engine.": "Ši distribucija vykdo variklį."
 }

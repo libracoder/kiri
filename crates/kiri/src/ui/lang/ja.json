@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Kiri Forge {version} の新機能",
   "Updates in place — no container or Kiri restart needed.": "その場で更新 — コンテナや Kiri の再起動は不要です。",
   "Newest first": "新しい順",
-  "Oldest first": "古い順"
+  "Oldest first": "古い順",
+  "This distro runs the engine.": "このディストリビューションでエンジンが動作しています。"
 }

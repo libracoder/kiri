@@ -157,6 +157,51 @@ pub const LINUX_ARM64_DOCKER_CLI: (&str, &str) = ("29.9.2", "873b3e0207857c3b2f2
 pub const LINUX_ARM64_COMPOSE: (&str, &str) = ("v5.8.0", "1a9c918b2fb49b9c87f0018c64b5abd0d30715155e98dc939779fbaee6c414d3");
 pub const LINUX_ARM64_BUILDX: (&str, &str) = ("v0.38.1", "3b83b3731916ba433feccaaa689fe5bcdc81c641d92c8e6c2ea865dfa141c97a");
 
+/// Which Linux host or WSL2 distro a download is for: x86-64 or arm64.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinuxArch {
+    X86_64,
+    Arm64,
+}
+
+impl LinuxArch {
+    pub const HOST: LinuxArch = if cfg!(target_arch = "aarch64") { LinuxArch::Arm64 } else { LinuxArch::X86_64 };
+
+    /// docker CLI, Compose, buildx: (version, SHA-256).
+    pub fn tools(self) -> [(&'static str, &'static str); 3] {
+        match self {
+            LinuxArch::X86_64 => [LINUX_DOCKER_CLI, LINUX_COMPOSE, LINUX_BUILDX],
+            LinuxArch::Arm64 => [LINUX_ARM64_DOCKER_CLI, LINUX_ARM64_COMPOSE, LINUX_ARM64_BUILDX],
+        }
+    }
+
+    pub fn docker_arch(self) -> &'static str {
+        match self {
+            LinuxArch::X86_64 => "x86_64",
+            LinuxArch::Arm64 => "aarch64",
+        }
+    }
+
+    pub fn go_arch(self) -> &'static str {
+        match self {
+            LinuxArch::X86_64 => "amd64",
+            LinuxArch::Arm64 => "arm64",
+        }
+    }
+
+    pub fn docker_url(self, v: &str) -> String {
+        format!("https://download.docker.com/linux/static/stable/{}/docker-{v}.tgz", self.docker_arch())
+    }
+
+    pub fn compose_url(self, v: &str) -> String {
+        format!("https://github.com/docker/compose/releases/download/{v}/docker-compose-linux-{}", self.docker_arch())
+    }
+
+    pub fn buildx_url(self, v: &str) -> String {
+        format!("https://github.com/docker/buildx/releases/download/{v}/buildx-{v}.linux-{}", self.go_arch())
+    }
+}
+
 /// The same versions for Windows x86-64, bundled with kiri-win
 /// (`cargo xtask windows`). Compose and buildx are GitHub's asset digests;
 /// the docker CLI's zip as download.docker.com served it.

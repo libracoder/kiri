@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Noutăți în Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Se actualizează pe loc — nu necesită repornirea containerelor sau a Kiri.",
   "Newest first": "Cele mai noi primele",
-  "Oldest first": "Cele mai vechi primele"
+  "Oldest first": "Cele mai vechi primele",
+  "This distro runs the engine.": "Această distribuție rulează motorul."
 }

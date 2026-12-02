@@ -28,7 +28,7 @@ mod hostetc;
 // A Windows host's roots, for the engine in WSL.
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod hostroots;
+pub(crate) mod hostroots;
 mod hostopts;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod localtime;
@@ -105,6 +105,15 @@ fn socket_path_for(override_path: Option<&std::ffi::OsStr>, linux_root: bool, ho
         return Ok(PathBuf::from("/run/kiri/docker.sock"));
     }
     home_socket_path_for(home)
+}
+
+/// Whether the compatibility `~/.kiri/run/docker.sock` listener (`kiri-win`'s
+/// `kiri bridge` socket in WSL) should also be bound alongside `/run/kiri/docker.sock`:
+/// true when `KIRI_SOCKET` is unset or explicitly set to `/run/kiri/docker.sock`
+/// (as `kiri.service` sets it), false for custom or test `KIRI_SOCKET` paths.
+#[cfg(any(unix, test))]
+pub(crate) fn allows_home_socket_alias(kiri_socket: Option<&std::ffi::OsStr>) -> bool {
+    kiri_socket.is_none() || kiri_socket == Some(std::ffi::OsStr::new("/run/kiri/docker.sock"))
 }
 
 /// Raises the soft open-file limit to the hard one, as Go does for dockerd.
@@ -203,7 +212,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut socket = socket_path()?;
     #[cfg(target_os = "linux")]
-    let mut extra_home_socket = if std::env::var_os("KIRI_SOCKET").is_none() {
+    let mut extra_home_socket = if allows_home_socket_alias(std::env::var_os("KIRI_SOCKET").as_deref()) {
         home_socket_path().ok().filter(|p| p != &socket)
     } else {
         None
@@ -1086,6 +1095,9 @@ mod tests {
             socket_path_for(None, false, Some(OsStr::new("/home/alice"))).unwrap(),
             PathBuf::from("/home/alice").join(crate::flavor::STATE.get()).join("run/docker.sock")
         );
+        assert!(allows_home_socket_alias(None));
+        assert!(allows_home_socket_alias(Some(OsStr::new("/run/kiri/docker.sock"))));
+        assert!(!allows_home_socket_alias(Some(OsStr::new("/custom/kiri.sock"))));
     }
 
     #[test]

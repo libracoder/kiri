@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "ມີຫຍັງໃໝ່ໃນ Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "ອັບເດດຢູ່ກັບທີ່ — ບໍ່ຈຳເປັນຕ້ອງເລີ່ມຄອນເທນເນີ ຫຼື Kiri ໃໝ່.",
   "Newest first": "ໃໝ່ສຸດກ່ອນ",
-  "Oldest first": "ເກົ່າສຸດກ່ອນ"
+  "Oldest first": "ເກົ່າສຸດກ່ອນ",
+  "This distro runs the engine.": "WSL distro ນີ້ແລ່ນເອນຈິນ."
 }

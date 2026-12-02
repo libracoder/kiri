@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Nouveautés de Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Mise à jour sur place — aucun redémarrage de conteneur ou de Kiri requis.",
   "Newest first": "Plus récentes d’abord",
-  "Oldest first": "Plus anciennes d’abord"
+  "Oldest first": "Plus anciennes d’abord",
+  "This distro runs the engine.": "Cette distribution exécute le moteur."
 }

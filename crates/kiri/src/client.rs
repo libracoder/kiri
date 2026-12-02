@@ -775,7 +775,8 @@ fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl
 /// A docker CLI: on PATH, else the one bundled in Kiri.app (or Kiri's bin folder on Windows).
 #[cfg(unix)]
 pub fn docker_cli() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("docker")).find(|d| d.is_file()));
+    let on_path = std::env::var_os("PATH")
+        .and_then(|p| std::env::split_paths(&p).map(|d| d.join("docker")).find(|d| crate::tools::is_usable_docker_cli(d)));
     on_path
         .or_else(|| {
             let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -813,7 +814,15 @@ fn lite_cli() -> Option<PathBuf> {
     crate::tools::dir().ok().map(|d| d.join("docker")).filter(|d| d.is_file())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn lite_cli() -> Option<PathBuf> {
+    ["/usr/local/lib/kiri/cli/bin/docker", "/usr/libexec/kiri/bin/docker"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|d| crate::tools::is_usable_docker_cli(d))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn lite_cli() -> Option<PathBuf> {
     None
 }

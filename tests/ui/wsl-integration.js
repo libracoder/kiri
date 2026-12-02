@@ -86,4 +86,34 @@ t("WSL pane renders distros, toggles On/Off, ignores no-op clicks, and reflects 
   }
 });
 
+t("WSL pane labels an existing engine distro with Engine badge and caption", () => {
+  sent.length = 0;
+  kiri.on({
+    ...baseRes,
+    wsl_distros: [
+      { name: "Ubuntu", on: false, engine: true },
+      { name: "NixOS", on: true },
+    ],
+  });
+  const rows = [...document.querySelectorAll(".settings .pane .pref")].filter((r) => r.querySelector("[data-wsldistro]"));
+  if (rows.length !== 2) throw new Error("expected 2 distro rows, got " + rows.length);
+  const [ubuntuRow, nixosRow] = rows;
+  if (ubuntuRow.querySelector(".t .tag")?.textContent.trim() !== "Engine") {
+    throw new Error("missing Engine badge on Ubuntu row: " + ubuntuRow.innerHTML);
+  }
+  if (!ubuntuRow.querySelector(".d")?.textContent.includes("This distro runs the engine.")) {
+    throw new Error("missing engine distro caption on Ubuntu row: " + ubuntuRow.textContent);
+  }
+  if (nixosRow.querySelector(".t .tag")) {
+    throw new Error("unexpected Engine badge on non-engine NixOS row");
+  }
+  if (nixosRow.querySelector(".d")?.textContent.includes("This distro runs the engine.")) {
+    throw new Error("unexpected engine distro caption on non-engine NixOS row");
+  }
+  document.querySelector('[data-wsldistro="Ubuntu"][data-wslon="1"]').click();
+  if (sent.length !== 1 || sent[0].value?.wsl_distro !== "Ubuntu" || sent[0].value?.on !== true) {
+    throw new Error("expected Ubuntu engine distro toggle to send setresources, got " + JSON.stringify(sent));
+  }
+});
+
 report(R);

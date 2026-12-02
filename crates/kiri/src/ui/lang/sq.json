@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Çfarë ka të re në Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Përditësohet në vend — nuk ka nevojë të rinisen kontejnerët apo Kiri.",
   "Newest first": "Më të rejat në krye",
-  "Oldest first": "Më të vjetrat në krye"
+  "Oldest first": "Më të vjetrat në krye",
+  "This distro runs the engine.": "Kjo shpërndarje ekzekuton motorin."
 }

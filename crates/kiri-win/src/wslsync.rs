@@ -159,10 +159,22 @@ pub fn wsl_text(bytes: &[u8]) -> String {
     text.trim_start_matches('\u{feff}').replace('\0', "")
 }
 
+/// Whether `distro` is an existing user WSL distro that also runs Kiri's
+/// engine (`setup.json` `"distro"` other than Kiri's dedicated `kiri` appliance).
+pub fn is_user_engine_distro(distro: &str, engine_distro: Option<&str>) -> bool {
+    valid_distro_name(distro)
+        && !distro.eq_ignore_ascii_case("kiri")
+        && !distro.to_ascii_lowercase().starts_with("docker-desktop")
+        && engine_distro.is_some_and(|e| distro.eq_ignore_ascii_case(e))
+}
+
 /// Parses `wsl.exe --list --quiet` output into user distros eligible for WSL
-/// integration, filtering out `kiri`, `engine_distro`, `docker-desktop`,
-/// `docker-desktop-data` (`docker-desktop*`), empty lines and BOMs.
-pub fn parse_wsl_distros(bytes: &[u8], engine_distro: Option<&str>) -> Vec<String> {
+/// integration, filtering out Kiri's internal `kiri` appliance, `docker-desktop`,
+/// `docker-desktop-data` (`docker-desktop*`), empty lines and BOMs. An existing
+/// user distro chosen to run the engine (`engine_distro != "kiri"`) is kept so
+/// Settings -> Resources -> WSL integration can wire up its default user,
+/// `/var/run/docker.sock`, `kiri` context and Linux `docker` CLI (#1125).
+pub fn parse_wsl_distros(bytes: &[u8], _engine_distro: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for line in wsl_text(bytes).lines() {
         let d = line.trim().trim_matches('\u{feff}').trim();
@@ -171,9 +183,6 @@ pub fn parse_wsl_distros(bytes: &[u8], engine_distro: Option<&str>) -> Vec<Strin
         }
         let lower = d.to_ascii_lowercase();
         if lower == "kiri" || lower.starts_with("docker-desktop") {
-            continue;
-        }
-        if engine_distro.is_some_and(|e| d.eq_ignore_ascii_case(e)) {
             continue;
         }
         if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(d)) {
@@ -422,6 +431,141 @@ pub fn wsl_disable_script(distro: &str, root: &str) -> String {
     )
 }
 
+/// The script, run as root inside the engine distro when it is a user WSL
+/// distro (`distro != "kiri"`, #1125), that enables WSL integration directly
+/// against the local engine without mounting `/mnt/wsl/kiri` or creating a
+/// cross-distro socket:
+/// 1. Adds the default non-root user to the `docker` and/or `kiri` socket group
+///    (creating `kiri` if neither exists) and grants immediate POSIX ACL access
+///    on `/run/kiri/docker.sock` when `setfacl` is present.
+/// 2. Links `/var/run/docker.sock` (and `/run/docker.sock`) -> `/run/kiri/docker.sock`
+///    unless a native `dockerd` inside the distro owns `/var/run/docker.sock`
+///    (replacing any dangling or stale Docker Desktop symlink).
+/// 3. Writes the `kiri` Docker context (`unix:///run/kiri/docker.sock`) for the
+///    default user, materialising a local directory if `~/.docker/contexts` was
+///    symlinked into `/mnt/*`.
+/// 4. Runs `/usr/local/bin/kiri install-cli --if-missing --managed` so the
+///    pinned Linux `docker` CLI, Compose and buildx are installed when no
+///    working Linux `docker` CLI is on `PATH`.
+pub fn wsl_engine_enable_script(root: &str) -> String {
+    let sock_target = sh_quote(&format!("{root}/run/kiri/docker.sock"));
+    let cont_sock = sh_quote(&format!("{root}/run/kiri/docker.container.sock"));
+    let etc_group = sh_quote(&format!("{root}/etc/group"));
+    let etc_passwd = sh_quote(&format!("{root}/etc/passwd"));
+    let etc_wsl = sh_quote(&format!("{root}/etc/wsl.conf"));
+    let var_run = sh_quote(&format!("{root}/var/run"));
+    let run_dir = sh_quote(&format!("{root}/run"));
+    let kiri_bin = sh_quote(&format!("{root}/usr/local/bin/kiri"));
+    let daemon_home = sh_quote(&format!("{root}/var/lib/kiri-daemon"));
+    let host_prefix = sh_quote(root);
+    let ctx_meta = serde_json::json!({
+        "Name": "kiri",
+        "Metadata": { "Description": "Kiri" },
+        "Endpoints": {
+            "docker": {
+                "Host": format!("unix://{root}/run/kiri/docker.sock"),
+                "SkipTLSVerify": false
+            }
+        }
+    })
+    .to_string();
+    format!(
+        "export PATH=\"$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\"; \
+         defuser=\"\"; [ -f {etc_wsl} ] && defuser=$(awk {} {etc_wsl} 2>/dev/null); \
+         uinfo=\"\"; [ -f {etc_passwd} ] && uinfo=$(awk -F: -v def=\"$defuser\" {} {etc_passwd} 2>/dev/null); \
+         uname=$(printf %s \"$uinfo\" | cut -d: -f1); \
+         uuid=$(printf %s \"$uinfo\" | cut -d: -f2); \
+         ugid=$(printf %s \"$uinfo\" | cut -d: -f3); \
+         uhome=$(printf %s \"$uinfo\" | cut -d: -f4); \
+         has_docker=$([ -f {etc_group} ] && awk -F: '$1 == \"docker\" {{ print 1; exit }}' {etc_group} 2>/dev/null); \
+         has_kiri=$([ -f {etc_group} ] && awk -F: '$1 == \"kiri\" {{ print 1; exit }}' {etc_group} 2>/dev/null); \
+         if [ -z \"$has_docker\" ] && [ -z \"$has_kiri\" ] && [ -z {host_prefix} ]; then \
+           groupadd --system kiri 2>/dev/null || addgroup -S kiri 2>/dev/null || true; \
+           has_kiri=$([ -f {etc_group} ] && awk -F: '$1 == \"kiri\" {{ print 1; exit }}' {etc_group} 2>/dev/null); \
+         fi; \
+         if [ -n \"$uname\" ]; then \
+           for g in docker kiri; do \
+             if [ -f {etc_group} ] && awk -F: -v g=\"$g\" '$1 == g {{ found = 1; exit }} END {{ exit !found }}' {etc_group} 2>/dev/null; then \
+               if command -v usermod >/dev/null 2>&1; then usermod -aG \"$g\" \"$uname\" 2>/dev/null || true; \
+               elif command -v addgroup >/dev/null 2>&1; then addgroup \"$uname\" \"$g\" 2>/dev/null || true; fi; \
+             fi; \
+           done; \
+           if command -v setfacl >/dev/null 2>&1; then \
+             [ -S {sock_target} ] && setfacl -m \"u:$uname:rw\" {sock_target} 2>/dev/null || true; \
+             [ -S {cont_sock} ] && setfacl -m \"u:$uname:rw\" {cont_sock} 2>/dev/null || true; \
+           fi; \
+         fi; \
+         vr={var_run}; mkdir -p \"$vr\" || exit 1; \
+         busy=0; \
+         if [ -S \"$vr/docker.sock\" ] && [ ! -L \"$vr/docker.sock\" ]; then \
+           if [ -f \"$vr/docker.pid\" ] && kill -0 \"$(cat \"$vr/docker.pid\" 2>/dev/null)\" 2>/dev/null; then busy=1; \
+           elif pgrep -x dockerd >/dev/null 2>&1 || pidof dockerd >/dev/null 2>&1; then busy=1; fi; \
+         fi; \
+         if [ \"$busy\" = 0 ]; then \
+           ln -sfn {sock_target} \"$vr/docker.sock\"; \
+           rd={run_dir}; \
+           if [ -d \"$rd\" ] && [ \"$(cd \"$vr\" 2>/dev/null && pwd -P)\" != \"$(cd \"$rd\" 2>/dev/null && pwd -P)\" ] && {{ [ ! -S \"$rd/docker.sock\" ] || [ -L \"$rd/docker.sock\" ]; }}; then \
+             ln -sfn {sock_target} \"$rd/docker.sock\"; \
+           fi; \
+         fi; \
+         if [ -n \"$uhome\" ] && [ -d {host_prefix}\"$uhome\" ] && [ ! -L {host_prefix}\"$uhome/.docker\" ]; then \
+           dctx={host_prefix}\"$uhome/.docker/contexts\"; \
+           if [ -L \"$dctx\" ]; then \
+             dt=$(readlink \"$dctx\" 2>/dev/null || true); \
+             case \"$dt\" in */mnt/*) \
+               tmp=\"$dctx.kiri.$$\"; rm -rf \"$tmp\"; mkdir -p \"$tmp\" && cp -r \"$dctx/.\" \"$tmp/\" 2>/dev/null || true; \
+               rm -f \"$dctx\" && mv \"$tmp\" \"$dctx\" ;; \
+             esac; \
+           fi; \
+           if [ ! -L \"$dctx\" ]; then \
+             cdir=\"$dctx/meta/{KIRI_CONTEXT_HASH}\"; \
+             mkdir -p \"$cdir\" 2>/dev/null && printf %s {} | base64 -d >\"$cdir/meta.json\" 2>/dev/null; \
+             [ -n \"$uuid\" ] && [ -n \"$ugid\" ] && chown -R \"$uuid:$ugid\" {host_prefix}\"$uhome/.docker\" 2>/dev/null || true; \
+           fi; \
+         fi; \
+         if [ -x {kiri_bin} ]; then \
+           if [ -n {host_prefix} ]; then \
+             HOME={daemon_home} {kiri_bin} install-cli --if-missing --managed --root {host_prefix} || exit 1; \
+           else \
+             HOME={daemon_home} {kiri_bin} install-cli --if-missing --managed || exit 1; \
+           fi; \
+         fi; true",
+        sh_quote(DEFAULT_USER_AWK),
+        sh_quote(PASSWD_AWK),
+        base64(ctx_meta.as_bytes()),
+    )
+}
+
+/// Tears down WSL integration in a user WSL distro that runs the engine (#1125):
+/// removes `/var/run/docker.sock` (and `/run/docker.sock`) when linked to
+/// `/run/kiri/docker.sock`, and removes managed Kiri CLI symlinks unless the
+/// CLI was installed explicitly with `install.sh --with-docker-cli`.
+pub fn wsl_engine_disable_script(root: &str) -> String {
+    let sock_target = sh_quote(&format!("{root}/run/kiri/docker.sock"));
+    let var_run = sh_quote(&format!("{root}/var/run"));
+    let run_dir = sh_quote(&format!("{root}/run"));
+    let kiri_cli = sh_quote(&format!("{root}/usr/local/lib/kiri/cli"));
+    let local_bin = sh_quote(&format!("{root}/usr/local/bin"));
+    let local_plugins = sh_quote(&format!("{root}/usr/local/lib/docker/cli-plugins"));
+    format!(
+        "export PATH=\"$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\"; \
+         for d in {var_run} {run_dir}; do \
+           if [ -L \"$d/docker.sock\" ] && [ \"$(readlink \"$d/docker.sock\" 2>/dev/null)\" = {sock_target} ]; then \
+             rm -f \"$d/docker.sock\"; \
+           fi; \
+         done; \
+         kc={kiri_cli}; \
+         if [ -d \"$kc\" ] && [ ! -f \"$kc/.explicit\" ]; then \
+           for l in {local_bin}/docker {local_plugins}/docker-compose {local_plugins}/docker-buildx; do \
+             if [ -L \"$l\" ]; then \
+               t=$(readlink \"$l\" 2>/dev/null || true); \
+               case \"$t\" in \"$kc\"/*|/usr/local/lib/kiri/cli/*) rm -f \"$l\" ;; esac; \
+             fi; \
+           done; \
+         fi; true"
+    )
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -666,13 +810,17 @@ mod tests {
             parse_wsl_distros(&utf16(raw), Some("kiri")),
             vec!["Ubuntu".to_owned(), "NixOS".to_owned(), "Debian".to_owned()]
         );
-        // With explicit UTF-16LE BOM prefix and custom engine distro.
+        // With explicit UTF-16LE BOM prefix and an existing user distro running the engine (#1125):
+        // the user engine distro stays in the list and is flagged by `is_user_engine_distro`.
         let mut with_bom = vec![0xFF, 0xFE];
         with_bom.extend_from_slice(&utf16("Ubuntu-26.04\nNixOS\ndocker-desktop\nkiri\n"));
         assert_eq!(
             parse_wsl_distros(&with_bom, Some("Ubuntu-26.04")),
-            vec!["NixOS".to_owned()]
+            vec!["Ubuntu-26.04".to_owned(), "NixOS".to_owned()]
         );
+        assert!(is_user_engine_distro("Ubuntu-26.04", Some("ubuntu-26.04")));
+        assert!(!is_user_engine_distro("NixOS", Some("Ubuntu-26.04")));
+        assert!(!is_user_engine_distro("kiri", Some("kiri")));
         // Enabled distros file defaults to off (empty) and filters system distros.
         assert!(parse_enabled_distros(b"").is_empty());
         let saved = encode_enabled_distros(&["Ubuntu".into(), "NixOS".into()]);
@@ -683,6 +831,8 @@ mod tests {
     fn wsl_integration_scripts_have_no_backslash() {
         assert!(!wsl_enable_script("Ubuntu", "").contains('\\'));
         assert!(!wsl_disable_script("Ubuntu", "").contains('\\'));
+        assert!(!wsl_engine_enable_script("").contains('\\'));
+        assert!(!wsl_engine_disable_script("").contains('\\'));
         assert_eq!(KIRI_CONTEXT_HASH.len(), 64);
         assert!(KIRI_CONTEXT_HASH.starts_with("80d7688032dda428"));
     }
@@ -790,6 +940,148 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn engine_distro_install_sh_and_wsl_integration_match_linux_host() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("kiri-wsl-engine-distro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bundle, root, tools) = (dir.join("bundle"), dir.join("root"), dir.join("tools"));
+        for d in [
+            &bundle,
+            &root.join("etc"),
+            &root.join("run/systemd/system"),
+            &root.join("run/kiri"),
+            &root.join("var/run"),
+            &root.join("home/alice"),
+            &tools,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(repo_root.join("contrib/wsl/install.sh"), bundle.join("install.sh")).unwrap();
+        let cli_log = dir.join("cli-calls.log");
+        std::fs::write(
+            bundle.join("kiri"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = install-cli ]; then\n  echo \"$*\" >> '{}'\n  mkdir -p '{}' '{}'\n  ln -sfn '{}' '{}'\n  ln -sfn '{}' '{}'\n  ln -sfn '{}' '{}'\n  exit 0\nfi\nexit 0\n",
+                cli_log.display(),
+                root.join("usr/local/lib/kiri/cli/bin").display(),
+                root.join("usr/local/lib/kiri/cli/cli-plugins").display(),
+                root.join("usr/local/lib/kiri/cli/docker").display(),
+                root.join("usr/local/bin/docker").display(),
+                root.join("usr/local/lib/kiri/cli/cli-plugins/docker-compose").display(),
+                root.join("usr/local/lib/docker/cli-plugins/docker-compose").display(),
+                root.join("usr/local/lib/kiri/cli/cli-plugins/docker-buildx").display(),
+                root.join("usr/local/lib/docker/cli-plugins/docker-buildx").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(bundle.join("kiri-init"), "#!/bin/sh\nexit 0\n").unwrap();
+        for b in ["install.sh", "kiri", "kiri-init"] {
+            std::fs::set_permissions(bundle.join(b), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sysctl_log = dir.join("systemctl.log");
+        std::fs::write(
+            tools.join("systemctl"),
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", sysctl_log.display()),
+        )
+        .unwrap();
+        let usermod_log = dir.join("usermod.log");
+        std::fs::write(
+            tools.join("usermod"),
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", usermod_log.display()),
+        )
+        .unwrap();
+        for t in ["systemctl", "usermod"] {
+            std::fs::set_permissions(tools.join(t), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap_or_default());
+        let root_str = root.to_string_lossy().into_owned();
+
+        // 1. `install.sh` with `kiri` group matches `packaging/linux/kiri.service` directive-for-directive.
+        std::fs::write(root.join("etc/group"), "root:x:0:\nkiri:x:990:\n").unwrap();
+        let out = Command::new("sh")
+            .arg(bundle.join("install.sh"))
+            .env("PATH", &path)
+            .env("KIRI_INSTALL_ROOT", &root)
+            .env("KIRI_SYSTEMD_DIR", root.join("run/systemd/system"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Kiri runs in WSL on /run/kiri/docker.sock");
+
+        let strip_comments = |s: &str| -> Vec<String> {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let pkg_unit = std::fs::read_to_string(repo_root.join("packaging/linux/kiri.service"))
+            .unwrap()
+            .replace("ExecStart=/usr/bin/kiri daemon", "ExecStart=/usr/local/bin/kiri daemon");
+        let wsl_unit = std::fs::read_to_string(root.join("etc/systemd/system/kiri.service")).unwrap();
+        assert_eq!(strip_comments(&wsl_unit), strip_comments(&pkg_unit), "install.sh unit drifted from packaging/linux/kiri.service");
+        assert!(wsl_unit.contains("[ \"$$(readlink /run/docker.sock)\" = /run/kiri/docker.sock ]"), "{wsl_unit}");
+        assert!(wsl_unit.contains("TasksMax=infinity") && wsl_unit.contains("LimitNPROC=infinity") && wsl_unit.contains("LimitCORE=infinity"));
+
+        // 2. When `docker` group is present and `--with-docker-cli` is given, `KIRI_SOCKET_GROUP=docker` and `install-cli` runs.
+        std::fs::write(root.join("etc/group"), "root:x:0:\ndocker:x:131:\nkiri:x:990:\n").unwrap();
+        std::fs::create_dir_all(root.join("usr/local/lib/docker/cli-plugins")).unwrap();
+        let out = Command::new("sh")
+            .arg(bundle.join("install.sh"))
+            .arg("--with-docker-cli")
+            .env("PATH", &path)
+            .env("KIRI_INSTALL_ROOT", &root)
+            .env("KIRI_SYSTEMD_DIR", root.join("run/systemd/system"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let wsl_unit_docker = std::fs::read_to_string(root.join("etc/systemd/system/kiri.service")).unwrap();
+        assert!(wsl_unit_docker.contains("Environment=KIRI_SOCKET_GROUP=docker\n"), "{wsl_unit_docker}");
+        assert!(String::from_utf8_lossy(&std::fs::read(&cli_log).unwrap()).contains("install-cli --if-missing --root"));
+
+        // 3. Engine distro WSL integration replaces dangling Docker Desktop symlink, adds user to groups,
+        //    writes `unix:///run/kiri/docker.sock` context without mounting `/mnt/wsl/kiri`, and tears down cleanly.
+        std::fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alice:/home/alice:/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(
+            "/mnt/wsl/docker-desktop/shared-sockets/guest-services/docker.proxy.sock",
+            root.join("var/run/docker.sock"),
+        )
+        .unwrap();
+        let enable = wsl_engine_enable_script(&root_str);
+        let out = Command::new("sh").args(["-c", &enable]).env("PATH", &path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!root.join("mnt/wsl/kiri").exists(), "engine distro must not mount /mnt/wsl/kiri");
+        assert_eq!(std::fs::read_link(root.join("var/run/docker.sock")).unwrap(), root.join("run/kiri/docker.sock"));
+        assert_eq!(std::fs::read_link(root.join("run/docker.sock")).unwrap(), root.join("run/kiri/docker.sock"));
+        let umod = std::fs::read_to_string(&usermod_log).unwrap();
+        assert!(umod.contains("-aG docker alice") && umod.contains("-aG kiri alice"), "{umod}");
+        let ctx_json = std::fs::read_to_string(root.join("home/alice/.docker/contexts/meta").join(KIRI_CONTEXT_HASH).join("meta.json")).unwrap();
+        assert!(ctx_json.contains(&format!("unix://{root_str}/run/kiri/docker.sock")), "{ctx_json}");
+        assert!(String::from_utf8_lossy(&std::fs::read(&cli_log).unwrap()).contains("install-cli --if-missing --managed --root"));
+
+        // Disabling removes `/var/run/docker.sock`, `/run/docker.sock` and managed CLI links.
+        let disable = wsl_engine_disable_script(&root_str);
+        let out = Command::new("sh").args(["-c", &disable]).env("PATH", &path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(std::fs::symlink_metadata(root.join("var/run/docker.sock")).is_err());
+        assert!(std::fs::symlink_metadata(root.join("run/docker.sock")).is_err());
+        assert!(std::fs::symlink_metadata(root.join("usr/local/bin/docker")).is_err());
+
+        // A live native `dockerd` socket is never overwritten by enable or removed by disable.
+        let live_sock = root.join("var/run/docker.sock");
+        let _listener = UnixListener::bind(&live_sock).unwrap();
+        std::fs::write(root.join("var/run/docker.pid"), std::process::id().to_string()).unwrap();
+        assert!(Command::new("sh").args(["-c", &enable]).env("PATH", &path).output().unwrap().status.success());
+        assert!(!std::fs::symlink_metadata(&live_sock).unwrap().file_type().is_symlink());
+        assert!(Command::new("sh").args(["-c", &disable]).env("PATH", &path).output().unwrap().status.success());
+        assert!(live_sock.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -826,5 +1118,10 @@ mod ro_tests {
         }
         assert_eq!(parse_enabled_distros(br#"{"distros":["Ubuntu","--shutdown","bad:name","NixOS"]}"#), vec!["Ubuntu".to_owned(), "NixOS".to_owned()]);
         assert!(!sync_script(Path::new("C:/Users/x/AppData/Local/Kiri"), "", true).contains('\\'));
+        assert!(!wsl_engine_enable_script("").contains('\\'));
+        assert!(!wsl_engine_disable_script("").contains('\\'));
+        assert!(is_user_engine_distro("Ubuntu", Some("ubuntu")));
+        assert!(!is_user_engine_distro("kiri", Some("kiri")));
+        assert_eq!(parse_wsl_distros(b"kiri\nUbuntu\ndocker-desktop\n", Some("Ubuntu")), vec!["Ubuntu".to_owned()]);
     }
 }

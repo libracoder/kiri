@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Kiri Forge {version}లో కొత్తవి",
   "Updates in place — no container or Kiri restart needed.": "అక్కడికక్కడే అప్‌డేట్ అవుతుంది — కంటైనర్‌లు లేదా Kiri రీస్టార్ట్ అవసరం లేదు.",
   "Newest first": "సరికొత్తవి ముందు",
-  "Oldest first": "పాతవి ముందు"
+  "Oldest first": "పాతవి ముందు",
+  "This distro runs the engine.": "ఈ డిస్ట్రో ఇంజిన్‌ను రన్ చేస్తుంది."
 }

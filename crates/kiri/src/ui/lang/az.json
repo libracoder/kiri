@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Kiri Forge {version} versiyasında yeniliklər",
   "Updates in place — no container or Kiri restart needed.": "Yerində yenilənir — konteyneri və ya Kiri-ni yenidən başlatmaq lazım deyil.",
   "Newest first": "Ən yenisi əvvəl",
-  "Oldest first": "Ən köhnəsi əvvəl"
+  "Oldest first": "Ən köhnəsi əvvəl",
+  "This distro runs the engine.": "Bu distributiv mühərriki işlədir."
 }

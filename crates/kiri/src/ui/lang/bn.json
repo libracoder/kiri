@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Kiri Forge {version}-এ নতুন কী আছে",
   "Updates in place — no container or Kiri restart needed.": "সরাসরি আপডেট হয় — কন্টেইনার বা Kiri রিস্টার্টের দরকার নেই।",
   "Newest first": "নতুনগুলো আগে",
-  "Oldest first": "পুরোনোগুলো আগে"
+  "Oldest first": "পুরোনোগুলো আগে",
+  "This distro runs the engine.": "এই ডিস্ট্রোটি ইঞ্জিন চালায়।"
 }

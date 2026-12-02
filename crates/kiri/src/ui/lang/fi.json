@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Uutta versiossa Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Päivittyy suoraan — kontteja tai Kiriä ei tarvitse käynnistää uudelleen.",
   "Newest first": "Uusin ensin",
-  "Oldest first": "Vanhin ensin"
+  "Oldest first": "Vanhin ensin",
+  "This distro runs the engine.": "Tämä jakelu ajaa moottoria."
 }

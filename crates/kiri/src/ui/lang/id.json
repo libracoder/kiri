@@ -2061,5 +2061,6 @@
   "What's new in Kiri Forge {version}": "Yang baru di Kiri Forge {version}",
   "Updates in place — no container or Kiri restart needed.": "Pembaruan langsung di tempat — tidak perlu me-restart kontainer atau Kiri.",
   "Newest first": "Terbaru dulu",
-  "Oldest first": "Terlama dulu"
+  "Oldest first": "Terlama dulu",
+  "This distro runs the engine.": "Distro ini menjalankan engine."
 }
