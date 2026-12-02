@@ -578,7 +578,12 @@ impl Drop for Forwards {
 /// close, and stopping the listener would wait forever.
 pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe writes.
+    // SAFETY: `fds` has room for the two descriptors pipe2/pipe writes.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -645,6 +650,11 @@ fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
 fn bind_socket_on_if(addr: SocketAddr, udp: bool, bind_lo0: bool) -> io::Result<OwnedFd> {
     let family = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
     let base_ty = if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
+    // Close-on-exec, as std's sockets are: a child the daemon starts while
+    // the port is published (the kiri-forge worker, a credential helper)
+    // would otherwise keep a copy and hold the port after its container is
+    // gone (#1089). Linux sets it atomically with the socket; F_SETFD covers
+    // macOS (which has no SOCK_CLOEXEC) as well.
     #[cfg(target_os = "linux")]
     let ty = base_ty | libc::SOCK_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -3950,6 +3960,45 @@ mod tests {
         assert!(!loopback_relayed(false, 5432, mirror), "off: a Mac service is refused");
         assert!(loopback_relayed(false, 5050, mirror), "off: Kiri's own mirror still answers builds");
         assert!(!loopback_relayed(false, 5050, |_| false), "off, with no mirror: nothing");
+    }
+
+    /// A published port's socket and wake pipe are close-on-exec, so a child
+    /// started while it is published (the kiri-forge worker) gets no copy, and
+    /// the port and wake pipe close cleanly once the daemon drops them (#1089).
+    #[test]
+    fn a_published_port_is_not_held_by_a_child_started_while_it_was_published() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let cloexec = |fd: &std::os::fd::OwnedFd| {
+            // SAFETY: F_GETFD on a descriptor we own.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0
+        };
+        for (addr, udp) in [("127.0.0.1:0", false), ("127.0.0.1:0", true), ("[::1]:0", false), ("[::1]:0", true)] {
+            let Ok(fd) = super::bind_socket(addr.parse().unwrap(), udp) else { continue };
+            assert!(cloexec(&fd), "{addr} udp={udp}");
+        }
+        #[cfg(target_os = "macos")]
+        for udp in [false, true] {
+            assert!(cloexec(&super::bind_socket_on_if("127.0.0.1:0".parse().unwrap(), udp, true).unwrap()));
+        }
+
+        let (pipe_r, pipe_w) = super::pipe().unwrap();
+        assert!(cloexec(&pipe_r) && cloexec(&pipe_w));
+
+        let fd = super::bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let port = std::net::TcpListener::from(fd.try_clone().unwrap()).local_addr().unwrap().port();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        drop(fd);
+        drop(pipe_w);
+        let again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
+        let mut pipe_file = std::fs::File::from(pipe_r);
+        let mut buf = [0u8; 1];
+        let eof = pipe_file.read(&mut buf);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(again.is_ok(), "port {port} still held by the child: {:?}", again.err());
+        assert_eq!(eof.unwrap(), 0, "wake pipe write end must not be inherited by child");
     }
 
     /// A Mac server on `::1` only (Node's `localhost`) is reached; one on
