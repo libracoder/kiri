@@ -19,6 +19,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri-win/src/diag.rs::report_uses_the_shell_desktop`, `crates/kiri-win/src/diag.rs::save_report_writes_into_redirected_unicode_desktop`, `crates/kiri/src/wsl.rs::windows_cli_report_prefers_shell_desktop_over_profile_guess`, `crates/kiri-win/src/win.rs::explorer_resolves_to_the_installed_shell`
 
+### #1142 Windows: direct WSL storage reclaim to Settings -> Storage -> Compact disk (unreleased)
+- Fixes: #1139 (`kiri storage reclaim` reported native Linux success on WSL without shrinking the Windows disk)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/storage.rs::wsl_reclaim_requires_windows_ui_while_native_linux_succeeds`, `crates/kiri/src/daemon/storage.rs::http_api_and_cli_reclaim_surface_409_guidance_on_wsl_and_200_on_native_linux`
+
 ### #1134 Packaging: harden macOS Homebrew formula support and complete NixOS flake (unreleased)
 - Fixes: no issue (macOS Homebrew formula installs via `$(brew --prefix)/bin/kiri` persisted versioned `Cellar/kiri/<version>` paths across `kiri setup`, wrote a duplicate `dev.kiri.daemon.plist` alongside `homebrew.mxcl.kiri.plist`, and allowed self-update into `Cellar`; Linux/NixOS lacked `kiri` vs `kiri-lite` flake split, `overlays.default`, `services.kiri.{enableDockerCli,users,socketGroup}`, NixOS `systemd.services.kiri.path`, and `/run/current-system/sw` tool/plugin lookups)
 - Caused: none known

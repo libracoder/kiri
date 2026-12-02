@@ -147,6 +147,14 @@ fn format_reclaim(v: &Value, host: &str) -> String {
     }
 }
 
+pub(crate) fn reclaim_at(sock: &std::path::Path, host: &str) -> io::Result<String> {
+    let r = client::request_to(sock, "POST", "/kiri/storage/reclaim", None)?;
+    if !r.ok() {
+        return Err(io::Error::other(r.error()));
+    }
+    Ok(format_reclaim(&r.json(), host))
+}
+
 pub fn run(args: &[String]) -> io::Result<()> {
     let cmd = parse(args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     if cmd == Cmd::Help {
@@ -162,11 +170,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
             Ok(())
         }
         Cmd::Reclaim => {
-            let r = client::request("POST", "/kiri/storage/reclaim", None)?;
-            if !r.ok() {
-                return Err(io::Error::other(r.error()));
-            }
-            print!("{}", format_reclaim(&r.json(), host_label()));
+            let out = reclaim_at(&client::socket()?, host_label())?;
+            print!("{out}");
             Ok(())
         }
     }

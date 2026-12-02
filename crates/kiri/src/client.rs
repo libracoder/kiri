@@ -334,6 +334,11 @@ fn send(method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Resu
 }
 
 #[cfg(unix)]
+pub(crate) fn request_to(sock: &Path, method: &str, path: &str, body: Option<&Value>) -> io::Result<Response> {
+    send_to(sock, method, path, body, "")
+}
+
+#[cfg(unix)]
 fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
     let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
     let payload = body.map(Value::to_string).unwrap_or_default();

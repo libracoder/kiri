@@ -703,6 +703,21 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
 /// `POST /kiri/storage/reclaim` on native Linux: no VM disk image to trim.
 #[cfg(not(target_os = "macos"))]
 pub fn reclaim(_engine: &Engine) -> Result<Value, Error> {
+    #[cfg(target_os = "linux")]
+    let wsl = super::rofs::is_wsl();
+    #[cfg(not(target_os = "linux"))]
+    let wsl = false;
+    native_reclaim(wsl)
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+const WSL_RECLAIM_CONFLICT: &str = "To reclaim disk space on Windows, open Kiri and choose Settings -> Storage -> Compact disk.";
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn native_reclaim(wsl: bool) -> Result<Value, Error> {
+    if wsl {
+        return Err(Error::Conflict(WSL_RECLAIM_CONFLICT.into()));
+    }
     Ok(json!({
         "before": 0,
         "after": 0,
@@ -1419,5 +1434,86 @@ mod tests {
         assert_eq!(capacity, 1 << 40);
         // Falls back to f_bsize when f_frsize is 0.
         assert_eq!(statvfs_bytes_from_counts(1000, 750, 0, 4096), (250 * 4096, 1000 * 4096));
+    }
+}
+
+#[cfg(test)]
+mod reclaim_regression_1139 {
+    use super::*;
+
+    #[test]
+    fn wsl_reclaim_requires_windows_ui_while_native_linux_succeeds() {
+        let err = native_reclaim(true).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Conflict(ref message)
+                if message == WSL_RECLAIM_CONFLICT && message.is_ascii()
+        ));
+        let native = native_reclaim(false).unwrap();
+        assert_eq!(native["native"], true);
+        assert!(native["message"].as_str().unwrap().contains("Native Linux"));
+    }
+
+    #[test]
+    fn http_api_and_cli_reclaim_surface_409_guidance_on_wsl_and_200_on_native_linux() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-reclaim-api-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("docker.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let responses = [
+                native_reclaim(true),
+                native_reclaim(true),
+                native_reclaim(false),
+                native_reclaim(false),
+                Ok(json!({
+                    "before": 29_400_000_000u64,
+                    "after": 17_300_000_000u64,
+                    "reclaimed": 12_100_000_000u64,
+                    "in_use": 17_300_000_000u64,
+                    "reclaimable": 0u64,
+                    "elapsed_ms": 800u64,
+                })),
+            ];
+            for expected in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut w = stream.try_clone().unwrap();
+                let mut r = BufReader::new(stream);
+                let req = http::read_request_with_timeout(&mut r, http::HEADER_TIMEOUT, |_, _| false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/kiri/storage/reclaim"));
+                crate::daemon::api::reply(&mut w, expected, 200).unwrap();
+                let _ = w.flush();
+            }
+        });
+
+        let wsl_http = crate::client::request_to(&sock, "POST", "/kiri/storage/reclaim", None).unwrap();
+        assert_eq!(wsl_http.status, 409);
+        assert_eq!(wsl_http.error(), WSL_RECLAIM_CONFLICT);
+
+        let wsl_cli = crate::storage_cli::reclaim_at(&sock, "host").unwrap_err();
+        assert_eq!(wsl_cli.to_string(), WSL_RECLAIM_CONFLICT);
+
+        let linux_http = crate::client::request_to(&sock, "POST", "/kiri/storage/reclaim", None).unwrap();
+        assert_eq!(linux_http.status, 200);
+        assert_eq!(linux_http.json()["native"], true);
+
+        let linux_cli = crate::storage_cli::reclaim_at(&sock, "host").unwrap();
+        assert!(linux_cli.contains("Native Linux uses the host filesystem directly"), "{linux_cli}");
+
+        let mac_cli = crate::storage_cli::reclaim_at(&sock, "macOS").unwrap();
+        assert!(mac_cli.contains("Reclaimed 12.1 GB in 0.8 s"), "{mac_cli}");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
