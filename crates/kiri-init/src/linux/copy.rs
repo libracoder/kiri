@@ -240,16 +240,26 @@ fn clean_mount_target(target: &str) -> String {
 fn parse_mount_access(list: StrList<'_>) -> io::Result<Vec<MountAccess>> {
     let mut out = Vec::with_capacity(list.len());
     for m in list.iter() {
+        let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount {m:?}"));
         let f: Vec<&str> = m.split('\t').collect();
-        if f.len() != 3 && f.len() != 7 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount {m:?}")));
+        if !matches!(f.len(), 3 | 4 | 7 | 8) {
+            return Err(bad());
         }
-        let (given_target, words) = (f[1], f[2]);
+        let (src, given_target, words) = (f[0], f[1], f[2]);
         if !given_target.starts_with('/') || given_target.split('/').any(|c| c == "..") {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount target {given_target}")));
         }
         let flags: Vec<&str> = words.split(',').filter(|w| !w.is_empty()).collect();
         let tmpfs = flags.contains(&"tmpfs");
+        if matches!(f.len(), 4 | 8) {
+            let Some(sub) = f[f.len() - 1].strip_prefix("subpath=") else {
+                return Err(bad());
+            };
+            container::validate_subpath(sub)?;
+            if tmpfs || !src.starts_with("/var/lib/kiri/volumes/") || src.split('/').any(|c| c == "..") {
+                return Err(bad());
+            }
+        }
         let ro = if tmpfs { container::tmpfs_flags(&flags) & libc::MS_RDONLY != 0 } else { flags.contains(&"ro") };
         out.push(MountAccess { target: PathBuf::from(clean_mount_target(given_target)), ro, tmpfs });
     }
@@ -1999,6 +2009,7 @@ mod tests {
             &["sha256:a"],
             &[
                 "/v/sub\t/app/sub/\tro",
+                "/var/lib/kiri/volumes/spt/_data\t/app/sub/cfg\tcreate,ro\tsubpath=sub/cfg",
                 "/v/app\t/app\tcreate,copyup",
                 "tmpfs\t/tmp\ttmpfs,noexec,ro",
                 "tmpfs\t/run\ttmpfs,ro,rw",
@@ -2013,12 +2024,20 @@ mod tests {
                 MountAccess { target: PathBuf::from("/tmp"), ro: true, tmpfs: true },
                 MountAccess { target: PathBuf::from("/run"), ro: false, tmpfs: true },
                 MountAccess { target: PathBuf::from("/app/sub"), ro: true, tmpfs: false },
+                MountAccess { target: PathBuf::from("/app/sub/cfg"), ro: true, tmpfs: false },
             ]
         );
-        let mut bad = Vec::new();
-        kiri_proto::encode_copy(&mut bad, copy_op::IN, "c1", "/", 0, &[], &["/src\t../escape\tro"]);
-        let Msg::Copy(bad_spec) = kiri_proto::decode(&bad).unwrap() else { panic!() };
-        assert!(parse_mount_access(bad_spec.mounts).is_err());
+        for bad_line in [
+            "/src\t../escape\tro",
+            "/host/dir\t/x\tro\tsubpath=sub",
+            "tmpfs\t/x\ttmpfs\tsubpath=sub",
+            "/var/lib/kiri/volumes/v/_data\t/x\tcreate\tsubpath=../escape",
+        ] {
+            let mut bad = Vec::new();
+            kiri_proto::encode_copy(&mut bad, copy_op::IN, "c1", "/", 0, &[], &[bad_line]);
+            let Msg::Copy(bad_spec) = kiri_proto::decode(&bad).unwrap() else { panic!() };
+            assert!(parse_mount_access(bad_spec.mounts).is_err(), "{bad_line:?}");
+        }
     }
 
     #[test]

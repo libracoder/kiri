@@ -1313,6 +1313,73 @@ t vol-ls "tvol" $D volume ls
 t vol-inspect "/var/lib/kiri/volumes/tvol/_data" $D volume inspect -f '{{.Mountpoint}}' tvol
 t vol-copyup "index.html" $D run --rm -v thtml:/usr/share/nginx/html nginx:alpine ls /usr/share/nginx/html
 t vol-nocopy-empty "0" $D run --rm --mount type=volume,source=tempty,target=/usr/share/nginx/html,volume-nocopy nginx:alpine sh -c 'ls /usr/share/nginx/html | wc -l'
+# `volume-subpath` (`VolumeOptions.Subpath`) mounts only the requested directory
+# or file inside a volume without copying image files into the volume root,
+# prevents nested filesystem loops, confines symlinks inside the volume root,
+# and fails when the subpath does not exist (#1123).
+$D rm -f vsub-cp >/dev/null 2>&1 || true
+$D volume rm vsub-spt >/dev/null 2>&1 || true
+$D volume create vsub-spt >/dev/null
+$D run --rm -v vsub-spt:/d alpine sh -c '
+  mkdir -p /d/sub /d/etc &&
+  echo SUB > /d/sub/f &&
+  echo "key=val" > /d/sub/sub.conf &&
+  echo ROOT > /d/rootfile &&
+  echo VOL_PASSWD > /d/etc/passwd &&
+  ln -s /etc/passwd /d/escape_abs &&
+  ln -s ../../../../etc /d/escape_rel &&
+  ln -s /etc/os-release /d/escape_vm
+' >/dev/null
+t volume-subpath-dir "ls=[f,sub.conf] cat=SUB cp-out=SUB cp-in=CPVAL root-untouched=1" bash -c "
+  items=\$($D run --rm --mount type=volume,src=vsub-spt,dst=/x,volume-subpath=sub alpine sh -c 'ls /x | sort | paste -sd, -')
+  val=\$($D run --rm --mount type=volume,src=vsub-spt,dst=/x,volume-subpath=sub alpine cat /x/f)
+  $D create --name vsub-cp --mount type=volume,src=vsub-spt,dst=/etc/apk,volume-subpath=sub alpine true >/dev/null
+  cpo=\$($D cp vsub-cp:/etc/apk/f - | tar -xO)
+  tmp=\$(mktemp -d); echo CPVAL > \"\$tmp/cp.txt\"
+  $D cp \"\$tmp/cp.txt\" vsub-cp:/etc/apk/cp.txt
+  rm -rf \"\$tmp\"; $D rm -f vsub-cp >/dev/null
+  cpi=\$($D run --rm -v vsub-spt:/d alpine cat /d/sub/cp.txt)
+  untouched=\$($D run --rm -v vsub-spt:/d alpine sh -c '[ ! -e /d/repositories ] && [ ! -e /d/cp.txt ] && rm -f /d/sub/cp.txt && echo 1 || echo 0')
+  echo \"ls=[\$items] cat=\$val cp-out=\$cpo cp-in=\$cpi root-untouched=\$untouched\"
+"
+t volume-subpath-file "before=key=val after=key=updated" bash -c "
+  b=\$($D run --rm --mount type=volume,src=vsub-spt,dst=/etc/sub.conf,volume-subpath=sub/sub.conf alpine sh -c 'cat /etc/sub.conf; echo key=updated > /etc/sub.conf')
+  a=\$($D run --rm -v vsub-spt:/d alpine cat /d/sub/sub.conf)
+  echo \"before=\$b after=\$a\"
+"
+t volume-subpath-nested-no-loop "rc=0 err=[] sub=SUB" bash -c "
+  err=\$(mktemp)
+  $D run --rm -v vsub-spt:/d --mount type=volume,src=vsub-spt,dst=/d/mounted_sub,volume-subpath=sub alpine find /d >/dev/null 2>\"\$err\"
+  rc=\$?
+  emsg=\$(cat \"\$err\"); rm -f \"\$err\"
+  sub=\$($D run --rm -v vsub-spt:/d --mount type=volume,src=vsub-spt,dst=/d/mounted_sub,volume-subpath=sub alpine cat /d/mounted_sub/f)
+  echo \"rc=\$rc err=[\$emsg] sub=\$sub\"
+"
+t volume-subpath-symlink-confined "abs=VOL_PASSWD rel=VOL_PASSWD vm=blocked" bash -c "
+  a=\$($D run --rm --mount type=volume,src=vsub-spt,dst=/p,volume-subpath=escape_abs alpine cat /p)
+  r=\$($D run --rm --mount type=volume,src=vsub-spt,dst=/e,volume-subpath=escape_rel alpine cat /e/passwd)
+  if $D run --rm --mount type=volume,src=vsub-spt,dst=/leak,volume-subpath=escape_vm alpine cat /leak >/dev/null 2>&1; then
+    v=leaked
+  else
+    v=blocked
+  fi
+  echo \"abs=\$a rel=\$r vm=\$v\"
+"
+t volume-subpath-missing-fails "missing=failed created=0 traversal=failed" bash -c "
+  if $D run --rm --mount type=volume,src=vsub-spt,dst=/x,volume-subpath=does-not-exist alpine ls /x >/dev/null 2>&1; then
+    m=ok
+  else
+    m=failed
+  fi
+  c=\$($D run --rm -v vsub-spt:/d alpine sh -c '[ -e /d/does-not-exist ] && echo 1 || echo 0')
+  if $D run --rm --mount type=volume,src=vsub-spt,dst=/x,volume-subpath=../escape alpine ls /x >/dev/null 2>&1; then
+    trv=ok
+  else
+    trv=failed
+  fi
+  echo \"missing=\$m created=\$c traversal=\$trv\"
+"
+$D volume rm vsub-spt >/dev/null 2>&1 || true
 # A new volume takes the image directory's owner, mode and files, as Docker
 # does; redis runs as user redis and must be able to write /data.
 t vol-copyup-owner "same:redis:redis 755" bash -c "i=\$($D run --rm redis:7-alpine stat -c '%U:%G %a' /data); v=\$($D run --rm -v towner:/data redis:7-alpine stat -c '%U:%G %a' /data); [ \"\$i\" = \"\$v\" ] && echo same:\$v || echo image \$i volume \$v"

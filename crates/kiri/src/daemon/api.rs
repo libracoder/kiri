@@ -2228,6 +2228,9 @@ fn revalidate_mounts_for(
         wire_text("mount target", dst)?;
         let src = m["Source"].as_str().unwrap_or("");
         wire_text("mount source", src)?;
+        if let Some(sub) = m["Subpath"].as_str().filter(|s| !s.is_empty()) {
+            validate_volume_subpath(sub)?;
+        }
     }
 
     let paired = info.len() == guest.len();
@@ -2238,10 +2241,26 @@ fn revalidate_mounts_for(
             return Err(Error::BadRequest(format!("invalid mount line {line:?}: contains control character")));
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 3 && f.len() != 7 {
+        if !matches!(f.len(), 3 | 4 | 7 | 8) {
             return Err(Error::BadRequest(format!("invalid mount line {line:?}: unexpected field count")));
         }
         let (old_src, dst, words) = (f[0], f[1], f[2]);
+        let has_driver_fields = matches!(f.len(), 7 | 8);
+        let line_subpath = match f.len() {
+            4 => Some(f[3]),
+            8 => Some(f[7]),
+            _ => None,
+        };
+        let line_subpath = match line_subpath {
+            Some(raw) => {
+                let Some(sub) = raw.strip_prefix("subpath=") else {
+                    return Err(Error::BadRequest(format!("invalid mount line {line:?}: bad subpath field")));
+                };
+                validate_volume_subpath(sub)?;
+                Some(sub)
+            }
+            None => None,
+        };
         if !dst.starts_with('/') || dst.split('/').any(|c| c == "..") {
             return Err(Error::BadRequest(format!("invalid mount target {dst:?}")));
         }
@@ -2316,6 +2335,12 @@ fn revalidate_mounts_for(
                     if !old_src.starts_with("/var/lib/kiri/volumes/") || old_src.split('/').any(|c| c == "..") {
                         return Err(Error::BadRequest(format!("invalid volume mount source {old_src:?}")));
                     }
+                    let info_subpath = m["Subpath"].as_str().filter(|s| !s.is_empty());
+                    if info_subpath != line_subpath {
+                        return Err(Error::BadRequest(format!(
+                            "volume subpath mismatch between mount_info ({info_subpath:?}) and guest mount ({line_subpath:?})"
+                        )));
+                    }
                     let vol_name = m["Name"].as_str().unwrap_or("");
                     let vol_record = (!vol_name.is_empty()).then(|| engine.volume_get(vol_name)).flatten();
                     if let Some(v) = &vol_record {
@@ -2331,13 +2356,13 @@ fn revalidate_mounts_for(
                                 mac_source(&trans)?;
                             }
                         }
-                        if v.options.is_empty() && f.len() != 3 {
+                        if v.options.is_empty() && has_driver_fields {
                             return Err(Error::BadRequest(format!(
                                 "plain volume {vol_name:?} cannot carry driver mount fields"
                             )));
                         }
                     }
-                    if f.len() == 7 {
+                    if has_driver_fields {
                         let (kind, dev, flags_hex, data) = (f[3], f[4], f[5], f[6]);
                         let flags = u64::from_str_radix(flags_hex, 16)
                             .map_err(|_| Error::BadRequest(format!("invalid volume mount flags {flags_hex:?}")))?;
@@ -2354,7 +2379,8 @@ fn revalidate_mounts_for(
                                 let raw_dev = v.options.get("device").map_or("", String::as_str);
                                 let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref())?;
                                 let fresh_dev = mac_source(&trans)?.map_or(trans, |r| format!("{mac_root}{r}"));
-                                out.push(format!("{old_src}\t{dst}\t{words}\t{kind}\t{fresh_dev}\t{flags_hex}\t{data}"));
+                                let sub_tail = line_subpath.map_or_else(String::new, |s| format!("\tsubpath={s}"));
+                                out.push(format!("{old_src}\t{dst}\t{words}\t{kind}\t{fresh_dev}\t{flags_hex}\t{data}{sub_tail}"));
                                 continue;
                             }
                         } else {
@@ -2377,7 +2403,7 @@ fn revalidate_mounts_for(
         }
 
         // Unpaired (`info.len() != guest.len()`).
-        if f.len() == 7 {
+        if has_driver_fields {
             if !old_src.starts_with("/var/lib/kiri/volumes/") || old_src.split('/').any(|c| c == "..") {
                 return Err(Error::BadRequest(format!("invalid volume mount source {old_src:?}")));
             }
@@ -2390,6 +2416,13 @@ fn revalidate_mounts_for(
                 ));
             }
             check_volume_fields(kind, dev, flags, data, false, mac_root)?;
+            out.push(line.clone());
+            continue;
+        }
+        if f.len() == 4 {
+            if is_tmpfs_line || !old_src.starts_with("/var/lib/kiri/volumes/") || old_src.split('/').any(|c| c == "..") {
+                return Err(Error::BadRequest(format!("invalid volume subpath mount source {old_src:?}")));
+            }
             out.push(line.clone());
             continue;
         }
@@ -2782,6 +2815,37 @@ fn prepare_bind_source_at(
     Ok(())
 }
 
+/// Validates `VolumeOptions.Subpath` against Go's `filepath.IsLocal` rules
+/// plus separator and wire control-character guards:
+/// - must be relative (no leading `/`)
+/// - no Windows backslashes or NUL/tab/CR/LF control characters
+/// - no `..` path traversal segment that escapes above the volume root
+fn validate_volume_subpath(subpath: &str) -> Result<(), Error> {
+    let bad = || {
+        Error::BadRequest(format!(
+            "invalid subpath {subpath:?}: subpath must be relative and within the volume"
+        ))
+    };
+    if subpath.is_empty()
+        || subpath.starts_with('/')
+        || subpath.bytes().any(|b| matches!(b, b'\\' | b'\0' | b'\t' | b'\n' | b'\r'))
+    {
+        return Err(bad());
+    }
+    let mut depth = 0usize;
+    for seg in subpath.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Err(bad()),
+            },
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
 /// `-v`, `--mount`, `--tmpfs`, `--volumes-from`, `-v /path` and the image's
 /// VOLUME lines.
 #[cfg(test)]
@@ -2792,6 +2856,26 @@ fn mounts(body: &Value, engine: &Engine, image: &kiri_image::Image) -> Result<Mo
 fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: &super::caller::Caller) -> Result<Mounts, Error> {
     let wsl_distro = caller.wsl_distro();
     let host = &body["HostConfig"];
+    let mounts = host["Mounts"].as_array().into_iter().flatten();
+    // Validate `VolumeOptions.Subpath` across all mounts before creating or
+    // ensuring any volumes or bind directories.
+    for m in mounts.clone() {
+        let kind = m["Type"].as_str().unwrap_or("bind");
+        let subpath = m["VolumeOptions"]["Subpath"].as_str().unwrap_or_default();
+        if !subpath.is_empty() {
+            if kind != "volume" {
+                return Err(Error::BadRequest(
+                    "invalid mount config: VolumeOptions.Subpath is only valid for volume mounts".into(),
+                ));
+            }
+            if m["Source"].as_str().unwrap_or_default().is_empty() {
+                return Err(Error::BadRequest(
+                    "invalid mount config for type \"volume\": must not set Subpath when using anonymous volumes".into(),
+                ));
+            }
+            validate_volume_subpath(subpath)?;
+        }
+    }
     let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() };
     let check_target = |t: &str| -> Result<(), Error> {
         if !t.starts_with('/') {
@@ -2802,7 +2886,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     };
     // One entry: kind is "bind" | "volume" | "tmpfs"; for binds `create_missing`
     // says whether a missing source directory is made (-v) or an error (--mount).
-    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, create_missing: bool, out: &mut Mounts| -> Result<(), Error> {
+    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, subpath: &str, create_missing: bool, out: &mut Mounts| -> Result<(), Error> {
         check_target(dst)?;
         // A source and a target are joined with tabs for the guest; so are
         // tmpfs options. Reject a separator or NUL inside any of them.
@@ -2864,6 +2948,14 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
+                if !subpath.is_empty() {
+                    if anonymous {
+                        return Err(Error::BadRequest(
+                            "invalid mount config for type \"volume\": must not set Subpath when using anonymous volumes".into(),
+                        ));
+                    }
+                    validate_volume_subpath(subpath)?;
+                }
                 let v = engine.volume_ensure(&name, json!({}), anonymous)?;
                 // `type`, `device` and `o` reach the guest in the same
                 // tab-separated line, so neither may carry a separator.
@@ -2884,7 +2976,9 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                     None
                 };
                 let path = super::volumes::guest_path(&name);
-                let copy = if extra.contains("nocopy") { "create" } else { "create,copyup" };
+                // When mounting a subpath, never auto-copy the container target's
+                // image contents into the volume root.
+                let copy = if extra.contains("nocopy") || !subpath.is_empty() { "create" } else { "create,copyup" };
                 // A volume with driver options (`type=nfs`, `o=bind` …) is
                 // mounted at its path by the guest at start, then bound in.
                 let vol = super::volumes::guest_mount_fields(
@@ -2892,11 +2986,16 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                     |_| bind_guest_dev.clone().unwrap_or_default(),
                     resolve_server,
                 );
-                out.guest.push(format!("{path}\t{dst}\t{}{vol}", flag(copy)));
-                out.info.push(json!({"Type": "volume", "Name": name, "Source": path, "Destination": dst, "Driver": "local", "Mode": "z", "RW": !ro, "Propagation": ""}));
+                let sub_field = if subpath.is_empty() { String::new() } else { format!("\tsubpath={subpath}") };
+                out.guest.push(format!("{path}\t{dst}\t{}{vol}{sub_field}", flag(copy)));
+                let mut info = json!({"Type": "volume", "Name": name, "Source": path, "Destination": dst, "Driver": "local", "Mode": "z", "RW": !ro, "Propagation": ""});
+                if !subpath.is_empty() {
+                    info["Subpath"] = json!(subpath);
+                }
+                out.info.push(info);
                 if anonymous {
                     out.anon.push(name);
-                } else {
+                } else if !out.volumes.iter().any(|x| x == &name) {
                     out.volumes.push(name);
                 }
             }
@@ -2919,9 +3018,9 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         let ro = opts.split(',').any(|o| o == "ro");
         let kind = if src.starts_with('/') { "bind" } else { "volume" };
         let extra = if opts.split(',').any(|o| o == "nocopy") { "nocopy" } else { "" };
-        add(kind, src, dst, ro, extra, true, &mut out)?;
+        add(kind, src, dst, ro, extra, "", true, &mut out)?;
     }
-    for m in host["Mounts"].as_array().into_iter().flatten() {
+    for m in mounts {
         let kind = m["Type"].as_str().unwrap_or("bind");
         let src = m["Source"].as_str().unwrap_or("");
         let src = match (wsl, wsl_distro) {
@@ -2932,6 +3031,11 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         let src = src.as_str();
         let dst = m["Target"].as_str().unwrap_or("");
         let ro = m["ReadOnly"].as_bool().unwrap_or(false);
+        let subpath = if kind == "volume" {
+            m["VolumeOptions"]["Subpath"].as_str().unwrap_or("")
+        } else {
+            ""
+        };
         let extra = match kind {
             "volume" if m["VolumeOptions"]["NoCopy"].as_bool() == Some(true) => "nocopy".to_owned(),
             "tmpfs" => {
@@ -2965,13 +3069,13 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
             validate_volume_options(&options, wsl, wsl_distro)?;
             engine.volume_ensure_with_distro(src, m["VolumeOptions"]["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
         }
-        add(kind, src, dst, ro, &extra, false, &mut out)?;
+        add(kind, src, dst, ro, &extra, subpath, false, &mut out)?;
     }
     if let Some(map) = host["Tmpfs"].as_object() {
         for (dst, opts) in map {
             // `--tmpfs /x:noexec,size=64m`: flags and options alike.
             let opts = opts.as_str().unwrap_or("").split(',').filter(|o| !o.is_empty() && *o != "tmpfs").collect::<Vec<_>>().join(",");
-            add("tmpfs", "", dst, false, &opts, false, &mut out)?;
+            add("tmpfs", "", dst, false, &opts, "", false, &mut out)?;
         }
     }
     // `--volumes-from other[:ro]`: every volume and bind of the other
@@ -3011,7 +3115,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     for dst in anonymous {
         let taken = out.info.iter().any(|i| i["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.trim_end_matches('/')));
         if !taken {
-            add("volume", "", &dst, false, "", false, &mut out)?;
+            add("volume", "", &dst, false, "", "", false, &mut out)?;
         }
     }
     Ok(out)
@@ -3070,7 +3174,11 @@ fn inspect_mounts(spec: &Spec, is_anon_volume: impl Fn(&str) -> bool) -> Value {
                 }
             }
             (Some("volume"), Some(name)) if !name.is_empty() => {
-                binds.push(format!("{name}:{dst}{ro}"));
+                if let Some(subpath) = m["Subpath"].as_str().filter(|s| !s.is_empty()) {
+                    mounts.push(json!({"Type": "volume", "Source": name, "Target": dst, "ReadOnly": !rw, "VolumeOptions": {"Subpath": subpath}}));
+                } else {
+                    binds.push(format!("{name}:{dst}{ro}"));
+                }
             }
             (Some("tmpfs"), _) => {
                 if rw {
@@ -5880,6 +5988,116 @@ mod tests {
         assert_eq!(ro[1].0, "/host/dir\t/data\tro", "not twice");
         assert_eq!(ro[2].0, "/var/lib/kiri/volumes/x\t/nfs\tcreate,ro\tnfs\t:/export\t0\taddr=1", "the volume's own fields stay");
         assert!(ro.iter().all(|(_, i)| i["RW"] == false));
+    }
+
+    #[test]
+    fn volume_subpath_validates_encodes_and_prevents_orphan_volumes() {
+        let (root, engine) = engine_in("volume-subpath", false);
+        let image = test_image("volume-subpath:1");
+
+        // Reject invalid subpaths before creating or ensuring any volumes.
+        for bad in [
+            "/abs",
+            "../escape",
+            "a/../../escape",
+            "..",
+            "sub\\escape",
+            "sub\0x",
+            "sub\tx",
+            "sub\nx",
+            "sub\rx",
+        ] {
+            let body = json!({"HostConfig": {"Mounts": [
+                {"Type": "volume", "Source": "ordinary", "Target": "/ordinary"},
+                {"Type": "volume", "Source": "selected", "Target": "/data", "VolumeOptions": {"Subpath": bad}},
+            ]}});
+            assert!(
+                matches!(mounts(&body, &engine, &image), Err(Error::BadRequest(m)) if m.contains("invalid subpath")),
+                "{bad:?}"
+            );
+            assert!(engine.volume_get("ordinary").is_none(), "{bad:?}");
+            assert!(engine.volume_get("selected").is_none(), "{bad:?}");
+        }
+
+        // Anonymous volume with Subpath and non-volume mount with Subpath are rejected upfront.
+        let anon_bad = json!({"HostConfig": {"Mounts": [
+            {"Type": "volume", "Source": "ordinary", "Target": "/ordinary"},
+            {"Type": "volume", "Source": "", "Target": "/anon", "VolumeOptions": {"Subpath": "sub"}},
+        ]}});
+        assert!(matches!(mounts(&anon_bad, &engine, &image), Err(Error::BadRequest(m)) if m.contains("anonymous")));
+        assert!(engine.volume_get("ordinary").is_none());
+
+        let bind_bad = json!({"HostConfig": {"Mounts": [
+            {"Type": "volume", "Source": "ordinary", "Target": "/ordinary"},
+            {"Type": "bind", "Source": "/tmp", "Target": "/mnt", "VolumeOptions": {"Subpath": "sub"}},
+        ]}});
+        assert!(matches!(mounts(&bind_bad, &engine, &image), Err(Error::BadRequest(m)) if m.contains("VolumeOptions.Subpath")));
+        assert!(engine.volume_get("ordinary").is_none());
+
+        // Valid subpaths (including nested, commas/equals, leading dots in filenames, and non-escaping `a/../b`).
+        let ok_body = json!({"HostConfig": {"Mounts": [
+            {"Type": "volume", "Source": "spt", "Target": "/d"},
+            {"Type": "volume", "Source": "spt", "Target": "/d/mounted_sub", "VolumeOptions": {"Subpath": "sub"}},
+            {"Type": "volume", "Source": "cfgvol", "Target": "/etc/sub.conf", "ReadOnly": true, "VolumeOptions": {"Subpath": "dir,a=b/..sub.conf"}},
+        ]}});
+        let m = mounts(&ok_body, &engine, &image).unwrap();
+        assert_eq!(m.volumes, ["spt", "cfgvol"]);
+        assert_eq!(
+            m.guest,
+            [
+                "/var/lib/kiri/volumes/spt/_data\t/d\tcreate,copyup",
+                "/var/lib/kiri/volumes/spt/_data\t/d/mounted_sub\tcreate\tsubpath=sub",
+                "/var/lib/kiri/volumes/cfgvol/_data\t/etc/sub.conf\tcreate,ro\tsubpath=dir,a=b/..sub.conf",
+            ]
+        );
+        assert!(m.info[0].get("Subpath").is_none());
+        assert_eq!(m.info[1]["Subpath"], "sub");
+        assert_eq!(m.info[2]["Subpath"], "dir,a=b/..sub.conf");
+        assert_eq!(m.info[2]["RW"], false);
+
+        // Revalidation accepts paired and unpaired volume subpath lines and rejects mismatches or forged bind lines.
+        let reval = revalidate_mounts_for(&engine, &m.guest, &m.info, |_| None, true).unwrap();
+        assert_eq!(reval, m.guest);
+        assert_eq!(revalidate_mounts_for(&engine, &m.guest, &[], |_| None, true).unwrap(), m.guest);
+
+        let mut bad_info = m.info.clone();
+        bad_info[1]["Subpath"] = json!("other");
+        assert!(revalidate_mounts_for(&engine, &m.guest, &bad_info, |_| None, true).is_err());
+        assert!(revalidate_mounts_for(
+            &engine,
+            &["/Users/alice/app\t/app\tro\tsubpath=sub".to_owned()],
+            &[json!({"Type": "bind", "Source": "/Users/alice/app", "Destination": "/app", "RW": false})],
+            |_| None,
+            false,
+        ).is_err());
+
+        // `--volumes-from` preserves `\tsubpath=…` across rw and `:ro` inheritance.
+        let vf_ro = volumes_from_mounts(&m.guest, &m.info, true);
+        assert_eq!(vf_ro[1].0, "/var/lib/kiri/volumes/spt/_data\t/d/mounted_sub\tcreate,ro\tsubpath=sub");
+        assert_eq!(vf_ro[1].1["Subpath"], "sub");
+        assert_eq!(vf_ro[1].1["RW"], false);
+
+        // Legacy `inspect_mounts` fallback reconstructs `VolumeOptions.Subpath` instead of dropping it into `Binds`.
+        let legacy_spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": "volume-subpath:1", "image_id": &image.config_digest, "entrypoint": [], "cmd": ["true"], "env": [], "cwd": "/", "user": "",
+            "hostname": "vs", "tty": false, "open_stdin": false, "privileged": false, "auto_remove": false,
+            "labels": null, "mounts": m.guest, "mount_info": m.info, "volumes": m.volumes, "ports": [],
+            "network_mode": "bridge", "aliases": [], "extra_hosts": [], "links": [],
+            "restart": {"name": "no", "max_retries": 0},
+        }))
+        .unwrap();
+        let reconstructed = inspect_mounts(&legacy_spec, |_| false);
+        assert_eq!(reconstructed["Binds"], json!(["spt:/d"]));
+        assert_eq!(
+            reconstructed["Mounts"],
+            json!([
+                {"Type": "volume", "Source": "spt", "Target": "/d/mounted_sub", "ReadOnly": false, "VolumeOptions": {"Subpath": "sub"}},
+                {"Type": "volume", "Source": "cfgvol", "Target": "/etc/sub.conf", "ReadOnly": true, "VolumeOptions": {"Subpath": "dir,a=b/..sub.conf"}},
+            ])
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Through `mounts`: an unknown container is Docker's error; a known one

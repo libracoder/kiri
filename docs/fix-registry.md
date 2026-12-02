@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1124 Mount only the requested subpath for volume-subpath mounts (unreleased)
+- Fixes: #1123 (`VolumeOptions.Subpath` / `volume-subpath` was ignored and mounted the entire volume root, causing containers and Compose `volume: subpath:` services to expose the whole volume and hit directory loops when mounting a volume alongside its subfolder)
+- Caused: none known
+- Caused by: -
+- Check: `volume-subpath-dir`, `volume-subpath-file`, `volume-subpath-nested-no-loop`, `volume-subpath-symlink-confined`, `volume-subpath-missing-fails`, `crates/kiri/src/daemon/api.rs::volume_subpath_validates_encodes_and_prevents_orphan_volumes`, `crates/kiri-init/src/linux/container.rs::volume_subpath_confines_symlinks_detects_files_and_rejects_missing`
+
 ### #1122 Refuse container starts and execs whose user or command cannot be found (unreleased)
 - Fixes: #1121 (`docker run` with an unknown user or a missing bare command on `$PATH` and `docker exec -u` with an unknown user or group started a process that wrote the reason to its stderr and exited 127 instead of refusing the request with Docker's API error)
 - Caused: none known

@@ -2173,6 +2173,9 @@ pub(super) struct Mount {
     /// stage's tree) to bind, resolved inside that tree by the child itself
     /// right before it mounts it, never followed from the agent's root.
     within: Option<PathBuf>,
+    /// Volume subpath (`VolumeOptions.Subpath`), resolved strictly inside the
+    /// mounted volume root via `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`.
+    subpath: Option<String>,
     /// Relative to the container root (the child mounts before pivot_root).
     target: CString,
     ro: bool,
@@ -2311,11 +2314,77 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
     Ok(())
 }
 
+/// Validates a volume `Subpath` in the guest (defense in depth matching the
+/// daemon's `filepath.IsLocal` validation).
+pub(super) fn validate_subpath(subpath: &str) -> io::Result<()> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid subpath {subpath:?}: subpath must be relative and within the volume"),
+        )
+    };
+    if subpath.is_empty()
+        || subpath.starts_with('/')
+        || subpath.bytes().any(|b| matches!(b, b'\\' | b'\0' | b'\t' | b'\n' | b'\r'))
+    {
+        return Err(bad());
+    }
+    let mut depth = 0usize;
+    for seg in subpath.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Err(bad()),
+            },
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `subpath` strictly confined within `vol_root` (the mounted volume's
+/// `_data` directory) using `fsview::open_in` (`openat2` with
+/// `RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS`), returning `(O_PATH fd, is_dir)`.
+///
+/// - Never creates missing files or directories: `ENOENT` fails the mount.
+/// - Every symlink inside the volume (absolute like `/etc/passwd` or relative
+///   like `../../../etc`) resolves with `vol_root` as `/`, never escaping it.
+pub(super) fn resolve_volume_subpath(vol_root: &Path, subpath: &str) -> io::Result<(OwnedFd, bool)> {
+    validate_subpath(subpath)?;
+    let root = inroot::open_root(vol_root)
+        .map_err(|e| io::Error::new(e.kind(), format!("volume root {}: {e}", vol_root.display())))?;
+    let fd = match super::fsview::open_in(root.as_raw_fd(), subpath, libc::O_PATH) {
+        Ok(fd) => fd,
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::WouldBlock) => {
+            inroot::lookup_walk(root.as_fd(), Path::new(subpath)).map_err(|w| {
+                if w.kind() == io::ErrorKind::NotFound {
+                    io::Error::new(io::ErrorKind::NotFound, format!("subpath {subpath:?} does not exist in volume"))
+                } else {
+                    w
+                }
+            })?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("subpath {subpath:?} does not exist in volume"),
+            ));
+        }
+        Err(e) => return Err(io::Error::new(e.kind(), format!("subpath {subpath:?}: {e}"))),
+    };
+    // SAFETY: `fstat` into a zeroed `stat` struct on a valid owned `O_PATH` fd.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    sys::check(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } as _, "stat subpath")?;
+    Ok((fd, (st.st_mode & libc::S_IFMT) == libc::S_IFDIR))
+}
+
 /// `source\ttarget\tflags` entries. Flags: `ro`, `create` (make the source
 /// directory), `copyup`, `tmpfs` (source ignored) and tmpfs options and
 /// flags (`noexec`, `exec`, `nosuid`, …; later ones win). A volume with
 /// driver options adds `\ttype\tdevice\tflags(hex)\tdata`, and is mounted
-/// at its source first.
+/// at its source first; a volume with `VolumeOptions.Subpath` appends
+/// `\tsubpath=<relpath>`.
 pub(super) fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
     parse_mount_lines(list.iter())
 }
@@ -2343,16 +2412,34 @@ fn parse_mount_lines_opts<'a>(
             if m.contains(['\n', '\r', '\0']) {
                 return Err(bad());
             }
-            // Three fields: source, target, flags. Seven: the same, then a
-            // volume's driver options (`type`, `device`, flags, data). Any other
-            // count is a separator inside a field: a target alone comes from an
-            // image's VOLUME line, and is refused here as well as at the host.
+            // Three fields: source, target, flags (four with `\tsubpath=…`).
+            // Seven: the same, then a volume's driver options (`type`, `device`,
+            // flags, data; eight with `\tsubpath=…`). Any other shape is refused.
             let f: Vec<&str> = m.split('\t').collect();
-            if f.len() != 3 && f.len() != 7 {
+            if !matches!(f.len(), 3 | 4 | 7 | 8) {
                 return Err(bad());
             }
             let (src, given_target, words) = (f[0], f[1], f[2]);
+            let has_driver_fields = matches!(f.len(), 7 | 8);
             let flags: Vec<&str> = words.split(',').filter(|f| !f.is_empty()).collect();
+            let subpath = match f.len() {
+                4 => Some(f[3]),
+                8 => Some(f[7]),
+                _ => None,
+            };
+            let subpath = match subpath {
+                Some(raw) => {
+                    let Some(sub) = raw.strip_prefix("subpath=") else {
+                        return Err(bad());
+                    };
+                    validate_subpath(sub)?;
+                    if flags.contains(&"tmpfs") || !src.starts_with("/var/lib/kiri/volumes/") || src.split('/').any(|c| c == "..") {
+                        return Err(bad());
+                    }
+                    Some(sub.to_owned())
+                }
+                None => None,
+            };
             if !given_target.starts_with('/') || given_target.split('/').any(|c| c == "..") {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount target {given_target}")));
             }
@@ -2364,7 +2451,7 @@ fn parse_mount_lines_opts<'a>(
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, target, ro, dir: true, copy_up: false, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -2388,7 +2475,7 @@ fn parse_mount_lines_opts<'a>(
                 fs::create_dir_all(src)?;
             }
             let mut loop_mount = None;
-            if f.len() == 7 && !f[3].is_empty() {
+            if has_driver_fields && !f[3].is_empty() {
                 if let Some(dm) = super::volmount::prepare_or_ensure(src, f[3], f[4], f[5], f[6], defer_net)? {
                     if fs::symlink_metadata(src).is_err() {
                         fs::create_dir_all(src)?;
@@ -2428,13 +2515,15 @@ fn parse_mount_lines_opts<'a>(
                     return Err(e);
                 }
             };
+            let copy_up = subpath.is_none() && flags.contains(&"copyup");
             out.push(Mount {
                 source: Some(source),
                 within,
+                subpath,
                 target,
                 ro,
                 dir,
-                copy_up: flags.contains(&"copyup"),
+                copy_up,
                 tmpfs_opts: None,
                 tmpfs_flags: 0,
                 loop_mount,
@@ -2824,7 +2913,7 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
     }
     let src = m.source.as_ref().expect("bind mounts have a source");
     let src_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
-    if is_cgroup_self_bind(root, src_path, t) {
+    if m.subpath.is_none() && is_cgroup_self_bind(root, src_path, t) {
         if !privileged || m.ro {
             if let Ok(at) = inroot::open(root, Path::new("sys/fs/cgroup"), Last::Exists) {
                 let proc_path = at.proc_path();
@@ -2835,9 +2924,14 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
         }
         return Ok(());
     }
-    let at = inroot::open(root, t, if m.dir { Last::Dir } else { Last::File })?;
+    let resolved_subpath = match &m.subpath {
+        Some(sub) => Some(resolve_volume_subpath(src_path, sub)?),
+        None => None,
+    };
+    let is_dir = resolved_subpath.as_ref().map_or(m.dir, |(_, dir)| *dir);
+    let at = inroot::open(root, t, if is_dir { Last::Dir } else { Last::File })?;
     let target = at.proc_path();
-    if m.dir && m.copy_up {
+    if is_dir && m.copy_up && m.subpath.is_none() {
         // A new volume is filled from the image's directory, as Docker does,
         // never from a bind mounted over it earlier (`./:/app` then
         // `/app/node_modules` must get the image's node_modules, not the
@@ -2872,17 +2966,21 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
             }
         }
     }
-    // A stage path: looked up inside the stage now, in this child's own
-    // mount namespace (a descriptor from the agent's would name a mount
-    // this namespace does not have), and bound through that descriptor.
-    let staged = match &m.within {
-        Some(w) => Some(super::stepmounts::resolve_within(Path::new(std::ffi::OsStr::from_bytes(src.to_bytes())), w)?),
-        None => None,
+    // A stage path or volume subpath: looked up inside the stage/volume now,
+    // in this child's own mount namespace, and bound through `/proc/self/fd/N`.
+    let staged = match (resolved_subpath, &m.within) {
+        (Some((fd, _)), _) => Some(fd),
+        (None, Some(w)) => Some(super::stepmounts::resolve_within(src_path, w)?),
+        (None, None) => None,
     };
     let staged_path = staged.as_ref().map(|fd| CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))).transpose()?;
-    let src = staged_path.as_ref().unwrap_or(src);
-    sys::mount(src, &target, c"none", libc::MS_BIND | libc::MS_REC, None)?;
-    let cgroup_src = !privileged && is_cgroup_source(src_path);
+    let mount_src = staged_path.as_ref().unwrap_or(src);
+    sys::mount(mount_src, &target, c"none", libc::MS_BIND | libc::MS_REC, None)?;
+    let check_src = match &staged_path {
+        Some(p) => Path::new(std::ffi::OsStr::from_bytes(p.to_bytes())),
+        None => src_path,
+    };
+    let cgroup_src = !privileged && is_cgroup_source(check_src);
     if m.ro || cgroup_src {
         // The descriptor is the directory under the new mount; look again
         // to reach the mount itself.
@@ -5260,7 +5358,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -5520,6 +5618,82 @@ mod tests {
         assert!(mounts[0].ro);
         assert_eq!(mounts[0].target.to_bytes(), b"scratch");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_subpath_confines_symlinks_detects_files_and_rejects_missing() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("kiri-vol-subpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let vol = base.join("vol");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(vol.join("sub/nested")).unwrap();
+        std::fs::create_dir_all(vol.join("etc")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(vol.join("sub/f"), b"SUB").unwrap();
+        std::fs::write(vol.join("sub/config.yml"), b"port: 8080").unwrap();
+        std::fs::write(vol.join("etc/passwd"), b"VOL_PASSWD").unwrap();
+        std::fs::write(outside.join("secret"), b"HOST_SECRET").unwrap();
+
+        symlink("/etc/passwd", vol.join("escape_abs")).unwrap();
+        symlink("../../../../../etc", vol.join("escape_rel")).unwrap();
+        symlink(outside.join("secret"), vol.join("escape_outside")).unwrap();
+        symlink("../config.yml", vol.join("sub/nested/link.yml")).unwrap();
+
+        // Directory and single-file subpaths resolve with accurate `is_dir`.
+        let (dir_fd, is_dir) = super::resolve_volume_subpath(&vol, "sub").unwrap();
+        assert!(is_dir);
+        assert_eq!(std::fs::read(format!("/proc/self/fd/{}/f", dir_fd.as_raw_fd())).unwrap(), b"SUB");
+
+        let (file_fd, is_dir) = super::resolve_volume_subpath(&vol, "sub/config.yml").unwrap();
+        assert!(!is_dir);
+        assert_eq!(std::fs::read(format!("/proc/self/fd/{}", file_fd.as_raw_fd())).unwrap(), b"port: 8080");
+
+        let (link_fd, is_dir) = super::resolve_volume_subpath(&vol, "sub/nested/link.yml").unwrap();
+        assert!(!is_dir);
+        assert_eq!(std::fs::read(format!("/proc/self/fd/{}", link_fd.as_raw_fd())).unwrap(), b"port: 8080");
+
+        // Symlinks inside the volume stay confined to `vol` (`RESOLVE_IN_ROOT`).
+        let (abs_fd, is_dir) = super::resolve_volume_subpath(&vol, "escape_abs").unwrap();
+        assert!(!is_dir);
+        assert_eq!(std::fs::read(format!("/proc/self/fd/{}", abs_fd.as_raw_fd())).unwrap(), b"VOL_PASSWD");
+
+        let (rel_fd, is_dir) = super::resolve_volume_subpath(&vol, "escape_rel").unwrap();
+        assert!(is_dir);
+        assert_eq!(std::fs::read(format!("/proc/self/fd/{}/passwd", rel_fd.as_raw_fd())).unwrap(), b"VOL_PASSWD");
+
+        let err = super::resolve_volume_subpath(&vol, "escape_outside").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+
+        // Missing subpath fails with NotFound and never creates directories or files.
+        let missing = super::resolve_volume_subpath(&vol, "missing/sub").unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "{missing}");
+        assert!(!vol.join("missing").exists());
+
+        // Validation rules match the daemon's `filepath.IsLocal` guard.
+        for ok in ["sub", "sub,comma/file..txt", "..hidden", "a/../b"] {
+            super::validate_subpath(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in ["", "/abs", "../escape", "a/../../escape", "..", "sub\\dir", "sub\0x", "sub\tx", "sub\nx", "sub\rx"] {
+            assert_eq!(super::validate_subpath(bad).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+
+        // `parse_mounts` refuses non-volume or malformed 4/8-field subpath lines.
+        let net = Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &[], dns_names: &[], opts: &[] };
+        let parse = |mounts: &[&str]| {
+            let mut buf = Vec::new();
+            encode_run(&mut buf, "c1", &[], &["sh"], &[], "/", "", "c1", 0, net, mounts, &Limits::default(), 0, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!("not a run") };
+            super::parse_mounts(spec.mounts)
+        };
+        let host_bind_sub = format!("{}\t/x\tro\tsubpath=sub", vol.display());
+        assert!(parse(&[&host_bind_sub]).is_err());
+        assert!(parse(&["tmpfs\t/x\ttmpfs\tsubpath=sub"]).is_err());
+        assert!(parse(&["/var/lib/kiri/volumes/v/_data\t/x\tcreate\tsub"]).is_err());
+        assert!(parse(&["/var/lib/kiri/volumes/v/_data\t/x\tcreate\tsubpath=../escape"]).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Without the device filter a device node an image's layers bring

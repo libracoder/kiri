@@ -40,11 +40,23 @@ pub(super) fn open_in(root: RawFd, path: &str, flags: i32) -> io::Result<OwnedFd
     let rel = path.trim_start_matches('/');
     let c = CString::new(if rel.is_empty() { "." } else { rel }).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let how = OpenHow { flags: (flags | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
-    // SAFETY: openat2 with a valid dirfd, path and open_how of the stated size.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, root, c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
-    sys::check(fd, "open")?;
-    // SAFETY: openat2 returned a fresh descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    let mut last_err = None;
+    for _ in 0..8 {
+        // SAFETY: openat2 with a valid dirfd, path and open_how of the stated size.
+        let fd = unsafe { libc::syscall(libc::SYS_openat2, root, c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
+        if fd >= 0 {
+            // SAFETY: openat2 returned a fresh descriptor.
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EAGAIN) {
+            last_err = Some(err);
+            break;
+        }
+        last_err = Some(err);
+    }
+    let err = last_err.unwrap_or_else(io::Error::last_os_error);
+    Err(io::Error::new(err.kind(), format!("open: {err}")))
 }
 
 fn root_of(rootfs: &Path) -> io::Result<OwnedFd> {

@@ -474,3 +474,10 @@ crates/kiri-init/src/linux/container.rs::an_exec_status_pipe_says_why_it_was_ref
 crates/kiri-init/src/linux/container.rs::a_command_on_no_path_directory_is_not_found	#1121	container start did not refuse bare commands missing from $PATH or skip same-named directories on $PATH
 crates/kiri/src/daemon/engine.rs::an_exec_with_an_unknown_user_is_a_bad_request	#1121	exec_start mapped an unknown user or group error to HTTP 500 instead of HTTP 400 Bad Request
 crates/kiri/src/daemon/engine.rs::an_exec_user_is_looked_up_as_docker_looks	#1121	exec_create did not validate named users and groups against the container's /etc/passwd and /etc/group before exec_start upgraded the connection
+crates/kiri/src/daemon/api.rs::volume_subpath_validates_encodes_and_prevents_orphan_volumes	#1123	VolumeOptions.Subpath was ignored and mounted the whole volume instead of validating relative local subpaths without creating orphan volumes
+crates/kiri-init/src/linux/container.rs::volume_subpath_confines_symlinks_detects_files_and_rejects_missing	#1123	guest volume mounts ignored subpath instead of resolving directories, files, and symlinks strictly inside the volume root and refusing missing subpaths
+volume-subpath-dir	#1123	--mount type=volume,volume-subpath=<dir> mounted the entire volume root instead of only the requested directory
+volume-subpath-file	#1123	--mount type=volume,volume-subpath=<file> could not bind-mount a single file from inside a volume
+volume-subpath-nested-no-loop	#1123	mounting a volume at /d and its subpath below /d caused a filesystem loop in find
+volume-subpath-symlink-confined	#1123	symlinks inside a volume subpath must resolve strictly within the volume root without escaping to the VM or host
+volume-subpath-missing-fails	#1123	mounting a non-existent or escaping volume subpath must fail rather than creating directories or mounting the volume root
