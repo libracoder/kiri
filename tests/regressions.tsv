@@ -460,6 +460,9 @@ crates/kiri/src/fontconfig.rs::bypass_stamp_persists_while_unchanged_and_retires
 crates/kiri-init/src/linux/disk.rs::repairs_dirty_ext4_grows_sparse_super2_and_grows_online_when_root	#1118	an ext4 data disk with EXT4_ERROR_FS or sparse_super2 stayed stuck at 64 GiB when KIRI_DISK_GB or vm.json raised data.img, and VM shutdown skipped swapoff and umount on /var/lib/kiri
 crates/kiri/src/guest/disk.rs::wait_unlocked_and_grow_waits_for_flock_holder_releases_lock_and_times_out	#1118	kiri engine restart raced Virtualization.framework's retiring XPC helper for O_EXLOCK on vm/data.img instead of waiting for an exclusive flock before growing and reattaching the disk
 landlock-default	#1114	the bundled macOS guest kernel omitted Landlock, so unprivileged containers could not install filesystem restrictions
+crates/kiri-init/src/linux/rmtree.rs::async_trash_stages_atomically_closes_fds_reaps_0000_and_stops_cleanly	#1113	removing a volume, container, or unpacked layer with many files unlinked inline on kiri-init's single-threaded loop past FAST_CALL_TIMEOUT and disconnected the VM
+crates/kiri/src/daemon/vmlink.rs::long_call_stretches_concurrent_fast_exec_and_stats_deadlines	#1113	VmLink::ping after RetainLayers did not hold a long-call guard to stretch concurrent fast RPC deadlines
+volume-rm-many-files-exec	#1113	removing a volume with tens of thousands of files stalled concurrent docker exec or collided with immediate volume recreation
 missing-start-error	#1121	a command not found started the container, which wrote the reason to its own stream and exited 127, instead of failing the start
 missing-said-once	#1121	a command not found printed the error both on the container's stream and as an API error instead of once
 run-user-unknown	#1121	a user that names no entry started the container, which wrote the reason to its own stream and exited 127, instead of failing the start

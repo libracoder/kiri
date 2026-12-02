@@ -461,8 +461,9 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
             seen.insert(h.to_owned());
         }
     }
+    let deadline = Instant::now() + super::rmtree::INLINE_TRASH_BUDGET;
     for path in leftovers {
-        super::rmtree::remove_entry(&path);
+        super::rmtree::remove_member_until(&path, deadline);
     }
     for h in seen {
         let dir = root.join(&h);
@@ -479,7 +480,7 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
             // Marker first: once gone, `present()` returns false even if
             // removing the directory fails or is cut short.
             super::rmtree::remove_entry(&mark);
-            super::rmtree::remove_entry(&dir);
+            super::rmtree::remove_member_until(&dir, deadline);
         }
     }
 }

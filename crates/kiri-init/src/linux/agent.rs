@@ -98,6 +98,7 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
             p.run.wait_root();
         }
     }
+    super::rmtree::stop_trash_reaper();
 }
 
 fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
@@ -185,6 +186,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
     let mut fs_buf = Vec::new();
     let mut fs_events = fsnotify::Pending::default();
     let mut devsync = super::devsync::DevSync::default();
+    super::rmtree::init_trash(&paths.containers.parent().unwrap_or(&paths.containers).join(".trash"));
 
     loop {
         // Woken by a starting container's word (its pipe is polled below):
@@ -920,13 +922,16 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     Ok((in_use, capacity)) => Msg::DiskUsage { in_use, capacity }.encode(&mut out),
                     Err(e) => Msg::Error(&format!("disk usage: {e}")).encode(&mut out),
                 },
-                Ok(Msg::TrimDisk) => match super::trim::trim(super::DATA) {
-                    Ok(trimmed) => {
-                        let (in_use, capacity) = super::trim::stat(super::DATA).unwrap_or((0, 0));
-                        Msg::DiskTrimmed { trimmed, in_use, capacity }.encode(&mut out);
+                Ok(Msg::TrimDisk) => {
+                    super::rmtree::drain_trash(Path::new(super::rmtree::DATA_TRASH));
+                    match super::trim::trim(super::DATA) {
+                        Ok(trimmed) => {
+                            let (in_use, capacity) = super::trim::stat(super::DATA).unwrap_or((0, 0));
+                            Msg::DiskTrimmed { trimmed, in_use, capacity }.encode(&mut out);
+                        }
+                        Err(e) => Msg::Error(&format!("trim: {e}")).encode(&mut out),
                     }
-                    Err(e) => Msg::Error(&format!("trim: {e}")).encode(&mut out),
-                },
+                }
                 Ok(Msg::SetUplink { ip, prefix, gateway, dns: dns_ip }) => match dhcp.as_mut() {
                     _ if host_process => Msg::Error("set uplink is only for the VM").encode(&mut out),
                     Some(d) => match d.apply_static(ip, prefix, gateway, dns_ip) {
@@ -1501,6 +1506,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
         };
         super::copy::exited(pid);
         super::relay::exited(pid);
+        super::rmtree::exited(pid);
         if let Some(p) = procs.get_mut(&pid) {
             // A build step's ssh agent relays last as long as its process.
             super::stepssh::forget(&p.run.id);

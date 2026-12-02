@@ -1450,6 +1450,22 @@ t vol-rm-force-missing "rm=1 rm_f=0 404 204" bash -c "
   s_f=\$(curl -s -o /dev/null -w '%{http_code}' --unix-socket $(printf %q "$SOCK") -X DELETE 'http://d/volumes/vforce-missing?force=1')
   echo \"rm=\$rm_no rm_f=\$rm_f \$s_no \$s_f\"
 "
+# Removing a volume with tens of thousands of files keeps `docker exec` on
+# sibling containers responsive and allows immediate same-name recreation (#1113).
+t volume-rm-many-files-exec "alive fresh ok running" bash -c "
+  $D rm -f vrm-sib vrm-fill >/dev/null 2>&1 || true
+  $D volume rm -f vrm-many >/dev/null 2>&1 || true
+  $D run -d --name vrm-sib alpine sleep 120 >/dev/null
+  $D run --name vrm-fill -v vrm-many:/data alpine sh -c 'd=0; while [ \$d -lt 50 ]; do mkdir /data/d\$d && (cd /data/d\$d && seq 1 1000 | xargs touch); d=\$((d+1)); done; sync' >/dev/null
+  $D rm vrm-fill >/dev/null
+  $D volume rm vrm-many >/dev/null
+  ex=\$($D exec vrm-sib echo alive)
+  re=\$($D run --rm -v vrm-many:/data alpine sh -c 'echo fresh > /data/ok && echo \$(cat /data/ok) \$(ls -A /data)')
+  st=\$($D inspect -f '{{.State.Status}}' vrm-sib)
+  $D rm -f vrm-sib >/dev/null 2>&1 || true
+  $D volume rm -f vrm-many >/dev/null 2>&1 || true
+  echo \"\$ex \$re \$st\"
+"
 t tmpfs "size=10240k" $D run --rm --tmpfs /scratch:size=10m alpine sh -c 'mount | grep scratch'
 t tmpfs-mount "tmpfs on /t" $D run --rm --mount type=tmpfs,target=/t alpine sh -c 'mount | grep " /t "'
 # `--volumes-from` lends another container's volumes and binds at the same

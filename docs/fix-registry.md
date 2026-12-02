@@ -25,6 +25,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri-win/src/ports.rs::excluded_port_errors_explain_winnat_and_collapse_interfaces`, `crates/kiri-win/src/ports.rs::failed_binds_back_off_deduplicate_logs_prune_and_log_recovery`, `crates/kiri-win/src/win.rs::spawn_helpers_run_named_threads_and_report_os_exhaustion_without_panicking`, `crates/kiri-win/src/setup.rs::clean_distro_name_strips_utf16_nuls_and_heals_setup_json`, `crates/kiri-win/src/client.rs::response_error_trims_and_falls_back_to_http_status_when_empty`, `crates/kiri-win/src/engine.rs::idempotent_stop_accepts_304_and_404_while_start_keeps_404_error`
 
+### #1129 Guest & daemon: stage large container, volume, and layer removals into `.trash` with bounded inline sweep and a background reaper (unreleased)
+- Fixes: #1113 Windows 0.3.0: removing a volume or container with many files restarts the engine after 30 s and kills all running containers
+- Caused: none known
+- Caused by: #948
+- Check: `volume-rm-many-files-exec`, `crates/kiri-init/src/linux/rmtree.rs::async_trash_stages_atomically_closes_fds_reaps_0000_and_stops_cleanly`, `crates/kiri/src/daemon/vmlink.rs::long_call_stretches_concurrent_fast_exec_and_stats_deadlines`
+
 ### #1124 Mount only the requested subpath for volume-subpath mounts (unreleased)
 - Fixes: #1123 (`VolumeOptions.Subpath` / `volume-subpath` was ignored and mounted the entire volume root, causing containers and Compose `volume: subpath:` services to expose the whole volume and hit directory loops when mounting a volume alongside its subfolder)
 - Caused: none known
@@ -177,7 +183,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #948 Engine & Guest: bound `VmLink` write/RPC waits and `kiri-init` TTY `recv_fd`, and refuse `exec_start` on paused containers (unreleased)
 - Fixes: #948 macOS/guest `VmLink` deadlock where hundreds of `kiri-api` threads block forever on a wedged guest or frozen TTY child
-- Caused: none known
+- Caused: #1113, `FAST_CALL_TIMEOUT` (30 s) disconnected the VM when `Msg::Remove`, `Msg::RemoveVolume`, `--rm` teardown, or boot `Msg::Retain` spent more than 30 s unlinking cold files inline on `kiri-init`'s single-threaded loop
 - Caused by: -
 - Check: `crates/kiri/src/daemon/vmlink.rs`, `crates/kiri-init/src/linux/container.rs`, `crates/kiri/src/daemon/engine.rs`
 

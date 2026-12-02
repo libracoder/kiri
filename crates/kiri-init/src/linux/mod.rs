@@ -310,6 +310,7 @@ fn host_dirs() -> io::Result<container::Paths> {
     };
     mkdir(&root, 0o710)?;
     mkdir(&root.join("volumes"), 0o700)?;
+    mkdir(&root.join(".trash"), 0o700)?;
     // What a dead agent left running can hold its lock (see `take_over`).
     if AGENT_LOCK.get().is_none() {
         take_over(&root, || sweep_recorded_cgroup(&root))?;
@@ -785,6 +786,9 @@ fn data_dirs() -> io::Result<container::Paths> {
     rosetta();
     std::fs::create_dir_all(format!("{DATA}/volumes"))?;
     let root = PathBuf::from(DATA);
+    let trash = root.join(".trash");
+    std::fs::create_dir_all(&trash)?;
+    std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o700))?;
     let paths = container::Paths {
         layers: root.join("layers"),
         containers: root.join("containers"),
@@ -912,6 +916,7 @@ fn meminfo() -> (u64, u64) {
 
 fn power_off() -> ! {
     if std::process::id() == 1 && !transport::is_host_process() {
+        rmtree::stop_trash_reaper();
         // Reap any remaining children (`kiri-trim`, stopped container helpers),
         // release PID 1's `/var/lib/kiri/layers` cwd, disable swap, and unmount
         // `/var/lib/kiri` cleanly so ext4 records `EXT4_VALID_FS` (#1118).

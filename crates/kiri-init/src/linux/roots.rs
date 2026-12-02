@@ -157,7 +157,11 @@ pub fn release(base: &Path) {
         Some(Left::Unmount { remove }) => {
             unmount(&base.join("rootfs"));
             if remove {
-                let _ = super::rmtree::remove_tree(base);
+                super::stepmounts::unmount_all(base);
+                super::rmtree::remove_member_until(
+                    base,
+                    std::time::Instant::now() + super::rmtree::CONTAINER_INLINE_BUDGET,
+                );
             }
         }
     }
@@ -166,11 +170,16 @@ pub fn release(base: &Path) {
 /// Deletes a container's files now, or when the last user of its root lets
 /// go.
 pub fn remove(base: &Path) {
+    remove_until(base, std::time::Instant::now() + super::rmtree::CONTAINER_INLINE_BUDGET);
+}
+
+/// Like [`remove`], sharing `deadline` across a batch `Retain` pass.
+pub fn remove_until(base: &Path, deadline: std::time::Instant) {
     if TABLE.with_borrow_mut(|t| t.doom(base)) {
         let _ = sys::umount_lazy(&base.join("rootfs"));
         // A build step's own mounts (overlays of layers, a secret's tmpfs).
         super::stepmounts::unmount_all(base);
-        let _ = super::rmtree::remove_tree(base);
+        super::rmtree::remove_member_until(base, deadline);
     }
 }
 

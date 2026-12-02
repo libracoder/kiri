@@ -113,7 +113,7 @@ struct Channel {
     pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>>,
     fast_timeout: std::time::Duration,
     long_timeout: std::time::Duration,
-    /// Count of long RPCs (`send_layer`, `run`, `AwaitStart`, `trim_disk`)
+    /// Count of long RPCs (`send_layer`, `run`, `AwaitStart`, `ping`, `trim_disk`)
     /// currently in flight so concurrent fast RPCs queued behind them on the
     /// single-threaded guest do not time out prematurely.
     long_in_flight: std::sync::atomic::AtomicUsize,
@@ -587,7 +587,7 @@ impl VmLink {
     }
 
     /// Sends a potentially long-running request (`send_layer`, `run`,
-    /// `AwaitStart`, `trim_disk`) with `LONG_CALL_TIMEOUT`.
+    /// `AwaitStart`, `ping`, `trim_disk`) with `LONG_CALL_TIMEOUT`.
     fn call_long(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
         self.rpc.call_long(encode, body)
     }
@@ -903,9 +903,11 @@ impl VmLink {
     }
 
     /// Waits for every earlier no-reply frame (such as `retain_layers`) to
-    /// finish on the guest: the agent processes frames in order.
+    /// finish on the guest: the agent processes frames in order. Uses
+    /// `call_long` so a slow earlier frame stretches concurrent fast-call
+    /// deadlines instead of disconnecting the VM (#1113).
     pub fn ping(&self) -> io::Result<()> {
-        match self.call(|o| Msg::Ping(0).encode(o), None)? {
+        match self.call_long(|o| Msg::Ping(0).encode(o), None)? {
             Reply::Pong => Ok(()),
             other => Err(io::Error::other(format!("expected Pong, got {other:?}"))),
         }
@@ -1327,5 +1329,83 @@ mod tests {
         let left = layers.into_inner().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left.get("sha256:bbb").map(String::as_str), Some("sha256:222"));
+    }
+
+    /// Regression test for #1113: while a `RetainLayers` + `Ping` barrier
+    /// (`call_long`) is in flight past `fast_timeout` on the single-threaded
+    /// guest, concurrent fast calls (`StatsRequest`, `Exec`) stretch their
+    /// deadline to `long_timeout` instead of disconnecting the VM.
+    #[test]
+    fn long_call_stretches_concurrent_fast_exec_and_stats_deadlines() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let lost_events = Arc::new(AtomicUsize::new(0));
+        let lost_cb = lost_events.clone();
+        let channel = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket).into(),
+                Duration::from_millis(500),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+                move |ev| {
+                    if matches!(ev, Event::Lost) {
+                        lost_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .unwrap(),
+        );
+
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            // 1. RetainLayers (no reply) followed by Ping(0) under `call_long`.
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::RetainLayers(_))));
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(0))));
+            // Simulate slow work taking 3x `fast_timeout` (150 ms > 50 ms).
+            std::thread::sleep(Duration::from_millis(150));
+            out.clear();
+            Msg::Pong(0).encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+
+            // 2. Answer the queued fast call (`StatsRequest`) right after.
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::StatsRequest)));
+            out.clear();
+            Msg::Stats(Stats {
+                uptime_ns: 1,
+                mem_total_kib: 1024,
+                mem_available_kib: 512,
+                agent_rss_kib: 64,
+                mem_used_kib: 256,
+                mem_stall: 0,
+                oom_kills: 0,
+                mem_balloon_kib: None,
+                mem_committed_kib: None,
+            })
+            .encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+
+        let ch_gc = channel.clone();
+        let gc_handle = std::thread::spawn(move || {
+            ch_gc.send(|o| kiri_proto::encode_retain_layers(o, &["sha256:aaa"]))?;
+            ch_gc.call_long(|o| Msg::Ping(0).encode(o), None)
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        let stats_reply = channel.call(|o| Msg::StatsRequest.encode(o), None).unwrap();
+        assert!(matches!(stats_reply, Reply::Stats(_)), "concurrent fast call must succeed: {stats_reply:?}");
+        assert!(matches!(gc_handle.join().unwrap().unwrap(), Reply::Pong));
+        let _keep_peer_open = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost, "link must remain connected");
+        assert_eq!(lost_events.load(Ordering::SeqCst), 0);
     }
 }

@@ -1645,13 +1645,19 @@ pub fn remove_volume(name: &str) {
             eprintln!("kiri-init: volume {name}: {data} is still mounted, not deleting it");
             return;
         }
-        let _ = super::rmtree::remove_tree(&PathBuf::from(VOLUMES).join(name));
+        super::rmtree::remove_volume_dir(&PathBuf::from(VOLUMES).join(name));
     }
 }
 
 pub fn remove(paths: &Paths, id: &str) {
     if valid_id(id).is_ok() {
         super::roots::remove(&paths.containers.join(id));
+    }
+}
+
+fn remove_until(paths: &Paths, id: &str, deadline: std::time::Instant) {
+    if valid_id(id).is_ok() {
+        super::roots::remove_until(&paths.containers.join(id), deadline);
     }
 }
 
@@ -1741,11 +1747,12 @@ fn kill_cgroup(dir: &std::path::Path) {
 /// Deletes every container directory not in `keep` and not in `running`.
 pub fn retain(paths: &Paths, keep: StrList<'_>, running: &[&str]) {
     let Ok(entries) = fs::read_dir(&paths.containers) else { return };
+    let deadline = std::time::Instant::now() + super::rmtree::INLINE_TRASH_BUDGET;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if !keep.iter().any(|k| k == name) && !running.contains(&name) {
-            remove(paths, name);
+            remove_until(paths, name, deadline);
         }
     }
 }
