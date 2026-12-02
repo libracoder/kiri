@@ -1002,8 +1002,9 @@ pub fn environment(out: &str) -> Vec<(String, String)> {
             secret_name(k) && first.starts_with("-----BEGIN ") && first.ends_with("-----") && !v.lines().skip(1).any(|l| l.starts_with("-----END "))
         });
         let after = |k: &str| vars.last().is_none_or(|(p, _)| p.as_str() < k);
+        let padding = |v: &str| !v.is_empty() && v.chars().all(|c| c == '=');
         match l.split_once('=') {
-            Some((k, v)) if name(k) && !v.chars().all(|c| c == '=') && after(k) && !open => vars.push((k.to_owned(), v.to_owned())),
+            Some((k, v)) if name(k) && !padding(v) && after(k) && !open => vars.push((k.to_owned(), v.to_owned())),
             _ => {
                 if let Some((_, v)) = vars.last_mut() {
                     v.push('\n');
@@ -7158,6 +7159,9 @@ mod tests {
         // A plain value that says `-----BEGIN ` takes nothing after it.
         let v = environment("NOTE=-----BEGIN here\nWEB_PASSWORD=web1\n");
         assert_eq!(v, [("NOTE".to_owned(), "-----BEGIN here".to_owned()), ("WEB_PASSWORD".to_owned(), "web1".to_owned())]);
+        // An empty variable (`HOME=` on Windows) stays its own entry rather than gluing onto the variable before it.
+        let v = environment("GOOGLE_CREDENTIALS=./creds.json\nHOME=\nNUM_TOKEN=8080\n");
+        assert_eq!(v, [("GOOGLE_CREDENTIALS".to_owned(), "./creds.json".to_owned()), ("HOME".to_owned(), String::new()), ("NUM_TOKEN".to_owned(), "8080".to_owned())]);
     }
 
     #[test]
