@@ -216,3 +216,117 @@ pub fn win_arm64_compose_url(v: &str) -> String {
 pub fn win_arm64_buildx_url(v: &str) -> String {
     format!("https://github.com/docker/buildx/releases/download/{v}/buildx-{v}.windows-arm64.exe")
 }
+
+/// Guest ext4 repair and offline resize tools (`e2fsck` and `resize2fs`) and
+/// their minimal musl runtime closure from Alpine v3.24, packed into
+/// `initramfs.cpio` by `cargo xtask guest` and unlinked once `/var/lib/kiri`
+/// is mounted so they take no guest RAM in steady state (#1118).
+pub const ALPINE_GUEST_BRANCH: &str = "v3.24";
+
+pub struct GuestApkFile {
+    pub apk: &'static str,
+    pub sha256: &'static str,
+    /// `(member_in_apk, dest_in_initramfs)` pairs to extract with mode 0755.
+    pub files: &'static [(&'static str, &'static str)],
+}
+
+pub fn alpine_main_apk_url(arch: &str, apk: &str) -> String {
+    format!("https://dl-cdn.alpinelinux.org/alpine/{ALPINE_GUEST_BRANCH}/main/{arch}/{apk}")
+}
+
+pub const GUEST_FS_TOOLS_AARCH64: &[GuestApkFile] = &[
+    GuestApkFile {
+        apk: "e2fsprogs-1.47.4-r0.apk",
+        sha256: "52fd401e79ce6b0ff7648733ba4de3135083cd0132543534e72106e7ea767a00",
+        files: &[("sbin/e2fsck", "sbin/e2fsck")],
+    },
+    GuestApkFile {
+        apk: "e2fsprogs-extra-1.47.4-r0.apk",
+        sha256: "70b0a01bf62349263a8f400809c7512e991b7db13dbebbf9b3a1cb3b3d21efcc",
+        files: &[("usr/sbin/resize2fs", "sbin/resize2fs")],
+    },
+    GuestApkFile {
+        apk: "e2fsprogs-libs-1.47.4-r0.apk",
+        sha256: "52124971ae397d599aadd79263fcd68fc9e271922ccf8185b124f35fe24c60c8",
+        files: &[
+            ("usr/lib/libext2fs.so.2.4", "usr/lib/libext2fs.so.2"),
+            ("usr/lib/libe2p.so.2.3", "usr/lib/libe2p.so.2"),
+        ],
+    },
+    GuestApkFile {
+        apk: "libcom_err-1.47.4-r0.apk",
+        sha256: "a75b5955ff57046e33fc2842cfe466dc77d8e68305d5c86c6646b38a069490a2",
+        files: &[("usr/lib/libcom_err.so.2.1", "usr/lib/libcom_err.so.2")],
+    },
+    GuestApkFile {
+        apk: "libblkid-2.42.3-r1.apk",
+        sha256: "9d0f24976c575c53c12526b6e078edf34c980c153bc8e5f1c1053cbece5b8cfa",
+        files: &[("usr/lib/libblkid.so.1.1.0", "usr/lib/libblkid.so.1")],
+    },
+    GuestApkFile {
+        apk: "libuuid-2.42.3-r1.apk",
+        sha256: "9ce20c7ffe2ccaa7c321893c10564abbca13c3f2edb82f60a35f1f68e004f86c",
+        files: &[("usr/lib/libuuid.so.1.3.0", "usr/lib/libuuid.so.1")],
+    },
+    GuestApkFile {
+        apk: "libeconf-0.8.3-r0.apk",
+        sha256: "cf0899d49ded0a6891e3cdf1b37887f2ecd77293afe1d8f3cb8937763c83f183",
+        files: &[("usr/lib/libeconf.so.0.8.3", "usr/lib/libeconf.so.0")],
+    },
+    GuestApkFile {
+        apk: "musl-1.2.6-r3.apk",
+        sha256: "2e17864102278d9049c3a56f1bceed9e8cf287065617e579325123443daed8a5",
+        files: &[("lib/ld-musl-aarch64.so.1", "lib/ld-musl-aarch64.so.1")],
+    },
+];
+
+pub const GUEST_FS_TOOLS_X86_64: &[GuestApkFile] = &[
+    GuestApkFile {
+        apk: "e2fsprogs-1.47.4-r0.apk",
+        sha256: "c7a99a18206827b09f0cfa2373e6f1db0963845ad8468a378a3b99a7e716a0e8",
+        files: &[("sbin/e2fsck", "sbin/e2fsck")],
+    },
+    GuestApkFile {
+        apk: "e2fsprogs-extra-1.47.4-r0.apk",
+        sha256: "602afe1eaa5838a25a82254a549df0490a4f94ee8bad07443eb36375b609aa5c",
+        files: &[("usr/sbin/resize2fs", "sbin/resize2fs")],
+    },
+    GuestApkFile {
+        apk: "e2fsprogs-libs-1.47.4-r0.apk",
+        sha256: "2e067395a6981b06cfd2cd3abf0e6c6574f7ef64d02e01f75fc5323d4a337fb9",
+        files: &[
+            ("usr/lib/libext2fs.so.2.4", "usr/lib/libext2fs.so.2"),
+            ("usr/lib/libe2p.so.2.3", "usr/lib/libe2p.so.2"),
+        ],
+    },
+    GuestApkFile {
+        apk: "libcom_err-1.47.4-r0.apk",
+        sha256: "4723d0fb8e286dc6adb54dd3cdaedcd8db54260f75ee778a5acb4c16922c0f52",
+        files: &[("usr/lib/libcom_err.so.2.1", "usr/lib/libcom_err.so.2")],
+    },
+    GuestApkFile {
+        apk: "libblkid-2.42.3-r1.apk",
+        sha256: "2512c2bff496ac2b8561a3c814d21d35ce10cda579b3d410f9f96da93a5aaac1",
+        files: &[("usr/lib/libblkid.so.1.1.0", "usr/lib/libblkid.so.1")],
+    },
+    GuestApkFile {
+        apk: "libuuid-2.42.3-r1.apk",
+        sha256: "8306e5bb577696c9069fe1dfd9e1dcc39d2d481c6a1b0e707fd03c3e21aa6aa2",
+        files: &[("usr/lib/libuuid.so.1.3.0", "usr/lib/libuuid.so.1")],
+    },
+    GuestApkFile {
+        apk: "libeconf-0.8.3-r0.apk",
+        sha256: "2a791c7957961f830cf31b04f35f814a63afcf633badc9052425ff1cf2f64380",
+        files: &[("usr/lib/libeconf.so.0.8.3", "usr/lib/libeconf.so.0")],
+    },
+    GuestApkFile {
+        apk: "musl-1.2.6-r3.apk",
+        sha256: "e142255d0fa397f14318996bc10378093dcc069dc3dd1b6818c8f28a789c21da",
+        files: &[("lib/ld-musl-x86_64.so.1", "lib/ld-musl-x86_64.so.1")],
+    },
+];
+
+/// Upstream corresponding source archives bundled by `scripts/ci/kernel-source.sh`
+/// for the GPL-2.0 / LGPL-2.1 user-space filesystem tools in `initramfs.cpio`.
+pub const E2FSPROGS_SOURCE: (&str, &str) = ("1.47.4", "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b");
+pub const UTIL_LINUX_SOURCE: (&str, &str) = ("2.42.3", "66ac7c0e725278eb2b039e3104f2c91119341d941b41bac7a285c695f940bd57");

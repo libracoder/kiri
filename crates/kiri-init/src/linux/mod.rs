@@ -171,6 +171,55 @@ fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
     agent::serve(conn, paths)
 }
 
+/// Temporary ext4 repair and offline resize tools unpacked from `initramfs.cpio`
+/// at boot and unlinked right after `/var/lib/kiri` is mounted so steady-state
+/// guest tmpfs usage stays at zero extra bytes (#1118).
+const BOOT_FS_TOOLS: &[&str] = &[
+    "/sbin/e2fsck",
+    "/sbin/resize2fs",
+    "/lib/ld-musl-aarch64.so.1",
+    "/lib/ld-musl-x86_64.so.1",
+    "/usr/lib/libext2fs.so.2",
+    "/usr/lib/libe2p.so.2",
+    "/usr/lib/libcom_err.so.2",
+    "/usr/lib/libblkid.so.1",
+    "/usr/lib/libuuid.so.1",
+    "/usr/lib/libeconf.so.0",
+];
+
+fn stage_boot_fs_tools_into_root() {
+    for &src in BOOT_FS_TOOLS {
+        let p = std::path::Path::new(src);
+        if !p.is_file() {
+            continue;
+        }
+        let dst = PathBuf::from(format!("/root{src}"));
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::copy(p, &dst).is_ok() {
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::remove_file(p);
+    }
+    for dir in ["/sbin", "/usr/lib", "/usr", "/lib"] {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+fn cleanup_boot_fs_tools() {
+    if transport::is_host_process() {
+        return;
+    }
+    for &path in BOOT_FS_TOOLS {
+        let _ = std::fs::remove_file(path);
+    }
+    // Keep `/lib` and `/lib/modules` intact for containers such as kind.
+    for dir in ["/sbin", "/usr/lib", "/usr"] {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Re-roots PID 1 onto a tmpfs. The kernel refuses pivot_root while the
 /// current root is the initramfs, and containers need pivot_root (chroot
 /// alone can be escaped). This is what switch_root does for normal systems.
@@ -182,6 +231,7 @@ fn leave_initramfs() -> io::Result<()> {
     for d in [c"/root/dev", c"/root/proc", c"/root/sys", c"/root/run", c"/root/tmp", c"/root/etc", c"/root/var", c"/root/lib", c"/root/lib/modules"] {
         sys::mkdir(d, 0o755);
     }
+    stage_boot_fs_tools_into_root();
     // Free the initramfs copy of this binary; the running image stays mapped.
     let _ = std::fs::remove_file("/init");
     // SAFETY: plain path syscalls with valid NUL-terminated strings.
@@ -700,15 +750,23 @@ fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
 fn data_dirs() -> io::Result<container::Paths> {
     sys::mkdir(c"/var/lib", 0o755);
     sys::mkdir(c"/var/lib/kiri", 0o755);
+    if std::path::Path::new("/dev/vda").exists() {
+        match disk::prepare_before_mount(std::path::Path::new("/dev/vda")) {
+            Ok(Some(note)) => eprintln!("kiri-init: data disk: {note}"),
+            Ok(None) => {}
+            Err(e) => eprintln!("kiri-init: preparing data disk before mount: {e}"),
+        }
+    }
     // noinit_itable: the disk is made with lazy inode tables; zeroing them in
     // the background would only write gigabytes of zeros to the host.
     let disk = mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"));
+    cleanup_boot_fs_tools();
     if let Err(ref e) = disk {
         eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
         mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
     } else {
         if let Err(e) = disk::grow() {
-            eprintln!("kiri-init: growing data disk: {e}");
+            eprintln!("kiri-init: ERROR growing data disk: {e}");
         }
         if let Some(kind) = sys::detect_readonly_fs(std::path::Path::new(DATA)) {
             return Err(sys::readonly_storage_error(kind));
@@ -853,6 +911,39 @@ fn meminfo() -> (u64, u64) {
 }
 
 fn power_off() -> ! {
+    if std::process::id() == 1 && !transport::is_host_process() {
+        // Reap any remaining children (`kiri-trim`, stopped container helpers),
+        // release PID 1's `/var/lib/kiri/layers` cwd, disable swap, and unmount
+        // `/var/lib/kiri` cleanly so ext4 records `EXT4_VALID_FS` (#1118).
+        // SAFETY: PID 1 `kill(-1, SIGKILL)` targets every other process in the
+        // VM; all path pointers below are valid NUL-terminated constants.
+        unsafe {
+            libc::kill(-1, libc::SIGKILL);
+            for _ in 0..500 {
+                let r = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+                if r > 0 {
+                    continue;
+                }
+                if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            libc::chdir(c"/".as_ptr());
+            swap::stop();
+            libc::sync();
+            if libc::umount2(c"/var/lib/kiri".as_ptr(), 0) != 0 {
+                libc::mount(
+                    std::ptr::null(),
+                    c"/var/lib/kiri".as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_REMOUNT | libc::MS_RDONLY,
+                    std::ptr::null(),
+                );
+                libc::sync();
+            }
+        }
+    }
     // SAFETY: sync and reboot take no pointers.
     unsafe {
         libc::sync();

@@ -32,9 +32,11 @@ pub(super) fn start(mountpoint: &'static str) {
     // consistent copy. It uses nothing the agent opened, and leaves with _exit.
     match unsafe { libc::fork() } {
         0 => {
-            // SAFETY: closing this process's own descriptors and naming it.
+            // SAFETY: closing this process's own descriptors, leaving `/var/lib/kiri`
+            // as cwd so VM shutdown can unmount it cleanly, and naming the child.
             unsafe {
                 libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0);
+                libc::chdir(c"/".as_ptr());
                 libc::prctl(libc::PR_SET_NAME, c"kiri-trim".as_ptr());
             }
             run(mountpoint);

@@ -450,7 +450,7 @@ fn data_disk(guest_dir: &std::path::Path, configured_gb: Option<u64>) -> io::Res
         }
         std::fs::rename(tmp, &disk)?;
     }
-    disk::grow(&disk, requested)?;
+    disk::wait_unlocked_and_grow(&disk, requested, disk::DEFAULT_LOCK_TIMEOUT)?;
     Ok(disk)
 }
 

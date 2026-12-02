@@ -134,6 +134,15 @@ fn swapon(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Disables the data-disk swap file before unmounting `/var/lib/kiri` at VM
+/// power-off (`EINVAL` / `ENOENT` ignored when swap was never enabled).
+pub(super) fn stop() {
+    // SAFETY: valid NUL-terminated constant path.
+    unsafe {
+        libc::swapoff(c"/var/lib/kiri/swapfile".as_ptr());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

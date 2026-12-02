@@ -2,13 +2,17 @@
 
 use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Default template data disk size in GiB (`cargo xtask disk` makes a 64 GiB
 /// sparse ext4 template).
 pub const DEFAULT_GB: u64 = 64;
 /// Default upper bound for the Settings → Resources disk slider in GiB.
 pub const MAX_UI_GB: u64 = 1024;
+/// How long to wait for a stopping VM's XPC helper to release `O_EXLOCK` on `data.img`.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 const GIB: u64 = 1 << 30;
 
 fn invalid_size() -> io::Error {
@@ -105,22 +109,74 @@ pub fn ui_bounds(current_gb: u64, effective_gb: u64) -> (u64, u64) {
     (min_gb, max_gb)
 }
 
+/// Waits up to `timeout` for an exclusive `flock` on `path` (so a retiring
+/// `com.apple.Virtualization.VirtualMachine` XPC helper has finished flushing
+/// and released its `O_EXLOCK` descriptor), grows the sparse backing file to
+/// `requested` bytes if smaller, and unlocks and closes the descriptor before
+/// returning so the next VM can immediately take `O_EXLOCK` (#1118).
+pub fn wait_unlocked_and_grow(
+    path: &Path,
+    requested: Option<u64>,
+    timeout: Duration,
+) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        // SAFETY: non-blocking exclusive flock on a descriptor we own.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        let contended = matches!(
+            err.raw_os_error(),
+            Some(libc::EWOULDBLOCK | libc::EINTR)
+        );
+        if !contended {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("lock data disk {}: {err}", path.display()),
+            ));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("data disk {} is still locked by a stopping VM", path.display()),
+            ));
+        }
+        std::thread::sleep(left.min(backoff));
+        backoff = (backoff * 2).min(Duration::from_millis(50));
+    }
+    let result = (|| -> io::Result<()> {
+        if let Some(bytes) = requested
+            && file.metadata()?.len() < bytes
+        {
+            // Extending creates holes, rather than allocating the requested
+            // capacity. The agent grows ext4 at the next boot.
+            file.set_len(bytes).map_err(|e| {
+                io::Error::new(e.kind(), format!("grow data disk {}: {e}", path.display()))
+            })?;
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    // SAFETY: releasing the flock on our descriptor before closing `file`.
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+    drop(file);
+    result
+}
+
 /// Grows the sparse backing file to `requested` bytes if it is currently
 /// smaller. Never shrinks an existing file.
-pub fn grow(path: &Path, requested: Option<u64>) -> io::Result<()> {
-    let Some(bytes) = requested else {
+#[cfg(test)]
+fn grow(path: &Path, requested: Option<u64>) -> io::Result<()> {
+    if requested.is_none() {
         return Ok(());
-    };
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
-    if file.metadata()?.len() < bytes {
-        // Extending creates holes, rather than allocating the requested
-        // capacity. The agent grows ext4 after mounting it at the next boot.
-        file.set_len(bytes).map_err(|e| {
-            io::Error::new(e.kind(), format!("grow data disk {}: {e}", path.display()))
-        })?;
-        file.sync_all()?;
     }
-    Ok(())
+    wait_unlocked_and_grow(path, requested, DEFAULT_LOCK_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -265,6 +321,56 @@ mod tests {
             .read_exact(&mut head)
             .unwrap();
         assert_eq!(&head, b"keep");
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wait_unlocked_and_grow_waits_for_flock_holder_releases_lock_and_times_out() {
+        let path = std::env::temp_dir().join(format!(
+            "kiri-disk-flock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"seed").unwrap();
+
+        // While another open file description holds LOCK_EX past `timeout`, returns TimedOut.
+        let holder = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let timed_out = wait_unlocked_and_grow(&path, Some(64 << 20), Duration::from_millis(35)).unwrap_err();
+        assert_eq!(timed_out.kind(), io::ErrorKind::TimedOut, "{timed_out}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4);
+
+        // When the retiring holder releases LOCK_EX within `timeout`, waits, grows, and unlocks cleanly.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(holder);
+        });
+        let start = Instant::now();
+        wait_unlocked_and_grow(&path, Some(64 << 20), Duration::from_secs(2)).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(45));
+        releaser.join().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 << 20);
+
+        // Subsequent caller (such as Virtualization.framework's O_EXLOCK) can lock immediately.
+        let probe = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        drop(probe);
+
+        // Even with `requested = None`, waits for an exclusive lock before returning.
+        let holder2 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        assert_eq!(unsafe { libc::flock(holder2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_eq!(
+            wait_unlocked_and_grow(&path, None, Duration::from_millis(25))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(holder2);
+        wait_unlocked_and_grow(&path, None, Duration::from_secs(1)).unwrap();
 
         std::fs::remove_file(path).unwrap();
     }
