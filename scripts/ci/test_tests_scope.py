@@ -404,6 +404,20 @@ class NotRust(unittest.TestCase):
         out, res = run({"README.md": "x\n"})
         self.assertFalse(res["scripts"] or res["suites_changed"])
 
+    def test_regression_targets_and_gate_scripts_start_scripts_job(self):
+        out, res = run(edit("crates/kiri/src/shared.rs", "let a = 1;", "let a = 10;"))
+        self.assertTrue(res["scripts"])
+        out, res = run({"tests/ui/new-check.js": 'report(["PASS ok"]);\n'})
+        self.assertTrue(res["scripts"])
+        self.assertFalse(res["suites_changed"])
+        out, res = run({"guest/kernel/patches/0012-fix.patch": "diff\n"})
+        self.assertTrue(res["scripts"])
+        self.assertEqual({s for s in ts.SYSTEMS if res[s]}, set())
+        for gate_script in ("scripts/ci/check-pr-gates.py", "scripts/release-gate-mac.py"):
+            out, res = run({gate_script: "#!/usr/bin/env python3\n"})
+            self.assertTrue(res["scripts"], gate_script)
+            self.assertEqual({s for s in ts.SYSTEMS if res[s]}, set(), gate_script)
+
 
 if __name__ == "__main__":
     unittest.main()

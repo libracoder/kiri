@@ -8615,6 +8615,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_real_check_that_takes_too_long_says_so() {
         // `config --quiet` (the real values' check) hangs; every other run is Compose's own.
@@ -8873,6 +8874,7 @@ mod tests {
     }
 
     /// A docker CLI that counts its runs in `KIRI_T_COUNT`'s file.
+    #[cfg(unix)]
     fn counted() -> io::Result<Command> {
         let docker = client::docker_cli().expect("a docker CLI");
         let log = std::env::temp_dir().join(format!("kiri-compose-count-{}", std::process::id()));
@@ -8898,6 +8900,7 @@ mod tests {
     }
 
     /// Every docker CLI run `counted` made.
+    #[cfg(unix)]
     fn count_all() -> usize {
         let log = std::env::temp_dir().join(format!("kiri-compose-count-{}", std::process::id()));
         std::fs::read_to_string(log).unwrap_or_default().lines().count()
@@ -9040,6 +9043,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn twenty_by_name_projects_cost_no_compose_run_on_an_unchanged_poll() {
         let _one = LOOSE_TEST.lock().unwrap_or_else(|e| e.into_inner());

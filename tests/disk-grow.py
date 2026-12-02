@@ -88,6 +88,11 @@ def main():
             "CFBundleIdentifier": "dev.kiri.app." + feature,
             "CFBundleExecutable": "kiri",
         }))
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", "--entitlements",
+             str(repo / "crates/kiri/kiri.entitlements"), str(contents.parent)],
+            check=True, capture_output=True, text=True,
+        )
         socket = work / "docker.sock"
         env.update(KIRI_SOCKET=str(socket), KIRI_DATA_DIR=str(work / "data"),
                    KIRI_GUEST_DIR=str(args.guest_dir.resolve()), KIRI_NO_FINDER="1",

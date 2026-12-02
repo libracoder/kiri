@@ -549,11 +549,25 @@ mod tests {
             // Escapes outside strings, custom property values: tight_css's edge cases.
             "<style>\n  .a\\\" b { c: d; } .a\\{ b { c: d; } /* x */ --t: { y; z }; \n  :root { --a: { b; c }; --d:  x  {y} ; e: f; --s: \"a; {\"; --e: a\\; b; } .a--b { c: calc(1px -- 2px); }\n</style><script>\n  a();\n</script>",
         ];
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        if !std::process::Command::new(py)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("no {py}: skipped");
+            return;
+        }
         for page in cases {
-            let Ok(mut child) = std::process::Command::new("python3").arg(script).arg("--strip").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn() else {
-                eprintln!("no python3: skipped");
-                return;
-            };
+            let mut child = std::process::Command::new(py)
+                .arg(script)
+                .arg("--strip")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn python for ui-test.py --strip");
             let mut stdin = child.stdin.take().unwrap();
             let input = page.to_owned();
             let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));

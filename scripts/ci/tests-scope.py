@@ -6,10 +6,10 @@
 prints, on stdout:
 
     linux=true|false           unit: the workspace's unit tests on Linux
-    windows=true|false         windows-build: the Windows app and CLI compile
+    windows=true|false         windows-build: the build and unit tests on Windows
     mac=true|false             mac-build: the build and unit tests on a Mac
-    scripts=true|false         scripts: the suites' and scripts' own checks
-    suites_changed=true|false  the suites changed (the label run-tests runs them)
+    scripts=true|false         scripts: the suites', scripts' and regression gates' checks
+    suites_changed=true|false  the suites changed (runs e2e-linux on same-repo PRs, or with run-tests)
 
 and, on stderr and in $GITHUB_STEP_SUMMARY when it is set, every changed file
 with the jobs it starts and why.
@@ -71,7 +71,7 @@ TARGET = {
 # The crates each job builds, as the workflow's commands build them:
 #   unit           cargo test --workspace --exclude kiri-init; cargo test -p kiri-init
 #   mac-build      cargo test --workspace --exclude kiri-init
-#   windows-build  cargo check --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+#   windows-build  cargo test --target x86_64-pc-windows-msvc -p kiri-win -p kiri
 # with the path dependencies each needs on that system. Change this with them.
 JOBS = {
     "linux": {"workspace": True, "exclude": ()},
@@ -88,8 +88,10 @@ PATHS = [
     (("guest/kernel/*",), NONE, "Kiri's kernel: a runner runs its own kernel and can't start Kiri's VM"),
     (("tests/*", "bench/*"), NONE, "the suites: the label run-tests runs them"),
     ((".github/workflows/codeql.yml", ".github/workflows/perf.yml", ".github/workflows/ui-tests.yml", "scripts/perf*", "scripts/ui-*",
-      "scripts/i18n-check.py", "scripts/dmg-*", "scripts/ci/tests-scope.py", "scripts/ci/test_tests_scope.py", "scripts/ci/tests-scope-replay.py",
-      "scripts/ci/page-scan.py", "scripts/ci/test_page_scan.py"), NONE, "another workflow's or job's own file"),
+      "scripts/i18n-check.py", "scripts/dmg-*", "scripts/release-gate-mac.py",
+      "scripts/ci/tests-scope.py", "scripts/ci/test_tests_scope.py", "scripts/ci/tests-scope-replay.py",
+      "scripts/ci/page-scan.py", "scripts/ci/test_page_scan.py",
+      "scripts/ci/check-pr-gates.py", "scripts/ci/test_check_pr_gates.py", "scripts/ci/test_release_gate_mac.py"), NONE, "another workflow's or job's own file"),
     (("crates/kiri/kiri.entitlements", "xtask/dev-icon.swift"), frozenset({"mac"}), "the Mac app's packaging"),
     (("contrib/windows/*", "installer/windows/*"), frozenset({"windows"}), "the Windows app's packaging"),
     (("contrib/linux/*", "contrib/wsl/*", "packaging/linux/*", "scripts/kiri-linux.sh", "scripts/windows-engine.sh", "scripts/ci/linux-*"),
@@ -98,8 +100,12 @@ PATHS = [
 
 
 def scripts_job(path):
-    """The `scripts` job: the suites' and scripts' shell and Python files."""
+    """The `scripts` job: the suites, scripts, and files regressions.tsv names."""
     if path.startswith(("tests/", "scripts/")) and path.endswith((".sh", ".py")):
+        return True
+    if path.endswith(".rs") and path.startswith(("crates/", "xtask/")):
+        return True
+    if path.startswith(("tests/ui/", "guest/kernel/patches/")):
         return True
     return path == "tests/regressions.tsv" or path.startswith("tests/lib/")
 

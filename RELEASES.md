@@ -25,7 +25,11 @@ maker's own build machines.
    run:
    - Mac: `cargo xtask guest`, `cargo xtask release` and `cargo xtask dmg`
      (the VM's guest, the signed app, the disk image; all in `xtask/`), then
-     Apple's notarization (`xcrun notarytool`)
+     `python3 scripts/release-gate-mac.py target/Kiri.app` on Apple silicon
+     hardware (checks the bundled guest assets, initramfs repair and resize
+     tools, ext4 template superblock, and code signature, boots the packaged
+     app in an isolated `/tmp` sandbox to run `tests/disk-grow.py`, and writes
+     a JSON pass receipt), followed by Apple's notarisation (`xcrun notarytool`)
    - Windows: `cargo xtask msi` (the installer, from `installer/windows`)
    - Linux: `scripts/ci/linux-build.sh` (all `.deb` and `.rpm` packages),
      then `packaging/linux/test-host.sh`, which installs them on Ubuntu and
