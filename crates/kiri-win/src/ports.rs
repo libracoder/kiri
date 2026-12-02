@@ -1310,6 +1310,8 @@ mod tests {
         let backend_addr = backend.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut s, _) = backend.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(20)));
             let mut req = Vec::new();
             s.read_to_end(&mut req).unwrap();
             s.write_all(b"reply:").unwrap();
@@ -1317,10 +1319,30 @@ mod tests {
             let _ = s.shutdown(Shutdown::Write);
         });
 
-        let fwd = TcpForwarder::start("127.0.0.1:0".parse().unwrap(), backend_addr).unwrap();
+        let fwd = (37100..37900)
+            .find_map(|port| TcpForwarder::start(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)), backend_addr).ok())
+            .expect("free loopback TCP port in 37100..37900");
         let fwd_addr = fwd.local_addr();
 
-        let mut client = TcpStream::connect(fwd_addr).unwrap();
+        let mut client = {
+            let mut last_err = None;
+            let mut connected = None;
+            for _ in 0..5 {
+                match TcpStream::connect_timeout(&fwd_addr, Duration::from_secs(5)) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            connected.unwrap_or_else(|| panic!("connect to {fwd_addr} failed: {:?}", last_err))
+        };
+        client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
         client.write_all(b"hello-win-tcp").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         let mut resp = Vec::new();

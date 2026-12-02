@@ -6420,10 +6420,10 @@ impl Engine {
             if let Some(h) = self.lock().health.get_mut(&id) {
                 close_monitor(h);
             }
-            self.changed.notify_all();
         } else {
             self.health_resume(&id);
         }
+        self.changed.notify_all();
         self.emit_container(if paused { "pause" } else { "unpause" }, &id, &[]);
         Ok(())
     }
@@ -6782,6 +6782,7 @@ impl Engine {
                         c.paused = false;
                     }
                     self.health_resume(id);
+                    self.changed.notify_all();
                 }
             }
         }
@@ -7103,12 +7104,14 @@ impl Engine {
         // Docker looks up the user when the exec is made, so `docker exec -u
         // nosuchuser` fails with Docker's words, not at its start (#1121):
         // the CLI's start upgrades the connection and keeps no error's text.
-        if !config.internal && needs_user_lookup(&config.user) {
-            let gate = st.containers.get(&container_id).map(|c| c.start_gate.clone());
+        // While the container's `start_gate` is still shut (filling a new
+        // volume, #311), skip waiting here so `exec_create` returns immediately
+        // and `exec_start` enters `wait_for_start` before a concurrent
+        // `docker pause` freezes the container; the guest's `exec_status` pipe
+        // still checks the user before `execve`.
+        let ready_for_lookup = st.containers.get(&container_id).is_some_and(|c| !c.start_gate.is_shut());
+        if !config.internal && needs_user_lookup(&config.user) && ready_for_lookup {
             drop(st);
-            if let Some(gate) = gate {
-                gate.wait();
-            }
             let read = |path: &str| self.read_container_file(&container_id, path);
             if let Some(why) = unknown_exec_user(&config.user, read) {
                 return Err(Error::BadRequest(why));
@@ -7226,38 +7229,38 @@ impl Engine {
         flags |= exec_security.0;
         let console = config.console_size;
         self.wait_for_start(&container_id);
-        enum PostWait {
-            Ok,
-            Stopped,
-            Paused(String),
+        if self.lock().containers.get(&container_id).is_some_and(|c| c.paused && is_builder(c))
+            && let Err(e) = self.pause(&container_id, false)
+            && !matches!(e, Error::Conflict(_))
+        {
+            crate::diag::warn!("BuildKit container not resumed for an exec", error = format!("{e:?}"));
         }
-        let post_wait = {
-            let st = self.lock();
-            match st.containers.get(&container_id) {
-                None => PostWait::Stopped,
-                Some(c) if c.status != Status::Running => PostWait::Stopped,
-                Some(c) if c.paused && !is_builder(c) => {
-                    PostWait::Paused(format!("Container {} is paused, unpause the container before exec", &container_id[..12]))
+        // `exec_start` already verified `!c.paused` before `wait_for_start`. If
+        // a concurrent `docker pause` (sent during a volume fill, `start-stall`)
+        // froze the container while `exec_start` waited for `start_gate`, wait
+        // for `unpause` (or stop) rather than cloning into a frozen cgroup (#948)
+        // or failing the TCP upgrade with 409 (#311).
+        {
+            let mut st = self.lock();
+            loop {
+                match st.containers.get(&container_id) {
+                    None => {
+                        st.execs.remove(exec_id);
+                        drop(st);
+                        self.changed.notify_all();
+                        return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
+                    }
+                    Some(c) if c.status != Status::Running => {
+                        st.execs.remove(exec_id);
+                        drop(st);
+                        self.changed.notify_all();
+                        return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
+                    }
+                    Some(c) if c.paused && !is_builder(c) => {
+                        st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    _ => break,
                 }
-                _ => PostWait::Ok,
-            }
-        };
-        match post_wait {
-            PostWait::Ok => {}
-            PostWait::Stopped => {
-                self.lock().execs.remove(exec_id);
-                self.changed.notify_all();
-                return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
-            }
-            PostWait::Paused(msg) => {
-                let mut st = self.lock();
-                if let Some(x) = st.execs.get_mut(exec_id) {
-                    x.running = false;
-                    x.attached.clear();
-                }
-                drop(st);
-                self.changed.notify_all();
-                return Err(Error::Conflict(msg));
             }
         }
         let started = self.vm().and_then(|vm| {
@@ -12061,6 +12064,67 @@ mod exit_forwards_tests {
         }
         assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), attempts_before, "paused exec_start must not touch VM");
         assert!(engine.with_exec(&exec_id, |e| !e.running && e.exit_code.is_none()).unwrap());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Regression test for #311 / #1121 (`start-stall-exec`): while a container's
+    /// `start_gate` is shut (filling a new volume), `exec_create` with a named
+    /// user returns immediately without blocking on `start_gate`, and `exec_start`
+    /// that entered `wait_for_start` before a concurrent `docker pause` froze the
+    /// container waits for `unpause` instead of failing the TCP upgrade with 409.
+    #[test]
+    fn exec_during_shut_start_gate_skips_early_user_read_and_waits_out_concurrent_pause() {
+        let (engine, id, dir) = engine_running("exec-start-stall-pause");
+        let guard = engine.lock().containers.get(&id).unwrap().start_gate.clone().shut();
+        let exec_id = engine
+            .exec_create(
+                &id,
+                ExecConfig {
+                    console_size: None,
+                    argv: vec!["id".into(), "-un".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                    user: "dev".into(),
+                    tty: false,
+                    stdin: false,
+                    privileged: false,
+                    internal: false,
+                },
+            )
+            .expect("exec_create must not block on shut start_gate");
+        assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), 0, "exec_create during shut start_gate must not read VM");
+
+        engine.stopped.store(true, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let eng_bg = engine.clone();
+        let exec_bg = exec_id.clone();
+        let worker = std::thread::spawn(move || {
+            let res = eng_bg.exec_start(&exec_bg).map(|_| ());
+            let _ = tx.send(res);
+        });
+
+        let wait_running = std::time::Instant::now();
+        while !engine.with_exec(&exec_id, |e| e.running).unwrap_or(false) {
+            assert!(wait_running.elapsed() < Duration::from_secs(5), "exec_start did not enter wait_for_start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Concurrent `docker pause` freezes the container just as `start_gate` opens.
+        engine.lock().containers.get_mut(&id).unwrap().paused = true;
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(rx.try_recv().is_err(), "exec_start must wait while paused after start_gate, not return 409");
+
+        // `docker unpause` clears `c.paused` and notifies `self.changed`, letting `exec_start` proceed to `vm()`.
+        engine.lock().containers.get_mut(&id).unwrap().paused = false;
+        engine.changed.notify_all();
+        match rx.recv_timeout(Duration::from_secs(5)).expect("exec_start did not wake on unpause") {
+            Err(Error::Io(e)) => assert!(e.to_string().contains("Kiri is stopped"), "unexpected io error: {e}"),
+            other => panic!("expected stopped VM error after unpause, got {other:?}"),
+        }
+        worker.join().unwrap();
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

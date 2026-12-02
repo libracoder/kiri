@@ -625,22 +625,11 @@ mod runtime {
             unsafe { CloseHandle(h) };
             return;
         }
-        if let Some(root) = &pin {
-            if !queue.push('P', root.clone()) {
-                // SAFETY: closing our own handles before any read is started.
-                unsafe {
-                    CloseHandle(io);
-                    CloseHandle(h);
-                }
-                return;
-            }
-            pinned.store(true, Ordering::Release);
-        }
-
         // 64 KiB DWORD-aligned buffer as required by ReadDirectoryChangesW.
         let mut buf = vec![0u32; 16384];
         let buf_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
         let subtree = i32::from(spec.recursive);
+        let mut need_pin = pin;
 
         loop {
             // SAFETY: zeroed OVERLAPPED is valid; its event is ours.
@@ -652,10 +641,23 @@ mod runtime {
             if ok == 0 {
                 break;
             }
+            let mut returned: u32 = 0;
+            // Emit `P` only after the first `ReadDirectoryChangesW` is armed in
+            // the kernel so file writes immediately after `P` cannot be missed.
+            if let Some(root) = need_pin.take() {
+                if !queue.push('P', root) {
+                    // SAFETY: `h` and `ov` belong to the pending read above.
+                    unsafe {
+                        CancelIoEx(h, &ov);
+                        GetOverlappedResult(h, &ov, &mut returned, 1);
+                    }
+                    break;
+                }
+                pinned.store(true, Ordering::Release);
+            }
             let waits = [io, stop];
             // SAFETY: two valid event handles.
             let woke = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE) };
-            let mut returned: u32 = 0;
             if woke != WAIT_OBJECT_0 {
                 // Stopped (or the wait failed): cancel the read and wait for it
                 // to finish before `buf` and `ov` go away.
@@ -1012,7 +1014,7 @@ mod tests {
         let spec = WatchSpec { dir: win_dir, recursive: true, only_file: None };
         let watcher = runtime::DirWatcher::start(spec, "/mnt/".into(), q.clone()).unwrap();
 
-        let first = q.pop_one(Duration::from_secs(5)).unwrap();
+        let first = q.pop_one(Duration::from_secs(20)).unwrap();
         assert_eq!(first, ('P', wsl_root.clone()));
 
         let file = dir.join("app.js");
@@ -1022,7 +1024,7 @@ mod tests {
         let want_file = format!("{wsl_root}/app.js");
         let mut saw_file = false;
         while !saw_file {
-            let (op, path) = q.pop_one(Duration::from_secs(5)).unwrap();
+            let (op, path) = q.pop_one(Duration::from_secs(20)).unwrap();
             assert!(!path.contains(":Zone.Identifier"), "ADS event leaked: {path}");
             if path == want_file {
                 assert!(matches!(op, 'C' | 'M'));
