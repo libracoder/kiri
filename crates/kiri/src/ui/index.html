@@ -6605,7 +6605,8 @@ function showMenu(button, items) {
 document.addEventListener("click", (ev) => {
   const item = ev.target.closest(".menu button");
   if (item) {
-    if (item.dataset.ports) openPorts(item.dataset.ports);
+    if (item.dataset.open) send("open", { name: item.dataset.open });
+    else if (item.dataset.ports) openPorts(item.dataset.ports);
     else if (item.dataset.c) containerAction(item.dataset.c, item.dataset.id);
     else if (item.dataset.g) projectAsk(item.dataset.project, item.dataset.g);
     else composeClick((q) => item.closest(q));

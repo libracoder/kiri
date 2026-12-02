@@ -439,6 +439,7 @@ crates/kiri/src/kubeconfig.rs::rejects_exec_auth_provider_and_host_file_read_pay
 crates/kiri/src/weburl.rs::bypasses_are_refused	#1013	WebView link opening, localUrl domain labels, CSP, navigation policy, and i18n markup parity needed shared strict validation
 tests/ui/csp.js	#1013	assembled UI HTML lacked a SHA-256 script Content-Security-Policy blocking injected scripts
 tests/ui/domain-label.js	#1013	localUrl accepted non-plain hostnames or rendered non-HTTP domain URLs
+tests/ui/container-menu-open.js	#1111	the container's More menu closed without sending the selected local address to the browser
 tests/ui/tr-markup.js	#1013	localized strings were not sanitized for safe inline tags and attribute parity at runtime
 tests/ui/typed-values.js	#1013	hub and sharing JSON renderers interpolated numeric fields without finite-number coercion
 crates/kiri/src/usb/helper.rs::install_script_verifies_shasum_before_codesign_and_avoids_tmpdir	#1013	macOS USB helper staged signed binaries through $TMPDIR instead of a root-owned staging file verified before codesign
