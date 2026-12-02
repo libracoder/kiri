@@ -1100,9 +1100,10 @@ fn spawn_docker_state(force: bool) {
     }
 }
 
-/// Ensures Kiri's `cliPluginsExtraDirs` and `kiri` context in
-/// `%USERPROFILE%\.docker`, repairing `config.json` if another engine's
-/// uninstaller (such as Docker Desktop's) removed it (#984).
+/// Ensures Kiri's CLI plugins (when no other engine provides them) and `kiri`
+/// context in `%USERPROFILE%\.docker`, repairing `config.json` if another
+/// engine's uninstaller removed it while leaving other engines' plugins
+/// untouched (#984, #1138).
 pub fn heal_docker_config(pipe: &str) {
     let bin_dir = crate::setup::dir().join("bin");
     let _ = crate::dockerctx::ensure_windows_forge_exe(&bin_dir, &bin_dir.join("kiri.exe"));
@@ -1110,6 +1111,8 @@ pub fn heal_docker_config(pipe: &str) {
     let exe = std::env::current_exe().ok();
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
+    let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
+    let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
     let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
     let host = npipe_host(pipe);
     match crate::dockerctx::repair_windows_config(
@@ -1119,6 +1122,8 @@ pub fn heal_docker_config(pipe: &str) {
             description: "Kiri (WSL2)",
             host: &host,
             plugins_dir: plugins.as_deref(),
+            local_app_data: local.as_deref(),
+            system_plugin_dirs: &sys_refs,
             force_context_write: false,
             set_current_if_empty: false,
             force_use: false,

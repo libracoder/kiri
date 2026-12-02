@@ -1770,6 +1770,8 @@ fn ensure_windows_kiri_context() {
     let exe = std::env::current_exe().ok();
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
+    let sys_plugins = crate::dockerctx::windows_system_plugin_dirs();
+    let sys_refs: Vec<&std::path::Path> = sys_plugins.iter().map(PathBuf::as_path).collect();
     let desktop = std::env::var_os("ProgramFiles")
         .is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
     let host = crate::dockerctx::npipe_host(&client::pipe());
@@ -1780,6 +1782,8 @@ fn ensure_windows_kiri_context() {
             description: "Kiri (WSL2)",
             host: &host,
             plugins_dir: plugins.as_deref(),
+            local_app_data: local.as_deref(),
+            system_plugin_dirs: &sys_refs,
             force_context_write: false,
             set_current_if_empty: false,
             force_use: false,

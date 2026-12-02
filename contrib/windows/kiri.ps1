@@ -114,28 +114,55 @@ function Set-KiriPath([bool]$On) {
   $env:Path = (@(($env:Path -split ";") | Where-Object { $_ -and $_ -ne $bin }) + $(if ($On) { $bin } else { @() })) -join ";"
 }
 
-# Compose and buildx through the docker config's cliPluginsExtraDirs. The
-# config also holds registry logins: it is merged, never replaced, and
-# backed up once before Kiri first changes it.
+# Compose and buildx in ~/.docker/cli-plugins only when no other engine
+# already provides them (leaving Docker Desktop's plugins in Program Files
+# untouched), and any legacy Kiri cliPluginsExtraDirs entry removed (#1138).
 function Set-KiriPlugins([bool]$On) {
-  $cfg = if (Test-Path $dockerConfig) { Get-Content $dockerConfig -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
-  $dirs = @($cfg.cliPluginsExtraDirs | Where-Object { $_ -and $_ -ne $plugins })
-  if ($On) { $dirs += $plugins }
-  if ($null -eq $cfg.cliPluginsExtraDirs -and -not $On) { return }
-  if ((Test-Path $dockerConfig) -and -not (Test-Path "$dockerConfig.before-kiri")) { Copy-Item $dockerConfig "$dockerConfig.before-kiri" }
-  if ($dirs.Count) { $cfg | Add-Member -NotePropertyName cliPluginsExtraDirs -NotePropertyValue $dirs -Force }
-  else { $cfg.PSObject.Properties.Remove("cliPluginsExtraDirs") }
-  New-Item -ItemType Directory -Force (Split-Path $dockerConfig) | Out-Null
-  # UTF-8 without a BOM: Set-Content -Encoding utf8 writes one in Windows
-  # PowerShell, and docker then rejects the whole file, logins included.
-  [IO.File]::WriteAllText($dockerConfig, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
-  $dockerExe = Join-Path $bin "docker.exe"
-  if (-not (Test-Path $dockerExe)) { $dockerExe = (Get-Command docker.exe -ErrorAction SilentlyContinue).Source }
-  if ($dockerExe) {
-    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    $out = (& $dockerExe context ls 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    $ErrorActionPreference = $prev
-    if ($out -match "Error parsing config") { throw "docker cannot read $dockerConfig after Kiri changed it (the backup is $dockerConfig.before-kiri): $out" }
+  if (-not $On -and (Test-Path $exe)) {
+    $p = Start-Process $exe -ArgumentList "--uninstall-plugins" -Wait -PassThru
+    if ($p.ExitCode -eq 0) { return }
+  }
+  $extraDirs = @()
+  if (Test-Path $dockerConfig) {
+    $cfg = Get-Content $dockerConfig -Raw | ConvertFrom-Json
+    if ($null -ne $cfg.cliPluginsExtraDirs) {
+      $kept = @(@($cfg.cliPluginsExtraDirs) | Where-Object { $_ -and $_ -ne $plugins -and $_ -notmatch '[/\\]Kiri(-Dev)?([/\\]bin)?[/\\]cli-plugins[/\\]?$' })
+      $extraDirs = $kept
+      if ($kept.Count -ne @($cfg.cliPluginsExtraDirs).Count) {
+        if (-not (Test-Path "$dockerConfig.before-kiri")) { Copy-Item $dockerConfig "$dockerConfig.before-kiri" }
+        if ($kept.Count) { $cfg | Add-Member -NotePropertyName cliPluginsExtraDirs -NotePropertyValue $kept -Force }
+        else { $cfg.PSObject.Properties.Remove("cliPluginsExtraDirs") }
+        [IO.File]::WriteAllText($dockerConfig, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+      }
+    }
+  }
+  $userPlugins = Join-Path (Split-Path $dockerConfig) "cli-plugins"
+  if ($On) {
+    $sysDirs = @($extraDirs) + @(
+      $(if ($env:ProgramData) { Join-Path $env:ProgramData "Docker\cli-plugins" }),
+      $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles "Docker\cli-plugins" })
+    ) | Where-Object { $_ }
+    foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
+      $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+      if (-not $elsewhere) {
+        $dst = Join-Path $userPlugins $name
+        if (-not (Test-Path -LiteralPath $dst)) {
+          New-Item -ItemType Directory -Force $userPlugins | Out-Null
+          $src = Join-Path $plugins $name
+          try { New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null }
+          catch { Copy-Item $src $dst -Force }
+        }
+      }
+    }
+  } else {
+    $stampsFile = Join-Path (Split-Path $dockerConfig) ".kiri-cli-plugins.json"
+    if (Test-Path $stampsFile) {
+      $stamps = Get-Content $stampsFile -Raw | ConvertFrom-Json
+      foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
+        if ($null -ne $stamps.$name) { Remove-Item (Join-Path $userPlugins $name) -Force -ErrorAction SilentlyContinue }
+      }
+      Remove-Item $stampsFile -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 

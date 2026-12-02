@@ -196,6 +196,23 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // Uninstalling, too: remove Kiri-managed CLI plugins from
+    // %USERPROFILE%\.docker\cli-plugins and any legacy Kiri cliPluginsExtraDirs.
+    if std::env::args().any(|a| a == "--uninstall-plugins") {
+        let Some(dir) = dockerctx::docker_dir() else {
+            return std::process::ExitCode::SUCCESS;
+        };
+        let exe = std::env::current_exe().ok();
+        let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+        let plugins = dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
+        return match dockerctx::uninstall_windows_cli_plugins(&dir, plugins.as_deref(), local.as_deref()) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                serve::log(&format!("uninstall: cli-plugins: {e}"));
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // An update Later staged that the last quit didn't install: in now, and
     // the helper opens the new Kiri once this process has gone.
     // A staged update goes in before anything else, once: if the helper

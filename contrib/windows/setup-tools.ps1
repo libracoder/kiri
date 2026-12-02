@@ -57,25 +57,50 @@ $r = [UIntPtr]::Zero
 [Kiri.Env]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$r) | Out-Null
 "TASK 0"
 
-if (-not $inPlace) { Copy-Item (Join-Path $Bundle "bin\cli-plugins\docker-compose.exe") $plugins -Force }
-# Plugins through cliPluginsExtraDirs; the config holds registry logins, so
-# it is merged, and backed up once before Kiri first changes it.
-$cfg = if (Test-Path $dockerConfig) { Get-Content $dockerConfig -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
-$dirs = @(@($cfg.cliPluginsExtraDirs) | Where-Object { $_ -and $_ -ne $plugins }) + $plugins
-if ((Test-Path $dockerConfig) -and -not (Test-Path "$dockerConfig.before-kiri")) { Copy-Item $dockerConfig "$dockerConfig.before-kiri" }
-$cfg | Add-Member -NotePropertyName cliPluginsExtraDirs -NotePropertyValue $dirs -Force
-New-Item -ItemType Directory -Force (Split-Path $dockerConfig) | Out-Null
-# UTF-8 without a BOM: Set-Content -Encoding utf8 writes one in Windows
-# PowerShell, and docker then rejects the whole file, logins included.
-[IO.File]::WriteAllText($dockerConfig, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
 $docker = Join-Path $bin "docker.exe"
+if (-not $inPlace) { Copy-Item (Join-Path $Bundle "bin\cli-plugins\docker-compose.exe") $plugins -Force }
+"TASK 1"
+
+if (-not $inPlace) { Copy-Item (Join-Path $Bundle "bin\cli-plugins\docker-buildx.exe") $plugins -Force }
+# Link or copy Kiri's CLI plugins into ~/.docker/cli-plugins only when no
+# non-Kiri plugin of that name is already installed (such as Docker Desktop's
+# in Program Files\Docker\cli-plugins), and strip any legacy Kiri entry from
+# cliPluginsExtraDirs without rewriting untouched config.json (#1138).
+$extraDirs = @()
+if (Test-Path $dockerConfig) {
+  $cfg = Get-Content $dockerConfig -Raw | ConvertFrom-Json
+  if ($null -ne $cfg.cliPluginsExtraDirs) {
+    $kept = @(@($cfg.cliPluginsExtraDirs) | Where-Object { $_ -and $_ -notmatch '[/\\]Kiri(-Dev)?([/\\]bin)?[/\\]cli-plugins[/\\]?$' })
+    $extraDirs = $kept
+    if ($kept.Count -ne @($cfg.cliPluginsExtraDirs).Count) {
+      if (-not (Test-Path "$dockerConfig.before-kiri")) { Copy-Item $dockerConfig "$dockerConfig.before-kiri" }
+      if ($kept.Count) { $cfg | Add-Member -NotePropertyName cliPluginsExtraDirs -NotePropertyValue $kept -Force }
+      else { $cfg.PSObject.Properties.Remove("cliPluginsExtraDirs") }
+      [IO.File]::WriteAllText($dockerConfig, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+    }
+  }
+}
+$sysDirs = @($extraDirs) + @(
+  $(if ($env:ProgramData) { Join-Path $env:ProgramData "Docker\cli-plugins" }),
+  $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles "Docker\cli-plugins" })
+) | Where-Object { $_ }
+$userPlugins = Join-Path (Split-Path $dockerConfig) "cli-plugins"
+foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
+  $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+  if (-not $elsewhere) {
+    $dst = Join-Path $userPlugins $name
+    if (-not (Test-Path -LiteralPath $dst)) {
+      New-Item -ItemType Directory -Force $userPlugins | Out-Null
+      $src = Join-Path $plugins $name
+      try { New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null }
+      catch { Copy-Item $src $dst -Force }
+    }
+  }
+}
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 $out = (& $docker context ls 2>&1 | ForEach-Object { "$_" }) -join "`n"
 $ErrorActionPreference = $prev
 if ($out -match "Error parsing config") { throw "docker cannot read $dockerConfig after Kiri changed it (the backup is $dockerConfig.before-kiri): $out" }
-"TASK 1"
-
-if (-not $inPlace) { Copy-Item (Join-Path $Bundle "bin\cli-plugins\docker-buildx.exe") $plugins -Force }
 "TASK 2"
 
 Docker context rm -f kiri | Out-Null

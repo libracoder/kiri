@@ -1,6 +1,8 @@
-//! `kiri setup` on Windows: ensures `%USERPROFILE%\.docker\config.json` has
-//! Kiri's `cli-plugins` folder (`docker compose`, `docker buildx`), writes the
-//! `kiri` Docker context (`npipe:////./pipe/kiri`), and sets `currentContext`
+//! `kiri setup` on Windows: links or copies Kiri's CLI plugins (`docker compose`,
+//! `docker buildx`) into `%USERPROFILE%\.docker\cli-plugins` only when no plugin
+//! of that name is already installed (removing any legacy Kiri entry from
+//! `cliPluginsExtraDirs` so other engines keep their own plugins, #1138), writes
+//! the `kiri` Docker context (`npipe:////./pipe/kiri`), and sets `currentContext`
 //! to `kiri` when `--use` is given or when `currentContext` is empty or points
 //! at a removed engine such as `desktop-linux` after uninstalling Docker
 //! Desktop (#984).
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::dockerctx::{
     WindowsRepair, WindowsRepairOpts, ensure_windows_forge_exe, find_windows_cli_plugins,
-    repair_windows_config,
+    repair_windows_config, windows_system_plugin_dirs,
 };
 
 const USAGE: &str = "usage: kiri setup [--use]";
@@ -23,7 +25,7 @@ fn npipe_host(pipe: &str) -> String {
 
 /// Best-effort background self-heal of `%USERPROFILE%\.docker\config.json` and
 /// Kiri's `kiri` Docker context before invoking `docker.exe --context kiri` on
-/// Windows (#984).
+/// Windows (#984, #1138).
 #[cfg(windows)]
 pub fn heal_quietly() {
     let Some(dir) = crate::dockerctx::docker_dir() else {
@@ -43,6 +45,8 @@ pub fn heal_quietly() {
         }
     }
     let plugins = find_windows_cli_plugins(exe.as_deref(), local.as_deref());
+    let sys_dirs = windows_system_plugin_dirs();
+    let sys_refs: Vec<&Path> = sys_dirs.iter().map(PathBuf::as_path).collect();
     let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| {
         Path::new(&p)
             .join(r"Docker\Docker\Docker Desktop.exe")
@@ -56,6 +60,8 @@ pub fn heal_quietly() {
             description: "Kiri (WSL2)",
             host: &host,
             plugins_dir: plugins.as_deref(),
+            local_app_data: local.as_deref(),
+            system_plugin_dirs: &sys_refs,
             force_context_write: false,
             set_current_if_empty: false,
             force_use: false,
@@ -94,6 +100,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
         }
     }
     let plugins = find_windows_cli_plugins(exe.as_deref(), local.as_deref());
+    let sys_dirs = windows_system_plugin_dirs();
+    let sys_refs: Vec<&Path> = sys_dirs.iter().map(PathBuf::as_path).collect();
     let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| {
         Path::new(&p)
             .join(r"Docker\Docker\Docker Desktop.exe")
@@ -109,6 +117,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
         &dir,
         &host,
         plugins.as_deref(),
+        local.as_deref(),
+        &sys_refs,
         force_use,
         desktop,
         &mut out,
@@ -139,10 +149,13 @@ pub fn run(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_in(
     dir: &Path,
     host: &str,
     plugins: Option<&Path>,
+    local_app_data: Option<&Path>,
+    system_plugin_dirs: &[&Path],
     force_use: bool,
     desktop_installed: bool,
     out: &mut impl io::Write,
@@ -155,6 +168,8 @@ fn run_in(
             description: "Kiri (WSL2)",
             host,
             plugins_dir: plugins,
+            local_app_data,
+            system_plugin_dirs,
             force_context_write: true,
             set_current_if_empty: true,
             force_use,
@@ -168,8 +183,11 @@ fn run_in(
             "docker now uses Kiri by default (`docker context use default` to switch back)"
         )?;
     }
-    if let Some(p) = plugins {
-        writeln!(out, "docker cli-plugins → {}", p.display())?;
+    for (name, origin) in &r.kept_plugins {
+        writeln!(out, "{name}: keeping existing plugin ({})", origin.display())?;
+    }
+    if plugins.is_some() && r.kept_plugins.len() < 2 {
+        writeln!(out, "docker cli-plugins → {}", dir.join("cli-plugins").display())?;
     }
     Ok(r)
 }
@@ -216,14 +234,19 @@ mod tests {
         let docker = root.join(".docker");
         let plugins = root.join("Kiri/bin/cli-plugins");
         std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("docker-compose.exe"), b"compose-bin").unwrap();
+        std::fs::write(plugins.join("docker-buildx.exe"), b"buildx-bin").unwrap();
 
         // 1. Fresh / wiped config.json after Docker Desktop uninstall: creates `kiri` context,
-        //    registers cliPluginsExtraDirs, and sets currentContext = "kiri".
+        //    installs Kiri's plugins into `.docker/cli-plugins` without `cliPluginsExtraDirs`,
+        //    and sets `currentContext = "kiri"`.
         let mut out = Vec::new();
         let r = run_in(
             &docker,
             "npipe:////./pipe/kiri",
             Some(&plugins),
+            Some(&root),
+            &[],
             false,
             false,
             &mut out,
@@ -234,15 +257,15 @@ mod tests {
             WindowsRepair {
                 context_written: true,
                 plugins_added: true,
-                current_context_set: true
+                current_context_set: true,
+                kept_plugins: Vec::new(),
             }
         );
         let cfg = read_json(&docker.join("config.json")).unwrap();
         assert_eq!(cfg["currentContext"], "kiri");
-        assert_eq!(
-            cfg["cliPluginsExtraDirs"],
-            json!([plugins.to_string_lossy()])
-        );
+        assert!(cfg.get("cliPluginsExtraDirs").is_none(), "{cfg}");
+        assert_eq!(std::fs::read(docker.join("cli-plugins/docker-compose.exe")).unwrap(), b"compose-bin");
+        assert_eq!(std::fs::read(docker.join("cli-plugins/docker-buildx.exe")).unwrap(), b"buildx-bin");
         let meta = read_json(&context_meta(&docker, "kiri").join("meta.json")).unwrap();
         assert_eq!(meta["Endpoints"]["docker"]["Host"], "npipe:////./pipe/kiri");
         let printed = String::from_utf8(out).unwrap();
@@ -257,7 +280,13 @@ mod tests {
         assert!(printed.contains("docker cli-plugins →"), "{printed}");
 
         // 2. Existing config with logins and an active `desktop-linux` context while Docker Desktop
-        //    is still installed: keeps `desktop-linux` without `--use`, switches with `--use`.
+        //    is still installed (with system plugins in `Program Files\Docker\cli-plugins`):
+        //    keeps `desktop-linux`, strips any Kiri `cliPluginsExtraDirs`, yields `.docker/cli-plugins`
+        //    to Docker Desktop's system plugins, and reports kept plugins!
+        let desktop_sys = root.join("Program Files/Docker/cli-plugins");
+        std::fs::create_dir_all(&desktop_sys).unwrap();
+        std::fs::write(desktop_sys.join("docker-compose.exe"), b"dd-compose").unwrap();
+        std::fs::write(desktop_sys.join("docker-buildx.exe"), b"dd-buildx").unwrap();
         write_context(
             &context_meta(&docker, "desktop-linux"),
             "desktop-linux",
@@ -269,15 +298,19 @@ mod tests {
             &docker.join("config.json"),
             &json!({
                 "auths": {"ghcr.io": {"auth": "dG9rZW4="}},
+                "cliPluginsExtraDirs": [plugins.to_string_lossy()],
                 "currentContext": "desktop-linux",
             }),
         )
         .unwrap();
         let mut out = Vec::new();
+        let sys_refs = [desktop_sys.as_path()];
         let r = run_in(
             &docker,
             "npipe:////./pipe/kiri",
             Some(&plugins),
+            Some(&root),
+            &sys_refs,
             false,
             true,
             &mut out,
@@ -287,30 +320,38 @@ mod tests {
         let cfg = read_json(&docker.join("config.json")).unwrap();
         assert_eq!(cfg["currentContext"], "desktop-linux");
         assert_eq!(cfg["auths"]["ghcr.io"]["auth"], "dG9rZW4=");
-        assert_eq!(
-            cfg["cliPluginsExtraDirs"],
-            json!([plugins.to_string_lossy()])
-        );
+        assert!(cfg.get("cliPluginsExtraDirs").is_none(), "{cfg}");
+        assert!(!docker.join("cli-plugins/docker-compose.exe").exists());
+        assert!(!docker.join("cli-plugins/docker-buildx.exe").exists());
+        let side_by_side_out = String::from_utf8(out).unwrap();
+        assert!(side_by_side_out.contains("docker-compose: keeping existing plugin"), "{side_by_side_out}");
+        assert!(side_by_side_out.contains("docker-buildx: keeping existing plugin"), "{side_by_side_out}");
 
-        // Docker Desktop uninstalled (`desktop_installed = false`), leaving stale `desktop-linux`:
-        // `kiri setup` heals `currentContext` to `kiri` automatically!
+        // Docker Desktop uninstalled (`desktop_installed = false` and `desktop_sys` gone),
+        // leaving stale `desktop-linux`: `kiri setup` heals `currentContext` to `kiri`
+        // and restores Kiri's plugins in `.docker/cli-plugins`!
         let mut out = Vec::new();
         let r = run_in(
             &docker,
             "npipe:////./pipe/kiri",
             Some(&plugins),
+            Some(&root),
+            &[],
             false,
             false,
             &mut out,
         )
         .unwrap();
         assert!(r.current_context_set);
+        assert!(r.plugins_added);
         assert_eq!(
             read_json(&docker.join("config.json")).unwrap()["currentContext"],
             "kiri"
         );
+        assert!(docker.join("cli-plugins/docker-compose.exe").is_file());
 
-        // With Docker Desktop installed and `--use`: explicitly switches to `kiri`.
+        // With Docker Desktop installed and `--use`: explicitly switches to `kiri`
+        // while still keeping Docker Desktop's CLI plugins unshadowed.
         write_json(
             &docker.join("config.json"),
             &json!({"currentContext": "desktop-linux"}),
@@ -321,6 +362,8 @@ mod tests {
             &docker,
             "npipe:////./pipe/kiri",
             Some(&plugins),
+            Some(&root),
+            &sys_refs,
             true,
             true,
             &mut out,
@@ -331,6 +374,7 @@ mod tests {
             read_json(&docker.join("config.json")).unwrap()["currentContext"],
             "kiri"
         );
+        assert!(!docker.join("cli-plugins/docker-compose.exe").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
