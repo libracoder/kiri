@@ -682,10 +682,14 @@ pub fn has_active_egress(routes: &[netlink::EgressRule]) -> bool {
     routes.iter().any(|r| !r.bypass)
 }
 
-/// Whether `routes` includes full host egress (`0.0.0.0/0`), in which case
-/// guest upstream DNS lookups should go straight through the host DNS relay.
+/// Whether `routes` includes full host egress (`0.0.0.0/0`, or an OpenVPN /
+/// WireGuard `def1` split default route `0.0.0.0/1` + `128.0.0.0/1`), in which
+/// case guest upstream DNS lookups should go straight through the host DNS relay
+/// instead of waiting `FALLBACK_AFTER` on the unreachable VM gateway (#1137).
 pub fn egress_prefers_dns_relay(routes: &[netlink::EgressRule]) -> bool {
     routes.iter().any(|r| !r.bypass && r.prefix == 0)
+        || (routes.iter().any(|r| !r.bypass && r.prefix == 1 && r.net == [0, 0, 0, 0])
+            && routes.iter().any(|r| !r.bypass && r.prefix == 1 && r.net == [128, 0, 0, 0]))
 }
 
 /// Updates the IPv4 CIDR rules redirected to (or exempted from) the host
@@ -1930,5 +1934,15 @@ mod tests {
         let full = parse_egress_route_strs(["0.0.0.0/0", "!10.0.1.0/24"]);
         assert!(has_active_egress(&full));
         assert!(egress_prefers_dns_relay(&full));
+
+        // OpenVPN / WireGuard `def1` full-tunnel splits the default route into 0/1 + 128.0/1 (#1137).
+        let def1 = parse_egress_route_strs(["0.0.0.0/1", "128.0.0.0/1", "!192.168.64.0/24"]);
+        assert!(has_active_egress(&def1));
+        assert!(egress_prefers_dns_relay(&def1));
+
+        let half_only = parse_egress_route_strs(["0.0.0.0/1"]);
+        assert!(!egress_prefers_dns_relay(&half_only));
+        let half_bypassed = parse_egress_route_strs(["0.0.0.0/1", "!128.0.0.0/1"]);
+        assert!(!egress_prefers_dns_relay(&half_bypassed));
     }
 }

@@ -73,6 +73,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `load-legacy-rootfs-and-layer-reuse`, `guest-kernel-write-mounted`, `guest-kernel-loopaes-md5`, `machine-loop-partitions`, `crates/kiri-image/src/archive.rs`, `crates/kiri-image/src/compress.rs`, `crates/kiri-init/src/linux/devsync.rs`
 
+### #1137 macOS: fall back to `scutil --dns` resolvers and the system resolver when `/etc/resolv.conf` servers do not answer (unreleased)
+- Fixes: #1137 (under a full-tunnel VPN such as OpenVPN alongside Tailscale MagicDNS, `/etc/resolv.conf` listed only Tailscale's unreachable `100.100.100.100` / `fd7a:115c:a1e0::53` resolvers while `parse_scutil_dns` discarded `resolver #2`'s `8.8.8.8` / `8.8.4.4`, `select_mac_resolvers` skipped `scutil --dns` primary resolvers whenever `/etc/resolv.conf` was non-empty, `relay_query` waited sequentially without failing over on `SERVFAIL`/`REFUSED` or falling back to `DNSServiceGetAddrInfo`, and `egress_prefers_dns_relay` missed `0.0.0.0/1` + `128.0.0.0/1` `def1` full-tunnel routes)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/dns.rs::full_tunnel_vpn_with_dead_resolv_conf_falls_back_to_scutil_resolvers_promptly`, `crates/kiri/src/daemon/dns.rs::system_resolver_fallback_answers_when_all_udp_upstreams_drop_packets`, `crates/kiri-init/src/linux/net.rs::parse_egress_routes_orders_longest_prefix_first_and_supports_bypass_prefixes`
+
 ### #1097 Daemon, guest & DNS: close-on-exec sockets, `ENTRYPOINT [""]`, PAX newline xattrs, and VPN split-DNS (unreleased)
 - Fixes: #1089 (`kiri-forge worker` inherited bound TCP/UDP listening sockets without `FD_CLOEXEC`, blocking published port recreation with `409 port is already allocated`), #1091 (images built with `ENTRYPOINT [""]` failed to start instead of clearing `Entrypoint` and running `CMD`), #1068 (`kiri-init` failed with `"malformed pax extension"` when a binary `SCHILY.xattr.*` record contained `0x0a`, and `tar-rs` allowed embedded newlines in non-path PAX records), #1067 (`mac_resolvers` missed `scutil --dns` `Supplemental` VPN split-DNS resolvers when a security NetworkExtension activated `prefer_relay`)
 - Caused: none known
