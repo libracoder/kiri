@@ -68,11 +68,26 @@ fn context_dir(name: &str) -> io::Result<PathBuf> {
     Ok(docker_dir()?.join("contexts/meta").join(digest.trim_start_matches("sha256:")))
 }
 
-/// Kiri.app's `Contents`, when this binary runs from the app.
-fn bundle_contents() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let contents = exe.parent()?.parent()?.to_path_buf();
+fn resolved_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))
+}
+
+fn persisted_exe() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe().map(|e| e.canonicalize().unwrap_or(e))?;
+    Ok(crate::update::normalize_homebrew_cellar_path(&exe))
+}
+
+fn bundle_contents_for(exe: &Path) -> Option<PathBuf> {
+    let resolved = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let contents = crate::update::normalize_homebrew_cellar_path(resolved.parent()?.parent()?);
     contents.join("Info.plist").is_file().then_some(contents)
+}
+
+/// Kiri.app's `Contents`, when this binary runs from the app, normalized to
+/// `<prefix>/opt/kiri/libexec/Kiri.app/Contents` for Homebrew formula installs
+/// so persisted CLI, plugin and LaunchAgent paths survive `brew upgrade kiri`.
+fn bundle_contents() -> Option<PathBuf> {
+    bundle_contents_for(&std::env::current_exe().ok()?)
 }
 
 /// Whether this process is Kiri.app being opened from Finder or the Dock:
@@ -90,7 +105,12 @@ pub fn launched_from_app() -> bool {
 /// errors. Without the login item, the window starts the engine itself
 /// (update::start_engine).
 pub fn first_launch() {
-    let set_up = agent_plist().and_then(|p| Ok(p.is_file() && agent_runs_this()?)).map_err(step("checking how Kiri starts at login"));
+    let set_up = if is_homebrew_service_active() {
+        Ok(true)
+    } else {
+        agent_plist().and_then(|p| Ok(p.is_file() && agent_runs_this()?))
+    }
+    .map_err(step("checking how Kiri starts at login"));
     // Not knowing is not set up: the steps run, and say what failed.
     let set_up = set_up.unwrap_or_else(|e| {
         crate::diag::warn!("setup step failed", step = "check", error = e);
@@ -107,7 +127,9 @@ pub fn first_launch() {
         if let Some(contents) = bundle_contents() {
             let _ = bundled_cli(&contents);
         }
-        let _ = name_agent();
+        if !is_homebrew_service_active() {
+            let _ = name_agent();
+        }
         if !dev() {
             let _ = crate::daemon::socket_path().map(|s| docker_socket_fallback(&s));
         }
@@ -232,8 +254,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
     first_step("commands")?;
     if !flag("--no-agent") {
-        first_step("login")?;
-        println!("kiri daemon starts at login ({})", agent_plist()?.display());
+        let plist = agent().map_err(step("starting the engine at login"))?;
+        if is_homebrew_service_active() && !plist.is_file() {
+            println!("kiri daemon is managed by brew services ({HOMEBREW_AGENT})");
+        } else {
+            println!("kiri daemon starts at login ({})", plist.display());
+        }
     }
     match builder() {
         Ok(true) => match crate::buildwith::places().map(|p| p.saved()) {
@@ -980,7 +1006,14 @@ fn homebrew_links_app_in(candidates: &[PathBuf], app_kiri: &Path) -> bool {
 }
 
 fn homebrew_links_this_app(app_kiri: &Path) -> bool {
-    homebrew_links_app_in(&homebrew_kiri_candidates(std::env::var_os("HOMEBREW_PREFIX").as_deref()), app_kiri)
+    let mut cands = homebrew_kiri_candidates(std::env::var_os("HOMEBREW_PREFIX").as_deref());
+    if let Some(layout) = crate::update::homebrew_formula_layout(app_kiri) {
+        let cand = layout.prefix.join("bin/kiri");
+        if !cands.contains(&cand) {
+            cands.push(cand);
+        }
+    }
+    homebrew_links_app_in(&cands, app_kiri)
 }
 
 /// `/usr/local/bin/kiri`, when the user can write there (Homebrew on Intel
@@ -1258,8 +1291,67 @@ fn default_context() -> io::Result<()> {
     Ok(())
 }
 
+const HOMEBREW_AGENT: &str = "homebrew.mxcl.kiri";
+
 fn agent_plist() -> io::Result<PathBuf> {
     Ok(home()?.join("Library/LaunchAgents").join(format!("{AGENT}.plist")))
+}
+
+fn homebrew_agent_plist_in(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents").join(format!("{HOMEBREW_AGENT}.plist"))
+}
+
+fn homebrew_agent_plist() -> io::Result<PathBuf> {
+    Ok(homebrew_agent_plist_in(&home()?))
+}
+
+fn running_from_homebrew_formula() -> bool {
+    !dev() && resolved_exe().is_some_and(|e| crate::update::is_homebrew_formula_bundle(&e))
+}
+
+fn launchctl_job_loaded(job: &str) -> bool {
+    Command::new("/bin/launchctl")
+        .args(["print", job])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn homebrew_service_managed_in(home: &Path, is_job_loaded: impl FnOnce(&str) -> bool) -> bool {
+    if homebrew_agent_plist_in(home).is_file() {
+        return true;
+    }
+    is_job_loaded(&format!("gui/{}/{HOMEBREW_AGENT}", uid()))
+}
+
+/// Whether Kiri runs from a Homebrew formula bundle and `brew services` manages
+/// `homebrew.mxcl.kiri` (via `~/Library/LaunchAgents/homebrew.mxcl.kiri.plist`
+/// or a loaded `gui/<uid>/homebrew.mxcl.kiri` job).
+pub(crate) fn is_homebrew_service_active() -> bool {
+    running_from_homebrew_formula()
+        && home().is_ok_and(|h| homebrew_service_managed_in(&h, launchctl_job_loaded))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentSelection {
+    Homebrew(PathBuf),
+    Kiri(PathBuf),
+}
+
+/// Chooses which LaunchAgent owns `kiri daemon` for `exe`: `homebrew.mxcl.kiri`
+/// whenever `exe` comes from a Homebrew formula bundle and `brew services` has
+/// registered `homebrew.mxcl.kiri`, else Kiri's own `dev.kiri.daemon.plist`.
+fn select_login_agent(home: &Path, exe: &Path, dev_mode: bool, brew_job_loaded: impl FnOnce(&str) -> bool) -> AgentSelection {
+    if !dev_mode
+        && crate::update::is_homebrew_formula_bundle(exe)
+        && homebrew_service_managed_in(home, brew_job_loaded)
+    {
+        AgentSelection::Homebrew(homebrew_agent_plist_in(home))
+    } else {
+        AgentSelection::Kiri(home.join("Library/LaunchAgents").join(format!("{AGENT}.plist")))
+    }
 }
 
 fn uid() -> u32 {
@@ -1330,7 +1422,12 @@ pub(crate) fn set_plist_run_at_load(xml: &str, on: bool) -> Option<String> {
 
 /// Whether the LaunchAgent is set to start Kiri at sign-in (`RunAtLoad`).
 pub fn start_at_login() -> bool {
-    agent_plist()
+    let plist = if is_homebrew_service_active() {
+        homebrew_agent_plist()
+    } else {
+        agent_plist()
+    };
+    plist
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|xml| plist_run_at_load(&xml))
@@ -1356,8 +1453,15 @@ pub(crate) fn set_start_at_login_at(path: &Path, exe: &Path, log: &Path, on: boo
 /// Settings → Appearance → Start Kiri at sign-in: updates `RunAtLoad` in the
 /// LaunchAgent plist while keeping the plist valid for on-demand launchd.
 pub fn set_start_at_login(on: bool) -> io::Result<()> {
+    if is_homebrew_service_active()
+        && let Ok(brew_plist) = homebrew_agent_plist()
+        && let Ok(xml) = std::fs::read_to_string(&brew_plist)
+        && let Some(updated) = set_plist_run_at_load(&xml, on)
+    {
+        return std::fs::write(&brew_plist, updated);
+    }
     let path = agent_plist()?;
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = persisted_exe()?;
     let log = home()?.join(crate::flavor::STATE.get()).join("daemon.log");
     set_start_at_login_at(&path, &exe, &log, on)
 }
@@ -1369,13 +1473,69 @@ pub fn bootout_agent() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+    if running_from_homebrew_formula() {
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &format!("gui/{}/{HOMEBREW_AGENT}", uid())])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn kickstart_or_bootstrap(job: &str, plist_path: &Path) -> io::Result<bool> {
+    let kicked = Command::new("/bin/launchctl")
+        .args(["kickstart", job])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?
+        .success();
+    if kicked {
+        return Ok(true);
+    }
+    if !plist_path.is_file() {
+        return Ok(false);
+    }
+    // Not loaded: bootstrap it, then kickstart it (when RunAtLoad is false,
+    // bootstrap loads the job without starting it).
+    let loaded = Command::new("/bin/launchctl")
+        .args(["bootstrap", &format!("gui/{}", uid())])
+        .arg(plist_path)
+        .stderr(std::process::Stdio::null())
+        .status()?
+        .success();
+    if !loaded {
+        crate::diag::info!("the LaunchAgent would not load; starting the engine directly");
+        return Ok(false);
+    }
+    let _ = Command::new("/bin/launchctl")
+        .args(["kickstart", job])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    Ok(true)
 }
 
 /// A LaunchAgent for `kiri daemon`: started at login, restarted if it
 /// crashes, never restarted after a clean exit.
 fn agent() -> io::Result<PathBuf> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let log = home()?.join(crate::flavor::STATE.get()).join("daemon.log");
+    let h = home()?;
+    let exe = persisted_exe()?;
+    if let AgentSelection::Homebrew(brew_plist) = select_login_agent(&h, &exe, dev(), launchctl_job_loaded) {
+        // `brew services` manages `homebrew.mxcl.kiri`: do not write or load a
+        // duplicate `dev.kiri.daemon.plist`, and remove any stale duplicate.
+        let dup = agent_plist()?;
+        if dup.exists() {
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootout", &format!("gui/{}/{AGENT}", uid())])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::fs::remove_file(&dup);
+        }
+        let _ = kickstart_or_bootstrap(&format!("gui/{}/{HOMEBREW_AGENT}", uid()), &brew_plist);
+        return Ok(brew_plist);
+    }
+    let log = h.join(crate::flavor::STATE.get()).join("daemon.log");
     let plist = agent_plist_xml(&exe, &log, true);
     let path = agent_plist()?;
     if let Some(dir) = path.parent() {
@@ -1408,31 +1568,52 @@ fn agent() -> io::Result<PathBuf> {
 /// never loaded). Ok(false) when there is no agent for this copy of Kiri,
 /// and the caller starts the engine itself.
 pub fn start_agent() -> io::Result<bool> {
+    if is_homebrew_service_active() {
+        let brew_plist = homebrew_agent_plist()?;
+        return kickstart_or_bootstrap(&format!("gui/{}/{HOMEBREW_AGENT}", uid()), &brew_plist);
+    }
     if !agent_plist()?.is_file() || !agent_runs_this()? {
         return Ok(false);
     }
-    let job = format!("gui/{}/{AGENT}", uid());
-    let kicked = Command::new("/bin/launchctl").args(["kickstart", &job]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()?.success();
-    if kicked {
-        return Ok(true);
+    kickstart_or_bootstrap(&format!("gui/{}/{AGENT}", uid()), &agent_plist()?)
+}
+
+fn plist_daemon_program(xml: &str) -> Option<PathBuf> {
+    let after = xml.split_once("<key>ProgramArguments</key>")?.1;
+    let arr = after.split_once("<array>")?.1.split_once("</array>")?.0;
+    let first = arr.split_once("<string>")?.1.split_once("</string>")?;
+    let second = first.1.split_once("<string>")?.1.split_once("</string>")?.0.trim();
+    if second != "daemon" {
+        return None;
     }
-    // Not loaded: bootstrap it, then kickstart it (when RunAtLoad is false,
-    // bootstrap loads the job without starting it).
-    let loaded = Command::new("/bin/launchctl").args(["bootstrap", &format!("gui/{}", uid())]).arg(agent_plist()?).stderr(std::process::Stdio::null()).status()?.success();
-    if !loaded {
-        crate::diag::info!("the LaunchAgent would not load; starting the engine directly");
-        return Ok(false);
+    let unescaped = first
+        .0
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    Some(PathBuf::from(unescaped))
+}
+
+fn plist_runs_exe(xml: &str, exe: &Path) -> bool {
+    let Some(prog) = plist_daemon_program(xml) else {
+        return false;
+    };
+    let norm_exe = crate::update::normalize_homebrew_cellar_path(exe);
+    if prog == exe || prog == norm_exe {
+        return true;
     }
-    let _ = Command::new("/bin/launchctl").args(["kickstart", &job]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    Ok(true)
+    match (std::fs::canonicalize(&prog), std::fs::canonicalize(exe)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Whether the LaunchAgent starts this copy of Kiri. One left by another
 /// copy (an older download, a build elsewhere) is replaced when this one opens.
 fn agent_runs_this() -> io::Result<bool> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let esc = exe.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;");
-    Ok(std::fs::read_to_string(agent_plist()?)?.contains(&format!("<string>{esc}</string><string>daemon</string>")))
+    let exe = std::env::current_exe().map(|e| e.canonicalize().unwrap_or(e))?;
+    let xml = std::fs::read_to_string(agent_plist()?)?;
+    Ok(plist_runs_exe(&xml, &exe))
 }
 
 /// Adds the app's name to a LaunchAgent written by an older Kiri. launchd
@@ -1453,7 +1634,7 @@ pub fn docker_cli() -> Option<PathBuf> {
 }
 
 fn uninstall() -> io::Result<()> {
-    let _ = Command::new("/bin/launchctl").args(["bootout", &format!("gui/{}/{AGENT}", uid())]).stderr(std::process::Stdio::null()).status();
+    bootout_agent();
     // Uninstalling stops everything this Kiri runs: the engine (the agent,
     // just booted out, which stops the VM and its containers) and any window
     // or kiri command still open from this app (`kiri share`, a second
@@ -1463,6 +1644,15 @@ fn uninstall() -> io::Result<()> {
         Ok(()) => println!("removed the LaunchAgent"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
+    }
+    if running_from_homebrew_formula()
+        && let Ok(brew_plist) = homebrew_agent_plist()
+    {
+        match std::fs::remove_file(&brew_plist) {
+            Ok(()) => println!("removed {HOMEBREW_AGENT} LaunchAgent"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     // Only a context that still points at Kiri's socket is ours to remove.
     let dir = context_dir(CONTEXT.get())?;
@@ -2389,5 +2579,103 @@ mod tests {
         assert!(lines3[1].contains("docker-buildx") && lines3[1].contains(&brew_buildx.display().to_string()), "{lines3:?}");
 
         let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn homebrew_formula_bundle_normalizes_to_opt_across_upgrades_and_coexists_with_brew_services() {
+        let d = scratch("brew-formula-upgrade").canonicalize().unwrap();
+        let home = d.join("home");
+        let brew = d.join("homebrew");
+        let v030 = brew.join("Cellar/kiri/0.3.0");
+        let v031 = brew.join("Cellar/kiri/0.3.1");
+
+        let make_formula_version = |cellar_ver: &std::path::Path| {
+            let contents = cellar_ver.join("libexec/Kiri.app/Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            std::fs::create_dir_all(contents.join("Resources/bin")).unwrap();
+            make_fake_plugins(&contents.join("Resources/bin/cli-plugins"));
+            std::fs::write(contents.join("Info.plist"), "<plist><dict></dict></plist>\n").unwrap();
+            std::fs::write(contents.join("MacOS/kiri"), "#!/bin/sh\n").unwrap();
+            std::fs::write(contents.join("Resources/bin/docker"), "#!/bin/sh\n").unwrap();
+            std::fs::create_dir_all(cellar_ver.join("bin")).unwrap();
+            std::os::unix::fs::symlink(
+                "../libexec/Kiri.app/Contents/MacOS/kiri",
+                cellar_ver.join("bin/kiri"),
+            )
+            .unwrap();
+        };
+
+        make_formula_version(&v030);
+        std::fs::create_dir_all(brew.join("opt")).unwrap();
+        std::fs::create_dir_all(brew.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&v030, brew.join("opt/kiri")).unwrap();
+        std::os::unix::fs::symlink("../Cellar/kiri/0.3.0/bin/kiri", brew.join("bin/kiri")).unwrap();
+
+        // 1. Invoking via `<prefix>/bin/kiri` resolves symlinks through Cellar, then
+        //    normalizes `bundle_contents_for` to `<prefix>/opt/kiri/libexec/Kiri.app/Contents`.
+        let bin_kiri = brew.join("bin/kiri");
+        let opt_contents = brew.join("opt/kiri/libexec/Kiri.app/Contents");
+        assert_eq!(super::bundle_contents_for(&bin_kiri).unwrap(), opt_contents);
+
+        // 2. CLI plugin symlinks written from normalized `bundle_contents` point at
+        //    `opt/kiri` (zero `Cellar/kiri/0.3.0` paths), and survive an upgrade to 0.3.1
+        //    when `Cellar/kiri/0.3.0` is deleted!
+        let docker_dir = home.join(".docker");
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(
+            &docker_dir,
+            &opt_contents.join("Resources/bin/cli-plugins"),
+            &[],
+            &[],
+            &mut out,
+        )
+        .unwrap();
+        let compose_link = std::fs::read_link(docker_dir.join("cli-plugins/docker-compose")).unwrap();
+        assert_eq!(compose_link, opt_contents.join("Resources/bin/cli-plugins/docker-compose"));
+        assert!(!compose_link.to_string_lossy().contains("Cellar"), "{compose_link:?}");
+
+        // Simulate `brew upgrade kiri` from 0.3.0 -> 0.3.1 and cleanup of 0.3.0.
+        make_formula_version(&v031);
+        std::fs::remove_file(brew.join("opt/kiri")).unwrap();
+        std::os::unix::fs::symlink(&v031, brew.join("opt/kiri")).unwrap();
+        std::fs::remove_file(&bin_kiri).unwrap();
+        std::os::unix::fs::symlink("../Cellar/kiri/0.3.1/bin/kiri", &bin_kiri).unwrap();
+        std::fs::remove_dir_all(&v030).unwrap();
+
+        // Existing `~/.docker/cli-plugins` and `dev.kiri.daemon.plist` keep resolving cleanly to 0.3.1!
+        assert!(docker_dir.join("cli-plugins/docker-compose").is_file(), "opt/kiri plugin symlink survives 0.3.0 removal");
+        let log = home.join(".kiri/daemon.log");
+        let xml = super::agent_plist_xml(&opt_contents.join("MacOS/kiri"), &log, true);
+        assert!(
+            super::plist_runs_exe(&xml, &v031.join("libexec/Kiri.app/Contents/MacOS/kiri")),
+            "opt/kiri LaunchAgent matches upgraded 0.3.1 Cellar binary",
+        );
+
+        // 3. LaunchAgent selection: without `homebrew.mxcl.kiri`, Kiri uses `dev.kiri.daemon.plist`;
+        //    once `homebrew.mxcl.kiri.plist` exists (or launchd has `homebrew.mxcl.kiri`),
+        //    `select_login_agent` selects `homebrew.mxcl.kiri.plist` so no duplicate agent is created.
+        let exe_031 = v031.join("libexec/Kiri.app/Contents/MacOS/kiri");
+        assert_eq!(
+            super::select_login_agent(&home, &exe_031, false, |_| false),
+            super::AgentSelection::Kiri(home.join("Library/LaunchAgents/dev.kiri.daemon.plist")),
+        );
+        assert_eq!(
+            super::select_login_agent(&home, &exe_031, false, |_| true),
+            super::AgentSelection::Homebrew(home.join("Library/LaunchAgents/homebrew.mxcl.kiri.plist")),
+        );
+        let brew_plist = home.join("Library/LaunchAgents/homebrew.mxcl.kiri.plist");
+        std::fs::create_dir_all(brew_plist.parent().unwrap()).unwrap();
+        std::fs::write(&brew_plist, "<plist><dict><key>RunAtLoad</key><true/></dict></plist>\n").unwrap();
+        assert_eq!(
+            super::select_login_agent(&home, &exe_031, false, |_| false),
+            super::AgentSelection::Homebrew(brew_plist),
+        );
+        // Non-formula `/Applications/Kiri.app` never hijacks `homebrew.mxcl.kiri.plist`.
+        assert_eq!(
+            super::select_login_agent(&home, std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri"), false, |_| true),
+            super::AgentSelection::Kiri(home.join("Library/LaunchAgents/dev.kiri.daemon.plist")),
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

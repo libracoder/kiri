@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1134 Packaging: harden macOS Homebrew formula support and complete NixOS flake (unreleased)
+- Fixes: no issue (macOS Homebrew formula installs via `$(brew --prefix)/bin/kiri` persisted versioned `Cellar/kiri/<version>` paths across `kiri setup`, wrote a duplicate `dev.kiri.daemon.plist` alongside `homebrew.mxcl.kiri.plist`, and allowed self-update into `Cellar`; Linux/NixOS lacked `kiri` vs `kiri-lite` flake split, `overlays.default`, `services.kiri.{enableDockerCli,users,socketGroup}`, NixOS `systemd.services.kiri.path`, and `/run/current-system/sw` tool/plugin lookups)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/update.rs::homebrew_formula_bundle_detection_normalization_and_self_update_guard`, `crates/kiri/src/setup.rs::homebrew_formula_bundle_normalizes_to_opt_across_upgrades_and_coexists_with_brew_services`, `crates/kiri/src/guest.rs::agent_binary_prefers_canonical_sibling_kiri_init_before_nixos_and_fhs_paths`, `crates/kiri/tests/nix_flake.rs::flake_nix_exports_packages_overlay_module_options_and_matches_kiri_service`
+
 ### #1132 macOS, guest & client: serialise `daemon.lock`, macOS read-only storage diagnostics, netlink `ENOBUFS` recovery, and idempotent stop (unreleased)
 - Fixes: #768 follow-up (when Mac SSD low free space caused sparse `vm/data.img` block allocation to fail and remounted `/var/lib/kiri` read-only inside the VM, macOS showed Linux `dmesg`/`fsck` instructions instead of Mac low-disk and `kiri engine restart` guidance), #590 follow-up (`Response::error()` returned `""` on empty error bodies and UI container `stop` surfaced `404` on an already auto-removed `--rm` container), plus macOS split-brain second daemon startup race (`daemon.lock`, 30 s LaunchAgent wait, and single-flight update guards) and guest `Netlink` `ENOBUFS` (`os error 105`) under `k3s` and multi-bridge dumps
 - Caused: none known

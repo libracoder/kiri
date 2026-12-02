@@ -37,7 +37,7 @@ fn flavor() -> Option<&'static str> {
     static FLAVOR: OnceLock<Option<String>> = OnceLock::new();
     FLAVOR
         .get_or_init(|| {
-            let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+            let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))?;
             let plist = std::fs::read_to_string(exe.parent()?.parent()?.join("Info.plist")).ok()?;
             let id = plist.split("<key>CFBundleIdentifier</key>").nth(1)?.split("<string>").nth(1)?.split("</string>").next()?.trim();
             if id == DEV_APP_ID {

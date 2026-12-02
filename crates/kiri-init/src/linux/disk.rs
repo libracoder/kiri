@@ -19,8 +19,8 @@ const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
 // EXT4_IOC_RESIZE_FS = _IOW('f', 16, __u64), on both guest architectures.
 const EXT4_IOC_RESIZE_FS: libc::Ioctl = 0x4008_6610_u32 as libc::Ioctl;
 
-const E2FSCK_PATHS: &[&str] = &["/sbin/e2fsck", "/usr/sbin/e2fsck"];
-const RESIZE2FS_PATHS: &[&str] = &["/sbin/resize2fs", "/usr/sbin/resize2fs"];
+const E2FSCK_PATHS: &[&str] = &["/sbin/e2fsck", "/usr/sbin/e2fsck", "/run/current-system/sw/bin/e2fsck"];
+const RESIZE2FS_PATHS: &[&str] = &["/sbin/resize2fs", "/usr/sbin/resize2fs", "/run/current-system/sw/bin/resize2fs"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Superblock {
@@ -162,9 +162,23 @@ fn run_resize2fs(resize2fs: &Path, device: &Path) -> io::Result<()> {
 /// inconsistencies that would make the kernel refuse `EXT4_IOC_RESIZE_FS` with
 /// `EPERM`) and, when grown, runs `resize2fs -f` offline (which also handles
 /// `sparse_super2` images where `EXT4_IOC_RESIZE_FS` returns `EOPNOTSUPP`).
+fn candidates_with_path(fixed: &[&str], name: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fixed.iter().map(PathBuf::from).collect();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() {
+                out.push(dir.join(name));
+            }
+        }
+    }
+    out
+}
+
 pub fn prepare_before_mount(device: &Path) -> io::Result<Option<String>> {
-    let e2fsck: Vec<&Path> = E2FSCK_PATHS.iter().map(Path::new).collect();
-    let resize2fs: Vec<&Path> = RESIZE2FS_PATHS.iter().map(Path::new).collect();
+    let e2fsck_owned = candidates_with_path(E2FSCK_PATHS, "e2fsck");
+    let resize2fs_owned = candidates_with_path(RESIZE2FS_PATHS, "resize2fs");
+    let e2fsck: Vec<&Path> = e2fsck_owned.iter().map(PathBuf::as_path).collect();
+    let resize2fs: Vec<&Path> = resize2fs_owned.iter().map(PathBuf::as_path).collect();
     prepare_before_mount_with_tools(device, &e2fsck, &resize2fs)
 }
 

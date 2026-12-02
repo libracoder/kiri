@@ -1374,9 +1374,15 @@ pub fn variables_table(out: &str) -> Option<Vec<Var>> {
 /// docker.exe beside kiri.exe), run as `cmd` is: same arguments and
 /// environment. None when Kiri ships none, or `cmd` is that one already.
 fn bundled(cmd: &Command) -> Option<Command> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))?;
     let dir = exe.parent()?;
-    let path = [dir.join("../Resources/bin/docker"), dir.join("docker.exe")].into_iter().find(|d| d.is_file())?;
+    let path = [
+        dir.join("../Resources/bin/docker"),
+        dir.join("../libexec/kiri/bin/docker"),
+        dir.join("docker.exe"),
+    ]
+    .into_iter()
+    .find(|d| d.is_file())?;
     let path = std::fs::canonicalize(&path).ok()?;
     if std::fs::canonicalize(cmd.get_program()).ok().as_ref() == Some(&path) {
         return None;

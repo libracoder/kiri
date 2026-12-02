@@ -151,8 +151,17 @@ fn ensure_grype_in(root: &Path, progress: &mut dyn FnMut(u8)) -> io::Result<()> 
         let part = tmp.join("grype.tar.gz");
         crate::tools::download(&crate::tools::agent(), &grype_url(v), &part, progress)?;
         crate::tools::verify(&part, sum)?;
-        // busybox's tar in Kiri Linux; /bin is /usr/bin on Ubuntu.
-        let st = Command::new(if cfg!(target_os = "macos") { "/usr/bin/tar" } else { "/bin/tar" }).arg("-xzf").arg(&part).arg("-C").arg(&tmp).arg("grype").status()?;
+        // busybox's tar in Kiri Linux; /bin/tar on Ubuntu, PATH / NixOS system profile on NixOS.
+        let tar = if cfg!(target_os = "macos") {
+            PathBuf::from("/usr/bin/tar")
+        } else {
+            ["/bin/tar", "/usr/bin/tar", "/run/current-system/sw/bin/tar"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("tar"))
+        };
+        let st = Command::new(tar).arg("-xzf").arg(&part).arg("-C").arg(&tmp).arg("grype").status()?;
         if !st.success() {
             return Err(io::Error::other("could not unpack Grype"));
         }

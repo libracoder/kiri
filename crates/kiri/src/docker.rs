@@ -148,6 +148,9 @@ pub(crate) enum BuildxBackend {
 #[cfg(unix)]
 const DEFAULT_SYSTEM_PLUGIN_DIRS: &[&str] = &[
     "/opt/homebrew/lib/docker/cli-plugins",
+    "/run/current-system/sw/libexec/docker/cli-plugins",
+    "/run/current-system/sw/lib/docker/cli-plugins",
+    "/nix/var/nix/profiles/default/libexec/docker/cli-plugins",
     "/usr/local/lib/docker/cli-plugins",
     "/usr/local/libexec/docker/cli-plugins",
     "/usr/lib/docker/cli-plugins",
@@ -276,6 +279,8 @@ fn candidate_buildx_dirs(
     for exe in [current_exe.map(std::path::Path::to_path_buf), current_exe.and_then(|e| e.canonicalize().ok())].into_iter().flatten() {
         if let Some(parent) = exe.parent() {
             push(parent.join("../Resources/bin/cli-plugins"));
+            push(parent.join("../libexec/kiri/cli-plugins"));
+            push(parent.join("../libexec/docker/cli-plugins"));
             push(parent.join("cli-plugins"));
             push(parent.join("bin/cli-plugins"));
         }
@@ -341,8 +346,15 @@ fn extra_bundled_plugin_dirs() -> Vec<std::path::PathBuf> {
         out.push(d.join("cli-plugins"));
     }
     #[cfg(target_os = "linux")]
-    for p in ["/usr/local/lib/kiri/cli/cli-plugins", "/usr/libexec/kiri/cli-plugins", "/usr/lib/kiri/cli-plugins"] {
-        out.push(std::path::PathBuf::from(p));
+    {
+        if let Some(exe) = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))
+            && let Some(dir) = exe.parent()
+        {
+            out.push(dir.join("../libexec/kiri/cli-plugins"));
+        }
+        for p in ["/usr/local/lib/kiri/cli/cli-plugins", "/usr/libexec/kiri/cli-plugins", "/usr/lib/kiri/cli-plugins"] {
+            out.push(std::path::PathBuf::from(p));
+        }
     }
     out
 }
@@ -512,6 +524,25 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&reexec_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(probe_standalone_buildx(&reexec_plugin), Some(StandaloneInvoke::PluginReexec));
+
+        // NixOS & Nix flake layouts: `<exe_dir>/../libexec/kiri/cli-plugins` and
+        // `/run/current-system/sw/libexec/docker/cli-plugins` are discovered automatically.
+        assert!(
+            DEFAULT_SYSTEM_PLUGIN_DIRS.contains(&"/run/current-system/sw/libexec/docker/cli-plugins"),
+            "NixOS system cli-plugins dir must be in DEFAULT_SYSTEM_PLUGIN_DIRS",
+        );
+        let nix_pkg = dir.join("nix-store-kiri");
+        let nix_bin_kiri = nix_pkg.join("bin/kiri");
+        let nix_libexec_plugins = nix_pkg.join("libexec/kiri/cli-plugins");
+        std::fs::create_dir_all(nix_bin_kiri.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&nix_libexec_plugins).unwrap();
+        std::fs::write(&nix_bin_kiri, "#!/bin/sh\n").unwrap();
+        let nix_cands = candidate_buildx_dirs(None, Some(&nix_bin_kiri), None, None, &[], &[]);
+        let canon_nix_libexec = nix_libexec_plugins.canonicalize().unwrap();
+        assert!(
+            nix_cands.iter().any(|p| p.canonicalize().ok().as_ref() == Some(&canon_nix_libexec)),
+            "expected ../libexec/kiri/cli-plugins in {nix_cands:?}",
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

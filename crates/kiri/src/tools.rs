@@ -30,9 +30,9 @@ pub fn installed() -> bool {
 pub fn lite() -> bool {
     std::env::current_exe()
         .ok()
-        .and_then(|e| e.canonicalize().ok())
+        .map(|e| e.canonicalize().unwrap_or(e))
         .and_then(|e| e.parent().map(|m| m.join("../Resources")))
-        .is_some_and(|r| r.join("guest/Image").is_file() && !r.join("bin/docker").is_file())
+        .is_some_and(|r| r.join("guest").join(crate::guest::KERNEL).is_file() && !r.join("bin/docker").is_file())
 }
 
 /// The longest one read may sit silent, the same guard the registry client

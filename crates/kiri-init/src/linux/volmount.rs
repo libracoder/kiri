@@ -195,7 +195,13 @@ fn mkfs_ext4_args(is_mke2fs: bool, img: &Path) -> Vec<OsString> {
 }
 
 fn format_ext4_image(img: &Path) -> io::Result<()> {
-    let standard = [Path::new("/sbin"), Path::new("/usr/sbin"), Path::new("/bin"), Path::new("/usr/bin")];
+    let standard = [
+        Path::new("/sbin"),
+        Path::new("/usr/sbin"),
+        Path::new("/bin"),
+        Path::new("/usr/bin"),
+        Path::new("/run/current-system/sw/bin"),
+    ];
     let Some((exe, is_mke2fs)) = find_mkfs_ext4_in(&standard, std::env::var_os("PATH").as_deref()) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

@@ -269,9 +269,12 @@ fn tool_dirs() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join(crate::flavor::STATE.get()).join("bin"));
     }
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+    if let Some(exe) = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))
+        && let Some(exe_dir) = exe.parent()
+    {
         dirs.push(exe_dir.join("../Resources/bin"));
-        dirs.push(exe_dir);
+        dirs.push(exe_dir.join("../libexec/kiri/bin"));
+        dirs.push(exe_dir.to_path_buf());
     }
     dirs.into_iter().filter(|d| d.is_dir()).filter_map(|d| std::fs::canonicalize(d).ok()).collect()
 }

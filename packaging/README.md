@@ -10,7 +10,8 @@ directory (and `installer/windows`) does.
 | Linux (Fedora, RHEL, openSUSE) | `kiri-<v>-1.x86_64.rpm`, `.aarch64.rpm`, `kiri-lite-…rpm` | `packaging/linux/build.sh` | same two flavours |
 | Windows | `Kiri-<v>-x86_64.msi` | `cargo xtask msi` | engine for WSL2, `kiri-win.exe`, docker CLI, Compose, buildx |
 | Windows on Arm | `Kiri-<v>-arm64.msi` | `cargo xtask msi --arch arm64` | the same, arm64 throughout (docker CLI built from source) |
-| macOS | `Kiri.app` in `Kiri-<v>-arm64.dmg` (`-x86_64` for Intel), Kiri Lite | `cargo xtask release` | app + CLI tools; Lite downloads the tools |
+| macOS | `Kiri.app` in `Kiri-<v>-arm64.dmg` (`-x86_64` for Intel), `Kiri-<v>-<arch>.tar.gz`, Kiri Lite | `cargo xtask release` | app + CLI tools (DMG for cask, `.tar.gz` for Homebrew formula); Lite downloads the tools |
+| NixOS / Linux (Nix) | `kiri` and `kiri-lite` in `flake.nix` | `nix build .#kiri` | engine + Docker CLI, Compose, buildx (`kiri`), or engine only (`kiri-lite`), plus `nixosModules.default` |
 
 Two flavours everywhere, with the same meaning: **Kiri** brings the docker
 CLI, Compose and buildx so `docker run` works right after installing;
@@ -98,41 +99,79 @@ for build and install steps.
 
 ## Nix and NixOS
 
-`flake.nix` builds `kiri` and `kiri-init` on `x86_64-linux` and `aarch64-linux`
-(`nix build .#kiri`), and exports `nixosModules.default` (`services.kiri.enable = true;`),
-which creates the `kiri` group, configures NetworkManager to leave Kiri's
-bridges and veths unmanaged, and runs `kiri.service` with the same cgroup
-delegation, resource limits, and `/run/docker.sock` fallback link as the `.deb`
-and `.rpm` packages.
+`flake.nix` builds two packages on `x86_64-linux` and `aarch64-linux`, matching
+the `.deb` and `.rpm` split:
 
-## Homebrew (planned, not built)
+- `packages.<system>.kiri` (`default`): `kiri`, `kiri-init`, polkit policy and
+  NetworkManager configuration, bundled with `pkgs.docker-client`,
+  `pkgs.docker-compose` and `pkgs.docker-buildx` under `$out/libexec/kiri` and a
+  `$out/bin/docker` wrapper (`nix build .#kiri`).
+- `packages.<system>.kiri-lite`: the engine alone (`nix build .#kiri-lite`).
+- `overlays.default`: adds `kiri` and `kiri-lite` to a `nixpkgs` set.
+- `nixosModules.default` (also `nixosModules.kiri`): declarative NixOS service
+  configuration.
 
-The Mac already has the app and the dmg; Homebrew is the third way in, for
-people who live in the terminal. Plan:
+Example `flake.nix` consumer on NixOS:
 
-1. **A tap, not homebrew-core, to start**: a `homebrew-kiri` repository (not
-   made yet) with `Formula/kiri.rb`. Users run `brew install libracoder/kiri/kiri`.
-   homebrew-core wants a stable, notable, open project with no vendored
-   binaries, so that comes later, if at all.
-2. **Formula = Kiri Lite from source or binary.** Simplest and most Homebrew-like:
-   build from the release tarball with `cargo install --path crates/kiri`
-   (`depends_on "rust" => :build`), install `kiri` to `bin`, and let
-   `brew services start kiri` run `kiri daemon` as a user LaunchAgent (a
-   `service do` block with `run [opt_bin/"kiri", "daemon"]`, `keep_alive true`,
-   log files under `var/log`). The CLI tools stay Homebrew's business:
-   `depends_on "docker"` and `"docker-compose"`, `"docker-buildx"` as
-   recommended deps, which is exactly the Lite split.
-3. **A cask for the app**: `Casks/kiri.rb` pointing at the dmg with its
-   SHA-256, `app "Kiri.app"`, `zap` listing `~/.kiri` and the LaunchAgent, for
-   people who want the window. `brew install --cask libracoder/kiri/kiri`.
-4. **Automate the bump**: Kiri CI's release step opens a PR on the tap with
-   the new version and checksums (formula from the source tarball, cask from
-   the dmg) whenever it publishes a release; `brew bump-formula-pr` does most
-   of this.
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    kiri.url = "github:libracoder/kiri";
+    kiri.inputs.nixpkgs.follows = "nixpkgs";
+  };
 
-Open questions before building it: whether the formula should build the
-guest (`cargo xtask guest` needs the aarch64 musl target and a kernel image,
-which Homebrew will not do) or download Kiri's prebuilt guest image at first
-run as Lite does today; and whether the virtualization entitlement survives
-a Homebrew-built binary (it needs signing with the entitlement, which the
-formula can do with `codesign --sign -` ad hoc for local use).
+  outputs = { nixpkgs, kiri, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        kiri.nixosModules.default
+        {
+          services.kiri = {
+            enable = true;
+            users = [ "alice" ];
+            # package = kiri.packages.x86_64-linux.kiri-lite;
+            # enableDockerCli = true; # defaults to !config.virtualisation.docker.enable
+            # socketGroup = "kiri";
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+Enabling `services.kiri` loads the kernel modules Kiri uses (`overlay`,
+`br_netfilter`, `nf_tables`, `tun`, `loop`, `veth`), turns on IPv4 forwarding
+and polkit by default, creates `services.kiri.socketGroup` with
+`services.kiri.users` as members, links `/libexec/docker/cli-plugins` into
+`/run/current-system/sw`, configures NetworkManager to leave Kiri's bridges and
+veths unmanaged, puts NixOS's host tools (`kmod`, `iproute2`, `util-linux`,
+`e2fsprogs`, `nftables`, `iptables`, `coreutils`, `procps`) on the unit's
+`PATH`, and runs `kiri.service` with the same cgroup delegation, resource
+limits and `/run/docker.sock` fallback link as `packaging/linux/kiri.service`.
+
+## Homebrew
+
+The official tap is [`libracoder/homebrew-kiri`](https://github.com/libracoder/homebrew-kiri),
+which offers both a cask (for the desktop app in `/Applications`) and a formula
+(for headless CLI and `brew services` workflows):
+
+- **Cask (`Casks/kiri.rb`)**: `brew install --cask libracoder/kiri/kiri`.
+  Installs `Kiri.app` from `Kiri-<v>-<arch>.dmg` into `/Applications`, updates
+  in place via Kiri's signed updater, and cleans up setup state on
+  `brew uninstall --zap --cask kiri`.
+- **Formula (`Formula/kiri.rb`)**: `brew install libracoder/kiri/kiri`.
+  Installs the signed, notarized `Kiri.app` from `Kiri-<v>-<arch>.tar.gz`
+  (preserving its `com.apple.security.virtualization` entitlement) under
+  `$(brew --prefix)/opt/kiri/libexec/Kiri.app`, symlinks `$(brew --prefix)/bin/kiri`,
+  and defines a `brew services` LaunchAgent (`brew services start kiri`).
+  Persisted paths written by `kiri setup` use the version-independent
+  `opt/kiri/libexec/Kiri.app` symlink so `brew upgrade kiri` never leaves stale
+  `Cellar` paths behind, `kiri setup` coexists with `homebrew.mxcl.kiri.plist`
+  without writing a duplicate LaunchAgent, and in-app self-update defers to
+  `brew upgrade kiri`. Both entries conflict with one another so only one owns
+  the engine at a time.
+- **Release automation**: mirroring a release to GitHub updates both
+  `Casks/kiri.rb` and `Formula/kiri.rb` from `SHA256SUMS` and opens a pull
+  request on `libracoder/homebrew-kiri`.

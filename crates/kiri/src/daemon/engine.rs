@@ -1457,14 +1457,23 @@ fn fingerprint(bytes: &[u8]) -> (usize, u64) {
 /// How to restart the engine itself on this system, for the warning: the
 /// window's Stop and Quit leave it running.
 fn restart_hint() -> String {
-    if cfg!(target_os = "macos") {
-        format!("`launchctl kickstart -k gui/$(id -u)/{}`", crate::flavor::AGENT.get())
-    } else if std::path::Path::new("/run/systemd/system").exists() {
-        "`sudo systemctl restart kiri`".into()
-    } else if std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_ascii_lowercase().contains("microsoft")) {
-        "`wsl -d kiri -u root kiri-start --restart` in a Windows terminal".into()
-    } else {
-        "stop and start `kiri daemon`".into()
+    #[cfg(target_os = "macos")]
+    {
+        if crate::setup::is_homebrew_service_active() {
+            "`brew services restart kiri`".into()
+        } else {
+            format!("`launchctl kickstart -k gui/$(id -u)/{}`", crate::flavor::AGENT.get())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if std::path::Path::new("/run/systemd/system").exists() {
+            "`sudo systemctl restart kiri`".into()
+        } else if std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_ascii_lowercase().contains("microsoft")) {
+            "`wsl -d kiri -u root kiri-start --restart` in a Windows terminal".into()
+        } else {
+            "stop and start `kiri daemon`".into()
+        }
     }
 }
 

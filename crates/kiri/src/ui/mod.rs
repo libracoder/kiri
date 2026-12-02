@@ -1405,9 +1405,14 @@ fn feed_check_inner(manual: bool) {
         return;
     }
     recheck::checked();
-    // Linux's kiri comes from a .deb or .rpm: the feed only says whether a
-    // newer one exists, and About links to the releases page, so no card.
-    if cfg!(target_os = "linux") {
+    // Linux's kiri comes from a .deb or .rpm, and Homebrew's formula lives in
+    // Cellar: the feed only says whether a newer one exists, so no self-update
+    // card is shown.
+    #[cfg(target_os = "macos")]
+    let package_managed = update::managed_by_homebrew_formula();
+    #[cfg(not(target_os = "macos"))]
+    let package_managed = cfg!(target_os = "linux");
+    if package_managed {
         match update::latest() {
             Ok(r) => update_state("package", update::newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r.version.as_str()), None),
             Err(e) => update_state("error", None, Some(e.to_string())),

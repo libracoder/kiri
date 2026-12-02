@@ -51,16 +51,18 @@ Make sure you have one of:
 macOS, with Homebrew:
 
 ```bash
-brew install --cask libracoder/kiri/kiri
+brew install --cask libracoder/kiri/kiri   # desktop app in /Applications
+# or headless CLI + daemon service:
+brew install libracoder/kiri/kiri && brew services start kiri && kiri setup
 ```
 
 Or download the installer for your system:
 
 | Platform | Get it |
 |----------|--------|
-| macOS 14+ (Apple silicon or Intel) | `.dmg` from [runkiri.com/releases](https://runkiri.com/releases/), or `brew install --cask libracoder/kiri/kiri` |
+| macOS 14+ (Apple silicon or Intel) | `.dmg` from [runkiri.com/releases](https://runkiri.com/releases/), `brew install --cask libracoder/kiri/kiri` (app), or `brew install libracoder/kiri/kiri` (CLI formula) |
 | Windows 10 and 11 (x86-64 or Arm, through WSL 2) | `.msi` from [runkiri.com/releases](https://runkiri.com/releases/) |
-| Linux (Ubuntu, Fedora and others) | `.deb` or `.rpm` from [runkiri.com/releases](https://runkiri.com/releases/) |
+| Linux (Ubuntu, Fedora, NixOS and others) | `.deb` or `.rpm` from [runkiri.com/releases](https://runkiri.com/releases/), or `github:libracoder/kiri` Nix flake (`services.kiri.enable = true;`) |
 
 The first time you open Kiri, it sets up a `kiri` Docker context. Kiri updates itself, and checks each new release's signature first.
 

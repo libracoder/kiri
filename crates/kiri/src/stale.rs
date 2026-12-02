@@ -37,5 +37,12 @@ fn our_kiri() -> Option<PathBuf> {
         return Some(exe);
     }
     let snap = std::env::var_os("SNAP").map(|s| PathBuf::from(s).join("usr/bin/kiri"));
-    [snap, Some(PathBuf::from("/usr/bin/kiri"))].into_iter().flatten().find(|p| p.is_file())
+    [
+        snap,
+        Some(PathBuf::from("/run/current-system/sw/bin/kiri")),
+        Some(PathBuf::from("/usr/bin/kiri")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
 }

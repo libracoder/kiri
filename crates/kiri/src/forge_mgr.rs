@@ -237,6 +237,7 @@ fn bundled_candidates() -> Vec<PathBuf> {
         "/var/lib/kiri/forge/bin/kiri-forge",
         "/usr/libexec/kiri/kiri-forge",
         "/usr/lib/kiri/kiri-forge",
+        "/run/current-system/sw/bin/kiri-forge",
         "/usr/local/bin/kiri-forge",
         "/usr/bin/kiri-forge",
     ] {

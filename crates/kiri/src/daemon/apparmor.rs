@@ -179,7 +179,10 @@ pub fn stamp(text: &str) -> String {
 /// `apparmor_parser`: on PATH, else where distributions put it.
 pub fn find_parser(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let dirs = path.map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default();
-    dirs.into_iter().chain(["/usr/sbin", "/sbin", "/usr/bin"].map(PathBuf::from)).map(|d| d.join("apparmor_parser")).find(|p| p.is_file())
+    dirs.into_iter()
+        .chain(["/usr/sbin", "/sbin", "/usr/bin", "/run/current-system/sw/bin"].map(PathBuf::from))
+        .map(|d| d.join("apparmor_parser"))
+        .find(|p| p.is_file())
 }
 
 /// Whether what `apparmor_parser` printed means it was not allowed to load

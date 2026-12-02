@@ -783,15 +783,22 @@ fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
 }
 
-/// A docker CLI: on PATH, else the one bundled in Kiri.app (or Kiri's bin folder on Windows).
+/// A docker CLI: on PATH, else the one bundled in Kiri.app or `libexec/kiri/bin` (or Kiri's bin folder on Windows).
 #[cfg(unix)]
 pub fn docker_cli() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH")
         .and_then(|p| std::env::split_paths(&p).map(|d| d.join("docker")).find(|d| crate::tools::is_usable_docker_cli(d)));
     on_path
         .or_else(|| {
-            let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-            Some(exe.parent()?.join("../Resources/bin/docker")).filter(|d| d.is_file())
+            let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))?;
+            let dir = exe.parent()?;
+            [
+                dir.join("../Resources/bin/docker"),
+                dir.join("../libexec/kiri/bin/docker"),
+                dir.join("docker"),
+            ]
+            .into_iter()
+            .find(|d| d.is_file())
         })
         .or_else(lite_cli)
 }
