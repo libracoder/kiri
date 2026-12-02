@@ -2463,6 +2463,16 @@ t unpause "running" bash -c "$D unpause lim >/dev/null && $D inspect -f '{{.Stat
 t unpause-works "Welcome" $D exec lim wget -qO- http://127.0.0.1
 t update-memory "268435456" bash -c "$D update --memory 256m lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
 t update-cpus "200000 100000" bash -c "$D update --cpus 2 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/cpu.max"
+t update-clear-cpu-quota "-1 60000 0|max 60000|max 60000" bash -ec "
+  id=\$($D run -d --cpu-period 60000 --cpu-quota 30000 alpine sleep 120)
+  trap '$D rm -f \"\$id\" >/dev/null' EXIT
+  $D update --cpu-quota=-1 \"\$id\" >/dev/null
+  config=\$($D inspect -f '{{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}} {{.HostConfig.NanoCpus}}' \"\$id\")
+  live=\$($D exec \"\$id\" cat /sys/fs/cgroup/cpu.max)
+  $D restart -t 1 \"\$id\" >/dev/null
+  again=\$($D exec \"\$id\" cat /sys/fs/cgroup/cpu.max)
+  echo \"\$config|\$live|\$again\"
+"
 t update-kept "268435456" bash -c "$D restart -t 1 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
 t update-restart-policy "always" bash -c "$D update --restart always lim >/dev/null && $D inspect -f '{{.HostConfig.RestartPolicy.Name}}' lim"
 t restart-policy-refused "update=1 policy=no run=125" bash -c "

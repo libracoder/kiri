@@ -53,6 +53,8 @@ link-missing	#600	a missing --link container was a 404, so the docker CLI pulled
 netns-missing	#600	a missing --network container: was a 404, so the docker CLI pulled the image first
 limit-shares-default	#612	--cpu-shares 1024, Docker's default, gave less CPU weight than setting nothing
 limit-shares-inspect	#612	inspect did not give back the --cpu-shares asked for
+update-clear-cpu-quota	#129	docker update --cpu-quota=-1 succeeded but kept throttling the container, including after a restart
+crates/kiri/src/daemon/api.rs::a_cpu_quota_can_be_removed_and_set_again	#129	limits_from and Limits did not preserve signed --cpu-quota=-1 across create, update, --cpus, period-only updates, and persisted 0.3.0 records
 status-tag	#612	an image tag answered 204, not Docker's 201
 status-connect	#612	network connect answered 204, not Docker's 200
 status-disconnect	#612	network disconnect answered 204, not Docker's 200

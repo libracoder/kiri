@@ -783,7 +783,8 @@ pub struct Link {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub memory_max: u64,
-    pub cpu_quota: u64,
+    /// Docker's signed CpuQuota: a negative value removes the limit.
+    pub cpu_quota: i64,
     pub cpu_period: u32,
     pub cpu_weight: u32,
     pub pids_max: u32,
@@ -800,6 +801,12 @@ pub struct Limits {
 }
 
 impl Limits {
+    pub fn nano_cpus(&self) -> i64 {
+        let nanos = i128::from(self.cpu_quota.max(0)) * 1_000_000_000;
+        let cpus = nanos.checked_div(i128::from(self.cpu_period)).unwrap_or(0);
+        i64::try_from(cpus).unwrap_or(i64::MAX)
+    }
+
     /// `HostConfig.MemorySwap` as Docker reports it: twice the memory limit
     /// when only that was given (containers saved before `memory_swap` too).
     pub fn memory_swap(&self) -> i64 {
@@ -823,7 +830,8 @@ impl Limits {
     pub fn wire(&self) -> kiri_proto::Limits {
         kiri_proto::Limits {
             memory_max: self.memory_max,
-            cpu_quota: self.cpu_quota,
+            // The guest represents unlimited CPU time as zero.
+            cpu_quota: self.cpu_quota.max(0) as u64,
             cpu_period: self.cpu_period,
             cpu_weight: self.cpu_weight,
             pids_max: self.pids_max,

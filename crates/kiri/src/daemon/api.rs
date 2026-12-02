@@ -3548,14 +3548,18 @@ pub(super) fn limits_from(h: &Value, base: super::engine::Limits) -> Result<supe
     // Only a memory limit: as much swap again, which Docker writes down.
     l.memory_swap = l.memory_swap();
     if let Some(n) = h["NanoCpus"].as_u64().filter(|n| *n > 0) {
-        // --cpus 1.5 → 150 ms of CPU time every 100 ms.
+        // --cpus 1.5 -> 150 ms of CPU time every 100 ms.
         l.cpu_period = 100_000;
-        l.cpu_quota = n * 100_000 / 1_000_000_000;
+        l.cpu_quota = (n / 10_000) as i64;
     }
-    if let Some(q) = h["CpuQuota"].as_i64().filter(|q| *q > 0) {
-        l.cpu_quota = q as u64;
-        l.cpu_period = u32::try_from(h["CpuPeriod"].as_u64().filter(|p| *p > 0).unwrap_or(100_000))
-            .map_err(|_| Error::BadRequest("CpuPeriod is too large".into()))?;
+    if let Some(period) = h["CpuPeriod"].as_u64().filter(|p| *p > 0) {
+        l.cpu_period = u32::try_from(period).map_err(|_| Error::BadRequest("CpuPeriod is too large".into()))?;
+    }
+    if let Some(q) = h["CpuQuota"].as_i64().filter(|q| *q != 0) {
+        l.cpu_quota = q;
+        if q > 0 && l.cpu_period == 0 {
+            l.cpu_period = 100_000;
+        }
     }
     if let Some(shares) = h["CpuShares"].as_u64().filter(|s| *s > 0) {
         l.cpu_shares = shares;
@@ -4354,7 +4358,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             "ReadonlyRootfs": c.spec.readonly_rootfs,
             "ShmSize": if c.spec.limits.shm_size > 0 { c.spec.limits.shm_size } else { 64 << 20 },
             "Memory": c.spec.limits.memory_max,
-            "NanoCpus": if c.spec.limits.cpu_period > 0 { c.spec.limits.cpu_quota * 1_000_000_000 / u64::from(c.spec.limits.cpu_period) } else { 0 },
+            "NanoCpus": c.spec.limits.nano_cpus(),
             "CpuQuota": c.spec.limits.cpu_quota,
             "CpuPeriod": c.spec.limits.cpu_period,
             // Containers saved before the shares were kept have only the
@@ -8168,6 +8172,88 @@ mod network_option_tests {
         assert!(!super::binfmt_runs_amd64(&qemu.replace("02003e00", "0200b700")));
         assert!(!super::binfmt_runs_amd64("enabled\nmagic 7f454c4601010100000000000000000002000300\n"));
         assert!(!super::binfmt_runs_amd64("enabled\nextension .exe\n"));
+    }
+
+    #[test]
+    fn a_cpu_quota_can_be_removed_and_set_again() {
+        let set = limits_from(&json!({"CpuPeriod": 60_000, "CpuQuota": 30_000}), Default::default()).unwrap();
+        assert_eq!(set.nano_cpus(), 500_000_000);
+        for update in [json!({}), json!({"CpuQuota": 0})] {
+            assert_eq!(limits_from(&update, set).unwrap(), set);
+        }
+        let unlimited = limits_from(&json!({"CpuQuota": -1}), set).unwrap();
+        assert_eq!((unlimited.cpu_quota, unlimited.cpu_period, unlimited.nano_cpus()), (-1, 60_000, 0));
+        assert_eq!(unlimited.wire().cpu_quota, 0);
+        assert_eq!(unlimited.wire().cpu_period, 60_000);
+
+        let restored = limits_from(&json!({"CpuQuota": 15_000}), unlimited).unwrap();
+        assert_eq!((restored.wire().cpu_quota, restored.cpu_period, restored.nano_cpus()), (15_000, 60_000, 250_000_000));
+
+        // `--cpus 1.5` after `--cpu-quota=-1` resets period to 100_000 and quota to 150_000.
+        let by_cpus = limits_from(&json!({"NanoCpus": 1_500_000_000u64}), unlimited).unwrap();
+        assert_eq!((by_cpus.cpu_quota, by_cpus.cpu_period, by_cpus.nano_cpus()), (150_000, 100_000, 1_500_000_000));
+        assert_eq!((by_cpus.wire().cpu_quota, by_cpus.wire().cpu_period), (150_000, 100_000));
+
+        // Period-only update preserves the active quota.
+        let new_period = limits_from(&json!({"CpuPeriod": 50_000}), by_cpus).unwrap();
+        assert_eq!((new_period.cpu_quota, new_period.cpu_period, new_period.nano_cpus()), (150_000, 50_000, 3_000_000_000));
+
+        // Initial container creation (`api::create`) with `--cpu-quota=-1` and inspect round-trip.
+        let initial_unlimited = limits_from(&json!({"CpuQuota": -1}), Default::default()).unwrap();
+        assert_eq!((initial_unlimited.cpu_quota, initial_unlimited.cpu_period, initial_unlimited.nano_cpus()), (-1, 0, 0));
+        assert_eq!((initial_unlimited.wire().cpu_quota, initial_unlimited.wire().cpu_period), (0, 0));
+
+        let root = std::env::temp_dir().join(format!(
+            "kiri-cpu-quota-create-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["sleep", "10"]},
+            "rootfs": {"type": "layers", "diff_ids": []}
+        });
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = w.finish().unwrap();
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config("empty:local".into(), &cfg_digest, &cfg, Vec::new()))
+            .unwrap();
+        let create_body = json!({
+            "Image": "empty:local",
+            "HostConfig": {"NetworkMode": "none", "CpuQuota": -1}
+        });
+        let create_req = super::super::http::Request::internal(
+            "POST",
+            "/containers/create",
+            &[],
+            serde_json::to_vec(&create_body).unwrap(),
+        );
+        let cid = super::create(&create_req, &engine).unwrap()["Id"].as_str().unwrap().to_owned();
+        let inspected = engine
+            .with(&cid, |c| super::inspect(c, &[], &[]))
+            .unwrap();
+        assert_eq!(inspected["HostConfig"]["CpuQuota"], -1);
+        assert_eq!(inspected["HostConfig"]["CpuPeriod"], 0);
+        assert_eq!(inspected["HostConfig"]["NanoCpus"], 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Backwards-compatible serde deserialization of persisted 0.3.0 unsigned `cpu_quota` JSON
+        // and round-trip of negative `cpu_quota`.
+        let saved_v030: super::super::engine::Limits = serde_json::from_str(
+            r#"{"memory_max":0,"cpu_quota":50000,"cpu_period":100000,"cpu_weight":0,"pids_max":0}"#,
+        )
+        .unwrap();
+        assert_eq!((saved_v030.cpu_quota, saved_v030.cpu_period, saved_v030.nano_cpus()), (50_000, 100_000, 500_000_000));
+        assert_eq!(saved_v030.wire().cpu_quota, 50_000);
+
+        let persisted = serde_json::to_string(&unlimited).unwrap();
+        let reloaded: super::super::engine::Limits = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(reloaded, unlimited);
     }
 
     #[test]

@@ -55,6 +55,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `missing-start-error`, `missing-said-once`, `run-user-unknown`, `run-user-unknown-said-once`, `init-missing-127`, `exec-user-unknown`, `exec-user-unknown-exit`, `exec-user-unknown-said-once`, `exec-missing-127`, `crates/kiri-init/src/linux/container.rs::a_refused_start_is_the_reason_alone`, `crates/kiri-init/src/linux/container.rs::an_exec_status_pipe_says_why_it_was_refused`, `crates/kiri-init/src/linux/container.rs::a_command_on_no_path_directory_is_not_found`, `crates/kiri/src/daemon/engine.rs::an_exec_with_an_unknown_user_is_a_bad_request`, `crates/kiri/src/daemon/engine.rs::an_exec_user_is_looked_up_as_docker_looks`
 
+### #1120 Clear a container's CPU quota on update (unreleased)
+- Fixes: the CPU quota reset in #129 (`docker update --cpu-quota=-1` left the previous quota in `cpu.max`)
+- Caused: none known
+- Caused by: -
+- Check: `update-clear-cpu-quota`, `crates/kiri/src/daemon/api.rs::a_cpu_quota_can_be_removed_and_set_again`
+
 ### #1117 Enable Landlock in the macOS guest kernel (unreleased)
 - Fixes: #1114 (`guest/kernel/kiri.config` omitted `CONFIG_SECURITY_LANDLOCK=y`, so unprivileged containers received `ENOSYS` when installing Landlock filesystem restrictions)
 - Caused: none known
