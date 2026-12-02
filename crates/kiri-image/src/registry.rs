@@ -1836,8 +1836,8 @@ impl Client {
             return Ok((basic, Duration::from_secs(300)));
         }
         let params = parse_challenge(challenge);
-        let scope = params.get("scope").cloned().unwrap_or_else(|| default_scope.to_owned());
-        let (token, ttl) = self.token(&params, Some(&scope), registry, plain_http)?;
+        let scope = merge_scopes(params.get("scope").map(String::as_str), default_scope);
+        let (token, ttl) = self.token(&params, (!scope.is_empty()).then_some(scope.as_str()), registry, plain_http)?;
         Ok((format!("Bearer {token}"), ttl))
     }
 
@@ -2167,6 +2167,43 @@ fn printable(text: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Merges Bearer `scope` tokens from a `WWW-Authenticate` challenge with
+/// `default_scope` so a narrower challenge (such as `pull` from a `HEAD` probe
+/// during `push`) preserves every requested action (`pull,push`).
+fn merge_scopes(challenge_scope: Option<&str>, default_scope: &str) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_resource: HashMap<String, Vec<String>> = HashMap::new();
+    let mut extras: Vec<String> = Vec::new();
+
+    for raw in [default_scope].into_iter().chain(challenge_scope).flat_map(str::split_ascii_whitespace) {
+        match raw.rsplit_once(':') {
+            Some((resource, acts)) if resource.contains(':') => {
+                let entry = by_resource.entry(resource.to_owned()).or_insert_with(|| {
+                    order.push(resource.to_owned());
+                    Vec::new()
+                });
+                for act in acts.split(',').filter(|a| !a.is_empty()) {
+                    if !entry.iter().any(|existing| existing == act) {
+                        entry.push(act.to_owned());
+                    }
+                }
+            }
+            _ => {
+                if !extras.iter().any(|existing| existing == raw) {
+                    extras.push(raw.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut merged: Vec<String> = order
+        .into_iter()
+        .map(|resource| format!("{resource}:{}", by_resource.remove(&resource).unwrap_or_default().join(",")))
+        .collect();
+    merged.extend(extras);
+    merged.join(" ")
 }
 
 /// Parses `Bearer realm="…",service="…",scope="…"`.
@@ -2565,6 +2602,23 @@ mod tests {
             let blobs = asked.lock().unwrap().iter().filter(|p| p.contains("/blobs/")).count();
             assert_eq!(blobs, usize::from(case != "malformed"), "{case}: blob requests");
         }
+    }
+
+    #[test]
+    fn merges_challenge_and_default_bearer_scopes() {
+        assert_eq!(merge_scopes(Some("repository:ns/app:pull"), "repository:ns/app:pull,push"), "repository:ns/app:pull,push");
+        assert_eq!(merge_scopes(None, "repository:ns/app:pull,push"), "repository:ns/app:pull,push");
+        assert_eq!(merge_scopes(Some(""), "repository:ns/app:pull,push"), "repository:ns/app:pull,push");
+        assert_eq!(
+            merge_scopes(Some("repository:ns/app:pull repository:base/img:pull"), "repository:ns/app:pull,push"),
+            "repository:ns/app:pull,push repository:base/img:pull"
+        );
+        assert_eq!(
+            merge_scopes(Some("repository:localhost:5000/app:pull,delete"), "repository:localhost:5000/app:pull,push"),
+            "repository:localhost:5000/app:pull,push,delete"
+        );
+        assert_eq!(merge_scopes(Some("repository:ns/app:pull"), ""), "repository:ns/app:pull");
+        assert_eq!(merge_scopes(None, ""), "");
     }
 
     #[test]
@@ -5256,5 +5310,119 @@ mod tests {
         assert_eq!(media_type, "application/vnd.oci.image.manifest.v2+json");
         assert!(got.starts_with(b"{\"schemaVersion\":2"));
         assert_eq!(server.join().unwrap(), 3);
+    }
+
+    /// Reproduces #1159: `HEAD` on a blob yields a Bearer challenge with
+    /// `scope="repository:...:pull"`, while `push()` needs `pull,push`.
+    #[test]
+    fn a_push_keeps_pull_push_scope_when_head_challenges_with_pull() {
+        fn pct_decode(s: &str) -> String {
+            let mut out = Vec::with_capacity(s.len());
+            let b = s.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' && i + 2 < b.len() {
+                    if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                } else if b[i] == b'+' {
+                    out.push(b' ');
+                    i += 1;
+                    continue;
+                }
+                out.push(b[i]);
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let (root, store, image) = push_image("scope-1159");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let srv_host = host.clone();
+        let scopes_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let scopes_log = scopes_seen.clone();
+
+        let server = std::thread::spawn(move || {
+            'conns: for c in listener.incoming() {
+                let c = c.unwrap();
+                let mut first = [0u8; 1];
+                if c.peek(&mut first).unwrap_or(0) == 1 && first[0] == 0x16 {
+                    let _ = std::io::Write::write_all(&mut &c, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let mut c = std::io::BufReader::new(c);
+                loop {
+                    let mut head = String::new();
+                    let mut line = String::new();
+                    while line != "\r\n" {
+                        line.clear();
+                        if std::io::BufRead::read_line(&mut c, &mut line).unwrap_or(0) == 0 {
+                            continue 'conns;
+                        }
+                        head.push_str(&line);
+                    }
+                    let req_line = head.lines().next().unwrap_or_default().to_owned();
+                    if req_line.starts_with("QUIT") {
+                        break 'conns;
+                    }
+                    let len: usize = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    std::io::Read::read_exact(&mut c, &mut body).unwrap();
+
+                    let path = req_line.split(' ').nth(1).unwrap_or_default().to_owned();
+                    let auth = head
+                        .lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim().to_owned()))
+                        .unwrap_or_default();
+
+                    if req_line.starts_with("GET /v2/ ") {
+                        let _ = std::io::Write::write_all(c.get_mut(), b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        continue 'conns;
+                    }
+                    let reply = if let Some(q) = path.strip_prefix("/token?") {
+                        let scope = q.split('&').find_map(|kv| kv.strip_prefix("scope=")).map(pct_decode).unwrap_or_default();
+                        scopes_log.lock().unwrap().push(scope.clone());
+                        let json = serde_json::json!({"token": format!("tok:{scope}"), "expires_in": 300}).to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}", json.len())
+                    } else if req_line.starts_with("HEAD ") {
+                        if let Some(granted) = auth.strip_prefix("Bearer tok:") {
+                            if granted.contains("pull") {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cnb\"\r\nContent-Length: 0\r\n\r\n".to_owned()
+                            }
+                        } else {
+                            format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{srv_host}/token\",service=\"reg\",scope=\"repository:t:pull\"\r\nContent-Length: 0\r\n\r\n"
+                            )
+                        }
+                    } else if req_line.starts_with("POST ") {
+                        if auth.strip_prefix("Bearer tok:").is_some_and(|s| s.contains("push") && s.contains("pull")) {
+                            "HTTP/1.1 202 Accepted\r\nLocation: /v2/t/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cnb\"\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        }
+                    } else if auth.strip_prefix("Bearer tok:").is_some_and(|s| s.contains("push")) {
+                        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    } else {
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cnb\"\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    };
+                    std::io::Write::write_all(c.get_mut(), reply.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let target = Reference::parse(&format!("{host}/t:1")).unwrap();
+        let pushed = listing(&[&host]).push(&store, &image, &target, &|_| {});
+        quit(&host);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        pushed.unwrap();
+        let seen = scopes_seen.lock().unwrap();
+        assert_eq!(seen.as_slice(), ["repository:t:pull,push"]);
     }
 }
