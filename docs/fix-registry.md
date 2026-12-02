@@ -49,6 +49,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `volume-subpath-dir`, `volume-subpath-file`, `volume-subpath-nested-no-loop`, `volume-subpath-symlink-confined`, `volume-subpath-missing-fails`, `crates/kiri/src/daemon/api.rs::volume_subpath_validates_encodes_and_prevents_orphan_volumes`, `crates/kiri-init/src/linux/container.rs::volume_subpath_confines_symlinks_detects_files_and_rejects_missing`
 
+### #1109 Skip `ipconfig.exe` probe on published port starts when `kiri-win` reported host IPs or WSL interop is off (unreleased)
+- Fixes: no issue (starting a container with `-p` on Windows stalled for 10 s because WSL's NAT `eth0` address was absent from `kiri-win`'s host IP list, causing `is_windows_host_ip` to spawn `ipconfig.exe` inside Kiri's interop-disabled WSL distro where `/init` timed out after 10 s)
+- Caused: none known
+- Caused by: #857
+- Check: `crates/kiri/src/daemon/ports.rs::a_list_from_windows_answers_without_running_ipconfig`, `crates/kiri/src/daemon/ports.rs::persisted_windows_host_ips_round_trip_without_running_ipconfig`, `crates/kiri/src/daemon/ports.rs::ipconfig_runs_while_windows_has_sent_no_list`, `crates/kiri/src/daemon/ports.rs::wsl_interop_guard_skips_ipconfig_when_interop_is_disabled`
+
 ### #1122 Refuse container starts and execs whose user or command cannot be found (unreleased)
 - Fixes: #1121 (`docker run` with an unknown user or a missing bare command on `$PATH` and `docker exec -u` with an unknown user or group started a process that wrote the reason to its stderr and exited 127 instead of refusing the request with Docker's API error)
 - Caused: #1131 (`exec_create` waited on `start_gate` before reading `/etc/passwd`, delaying `POST /exec/{id}/start` during a volume fill until a concurrent `docker pause` froze the container and caused `start-stall-exec` in `e2e-linux` to receive `409` on TCP upgrade)
@@ -411,7 +417,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #640, #218, #761 Windows: forward published UDP and host-IP/LAN TCP ports to WSL 2, and write `kiri diag report --out` on the Windows filesystem (unreleased)
 - Fixes: #640 [Windows] Published UDP Ports Are Not Forwarding Packets to Containers; #218 Windows: publishing a port on a host IP (-p IP:port:port) fails with 'Address not available (os error 99)'; 0.0.0.0 is loopback-only; #761 `kiri diag report --out <path>` on Windows wrote inside the WSL rootfs instead of the Windows path
-- Caused: none known
+- Caused: #1109 (in WSL 2 NAT mode, WSL's own `eth0` address was missing from `kiri-win`'s host IP list so `is_windows_host_ip` fell back to spawning `ipconfig.exe`, stalling container starts with published ports for 10 s when WSL interop was disabled)
 - Caused by: -
 - Check: `crates/kiri-win/src/ports.rs`, `crates/kiri/src/daemon/ports.rs`, `crates/kiri/src/wsl.rs`
 

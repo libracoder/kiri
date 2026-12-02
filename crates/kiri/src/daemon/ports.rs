@@ -261,72 +261,82 @@ pub struct PublishedPort {
     pub host_port: u16,
 }
 
-static WINDOWS_HOST_IPS: Mutex<Option<BTreeSet<IpAddr>>> = Mutex::new(None);
+static WINDOWS_HOST_IPS: Mutex<Option<KnownHostIps>> = Mutex::new(None);
 static LAST_IPCONFIG_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// The Windows host interface addresses the daemon knows of.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KnownHostIps {
+    addresses: BTreeSet<IpAddr>,
+    /// `kiri-win` sent this list, so an address missing from it is not the
+    /// host's.
+    from_windows: bool,
+}
+
+impl KnownHostIps {
+    /// A list as `kiri-win` sent it (online or offline). Loopback is always
+    /// included, and `from_windows` stays true even when the PC is offline
+    /// and reports only loopback addresses.
+    fn reported_by_windows(ips: &[String]) -> Self {
+        let loopback = [IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)];
+        let mut addresses = BTreeSet::from(loopback);
+        addresses.extend(
+            ips.iter().filter_map(|s| parse_host_ip(s)).filter(|ip| !ip.is_unspecified() && !ip.is_multicast()),
+        );
+        Self { addresses, from_windows: true }
+    }
+}
+
 /// Parses a bare or bracketed IPv4/IPv6 host address, stripping any `%scope`
-/// suffix and canonicalizing IPv4-mapped IPv6 addresses.
+/// suffix and canonicalising IPv4-mapped IPv6 addresses.
 pub fn parse_host_ip(s: &str) -> Option<IpAddr> {
     let bare = s.trim().strip_prefix('[').and_then(|i| i.strip_suffix(']')).unwrap_or(s.trim());
     let bare = bare.split('%').next().unwrap_or(bare);
+    let bare = bare.strip_prefix('[').and_then(|i| i.strip_suffix(']')).unwrap_or(bare);
     bare.parse::<IpAddr>().ok().map(|a| a.to_canonical())
 }
 
 /// Records the Windows host interface IPs pushed by `kiri-win` and persists
 /// them in the daemon state directory when the list changes so container
-/// starts after a daemon restart still recognize Windows interface addresses.
+/// starts after a daemon restart still recognise Windows interface addresses.
 pub fn set_windows_host_ips(ips: &[String]) {
-    let mut set = BTreeSet::from([
-        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-    ]);
-    for s in ips {
-        if let Some(ip) = parse_host_ip(s)
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
-        {
-            set.insert(ip);
-        }
-    }
+    let dir = super::state_dir().ok();
+    set_windows_host_ips_in(&WINDOWS_HOST_IPS, dir.as_deref(), ips);
+}
+
+fn set_windows_host_ips_in(
+    known: &Mutex<Option<KnownHostIps>>,
+    state_dir: Option<&std::path::Path>,
+    ips: &[String],
+) {
+    let reported = KnownHostIps::reported_by_windows(ips);
+    let list: Vec<String> = reported.addresses.iter().map(ToString::to_string).collect();
     {
-        let mut guard = WINDOWS_HOST_IPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = known.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = load_persisted_windows_host_ips();
+            *guard = load_persisted_windows_host_ips_from(state_dir);
         }
-        if guard.as_ref() == Some(&set) {
+        if guard.as_ref() == Some(&reported) {
             return;
         }
-        *guard = Some(set.clone());
+        *guard = Some(reported);
     }
-    if let Ok(dir) = super::state_dir() {
-        let list: Vec<String> = set.iter().map(ToString::to_string).collect();
-        if let Ok(bytes) = serde_json::to_vec(&list) {
-            let tmp = dir.join("win-host-ips.json.tmp");
-            let path = dir.join("win-host-ips.json");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+    if let Some(dir) = state_dir
+        && let Ok(bytes) = serde_json::to_vec(&list)
+    {
+        let tmp = dir.join("win-host-ips.json.tmp");
+        let path = dir.join("win-host-ips.json");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
         }
     }
 }
 
-fn load_persisted_windows_host_ips() -> Option<BTreeSet<IpAddr>> {
-    let path = super::state_dir().ok()?.join("win-host-ips.json");
+fn load_persisted_windows_host_ips_from(state_dir: Option<&std::path::Path>) -> Option<KnownHostIps> {
+    let path = state_dir?.join("win-host-ips.json");
     let bytes = std::fs::read(path).ok()?;
     let list: Vec<String> = serde_json::from_slice(&bytes).ok()?;
-    let mut set = BTreeSet::from([
-        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-    ]);
-    for s in &list {
-        if let Some(ip) = parse_host_ip(s)
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
-        {
-            set.insert(ip);
-        }
-    }
-    Some(set)
+    Some(KnownHostIps::reported_by_windows(&list))
 }
 
 /// Extracts Windows host interface IPv4 and IPv6 addresses from `ipconfig.exe`
@@ -385,8 +395,75 @@ pub fn parse_ipconfig_addrs(output: &str) -> BTreeSet<IpAddr> {
     set
 }
 
+/// Pure check for whether Windows PE interop can execute inside this WSL 2
+/// distro without hanging for 10 s in `/init` (`UtilAcceptVsock` timeout):
+/// `/etc/wsl.conf` must not disable `[interop]`, at least one `WSLInterop`
+/// `binfmt_misc` handler must be `enabled`, and an interop socket must exist
+/// (`$WSL_INTEROP` or `/run/WSL/*_interop`).
+fn wsl_interop_enabled_in(
+    wsl_conf: Option<&str>,
+    binfmt_rules: &[Option<&str>],
+    has_env_socket: bool,
+    run_wsl_entries: Option<&[&str]>,
+) -> bool {
+    if let Some(conf) = wsl_conf {
+        let mut in_interop = false;
+        for raw in conf.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                in_interop = sec.trim().eq_ignore_ascii_case("interop");
+                continue;
+            }
+            if in_interop
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim().eq_ignore_ascii_case("enabled")
+                && matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off")
+            {
+                return false;
+            }
+        }
+    }
+    let binfmt_ok = binfmt_rules
+        .iter()
+        .flatten()
+        .any(|rule| rule.lines().next().map(str::trim) == Some("enabled"));
+    if !binfmt_ok {
+        return false;
+    }
+    has_env_socket
+        || run_wsl_entries.is_some_and(|names| names.iter().any(|n| n.ends_with("_interop")))
+}
+
+fn wsl_interop_enabled() -> bool {
+    let wsl_conf = std::fs::read_to_string("/etc/wsl.conf").ok();
+    let r1 = std::fs::read_to_string("/proc/sys/fs/binfmt_misc/WSLInterop").ok();
+    let r2 = std::fs::read_to_string("/proc/sys/fs/binfmt_misc/WSLInterop-late").ok();
+    let has_env_socket = std::env::var_os("WSL_INTEROP")
+        .is_some_and(|p| !p.is_empty() && std::path::Path::new(&p).exists());
+    let entries: Option<Vec<String>> = std::fs::read_dir("/run/WSL").ok().map(|rd| {
+        rd.flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    });
+    let entry_refs: Option<Vec<&str>> = entries
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    wsl_interop_enabled_in(
+        wsl_conf.as_deref(),
+        &[r1.as_deref(), r2.as_deref()],
+        has_env_socket,
+        entry_refs.as_deref(),
+    )
+}
+
 fn probe_windows_host_ips_from_wsl() -> Option<BTreeSet<IpAddr>> {
     let wsl = super::binds::wsl()?;
+    if !wsl_interop_enabled() {
+        return None;
+    }
     {
         let mut last = LAST_IPCONFIG_PROBE.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -413,24 +490,48 @@ pub fn is_windows_host_ip(ip: &str) -> bool {
     if addr.is_unspecified() || addr.is_multicast() {
         return false;
     }
+    lookup_host_ip(&WINDOWS_HOST_IPS, addr, probe_windows_host_ips_from_wsl)
+}
+
+/// Looks `addr` up in what is known, and runs `probe` only while `kiri-win`
+/// has sent no list. In NAT mode WSL's own address is never on that list, and
+/// where interop is off, as in Kiri's distro, `ipconfig.exe` takes 10 s to
+/// fail.
+fn lookup_host_ip(
+    known: &Mutex<Option<KnownHostIps>>,
+    addr: IpAddr,
+    probe: impl FnOnce() -> Option<BTreeSet<IpAddr>>,
+) -> bool {
+    let dir = super::state_dir().ok();
+    lookup_host_ip_in(known, dir.as_deref(), addr, probe)
+}
+
+fn lookup_host_ip_in(
+    known: &Mutex<Option<KnownHostIps>>,
+    state_dir: Option<&std::path::Path>,
+    addr: IpAddr,
+    probe: impl FnOnce() -> Option<BTreeSet<IpAddr>>,
+) -> bool {
     {
-        let mut guard = WINDOWS_HOST_IPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = known.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = load_persisted_windows_host_ips();
+            *guard = load_persisted_windows_host_ips_from(state_dir);
         }
-        if let Some(set) = guard.as_ref()
-            && set.contains(&addr)
-        {
-            return true;
+        if let Some(ips) = guard.as_ref() {
+            let listed = ips.addresses.contains(&addr);
+            if listed || ips.from_windows {
+                return listed;
+            }
         }
     }
-    if let Some(probed) = probe_windows_host_ips_from_wsl() {
-        let mut guard = WINDOWS_HOST_IPS.lock().unwrap_or_else(|e| e.into_inner());
-        let set = guard.get_or_insert_with(BTreeSet::new);
-        set.extend(probed);
-        return set.contains(&addr);
-    }
-    false
+    // Not under the lock: the probe waits for a Windows program.
+    let Some(probed) = probe() else {
+        return false;
+    };
+    let mut guard = known.lock().unwrap_or_else(|e| e.into_inner());
+    let ips = guard.get_or_insert_with(KnownHostIps::default);
+    ips.addresses.extend(probed);
+    ips.addresses.contains(&addr)
 }
 
 /// The WSL 2 distro's primary internal IPv4 address (`eth0` / default route
@@ -4416,6 +4517,105 @@ mod tests {
             super::host_egress_routes_for(Some("10.254.99.0/24"), false, &[], false),
             vec!["10.254.99.0/24"]
         );
+    }
+
+    #[test]
+    fn a_list_from_windows_answers_without_running_ipconfig() {
+        let probe = || panic!("ipconfig.exe must not run while Windows' list is known");
+        let online = std::sync::Mutex::new(Some(super::KnownHostIps::reported_by_windows(&["192.0.2.50".into()])));
+        assert!(super::lookup_host_ip_in(&online, None, "192.0.2.50".parse().unwrap(), probe));
+        assert!(super::lookup_host_ip_in(&online, None, "127.0.0.1".parse().unwrap(), probe));
+        assert!(!super::lookup_host_ip_in(&online, None, "198.51.100.1".parse().unwrap(), probe));
+
+        // Offline / Airplane-mode laptops report only loopback (or empty); kiri-win's
+        // report is still authoritative and must not trigger an ipconfig.exe probe.
+        for offline_ips in [&["127.0.0.1".to_owned(), "::1".to_owned()][..], &[][..]] {
+            let offline = std::sync::Mutex::new(Some(super::KnownHostIps::reported_by_windows(offline_ips)));
+            assert!(super::lookup_host_ip_in(&offline, None, "127.0.0.1".parse().unwrap(), probe));
+            assert!(super::lookup_host_ip_in(&offline, None, "::1".parse().unwrap(), probe));
+            assert!(!super::lookup_host_ip_in(&offline, None, "172.24.5.99".parse().unwrap(), probe));
+        }
+    }
+
+    #[test]
+    fn persisted_windows_host_ips_round_trip_without_running_ipconfig() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-win-host-ips-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let writer = std::sync::Mutex::new(None);
+        super::set_windows_host_ips_in(
+            &writer,
+            Some(&dir),
+            &["192.0.2.50".into(), "[2001:db8::42]%12".into(), "0.0.0.0".into()],
+        );
+        assert!(dir.join("win-host-ips.json").is_file());
+
+        // After a daemon restart (`None` in memory), persisted win-host-ips.json answers directly.
+        let restarted = std::sync::Mutex::new(None);
+        let probe = || panic!("persisted win-host-ips.json must answer without probing ipconfig.exe");
+        assert!(super::lookup_host_ip_in(&restarted, Some(&dir), "192.0.2.50".parse().unwrap(), probe));
+        assert!(super::lookup_host_ip_in(&restarted, Some(&dir), "2001:db8::42".parse().unwrap(), probe));
+        assert!(super::lookup_host_ip_in(&restarted, Some(&dir), "127.0.0.1".parse().unwrap(), probe));
+        assert!(!super::lookup_host_ip_in(&restarted, Some(&dir), "172.24.5.99".parse().unwrap(), probe));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipconfig_runs_while_windows_has_sent_no_list() {
+        let known = std::sync::Mutex::new(None);
+        let found: std::net::IpAddr = "192.0.2.50".parse().unwrap();
+        assert!(super::lookup_host_ip_in(&known, None, found, || Some([found].into())));
+        // What the probe found is kept: no second run for the same address.
+        assert!(super::lookup_host_ip_in(&known, None, found, || panic!("already known")));
+        assert!(!super::lookup_host_ip_in(&known, None, "198.51.100.1".parse().unwrap(), || None));
+    }
+
+    #[test]
+    fn wsl_interop_guard_skips_ipconfig_when_interop_is_disabled() {
+        let enabled_rule = "enabled\ninterpreter /init\nflags: P\noffset 0\nmagic 4d5a\n";
+        let disabled_rule = "disabled\ninterpreter /init\n";
+        let kiri_wsl_conf = "[boot]\nsystemd = false\n[interop]\n# No Windows binaries in Kiri Linux\nenabled = false\n";
+
+        // Kiri Linux has [interop] enabled = false in /etc/wsl.conf: even when
+        // another WSL distro registered binfmt_misc WSLInterop globally, PE
+        // launch must be skipped rather than waiting 10 s in /init.
+        assert!(!super::wsl_interop_enabled_in(
+            Some(kiri_wsl_conf),
+            &[Some(enabled_rule), None],
+            true,
+            Some(&["1_interop"]),
+        ));
+        for val in ["0", "no", "OFF"] {
+            let conf = format!("[interop]\nenabled = {val}\n");
+            assert!(!super::wsl_interop_enabled_in(Some(&conf), &[Some(enabled_rule)], true, None));
+        }
+
+        // Disabled or missing binfmt_misc handler, or missing interop socket, must also skip.
+        assert!(!super::wsl_interop_enabled_in(None, &[Some(disabled_rule), None], true, Some(&["1_interop"])));
+        assert!(!super::wsl_interop_enabled_in(None, &[None, None], true, Some(&["1_interop"])));
+        assert!(!super::wsl_interop_enabled_in(None, &[Some(enabled_rule)], false, Some(&["other.sock"])));
+        assert!(!super::wsl_interop_enabled_in(None, &[Some(enabled_rule)], false, None));
+
+        // User WSL distro with interop on (via $WSL_INTEROP or /run/WSL/1_interop) permits probing.
+        assert!(super::wsl_interop_enabled_in(
+            Some("[boot]\nsystemd=true\n"),
+            &[Some(enabled_rule), None],
+            false,
+            Some(&["1_interop"]),
+        ));
+        assert!(super::wsl_interop_enabled_in(
+            Some("[interop]\nenabled = true\n"),
+            &[None, Some(enabled_rule)],
+            true,
+            None,
+        ));
     }
 
     #[test]
