@@ -1686,9 +1686,10 @@ impl Drop for LayerPin<'_> {
 
 /// Unpacks pulled layers in the guest as they download (see
 /// [`Engine::layer_tee`]).
-pub struct GuestUnpack {
+pub struct GuestUnpack<'a> {
     vm: Arc<VmLink>,
     diff_ids: kiri_image::store::DiffIds,
+    _awake: AwakeHold<'a>,
 }
 
 /// Read and write deadline on a guest layer-unpack stream so a stalled
@@ -1715,7 +1716,7 @@ fn set_unpack_timeouts(fd: std::os::fd::RawFd, timeout: Duration) -> io::Result<
     Ok(())
 }
 
-impl kiri_image::registry::LayerTee for GuestUnpack {
+impl kiri_image::registry::LayerTee for GuestUnpack<'_> {
     fn open(&self, layer: &kiri_image::Layer) -> Option<Box<dyn kiri_image::registry::LayerSink>> {
         use std::os::fd::AsRawFd;
         let stream = self.vm.connect(kiri_proto::COPY_PORT).ok()?;
@@ -1980,24 +1981,59 @@ fn rename_names(names: Vec<String>) -> Vec<String> {
     names.into_iter().filter(|n| !n.is_empty() && seen.insert(n.to_ascii_lowercase())).take(kiri_proto::MAX_DNS_NAMES).collect()
 }
 
-/// A native build's hold on the VM ([`Engine::hold_awake`]): while any
-/// is held the VM does not sleep as idle. Released when dropped, on every
-/// way out of the build.
+/// An operation's hold on the VM ([`Engine::hold_awake`]). While any hold
+/// exists, the VM does not sleep as idle.
 #[must_use = "the VM is held awake only while the hold is kept"]
-pub struct AwakeHold(Arc<Engine>);
+pub struct AwakeHold<'a>(&'a Engine);
 
-impl Drop for AwakeHold {
+impl Drop for AwakeHold<'_> {
     fn drop(&mut self) {
         self.0.touch();
         self.0.awake_holds.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-impl std::fmt::Debug for AwakeHold {
+impl std::fmt::Debug for AwakeHold<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AwakeHold")
     }
 }
+
+pub enum CopyTransport {
+    Vm(kiri_vmm::VsockStream),
+    #[cfg(test)]
+    Test(std::os::fd::OwnedFd),
+}
+
+/// A guest `COPY_PORT` session together with the hold that keeps the VM awake
+/// until the caller finishes streaming over it.
+pub struct CopyStream<'a> {
+    transport: CopyTransport,
+    _awake: AwakeHold<'a>,
+}
+
+impl std::fmt::Debug for CopyStream<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CopyStream")
+    }
+}
+
+impl CopyStream<'_> {
+    pub fn try_clone_file(&self) -> io::Result<std::fs::File> {
+        let fd = match &self.transport {
+            CopyTransport::Vm(s) => s.fd.try_clone()?,
+            #[cfg(test)]
+            CopyTransport::Test(fd) => fd.try_clone()?,
+        };
+        Ok(std::fs::File::from(fd))
+    }
+}
+
+#[cfg(test)]
+type CreateLayerFixture = Box<dyn Fn(&Engine) -> io::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+type CopyFixture = Box<dyn Fn(&Engine, u8, &str, &str, u32) -> Result<std::os::fd::OwnedFd, Error> + Send + Sync>;
 
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
@@ -2008,10 +2044,13 @@ pub struct Engine {
     waking: Mutex<()>,
     #[cfg(test)]
     boot_attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    create_layer_fixture: OnceLock<CreateLayerFixture>,
+    #[cfg(test)]
+    copy_fixture: OnceLock<CopyFixture>,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
-    /// Native builds in progress, each holding the VM awake
-    /// ([`Engine::hold_awake`]).
+    /// Operations in progress that hold the VM awake ([`Engine::hold_awake`]).
     awake_holds: std::sync::atomic::AtomicUsize,
     /// Set while the VM is being put to sleep, so its stop is not an error.
     sleeping: std::sync::atomic::AtomicBool,
@@ -2268,6 +2307,10 @@ impl Engine {
             waking: Mutex::new(()),
             #[cfg(test)]
             boot_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            create_layer_fixture: OnceLock::new(),
+            #[cfg(test)]
+            copy_fixture: OnceLock::new(),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
@@ -2730,21 +2773,18 @@ impl Engine {
         self.last_activity.store(now_secs(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Holds the VM awake until the hold is dropped. A native build takes
-    /// one when its request comes in and keeps it until it has answered:
-    /// between its steps (a context read, a layer streamed from the guest
-    /// or written to the store, a fetch, an export) no container, exec or
-    /// step runs, and a build with no progress shown (`-q`) makes no
-    /// request, so nothing else says the engine is in use. Its end counts
-    /// as activity: the idle time starts when the build ends.
-    pub fn hold_awake(self: &Arc<Self>) -> AwakeHold {
+    /// Holds the VM awake during work that can outlast the idle timeout
+    /// without a running container, exec or build step (for example, a
+    /// native build between steps or a create waiting on the first layer
+    /// unpack). Dropping the hold counts as activity.
+    pub fn hold_awake(&self) -> AwakeHold<'_> {
         self.awake_holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.touch();
-        AwakeHold(Arc::clone(self))
+        AwakeHold(self)
     }
 
-    /// What keeps the VM awake however long it has been quiet: a native
-    /// build in progress, a build step, an attached USB device.
+    /// What keeps the VM awake however long it has been quiet: an explicit
+    /// hold, a build step or an attached USB device.
     fn awake_needed(&self, st: &State) -> bool {
         self.awake_holds.load(std::sync::atomic::Ordering::SeqCst) > 0 || !st.steps.is_empty() || usb_attached()
     }
@@ -3458,6 +3498,7 @@ impl Engine {
     /// disk without stopping containers. Returns `(trimmed, in_use, capacity)`.
     #[cfg(target_os = "macos")]
     pub fn trim_disk(&self) -> io::Result<(u64, u64, u64)> {
+        let _awake = self.hold_awake();
         self.vm()?.trim_disk().map_err(|e| self.map_guest_rofs_io(e, false))
     }
 
@@ -4368,6 +4409,10 @@ impl Engine {
     /// (`ping`), so an immediate `docker system df` or listing of
     /// `/var/lib/kiri/layers` sees the space freed.
     pub fn prune_layers(&self) {
+        if !self.is_awake() {
+            return;
+        }
+        let _awake = self.hold_awake();
         let Some(vm) = self.awake() else { return };
         if let Err(e) = self.prune_layers_with(|keep| vm.retain_layers(keep).and_then(|()| vm.ping())) {
             crate::diag::warn!("unpacked layers left for the next boot", error = e);
@@ -4432,15 +4477,26 @@ impl Engine {
         Ok(self.ensure_layers(vm, missing.iter().map(|(d, w)| (*d, w.as_str())))?)
     }
 
+    fn prepare_create_layers(&self, image: &Image) -> io::Result<()> {
+        let diff_ids = self.store.checked_diff_ids(image)?;
+        #[cfg(test)]
+        if let Some(fixture) = self.create_layer_fixture.get() {
+            return fixture(self);
+        }
+        let vm = self.vm()?;
+        self.ensure_layers(&vm, image.layers.iter().zip(&diff_ids).map(|(l, d)| (l.digest.as_str(), d.as_str())))
+    }
+
     /// Records a container and makes sure its layers are in the guest, so
     /// `start` has nothing left to do but run it.
     pub fn create(&self, name: Option<String>, spec: Spec, image: &Image) -> Result<String, Error> {
         let _pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
         let _blob_pins = self.store.hold_image(image);
         if !image.layers.is_empty() {
-            let diff_ids = self.store.checked_diff_ids(image)?;
-            let vm = self.vm()?;
-            self.ensure_layers(&vm, image.layers.iter().zip(&diff_ids).map(|(l, d)| (l.digest.as_str(), d.as_str())))?;
+            // Take the hold before obtaining the VM link so idle retirement
+            // cannot start while create is waiting for the guest to unpack.
+            let _awake = self.hold_awake();
+            self.prepare_create_layers(image)?;
         }
         let id = random_hex(32);
         let persist = !spec.auto_remove;
@@ -4558,6 +4614,7 @@ impl Engine {
             }
         }
         drop(_starting);
+        let _awake = self.hold_awake();
         // Retirement and boot own no container lock. A manual action can
         // invalidate this attempt while the previous VM is stopping.
         let prepared = self.vm_inner(reason == Start::VmRecovery);
@@ -5616,9 +5673,24 @@ impl Engine {
         }
     }
 
+    fn open_copy_transport(&self, op: u8, id: &str, path: &str, flags: u32, layers: &[String], mounts: &[String]) -> Result<CopyTransport, Error> {
+        #[cfg(test)]
+        if let Some(fixture) = self.copy_fixture.get() {
+            return fixture(self, op, id, path, flags).map(CopyTransport::Test);
+        }
+        let vm = self.vm()?;
+        self.restore_layers(&vm, layers)?;
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut out = Vec::new();
+        kiri_proto::encode_copy(&mut out, op, id, path, flags, layers, mounts);
+        std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
+        Ok(CopyTransport::Vm(stream))
+    }
+
     /// Opens a `docker cp` session with the guest for a container, running
-    /// or not: the request frame is sent, the caller does the rest.
-    pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32) -> Result<kiri_vmm::VsockStream, Error> {
+    /// or not: the request frame is sent, the caller does the rest while the
+    /// returned [`CopyStream`] keeps the VM awake.
+    pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32) -> Result<CopyStream<'_>, Error> {
         let use_mounts = matches!(op, kiri_proto::copy_op::IN | kiri_proto::copy_op::OUT | kiri_proto::copy_op::STAT);
         let (self_gate, shared_gates) = {
             let st = self.lock();
@@ -5641,16 +5713,12 @@ impl Engine {
             (id, c.layers.clone(), c.spec.clone())
         };
         let (mounts, flags) = copy_mounts_and_flags(self, &spec, op, flags)?;
-        let vm = self.vm()?;
-        self.restore_layers(&vm, &layers)?;
-        let stream = vm.connect(kiri_proto::COPY_PORT)?;
-        let mut out = Vec::new();
-        kiri_proto::encode_copy(&mut out, op, &id, path, flags, &layers, &mounts);
-        std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
+        let awake = self.hold_awake();
+        let transport = self.open_copy_transport(op, &id, path, flags, &layers, &mounts)?;
         if op == kiri_proto::copy_op::IN {
             self.mark_volumes_dirty(spec.volumes.iter().chain(&spec.anon_volumes));
         }
-        Ok(stream)
+        Ok(CopyStream { transport, _awake: awake })
     }
 
     /// Runs a build step to its end and returns its exit code, its output
@@ -5745,6 +5813,7 @@ impl Engine {
     /// Opens the stream of a finished step's layer (`copy_op::STEP_LAYER`);
     /// `mount_targets` are where the step had mounts, one per line.
     pub fn step_layer(&self, id: &str, layers: &[String], mount_targets: &str) -> Result<kiri_vmm::VsockStream, Error> {
+        let _awake = self.hold_awake();
         let vm = self.vm()?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
@@ -5762,6 +5831,7 @@ impl Engine {
     }
 
     pub fn step_adopt_opts(&self, id: &str, digest: &str, sync: bool) -> Result<(), Error> {
+        let _awake = self.hold_awake();
         let vm = self.vm()?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let flags = if sync { 0 } else { kiri_proto::copy_flags::NO_SYNC };
@@ -5782,6 +5852,7 @@ impl Engine {
     /// cleaning runtime mount stubs, and returning encoded `folder_times`
     /// without reading file bodies or streaming a tar.
     pub fn step_adopt_ephemeral(&self, id: &str, digest: &str, layers: &[String], mount_targets: &str) -> Result<kiri_vmm::VsockStream, Error> {
+        let _awake = self.hold_awake();
         let vm = self.vm()?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
@@ -5793,9 +5864,10 @@ impl Engine {
     /// Commits staged build layers (`+digest`) with one `syncfs` barrier and/or
     /// deletes ephemeral builder layers (`-digest`).
     pub fn sync_build_layers(&self, ops: &[String]) -> Result<(), Error> {
-        if ops.is_empty() {
+        if ops.is_empty() || !self.is_awake() {
             return Ok(());
         }
+        let _awake = self.hold_awake();
         let Some(vm) = self.awake() else {
             return Ok(());
         };
@@ -5816,6 +5888,7 @@ impl Engine {
     /// layer store so Linux `mount_view` can stack them directly.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn ensure_build_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), Error> {
+        let _awake = self.hold_awake();
         let vm = self.vm()?;
         Ok(self.ensure_layers(&vm, layers)?)
     }
@@ -5824,6 +5897,7 @@ impl Engine {
     /// `COPY_PORT` (`LAYER_UNPACK` + `NO_SYNC`) without stalling `agent::serve_loop`
     /// or calling `syncfs`.
     pub fn unpack_build_tar(&self, digest: &str, blob_path: &std::path::Path) -> Result<(), Error> {
+        let _awake = self.hold_awake();
         let vm = self.vm()?;
         if vm.has_layer(digest, digest).map_err(|e| self.map_guest_rofs_io(e, true))? {
             return Ok(());
@@ -5886,6 +5960,7 @@ impl Engine {
     }
 
     pub fn layer_delta_opts(&self, base: &str, new: &str, removed: &[String], delta: &mut dyn io::Read, sync: bool) -> Result<(), Error> {
+        let _awake = self.hold_awake();
         let vm = self.vm()?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut flags = kiri_proto::copy_flags::CHUNKED;
@@ -5913,11 +5988,13 @@ impl Engine {
     /// Only for the native builder ([`kiri_image::Store::use_native_checks`]):
     /// with it switched off a pull does what it did before the builder,
     /// with no guest involved.
-    pub fn layer_tee(&self) -> Option<GuestUnpack> {
-        if !self.store.native_checks() {
+    pub fn layer_tee(&self) -> Option<GuestUnpack<'_>> {
+        if !self.store.native_checks() || !self.is_awake() {
             return None;
         }
-        self.awake().map(|vm| GuestUnpack { vm, diff_ids: self.store.diff_ids() })
+        let awake = self.hold_awake();
+        let vm = self.awake()?;
+        Some(GuestUnpack { vm, diff_ids: self.store.diff_ids(), _awake: awake })
     }
 
     /// Sends the guest the layer (blob digest, expected diff_id) if it lacks
@@ -5925,6 +6002,7 @@ impl Engine {
     /// lines `path\tname\thex`): what a COPY's files carry beyond what the
     /// layer tar keeps, for the later steps that see the layer in place.
     pub fn layer_xattrs(&self, digest: &str, expected_diff_id: &str, lines: &[String]) -> Result<(), Error> {
+        let _awake = self.hold_awake();
         let vm = self.vm()?;
         self.ensure_layers(&vm, std::iter::once((digest, expected_diff_id)))?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
@@ -11641,6 +11719,87 @@ mod awake_hold_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn create_keeps_the_vm_awake_until_layer_preparation_finishes() {
+        use std::io::Write as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!("kiri-create-awake-{}", random_hex(8)));
+        let engine = boot_without_vm(&root);
+        let (layer, diff_id, _pin) = engine.store.ingest_layer_pinned(&[0; 1024][..]).unwrap();
+        let config = serde_json::json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": [diff_id]}
+        });
+        let mut writer = engine.store.ingest().unwrap();
+        writer
+            .write_all(&serde_json::to_vec(&config).unwrap())
+            .unwrap();
+        let (digest, _) = writer.finish().unwrap();
+        let name = "test:local";
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(
+                name.into(),
+                &digest,
+                &config,
+                vec![layer],
+            ))
+            .unwrap();
+
+        let held_checks = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&held_checks);
+        let calls = AtomicUsize::new(0);
+        engine
+            .create_layer_fixture
+            .set(Box::new(move |engine| {
+                // The guest still owes a result. Simulate a quiet period longer
+                // than the idle timeout and sample the sleeper's decision here.
+                engine.last_activity.store(0, Ordering::Relaxed);
+                if engine.awake_needed(&engine.lock()) {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("guest could not unpack the layer"))
+                }
+            }))
+            .ok()
+            .unwrap();
+
+        let body = serde_json::json!({"Image": name, "Cmd": ["true"], "HostConfig": {"NetworkMode": "none"}});
+        let req = super::super::http::Request::internal(
+            "POST",
+            "/containers/create",
+            &[],
+            serde_json::to_vec(&body).unwrap(),
+        );
+        let created = super::super::api::create(&req, &engine);
+        let awake_after_success = engine.awake_needed(&engine.lock());
+        let failed = super::super::api::create(&req, &engine);
+        let awake_after_error = engine.awake_needed(&engine.lock());
+        let quiet = quiet_for(&engine);
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(created.is_ok(), "{created:?}");
+        assert!(
+            matches!(failed, Err(Error::Io(err)) if err.to_string() == "guest could not unpack the layer")
+        );
+        assert_eq!(
+            held_checks.load(Ordering::Relaxed),
+            2,
+            "both in-flight creates must prevent idle sleep"
+        );
+        assert!(
+            !awake_after_success && !awake_after_error,
+            "create must release the hold on both exits"
+        );
+        assert!(quiet <= 1, "the end of create starts the idle interval");
+    }
+
     /// The hold goes on every way out of a build, a panic too: it is a
     /// guard, not a pair of calls.
     #[test]
@@ -11648,6 +11807,14 @@ mod awake_hold_tests {
         let root = std::env::temp_dir().join(format!("kiri-awake-panic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let engine = boot_without_vm(&root);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _hold = engine.hold_awake();
+            assert!(engine.awake_needed(&engine.lock()));
+            panic!("inline unwind");
+        }));
+        assert!(caught.is_err());
+        assert!(!engine.awake_needed(&engine.lock()), "catch_unwind released the hold");
+
         let e = Arc::clone(&engine);
         let r = std::thread::spawn(move || {
             let _hold = e.hold_awake();
@@ -11659,6 +11826,231 @@ mod awake_hold_tests {
         assert!(!engine.awake_needed(&engine.lock()), "the hold went with the panic");
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sibling_copy_export_commit_and_upper_streams_keep_vm_awake_until_closed() {
+        use std::io::{BufReader, Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!("kiri-sibling-awake-{}", random_hex(8)));
+        let engine = boot_without_vm(&root);
+        let empty_tar = [0u8; 1024];
+        let (layer, diff_id, _pin) = engine.store.ingest_layer_pinned(&empty_tar[..]).unwrap();
+        let config = serde_json::json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [diff_id]}
+        });
+        let mut writer = engine.store.ingest().unwrap();
+        writer.write_all(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let (digest, _) = writer.finish().unwrap();
+        let name = "sibling:local";
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(name.into(), &digest, &config, vec![layer]))
+            .unwrap();
+        engine.create_layer_fixture.set(Box::new(|_| Ok(()))).ok().unwrap();
+
+        let create_body = serde_json::json!({"Image": name, "Cmd": ["true"], "HostConfig": {"NetworkMode": "none"}});
+        let create_req = super::super::http::Request::internal(
+            "POST",
+            "/containers/create",
+            &[],
+            serde_json::to_vec(&create_body).unwrap(),
+        );
+        let cid = super::super::api::create(&create_req, &engine).unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let open_awake = Arc::new(AtomicUsize::new(0));
+        let stream_awake = Arc::new(AtomicUsize::new(0));
+        let open_seen = Arc::clone(&open_awake);
+        let stream_seen = Arc::clone(&stream_awake);
+        let engine_for_peers = Arc::downgrade(&engine);
+        let call_index = AtomicUsize::new(0);
+
+        engine
+            .copy_fixture
+            .set(Box::new(move |eng, op, _id, _path, _flags| {
+                eng.last_activity.store(0, Ordering::Relaxed);
+                if eng.awake_needed(&eng.lock()) {
+                    open_seen.fetch_add(1, Ordering::Relaxed);
+                }
+                let idx = call_index.fetch_add(1, Ordering::Relaxed);
+                if idx == 5 {
+                    return Err(Error::Io(io::Error::other("guest copy open failed")));
+                }
+                let (host_end, mut guest_end) = UnixStream::pair().unwrap();
+                let weak = engine_for_peers.clone();
+                let mid_seen = Arc::clone(&stream_seen);
+                let tar_bytes = empty_tar;
+                std::thread::spawn(move || {
+                    let check_mid_stream = || {
+                        if let Some(live) = weak.upgrade() {
+                            live.last_activity.store(0, Ordering::Relaxed);
+                            if live.awake_needed(&live.lock()) {
+                                mid_seen.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    };
+                    match op {
+                        kiri_proto::copy_op::OUT => {
+                            let mut frame = Vec::new();
+                            kiri_proto::Msg::CopyStat {
+                                entry: kiri_proto::FsEntry {
+                                    name: "data",
+                                    mode: 0o100644,
+                                    size: tar_bytes.len() as u64,
+                                    mtime: 0,
+                                    mtime_nsec: 0,
+                                    ino: 1,
+                                },
+                                link: "",
+                            }
+                            .encode(&mut frame);
+                            guest_end.write_all(&frame).unwrap();
+                            guest_end.write_all(&tar_bytes[..512]).unwrap();
+                            let _ = guest_end.flush();
+                            check_mid_stream();
+                            guest_end.write_all(&tar_bytes[512..]).unwrap();
+                        }
+                        kiri_proto::copy_op::EXPORT | kiri_proto::copy_op::COMMIT => {
+                            let mut frame = Vec::new();
+                            kiri_proto::Msg::CopyDone.encode(&mut frame);
+                            guest_end.write_all(&frame).unwrap();
+                            guest_end.write_all(&tar_bytes[..512]).unwrap();
+                            let _ = guest_end.flush();
+                            check_mid_stream();
+                            guest_end.write_all(&tar_bytes[512..]).unwrap();
+                        }
+                        kiri_proto::copy_op::IN | kiri_proto::copy_op::UPPER => {
+                            // Read chunked stream (`[u32 len][bytes]...[0]`) from host, check mid-stream, reply CopyDone.
+                            let mut hdr = [0u8; 4];
+                            let mut saw_chunk = false;
+                            loop {
+                                guest_end.read_exact(&mut hdr).unwrap();
+                                let n = u32::from_le_bytes(hdr) as usize;
+                                if n == 0 {
+                                    break;
+                                }
+                                if !saw_chunk {
+                                    check_mid_stream();
+                                    saw_chunk = true;
+                                }
+                                let mut buf = vec![0u8; n];
+                                guest_end.read_exact(&mut buf).unwrap();
+                            }
+                            let mut frame = Vec::new();
+                            kiri_proto::Msg::CopyDone.encode(&mut frame);
+                            guest_end.write_all(&frame).unwrap();
+                        }
+                        other => panic!("unexpected op {other}"),
+                    }
+                });
+                Ok(std::os::fd::OwnedFd::from(host_end))
+            }))
+            .ok()
+            .unwrap();
+
+        let caller = super::super::caller::Caller::Host;
+
+        // 1. archive_get (docker cp out)
+        let (mut w, mut client_end) = UnixStream::pair().unwrap();
+        let drain = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            client_end.read_to_end(&mut out).unwrap();
+            out
+        });
+        let get_req = super::super::http::Request::internal(
+            "GET",
+            &format!("/containers/{cid}/archive"),
+            &[("path", "/data")],
+            Vec::new(),
+        );
+        super::super::api::archive_get(&get_req, &engine, &cid, &caller, &mut w).unwrap();
+        drop(w);
+        assert!(String::from_utf8_lossy(&drain.join().unwrap()).starts_with("HTTP/1.1 200 OK"));
+        assert!(!engine.awake_needed(&engine.lock()));
+
+        // 2. archive_put (docker cp in)
+        let len_hdr = empty_tar.len().to_string();
+        let (mut w, mut client_w) = UnixStream::pair().unwrap();
+        let (body_in, mut body_src) = UnixStream::pair().unwrap();
+        body_src.write_all(&empty_tar).unwrap();
+        drop(body_src);
+        let mut r = BufReader::new(body_in);
+        let put_req = super::super::http::Request::internal(
+            "PUT",
+            &format!("/containers/{cid}/archive"),
+            &[("path", "/")],
+            Vec::new(),
+        )
+        .with_header("content-length", &len_hdr);
+        super::super::api::archive_put(&put_req, &engine, &cid, &mut w, &mut r).unwrap();
+        drop(w);
+        let mut resp = Vec::new();
+        client_w.read_to_end(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+        assert!(!engine.awake_needed(&engine.lock()));
+
+        // 3. upper_put (kiri import writable layer)
+        let (mut w, mut client_w) = UnixStream::pair().unwrap();
+        let (body_in, mut body_src) = UnixStream::pair().unwrap();
+        body_src.write_all(&empty_tar).unwrap();
+        drop(body_src);
+        let mut r = BufReader::new(body_in);
+        let upper_req = super::super::http::Request::internal(
+            "POST",
+            &format!("/kiri/containers/{cid}/upper"),
+            &[],
+            Vec::new(),
+        )
+        .with_header("content-length", &len_hdr);
+        super::super::api::upper_put(&upper_req, &engine, &cid, &mut w, &mut r).unwrap();
+        drop(w);
+        let mut resp = Vec::new();
+        client_w.read_to_end(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 204 No Content"));
+        assert!(!engine.awake_needed(&engine.lock()));
+
+        // 4. ops::export (docker export)
+        let (mut w, mut client_end) = UnixStream::pair().unwrap();
+        let drain = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            client_end.read_to_end(&mut out).unwrap();
+            out
+        });
+        super::super::ops::export(&engine, &cid, &caller, &mut w).unwrap();
+        drop(w);
+        assert!(String::from_utf8_lossy(&drain.join().unwrap()).starts_with("HTTP/1.1 200 OK"));
+        assert!(!engine.awake_needed(&engine.lock()));
+
+        // 5. ops::commit (docker commit)
+        let commit_req = super::super::http::Request::internal(
+            "POST",
+            "/commit",
+            &[("container", &cid), ("repo", "committed"), ("tag", "v1")],
+            b"{}".to_vec(),
+        );
+        let committed = super::super::ops::commit(&commit_req, &engine).unwrap();
+        assert!(committed["Id"].as_str().unwrap().starts_with("sha256:"));
+        assert!(!engine.awake_needed(&engine.lock()));
+
+        // 6. Error path during copy open releases the hold cleanly.
+        let copy_err = engine.copy(&cid, kiri_proto::copy_op::STAT, "/", 0).unwrap_err();
+        assert!(matches!(copy_err, Error::Io(ref e) if e.to_string() == "guest copy open failed"));
+        assert!(!engine.awake_needed(&engine.lock()));
+        assert!(quiet_for(&engine) <= 1);
+
+        assert_eq!(open_awake.load(Ordering::Relaxed), 6, "every copy/export/commit/upper open held the VM awake");
+        assert_eq!(stream_awake.load(Ordering::Relaxed), 5, "every active tar stream kept the VM awake mid-transfer");
+
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

@@ -43,6 +43,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri-win/src/ports.rs::excluded_port_errors_explain_winnat_and_collapse_interfaces`, `crates/kiri-win/src/ports.rs::failed_binds_back_off_deduplicate_logs_prune_and_log_recovery`, `crates/kiri-win/src/win.rs::spawn_helpers_run_named_threads_and_report_os_exhaustion_without_panicking`, `crates/kiri-win/src/setup.rs::clean_distro_name_strips_utf16_nuls_and_heals_setup_json`, `crates/kiri-win/src/client.rs::response_error_trims_and_falls_back_to_http_status_when_empty`, `crates/kiri-win/src/engine.rs::idempotent_stop_accepts_304_and_404_while_start_keeps_404_error`
 
+### #1141 Keep the VM awake during container layer preparation and copy/commit/export streams (unreleased)
+- Fixes: #1140 (the VM could sleep as idle while `POST /containers/create` unpacked image layers or while stopped-container `cp`, `export`, `commit`, `upper`, `pull`, `system df`, or disk-trim operations ran with zero running containers)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/engine.rs::create_keeps_the_vm_awake_until_layer_preparation_finishes`, `crates/kiri/src/daemon/engine.rs::sibling_copy_export_commit_and_upper_streams_keep_vm_awake_until_closed`
+
 ### #1129 Guest & daemon: stage large container, volume, and layer removals into `.trash` with bounded inline sweep and a background reaper (unreleased)
 - Fixes: #1113 Windows 0.3.0: removing a volume or container with many files restarts the engine after 30 s and kills all running containers
 - Caused: none known

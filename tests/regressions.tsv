@@ -286,6 +286,8 @@ hostnet-published-every-address	#732	the same for a port published on every addr
 hostnet-dns-kiri	#732	a --network host container asked the Mac's resolver for the VM network directly, with no fallback when it refused
 socket-container-uid-group	#127	a standalone root-run Linux daemon put its 0600 socket under /root/.kiri/run/docker.sock instead of a 0660 /run/kiri/docker.sock, locking out containerized SDK clients whose numeric uid has no host account
 crates/kiri/src/guest/disk.rs::growth_preserves_data_and_holes_and_never_shrinks	#384	the macOS VM data disk stayed fixed at 64 GiB instead of growing via KIRI_DISK_GB / vm.json and online ext4 resize
+crates/kiri/src/daemon/engine.rs::create_keeps_the_vm_awake_until_layer_preparation_finishes	#1140	VM could sleep as idle while POST /containers/create waited on the first unpack of a large image
+crates/kiri/src/daemon/engine.rs::sibling_copy_export_commit_and_upper_streams_keep_vm_awake_until_closed	#1140	stopped-container copy, export, commit, and upper tar streams could let the VM sleep as idle mid-transfer when zero containers were running
 tests/ui/resources-disk.js	#384	Settings -> Resources had no Disk image size control for macOS VM disk growth without shrinking
 tests/ui/storage-location.js	#355	Settings → Storage had no way to move images, containers, volumes and the VM disk to another folder or external drive, or recover when an external drive is unplugged
 network-ipv6-subnet-ignored-when-disabled	#433	POST /networks/create with EnableIPv6 false (or omitted) and an IPv6 subnet in IPAM.Config was refused instead of ignoring the IPv6 subnet as Docker does (mailcow-dockerized)

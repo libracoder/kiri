@@ -1091,6 +1091,7 @@ impl Ports {
                 let handle = std::thread::Builder::new()
                     .name("kiri-stepdiff-bg".into())
                     .spawn(move || -> Result<(String, u64), Error> {
+                        let _awake = engine.hold_awake();
                         let s = engine.step_layer(&format!("layer:{temp_hex_bg}"), &layers_bg, "").map_err(engine_error)?;
                         let mut sf = File::from(s.fd.try_clone()?);
                         guest_answer(&mut sf)?;

@@ -212,7 +212,10 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         // Test-only routes: built only with the `build-test-routes` feature,
         // never in a release.
         #[cfg(feature = "build-test-routes")]
-        ("POST", "/kiri/build/steps") => return reply(w, super::buildports::try_steps(&req.body, engine), 200),
+        ("POST", "/kiri/build/steps") => {
+            let _awake = engine.hold_awake();
+            return reply(w, super::buildports::try_steps(&req.body, engine), 200);
+        }
         #[cfg(feature = "build-test-routes")]
         ("POST", "/kiri/build/golden") => {
             let _awake = engine.hold_awake();
@@ -1710,7 +1713,8 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     // Only for the native builder: with it switched off a pull starts
     // nothing and unpacks nothing, as before the builder.
     let loopback = is_loopback_registry(&reference.registry);
-    if !loopback && cfg!(target_os = "linux") && engine.store.native_checks() {
+    let _pull_awake = (!loopback && cfg!(target_os = "linux") && engine.store.native_checks()).then(|| engine.hold_awake());
+    if _pull_awake.is_some() {
         let _ = engine.vm();
     }
     let tee = (!loopback).then(|| engine.layer_tee()).flatten();
@@ -4971,7 +4975,7 @@ pub(super) fn stream_copy_out(f: &mut (impl io::Read + io::Write), w: &mut impl 
 }
 
 /// `docker cp` out of a container (GET), or the stat it starts with (HEAD).
-fn archive_get(req: &Request, engine: &Engine, id: &str, caller: &Caller, w: &mut UnixStream) -> io::Result<Next> {
+pub(super) fn archive_get(req: &Request, engine: &Engine, id: &str, caller: &Caller, w: &mut UnixStream) -> io::Result<Next> {
     let path = req.query("path").unwrap_or("/");
     let (op, paced, flags) = if req.method == "HEAD" {
         (kiri_proto::copy_op::STAT, false, 0)
@@ -4984,7 +4988,7 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, caller: &Caller, w: &mu
         Ok(s) => s,
         Err(e) => return reply(w, Err(e), 200),
     };
-    let mut f = std::fs::File::from(stream.fd.try_clone()?);
+    let mut f = stream.try_clone_file()?;
     let frame = guest_frame(&mut f)?;
     let header = match kiri_proto::decode(&frame) {
         Ok(kiri_proto::Msg::CopyStat { entry, link }) => path_stat_header(&entry, link),
@@ -5114,7 +5118,7 @@ fn upload_reader<'a>(head: Vec<u8>, rest: impl io::Read + 'a) -> Result<Box<dyn 
     }
 }
 
-fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
+pub(super) fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     use kiri_proto::copy_flags;
     let raw_path = req.query("path").unwrap_or("/");
     let mut flags = copy_flags::CHUNKED;
@@ -5150,14 +5154,14 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
             return Ok(Next::Close);
         }
     };
-    let mut to_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let mut to_guest = stream.try_clone_file()?;
     if let Err(e) = send_chunks(&mut archive, &mut to_guest) {
         // The body broke off or isn't valid gzip: dropping the stream ends
         // the guest's copy.
         error_closing(w, upload_error(gzip, e))?;
         return Ok(Next::Close);
     }
-    let mut from_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let mut from_guest = stream.try_clone_file()?;
     let result = match guest_frame(&mut from_guest) {
         Ok(frame) => match kiri_proto::decode(&frame) {
             Ok(kiri_proto::Msg::CopyDone) => Ok(()),
@@ -5193,7 +5197,7 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
 /// container's own writable layer (copy.rs, `copy_op::UPPER`). Only for a
 /// container that is not running and has no writable layer yet. A
 /// container's connection never gets here (`container_may`).
-fn upper_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
+pub(super) fn upper_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let refused = match engine.with(id, |c| c.status == Status::Running || c.paused) {
         Ok(true) => Some(Error::Conflict(format!("container {id} is running: its writable layer can only be brought in before it runs"))),
         Ok(false) => None,
@@ -5211,14 +5215,14 @@ fn upper_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &m
             return Ok(Next::Close);
         }
     };
-    let mut to_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let mut to_guest = stream.try_clone_file()?;
     if let Err(e) = send_chunks(&mut body, &mut to_guest) {
         // Cut short: dropping the stream ends the guest's copy, which then
         // leaves the container as it was.
         error_closing(w, Error::BadRequest(format!("the layer could not be read: {e}")))?;
         return Ok(Next::Close);
     }
-    let mut from_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let mut from_guest = stream.try_clone_file()?;
     let result = match guest_frame(&mut from_guest) {
         Ok(frame) => match kiri_proto::decode(&frame) {
             Ok(kiri_proto::Msg::CopyDone) => Ok(()),
