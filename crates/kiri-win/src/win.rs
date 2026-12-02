@@ -2,7 +2,7 @@
 //! the directory of the running exe before System32, so a `reg.exe`,
 //! `powershell.exe` or DLL planted next to kiri-win.exe — e.g. in the
 //! unzipped bundle in Downloads — would run in their place. Every system
-//! tool is resolved to its real System32 path, and the DLL search path is
+//! tool is resolved to its installed path, and the DLL search path is
 //! pinned to System32 for anything loaded at run time (WebView2's loader).
 //!
 //! PowerShell only ever runs script files installed beside kiri-win.exe
@@ -12,7 +12,6 @@
 //! learning quarantined a kiri-win.exe that did it (Trojan:Win32/Bearfoos.A!ml).
 
 use std::io;
-#[cfg(windows)]
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
@@ -101,15 +100,10 @@ fn system32() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// The full path of a Windows tool. A name with a path separator (the
-/// bundled docker CLI) is returned as given; a bare name resolves under
-/// System32.
-#[cfg(windows)]
-pub fn resolve(name: &str) -> PathBuf {
+fn resolve_in(name: &str, dir: &Path, file_exists: impl FnOnce(&Path) -> bool) -> PathBuf {
     if name.contains('\\') || name.contains('/') {
         return PathBuf::from(name);
     }
-    let dir = system32();
     if name.eq_ignore_ascii_case("powershell.exe") || name.eq_ignore_ascii_case("powershell") {
         return dir.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     }
@@ -117,13 +111,24 @@ pub fn resolve(name: &str) -> PathBuf {
     if !leaf.to_ascii_lowercase().ends_with(".exe") {
         leaf.push_str(".exe");
     }
+    if leaf.eq_ignore_ascii_case("explorer.exe") {
+        return dir.with_file_name("explorer.exe");
+    }
     let p = dir.join(&leaf);
     // wsl.exe is a System32 stub on Windows 10 2004+/11; fall back to PATH
     // only if it is somehow absent, so an old build still runs.
-    if leaf.eq_ignore_ascii_case("wsl.exe") && !p.is_file() {
+    if leaf.eq_ignore_ascii_case("wsl.exe") && !file_exists(&p) {
         return PathBuf::from("wsl.exe");
     }
     p
+}
+
+/// The full path of a Windows tool. A name with a path separator (the
+/// bundled docker CLI) is returned as given. Explorer lives in the Windows
+/// directory; the other tools live under System32.
+#[cfg(windows)]
+pub fn resolve(name: &str) -> PathBuf {
+    resolve_in(name, &system32(), Path::is_file)
 }
 
 /// A `Command` for a Windows tool at its real path. Callers add their own
@@ -280,6 +285,36 @@ fn mismatch(build: &str, native: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explorer_resolves_to_the_installed_shell() {
+        let win_root = std::path::Path::new("WindowsRoot");
+        let sys32 = win_root.join("System32");
+        let expected_explorer = win_root.join("explorer.exe");
+        assert_eq!(super::resolve_in("explorer", &sys32, |_| true), expected_explorer);
+        assert_eq!(super::resolve_in("explorer.exe", &sys32, |_| true), expected_explorer);
+        assert_eq!(super::resolve_in("EXPLORER", &sys32, |_| true), expected_explorer);
+        assert_eq!(super::resolve_in("reg", &sys32, |_| true), sys32.join("reg.exe"));
+        assert_eq!(
+            super::resolve_in("powershell", &sys32, |_| true),
+            sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe")
+        );
+        assert_eq!(super::resolve_in("wsl", &sys32, |_| false), std::path::PathBuf::from("wsl.exe"));
+        assert_eq!(super::resolve_in("wsl", &sys32, |_| true), sys32.join("wsl.exe"));
+        assert_eq!(
+            super::resolve_in(r"C:\Program Files\Kiri\docker.exe", &sys32, |_| false),
+            std::path::PathBuf::from(r"C:\Program Files\Kiri\docker.exe")
+        );
+
+        #[cfg(windows)]
+        {
+            let by_stem = super::resolve("explorer");
+            let by_exe = super::resolve("explorer.exe");
+            assert_eq!(by_stem, by_exe);
+            assert_eq!(by_exe.parent(), super::system32().parent());
+            assert!(by_exe.is_absolute() && by_exe.is_file(), "{}", by_exe.display());
+        }
+    }
+
     #[test]
     fn quotes_arguments_as_windows_reads_them() {
         assert_eq!(super::quote("-Dns"), "-Dns");

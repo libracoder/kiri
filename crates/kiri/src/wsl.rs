@@ -59,15 +59,83 @@ pub fn parse_diag_report_args(args: &[String]) -> Option<(Option<PathBuf>, bool)
     Some((out, send_it))
 }
 
+#[cfg(windows)]
+fn shell_desktop_folder() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const FOLDERID_DESKTOP: Guid = Guid {
+        data1: 0xb4bf_cc3a,
+        data2: 0xdb2c,
+        data3: 0x424c,
+        data4: [0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(rfid: *const Guid, dwFlags: u32, hToken: isize, ppszPath: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *const std::ffi::c_void);
+    }
+
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `FOLDERID_DESKTOP` is a static shell known-folder GUID; on `S_OK`
+    // (`0`), `ptr` points to a NUL-terminated UTF-16 string freed via `CoTaskMemFree`.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, 0, &mut ptr);
+        if hr != 0 || ptr.is_null() {
+            if !ptr.is_null() {
+                CoTaskMemFree(ptr.cast());
+            }
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(ptr, len)));
+        CoTaskMemFree(ptr.cast());
+        (!path.as_os_str().is_empty()).then_some(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_desktop_folder() -> Option<PathBuf> {
+    None
+}
+
+fn default_windows_report_out_with(
+    shell_desktop: Option<PathBuf>,
+    home: Option<PathBuf>,
+    secs: u64,
+) -> io::Result<PathBuf> {
+    let dir = match shell_desktop.filter(|d| d.is_dir()) {
+        Some(desktop) => desktop,
+        None => {
+            let home = home.ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
+            let desktop = home.join("Desktop");
+            if desktop.is_dir() { desktop } else { home }
+        }
+    };
+    Ok(dir.join(format!("kiri-report-{secs}.txt")))
+}
+
 fn default_windows_report_out() -> io::Result<PathBuf> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
-    let desktop = home.join("Desktop");
+        .map(PathBuf::from);
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let dir = if desktop.is_dir() { desktop } else { home };
-    Ok(dir.join(format!("kiri-report-{secs}.txt")))
+    default_windows_report_out_with(shell_desktop_folder(), home, secs)
 }
 
 fn redact_windows_home(text: &str) -> String {
@@ -1326,5 +1394,48 @@ mod tests {
             merge_wslenv(Some("FOO:KIRI_NATIVE_BUILD"), &["KIRI_NATIVE_BUILD", "KIRI_FALLBACK_EXIT"]),
             "FOO:KIRI_NATIVE_BUILD:KIRI_FALLBACK_EXIT"
         );
+    }
+
+    #[test]
+    fn windows_cli_report_prefers_shell_desktop_over_profile_guess() {
+        let root = std::env::temp_dir().join(format!(
+            "kiri-wsl-report-desktop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let profile = root.join("Users").join("alice");
+        let stale_desktop = profile.join("Desktop");
+        let redirected = root.join("OneDrive - 桌面").join("Desktop");
+        std::fs::create_dir_all(&stale_desktop).unwrap();
+        std::fs::create_dir_all(&redirected).unwrap();
+
+        assert_eq!(
+            super::default_windows_report_out_with(Some(redirected.clone()), Some(profile.clone()), 1_700_000_000).unwrap(),
+            redirected.join("kiri-report-1700000000.txt")
+        );
+        assert_eq!(
+            super::default_windows_report_out_with(Some(redirected.clone()), None, 1_700_000_000).unwrap(),
+            redirected.join("kiri-report-1700000000.txt")
+        );
+        assert_eq!(
+            super::default_windows_report_out_with(None, Some(profile.clone()), 1_700_000_000).unwrap(),
+            stale_desktop.join("kiri-report-1700000000.txt")
+        );
+        std::fs::remove_dir_all(&stale_desktop).unwrap();
+        assert_eq!(
+            super::default_windows_report_out_with(None, Some(profile.clone()), 1_700_000_000).unwrap(),
+            profile.join("kiri-report-1700000000.txt")
+        );
+        assert!(super::default_windows_report_out_with(None, None, 1_700_000_000).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        #[cfg(windows)]
+        {
+            let shell = super::shell_desktop_folder().expect("FOLDERID_Desktop on Windows");
+            assert!(shell.is_absolute(), "{}", shell.display());
+        }
     }
 }

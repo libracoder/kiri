@@ -206,14 +206,41 @@ fn report_text(containers: bool) -> String {
     redactor().apply(&out)
 }
 
-fn save_report(text: &str) -> io::Result<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
-    let desktop = PathBuf::from(home).join("Desktop");
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+fn desktop_folder() -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    // SAFETY: the shell returns a NUL-terminated path for the current user.
+    // Copy its UTF-16 units before freeing the shell's allocation.
+    unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+        let desktop = OsString::from_wide(ptr.as_wide());
+        CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(PathBuf::from(desktop))
+    }
+}
+
+fn report_path_in(desktop: &std::path::Path, now: SystemTime) -> PathBuf {
+    let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let t = time::rfc3339(UNIX_EPOCH + Duration::from_secs(secs));
-    let path = desktop.join(format!("Kiri report {} {}.txt", &t[..10], t[11..19].replace(':', "")));
+    desktop.join(format!("Kiri report {} {}.txt", &t[..10], t[11..19].replace(':', "")))
+}
+
+#[cfg(test)]
+fn report_path() -> io::Result<PathBuf> {
+    Ok(report_path_in(&desktop_folder()?, SystemTime::now()))
+}
+
+fn save_report_in(desktop: &std::path::Path, text: &str) -> io::Result<PathBuf> {
+    let path = report_path_in(desktop, SystemTime::now());
     std::fs::write(&path, text)?;
     Ok(path)
+}
+
+fn save_report(text: &str) -> io::Result<PathBuf> {
+    save_report_in(&desktop_folder()?, text)
 }
 
 /// This install's random id, made once, as the Mac's ~/.kiri/install_id.
@@ -331,6 +358,45 @@ pub fn handle(cmd: &str, name: String, id: String, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_uses_the_shell_desktop() {
+        const EXPECTED: &str = "KIRI_TEST_REPORT_DESKTOP";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(report_path().unwrap().parent(), Some(std::path::Path::new(&expected)));
+            return;
+        }
+        // The shell knows the Desktop even when the application has no
+        // USERPROFILE. Change only the child's environment and write no report.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "diag::tests::report_uses_the_shell_desktop"])
+            .env(EXPECTED, desktop_folder().unwrap())
+            .env_remove("USERPROFILE")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn save_report_writes_into_redirected_unicode_desktop() {
+        let root = std::env::temp_dir().join(format!(
+            "kiri-diag-desktop-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let redirected = root.join("OneDrive - Contoso 桌面").join("Desktop");
+        std::fs::create_dir_all(&redirected).unwrap();
+
+        let stamp_path = report_path_in(&redirected, UNIX_EPOCH + Duration::from_secs(1_793_282_688));
+        assert_eq!(stamp_path, redirected.join("Kiri report 2026-10-29 140448.txt"));
+
+        let payload = "Kiri for Windows diagnostic sample\nStorage: ok\n";
+        let saved = save_report_in(&redirected, payload).unwrap();
+        assert_eq!(saved.parent(), Some(redirected.as_path()));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn window_lines_read_as_the_pages() {
