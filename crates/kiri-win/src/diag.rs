@@ -284,11 +284,11 @@ pub fn handle(cmd: &str, name: String, id: String, value: &Value) -> bool {
     match cmd {
         "diaglogs" => {
             let (errors, n) = (value["errors"] == true, value["n"].as_u64().unwrap_or(200) as usize);
-            std::thread::spawn(move || emit(page_lines(&name, errors, &id, n).to_string()));
+            crate::win::spawn_logged("kiri-diag-logs", move || emit(page_lines(&name, errors, &id, n).to_string()));
         }
         "diagreport" => {
             let containers = value["containers"] == true;
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-diag-report", move || {
                 emit(match save_report(&report_text(containers)) {
                     Ok(path) => {
                         crate::app::reveal(&path);
@@ -301,7 +301,7 @@ pub fn handle(cmd: &str, name: String, id: String, value: &Value) -> bool {
         }
         "diagsend" => {
             let containers = value["containers"] == true;
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-diag-send", move || {
                 emit(match send_report(&report_text(containers)) {
                     Ok(id) => {
                         crate::serve::log(&format!("report sent id={id}"));

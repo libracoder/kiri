@@ -14,13 +14,23 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// WinSock `WSAEACCES` (`os error 10013`), returned on unprivileged ports when
+/// Windows / Hyper-V `winnat` reserves an excluded port range.
+const WSAEACCES_CODE: i32 = 10013;
+/// WinSock `WSAEADDRINUSE` (`os error 10048`).
+const WSAEADDRINUSE_CODE: i32 = 10048;
+/// Retry interval for excluded-port (`WSAEACCES`) bind failures.
+const BACKOFF_EXCLUDED_PORT: Duration = Duration::from_secs(60);
+/// Retry interval for transient or in-use (`WSAEADDRINUSE`) bind failures.
+const BACKOFF_ADDR_IN_USE: Duration = Duration::from_secs(15);
 
 /// Idle timeout for a per-client UDP forwarding session, matching conntrack.
 const UDP_IDLE: Duration = Duration::from_secs(60);
@@ -689,10 +699,140 @@ fn disable_udp_connreset(sock: &UdpSocket) {
 #[cfg(not(windows))]
 fn disable_udp_connreset(_sock: &UdpSocket) {}
 
+#[derive(Debug, Clone)]
+pub(crate) struct FailedBind {
+    pub raw_os_error: Option<i32>,
+    pub retry_after: Instant,
+    pub logged: bool,
+}
+
+pub(crate) fn bind_backoff(raw_os_error: Option<i32>) -> Duration {
+    match raw_os_error {
+        Some(WSAEACCES_CODE) => BACKOFF_EXCLUDED_PORT,
+        Some(WSAEADDRINUSE_CODE) => BACKOFF_ADDR_IN_USE,
+        _ => BACKOFF_ADDR_IN_USE,
+    }
+}
+
+fn excluded_port_hint(proto: Proto, is_ipv6: bool, port: u16) -> String {
+    let ip_ver = if is_ipv6 { "ipv6" } else { "ipv4" };
+    let netsh_proto = match proto {
+        Proto::Tcp => "tcp",
+        Proto::Udp => "udp",
+    };
+    format!(
+        "; Windows / Hyper-V (winnat) has reserved or excluded port {port} (run `netsh interface {ip_ver} show excludedportrange protocol={netsh_proto}` and pick another host port)"
+    )
+}
+
+/// Formats a Windows port-forwarder bind error, adding an actionable `netsh`
+/// excluded-port hint when WinSock refuses an unprivileged port with
+/// `WSAEACCES` (`os error 10013`).
+pub fn format_bind_error(proto: Proto, bind_addr: SocketAddr, target_addr: SocketAddr, err: &io::Error) -> String {
+    let port = bind_addr.port();
+    if err.raw_os_error() == Some(WSAEACCES_CODE) && port >= 1024 {
+        format!(
+            "ports: could not bind {proto:?} {bind_addr} -> {target_addr}: {err}{}",
+            excluded_port_hint(proto, bind_addr.is_ipv6(), port)
+        )
+    } else {
+        format!("ports: could not bind {proto:?} {bind_addr} -> {target_addr}: {err}")
+    }
+}
+
+/// Formats newly observed bind failures from a sync pass, collapsing multi-IP
+/// `WSAEACCES` (`10013`) exclusions for the same `(proto, family, port, target)`
+/// into a single log line instead of repeating one warning per interface.
+pub(crate) fn format_cycle_bind_errors(failures: &[(ForwardSpec, io::Error)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut group_indices: HashMap<(Proto, bool, u16, SocketAddr), usize> = HashMap::new();
+    let mut groups: Vec<(Proto, bool, u16, SocketAddr, Vec<SocketAddr>, String)> = Vec::new();
+
+    for (spec, err) in failures {
+        let port = spec.bind_addr.port();
+        if err.raw_os_error() == Some(WSAEACCES_CODE) && port >= 1024 {
+            let key = (spec.proto, spec.bind_addr.is_ipv6(), port, spec.target_addr);
+            if let Some(&idx) = group_indices.get(&key) {
+                groups[idx].4.push(spec.bind_addr);
+            } else {
+                let idx = groups.len();
+                group_indices.insert(key, idx);
+                groups.push((
+                    spec.proto,
+                    spec.bind_addr.is_ipv6(),
+                    port,
+                    spec.target_addr,
+                    vec![spec.bind_addr],
+                    err.to_string(),
+                ));
+                lines.push(String::new());
+                // Record placeholder slot in `lines` by storing `lines.len() - 1` via negative-free mapping:
+            }
+        } else {
+            lines.push(format_bind_error(spec.proto, spec.bind_addr, spec.target_addr, err));
+        }
+    }
+
+    let mut group_iter = groups.into_iter();
+    for slot in &mut lines {
+        if slot.is_empty()
+            && let Some((proto, is_ipv6, port, target_addr, addrs, err_text)) = group_iter.next()
+        {
+            let hint = excluded_port_hint(proto, is_ipv6, port);
+            *slot = if addrs.len() == 1 {
+                format!("ports: could not bind {proto:?} {} -> {target_addr}: {err_text}{hint}", addrs[0])
+            } else {
+                let ips = addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", ");
+                format!("ports: could not bind {proto:?} port {port} on {ips} -> {target_addr}: {err_text}{hint}")
+            };
+        }
+    }
+    lines
+}
+
+pub(crate) fn prune_failed_binds(failed: &mut HashMap<ForwardSpec, FailedBind>, want_set: &HashSet<ForwardSpec>) {
+    failed.retain(|spec, _| want_set.contains(spec));
+}
+
+pub(crate) fn should_attempt_bind(
+    failed: &HashMap<ForwardSpec, FailedBind>,
+    spec: &ForwardSpec,
+    now: Instant,
+    force_retry: bool,
+) -> bool {
+    force_retry || failed.get(spec).is_none_or(|entry| now >= entry.retry_after)
+}
+
+pub(crate) fn record_bind_success(failed: &mut HashMap<ForwardSpec, FailedBind>, spec: &ForwardSpec) -> Option<String> {
+    failed
+        .remove(spec)
+        .filter(|prev| prev.logged)
+        .map(|_| format!("ports: bound {:?} {} -> {}", spec.proto, spec.bind_addr, spec.target_addr))
+}
+
+pub(crate) fn record_bind_failure(
+    failed: &mut HashMap<ForwardSpec, FailedBind>,
+    spec: ForwardSpec,
+    err: &io::Error,
+    now: Instant,
+) -> bool {
+    let raw = err.raw_os_error();
+    let should_log = failed.get(&spec).is_none_or(|prev| !prev.logged || prev.raw_os_error != raw);
+    let retry_after = now + bind_backoff(raw);
+    failed.insert(
+        spec,
+        FailedBind {
+            raw_os_error: raw,
+            retry_after,
+            logged: true,
+        },
+    );
+    should_log
+}
+
 #[cfg(windows)]
 mod runtime {
     use super::*;
-    use std::collections::HashSet;
     use std::os::windows::io::AsRawSocket;
     use std::sync::Condvar;
     use serde_json::json;
@@ -721,6 +861,8 @@ mod runtime {
     static SYNC_LOCK: Mutex<()> = Mutex::new(());
     static LAST_SYNC: Mutex<Option<Instant>> = Mutex::new(None);
     static FORWARDERS: std::sync::LazyLock<Mutex<HashMap<ForwardSpec, ActiveForwarder>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    static FAILED_BINDS: std::sync::LazyLock<Mutex<HashMap<ForwardSpec, FailedBind>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    static LAST_WANT: std::sync::LazyLock<Mutex<HashSet<ForwardSpec>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
     /// Queries WinSock `SIO_ADDRESS_LIST_QUERY` for all active local IPv4 and
     /// IPv6 interface addresses on the Windows host.
@@ -829,14 +971,20 @@ mod runtime {
             .drain()
             .map(|(_, f)| f)
             .collect();
+        FAILED_BINDS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        LAST_WANT.lock().unwrap_or_else(PoisonError::into_inner).clear();
         for f in old {
             f.stop();
         }
     }
 
-    /// Synchronizes Windows host interface IPs and published container port
+    /// Synchronises Windows host interface IPs and published container port
     /// forwarders with the WSL daemon right now.
     pub fn sync_now() {
+        sync_inner(false);
+    }
+
+    fn sync_inner(force_retry: bool) {
         if !ACTIVE.load(Ordering::Relaxed) {
             return;
         }
@@ -882,6 +1030,16 @@ mod runtime {
         }
         let want = plan_forwards(wsl_ip, &published, &win_v4, &win_v6);
         let want_set: HashSet<ForwardSpec> = want.iter().cloned().collect();
+        let want_changed = {
+            let mut prev = LAST_WANT.lock().unwrap_or_else(PoisonError::into_inner);
+            if *prev != want_set {
+                *prev = want_set.clone();
+                true
+            } else {
+                false
+            }
+        };
+        let retry_failed = force_retry || want_changed;
 
         let to_stop: Vec<ActiveForwarder> = {
             let mut active = FORWARDERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -892,23 +1050,45 @@ mod runtime {
             f.stop();
         }
 
-        let mut active = FORWARDERS.lock().unwrap_or_else(PoisonError::into_inner);
-        for spec in want {
-            if active.contains_key(&spec) {
-                continue;
-            }
-            let started = match spec.proto {
-                Proto::Tcp => TcpForwarder::start(spec.bind_addr, spec.target_addr).map(ActiveForwarder::Tcp),
-                Proto::Udp => UdpForwarder::start(spec.bind_addr, spec.target_addr).map(ActiveForwarder::Udp),
-            };
-            match started {
-                Ok(fwd) => {
-                    active.insert(spec, fwd);
+        let mut recovered_logs = Vec::new();
+        let mut to_log = Vec::new();
+        {
+            let mut active = FORWARDERS.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut failed = FAILED_BINDS.lock().unwrap_or_else(PoisonError::into_inner);
+            prune_failed_binds(&mut failed, &want_set);
+            let now = Instant::now();
+            for spec in want {
+                if active.contains_key(&spec) {
+                    failed.remove(&spec);
+                    continue;
                 }
-                Err(e) => {
-                    crate::serve::log(&format!("ports: could not bind {:?} {} -> {}: {e}", spec.proto, spec.bind_addr, spec.target_addr));
+                if !should_attempt_bind(&failed, &spec, now, retry_failed) {
+                    continue;
+                }
+                let started = match spec.proto {
+                    Proto::Tcp => TcpForwarder::start(spec.bind_addr, spec.target_addr).map(ActiveForwarder::Tcp),
+                    Proto::Udp => UdpForwarder::start(spec.bind_addr, spec.target_addr).map(ActiveForwarder::Udp),
+                };
+                match started {
+                    Ok(fwd) => {
+                        if let Some(msg) = record_bind_success(&mut failed, &spec) {
+                            recovered_logs.push(msg);
+                        }
+                        active.insert(spec, fwd);
+                    }
+                    Err(e) => {
+                        if record_bind_failure(&mut failed, spec.clone(), &e, Instant::now()) {
+                            to_log.push((spec, e));
+                        }
+                    }
                 }
             }
+        }
+        for msg in recovered_logs {
+            crate::serve::log(&msg);
+        }
+        for msg in format_cycle_bind_errors(&to_log) {
+            crate::serve::log(&msg);
         }
     }
 
@@ -923,21 +1103,21 @@ mod runtime {
             .unwrap_or_else(PoisonError::into_inner)
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if stale {
-            sync_now();
+            sync_inner(false);
         }
     }
 
-    /// Synchronizes Windows TCP and UDP port forwarders immediately after a
+    /// Synchronises Windows TCP and UDP port forwarders immediately after a
     /// container start/stop/remove/ports request completes, before the HTTP
     /// response returns to the Docker client.
     pub fn after_container_op() {
         if !ACTIVE.load(Ordering::Relaxed) {
             return;
         }
-        sync_now();
+        sync_inner(true);
     }
 
-    /// Wakes the background port forwarder thread to synchronize with WSL.
+    /// Wakes the background port forwarder thread to synchronise with WSL.
     pub fn notify() {
         if !ACTIVE.load(Ordering::Relaxed) {
             return;
@@ -947,14 +1127,14 @@ mod runtime {
         cv.notify_all();
     }
 
-    /// Starts the background Windows port forwarder synchronization loop.
+    /// Starts the background Windows port forwarder synchronisation loop.
     pub fn start() {
         if ACTIVE.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = std::thread::Builder::new().name("kiri-win-ports".into()).spawn(|| {
+        if !crate::win::spawn_logged("kiri-win-ports", || {
             loop {
-                sync_now();
+                sync_inner(false);
                 let (m, cv) = &*WAKE;
                 let mut signaled = m.lock().unwrap_or_else(PoisonError::into_inner);
                 if !*signaled {
@@ -963,7 +1143,9 @@ mod runtime {
                 }
                 *signaled = false;
             }
-        });
+        }) {
+            ACTIVE.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1262,5 +1444,106 @@ mod tests {
 
         accept_stop.store(true, Ordering::SeqCst);
         let _ = server.join();
+    }
+
+    #[test]
+    fn excluded_port_errors_explain_winnat_and_collapse_interfaces() {
+        let target: SocketAddr = "172.19.245.10:3002".parse().unwrap();
+        let wsaeacces = || io::Error::from_raw_os_error(WSAEACCES_CODE);
+        let wsaeaddrinuse = || io::Error::from_raw_os_error(WSAEADDRINUSE_CODE);
+
+        let tcp_v4 = format_bind_error(Proto::Tcp, "10.0.0.123:3002".parse().unwrap(), target, &wsaeacces());
+        assert!(tcp_v4.contains("Windows / Hyper-V (winnat) has reserved or excluded port 3002"), "{tcp_v4}");
+        assert!(tcp_v4.contains("netsh interface ipv4 show excludedportrange protocol=tcp"), "{tcp_v4}");
+        assert!(tcp_v4.contains("pick another host port"), "{tcp_v4}");
+
+        let udp_v6 = format_bind_error(Proto::Udp, "[2001:db8::42]:5353".parse().unwrap(), target, &wsaeacces());
+        assert!(udp_v6.contains("netsh interface ipv6 show excludedportrange protocol=udp"), "{udp_v6}");
+
+        // Privileged ports (< 1024) or non-10013 errors do not claim winnat exclusion.
+        let low_port = format_bind_error(Proto::Tcp, "10.0.0.123:80".parse().unwrap(), "172.19.245.10:80".parse().unwrap(), &wsaeacces());
+        assert!(!low_port.contains("excludedportrange"), "{low_port}");
+        let in_use = format_bind_error(Proto::Tcp, "10.0.0.123:3002".parse().unwrap(), target, &wsaeaddrinuse());
+        assert!(!in_use.contains("excludedportrange"), "{in_use}");
+
+        // Four host interfaces failing on two excluded ports collapse to two lines instead of eight.
+        let ips = ["10.0.0.123", "10.14.0.2", "172.19.240.1", "192.168.0.123"];
+        let mut cycle = Vec::new();
+        for port in [3002u16, 3003] {
+            let tgt: SocketAddr = format!("172.19.245.10:{port}").parse().unwrap();
+            for ip in ips {
+                cycle.push((
+                    ForwardSpec {
+                        proto: Proto::Tcp,
+                        bind_addr: format!("{ip}:{port}").parse().unwrap(),
+                        target_addr: tgt,
+                    },
+                    wsaeacces(),
+                ));
+            }
+        }
+        let lines = format_cycle_bind_errors(&cycle);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("ports: could not bind Tcp port 3002 on 10.0.0.123, 10.14.0.2, 172.19.240.1, 192.168.0.123 -> 172.19.245.10:3002:"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("excludedportrange protocol=tcp"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("ports: could not bind Tcp port 3003 on 10.0.0.123, 10.14.0.2, 172.19.240.1, 192.168.0.123 -> 172.19.245.10:3003:"),
+            "{}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn failed_binds_back_off_deduplicate_logs_prune_and_log_recovery() {
+        let mut failed: HashMap<ForwardSpec, FailedBind> = HashMap::new();
+        let spec_excl = ForwardSpec {
+            proto: Proto::Tcp,
+            bind_addr: "10.0.0.123:3002".parse().unwrap(),
+            target_addr: "172.19.245.10:3002".parse().unwrap(),
+        };
+        let spec_busy = ForwardSpec {
+            proto: Proto::Tcp,
+            bind_addr: "10.0.0.123:8080".parse().unwrap(),
+            target_addr: "172.19.245.10:8080".parse().unwrap(),
+        };
+        let t0 = Instant::now();
+
+        assert_eq!(bind_backoff(Some(WSAEACCES_CODE)), Duration::from_secs(60));
+        assert_eq!(bind_backoff(Some(WSAEADDRINUSE_CODE)), Duration::from_secs(15));
+
+        assert!(should_attempt_bind(&failed, &spec_excl, t0, false));
+        assert!(record_bind_failure(&mut failed, spec_excl.clone(), &io::Error::from_raw_os_error(WSAEACCES_CODE), t0));
+        assert!(record_bind_failure(&mut failed, spec_busy.clone(), &io::Error::from_raw_os_error(WSAEADDRINUSE_CODE), t0));
+
+        // 3 s poll ticks do not retry before retry_after unless forced.
+        assert!(!should_attempt_bind(&failed, &spec_excl, t0 + Duration::from_secs(3), false));
+        assert!(!should_attempt_bind(&failed, &spec_excl, t0 + Duration::from_secs(59), false));
+        assert!(should_attempt_bind(&failed, &spec_excl, t0 + Duration::from_secs(60), false));
+        assert!(should_attempt_bind(&failed, &spec_excl, t0 + Duration::from_secs(3), true));
+
+        assert!(!should_attempt_bind(&failed, &spec_busy, t0 + Duration::from_secs(14), false));
+        assert!(should_attempt_bind(&failed, &spec_busy, t0 + Duration::from_secs(15), false));
+
+        // Repeated failure with the same raw_os_error stays silent; a changed error logs once.
+        let t1 = t0 + Duration::from_secs(60);
+        assert!(!record_bind_failure(&mut failed, spec_excl.clone(), &io::Error::from_raw_os_error(WSAEACCES_CODE), t1));
+        assert!(record_bind_failure(&mut failed, spec_excl.clone(), &io::Error::from_raw_os_error(WSAEADDRINUSE_CODE), t1));
+        assert!(!record_bind_failure(&mut failed, spec_excl.clone(), &io::Error::from_raw_os_error(WSAEADDRINUSE_CODE), t1));
+
+        // Recovery after a logged failure clears the entry and emits a single bound notice.
+        assert_eq!(
+            record_bind_success(&mut failed, &spec_excl).as_deref(),
+            Some("ports: bound Tcp 10.0.0.123:3002 -> 172.19.245.10:3002")
+        );
+        assert_eq!(record_bind_success(&mut failed, &spec_excl), None);
+
+        // Pruning drops specs no longer wanted by any running container.
+        let want_none: HashSet<ForwardSpec> = HashSet::new();
+        prune_failed_binds(&mut failed, &want_none);
+        assert!(failed.is_empty());
     }
 }

@@ -273,7 +273,7 @@ fn fetch(kind: Kind, key: &str) -> Result<Value, String> {
 /// Answers the page with the cached answer, if any, then with a fresh one
 /// when the cached one is missing or stale. Runs on its own thread.
 pub fn ask(kind: Kind, key: String, emit: fn(String)) {
-    std::thread::spawn(move || {
+    crate::win::spawn_logged("kiri-hub", move || {
         let reply = |items: &Value, error: Option<&str>| json!({"type": "hub", "kind": kind.key(), "key": key, "items": items, "error": error}).to_string();
         let old = cached(kind, &key);
         if let Some((_, items)) = &old {

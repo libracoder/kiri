@@ -150,9 +150,21 @@ impl Response {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
 
-    /// The daemon's `{"message": …}` on failure, or the body as text.
+    /// The daemon's `{"message": …}` on failure, or the body as text, falling
+    /// back to `HTTP <status>` so an empty or whitespace error body never
+    /// surfaces as a blank toast.
     pub fn error(&self) -> String {
-        self.json()["message"].as_str().map(str::to_owned).unwrap_or_else(|| String::from_utf8_lossy(&self.body).into_owned())
+        let json = self.json();
+        if let Some(msg) = json["message"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            return msg.to_owned();
+        }
+        let body = String::from_utf8_lossy(&self.body);
+        let trimmed = body.trim();
+        if trimmed.is_empty() || json.get("message").is_some() {
+            format!("HTTP {}", self.status)
+        } else {
+            trimmed.to_owned()
+        }
     }
 
     pub fn ok(&self) -> bool {
@@ -879,5 +891,16 @@ mod tests {
 
         let _ = hold_tx.send(());
         let _ = srv.join();
+    }
+
+    #[test]
+    fn response_error_trims_and_falls_back_to_http_status_when_empty() {
+        let resp = |status: u16, body: &[u8]| Response { status, body: body.to_vec() };
+        assert_eq!(resp(409, br#"{"message":"  port is already allocated \n"}"#).error(), "port is already allocated");
+        assert_eq!(resp(502, b"  bad gateway\r\n").error(), "bad gateway");
+        assert_eq!(resp(404, b"").error(), "HTTP 404");
+        assert_eq!(resp(500, b"   \r\n\t ").error(), "HTTP 500");
+        assert_eq!(resp(503, br#"{"message":""}"#).error(), "HTTP 503");
+        assert_eq!(resp(503, br#"{"message":"   "}"#).error(), "HTTP 503");
     }
 }

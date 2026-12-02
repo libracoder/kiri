@@ -274,29 +274,29 @@ pub fn start(cfg: Config) -> io::Result<()> {
     let hub = Arc::new(Hub::new(cfg, Box::new(Bridge::start), Limits::default()));
     let _ = HUB.set(hub.clone());
     let h = hub.clone();
-    thread::Builder::new().name("kiri-docker-engine".into()).spawn(move || docker_engine(&h))?;
+    crate::win::spawn_thread("kiri-docker-engine", move || docker_engine(&h))?;
     // Start WSL and the Windows host relay now, so the first docker command
     // gets both the daemon and host.docker.internal without waiting for the UI.
     // When stopped, keep WSL untouched until Start or `kiri start`.
     if !is_stopped() {
         crate::relay::ensure_started();
         let h = hub.clone();
-        thread::spawn(move || {
-            if let Err(e) = h.bridge() {
-                if e.kind() != io::ErrorKind::NotConnected {
-                    log(&format!("bridge: {e}"));
-                }
+        crate::win::spawn_logged("kiri-bridge-warm", move || {
+            if let Err(e) = h.bridge()
+                && e.kind() != io::ErrorKind::NotConnected
+            {
+                log(&format!("bridge: {e}"));
             }
         });
     }
-    thread::Builder::new().name("kiri-pipe".into()).spawn(move || {
+    crate::win::spawn_thread("kiri-pipe", move || {
         let mut pipe = first;
         loop {
             if let Err(e) = pipe.connect() {
                 log(&format!("connect: {e}"));
             } else {
                 let hub = hub.clone();
-                thread::spawn(move || serve(&hub, pipe));
+                crate::win::spawn_logged("kiri-pipe-conn", move || serve(&hub, pipe));
             }
             // Every instance in use (ERROR_PIPE_BUSY) is not fatal: wait for a
             // client to go. Nothing here may take the whole Windows side down.
@@ -1170,7 +1170,7 @@ where
 {
     let state = Arc::new((Mutex::new(Handover { stop: false, waiting: None }), Condvar::new()));
     let (st, n) = (state.clone(), name.to_owned());
-    let watcher = thread::spawn(move || {
+    let Ok(watcher) = crate::win::spawn_thread("kiri-docker-watch", move || {
         let (lock, cv) = &*st;
         loop {
             if lock.lock().unwrap_or_else(PoisonError::into_inner).stop {
@@ -1201,7 +1201,11 @@ where
             }
             let _ = cv.wait_timeout(h, ENGINE_CHECK).unwrap_or_else(PoisonError::into_inner);
         }
-    });
+    }) else {
+        drop(first);
+        thread::sleep(Duration::from_secs(1));
+        return;
+    };
     let mut clients: Vec<Weak<Pipe>> = Vec::new();
     let active = Arc::new(AtomicUsize::new(0));
     let mut pipe = Arc::new(first);
@@ -1230,7 +1234,7 @@ where
                 clients.push(Arc::downgrade(&pipe));
                 active.fetch_add(1, Ordering::SeqCst);
                 let (serve, p, done) = (serve.clone(), pipe.clone(), ActiveGuard(active.clone()));
-                thread::spawn(move || {
+                crate::win::spawn_logged("kiri-docker-conn", move || {
                     let _done = done;
                     serve(p);
                 });
@@ -1521,7 +1525,7 @@ impl Hub {
         if !b.killed.load(Ordering::SeqCst) {
             let done_pair = b.retired_done.clone();
             let weak = Arc::downgrade(&b);
-            let _ = thread::Builder::new().name("kiri-bridge-retire".into()).spawn(move || {
+            if !crate::win::spawn_logged("kiri-bridge-retire", move || {
                 let (lock, cv) = &*done_pair;
                 let done = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 if !*done {
@@ -1534,7 +1538,9 @@ impl Hub {
                 {
                     b.kill("retired bridge drain deadline elapsed");
                 }
-            });
+            }) {
+                b.kill("retired bridge drain watcher could not start");
+            }
         }
         true
     }
@@ -1684,7 +1690,7 @@ impl Bridge {
             said: Mutex::new(None),
         });
         let ctl_weak = Arc::downgrade(&bridge);
-        let _ = thread::Builder::new().name("kiri-bridge-ctl".into()).spawn(move || {
+        if !crate::win::spawn_logged("kiri-bridge-ctl", move || {
             while let Ok(Some(hdr)) = ctl_rx.recv() {
                 let mut w = input.lock().unwrap_or_else(PoisonError::into_inner);
                 if w.write_all(&hdr).and_then(|()| w.flush()).is_err() {
@@ -1694,9 +1700,19 @@ impl Bridge {
                     break;
                 }
             }
-        });
+        }) {
+            bridge.dead.store(true, Ordering::SeqCst);
+            bridge.process.lock().unwrap_or_else(PoisonError::into_inner).kill();
+            bridge.notify_retired_done();
+            return bridge;
+        }
         let b = bridge.clone();
-        thread::spawn(move || b.replies(output));
+        if !crate::win::spawn_logged("kiri-bridge-rx", move || b.replies(output)) {
+            bridge.dead.store(true, Ordering::SeqCst);
+            let _ = bridge.ctl_tx.try_send(None);
+            bridge.process.lock().unwrap_or_else(PoisonError::into_inner).kill();
+            bridge.notify_retired_done();
+        }
         bridge
     }
 
@@ -2109,7 +2125,17 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let request = Arc::new(Arrival::default());
     let port_op = Arc::new(AtomicBool::new(false));
     let (p, b, w, r, po) = (pipe.clone(), bridge.clone(), window.clone(), request.clone(), port_op.clone());
-    let writer = thread::spawn(move || to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po));
+    let Ok(writer) = crate::win::spawn_thread("kiri-pipe-tx", move || to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po)) else {
+        if let Some(c) = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
+            c.close_window();
+        }
+        if !bridge.killed.load(Ordering::SeqCst) {
+            bridge.send_ctl(CLOSE, id);
+        }
+        drop(flush);
+        bridge.end_if_unused();
+        return;
+    };
     let mut buf = vec![0u8; 64 * 1024];
     let mut first_chunk = true;
     let mut stopped_req = false;

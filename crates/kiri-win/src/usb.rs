@@ -173,7 +173,7 @@ fn install() -> io::Result<()> {
 
 /// The page's USB commands.
 pub fn handle(cmd: &'static str, key: String) {
-    std::thread::spawn(move || {
+    crate::win::spawn_logged("kiri-usb", move || {
         match cmd {
             "usbattach" | "usbdetach" => {
                 let r = if cmd == "usbattach" { attach(&key) } else { detach(&key) };

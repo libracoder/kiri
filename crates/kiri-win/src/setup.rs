@@ -125,23 +125,45 @@ pub(crate) fn dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Kiri")).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Strips embedded UTF-16 NULs (`\0`), byte-order marks (`\u{feff}`), and
+/// surrounding whitespace from a persisted WSL distro name.
+pub(crate) fn clean_distro_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|&c| c != '\0' && c != '\u{feff}').collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn saved_from(path: &Path) -> Saved {
+    let mut s: Saved = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    s.distro = s.distro.as_deref().and_then(clean_distro_name);
+    s
+}
+
 fn saved() -> Saved {
-    std::fs::read(dir().join("setup.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    saved_from(&dir().join("setup.json"))
 }
 
 /// The WSL distro setup put the engine in, if it has.
 pub(crate) fn saved_distro() -> Option<String> {
-    saved().distro
+    saved().distro.as_deref().and_then(clean_distro_name)
+}
+
+fn save_to(path: &Path, s: &Saved) {
+    let mut cleaned = s.clone();
+    cleaned.distro = cleaned.distro.as_deref().and_then(clean_distro_name);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::to_vec_pretty(&cleaned).unwrap_or_default());
 }
 
 fn save(s: &Saved) {
-    let _ = std::fs::create_dir_all(dir());
-    let _ = std::fs::write(dir().join("setup.json"), serde_json::to_vec_pretty(s).unwrap_or_default());
+    save_to(&dir().join("setup.json"), s);
 }
 
 /// The distro setup put Kiri in, for the bridge.
 pub fn distro() -> Option<String> {
-    saved().distro
+    saved_distro()
 }
 
 /// The SHA-256 of each bundle file, embedded at build time by
@@ -507,7 +529,7 @@ fn run(step: &'static str, work: impl FnOnce() -> io::Result<()> + Send + 'stati
         s.progress = None;
         s.log.clear();
     });
-    std::thread::spawn(move || {
+    if let Err(e) = crate::win::spawn_thread("kiri-setup-step", move || {
         let r = work();
         BUSY.store(false, Ordering::SeqCst);
         if let Err(e) = r {
@@ -533,7 +555,10 @@ fn run(step: &'static str, work: impl FnOnce() -> io::Result<()> + Send + 'stati
                 }
             });
         }
-    });
+    }) {
+        BUSY.store(false, Ordering::SeqCst);
+        update(|s| s.error = Some(e.to_string()));
+    }
 }
 
 /// Bytes in MB as the page shows them (1 MB = 1,000,000 bytes, rounded),
@@ -939,12 +964,13 @@ fn tools() -> io::Result<()> {
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("no output"))?;
     // stderr is drained as it comes: docker writes progress there, and a
     // full pipe would stall the script. It is only a fallback for the error.
-    let stderr = child.stderr.take().map(|mut e| {
-        std::thread::spawn(move || {
+    let stderr = child.stderr.take().and_then(|mut e| {
+        crate::win::spawn_thread("kiri-setup-stderr", move || {
             let mut s = String::new();
             let _ = e.read_to_string(&mut s);
             s
         })
+        .ok()
     });
     // The script reports its own failure as "ERROR <why>" on stdout, so
     // the message is the real one, not whatever docker said on stderr first.
@@ -1127,7 +1153,7 @@ pub fn on_message(msg: &str) {
         // cold WSL can take long (and the ping has no deadline): off the
         // window's thread, so it keeps drawing and answering.
         "setup-ready" => {
-            std::thread::spawn(|| {
+            crate::win::spawn_logged("kiri-setup-ready", || {
                 let s = saved();
                 let (step, silent) = current_step(&s);
                 let mut fresh = fresh_state(step, &s, silent.is_none() && existing_ubuntu().is_some());
@@ -1164,7 +1190,7 @@ pub fn on_message(msg: &str) {
         }
         "setup-switch" => {
             CANCEL.store(true, Ordering::SeqCst);
-            std::thread::spawn(|| {
+            crate::win::spawn_logged("kiri-setup-switch", || {
                 while BUSY.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -1522,5 +1548,30 @@ mod tests {
         assert!(super::start_at_login_named(&test_val));
         super::set_start_at_login_named(&test_val, false, exe).unwrap();
         assert!(!super::start_at_login_named(&test_val));
+    }
+
+    #[test]
+    fn clean_distro_name_strips_utf16_nuls_and_heals_setup_json() {
+        assert_eq!(super::clean_distro_name("k\0i\0r\0i\0"), Some("kiri".to_owned()));
+        assert_eq!(super::clean_distro_name("\u{feff}U\0b\0u\0n\0t\0u\0-24.04\r\0\n\0"), Some("Ubuntu-24.04".to_owned()));
+        assert_eq!(super::clean_distro_name("  Ubuntu  "), Some("Ubuntu".to_owned()));
+        assert_eq!(super::clean_distro_name("\0\0  \r\n\0"), None);
+        assert_eq!(super::clean_distro_name(""), None);
+
+        let tmp = std::env::temp_dir().join(format!("kiri-setup-nul-{}.json", std::process::id()));
+        std::fs::write(&tmp, br#"{"done":true,"linux":"kiri","distro":"k\u0000i\u0000r\u0000i\u0000\r\u0000\n\u0000"}"#).unwrap();
+        let loaded = super::saved_from(&tmp);
+        assert_eq!(loaded.distro.as_deref(), Some("kiri"));
+        assert!(!super::needs_setup(loaded.done, loaded.distro.as_deref(), || Some(vec!["kiri".to_owned()])));
+
+        super::save_to(&tmp, &loaded);
+        let disk = std::fs::read_to_string(&tmp).unwrap();
+        assert!(!disk.contains("\\u0000") && !disk.contains('\0'), "{disk}");
+        assert!(disk.contains(r#""distro": "kiri""#), "{disk}");
+
+        std::fs::write(&tmp, br#"{"done":true,"distro":"\u0000 \u0000"}"#).unwrap();
+        let empty = super::saved_from(&tmp);
+        assert_eq!(empty.distro, None);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

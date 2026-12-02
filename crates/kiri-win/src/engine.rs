@@ -121,7 +121,7 @@ pub fn start(e: Env) {
     *ENV.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
     let (tx, rx) = mpsc::channel();
     *TX.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx.clone());
-    let _ = std::thread::Builder::new().name("kiri-engine".into()).spawn(move || engine(&rx, tx));
+    crate::win::spawn_logged("kiri-engine", move || engine(&rx, tx));
 }
 
 /// Delivers one JSON event to the page. Callable from any thread.
@@ -226,9 +226,9 @@ fn emit_stopped(zero_vm: bool) {
 /// Called after an external `POST /kiri/wake` (for example `kiri start` from
 /// the CLI) wakes Kiri through the named pipe while `kiri-win` was stopped.
 pub(crate) fn on_external_wake() {
-    std::thread::spawn(|| send_windows_roots(true));
-    std::thread::spawn(send_windows_proxy);
-    std::thread::spawn(crate::update::catch_up_engine);
+    crate::win::spawn_logged("kiri-wake-roots", || send_windows_roots(true));
+    crate::win::spawn_logged("kiri-wake-proxy", send_windows_proxy);
+    crate::win::spawn_logged("kiri-wake-catchup", crate::update::catch_up_engine);
     crate::wslconfig::sync_wsl_integration_soon();
     crate::watch::notify_containers_changed();
     crate::ports::notify();
@@ -249,7 +249,7 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
     watch(tx);
     // Windows' proxy and root certificates for the daemon, now and every
     // minute.
-    std::thread::spawn(|| loop {
+    crate::win::spawn_logged("kiri-host-sync", || loop {
         if !crate::serve::is_stopped() {
             send_windows_proxy();
             send_windows_roots(false);
@@ -306,15 +306,18 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
             }
             Ok(Cmd::Pull(name)) => pull(name),
             Ok(Cmd::Run(name, env)) => {
-                std::thread::spawn(move || {
+                let name_err = name.clone();
+                if !crate::win::spawn_logged("kiri-run-image", move || {
                     // The page shows its spinner until this says how it went.
                     let result = run_image(&name, &env);
                     emit(json!({"type": "ran", "name": name, "error": result.is_err()}).to_string());
                     act(result);
-                });
+                }) {
+                    emit(json!({"type": "ran", "name": name_err, "error": true}).to_string());
+                }
             }
             Ok(Cmd::RemoveImage(name)) => {
-                std::thread::spawn(move || {
+                crate::win::spawn_logged("kiri-rm-image", move || {
                     match client::request("DELETE", &format!("/images/{}", path_escape(&name)), None) {
                         Ok(r) if r.ok() => {
                             // Only untagged when another name still points at it: nothing freed.
@@ -333,8 +336,8 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                     a @ ("start" | "stop" | "restart" | "pause" | "unpause") => ("POST", format!("/containers/{id}/{a}")),
                     _ => continue,
                 };
-                std::thread::spawn(move || {
-                    let result = expect_done(client::request(method, &path, None));
+                crate::win::spawn_logged("kiri-container", move || {
+                    let result = expect_done(&action, client::request(method, &path, None));
                     // Refused to start (a port taken): the container's page says why.
                     if let (Err(e), "start") = (&result, action.as_str()) {
                         emit(json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
@@ -343,19 +346,19 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                 });
             }
             Ok(Cmd::RemoveVolume(name)) => {
-                std::thread::spawn(move || act(expect_ok(client::request("DELETE", &format!("/volumes/{}", path_escape(&name)), None))));
+                crate::win::spawn_logged("kiri-rm-vol", move || act(expect_ok(client::request("DELETE", &format!("/volumes/{}", path_escape(&name)), None))));
             }
             Ok(Cmd::RemoveNetwork(id)) => {
-                std::thread::spawn(move || act(expect_ok(client::request("DELETE", &format!("/networks/{id}"), None))));
+                crate::win::spawn_logged("kiri-rm-net", move || act(expect_ok(client::request("DELETE", &format!("/networks/{id}"), None))));
             }
             Ok(Cmd::Ports { id, ports }) => {
-                std::thread::spawn(move || act(set_ports(&id, ports)));
+                crate::win::spawn_logged("kiri-set-ports", move || act(set_ports(&id, ports)));
             }
             Ok(Cmd::Env { id, env }) => {
-                std::thread::spawn(move || act(set_env(&id, env)));
+                crate::win::spawn_logged("kiri-set-env", move || act(set_env(&id, env)));
             }
             Ok(Cmd::About) => {
-                std::thread::spawn(about);
+                crate::win::spawn_logged("kiri-about", about);
             }
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
@@ -382,7 +385,7 @@ fn event_changes_state(ev: &serde_json::Value) -> bool {
 /// Follows the daemon's event stream on its own thread; each state-changing
 /// event asks the engine for a refresh. Reconnects when the daemon comes back.
 fn watch(tx: Sender<Cmd>) {
-    let _ = std::thread::Builder::new().name("kiri-ui-events".into()).spawn(move || loop {
+    crate::win::spawn_logged("kiri-ui-events", move || loop {
         if !crate::serve::is_stopped() && client::alive_quick() {
             if tx.send(Cmd::Refresh).is_err() {
                 return;
@@ -411,11 +414,16 @@ pub fn expect_ok(r: io::Result<client::Response>) -> io::Result<()> {
 }
 
 /// A container action's answer, as on the Mac and Linux: Docker's 304 is
-/// "already so" (Stop on a stopped container, Start on a running one), so
-/// done, not an empty red toast.
-fn expect_done(r: io::Result<client::Response>) -> io::Result<()> {
+/// "already so" (Stop on a stopped container, Start on a running one), and
+/// 404 on Stop or Remove means an auto-removed (`--rm`) container already
+/// exited and vanished before the click arrived (#590).
+fn expect_done(action: &str, r: io::Result<client::Response>) -> io::Result<()> {
     let r = r?;
-    if r.ok() || r.status == 304 { Ok(()) } else { Err(io::Error::other(r.error())) }
+    if r.ok() || r.status == 304 || (r.status == 404 && matches!(action, "stop" | "remove")) {
+        Ok(())
+    } else {
+        Err(io::Error::other(r.error()))
+    }
 }
 
 fn act(result: io::Result<()>) {
@@ -452,10 +460,10 @@ fn bring_up(launch: bool) {
     match woken {
         Ok(woken) => {
             // Before the first pull, not up to a minute after.
-            std::thread::spawn(|| send_windows_roots(true));
+            crate::win::spawn_logged("kiri-boot-roots", || send_windows_roots(true));
             if woken {
-                std::thread::spawn(ensure_builder);
-                std::thread::spawn(send_windows_proxy);
+                crate::win::spawn_logged("kiri-builder", ensure_builder);
+                crate::win::spawn_logged("kiri-boot-proxy", send_windows_proxy);
             }
             crate::watch::notify_containers_changed();
             crate::ports::notify();
@@ -497,7 +505,7 @@ pub(crate) fn ensure_daemon() -> io::Result<()> {
         start_daemon()?;
     }
     crate::relay::ensure_started();
-    std::thread::spawn(crate::update::catch_up_engine);
+    crate::win::spawn_logged("kiri-catchup", crate::update::catch_up_engine);
     crate::wslconfig::sync_wsl_integration_soon();
     Ok(())
 }
@@ -789,7 +797,7 @@ fn cancel_pull(name: &str) {
         return;
     }
     let name = name.to_owned();
-    let _ = std::thread::Builder::new().name("kiri-pull-cancel".into()).spawn(move || {
+    crate::win::spawn_logged("kiri-pull-cancel", move || {
         for _ in 0..600 {
             let closers: Vec<client::Closer> = {
                 let pulls = PULLING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -808,7 +816,8 @@ fn cancel_pull(name: &str) {
 
 /// Pulls through the daemon on its own thread; progress shows as a busy row.
 fn pull(name: String) {
-    let _ = std::thread::Builder::new().name("kiri-pull".into()).spawn(move || {
+    let ref_fallback = name.trim().to_owned();
+    if !crate::win::spawn_logged("kiri-pull", move || {
         let reference = name.trim().to_owned();
         // This pull's entry; dropped when the pull ends, however it ends.
         let mine = PULLING.lock().unwrap_or_else(PoisonError::into_inner).iter_mut().find(|p| p.name == reference && !p.taken).map(|p| {
@@ -914,7 +923,14 @@ fn pull(name: String) {
             }
             Err(e) => emit(json!({"type": "pull", "state": "done", "name": reference, "error": e.to_string()}).to_string()),
         }
-    });
+    }) {
+        let mut pulls = PULLING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = pulls.iter().position(|p| p.name == ref_fallback && !p.taken) {
+            pulls.remove(pos);
+        }
+        drop(pulls);
+        emit(json!({"type": "pull", "state": "done", "name": ref_fallback, "error": "could not start pull thread"}).to_string());
+    }
 }
 
 /// Where a published port answers: `localhost:<port>`, the handy URL, noting
@@ -1060,7 +1076,7 @@ fn spawn_docker_state(force: bool) {
         RERUN.store(true, Ordering::Release);
         return;
     }
-    let _ = std::thread::Builder::new().name("kiri-dockersock".into()).spawn(|| {
+    if !crate::win::spawn_logged("kiri-dockersock", || {
         struct Guard<'a>(&'a AtomicBool);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
@@ -1079,7 +1095,9 @@ fn spawn_docker_state(force: bool) {
                 break;
             }
         }
-    });
+    }) {
+        BUSY.store(false, Ordering::Release);
+    }
 }
 
 /// Ensures Kiri's `cliPluginsExtraDirs` and `kiri` context in
@@ -1211,7 +1229,7 @@ fn domains_event() -> String {
 
 /// Settings → Domains, or the welcome: adds or removes the DNS rule.
 fn domains(on: bool) {
-    let _ = std::thread::Builder::new().name("kiri-domains".into()).spawn(move || {
+    crate::win::spawn_logged("kiri-domains", move || {
         if on && !crate::dns::serving() {
             emit(notice("error", &tr("Another program holds 127.0.0.1:53, so Kiri cannot answer for <name>.kiri.local; containers stay at <name>.kiri.localhost")));
             emit(domains_event());
@@ -1293,7 +1311,7 @@ fn win32_set_clipboard(text: &str) -> bool {
 }
 
 fn spawn_clipboard_copy(text: String) {
-    let _ = std::thread::Builder::new().name("kiri-copy".into()).spawn(move || {
+    crate::win::spawn_logged("kiri-copy", move || {
         if clipboard(&text).is_err() {
             emit(notice("error", &tr("Couldn't copy to the clipboard")));
         }
@@ -1419,11 +1437,11 @@ mod tests {
     fn a_container_already_so_is_done_not_an_empty_error() {
         use super::{client::Response, expect_done};
         let answer = |status: u16, body: &str| Ok(Response { status, body: body.as_bytes().to_vec() });
-        assert!(expect_done(answer(304, "")).is_ok(), "already stopped, or already running");
-        assert!(expect_done(answer(204, "")).is_ok());
-        let refused = expect_done(answer(409, r#"{"message":"cannot start a paused container, try unpause instead"}"#));
+        assert!(expect_done("stop", answer(304, "")).is_ok(), "already stopped, or already running");
+        assert!(expect_done("start", answer(204, "")).is_ok());
+        let refused = expect_done("start", answer(409, r#"{"message":"cannot start a paused container, try unpause instead"}"#));
         assert_eq!(refused.unwrap_err().to_string(), "cannot start a paused container, try unpause instead");
-        assert!(expect_done(Err(std::io::Error::other("no engine"))).is_err());
+        assert!(expect_done("start", Err(std::io::Error::other("no engine"))).is_err());
     }
 
     /// Only Start ends a Stop: Kiri coming up (the window, or hidden at
@@ -1536,10 +1554,10 @@ fn fonts_event() -> &'static str {
 fn ready_background() {
     // Run ready's disk/registry/process queries off the Win32 UI thread
     // so `WebMessageReceived` returns immediately.
-    let _ = std::thread::Builder::new().name("kiri-ready".into()).spawn(|| {
+    crate::win::spawn_logged("kiri-ready", || {
         // Listing the fonts is slow the first time: done off-thread,
         // shortly after ready, so Settings has them at once.
-        std::thread::spawn(|| {
+        crate::win::spawn_logged("kiri-fonts-warm", || {
             std::thread::sleep(Duration::from_secs(3));
             fonts_event();
         });
@@ -1562,7 +1580,7 @@ fn ready_background() {
             .to_string(),
         );
         emit_docker_state();
-        std::thread::spawn(crate::storage::emit_report);
+        crate::win::spawn_logged("kiri-ready-storage", crate::storage::emit_report);
         ask_language();
         // The first time, offer <name>.kiri.local, as the Mac does.
         if !dns_installed && dns_serving && current_prefs["domainsAsked"] != true {
@@ -1571,7 +1589,7 @@ fn ready_background() {
         }
         // Which builder docker build uses: made so, and asked once with
         // another engine here (the Mac's welcome comes first, as there).
-        std::thread::spawn(|| {
+        crate::win::spawn_logged("kiri-buildwith", || {
             build_with();
             if let Some(engine) = crate::buildwith::ask() {
                 emit(json!({"type": "buildask", "engine": engine}).to_string());
@@ -1642,7 +1660,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         // Settings → Builds and the first-run question; with a value, switches.
         "buildwith" => {
             let with = c.value.as_str().and_then(crate::buildwith::With::parse);
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-set-buildwith", move || {
                 if let Some(with) = with
                     && let Err(e) = crate::buildwith::choose(with)
                 {
@@ -1652,7 +1670,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             });
         }
         "buildprune" => {
-            std::thread::spawn(|| {
+            crate::win::spawn_logged("kiri-buildprune", || {
                 let e = match client::request("POST", "/build/prune?all=1", None) {
                     Ok(r) if r.ok() => json!({"type": "buildpruned", "freed": r.json()["SpaceReclaimed"]}),
                     Ok(r) => json!({"type": "buildpruned", "error": r.error()}),
@@ -1663,22 +1681,22 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             });
         }
         "buildersettings" => {
-            std::thread::spawn(|| builder_settings(None));
+            crate::win::spawn_logged("kiri-bldr-get", || builder_settings(None));
         }
         "setbuildersettings" => {
             let body = c.value;
-            std::thread::spawn(move || builder_settings(Some(body)));
+            crate::win::spawn_logged("kiri-bldr-set", move || builder_settings(Some(body)));
         }
         // Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on or off.
         "nativebuild" => {
             let set = c.value.as_bool();
-            std::thread::spawn(move || native_build(set));
+            crate::win::spawn_logged("kiri-nativebuild", move || native_build(set));
         }
         "forgecheck" => {
-            std::thread::spawn(forge_check);
+            crate::win::spawn_logged("kiri-forgecheck", forge_check);
         }
         "forgeupdate" => {
-            std::thread::spawn(forge_update);
+            crate::win::spawn_logged("kiri-forgeupdate", forge_update);
         }
         // macOS-only settings: report unsupported cleanly on Windows.
         "vmnet" => emit(json!({"type": "vmnet", "supported": false}).to_string()),
@@ -1688,7 +1706,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "uninstall" => emit(notice("error", &tr("Uninstall Kiri from Windows Settings → Apps"))),
         // Config update can be done synchronously or off-thread.
         "usecontext" => {
-            std::thread::spawn(move || use_context(&c.name));
+            crate::win::spawn_logged("kiri-usecontext", move || use_context(&c.name));
         }
         "dockersock" => spawn_docker_state(false),
         // The Kubernetes section: Pods, Services, a pod's logs, Start.
@@ -1707,7 +1725,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "sharetunnels" => sharing::tunnels(),
         "sharetraffic" => sharing::traffic(),
         "usage" => {
-            std::thread::spawn(|| emit(usage::event()));
+            crate::win::spawn_logged("kiri-usage", || emit(usage::event()));
         }
         "sharestop" => sharing::stop_tunnel(c.name),
         "sharebrowse" => sharing::browse_tunnel(&c.name),
@@ -1770,7 +1788,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         // Before Run: what the image's start script won't start without.
         "needs" => {
             let image = c.name;
-            std::thread::spawn(move || emit(needs::event(&image)));
+            crate::win::spawn_logged("kiri-needs", move || emit(needs::event(&image)));
         }
         // A container that stopped: its last lines, for why.
         "lastlogs" => detail::last_logs(c.id),
@@ -1793,7 +1811,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
                 Handle.run(move |ui| ui.set_theme(&theme));
             }
             let (pref_name, pref_val) = (c.name, c.value);
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-setpref", move || {
                 let start_login = (pref_name == "startAtLogin").then(|| pref_val.as_bool()).flatten();
                 set_pref(&pref_name, pref_val);
                 if let Some(on) = start_login
@@ -1816,37 +1834,37 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         // Off the window's thread: GDI lists every installed face, twice.
         "fonts" => {
-            std::thread::spawn(|| emit(fonts_event().to_owned()));
+            crate::win::spawn_logged("kiri-fonts", || emit(fonts_event().to_owned()));
         }
         "proxy" => {
-            std::thread::spawn(|| proxy(None));
+            crate::win::spawn_logged("kiri-proxy-get", || proxy(None));
         }
         "setproxy" => {
             let body = c.value;
-            std::thread::spawn(move || proxy(Some(body)));
+            crate::win::spawn_logged("kiri-proxy-set", move || proxy(Some(body)));
         }
         // Settings → Registries: daemon.json's lists, in the engine's distro.
         "registryconfig" => {
-            std::thread::spawn(|| registry_config(None));
+            crate::win::spawn_logged("kiri-reg-get", || registry_config(None));
         }
         "setregistryconfig" => {
             let body = c.value;
-            std::thread::spawn(move || registry_config(Some(body)));
+            crate::win::spawn_logged("kiri-reg-set", move || registry_config(Some(body)));
         }
         // Settings → Resources: WSL's CPUs and memory, in .wslconfig.
         "resources" => crate::wslconfig::resources(None),
         "setresources" => crate::wslconfig::resources(Some(c.value)),
         "domains" => domains(c.value.as_bool().unwrap_or(false)),
         "routerports" => {
-            std::thread::spawn(|| router_ports(None));
+            crate::win::spawn_logged("kiri-rtr-get", || router_ports(None));
         }
         "setrouterports" => {
             let body = c.value;
-            std::thread::spawn(move || router_ports(Some(body)));
+            crate::win::spawn_logged("kiri-rtr-set", move || router_ports(Some(body)));
         }
         // The USB view: usbipd-win's devices, and which are in WSL.
         "usb" => {
-            std::thread::spawn(|| emit(crate::usb::list().to_string()));
+            crate::win::spawn_logged("kiri-usb-list", || emit(crate::usb::list().to_string()));
         }
         "usbattach" | "usbdetach" | "usbinstall" => crate::usb::handle(if c.cmd == "usbattach" { "usbattach" } else if c.cmd == "usbdetach" { "usbdetach" } else { "usbinstall" }, c.name),
         // The Builds view: BuildKit's history, read only while the view is open.
@@ -1854,7 +1872,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             spawn_builds_fn();
         }
         "build" => {
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-build-detail", move || {
                 emit(match crate::builds::detail(&c.name, &c.id) {
                     Ok(mut b) => {
                         b["type"] = "build".into();
@@ -1867,7 +1885,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         // Builds → Layers: the image a build made.
         "buildlayers" => {
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-build-layers", move || {
                 emit(match crate::builds::layers(&c.name, &c.id) {
                     Ok(mut l) => {
                         l["type"] = "buildlayers".into();
@@ -1880,7 +1898,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         // Images → an image's layers, read by the engine in WSL (crate::scan).
         "imagelayers" => {
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-image-layers", move || {
                 emit(match crate::scan::image_layers(&c.name) {
                     Ok(mut l) => {
                         l["type"] = "imagelayers".into();
@@ -1893,7 +1911,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         // Security: scan an image (name or ID) with Grype, or show its last scan.
         "scan" => {
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-scan", move || {
                 let name = c.name;
                 let mut last = (String::new(), 255u8);
                 let r = crate::scan::scan(&name, &mut |phase, pct| {
@@ -1911,7 +1929,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         // An image's scan history, or one scan of it (`id` its time).
         "scanhistory" => {
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-scan-hist", move || {
                 emit(match crate::scan::history(&c.name) {
                     Ok(h) => json!({"type": "scanhistory", "name": c.name, "scans": h["scans"]}),
                     Err(e) => json!({"type": "scanhistory", "name": c.name, "error": e.to_string()}),
@@ -1920,7 +1938,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             });
         }
         "scanopen" => {
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-scan-open", move || {
                 emit(match crate::scan::open(&c.name, c.id.parse::<u64>().ok()) {
                     Ok(res) => json!({"type": "scanresult", "name": c.name, "result": res}),
                     Err(e) => json!({"type": "scanresult", "name": c.name, "error": e.to_string()}),
@@ -1929,7 +1947,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             });
         }
         "savesbom" => {
-            std::thread::spawn(move || match crate::scan::save_sbom(&c.name, c.id.parse().unwrap_or(0), &c.path) {
+            crate::win::spawn_logged("kiri-save-sbom", move || match crate::scan::save_sbom(&c.name, c.id.parse().unwrap_or(0), &c.path) {
                 Ok(to) => {
                     emit(notice("ok", &trf("Saved the SBOM to Downloads as {file}", &[("file", &to.file_name().unwrap_or_default().to_string_lossy())])));
                     crate::app::reveal(&to);
@@ -1939,7 +1957,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         "advisory" => crate::scan::open_advisory(&c.name),
         "rmbuild" => {
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-rm-build", move || {
                 if let Err(e) = crate::builds::remove(&c.name, &c.id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
@@ -1948,7 +1966,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         // Settings → Storage: where WSL keeps Kiri's VHDX, and moving it.
         "storage" => {
-            std::thread::spawn(crate::storage::emit_report);
+            crate::win::spawn_logged("kiri-storage-get", crate::storage::emit_report);
         }
         "volumesizes" => {
             spawn_volume_sizes();
@@ -1957,7 +1975,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {
                 if let Some(p) = path {
                     let s = p.to_string_lossy().into_owned();
-                    std::thread::spawn(move || crate::storage::check_and_emit(Some(s), false, false));
+                    crate::win::spawn_logged("kiri-storage-pick", move || crate::storage::check_and_emit(Some(s), false, false));
                 }
             });
         }
@@ -1965,7 +1983,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             let path = (!c.path.trim().is_empty()).then(|| c.path.clone());
             let fresh = c.value["fresh"] == true;
             let reset = c.value["reset"] == true;
-            std::thread::spawn(move || crate::storage::check_and_emit(path, fresh, reset));
+            crate::win::spawn_logged("kiri-storage-chk", move || crate::storage::check_and_emit(path, fresh, reset));
         }
         "storagemove" => {
             let path = (!c.path.trim().is_empty()).then(|| c.path.clone());
@@ -1977,7 +1995,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "storageremoveold" => crate::storage::remove_old(),
         "storagereclaim" => crate::storage::reclaim(),
         "storageprune" => {
-            std::thread::spawn(storage_prune);
+            crate::win::spawn_logged("kiri-storage-prune", storage_prune);
         }
         // Settings → Diagnostics and an error's Details: crate::diag.
         cmd @ ("diaglogs" | "diagreport" | "diagsend" | "diagcrashes" | "diagsendcrash" | "diagfolder") => {
@@ -1985,11 +2003,11 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         // Settings → Import, from Docker Desktop: as on the Mac and Linux.
         "importsources" => {
-            std::thread::spawn(|| emit(json!({"type": "importsources", "sources": crate::import::sources()}).to_string()));
+            crate::win::spawn_logged("kiri-import-src", || emit(json!({"type": "importsources", "sources": crate::import::sources()}).to_string()));
         }
         "inventory" => {
             let source = c.name;
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-inventory", move || {
                 let event = match crate::import::inventory(&source) {
                     Ok(mut v) => {
                         v["type"] = "inventory".into();
@@ -2002,7 +2020,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         "import" => {
             let (source, picked) = (c.name, c.value);
-            std::thread::spawn(move || {
+            crate::win::spawn_logged("kiri-import", move || {
                 let (mut done, mut failed) = (0, 0);
                 for (kind, f) in [("images", crate::import::image as fn(&str, &str) -> std::io::Result<()>), ("volumes", crate::import::volume), ("containers", crate::import::container)] {
                     for name in picked[kind].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
@@ -2320,7 +2338,7 @@ fn spawn_volume_sizes() {
         RERUN.store(true, Ordering::Release);
         return;
     }
-    std::thread::spawn(|| {
+    if !crate::win::spawn_logged("kiri-vol-sizes", || {
         struct Guard<'a>(&'a AtomicBool);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
@@ -2343,7 +2361,9 @@ fn spawn_volume_sizes() {
                 break;
             }
         }
-    });
+    }) {
+        BUSY.store(false, Ordering::Release);
+    }
 }
 
 /// The tray's commands.
@@ -2395,5 +2415,25 @@ mod notes_url_tests {
         ] {
             assert!(!notes_url_ok(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn idempotent_stop_accepts_304_and_404_while_start_keeps_404_error() {
+        use super::{client::Response, expect_done};
+        let answer = |status: u16, body: &str| Ok(Response { status, body: body.as_bytes().to_vec() });
+
+        assert!(expect_done("stop", answer(204, "")).is_ok());
+        assert!(expect_done("stop", answer(304, "")).is_ok());
+        assert!(expect_done("stop", answer(404, r#"{"message":"No such container: c1"}"#)).is_ok());
+        assert!(expect_done("remove", answer(404, r#"{"message":"No such container: c1"}"#)).is_ok());
+
+        for action in ["start", "restart", "pause", "unpause"] {
+            assert!(expect_done(action, answer(304, "")).is_ok(), "{action} 304");
+            let err = expect_done(action, answer(404, r#"{"message":"No such container: c1"}"#)).unwrap_err();
+            assert_eq!(err.to_string(), "No such container: c1", "{action} 404");
+        }
+
+        let empty_err = expect_done("stop", answer(500, "")).unwrap_err();
+        assert_eq!(empty_err.to_string(), "HTTP 500");
     }
 }

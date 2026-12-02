@@ -279,7 +279,7 @@ pub fn pick_file(title: &str, filters: &[(String, String)], done: impl FnOnce(Op
         bare.push_back(Box::new(move |hwnd| {
             // SAFETY: on the window's thread, where COM is initialised (run).
             let path = unsafe { open_dialog(hwnd, &title, &filters) }.ok().flatten();
-            std::thread::spawn(move || done(path));
+            crate::win::spawn_logged("kiri-pick-file", move || done(path));
         }));
     }
     wake_ui();
@@ -298,7 +298,7 @@ pub fn pick_folder(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + 
         bare.push_back(Box::new(move |hwnd| {
             // SAFETY: on the window's thread, where COM is initialised (run).
             let path = unsafe { folder_dialog(hwnd, &title) }.ok().flatten();
-            std::thread::spawn(move || done(path));
+            crate::win::spawn_logged("kiri-pick-folder", move || done(path));
         }));
     }
     wake_ui();

@@ -50,7 +50,8 @@ mod hostrelay;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "../../kiri/src/dockerctx.rs"]
 mod dockerctx;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod win;
 // The window's USB view, through usbipd-win.
 #[cfg(windows)]

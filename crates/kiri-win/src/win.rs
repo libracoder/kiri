@@ -12,17 +12,27 @@
 //! learning quarantined a kiri-win.exe that did it (Trojan:Win32/Bearfoos.A!ml).
 
 use std::io;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::CloseHandle;
+#[cfg(windows)]
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, WaitForSingleObject, INFINITE};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_SETTINGCHANGE};
 
+#[cfg(windows)]
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 /// What every script kiri-win runs gets before `-File <script>`: no
@@ -30,7 +40,56 @@ const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 /// unsigned scripts.
 pub const PS_FILE: [&str; 5] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"];
 
+pub(crate) fn format_spawn_failure(name: &str, err: &io::Error) -> String {
+    format!("WARN thread {name} could not start: {err}")
+}
+
+fn spawn_with<F, T, S>(name: &str, f: F, spawner: S, on_err: impl FnOnce(&str)) -> io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    S: FnOnce(&str, F) -> io::Result<std::thread::JoinHandle<T>>,
+{
+    match spawner(name, f) {
+        Ok(handle) => Ok(handle),
+        Err(e) => {
+            on_err(&format_spawn_failure(name, &e));
+            Err(e)
+        }
+    }
+}
+
+/// Spawns a named OS thread without panicking when Windows hits its commit or
+/// handle limit (`ERROR_COMMITMENT_LIMIT` 1455), logging a warning instead.
+pub fn spawn_thread<F, T>(name: &str, f: F) -> io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    spawn_with(
+        name,
+        f,
+        |n, work| std::thread::Builder::new().name(n.into()).spawn(work),
+        |msg| {
+            #[cfg(windows)]
+            crate::serve::log(msg);
+            #[cfg(not(windows))]
+            let _ = msg;
+        },
+    )
+}
+
+/// Spawns a detached named OS thread, logging a warning and returning `false`
+/// on thread-creation failure rather than panicking the process.
+pub fn spawn_logged<F>(name: &str, f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_thread(name, f).is_ok()
+}
+
 /// `C:\Windows\System32`, from the API rather than any environment variable.
+#[cfg(windows)]
 fn system32() -> PathBuf {
     let mut buf = [0u16; 260];
     // SAFETY: GetSystemDirectoryW fills `buf` with up to its length and
@@ -45,6 +104,7 @@ fn system32() -> PathBuf {
 /// The full path of a Windows tool. A name with a path separator (the
 /// bundled docker CLI) is returned as given; a bare name resolves under
 /// System32.
+#[cfg(windows)]
 pub fn resolve(name: &str) -> PathBuf {
     if name.contains('\\') || name.contains('/') {
         return PathBuf::from(name);
@@ -68,6 +128,7 @@ pub fn resolve(name: &str) -> PathBuf {
 
 /// A `Command` for a Windows tool at its real path. Callers add their own
 /// flags (e.g. no window).
+#[cfg(windows)]
 pub fn tool(name: &str) -> Command {
     Command::new(resolve(name))
 }
@@ -79,6 +140,7 @@ pub fn tool(name: &str) -> Command {
 /// Straight from here, with no PowerShell `Start-Process -Verb RunAs` in
 /// between to carry it, and its console window shows (no
 /// `-WindowStyle Hidden`): Windows' approval prompt does anyway.
+#[cfg(windows)]
 pub fn elevated_script(script: &Path, args: &[&str]) -> io::Result<u32> {
     let script = script.to_string_lossy();
     let all: Vec<&str> = PS_FILE.iter().copied().chain(Some(&*script)).chain(args.iter().copied()).collect();
@@ -88,6 +150,7 @@ pub fn elevated_script(script: &Path, args: &[&str]) -> io::Result<u32> {
 /// Runs a program elevated (ShellExecuteEx's "runas": Windows asks for an
 /// administrator's approval first) and waits for it: its exit code, or
 /// ERROR_CANCELLED (1223) when the approval was declined.
+#[cfg(windows)]
 pub fn elevated(program: &Path, args: &[&str]) -> io::Result<u32> {
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let params = args.iter().copied().map(quote).collect::<Vec<_>>().join(" ");
@@ -154,6 +217,7 @@ fn quote(arg: &str) -> String {
 /// Tells running programs (Explorer, so new terminals) that the user's
 /// environment variables changed, as [Environment]::SetEnvironmentVariable
 /// does after it writes them.
+#[cfg(windows)]
 pub fn environment_changed() {
     let what: Vec<u16> = "Environment".encode_utf16().chain(Some(0)).collect();
     let mut result = 0usize;
@@ -168,6 +232,7 @@ pub fn environment_changed() {
 /// not loaded in place of a system one. Call once, first thing in `main`.
 /// (Statically imported DLLs are handled by the `/DEPENDENTLOADFLAG` and
 /// static-CRT link flags in .cargo/config.toml.)
+#[cfg(windows)]
 pub fn harden_dll_search() {
     // SAFETY: a process-wide setting with a constant flag.
     unsafe {
@@ -181,6 +246,7 @@ pub const BUILD_ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else {
 /// The PC's own processor, as Windows reports it even to a program running
 /// under emulation (an x64 Kiri on Windows on Arm): "arm64", "x64", or
 /// None when Windows does not say.
+#[cfg(windows)]
 pub fn native_arch() -> Option<&'static str> {
     let (mut process, mut native) = (0u16, 0u16);
     // SAFETY: the current-process pseudo handle and two out-pointers to
@@ -200,6 +266,7 @@ pub fn native_arch() -> Option<&'static str> {
 /// kernel on Windows on Arm, with no x86-64 emulation inside its distros),
 /// and WSL's installer is per architecture too. An x64 Kiri does start on
 /// an Arm PC, under Windows' emulation, so it says which to install.
+#[cfg(windows)]
 pub fn arch_mismatch() -> Option<String> {
     mismatch(BUILD_ARCH, native_arch()?)
 }
@@ -230,5 +297,32 @@ mod tests {
         let m = super::mismatch("x64", "arm64").unwrap();
         assert!(m.contains(&format!("Kiri-{}-arm64.msi", env!("CARGO_PKG_VERSION"))), "{m}");
         assert!(super::mismatch("arm64", "x64").unwrap().ends_with("-x86_64.msi instead."));
+    }
+
+    #[test]
+    fn spawn_helpers_run_named_threads_and_report_os_exhaustion_without_panicking() {
+        let h = super::spawn_thread("kiri-test-worker", || {
+            (std::thread::current().name().unwrap_or_default().to_owned(), 42u32)
+        })
+        .unwrap();
+        assert_eq!(h.join().unwrap(), ("kiri-test-worker".to_owned(), 42));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(super::spawn_logged("kiri-test-logged", move || {
+            let _ = tx.send(std::thread::current().name().unwrap_or_default().to_owned());
+        }));
+        assert_eq!(rx.recv().unwrap(), "kiri-test-logged");
+
+        // Simulated Windows ERROR_COMMITMENT_LIMIT (1455) returns Err and formats WARN without panicking.
+        let mut logged = String::new();
+        let res = super::spawn_with(
+            "kiri-pipe-conn",
+            || 7u8,
+            |_name, _f| Err(std::io::Error::from_raw_os_error(1455)),
+            |msg| logged = msg.to_owned(),
+        );
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(1455));
+        assert!(logged.starts_with("WARN thread kiri-pipe-conn could not start:"), "{logged}");
+        assert!(logged.contains("1455"), "{logged}");
     }
 }

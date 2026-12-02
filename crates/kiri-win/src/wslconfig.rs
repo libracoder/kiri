@@ -137,7 +137,7 @@ pub fn apply_wsl_integration(disabled: Option<&str>, background: bool) -> io::Re
 /// Re-applies enabled WSL distros in the background when Kiri starts or
 /// reconnects to the engine (handling `wsl --shutdown`).
 pub fn sync_wsl_integration_soon() {
-    std::thread::spawn(|| {
+    crate::win::spawn_logged("kiri-wsl-sync", || {
         if let Err(e) = apply_wsl_integration(None, true) {
             crate::serve::log(&format!("wsl integration sync: {e}"));
         }
@@ -308,7 +308,7 @@ fn save(body: &Value) -> io::Result<()> {
 
 /// Reads (or saves, then reads) the CPUs, memory and WSL integration for Settings.
 pub fn resources(body: Option<Value>) {
-    std::thread::spawn(move || {
+    crate::win::spawn_logged("kiri-wsl-resources", move || {
         if let Some(b) = &body
             && let Some(distro) = b["wsl_distro"].as_str()
         {
@@ -334,7 +334,7 @@ pub fn resources(body: Option<Value>) {
 
 /// Restart to apply: WSL stops and Kiri's engine starts again.
 pub fn restart() {
-    std::thread::spawn(|| {
+    crate::win::spawn_logged("kiri-wsl-restart", || {
         emit(json!({"type": "state", "state": "stopping"}).to_string());
         let mut cmd = crate::win::tool("wsl.exe");
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
