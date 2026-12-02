@@ -73,7 +73,7 @@ const BRIDGE_RETRY: Duration = Duration::from_millis(500);
 /// forcibly ending its `wsl.exe` so a stuck connection cannot leak forever.
 const RETIRED_DRAIN_LIMIT: Duration = Duration::from_secs(60);
 /// Bounded control-frame queue (`PING`, `EOF`, `CLOSE`) per bridge writer thread.
-const CTL_QUEUE: usize = 1024;
+const CTL_QUEUE: usize = 8192;
 /// Short TTL cache for `other_engine()` when `DOCKER_ENGINE_OWNER` is not yet set.
 const OTHER_ENGINE_TTL: Duration = Duration::from_secs(3);
 
@@ -113,6 +113,10 @@ static SETUP_PENDING: AtomicBool = AtomicBool::new(false);
 /// `%LOCALAPPDATA%\Kiri\stopped` so `kiri-win.exe` does not respawn `wsl.exe`
 /// in the background until Start or `kiri start` (`POST /kiri/wake`).
 static STOPPED: crate::refuse::StoppedGate = crate::refuse::StoppedGate::new();
+/// Monotonic generation incremented on every stop/wake transition so an
+/// asynchronous `POST /kiri/stop` cleanup never overtakes a subsequent
+/// `POST /kiri/wake` during `kiri engine restart`.
+static STOP_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn stopped_marker() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Kiri").join("stopped"))
@@ -131,14 +135,22 @@ pub fn is_stopped() -> bool {
 }
 
 /// Marks Kiri stopped or running on the Windows side, keeping
-/// `%LOCALAPPDATA%\Kiri\stopped` in sync.
-pub fn set_stopped(stopped: bool) {
+/// `%LOCALAPPDATA%\Kiri\stopped` in sync, and returns the new transition
+/// generation.
+pub fn set_stopped(stopped: bool) -> u64 {
+    let g = STOP_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     STOPPED.set(stopped, stopped_marker().as_deref());
     if !stopped
         && let Some(hub) = HUB.get()
     {
         *hub.silent.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+    g
+}
+
+/// Whether `seq` is still the active stop transition and Kiri remains stopped.
+pub fn is_stop_seq_current(seq: u64) -> bool {
+    STOPPED.is_stopped() && STOP_GEN.load(Ordering::SeqCst) == seq
 }
 
 /// Immediately terminates any running bridge `wsl.exe` and closes its open
@@ -1749,7 +1761,17 @@ impl Bridge {
             let reply = match kind {
                 DATA => Reply::Data(data),
                 EOF => Reply::Eof,
-                _ => Reply::Close((kind == CLOSE && !data.is_empty()).then(|| String::from_utf8_lossy(&data).into_owned())),
+                _ => {
+                    let why = (kind == CLOSE && !data.is_empty()).then(|| String::from_utf8_lossy(&data).into_owned());
+                    if why.as_deref().is_some_and(crate::refuse::is_bridge_exhausted) {
+                        log("bridge: WSL bridge exhausted descriptors; retiring it so the next connection starts a fresh bridge");
+                        self.dead.store(true, Ordering::SeqCst);
+                        if let Some(hub) = HUB.get() {
+                            let _ = hub.retire();
+                        }
+                    }
+                    Reply::Close(why)
+                }
             };
             let mut conns = self.conns.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(c) = conns.get(&id) else { continue };
@@ -1950,7 +1972,9 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
         match STOPPED.inspect_request(&first, stopped_marker().as_deref()) {
             crate::refuse::GateDecision::Wake => {
                 log("pipe: POST /kiri/wake received while stopped; waking Kiri");
+                STOP_GEN.fetch_add(1, Ordering::SeqCst);
                 *hub.silent.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                let _ = hub.retire();
                 prefetched = Some(first);
                 woke = true;
             }
@@ -2124,8 +2148,20 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     // waits for it (see `refuse_new`).
     let request = Arc::new(Arrival::default());
     let port_op = Arc::new(AtomicBool::new(false));
-    let (p, b, w, r, po) = (pipe.clone(), bridge.clone(), window.clone(), request.clone(), port_op.clone());
-    let Ok(writer) = crate::win::spawn_thread("kiri-pipe-tx", move || to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po)) else {
+    let stopped_req = Arc::new(AtomicBool::new(false));
+    let stop_seq = Arc::new(AtomicU64::new(0));
+    let (p, b, w, r, po, sr, ss) = (
+        pipe.clone(),
+        bridge.clone(),
+        window.clone(),
+        request.clone(),
+        port_op.clone(),
+        stopped_req.clone(),
+        stop_seq.clone(),
+    );
+    let Ok(writer) = crate::win::spawn_thread("kiri-pipe-tx", move || {
+        to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss)
+    }) else {
         if let Some(c) = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
             c.close_window();
         }
@@ -2138,7 +2174,6 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     };
     let mut buf = vec![0u8; 64 * 1024];
     let mut first_chunk = true;
-    let mut stopped_req = false;
     let end = loop {
         let from_prefetch = prefetched.take();
         let chunk: &[u8] = match from_prefetch.as_deref() {
@@ -2154,7 +2189,10 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
         if first_chunk {
             first_chunk = false;
             if crate::refuse::is_stop_request(chunk) {
-                stopped_req = true;
+                stopped_req.store(true, Ordering::SeqCst);
+            } else if !woke && crate::refuse::is_wake_request(chunk) {
+                set_stopped(false);
+                woke = true;
             }
             if crate::ports::is_port_affecting_request(chunk) {
                 port_op.store(true, Ordering::SeqCst);
@@ -2190,8 +2228,14 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let replies_ended = writer.join().unwrap_or(false);
     if woke && HUB.get().is_some() {
         crate::engine::on_external_wake();
-    } else if stopped_req && HUB.get().is_some() {
-        crate::engine::on_external_stop();
+    } else if stopped_req.load(Ordering::SeqCst) && HUB.get().is_some() {
+        let mut seq = stop_seq.load(Ordering::SeqCst);
+        if seq == 0 && replies_ended {
+            seq = set_stopped(true);
+        }
+        if seq != 0 {
+            crate::engine::on_external_stop(seq);
+        }
     }
     if port_op.load(Ordering::Relaxed) {
         crate::ports::notify();
@@ -2210,7 +2254,7 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     } else {
         false
     };
-    let send_close = end == CLOSE || ((aborted || !replies_ended) && removed);
+    let send_close = end == CLOSE || removed;
     // Flush (unless aborted) while the Arc is still reachable by `hang_up`,
     // then close the pipe handle before notifying the bridge so a stalled
     // bridge never blocks handover or delays `ActiveGuard`.
@@ -2232,7 +2276,18 @@ fn gave_up(waited: Duration) -> bool {
 /// bridge (`credit`) as they go when it does flow control. True if they
 /// ended with EOF, or the client was told why the engine could not serve
 /// it (once its `request` had come).
-fn to_client(pipe: &Pipe, rx: &Receiver<Reply>, queued: &AtomicUsize, bridge: &Bridge, credit: Option<(u32, &Window)>, request: &Arrival, port_op: &AtomicBool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn to_client(
+    pipe: &Pipe,
+    rx: &Receiver<Reply>,
+    queued: &AtomicUsize,
+    bridge: &Bridge,
+    credit: Option<(u32, &Window)>,
+    request: &Arrival,
+    port_op: &AtomicBool,
+    stopped_req: &AtomicBool,
+    stop_seq: &AtomicU64,
+) -> bool {
     let mut done = 0usize;
     let mut answered = false;
     loop {
@@ -2249,6 +2304,12 @@ fn to_client(pipe: &Pipe, rx: &Receiver<Reply>, queued: &AtomicUsize, bridge: &B
         }
         match reply {
             Reply::Data(d) => {
+                if !answered
+                    && stopped_req.load(Ordering::SeqCst)
+                    && (d.starts_with(b"HTTP/1.1 2") || d.starts_with(b"HTTP/1.0 2"))
+                {
+                    stop_seq.store(set_stopped(true), Ordering::SeqCst);
+                }
                 if pipe.write(&d).is_err() {
                     break;
                 }
@@ -3661,5 +3722,133 @@ mod tests {
         }
         srv.join().unwrap();
         drop(client);
+    }
+
+    /// Regression test for #1049:
+    /// 1. 200 rapid half-closed client connections (`client.write(&[])`, i.e.
+    ///    `go-winio` `CloseWrite()`) that finish with `DATA` + `EOF` must send
+    ///    `CLOSE` to the bridge for every single connection and leave
+    ///    `bridge.conns` empty (`0` entries).
+    /// 2. A bridge that replies `CLOSE` due to FD exhaustion (`os error 24`)
+    ///    is reported as a WSL bridge failure (not "engine did not start") and
+    ///    marked dead so the next request spawns a fresh bridge.
+    /// 3. `STOP_GEN` prevents an earlier `POST /kiri/stop` sequence from
+    ///    re-stopping Kiri after a subsequent `POST /kiri/wake` (`kiri engine restart`).
+    #[test]
+    fn half_closed_completed_replies_send_close_and_exhausted_bridge_is_retired() {
+        let (output, mut out) = std::io::pipe().unwrap();
+        let (mut input, to_bridge) = std::io::pipe().unwrap();
+        let killed = Arc::new(AtomicBool::new(false));
+        let held = out.try_clone().unwrap();
+        let closed_ids = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let closed_ref = closed_ids.clone();
+        let fail_emfile = Arc::new(AtomicBool::new(false));
+        let emfile_flag = fail_emfile.clone();
+        thread::spawn(move || {
+            let mut say = |kind, id, data: &[u8]| {
+                let _ = out.write_all(&header(kind, id, data.len()));
+                let _ = out.write_all(data);
+            };
+            say(ACK, 0, &[1]);
+            while let Ok(Some((kind, id, _))) = read_frame(&mut input) {
+                match kind {
+                    PING => say(PING, 0, &[]),
+                    super::OPEN if emfile_flag.load(Ordering::SeqCst) => {
+                        say(
+                            super::CLOSE,
+                            id,
+                            b"the bridge could not duplicate its socket (No file descriptors available (os error 24))",
+                        );
+                    }
+                    DATA => {
+                        say(DATA, id, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+                        say(EOF, id, &[]);
+                    }
+                    super::CLOSE => {
+                        closed_ref.lock().unwrap().insert(id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let first_bridge = Bridge::over(Box::new(to_bridge), output, Box::new(Stub { killed, output: Some(held) }));
+        let first_check = first_bridge.clone();
+        let (hub, started) = hub(move |n| {
+            if n == 0 {
+                first_bridge.clone()
+            } else {
+                answering("recovered", Arc::default()).0
+            }
+        });
+
+        let name = format!(r"\\.\pipe\kiri-test-1049-halfclose-{}", std::process::id());
+        let first_pipe = Pipe::create(&name, true).unwrap();
+        let stop_accept = Arc::new(AtomicBool::new(false));
+        let (h_srv, n_srv, sa_srv) = (hub.clone(), name.clone(), stop_accept.clone());
+        let accept_thread = thread::spawn(move || {
+            super::serve_while_free(
+                &n_srv,
+                first_pipe,
+                move || sa_srv.load(Ordering::SeqCst).then_some("done"),
+                move |p| super::serve_shared(&h_srv, p),
+            );
+        });
+
+        for i in 0..200 {
+            let client = Pipe::open(&name).unwrap();
+            client.write(b"POST /exec/1/start HTTP/1.1\r\nHost: kiri\r\n\r\n").unwrap();
+            // Half-close write side (`CloseWrite`): previously caused `send_close = false`.
+            client.write(&[]).unwrap();
+            let mut reply = Vec::new();
+            let _ = (&client).read_to_end(&mut reply);
+            let text = String::from_utf8_lossy(&reply);
+            assert!(text.ends_with("\r\n\r\nOK"), "iter {i}: {text}");
+            drop(client);
+        }
+
+        let wait = Instant::now();
+        while closed_ids.lock().unwrap().len() < 200 && wait.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            closed_ids.lock().unwrap().len(),
+            200,
+            "every half-closed connection must send CLOSE to the bridge"
+        );
+        assert!(first_check.conns.lock().unwrap().is_empty(), "bridge.conns leaked entries");
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+
+        // Trigger bridge FD exhaustion (`os error 24`): client sees bridge failure
+        // message, `first_check` is marked dead, and the next connection spawns bridge #2.
+        fail_emfile.store(true, Ordering::SeqCst);
+        {
+            let client = Pipe::open(&name).unwrap();
+            client.write(b"GET /_ping HTTP/1.1\r\nHost: kiri\r\n\r\n").unwrap();
+            let mut reply = Vec::new();
+            let _ = (&client).read_to_end(&mut reply);
+            let text = String::from_utf8_lossy(&reply);
+            assert!(text.contains("Kiri's WSL bridge failed"), "{text}");
+            assert!(!text.contains("engine did not start"), "{text}");
+        }
+        assert!(first_check.dead.load(Ordering::SeqCst), "exhausted bridge must be marked dead");
+
+        {
+            let client = Pipe::open(&name).unwrap();
+            client.write(b"GET /_ping HTTP/1.1\r\nHost: kiri\r\n\r\n").unwrap();
+            let mut reply = Vec::new();
+            let _ = (&client).read_to_end(&mut reply);
+            let text = String::from_utf8_lossy(&reply);
+            assert!(text.ends_with("recovered"), "expected fresh bridge to serve next request, got: {text}");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+
+        // Verify stop generation tracking across `stop -> wake` (`kiri engine restart`).
+        let seq = super::set_stopped(true);
+        assert!(super::is_stop_seq_current(seq));
+        let _wake_seq = super::set_stopped(false);
+        assert!(!super::is_stop_seq_current(seq), "wake must invalidate older stop sequence");
+
+        stop_accept.store(true, Ordering::SeqCst);
+        accept_thread.join().unwrap();
     }
 }

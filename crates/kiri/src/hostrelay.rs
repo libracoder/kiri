@@ -1075,6 +1075,8 @@ pub fn relayed(url: &str, map: &HashMap<u16, u16>) -> Option<String> {
 }
 
 pub fn run() -> io::Result<()> {
+    #[cfg(unix)]
+    crate::daemon::raise_open_files();
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     listen_side(io::stdin(), &out)
 }

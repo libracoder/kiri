@@ -56,6 +56,7 @@ pub(crate) enum Cmd {
     /// Start, except that an engine the person stopped stays stopped.
     Launch,
     Stop,
+    ExternalStop(u64),
     Refresh,
     Pull(String),
     RemoveImage(String),
@@ -226,6 +227,7 @@ fn emit_stopped(zero_vm: bool) {
 /// Called after an external `POST /kiri/wake` (for example `kiri start` from
 /// the CLI) wakes Kiri through the named pipe while `kiri-win` was stopped.
 pub(crate) fn on_external_wake() {
+    crate::relay::renew();
     crate::win::spawn_logged("kiri-wake-roots", || send_windows_roots(true));
     crate::win::spawn_logged("kiri-wake-proxy", send_windows_proxy);
     crate::win::spawn_logged("kiri-wake-catchup", crate::update::catch_up_engine);
@@ -236,13 +238,17 @@ pub(crate) fn on_external_wake() {
 }
 
 /// Called after an external `POST /kiri/stop` (`kiri engine stop`) stops the
-/// WSL daemon through the named pipe: marks `kiri-win` stopped immediately so
-/// subsequent pipe/status checks see the stopped gate without a race, then
-/// tells the engine thread to tear down bridges/relays, terminate Kiri's
-/// dedicated WSL distro, and update the window and tray (#983).
-pub(crate) fn on_external_stop() {
-    crate::serve::set_stopped(true);
-    send(Cmd::Stop);
+/// WSL daemon through the named pipe: tears down bridges/relays immediately if
+/// `seq` has not already been superseded by a subsequent `POST /kiri/wake`
+/// (such as during `kiri engine restart`), then asks the engine thread to
+/// finish stopping shares, WSL, and the UI (#983, #1049).
+pub(crate) fn on_external_stop(seq: u64) {
+    if !crate::serve::is_stop_seq_current(seq) {
+        return;
+    }
+    crate::serve::stop_bridge();
+    crate::relay::stop();
+    send(Cmd::ExternalStop(seq));
 }
 
 fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
@@ -284,6 +290,19 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                 crate::serve::set_stopped(true);
                 crate::serve::stop_bridge();
                 crate::relay::stop();
+                crate::ports::notify();
+                crate::watch::notify_containers_changed();
+                terminate_kiri_distro();
+                emit_stopped(true);
+            }
+            Ok(Cmd::ExternalStop(seq)) => {
+                if !crate::serve::is_stop_seq_current(seq) {
+                    continue;
+                }
+                sharing::close_all();
+                if !crate::serve::is_stop_seq_current(seq) {
+                    continue;
+                }
                 crate::ports::notify();
                 crate::watch::notify_containers_changed();
                 terminate_kiri_distro();

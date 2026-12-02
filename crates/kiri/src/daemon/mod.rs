@@ -120,7 +120,7 @@ pub(crate) fn allows_home_socket_alias(kiri_socket: Option<&std::ffi::OsStr>) ->
 /// launchd starts the daemon with 256, and each relayed connection holds
 /// four or five descriptors: a LAN client opening ~60 connections to a
 /// published port ran it out, and the daemon fell over with its VM.
-fn raise_open_files() {
+pub(crate) fn raise_open_files() {
     // SAFETY: rlimit is plain data; get/setrlimit read and write it.
     unsafe {
         let mut lim: libc::rlimit = std::mem::zeroed();
