@@ -1766,6 +1766,19 @@ pub fn has_unconditional_forward_drop(family: u8) -> io::Result<bool> {
     Ok(found)
 }
 
+/// Whether `iptables-nft`'s `filter INPUT` chain for `family` contains an
+/// unconditional `DROP` or `REJECT` rule (such as a trailing `-j REJECT` when
+/// the `INPUT` policy itself is `ACCEPT`).
+pub fn has_unconditional_input_drop(family: u8) -> io::Result<bool> {
+    let mut found = false;
+    dump_chain_rules(family, "filter", "INPUT", |p| {
+        if is_unconditional_drop_rule(p) {
+            found = true;
+        }
+    })?;
+    Ok(found)
+}
+
 /// `NFTA_RULE_USERDATA` TLV for `comment "kiri"` (`NFTNL_UDATA_RULE_COMMENT = 0`,
 /// length 5, `"kiri\0"`), understood by both `nft` and `iptables-nft`.
 pub const KIRI_RULE_COMMENT: &[u8] = &[0, 5, b'k', b'i', b'r', b'i', 0];
@@ -1868,20 +1881,28 @@ fn filter_forward_rules_head(family: u8, chain: &str) -> [Msg; 3] {
     [into, replies, out]
 }
 
-/// Kiri's two DNS `INPUT` rules (`iifname "kiri*" meta l4proto { udp, tcp } th dport 53 accept`),
-/// ordered TCP-then-UDP so prepending at the head leaves UDP first and TCP second.
-fn filter_dns_input_rules_head(family: u8) -> [Msg; 2] {
-    let port_rule = |proto: u8| {
+/// Kiri's `INPUT` rules (`iifname "kiri*" meta l4proto { udp, tcp } th dport 53 accept`,
+/// plus `iifname "kiri*" meta l4proto tcp th dport <mirror_port> accept` on IPv4),
+/// ordered last-to-first so prepending each at the head leaves
+/// `[udp 53, tcp 53, tcp <mirror_port>]`.
+fn filter_input_rules_head(family: u8, mirror_port: Option<u16>) -> Vec<Msg> {
+    let port_rule = |proto: u8, dport: u16| {
         filter_accept_rule_head(family, "INPUT", |r| {
             r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
             r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
             r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
             r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[proto]).end().end().end();
             r.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
-            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
+            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &dport.to_be_bytes()).end().end().end();
         })
     };
-    [port_rule(libc::IPPROTO_TCP as u8), port_rule(libc::IPPROTO_UDP as u8)]
+    let mut rules = Vec::with_capacity(3);
+    if let Some(port) = mirror_port {
+        rules.push(port_rule(libc::IPPROTO_TCP as u8, port));
+    }
+    rules.push(port_rule(libc::IPPROTO_TCP as u8, 53));
+    rules.push(port_rule(libc::IPPROTO_UDP as u8, 53));
+    rules
 }
 
 fn del_filter_rule_handle(family: u8, chain: &str, handle: u64) -> Msg {
@@ -1890,7 +1911,7 @@ fn del_filter_rule_handle(family: u8, chain: &str, handle: u64) -> Msg {
     m
 }
 
-fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<&str>, allow_dns_input: bool) -> Vec<Msg> {
+fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<&str>, allow_dns_input: bool, mirror_port: Option<u16>) -> Vec<Msg> {
     if existing.is_empty() && target.is_none() && !allow_dns_input {
         return Vec::new();
     }
@@ -1904,7 +1925,7 @@ fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<
         msgs.extend(filter_forward_rules_head(family, chain));
     }
     if allow_dns_input {
-        msgs.extend(filter_dns_input_rules_head(family));
+        msgs.extend(filter_input_rules_head(family, mirror_port));
     }
     let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
     end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
@@ -1915,7 +1936,7 @@ fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<
 /// Atomically brings Kiri's rules in `iptables-nft`'s `filter` table of `family`
 /// (`DOCKER-USER`, `FORWARD`, and `INPUT`) in line via `NETLINK_NETFILTER`,
 /// without requiring an `iptables` or `ip6tables` binary in user space.
-pub fn sync_filter_rules(family: u8, target: Option<&str>, allow_dns_input: bool) -> io::Result<()> {
+pub fn sync_filter_rules(family: u8, target: Option<&str>, allow_dns_input: bool, mirror_port: Option<u16>) -> io::Result<()> {
     const MANAGED_CHAINS: [&str; 3] = ["DOCKER-USER", "FORWARD", "INPUT"];
     for attempt in 0..2 {
         let mut existing: Vec<(&'static str, u64)> = Vec::new();
@@ -1926,7 +1947,7 @@ pub fn sync_filter_rules(family: u8, target: Option<&str>, allow_dns_input: bool
                 }
             })?;
         }
-        let mut batch = build_filter_sync_batch(family, &existing, target, allow_dns_input);
+        let mut batch = build_filter_sync_batch(family, &existing, target, allow_dns_input, mirror_port);
         if batch.is_empty() {
             return Ok(());
         }
@@ -2910,11 +2931,11 @@ mod tests {
         foreign_rule.attr(7, &[0, 11, b'k', b'i', b'r', b'i', b'-', b'o', b't', b'h', b'e', b'r', 0]);
         assert_eq!(kiri_rule_handle(&foreign_rule.buf[16..]), None);
 
-        assert!(build_filter_sync_batch(libc::NFPROTO_IPV4 as u8, &[], None, false).is_empty());
+        assert!(build_filter_sync_batch(libc::NFPROTO_IPV4 as u8, &[], None, false, None).is_empty());
 
-        for family in [libc::NFPROTO_IPV4 as u8, libc::NFPROTO_IPV6 as u8] {
+        for (family, mirror_port, want_adds) in [(libc::NFPROTO_IPV4 as u8, Some(47_391u16), 6usize), (libc::NFPROTO_IPV6 as u8, None, 5usize)] {
             let existing = [("FORWARD", 11u64), ("INPUT", 22u64)];
-            let batch = build_filter_sync_batch(family, &existing, Some("DOCKER-USER"), true);
+            let batch = build_filter_sync_batch(family, &existing, Some("DOCKER-USER"), true, mirror_port);
             let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
             let msg_flags = |m: &Msg| u16::from_ne_bytes([m.buf[6], m.buf[7]]);
             let delrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELRULE;
@@ -2931,7 +2952,7 @@ mod tests {
             assert_eq!(get(&attrs(&dels[1].buf[20..]), 3), &22u64.to_be_bytes());
 
             let adds: Vec<&Msg> = batch.iter().filter(|m| msg_ty(m) == newrule).collect();
-            assert_eq!(adds.len(), 5);
+            assert_eq!(adds.len(), want_adds);
             for r in &adds {
                 assert_eq!(r.buf[16], family);
                 assert_eq!(msg_flags(r) & 0x800, 0, "must omit NLM_F_APPEND so rules insert at the head of the chain");
@@ -2943,9 +2964,13 @@ mod tests {
             assert_eq!(get(&attrs(&adds[0].buf[20..]), 2), b"DOCKER-USER\0");
             assert_eq!(get(&attrs(&adds[1].buf[20..]), 2), b"DOCKER-USER\0");
             assert_eq!(get(&attrs(&adds[2].buf[20..]), 2), b"DOCKER-USER\0");
-            // DNS rules are emitted [tcp 53, udp 53] so head-insertion leaves [udp 53, tcp 53].
-            assert_eq!(get(&attrs(&adds[3].buf[20..]), 2), b"INPUT\0");
-            assert_eq!(get(&attrs(&adds[4].buf[20..]), 2), b"INPUT\0");
+            // INPUT rules are emitted [tcp mirror_port?, tcp 53, udp 53] so head-insertion leaves [udp 53, tcp 53, tcp mirror_port?].
+            for r in &adds[3..] {
+                assert_eq!(get(&attrs(&r.buf[20..]), 2), b"INPUT\0");
+            }
+            if let Some(port) = mirror_port {
+                assert!(adds[3].buf.windows(2).any(|w| w == port.to_be_bytes()), "IPv4 INPUT rule must encode mirror port {port}");
+            }
         }
     }
 

@@ -32,7 +32,7 @@ pub(crate) mod hostroots;
 mod hostopts;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod localtime;
-mod mirror;
+pub(crate) mod mirror;
 mod http;
 mod logfile;
 mod names;
@@ -337,12 +337,16 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         }
     }
     // Before any container starts (the boot restarts some): on a Linux host
-    // with AppArmor, Kiri's profile is loaded now, once.
+    // with AppArmor, Kiri's profile is loaded now, once, and the build image
+    // mirror's loopback port is reserved so the host firewall allows it from
+    // the very first sync.
     #[cfg(target_os = "linux")]
     apparmor::init(&state_dir()?);
+    mirror::init_listener();
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))
         .inspect_err(|e| diag::error!("engine did not start", error = e))?;
+    mirror::start(&engine);
     diag::info!("engine ready", version = env!("CARGO_PKG_VERSION"), ms = t0.elapsed().as_millis(), socket = format!("unix://{}", socket.display()));
     // Settings → Storage moved the data and started this daemon on it.
     storage::after_restart(&engine);

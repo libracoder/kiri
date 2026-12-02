@@ -154,6 +154,9 @@ fwdrop-rules	#247	Kiri's rules at the top of FORWARD, for IPv4 and IPv6, when no
 fwdrop-kept-apart	#247	letting Kiri's containers through the host's firewall must not let them into another program's bridge
 fwdrop-ufw-internet	#247	ufw turned on while the engine runs (its FORWARD policy drop) dropped every container's traffic
 fwdrop-ufw-reload	#247	Kiri's rules must survive ufw reload
+fwdrop-ufw-build-mirror	#1069	under ufw INPUT DROP on Linux, Kiri's build mirror port on kiri+ was dropped so BuildKit stalled 30s per mirror dial during image metadata and blob fetches
+crates/kiri-init/src/linux/firewall.rs::input_drop_allows_dns_and_ipv4_build_mirror_port_and_tracks_port_changes	#1069	Linux host INPUT DROP firewall sync omitted Kiri's IPv4 build mirror TCP port alongside DNS port 53 and did not rotate when mirror-port changed
+crates/kiri/src/daemon/mirror.rs::upload_endpoint_follows_settled_bridge_gateway_and_serves_current_engine	#1069	mirror::upload_endpoint did not bind a settled bridge gateway IP when kiri0 moved off 172.17.0.1 or refresh the builder mirror endpoint
 fwdrop-nft-warns	#247	an nftables chain of the administrator's own with policy drop: docker info says which rules let Kiri's containers through
 fwdrop-flush-rebuilt	#247	a flush of the whole ruleset (nftables.service) took Kiri's table, so containers had no NAT and no forward filter until the engine restarted
 layer-dir-times-alpine	#676	the reporter's command: alpine's directories showed the time Kiri unpacked the layer, not the layer's
@@ -354,7 +357,7 @@ crates/kiri/src/ui/compose.rs::wsl_compose_labels_map_to_windows_paths_across_le
 crates/kiri-win/src/watch.rs::collapses_nested_watch_specs	#1087	collapsing Windows bind-mount watch folders panicked when a shorter parent path length fell inside a multi-byte UTF-8 character of another path
 crates/kiri-init/src/linux/firewall.rs::wsl_nft_docker_user_and_input_drop_forwarding_without_iptables_binary	#1100	on WSL 2 and minimal Linux hosts without an iptables binary, Docker's or ufw's nf_tables filter DROP chains blocked container-to-container and egress traffic instead of syncing DOCKER-USER, FORWARD, and INPUT DNS rules directly over netlink (#761)
 crates/kiri-init/src/linux/netlink.rs::filter_sync_batch_encodes_udata_comment_deletes_handles_and_prepends_in_order	#1100	nf_tables netlink rule builders and handle-based deletion for filter DOCKER-USER, FORWARD, and INPUT chains with KIRI_RULE_COMMENT userdata (#761)
-dockerfw-no-iptables-rules	#1100	with iptables uninstalled and ip filter FORWARD/INPUT policy drop, Kiri installs its 3 DOCKER-USER and 2 INPUT DNS rules directly via nf_tables netlink (#761)
+dockerfw-no-iptables-rules	#1100	with iptables uninstalled and ip filter FORWARD/INPUT policy drop, Kiri installs its 3 DOCKER-USER and 3 INPUT DNS/mirror rules directly via nf_tables netlink (#761, #1069)
 dockerfw-no-iptables-traffic	#1100	same-network container-to-container and egress HTTP both pass ip filter DOCKER-USER with bridge-nf-call-iptables=1 and no iptables binary installed (#761)
 crates/kiri/src/daemon/api.rs::wsl_distro_is_recorded_from_caller_and_inferred_from_legacy_mounts	#770	containers created inside WSL did not expose their owning WSL distro on GET /containers/json for Windows Compose path mapping, image config Labels could inject dev.kiri.* and com.docker.compose.* control-plane labels, and Caller::Wsl could invoke host admin endpoints (#1013), and the `reference` filter of `docker images` took one `*` at most, no `?` or class, and let `*` cross a `/`, so `--filter reference='*/*'` listed nothing (#1019)
 image-ls-reference-glob	#1019	docker images --filter reference= took one * at most, supported neither ? nor character classes, and let * cross /

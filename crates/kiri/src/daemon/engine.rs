@@ -2452,6 +2452,13 @@ impl Engine {
         out
     }
 
+    /// Publishes the build image mirror's port to a running Linux host agent.
+    pub fn write_mirror_port(&self, port: u16) {
+        if let Some(vm) = self.awake() {
+            vm.write_mirror_port(port);
+        }
+    }
+
     /// The running VM's uplink status for `/info` and `kiri diag report`.
     pub fn uplink_info(&self) -> serde_json::Value {
         self.uplink.lock().unwrap_or_else(|e| e.into_inner()).clone()
