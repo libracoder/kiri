@@ -751,6 +751,8 @@ tr.warnrow .name > div:last-child { min-width: 0; } tr.warnrow :is(.wtitle, .sub
 .dhead .kbadge { inset-inline-end: -3px; bottom: -3px; }
 /* A digest in a name: set back, short; the whole one in its title. */
 .dg { color: var(--muted); font-weight: 400; } .dg .mono { font-size: .85em; }
+/* An ID standing where a name would (an image with no tag): mono and medium, never the heading's bold. */
+.idname { font: 500 .92em var(--mono-font); letter-spacing: 0; }
 .dhead .spacer { flex: 1; }
 .crumb { display: inline-flex; gap: 8px; align-items: baseline; color: var(--faint); }
 .crumb button { border: 0; background: none; color: var(--blue-light); font: inherit; padding: 0; cursor: pointer; }
@@ -6997,7 +6999,7 @@ function renderImages() {
       ${usedCell(i, lit)}
       <td class="mono muted col-id"><span class="sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}</td>
       <td class="r num">${size(i.Size)}</td>
-      <td class="muted col-created">${ago(i.Created)}</td>
+      <td class="muted col-created">${i.Created > 0 ? ago(i.Created) : ""}</td>
       <td class="muted">${i.Pulled ? ago(i.Pulled) : ""}</td>
       <td class="actions"><div class="acts-row">
         ${runBtn(name, true)}
@@ -7021,20 +7023,23 @@ function renderImageDetail() {
   const d = ui.imgd;
   const i = ui.images.find((x) => imgKey(x) === d.name || x.Id === d.name);
   if (!i) { ui.imgd = null; return render(); }
-  setHTML($("title"), `<span class="crumb"><button data-back>${tr("Images")}</button><span aria-hidden="true">›</span><span title="${esc(d.name)}">${refHtml(d.name)}</span></span>`);
+  // An image with no name goes by its ID's first 12, set as an ID (not as a bold name), the whole one on hover.
+  const bare = untagged(i), idName = `<span class="idname sel">${esc(short(i.Id))}</span>`;
+  setHTML($("title"), `<span class="crumb"><button data-back>${tr("Images")}</button><span aria-hidden="true">›</span><span title="${esc(bare ? i.Id : d.name)}">${bare ? idName : refHtml(d.name)}</span></span>`);
   $("subtitle").textContent = "";
   const users = usersOf(i), c = $("content");
+  const made = i.Created > 0 ? ` · ${tr("made {ago}", { ago: ago(i.Created) })}` : "";
   const html = `<div class="dhead">
       ${tile(i.icon)}
-      <div class="who"><b title="${esc(d.name)}">${refHtml(d.name, true)}</b><span class="muted">${rlm()}<span class="mono sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))} · ${size(i.Size)} · ${tr("made {ago}", { ago: ago(i.Created) })}${users.length ? ` · <span title="${esc(users.map(cname).join(", "))}">${tr("used by {names}", { names: `${users.slice(0, 2).map((u) => esc(cname(u))).join(", ")}${users.length > 2 ? ` ${tr("+{n} more", { n: users.length - 2 })}` : ""}` })}</span>` : ""}</span></div>
+      <div class="who">${bare ? `<b title="${esc(i.Id)}">${idName}${copyBtn(i.Id, tr("image ID"))}</b>` : `<b title="${esc(d.name)}">${refHtml(d.name, true)}</b>`}<span class="muted">${bare ? tr("untagged") : `${rlm()}<span class="mono sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}`} · ${size(i.Size)}${made}${users.length ? ` · <span title="${esc(users.map(cname).join(", "))}">${tr("used by {names}", { names: `${users.slice(0, 2).map((u) => esc(cname(u))).join(", ")}${users.length > 2 ? ` ${tr("+{n} more", { n: users.length - 2 })}` : ""}` })}</span>` : ""}</span></div>
       <span class="spacer"></span>
-      <div class="acts-row">${runBtn(d.name, false)}${lbtn("pull", tr("Pull"), `data-pull="${esc(d.name)}" ${pulling(d.name) ? "disabled" : ""}`)}${lbtn("trash", tr("Remove"), `data-rmi="${esc(d.name)}"`, "danger")}</div>
+      <div class="acts-row">${runBtn(d.name, false)}${lbtn("pull", tr("Pull"), `data-pull="${esc(d.name)}" ${pulling(d.name) || bare ? "disabled" : ""}`)}${lbtn("trash", tr("Remove"), `data-rmi="${esc(d.name)}"`, "danger")}</div>
     </div>
     <div class="bl-tabs" role="tablist">
       <button role="tab" data-imgtab="layers" aria-selected="${d.tab !== "security"}">${tr("Layers")}</button>
       <button role="tab" data-imgtab="security" aria-selected="${d.tab === "security"}">${tr("Security")}</button>
     </div>
-    ${d.tab === "security" ? scanView(i, { own: tr("this image") }) : layersView(d.layers, null, { own: tr("Added in this image"), base: tr("From its base image") })}`;
+    ${d.tab === "security" ? scanView(i, { own: tr("this image") }) : layersView(d.layers, null, { own: tr("Added in this image"), base: tr("From its base image"), id: i.Id })}`;
   const imgdKey = `${d.name}|${d.tab || "layers"}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}|${ui.scans.get(i.Id)?.open ?? ""}`;
   if (c.dataset.imgd === imgdKey && c.firstElementChild?.classList.contains("dhead")) {
     if (html === c._imgdHtml || hasSelectionIn(c)) return;
@@ -7454,7 +7459,7 @@ function layersView(L, plat, words) {
     ${group(words.own, `${trn(own.length, "{n} layer", "{n} layers")} · ${size(sum(own))}`, lines.filter(({ l }) => !l.base).map(({ l, i }) => row(l, i)))}
     ${group(words.base, `${trn(base.length, "{n} layer", "{n} layers")} · ${size(sum(base))}`, lines.filter(({ l }) => l.base).map(({ l, i }) => row(l, i)))}
     <div class="bl-lgroup bl-cfg"><div class="bl-lhead"><b>${tr("How it runs")}</b><span class="muted">${tr("the image's settings")}</span></div>
-      ${kv(tr("Runs"), esc(run.join(" ")))}${kv(tr("Working dir"), esc(c.workdir || ""))}${kv(tr("User"), esc(c.user || "root"))}
+      ${words.id ? kv("ID", `<span class="sel">${esc(words.id)}</span>${copyBtn(words.id, tr("image ID"))}`) : ""}${kv(tr("Runs"), esc(run.join(" ")))}${kv(tr("Working dir"), esc(c.workdir || ""))}${kv(tr("User"), esc(c.user || "root"))}
       ${kv(tr("Ports"), esc((c.ports || []).join(", ")))}${kv(tr("Volumes"), esc((c.volumes || []).join(", ")))}
       ${kv(tr("Health check"), esc((c.healthcheck || []).join(" ")))}${kv(tr("Stop signal"), esc(c.stopsignal || ""))}
       ${kv(tr("Environment"), env.map(esc).join("<br>"))}${kv(tr("Labels"), labels.map(([k, v]) => `${esc(k)}=${esc(v)}`).join("<br>"))}
@@ -7490,7 +7495,6 @@ function scanView(img, words) {
   const id = img.Id;
   let st = ui.scans.get(id);
   if (!st) { st = { history: null }; ui.scans.set(id, st); send("scanhistory", { name: id }); }
-  const label = img.RepoTags?.[0] || short(id);
   const err = st.error ? `<p class="sc-err">${esc(st.error)}</p>` : "";
   if (st.running) {
     const pct = st.phase === "scanner" ? st.pct : null;
@@ -7504,7 +7508,7 @@ function scanView(img, words) {
   }
   if (!st.history) return st.histErr ? `<p class="sc-err">${esc(st.histErr)}</p>` : `<div class="bl-loading muted">${tr("Reading the scans…")}</div>`;
   if (!st.history.length) return `<form class="sc-intro" data-scanform="${esc(id)}">
-      <div class="sc-introtop">${BL_ICON("shieldcheck")}<b>${tr("Scan {image} for known vulnerabilities", { image: esc(label) })}</b></div>
+      <div class="sc-introtop">${BL_ICON("shieldcheck")}<b>${tr("Scan {image} for known vulnerabilities", { image: imgLabelHtml(img) })}</b></div>
       <p class="muted">${tr("Kiri finds every package in the image (OS packages, language libraries and binaries) and checks each against a vulnerability database. No scans yet: run the first one.")}</p>
       ${scannerOptions(scannerFresh(id))}
       ${err}<div class="sc-go"><button type="submit" class="btn primary">${tr("Start scan")}</button></div></form>`;
@@ -7541,12 +7545,12 @@ function startScan(id) {
 }
 function chooseScanner(id) {
   const img = ui.images.find((i) => i.Id === id);
-  const label = img?.RepoTags?.[0] || short(id);
+  const label = img ? imgLabelHtml(img) : `<span class="idname">${esc(short(id))}</span>`;
   const fresh = scannerFresh(id);
   const scrim = document.createElement("div");
   scrim.className = "scrim";
   scrim.innerHTML = `<form class="dialog sc-pick" role="dialog" aria-modal="true" aria-labelledby="sc-pick-title">
-      <h3 id="sc-pick-title">${tr("Scan {image}", { image: esc(label) })}</h3>
+      <h3 id="sc-pick-title">${tr("Scan {image}", { image: label })}</h3>
       ${scannerOptions(fresh)}
       <div class="row-end"><span></span><span><button type="button" class="btn" data-close>${tr("Cancel")}</button> <button type="submit" class="btn primary">${tr("Start scan")}</button></span></div>
     </form>`;
@@ -7564,7 +7568,7 @@ function chooseScanner(id) {
 
 // One scan's findings, with a close back to the history.
 function scanResult(img, r, words, err) {
-  const id = img.Id, label = img.RepoTags?.[0] || short(id);
+  const id = img.Id, label = imgLabel(img);
   const f = ui.scanf;
   const counts = Object.fromEntries(SEVS.map((x) => [x, 0]));
   for (const v of r.vulns) counts[SEVS.includes(v.severity) ? v.severity : "Unknown"]++;
@@ -11772,7 +11776,11 @@ $("content").addEventListener("click", shClicks);
    the right side into what to do with them. Removing many is held behind a toast with Undo, and goes
    when the toast does. */
 const upC = (c) => c.State === "running" || c.State === "paused";
-const untagged = (i) => !i.RepoTags?.length || i.RepoTags[0] === "<none>:<none>";
+// No name of its own: no tag at all, or (an image loaded by its digest) only its own ID as the name.
+const untagged = (i) => !i.RepoTags?.length || i.RepoTags[0] === "<none>:<none>" || i.RepoTags.every((t) => t === i.Id);
+// What to call an image in a sentence or a file name: its first tag, a digest cut short; with no name, its ID's first 12.
+const imgLabel = (i) => (untagged(i) ? short(i.Id) : refLabel(i.RepoTags[0]));
+const imgLabelHtml = (i) => (untagged(i) ? `<span class="idname">${esc(short(i.Id))}</span>` : esc(refLabel(i.RepoTags[0])));
 const imgKey = (i) => (untagged(i) ? short(i.Id) : i.RepoTags[0]);
 const BUILTIN_NETS = new Set(["bridge", "host", "none"]);
 /* Per list: its items, each one's key and name, what the search matches, its
