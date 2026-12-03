@@ -906,7 +906,7 @@ fn image_list_dangling(f: &Filters) -> Result<Option<bool>, Error> {
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+    let (i, _blob_pins) = engine.inspect_image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg = image_config_json(engine, &i.config_digest);
     // The config as Docker shows it: every field the image's config has
     // (ports, volumes, stop signal, shell, onbuild, ...), not only the ones
