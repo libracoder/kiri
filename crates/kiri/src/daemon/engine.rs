@@ -792,13 +792,15 @@ pub struct Limits {
     /// swap in bytes, -1 for no swap limit, 0 for none given.
     #[serde(default)]
     pub memory_swap: i64,
+    /// `--cpus` in nanoseconds (`HostConfig.NanoCpus`), 0 when CPU limits
+    /// were not set via `NanoCpus` or after `--cpu-quota=-1` clears it.
+    #[serde(default)]
+    pub nano_cpus: i64,
 }
 
 impl Limits {
     pub fn nano_cpus(&self) -> i64 {
-        let nanos = i128::from(self.cpu_quota.max(0)) * 1_000_000_000;
-        let cpus = nanos.checked_div(i128::from(self.cpu_period)).unwrap_or(0);
-        i64::try_from(cpus).unwrap_or(i64::MAX)
+        self.nano_cpus
     }
 
     /// `HostConfig.MemorySwap` as Docker reports it: twice the memory limit
@@ -822,11 +824,16 @@ impl Limits {
     }
 
     pub fn wire(&self) -> kiri_proto::Limits {
+        let (cpu_quota, cpu_period) = if self.nano_cpus > 0 {
+            ((self.nano_cpus / 10_000) as u64, 100_000)
+        } else {
+            // The guest represents unlimited CPU time as zero.
+            (self.cpu_quota.max(0) as u64, self.cpu_period)
+        };
         kiri_proto::Limits {
             memory_max: self.memory_max,
-            // The guest represents unlimited CPU time as zero.
-            cpu_quota: self.cpu_quota.max(0) as u64,
-            cpu_period: self.cpu_period,
+            cpu_quota,
+            cpu_period,
             cpu_weight: self.cpu_weight,
             pids_max: self.pids_max,
             shm_size: self.shm_size,
@@ -6568,23 +6575,31 @@ impl Engine {
         // cut while a new volume fills could end the fill half way.
         let id = self.resolve_after_start(key)?;
         let running = {
-            let mut st = self.lock();
-            let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
+            let st = self.lock();
+            let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
             if c.spec.auto_remove && restart.as_ref().is_some_and(|r| r.name != "no") {
                 return Err(Error::Conflict(format!(
                     "Cannot update container {id}: Restart policy cannot be updated because AutoRemove is enabled for the container"
                 )));
             }
+            c.status == Status::Running
+        };
+        if running {
+            if let Err(e) = self.vm()?.update(&id, limits.wire()) {
+                if self.is_running(&id) || !e.to_string().contains("is not running") {
+                    return Err(e.into());
+                }
+            }
+        }
+        {
+            let mut st = self.lock();
+            let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
             c.spec.limits = limits;
             if let Some(r) = restart {
                 c.spec.restart = r;
             }
-            c.status == Status::Running
-        };
-        self.save();
-        if running {
-            self.vm()?.update(&id, limits.wire())?;
         }
+        self.save();
         self.emit_container("update", &id, &[]);
         Ok(())
     }
@@ -10587,6 +10602,55 @@ mod start_wait_tests {
         }
     }
 
+    #[test]
+    fn failed_guest_update_preserves_container_limits_and_persisted_state() {
+        let (engine, id, dir) = engine("update-guest-fail");
+        let orig_limits = Limits {
+            cpu_quota: 30_000,
+            cpu_period: 60_000,
+            ..Default::default()
+        };
+        let orig_restart = RestartPolicy { name: "no".into(), max_retries: 0 };
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Exited;
+            c.spec.limits = orig_limits;
+            c.spec.restart = orig_restart.clone();
+        }
+        engine.save();
+        let saved_bytes = std::fs::read(dir.join("containers.json")).unwrap();
+        engine.set_status(&id, Status::Running);
+        let (_, events) = engine.subscribe();
+
+        let new_limits = Limits {
+            nano_cpus: 1_000_000_000,
+            ..Default::default()
+        };
+        let new_restart = RestartPolicy { name: "always".into(), max_retries: 0 };
+
+        // `engine` is running without a VM (`stopped == true`), so `vm()?.update(...)` fails.
+        let err = engine.update(&id, new_limits, Some(new_restart.clone())).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "expected Io error from failed guest update, got {err:?}");
+        assert_eq!(engine.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart.clone()));
+        assert!(events.try_iter().all(|e| e["Action"] != "update"), "failed update must not emit an update event");
+
+        // `containers.json` on disk is byte-for-byte untouched and reloads with the original limits.
+        assert_eq!(std::fs::read(dir.join("containers.json")).unwrap(), saved_bytes);
+        let reloaded = boot_without_vm(&dir);
+        assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart));
+        drop(reloaded);
+
+        // Once stopped, `update` needs no guest call and persists cleanly.
+        engine.set_status(&id, Status::Exited);
+        engine.update(&id, new_limits, Some(new_restart.clone())).unwrap();
+        let reloaded = boot_without_vm(&dir);
+        assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (new_limits, new_restart));
+        drop(reloaded);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `docker rm -f` of a running `--rm` container: its exit, reported while
     /// the rm waits for the kill, removes it and notes its code. The rm must
     /// not note a second one (0, with no container left to read), or a
@@ -12326,6 +12390,7 @@ mod volume_remove_tests {
                 shm_size: 128 << 20,
                 cpu_shares: 2048,
                 memory_swap: 1024 << 20,
+                nano_cpus: 0,
             },
             caps: 0x3fff,
             cap_add: vec!["NET_ADMIN".into()],

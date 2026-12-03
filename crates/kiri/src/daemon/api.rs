@@ -3551,18 +3551,91 @@ pub(super) fn limits_from(h: &Value, base: super::engine::Limits) -> Result<supe
     }
     // Only a memory limit: as much swap again, which Docker writes down.
     l.memory_swap = l.memory_swap();
-    if let Some(n) = h["NanoCpus"].as_u64().filter(|n| *n > 0) {
-        // --cpus 1.5 -> 150 ms of CPU time every 100 ms.
-        l.cpu_period = 100_000;
-        l.cpu_quota = (n / 10_000) as i64;
+    const MAX_CPU_QUOTA: i64 = (1 << 44) - 1;
+    let nano_cpus = match &h["NanoCpus"] {
+        Value::Null => None,
+        v if v.as_i64() == Some(0) => None,
+        v => match v.as_i64() {
+            Some(n) if n >= 10_000_000 && n / 10_000 <= MAX_CPU_QUOTA => Some(n),
+            _ => {
+                return Err(Error::BadRequest(
+                    "range of CPUs is from 0.01 (NanoCpus cannot be less than 10000000)".into(),
+                ));
+            }
+        },
+    };
+    let cpu_period = match &h["CpuPeriod"] {
+        Value::Null => None,
+        v if v.as_i64() == Some(0) => None,
+        v => match v.as_i64() {
+            Some(p) if (1_000..=1_000_000).contains(&p) => Some(p as u32),
+            _ => {
+                return Err(Error::BadRequest(
+                    "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)".into(),
+                ));
+            }
+        },
+    };
+    let cpu_quota = match &h["CpuQuota"] {
+        Value::Null => None,
+        v if v.as_i64() == Some(0) => None,
+        v => match v.as_i64() {
+            Some(-1) => Some(-1),
+            Some(q) if (1_000..=MAX_CPU_QUOTA).contains(&q) => Some(q),
+            _ => {
+                return Err(Error::BadRequest(
+                    "CPU cfs quota can not be less than 1ms (i.e. 1000)".into(),
+                ));
+            }
+        },
+    };
+    if nano_cpus.is_some() {
+        if cpu_quota.is_some_and(|q| q > 0) {
+            return Err(Error::BadRequest(
+                "Conflicting options: Nano CPUs and CPU Quota cannot both be set".into(),
+            ));
+        }
+        if cpu_period.is_some() {
+            return Err(Error::BadRequest(
+                "Conflicting options: Nano CPUs and CPU Period cannot both be set".into(),
+            ));
+        }
+        if cpu_quota != Some(-1) {
+            if l.cpu_period > 0 {
+                return Err(Error::Conflict(
+                    "Conflicting options: Nano CPUs cannot be updated as CPU Period has already been set".into(),
+                ));
+            }
+            if l.cpu_quota > 0 {
+                return Err(Error::Conflict(
+                    "Conflicting options: Nano CPUs cannot be updated as CPU Quota has already been set".into(),
+                ));
+            }
+        }
     }
-    if let Some(period) = h["CpuPeriod"].as_u64().filter(|p| *p > 0) {
-        l.cpu_period = u32::try_from(period).map_err(|_| Error::BadRequest("CpuPeriod is too large".into()))?;
+    if cpu_quota.is_some_and(|q| q > 0) && l.nano_cpus > 0 {
+        return Err(Error::Conflict(
+            "Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set".into(),
+        ));
     }
-    if let Some(q) = h["CpuQuota"].as_i64().filter(|q| *q != 0) {
+    if cpu_period.is_some() && l.nano_cpus > 0 {
+        return Err(Error::Conflict(
+            "Conflicting options: CPU Period cannot be updated as NanoCPUs has already been set".into(),
+        ));
+    }
+    if let Some(n) = nano_cpus {
+        // --cpus 1.5 -> 150 ms of CPU time every 100 ms on the guest wire.
+        l.nano_cpus = n;
+        l.cpu_quota = 0;
+        l.cpu_period = 0;
+    }
+    if let Some(period) = cpu_period {
+        l.cpu_period = period;
+    }
+    if let Some(q) = cpu_quota {
         l.cpu_quota = q;
-        if q > 0 && l.cpu_period == 0 {
-            l.cpu_period = 100_000;
+        if q < 0 {
+            l.nano_cpus = 0;
         }
     }
     if let Some(shares) = h["CpuShares"].as_u64().filter(|s| *s > 0) {
@@ -3809,6 +3882,12 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         host_opts["IpcMode"] = json!(format!("container:{id}"));
     }
     super::hostopts::guest_lines(&host_opts, network_mode == "host").map_err(Error::BadRequest)?;
+    if host_opts["UTSMode"].as_str() == Some("host")
+        && (!body["Hostname"].as_str().unwrap_or_default().is_empty()
+            || !body["Domainname"].as_str().unwrap_or_default().is_empty())
+    {
+        return Err(Error::BadRequest("conflicting options: hostname and the UTS mode".into()));
+    }
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
     let limits = super::engine::Limits { shm_size: host["ShmSize"].as_u64().unwrap_or(0), ..limits_from(host, super::engine::Limits::default())? };
     if let Some(s) = body["StopSignal"].as_str().filter(|s| !s.is_empty()) {
@@ -8181,7 +8260,7 @@ mod network_option_tests {
     #[test]
     fn a_cpu_quota_can_be_removed_and_set_again() {
         let set = limits_from(&json!({"CpuPeriod": 60_000, "CpuQuota": 30_000}), Default::default()).unwrap();
-        assert_eq!(set.nano_cpus(), 500_000_000);
+        assert_eq!(set.nano_cpus(), 0);
         for update in [json!({}), json!({"CpuQuota": 0})] {
             assert_eq!(limits_from(&update, set).unwrap(), set);
         }
@@ -8191,16 +8270,24 @@ mod network_option_tests {
         assert_eq!(unlimited.wire().cpu_period, 60_000);
 
         let restored = limits_from(&json!({"CpuQuota": 15_000}), unlimited).unwrap();
-        assert_eq!((restored.wire().cpu_quota, restored.cpu_period, restored.nano_cpus()), (15_000, 60_000, 250_000_000));
+        assert_eq!((restored.wire().cpu_quota, restored.cpu_period, restored.nano_cpus()), (15_000, 60_000, 0));
 
-        // `--cpus 1.5` after `--cpu-quota=-1` resets period to 100_000 and quota to 150_000.
-        let by_cpus = limits_from(&json!({"NanoCpus": 1_500_000_000u64}), unlimited).unwrap();
-        assert_eq!((by_cpus.cpu_quota, by_cpus.cpu_period, by_cpus.nano_cpus()), (150_000, 100_000, 1_500_000_000));
+        // Period-only update preserves an active CpuQuota.
+        let new_period = limits_from(&json!({"CpuPeriod": 50_000}), restored).unwrap();
+        assert_eq!((new_period.cpu_quota, new_period.cpu_period, new_period.nano_cpus()), (15_000, 50_000, 0));
+
+        // When CpuPeriod is still set (60_000), Docker 29 refuses switching to NanoCpus;
+        // when only CpuQuota or NanoCpus was set (CpuPeriod == 0), `--cpu-quota=-1`
+        // followed by `--cpus 1.5` succeeds.
+        assert!(matches!(
+            limits_from(&json!({"NanoCpus": 1_500_000_000u64}), unlimited),
+            Err(Error::Conflict(_))
+        ));
+        let quota_only = limits_from(&json!({"CpuQuota": 30_000}), Default::default()).unwrap();
+        let cleared_quota_only = limits_from(&json!({"CpuQuota": -1}), quota_only).unwrap();
+        let by_cpus = limits_from(&json!({"NanoCpus": 1_500_000_000u64}), cleared_quota_only).unwrap();
+        assert_eq!((by_cpus.cpu_quota, by_cpus.cpu_period, by_cpus.nano_cpus()), (0, 0, 1_500_000_000));
         assert_eq!((by_cpus.wire().cpu_quota, by_cpus.wire().cpu_period), (150_000, 100_000));
-
-        // Period-only update preserves the active quota.
-        let new_period = limits_from(&json!({"CpuPeriod": 50_000}), by_cpus).unwrap();
-        assert_eq!((new_period.cpu_quota, new_period.cpu_period, new_period.nano_cpus()), (150_000, 50_000, 3_000_000_000));
 
         // Initial container creation (`api::create`) with `--cpu-quota=-1` and inspect round-trip.
         let initial_unlimited = limits_from(&json!({"CpuQuota": -1}), Default::default()).unwrap();
@@ -8246,18 +8333,157 @@ mod network_option_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
 
-        // Backwards-compatible serde deserialization of persisted 0.3.0 unsigned `cpu_quota` JSON
+        // Backwards-compatible serde deserialisation of persisted 0.3.0 unsigned `cpu_quota` JSON
         // and round-trip of negative `cpu_quota`.
         let saved_v030: super::super::engine::Limits = serde_json::from_str(
             r#"{"memory_max":0,"cpu_quota":50000,"cpu_period":100000,"cpu_weight":0,"pids_max":0}"#,
         )
         .unwrap();
-        assert_eq!((saved_v030.cpu_quota, saved_v030.cpu_period, saved_v030.nano_cpus()), (50_000, 100_000, 500_000_000));
-        assert_eq!(saved_v030.wire().cpu_quota, 50_000);
+        assert_eq!((saved_v030.cpu_quota, saved_v030.cpu_period, saved_v030.nano_cpus()), (50_000, 100_000, 0));
+        assert_eq!((saved_v030.wire().cpu_quota, saved_v030.wire().cpu_period), (50_000, 100_000));
 
         let persisted = serde_json::to_string(&unlimited).unwrap();
         let reloaded: super::super::engine::Limits = serde_json::from_str(&persisted).unwrap();
         assert_eq!(reloaded, unlimited);
+    }
+
+    #[test]
+    fn cpu_limits_validate_bounds_reject_conflicts_and_match_docker_inspect() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let root = std::env::temp_dir().join(format!(
+            "kiri-cpu-bounds-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["sleep", "10"]},
+            "rootfs": {"type": "layers", "diff_ids": []}
+        });
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = w.finish().unwrap();
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config("empty:local".into(), &cfg_digest, &cfg, Vec::new()))
+            .unwrap();
+
+        let create_hc = |hc: Value| {
+            let body = json!({"Image": "empty:local", "HostConfig": hc});
+            let req = Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&body).unwrap());
+            super::create(&req, &engine)
+        };
+        let update_http = |id: &str, body: Value| -> (u16, Value) {
+            let req = Request::internal(
+                "POST",
+                &format!("/containers/{id}/update"),
+                &[],
+                serde_json::to_vec(&body).unwrap(),
+            );
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            super::super::ops::route(&req, &engine, &Caller::Host, &mut server)
+                .unwrap()
+                .unwrap();
+            drop(server);
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let code: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            (code, serde_json::from_str(payload).unwrap_or(Value::Null))
+        };
+
+        // 1. Out-of-range CpuPeriod, CpuQuota, and sub-0.01 / negative NanoCpus fail with 400
+        // before creating any container (never truncating NanoCpus 1..=9999 to 0 = unlimited).
+        for bad_period in [json!(-1), json!(1), json!(500), json!(999), json!(1_000_001), json!(2_000_000), json!(u64::MAX)] {
+            let (code, msg) = super::status_of(create_hc(json!({"CpuPeriod": bad_period})).unwrap_err());
+            assert_eq!(code, 400, "{bad_period}");
+            assert_eq!(msg, "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)");
+        }
+        for bad_quota in [json!(-5), json!(-2), json!(1), json!(500), json!(999), json!(u64::MAX)] {
+            let (code, msg) = super::status_of(create_hc(json!({"CpuQuota": bad_quota})).unwrap_err());
+            assert_eq!(code, 400, "{bad_quota}");
+            assert_eq!(msg, "CPU cfs quota can not be less than 1ms (i.e. 1000)");
+        }
+        for bad_nanos in [json!(-1), json!(1), json!(5_000), json!(9_999), json!(9_999_999), json!(u64::MAX)] {
+            let (code, msg) = super::status_of(create_hc(json!({"NanoCpus": bad_nanos})).unwrap_err());
+            assert_eq!(code, 400, "{bad_nanos}");
+            assert!(msg.contains("0.01"));
+        }
+        assert_eq!(
+            super::status_of(create_hc(json!({"NanoCpus": 500_000_000, "CpuQuota": 20_000})).unwrap_err()),
+            (400, "Conflicting options: Nano CPUs and CPU Quota cannot both be set".into()),
+        );
+        assert_eq!(
+            super::status_of(create_hc(json!({"NanoCpus": 500_000_000, "CpuPeriod": 50_000})).unwrap_err()),
+            (400, "Conflicting options: Nano CPUs and CPU Period cannot both be set".into()),
+        );
+        assert!(
+            super::list(&Request::internal("GET", "/containers/json", &[("all", "1")], Vec::new()), &engine)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "rejected creates must leave zero containers"
+        );
+
+        // 2. Minimum valid NanoCpus (0.01 CPU = 10_000_000) and Docker inspect parity.
+        let min_id = create_hc(json!({"NanoCpus": 10_000_000})).unwrap()["Id"].as_str().unwrap().to_owned();
+        let min_wire = engine.with(&min_id, |c| c.spec.limits.wire()).unwrap();
+        assert_eq!((min_wire.cpu_quota, min_wire.cpu_period), (1_000, 100_000));
+
+        let cpus_id = create_hc(json!({"NanoCpus": 500_000_000})).unwrap()["Id"].as_str().unwrap().to_owned();
+        let hc_cpus = &super::container_inspect(&engine, &cpus_id).unwrap()["HostConfig"];
+        assert_eq!(
+            (hc_cpus["NanoCpus"].as_i64(), hc_cpus["CpuQuota"].as_i64(), hc_cpus["CpuPeriod"].as_u64()),
+            (Some(500_000_000), Some(0), Some(0)),
+        );
+
+        let quota_id = create_hc(json!({"CpuQuota": 30_000})).unwrap()["Id"].as_str().unwrap().to_owned();
+        let hc_quota = &super::container_inspect(&engine, &quota_id).unwrap()["HostConfig"];
+        assert_eq!(
+            (hc_quota["NanoCpus"].as_i64(), hc_quota["CpuQuota"].as_i64(), hc_quota["CpuPeriod"].as_u64()),
+            (Some(0), Some(30_000), Some(0)),
+        );
+
+        // 3. `docker update` validation, conflicts (400 vs 409), and `--cpu-quota -1` -> `--cpus 1.0`.
+        for bad in [
+            json!({"CpuPeriod": 500}),
+            json!({"CpuQuota": 500}),
+            json!({"CpuQuota": -5}),
+            json!({"NanoCpus": 5_000}),
+            json!({"NanoCpus": -1}),
+            json!({"NanoCpus": 500_000_000, "CpuQuota": 20_000}),
+        ] {
+            let (code, _) = update_http(&cpus_id, bad.clone());
+            assert_eq!(code, 400, "expected 400 for {bad}");
+        }
+        assert_eq!(update_http(&cpus_id, json!({"CpuQuota": 20_000})).0, 409);
+        assert_eq!(update_http(&cpus_id, json!({"CpuPeriod": 50_000})).0, 409);
+        assert_eq!(update_http(&quota_id, json!({"NanoCpus": 500_000_000})).0, 409);
+
+        // Clearing quota with `--cpu-quota -1` works on BOTH `--cpus` and `--cpu-quota` containers,
+        // and subsequent `--cpus 1.0` works when CpuPeriod was not pinned.
+        assert_eq!(update_http(&cpus_id, json!({"CpuQuota": -1})).0, 200);
+        assert_eq!(engine.with(&cpus_id, |c| c.spec.limits.wire().cpu_quota).unwrap(), 0);
+        assert_eq!(update_http(&cpus_id, json!({"NanoCpus": 1_000_000_000})).0, 200);
+        let hc_after = &super::container_inspect(&engine, &cpus_id).unwrap()["HostConfig"];
+        assert_eq!(
+            (hc_after["NanoCpus"].as_i64(), hc_after["CpuQuota"].as_i64(), hc_after["CpuPeriod"].as_u64()),
+            (Some(1_000_000_000), Some(0), Some(0)),
+        );
+        assert_eq!(engine.with(&cpus_id, |c| (c.spec.limits.wire().cpu_quota, c.spec.limits.wire().cpu_period)).unwrap(), (100_000, 100_000));
+
+        assert_eq!(update_http(&quota_id, json!({"CpuQuota": -1})).0, 200);
+        assert_eq!(engine.with(&quota_id, |c| c.spec.limits.wire().cpu_quota).unwrap(), 0);
+        assert_eq!(update_http(&quota_id, json!({"NanoCpus": 1_000_000_000})).0, 200);
+        assert_eq!(engine.with(&quota_id, |c| (c.spec.limits.wire().cpu_quota, c.spec.limits.wire().cpu_period)).unwrap(), (100_000, 100_000));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8274,8 +8500,8 @@ mod network_option_tests {
         assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": big}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": u64::MAX}), Default::default()), Err(Error::BadRequest(_))));
         assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": 50_000}), Default::default()).unwrap().cpu_period, 50_000);
-        assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": 0}), Default::default()).unwrap().cpu_period, 100_000);
-        assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": -1}), Default::default()).unwrap().cpu_period, 100_000);
+        assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": 0}), Default::default()).unwrap().cpu_period, 0);
+        assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": -1}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": big}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": u64::MAX}), Default::default()), Err(Error::BadRequest(_))));
         let pids_set = limits_from(&json!({"PidsLimit": 256}), Default::default()).unwrap();
@@ -8663,6 +8889,73 @@ mod network_option_tests {
         assert_eq!(super::container_inspect(&reloaded, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
         assert_eq!(super::container_inspect(&reloaded, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
         drop(reloaded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uts_host_rejects_hostname_and_domainname_while_allowing_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-uts-host-hostname-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let mut w = engine.store.ingest().unwrap();
+        io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("demo:local".into(), &digest, &cfg, Vec::new())).unwrap();
+
+        let create_body = |body: Value| {
+            super::create(&Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&body).unwrap()), &engine)
+        };
+
+        // Explicit Hostname or Domainname with UTSMode=host is refused with Docker's 400 conflict,
+        // including before image lookup.
+        for bad in [
+            json!({"Image": "demo:local", "Hostname": "customhost", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Domainname": "example.com", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Hostname": "customhost", "Domainname": "example.com", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "missing:image", "Hostname": "customhost", "HostConfig": {"UTSMode": "host"}}),
+        ] {
+            assert_eq!(
+                super::status_of(create_body(bad.clone()).unwrap_err()),
+                (400, "conflicting options: hostname and the UTS mode".into()),
+                "{bad}"
+            );
+        }
+
+        // Omitted, null, or empty Hostname/Domainname with UTSMode=host continues to succeed.
+        for ok in [
+            json!({"Image": "demo:local", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Hostname": "", "Domainname": "", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Hostname": Value::Null, "Domainname": Value::Null, "HostConfig": {"UTSMode": "host"}}),
+        ] {
+            let id = create_body(ok.clone()).unwrap()["Id"].as_str().unwrap().to_owned();
+            let ins = super::container_inspect(&engine, &id).unwrap();
+            assert_eq!(ins["HostConfig"]["UTSMode"], "host");
+            assert_eq!(ins["Config"]["Hostname"], &id[..12]);
+            assert_eq!(ins["Config"]["Domainname"], "");
+        }
+
+        // Default UTS namespace still accepts explicit Hostname and Domainname.
+        let id = create_body(json!({
+            "Image": "demo:local",
+            "Hostname": "customhost",
+            "Domainname": "example.com",
+            "HostConfig": {"UTSMode": ""}
+        }))
+        .unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ins = super::container_inspect(&engine, &id).unwrap();
+        assert_eq!(ins["Config"]["Hostname"], "customhost");
+        assert_eq!(ins["Config"]["Domainname"], "example.com");
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
