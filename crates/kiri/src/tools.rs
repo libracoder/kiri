@@ -491,6 +491,9 @@ pub(crate) fn install_linux_cli_pins(
         }
 
         let sys_plugin_dirs = [
+            opts.root.join("run/current-system/sw/libexec/docker/cli-plugins"),
+            opts.root.join("run/current-system/sw/lib/docker/cli-plugins"),
+            opts.root.join("nix/var/nix/profiles/default/libexec/docker/cli-plugins"),
             opts.root.join("usr/local/libexec/docker/cli-plugins"),
             opts.root.join("usr/lib/docker/cli-plugins"),
             opts.root.join("usr/libexec/docker/cli-plugins"),

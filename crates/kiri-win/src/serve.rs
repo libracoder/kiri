@@ -167,7 +167,7 @@ pub fn set_setup_pending(pending: bool) {
 
 const SETUP_UNFINISHED: &str = "Kiri's setup isn't finished: open Kiri to finish it";
 
-fn setup_pending() -> bool {
+pub(crate) fn setup_pending() -> bool {
     SETUP_PENDING.load(Ordering::SeqCst)
 }
 

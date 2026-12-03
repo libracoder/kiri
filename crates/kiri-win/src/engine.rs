@@ -7,7 +7,7 @@
 
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -381,6 +381,7 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
+                maybe_heal_external_cli_plugins();
                 if crate::app::is_visible() {
                     emit_docker_state_if_changed();
                 }
@@ -1057,6 +1058,31 @@ fn docker_state() -> (String, String) {
 }
 
 static LAST_DOCKER_STATE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+static LAST_EXTERNAL_PLUGINS: AtomicU8 = AtomicU8::new(u8::MAX);
+
+fn external_plugins_changed(slot: &AtomicU8, now: u8) -> bool {
+    let prev = slot.swap(now, Ordering::AcqRel);
+    prev != u8::MAX && prev != now
+}
+
+fn current_external_plugin_mask() -> u8 {
+    let exe = std::env::current_exe().ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
+    let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
+    let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
+    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop)
+}
+
+fn maybe_heal_external_cli_plugins() {
+    if crate::serve::setup_pending() {
+        return;
+    }
+    if external_plugins_changed(&LAST_EXTERNAL_PLUGINS, current_external_plugin_mask()) {
+        heal_docker_config(&crate::client::pipe());
+    }
+}
 
 fn emit_docker_state() {
     let (status, sock) = docker_state();
@@ -1105,6 +1131,7 @@ fn spawn_docker_state(force: bool) {
         let _guard = Guard(&BUSY);
         loop {
             RERUN.store(false, Ordering::Release);
+            maybe_heal_external_cli_plugins();
             if FORCE.swap(false, Ordering::AcqRel) {
                 emit_docker_state();
             } else {
@@ -1133,6 +1160,10 @@ pub fn heal_docker_config(pipe: &str) {
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
     let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    LAST_EXTERNAL_PLUGINS.store(
+        crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop),
+        Ordering::Release,
+    );
     let host = npipe_host(pipe);
     match crate::dockerctx::repair_windows_config(
         &dir,
@@ -2459,5 +2490,20 @@ mod notes_url_tests {
 
         let empty_err = expect_done("stop", answer(500, "")).unwrap_err();
         assert_eq!(empty_err.to_string(), "HTTP 500");
+    }
+
+    #[test]
+    fn external_plugin_watcher_detects_docker_desktop_install_and_uninstall_transitions() {
+        use std::sync::atomic::AtomicU8;
+        let slot = AtomicU8::new(u8::MAX);
+        // Uninitialised baseline records current mask without triggering a spurious transition.
+        assert!(!super::external_plugins_changed(&slot, 0));
+        assert!(!super::external_plugins_changed(&slot, 0));
+        // Docker Desktop installed while kiri-win is running: compose + buildx + Desktop appear.
+        assert!(super::external_plugins_changed(&slot, 0b111));
+        assert!(!super::external_plugins_changed(&slot, 0b111));
+        // Docker Desktop uninstalled while kiri-win is running: transitions back to 0 and triggers heal.
+        assert!(super::external_plugins_changed(&slot, 0));
+        assert!(!super::external_plugins_changed(&slot, 0));
     }
 }
