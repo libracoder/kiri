@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #260 Packaging & CLI: recommend GTK 3 and WebKitGTK 4.1 in Linux `.rpm` and `.deb` packages and report missing window libraries in `kiri ui` (unreleased)
+- Fixes: #260 (the full `kiri` `.rpm` and `.deb` declared hard `Requires:` / `Depends:` on GTK 3 and WebKitGTK 4.1 instead of `Recommends:`, preventing `dnf install` on RHEL, Rocky Linux and AlmaLinux without EPEL and forcing GUI libraries onto headless `--no-install-recommends` servers, while `kiri ui` failed with raw `ld.so` output when those libraries were absent; related to #532)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/main.rs::missing_window_libs_parses_ld_trace_and_formats_guidance`
+
 ### #1183 Build SSH & tests: accept explicit-parameter PKCS#8 EC keys and isolate parallel 3-OS unit tests (unreleased)
 - Fixes: no issue (macOS `/usr/bin/openssl` LibreSSL writes explicit RFC 3279 NIST curve parameters in `openssl genpkey -algorithm EC` PKCS#8 keys, which `ring` rejected with `x509: unsupported private key type` during `kiri build --ssh`; parallel multi-threaded unit runs could also collide on `compose::tests::tdir`, `fork()` fd inheritance in `kiri-init`, `ETXTBSY` in `tools::tests`, and non-AppArmor WSL 2 `apparmor_parser` stderr)
 - Caused: none known
