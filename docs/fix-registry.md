@@ -15,9 +15,15 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1082 Builder: raise `/grpc` concurrent `Solve` stream cap and pace rewritten `SolveRequest` HTTP/2 flow control (unreleased)
 - Fixes: #1082 (`docker compose build` with 17 or more services on the built-in builder failed with `Unavailable: the connection is draining` because `POST /grpc` capped concurrent `Control/Solve` streams at 16 and terminated the HTTP/2 connection with `GOAWAY`, and sent rewritten multi-frame `SolveRequest` `DATA` frames without pacing against `buildkitd`'s HTTP/2 receive windows or absorbing pre-credited `WINDOW_UPDATE` increments)
-- Caused: none known
+- Caused: #1174 (`write_server_data_paced` waited indefinitely in `Condvar::wait` when `buildkitd` ended a stream early via `RST_STREAM`, `HEADERS+END_STREAM`, `DATA+END_STREAM`, or `GOAWAY`, resurrected a `65,535` stream window and wrote `DATA` onto already-reset streams when a sibling stream received `WINDOW_UPDATE`, triggering connection-level `GOAWAY(STREAM_CLOSED)`, and hung on client disconnect while flow-control windows were zero)
 - Caused by: #899
 - Check: `compose-parallel-23-grpc`, `crates/kiri/src/daemon/grpc.rs::proxy_grpc_handles_many_parallel_solve_and_status_streams_without_draining`
+
+### #1174 Builder: wake paced `/grpc` writes on peer stream termination and client disconnect without poisoning sibling streams (unreleased)
+- Fixes: no issue (when a multi-frame `SolveRequest` filled `buildkitd`'s `65,535` HTTP/2 window, `write_server_data_paced` deadlocked on `RST_STREAM`, early `HEADERS+END_STREAM` / `DATA+END_STREAM`, or `GOAWAY`, wrote `DATA` frames onto already-reset streams when a sibling `WINDOW_UPDATE` woke the condvar so `buildkitd` aborted all parallel Compose builds with `GOAWAY(STREAM_CLOSED)`, and stayed parked in `Condvar::wait` after client `Ctrl-C` disconnect)
+- Caused: none known
+- Caused by: #1153
+- Check: `crates/kiri/src/daemon/grpc.rs::paced_solve_aborts_cleanly_on_rst_stream_early_trailers_and_goaway_without_poisoning_sibling_streams`, `crates/kiri/src/daemon/grpc.rs::paced_solve_exits_promptly_when_client_disconnects_with_zero_window`
 
 ### #1119 Save and reveal a diagnostics report on the Windows Desktop (unreleased)
 - Fixes: #1050 (diagnostics report saving in `kiri-win` and `kiri diag report` guessed `%USERPROFILE%\Desktop` instead of resolving `FOLDERID_Desktop`, and `win::resolve` looked for `explorer.exe` under `System32` instead of the Windows directory)
