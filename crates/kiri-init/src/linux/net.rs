@@ -1993,6 +1993,14 @@ mod tests {
 
         drop(slot1);
         // Unbound socket returns TransientBusy (`ECONNREFUSED`), never OwnedByOther.
+        // Another test thread calling `fork()` without `execve` while `slot1` was open
+        // briefly holds a duplicated descriptor until its short-lived child exits.
+        for _ in 0..200 {
+            if probe_abstract_lock(name.as_bytes(), me) == LockProbe::TransientBusy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(probe_abstract_lock(name.as_bytes(), me), LockProbe::TransientBusy);
         let rebound = try_bind_abstract_socket(name.as_bytes()).expect("rebind succeeds once first fd closes");
         drop(rebound);

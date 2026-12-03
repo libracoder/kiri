@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1183 Build SSH & tests: accept explicit-parameter PKCS#8 EC keys and isolate parallel 3-OS unit tests (unreleased)
+- Fixes: no issue (macOS `/usr/bin/openssl` LibreSSL writes explicit RFC 3279 NIST curve parameters in `openssl genpkey -algorithm EC` PKCS#8 keys, which `ring` rejected with `x509: unsupported private key type` during `kiri build --ssh`; parallel multi-threaded unit runs could also collide on `compose::tests::tdir`, `fork()` fd inheritance in `kiri-init`, `ETXTBSY` in `tools::tests`, and non-AppArmor WSL 2 `apparmor_parser` stderr)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/sshfwd.rs::explicit_domain_and_redundant_curve_pkcs8_ec_keys_parse_and_sign`
+
 ### #1159 Keep the push scope when a blob HEAD requests pull (unreleased)
 - Fixes: #1159 (a push cached a pull-only Bearer token and the registry refused the upload)
 - Caused: none known
