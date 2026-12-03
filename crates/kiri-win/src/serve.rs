@@ -283,7 +283,7 @@ pub fn start(cfg: Config) -> io::Result<()> {
     let first = Pipe::create(&cfg.pipe, true)?;
     log(&format!("serving {} ({})", cfg.pipe, cfg.distro.as_deref().unwrap_or("default distro")));
     let pipe_name = cfg.pipe.clone();
-    let hub = Arc::new(Hub::new(cfg, Box::new(Bridge::start), Limits::default()));
+    let hub = Hub::new(cfg, Box::new(Bridge::start), Limits::default());
     let _ = HUB.set(hub.clone());
     let h = hub.clone();
     crate::win::spawn_thread("kiri-docker-engine", move || docker_engine(&h))?;
@@ -1501,6 +1501,7 @@ impl Default for Limits {
 }
 
 struct Hub {
+    weak: Weak<Hub>,
     /// Setup may change the distro while kiri-win runs.
     cfg: Mutex<Config>,
     /// The running bridge; a new one starts when it has died (WSL shut down).
@@ -1513,8 +1514,16 @@ struct Hub {
 }
 
 impl Hub {
-    fn new(cfg: Config, spawn: Spawn, limits: Limits) -> Hub {
-        Hub { cfg: Mutex::new(cfg), current: Mutex::new(None), next_id: AtomicU32::new(1), spawn, limits, silent: Mutex::new(None) }
+    fn new(cfg: Config, spawn: Spawn, limits: Limits) -> Arc<Hub> {
+        Arc::new_cyclic(|weak| Hub {
+            weak: weak.clone(),
+            cfg: Mutex::new(cfg),
+            current: Mutex::new(None),
+            next_id: AtomicU32::new(1),
+            spawn,
+            limits,
+            silent: Mutex::new(None),
+        })
     }
 
     /// What a client was told within `told_hold`: WSL is not answering.
@@ -1529,8 +1538,28 @@ impl Hub {
         self.retire_within(RETIRED_DRAIN_LIMIT)
     }
 
+    /// Retires `target` only when it is still the hub's active `current`
+    /// bridge, so trailing `EMFILE` close frames from an already replaced
+    /// bridge never retire a newly spawned healthy bridge.
+    fn retire_if(&self, target: &Arc<Bridge>) -> bool {
+        self.retire_matching(RETIRED_DRAIN_LIMIT, Some(target))
+    }
+
     fn retire_within(&self, deadline: Duration) -> bool {
-        let Some(b) = self.current.lock().unwrap_or_else(PoisonError::into_inner).take() else { return false };
+        self.retire_matching(deadline, None)
+    }
+
+    fn retire_matching(&self, deadline: Duration, expected: Option<&Arc<Bridge>>) -> bool {
+        let b = {
+            let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(target) = expected
+                && !current.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, target))
+            {
+                return false;
+            }
+            let Some(b) = current.take() else { return false };
+            b
+        };
         b.retired.store(true, Ordering::SeqCst);
         b.dead.store(true, Ordering::SeqCst);
         b.end_if_unused();
@@ -1593,6 +1622,7 @@ impl Hub {
             log("bridge: the last one has gone; starting a new one for a docker client");
         }
         let b = (self.spawn)(&cfg)?;
+        *b.hub.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.weak.clone());
         *current = Some(b.clone());
         Ok(b)
     }
@@ -1632,6 +1662,7 @@ enum Answer {
 }
 
 struct Bridge {
+    hub: Mutex<Option<Weak<Hub>>>,
     input: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Single bounded channel for asynchronous 9-byte control frames (`PING`,
     /// `EOF`, `CLOSE`), drained by one `kiri-bridge-ctl` thread instead of
@@ -1683,9 +1714,19 @@ impl Bridge {
 
     /// A bridge over `process`'s input and output.
     fn over(input: Box<dyn Write + Send>, output: impl Read + Send + 'static, process: Box<dyn Process>) -> Arc<Bridge> {
+        Self::over_with_ctl_cap(input, output, process, CTL_QUEUE)
+    }
+
+    fn over_with_ctl_cap(
+        input: Box<dyn Write + Send>,
+        output: impl Read + Send + 'static,
+        process: Box<dyn Process>,
+        ctl_cap: usize,
+    ) -> Arc<Bridge> {
         let input = Arc::new(Mutex::new(input));
-        let (ctl_tx, ctl_rx) = sync_channel::<Option<[u8; 9]>>(CTL_QUEUE);
+        let (ctl_tx, ctl_rx) = sync_channel::<Option<[u8; 9]>>(ctl_cap);
         let bridge = Arc::new(Bridge {
+            hub: Mutex::new(None),
             input: input.clone(),
             ctl_tx,
             process: Mutex::new(process),
@@ -1734,7 +1775,7 @@ impl Bridge {
     }
 
     /// Hands each reply to its connection, until the bridge exits.
-    fn replies(&self, output: impl Read) {
+    fn replies(self: &Arc<Self>, output: impl Read) {
         let mut r = BufReader::with_capacity(64 * 1024, output);
         while let Ok(Some((kind, id, data))) = read_frame(&mut r) {
             self.heard.store(self.clock(), Ordering::SeqCst);
@@ -1764,10 +1805,16 @@ impl Bridge {
                 _ => {
                     let why = (kind == CLOSE && !data.is_empty()).then(|| String::from_utf8_lossy(&data).into_owned());
                     if why.as_deref().is_some_and(crate::refuse::is_bridge_exhausted) {
-                        log("bridge: WSL bridge exhausted descriptors; retiring it so the next connection starts a fresh bridge");
                         self.dead.store(true, Ordering::SeqCst);
-                        if let Some(hub) = HUB.get() {
-                            let _ = hub.retire();
+                        let owner = self
+                            .hub
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .or_else(|| HUB.get().cloned());
+                        if owner.is_some_and(|hub| hub.retire_if(self)) {
+                            log("bridge: WSL bridge exhausted descriptors; retiring it so the next connection starts a fresh bridge");
                         }
                     }
                     Reply::Close(why)
@@ -1903,6 +1950,27 @@ impl Bridge {
     fn send_ctl(&self, kind: u8, id: u32) {
         if !self.killed.load(Ordering::SeqCst) {
             let _ = self.ctl_tx.try_send(Some(header(kind, id, 0)));
+        }
+    }
+
+    /// Delivers a semantic client half-close `EOF` reliably when `CTL_QUEUE` is
+    /// momentarily full so `writer.join()` never hangs waiting on a dropped
+    /// `EOF`, while still breaking out promptly if the bridge dies or handover
+    /// aborts `pipe`.
+    fn send_eof(&self, id: u32, abort: impl Fn() -> bool) -> bool {
+        let mut msg = Some(header(EOF, id, 0));
+        loop {
+            if self.killed.load(Ordering::SeqCst) || self.dead.load(Ordering::SeqCst) || abort() {
+                return false;
+            }
+            match self.ctl_tx.try_send(msg) {
+                Ok(()) => return true,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    msg = returned;
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
         }
     }
 
@@ -2220,10 +2288,11 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
             c.close_window();
         }
         pipe.cancel();
-    } else if !bridge.killed.load(Ordering::SeqCst) {
-        // Queue EOF on the bridge's bounded control writer so a full bridge
-        // input pipe cannot hold this instance open during a handover.
-        bridge.send_ctl(EOF, id);
+    } else if !bridge.send_eof(id, || pipe.is_aborted()) {
+        if let Some(c) = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
+            c.close_window();
+        }
+        pipe.cancel();
     }
     let replies_ended = writer.join().unwrap_or(false);
     if woke && HUB.get().is_some() {
@@ -2524,7 +2593,7 @@ mod tests {
         let started = Arc::new(AtomicUsize::new(0));
         let n = started.clone();
         let cfg = Config { distro: Some("test".into()), pipe: String::new(), socket: String::new(), kiri: String::new() };
-        (Arc::new(Hub::new(cfg, Box::new(move |_| Ok(next(n.fetch_add(1, Ordering::SeqCst)))), limits())), started)
+        (Hub::new(cfg, Box::new(move |_| Ok(next(n.fetch_add(1, Ordering::SeqCst)))), limits()), started)
     }
 
     /// One docker client's request through `hub`, as over Kiri's pipe:
@@ -2869,7 +2938,7 @@ mod tests {
     fn hands_the_pipe_back_while_client_waits_for_bridge() {
         let cfg = Config { distro: Some("test".into()), pipe: String::new(), socket: String::new(), kiri: String::new() };
         let slow = Limits { hello: Duration::from_secs(10), ..limits() };
-        let hub = Arc::new(Hub::new(cfg, Box::new(|_| Ok(silent().0)), slow));
+        let hub = Hub::new(cfg, Box::new(|_| Ok(silent().0)), slow);
         let name = format!(r"\\.\pipe\kiri-test-handover-wait-{}", std::process::id());
         let first = Pipe::create(&name, true).unwrap();
         let other = Arc::new(AtomicBool::new(false));
@@ -3850,5 +3919,182 @@ mod tests {
 
         stop_accept.store(true, Ordering::SeqCst);
         accept_thread.join().unwrap();
+    }
+
+    /// Regression test for secondary #1149 bridge races:
+    /// 1. Trailing `EMFILE` (`os error 24`) close frames buffered from an
+    ///    already-retired bridge #1 must NOT retire a newly spawned healthy
+    ///    bridge #2 (`Hub::retire_if` checks `Arc::ptr_eq`).
+    /// 2. Semantic client half-close `EOF` (`end == EOF`) is delivered reliably
+    ///    even when `CTL_QUEUE` is momentarily full instead of being dropped
+    ///    by `try_send` and stalling `writer.join()`, while handover (`pipe.cancel`)
+    ///    still aborts promptly if the bridge writer stays blocked.
+    #[test]
+    fn retire_if_ignores_trailing_exhaustion_from_replaced_bridge_and_delivers_eof_under_full_ctl_queue() {
+        // Part 1: trailing EMFILE frames from bridge #1 must leave healthy bridge #2 intact.
+        let (out1_r, mut out1_w) = std::io::pipe().unwrap();
+        let (mut in1_r, in1_w) = std::io::pipe().unwrap();
+        let held1 = out1_w.try_clone().unwrap();
+        let (trailing_tx, trailing_rx) = std::sync::mpsc::channel::<()>();
+        let (trailing_done_tx, trailing_done_rx) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            let mut say = |kind, id, data: &[u8]| {
+                let _ = out1_w.write_all(&header(kind, id, data.len()));
+                let _ = out1_w.write_all(data);
+            };
+            say(ACK, 0, &[1]);
+            if let Ok(Some((super::OPEN, id, _))) = read_frame(&mut in1_r) {
+                say(
+                    super::CLOSE,
+                    id,
+                    b"the bridge could not duplicate its socket (No file descriptors available (os error 24))",
+                );
+            }
+            if trailing_rx.recv().is_ok() {
+                for extra_id in 900..905 {
+                    say(
+                        super::CLOSE,
+                        extra_id,
+                        b"the bridge could not duplicate its socket (No file descriptors available (os error 24))",
+                    );
+                }
+                // Follow with a PING so `replies` has processed every trailing CLOSE frame.
+                say(PING, 0, &[]);
+                let _ = trailing_done_tx.send(());
+            }
+            // Keep `in1_r` open briefly until dropped.
+            while read_frame(&mut in1_r).ok().flatten().is_some() {}
+        });
+        let bridge1 = Bridge::over(
+            Box::new(in1_w),
+            out1_r,
+            Box::new(Stub { killed: Arc::default(), output: Some(held1) }),
+        );
+        let bridge1_check = bridge1.clone();
+        let bridge2 = answering("healthy-second", Arc::default()).0;
+        let bridge2_check = bridge2.clone();
+        let (hub1, started1) = hub(move |n| match n {
+            0 => bridge1.clone(),
+            1 => bridge2.clone(),
+            _ => answering("unexpected-third", Arc::default()).0,
+        });
+
+        let (r1, _) = request(&hub1);
+        assert!(r1.contains("Kiri's WSL bridge failed"), "{r1}");
+        assert!(bridge1_check.retired.load(Ordering::SeqCst), "bridge #1 must be retired on EMFILE");
+
+        let (r2, _) = request(&hub1);
+        assert!(r2.ends_with("healthy-second"), "{r2}");
+        assert_eq!(started1.load(Ordering::SeqCst), 2);
+
+        // Emit 5 trailing EMFILE frames from bridge #1 after bridge #2 is active.
+        trailing_tx.send(()).unwrap();
+        trailing_done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let heard_before = bridge1_check.heard.load(Ordering::SeqCst);
+        let wait_rx = Instant::now();
+        while bridge1_check.heard.load(Ordering::SeqCst) <= heard_before
+            && wait_rx.elapsed() < Duration::from_millis(50)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(!bridge2_check.retired.load(Ordering::SeqCst), "healthy bridge #2 must NOT be retired by bridge #1");
+        assert!(!bridge2_check.dead.load(Ordering::SeqCst), "healthy bridge #2 must stay alive");
+        let (r3, _) = request(&hub1);
+        assert!(r3.ends_with("healthy-second"), "{r3}");
+        assert_eq!(started1.load(Ordering::SeqCst), 2, "no third bridge should be spawned");
+
+        // Part 2: full `CTL_QUEUE` does not drop client half-close `EOF`.
+        let (out2_r, mut out2_w) = std::io::pipe().unwrap();
+        let (mut in2_r, in2_w) = std::io::pipe().unwrap();
+        let held2 = out2_w.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut say = |kind, id, data: &[u8]| {
+                let _ = out2_w.write_all(&header(kind, id, data.len()));
+                let _ = out2_w.write_all(data);
+            };
+            say(ACK, 0, &[1]);
+            let mut body_ids = std::collections::HashSet::new();
+            while let Ok(Some((kind, id, _))) = read_frame(&mut in2_r) {
+                match kind {
+                    PING => say(PING, 0, &[]),
+                    DATA => {
+                        body_ids.insert(id);
+                    }
+                    // Reply ONLY once the bridge actually receives the client's `EOF` frame.
+                    EOF if body_ids.remove(&id) => {
+                        say(DATA, id, b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\neof-ack");
+                        say(EOF, id, &[]);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gated_writer = BlockingWriter { inner: in2_w, gate: gate.clone() };
+        let tiny_ctl_bridge = Bridge::over_with_ctl_cap(
+            Box::new(gated_writer),
+            out2_r,
+            Box::new(Stub { killed: Arc::default(), output: Some(held2) }),
+            2,
+        );
+        let b_ctl = tiny_ctl_bridge.clone();
+        let (hub2, _) = hub(move |_| tiny_ctl_bridge.clone());
+
+        let pipe_name = format!(r"\\.\pipe\kiri-test-1149-eof-ctl-{}", std::process::id());
+        let server_pipe = Pipe::create(&pipe_name, true).unwrap();
+        let h2 = hub2.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            server_pipe.connect().unwrap();
+            super::serve(&h2, server_pipe);
+            let _ = done_tx.send(());
+        });
+
+        let client = Pipe::open(&pipe_name).unwrap();
+        client.write(b"POST /load HTTP/1.1\r\nHost: kiri\r\n\r\ntar-bytes").unwrap();
+        // Give `serve` a moment to write `OPEN` + `DATA`, then freeze the bridge writer
+        // and saturate `ctl_tx` (`cap = 2`) before half-closing `client`.
+        thread::sleep(Duration::from_millis(30));
+        *gate.0.lock().unwrap() = true;
+        // First frame wakes `kiri-bridge-ctl` into blocked `write`, next two fill the 2-slot buffer.
+        for _ in 0..4 {
+            b_ctl.send_ctl(PING, 0);
+        }
+        assert!(
+            b_ctl.ctl_tx.try_send(Some(header(PING, 0, 0))).is_err(),
+            "ctl_tx must be full before client sends EOF"
+        );
+
+        let reader_thread = thread::spawn(move || {
+            // Half-close write side (`Ok(0)` -> `end = EOF`) while `ctl_tx` is full.
+            client.write(&[]).unwrap();
+            let mut buf = Vec::new();
+            let _ = (&client).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        // Release the blocked writer after 40 ms so `kiri-bridge-ctl` drains `ctl_tx`
+        // and `send_eof` delivers the queued `EOF`.
+        thread::sleep(Duration::from_millis(40));
+        *gate.0.lock().unwrap() = false;
+        gate.1.notify_all();
+
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serve_shared hung because EOF was dropped when ctl_tx was full");
+        let reply = reader_thread.join().unwrap();
+        assert!(reply.ends_with("eof-ack"), "expected response gated on EOF, got: {reply}");
+
+        // Also verify `send_eof` breaks out immediately when `abort` signals handover.
+        *gate.0.lock().unwrap() = true;
+        for _ in 0..4 {
+            b_ctl.send_ctl(PING, 0);
+        }
+        let abort_start = Instant::now();
+        assert!(!b_ctl.send_eof(777, || true));
+        assert!(abort_start.elapsed() < Duration::from_millis(100));
+        *gate.0.lock().unwrap() = false;
+        gate.1.notify_all();
     }
 }

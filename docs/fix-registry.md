@@ -19,6 +19,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: #899
 - Check: `compose-parallel-23-grpc`, `crates/kiri/src/daemon/grpc.rs::proxy_grpc_handles_many_parallel_solve_and_status_streams_without_draining`
 
+### #1177 Windows & WSL: refresh stale host IPs across Wi-Fi changes, guard `Hub::retire_if` and half-close `EOF` delivery, and fall back when Desktop is unmounted (unreleased)
+- Fixes: post-merge regressions from #1109 (`load_persisted_windows_host_ips_from` marked `win-host-ips.json` as live `from_windows: true` at startup, `lookup_host_ip_in` appended probed addresses via `.extend()` instead of replacing stale ones, and `before_container_op` skipped syncing within 2 s, breaking `-p <new_wifi_ip>:port:cport` with `EADDRNOTAVAIL` and accepting stale Wi-Fi IPs), #1149 (`Hub::retire` retired the active bridge unconditionally on trailing `EMFILE` close frames from an already-replaced bridge and `try_send` could drop semantic client half-close `EOF` when `CTL_QUEUE` was full), and #1119 (`diag::save_report` failed when `FOLDERID_Desktop` returned `None` or an unmounted OneDrive folder instead of falling back to `%USERPROFILE%\Desktop`, `%USERPROFILE%`, and `temp_dir()`)
+- Caused: none known
+- Caused by: #1109, #1119, #1149
+- Check: `crates/kiri/src/daemon/ports.rs::wifi_ip_change_replaces_stale_host_ips_without_spawning_ipconfig_on_wildcard_ports`, `crates/kiri-win/src/ports.rs::before_container_op_syncs_immediately_without_two_second_skip`, `crates/kiri-win/src/serve.rs::retire_if_ignores_trailing_exhaustion_from_replaced_bridge_and_delivers_eof_under_full_ctl_queue`, `crates/kiri-win/src/diag.rs::save_report_falls_back_when_shell_desktop_is_missing_or_unmounted`
+
 ### #1174 Builder: wake paced `/grpc` writes on peer stream termination and client disconnect without poisoning sibling streams (unreleased)
 - Fixes: no issue (when a multi-frame `SolveRequest` filled `buildkitd`'s `65,535` HTTP/2 window, `write_server_data_paced` deadlocked on `RST_STREAM`, early `HEADERS+END_STREAM` / `DATA+END_STREAM`, or `GOAWAY`, wrote `DATA` frames onto already-reset streams when a sibling `WINDOW_UPDATE` woke the condvar so `buildkitd` aborted all parallel Compose builds with `GOAWAY(STREAM_CLOSED)`, and stayed parked in `Condvar::wait` after client `Ctrl-C` disconnect)
 - Caused: none known
@@ -27,7 +33,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1119 Save and reveal a diagnostics report on the Windows Desktop (unreleased)
 - Fixes: #1050 (diagnostics report saving in `kiri-win` and `kiri diag report` guessed `%USERPROFILE%\Desktop` instead of resolving `FOLDERID_Desktop`, and `win::resolve` looked for `explorer.exe` under `System32` instead of the Windows directory)
-- Caused: none known
+- Caused: #1177 (`diag::save_report` required `FOLDERID_Desktop` to exist on disk without falling back when OneDrive Desktop was unmounted or running without a shell Desktop)
 - Caused by: -
 - Check: `crates/kiri-win/src/diag.rs::report_uses_the_shell_desktop`, `crates/kiri-win/src/diag.rs::save_report_writes_into_redirected_unicode_desktop`, `crates/kiri/src/wsl.rs::windows_cli_report_prefers_shell_desktop_over_profile_guess`, `crates/kiri-win/src/win.rs::explorer_resolves_to_the_installed_shell`
 
@@ -93,7 +99,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1149 Windows & WSL bridge: close half-closed Unix sockets, raise bridge `RLIMIT_NOFILE`, and recover cleanly on `kiri engine restart` (unreleased)
 - Fixes: #1049 (`kiri-win` omitted `CLOSE` frames after half-closed pipe connections finished with `EOF` and `kiri bridge` kept `Conn` entries, writer threads, and connected client `UnixStream` descriptors open until hitting the 10,240 soft `RLIMIT_NOFILE` limit with `os error 24`, misreported bridge descriptor exhaustion as `"Kiri's engine did not start"`, and `kiri engine restart` on Windows neither fell through past a failed bridge pipe nor prevented an async stop from racing the subsequent wake)
-- Caused: none known
+- Caused: #1177 (trailing `EMFILE` close frames from a dying bridge called unconditional `hub.retire()` even after a replacement bridge had started, and `try_send` could drop semantic client half-close `EOF` under a full `CTL_QUEUE`)
 - Caused by: -
 - Check: `crates/kiri/src/bridge.rs::half_close_keepalive_errors_upgrades_and_aborts_leak_zero_fds_or_entries`, `crates/kiri-win/src/serve.rs::half_closed_completed_replies_send_close_and_exhausted_bridge_is_retired`, `crates/kiri-win/src/refuse.rs::bridge_exhaustion_is_reported_as_bridge_failure_not_engine_start_failure`, `crates/kiri/src/engine_cli.rs::recoverable_stop_pipe_errors_fall_through_while_moving_and_unsetup_abort`
 
@@ -129,7 +135,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1109 Skip `ipconfig.exe` probe on published port starts when `kiri-win` reported host IPs or WSL interop is off (unreleased)
 - Fixes: no issue (starting a container with `-p` on Windows stalled for 10 s because WSL's NAT `eth0` address was absent from `kiri-win`'s host IP list, causing `is_windows_host_ip` to spawn `ipconfig.exe` inside Kiri's interop-disabled WSL distro where `/init` timed out after 10 s)
-- Caused: none known
+- Caused: #1177 (`load_persisted_windows_host_ips_from` loaded `win-host-ips.json` with `from_windows: true` and `lookup_host_ip_in` extended rather than replaced probed addresses, skipping `ipconfig.exe` and retaining stale host IPs across Wi-Fi changes)
 - Caused by: #857
 - Check: `crates/kiri/src/daemon/ports.rs::a_list_from_windows_answers_without_running_ipconfig`, `crates/kiri/src/daemon/ports.rs::persisted_windows_host_ips_round_trip_without_running_ipconfig`, `crates/kiri/src/daemon/ports.rs::ipconfig_runs_while_windows_has_sent_no_list`, `crates/kiri/src/daemon/ports.rs::wsl_interop_guard_skips_ipconfig_when_interop_is_disabled`
 
