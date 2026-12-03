@@ -791,6 +791,9 @@ pub(crate) fn prefs() -> serde_json::Value {
     if p.get("stopOnQuit").is_none() {
         p["stopOnQuit"] = false.into();
     }
+    if p.get("composeVars").is_none() {
+        p["composeVars"] = false.into();
+    }
     p
 }
 
@@ -1082,7 +1085,7 @@ fn star_unsaved(e: &std::io::Error) {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -3966,7 +3969,7 @@ fn handle_with(
             Ok(())
         }
         // Compose: projects, a project's file, what Apply would do, Apply, logs.
-        "composeprojects" | "composefile" | "composeplan" | "composeapply" | "composelogs" | "composeforget" | "composecancel" | "composerestore" | "composeaction" => {
+        _ if compose::is_compose_cmd(&msg.cmd) => {
             compose::handle(&msg.cmd, msg.name, &msg.value, compose_cli, compose_store, emit);
             Ok(())
         }

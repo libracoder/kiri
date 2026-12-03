@@ -2114,5 +2114,17 @@
   "Password protected · Visitors need your passcode to open this link.": "पासवर्ड सुरक्षित · इस लिंक को खोलने के लिए आगंतुकों को आपका पासकोड चाहिए होगा।",
   "Enter new passcode or user:password": "नया पासकोड या उपयोगकर्ता:पासवर्ड दर्ज करें",
   "Share {name} with a password": "पासवर्ड के साथ {name} शेयर करें",
-  "Choose a plugin folder": "प्लगइन फ़ोल्डर चुनें"
+  "Choose a plugin folder": "प्लगइन फ़ोल्डर चुनें",
+  "Environment variables": "Environment variables",
+  "Has a default": "Has a default",
+  "Not set": "Not set",
+  "One NAME=value per line. Lines starting with # are comments.": "One NAME=value per line. Lines starting with # are comments.",
+  "Project variables are off.": "Project variables are off.",
+  "Set": "Set",
+  "Turn on project variables": "Turn on project variables",
+  "Turn them on to give the variables in this project's compose file a value.": "Turn them on to give the variables in this project's compose file a value.",
+  "Values are kept in Kiri's state folder in plain text.": "Values are kept in Kiri's state folder in plain text.",
+  "Variables": "Variables",
+  "Variables saved": "Variables saved",
+  "Variables the compose file uses": "Variables the compose file uses"
 }

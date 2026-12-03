@@ -2114,5 +2114,17 @@
   "Password protected · Visitors need your passcode to open this link.": "已设密码 · 访客需要您的通行码才能打开此链接。",
   "Enter new passcode or user:password": "输入新通行码或 用户名:密码",
   "Share {name} with a password": "带密码分享 {name}",
-  "Choose a plugin folder": "选择插件文件夹"
+  "Choose a plugin folder": "选择插件文件夹",
+  "Environment variables": "环境变量",
+  "Has a default": "有默认值",
+  "Not set": "未设置",
+  "One NAME=value per line. Lines starting with # are comments.": "每行一条 NAME=value；以 # 开头的行是注释。",
+  "Project variables are off.": "项目变量未开启。",
+  "Set": "已设置",
+  "Turn on project variables": "开启项目变量",
+  "Turn them on to give the variables in this project's compose file a value.": "开启后，可为该项目 compose 文件中使用的变量赋值。",
+  "Values are kept in Kiri's state folder in plain text.": "值以明文保存在 Kiri 的状态目录中。",
+  "Variables": "变量",
+  "Variables saved": "变量已保存",
+  "Variables the compose file uses": "compose 文件使用的变量"
 }
