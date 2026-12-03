@@ -420,7 +420,7 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
     // Without `-a` only untagged images go; Kiri keeps none of those around.
-    let dangling_only = f.bool("dangling").unwrap_or(true);
+    let dangling_only = f.bool("dangling").map_err(Error::BadRequest)?.unwrap_or(true);
     let until = prune_until(&f, "until")?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
     let mut deleted = Vec::new();
@@ -715,10 +715,11 @@ fn search(req: &Request) -> Result<Value, Error> {
     let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
     let results = kiri_image::Client::new().search(term, limit).map_err(|e| Error::BadRequest(format!("search failed: {e}")))?;
     let f = filters(req, &["is-official", "is-automated", "stars"])?;
+    let official = f.bool("is-official").map_err(Error::BadRequest)?;
     let rows: Vec<Value> = results
         .into_iter()
         .filter(|r| {
-            f.bool("is-official").is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
+            official.is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
                 && f.any("stars", |s| r["star_count"].as_u64().unwrap_or(0) >= s.parse().unwrap_or(0))
         })
         .map(|r| {
@@ -1043,6 +1044,37 @@ mod disk_usage_tests {
         left(&[keep, "tagged:1"]);
         prune(r#"{"label":["keep=1"]}"#).unwrap();
         left(&["tagged:1"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A `dangling` value other than `true`/`1` or `false`/`0`, or both at
+    /// once, is Docker's 400 (`GetBoolOrDefault`), not `dangling=false`,
+    /// which would prune every unused tagged image too.
+    #[test]
+    fn image_prune_refuses_a_dangling_value_docker_refuses() {
+        use super::{Error, Request};
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("kiri-image-prune-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({"created": "2020-01-01T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {}});
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("tagged:1".into(), &digest, &cfg, Vec::new())).unwrap();
+        let prune = |f: &str| super::image_prune(&Request::internal("POST", "/images/prune", &[("filters", f)], Vec::new()), &engine);
+        let names = || -> Vec<String> { engine.store.images().unwrap().into_iter().map(|i| i.name).collect() };
+        for bad in [r#"{"dangling":["yes"]}"#, r#"{"dangling":["ture"]}"#, r#"{"dangling":["true","false"]}"#] {
+            assert!(matches!(prune(bad), Err(Error::BadRequest(m)) if m.starts_with("invalid filter 'dangling=[")), "{bad}");
+            assert_eq!(names(), ["tagged:1"], "{bad} pruned a tagged image");
+        }
+        assert!(matches!(prune(r#"{"dangling":["yes"]}"#), Err(Error::BadRequest(m)) if m == "invalid filter 'dangling=[yes]'"));
+        prune(r#"{"dangling":["1"]}"#).unwrap();
+        assert_eq!(names(), ["tagged:1"]);
+        prune(r#"{"dangling":["0"]}"#).unwrap();
+        assert!(names().is_empty());
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }

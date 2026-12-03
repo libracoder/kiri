@@ -824,7 +824,7 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // strict boolean; `before`/`since` name images (the oldest `before`,
     // the newest `since`, an unknown name is an error); `until` is a time
     // and narrows `before`; `reference` never lists an untagged image.
-    let dangling = image_list_dangling(&f)?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let mut before: Option<f64> = None;
     let mut since: Option<f64> = None;
     for (key, slot) in [("before", &mut before), ("since", &mut since)] {
@@ -895,18 +895,6 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
             })
             .collect(),
     ))
-}
-
-/// The image list's `dangling` filter as Docker's `GetBoolOrDefault` reads
-/// it: `true`/`1` or `false`/`0`; both, or anything else, is refused.
-fn image_list_dangling(f: &Filters) -> Result<Option<bool>, Error> {
-    let Some(v) = f.values("dangling") else { return Ok(None) };
-    let yes = v.iter().any(|s| s == "1" || s == "true");
-    let no = v.iter().any(|s| s == "0" || s == "false");
-    if yes == no {
-        return Err(Error::BadRequest(format!("invalid filter 'dangling=[{}]'", v.join(" "))));
-    }
-    Ok(Some(yes))
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
@@ -3373,6 +3361,7 @@ fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["name", "label", "label!", "dangling", "driver"])?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<Value> = engine
         .volume_list()
         .iter()
@@ -3380,7 +3369,7 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
             f.name(&v.name)
                 && f.labels(&v.labels)
                 && f.any("driver", |d| d == "local")
-                && f.bool("dangling").is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
+                && dangling.is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
         })
         .map(volume_json)
         .collect();
@@ -4739,7 +4728,7 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
     })
 }
 
-fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) -> bool {
+fn network_matches(f: &Filters, dangling: Option<bool>, engine: &Engine, n: &super::network::Network) -> bool {
     let labels = if n.labels.is_object() { n.labels.clone() } else { json!({}) };
     f.name(&n.name)
         && f.network_id(&n.id)
@@ -4747,15 +4736,16 @@ fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) ->
         && f.labels(&labels)
         && f.any("scope", |v| v == "local")
         && f.any("type", |v| (v == "custom") != n.builtin())
-        && f.bool("dangling").is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
+        && dangling.is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
 }
 
 const NETWORK_FILTERS: &[&str] = &["name", "id", "driver", "label", "label!", "scope", "type", "dangling"];
 
 fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
-    Ok(Value::Array(list.iter().filter(|n| network_matches(&f, engine, n)).map(|n| network_json(engine, n, false)).collect()))
+    Ok(Value::Array(list.iter().filter(|n| network_matches(&f, dangling, engine, n)).map(|n| network_json(engine, n, false)).collect()))
 }
 
 fn network_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {

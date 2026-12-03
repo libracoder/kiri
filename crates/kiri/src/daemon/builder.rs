@@ -1526,7 +1526,7 @@ fn prune_argv(req: &Request, f: &super::filters::Filters) -> Result<Vec<String>,
         }
     }
     for key in ["inuse", "shared", "private"] {
-        if f.bool(key) == Some(true) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
+        if f.bool(key) == Ok(Some(true)) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
             a.extend(["--filter".into(), key.to_owned()]);
         }
     }
