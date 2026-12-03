@@ -424,13 +424,15 @@ struct Prepared {
     exec_ready: Option<OwnedFd>,
     /// An exec's (not a build step's): the child's end of a pipe that
     /// closes at its execve (or when its descriptors are closed before
-    /// it). A user or group that names no entry is said there (see
-    /// `sys::child_refuse`), and the agent fails the exec's start with it,
-    /// as Docker refuses the exec, instead of reporting a run that wrote
-    /// the reason and exited 127. Its other failures (a command not found)
-    /// are the program's, on its stderr, as Docker writes them to the
-    /// exec's stream.
+    /// it). A user or group that names no entry, or a command that cannot
+    /// be found or executed, is said there (see `sys::child_refuse`), so
+    /// a detached exec fails with HTTP 400 and an attached exec reports the
+    /// refusal cleanly with Docker's exit code.
     exec_status: Option<OwnedFd>,
+    /// Executable path already verified for the target user in `container_child`
+    /// before `root_ready`, reused by `finish_child` so `execve` runs the exact
+    /// same path.
+    resolved_exe: Option<CString>,
 }
 
 /// The parts of [`super::hostopts::HostOpts`] the child applies itself.
@@ -1843,6 +1845,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         cgroup_ready: None,
         exec_ready: None,
         exec_status: None,
+        resolved_exe: None,
     })
 }
 
@@ -3427,6 +3430,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         exec_ready,
         // Execs only, which keep every descriptor until `finish_child`.
         exec_status: _,
+        resolved_exe: _,
     } = p;
     let mut fds = match io {
         ChildStdio::Tty { sock } => vec![sock.as_raw_fd()],
@@ -3593,18 +3597,26 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
         sys::loopback_up().unwrap_or_else(|e| fail("loopback", e));
     }
     // Docker fails the start of a container whose user or command cannot be
-    // found, and its program writes nothing. Looked for here, before the
-    // root is said to be in place, either ends the start as a failed start
-    // (see `Process::root`), not as a run that wrote the reason and exited
-    // 127. `finish_child` looks again, as the user, before the exec.
+    // found or executed, and its program writes nothing. Looked up here
+    // against the target user's uid/gid/groups before `root_ready` is written,
+    // either ends the start as a failed start (see `Process::root`), not as a
+    // run that wrote the reason and exited 126/127.
     if !p.step {
-        if let Err(e) = resolve_user(&p.user) {
-            sys::child_refuse(err, &user_error(&p.user, &e), err);
-        }
+        let (uid, gid) = match resolve_user(&p.user) {
+            Ok(ids) => ids,
+            Err(e) => sys::child_refuse(err, 127, &user_error(&p.user, &e), err),
+        };
         // Under `--init` the program is tini's to start, and Docker's start
         // goes on: tini says it could not run it, and the container exits.
-        if let Some(why) = command_not_found(p).filter(|_| !p.init) {
-            sys::child_refuse(err, &why, err);
+        // Skip pre-resolving relative paths when `cwd` points into `/proc` so
+        // `finish_child` closes inherited descriptors before `chdir` (#CVE-2024-21626).
+        if !p.init && !uses_proc_cwd(p) {
+            let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups)
+                .unwrap_or_else(|e| fail("groups", e));
+            match resolve_command(p, uid, gid, &groups) {
+                Ok(exe) => p.resolved_exe = Some(exe),
+                Err((code, why)) => sys::child_refuse(err, code, &why, err),
+            }
         }
     }
     if let Some(done) = &p.root_ready {
@@ -3788,7 +3800,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         }
         // An exec's, as Docker's exec is refused (see `Prepared::exec_status`).
         if let Some(status) = &p.exec_status {
-            sys::child_refuse(status.as_raw_fd(), &user_error(&p.user, &e), 2);
+            sys::child_refuse(status.as_raw_fd(), 127, &user_error(&p.user, &e), 2);
         }
         fail("user", e)
     });
@@ -3796,11 +3808,13 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
     give_stdio([0, 1, 2], uid).unwrap_or_else(|e| fail("stdio", e));
     // The child holds a copy of every descriptor the agent had open, the
-    // container's cgroup directory among them. Only stdio is needed from
-    // here, so the rest go before the chdir: a working directory of
-    // `/proc/self/fd/N` (an image's WORKDIR, `-w`) would otherwise leave
-    // the process in a directory outside its root (CVE-2024-21626 in runc).
-    sys::close_from(3);
+    // container's cgroup directory among them. Only stdio (and an exec's
+    // close-on-exec status pipe, which is a FIFO and never a directory) stays
+    // open across `chdir`: a working directory of `/proc/self/fd/N` would
+    // otherwise leave the process in a directory outside its root
+    // (CVE-2024-21626 in runc).
+    let status_fd = p.exec_status.as_ref().map(AsRawFd::as_raw_fd);
+    sys::close_from_except(3, status_fd);
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
@@ -3820,9 +3834,32 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         fail("working directory", io::Error::new(io::ErrorKind::PermissionDenied, "outside the container's root"));
     }
 
-    let exe = find_executable(p).unwrap_or_else(|| {
-        fail(&p.argv[0].to_string_lossy(), io::Error::new(io::ErrorKind::NotFound, "executable file not found in $PATH"))
-    });
+    let exe = match &p.resolved_exe {
+        Some(exe) => exe.clone(),
+        None if p.step => find_step_executable(p, uid, gid, &groups).unwrap_or_else(|| {
+            fail(&p.argv[0].to_string_lossy(), io::Error::new(io::ErrorKind::NotFound, "executable file not found in $PATH"))
+        }),
+        None => match resolve_command_in_cwd(p, uid, gid, &groups) {
+            Ok(exe) => exe,
+            Err((code, why)) => {
+                if let Some(sfd) = status_fd {
+                    sys::child_refuse(sfd, code, &why, 2);
+                }
+                let msg = format!("kiri: cannot start container: {}\n", sys::one_line(&why));
+                // SAFETY: writing to fd 2 and exiting immediately in the child.
+                unsafe {
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(code);
+                }
+            }
+        },
+    };
+    if let Some(sfd) = status_fd {
+        // SAFETY: ensure FD_CLOEXEC so a successful execve closes `sfd`, while
+        // a post-check execve failure (e.g. ENOEXEC without shebang) leaves
+        // `sfd` unwritten and exits 255 on stderr via `sys::exec_fail`.
+        unsafe { libc::fcntl(sfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
     let mut argv: Vec<*const libc::c_char> = p.argv.iter().map(|a| a.as_ptr()).collect();
     argv.push(std::ptr::null());
     // Docker sets HOME from the user's passwd entry when the image and the
@@ -4444,44 +4481,314 @@ fn not_found_in_path(name: &CStr) -> String {
     format!("{}exec: \"{}\": executable file not found in $PATH", sys::CANNOT_START_PROCESS, name.to_string_lossy())
 }
 
-/// Docker's error for a container whose command, a bare name, is on no
-/// `$PATH` directory. A path is left to the exec, which words what it
-/// finds there, and so is a `$PATH` with a relative directory, which is
-/// looked for from the working directory, not entered yet.
-fn command_not_found(p: &Prepared) -> Option<String> {
-    let name = p.argv.first()?;
-    let absolute = p.path_dirs.iter().all(|d| d.first() == Some(&b'/'));
-    (absolute && !name.as_bytes().contains(&b'/') && find_executable(p).is_none()).then(|| not_found_in_path(name))
+/// Whether `p.cwd` traverses `/proc` while `p` uses a relative command or a
+/// relative `$PATH` entry; `container_child` defers those until `finish_child`
+/// has closed inherited descriptors >= 3 (`CVE-2024-21626`).
+fn uses_proc_cwd(p: &Prepared) -> bool {
+    let cwd = p.cwd.to_bytes();
+    let in_proc = cwd == b"/proc" || cwd.starts_with(b"/proc/") || (!cwd.starts_with(b"/") && (cwd == b"proc" || cwd.starts_with(b"proc/")));
+    if !in_proc {
+        return false;
+    }
+    let rel_cmd = p.argv.first().is_some_and(|a| !a.to_bytes().starts_with(b"/"));
+    let rel_path = p.path_dirs.iter().any(|d| d.first() != Some(&b'/'));
+    rel_cmd || rel_path
 }
 
-fn is_executable_file(path: &CStr) -> bool {
-    // SAFETY: valid NUL-terminated path and zeroed stat buffer.
-    unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        libc::stat(path.as_ptr(), &mut st) == 0
-            && st.st_mode & libc::S_IFMT != libc::S_IFDIR
-            && libc::access(path.as_ptr(), libc::X_OK) == 0
+/// POSIX + Linux `CAP_DAC_OVERRIDE` execute permission check for a non-directory
+/// inode (`mode`, `file_uid`, `file_gid`) evaluated as `(uid, gid, groups)`.
+/// Even with `CAP_DAC_OVERRIDE`, Linux refuses `execve` unless at least one
+/// execute bit (`0o111`) is set.
+fn can_execute_mode(
+    mode: u32,
+    file_uid: libc::uid_t,
+    file_gid: libc::gid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_override: bool,
+) -> bool {
+    if mode & libc::S_IFMT == libc::S_IFDIR {
+        return false;
+    }
+    if has_dac_override && (mode & 0o111) != 0 {
+        return true;
+    }
+    if uid == file_uid {
+        (mode & 0o100) != 0
+    } else if gid == file_gid || groups.contains(&file_gid) {
+        (mode & 0o010) != 0
+    } else {
+        (mode & 0o001) != 0
     }
 }
 
-fn find_executable(p: &Prepared) -> Option<CString> {
+/// POSIX + Linux `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH` directory traversal
+/// (`X_OK`) check for `(mode, dir_uid, dir_gid)`.
+fn can_search_dir_mode(
+    mode: u32,
+    dir_uid: libc::uid_t,
+    dir_gid: libc::gid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_search: bool,
+) -> bool {
+    if mode & libc::S_IFMT != libc::S_IFDIR {
+        return false;
+    }
+    if has_dac_search {
+        return true;
+    }
+    if uid == dir_uid {
+        (mode & 0o100) != 0
+    } else if gid == dir_gid || groups.contains(&dir_gid) {
+        (mode & 0o010) != 0
+    } else {
+        (mode & 0o001) != 0
+    }
+}
+
+fn can_execute_as(
+    meta: &fs::Metadata,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_override: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    !meta.is_dir() && can_execute_mode(meta.mode(), meta.uid(), meta.gid(), uid, gid, groups, has_dac_override)
+}
+
+fn can_search_dir_as(
+    meta: &fs::Metadata,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_search: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && can_search_dir_mode(meta.mode(), meta.uid(), meta.gid(), uid, gid, groups, has_dac_search)
+}
+
+/// Capabilities effective at `execve` in `finish_child`: `setuid(non-zero)`
+/// clears `CapEff`, whereas `uid == 0` retains kept capabilities.
+fn user_dac_caps(p: &Prepared, uid: libc::uid_t) -> (bool, bool) {
+    if uid != 0 {
+        return (false, false);
+    }
+    let dac_override = p.privileged || (p.caps & (1 << 1)) != 0;
+    let dac_search = dac_override || (p.caps & (1 << 2)) != 0;
+    (dac_override, dac_search)
+}
+
+#[derive(Debug)]
+enum TargetCheck {
+    Executable,
+    Directory,
+    PermissionDenied,
+    SearchDenied,
+    Missing,
+    NotDir,
+    Other(io::Error),
+}
+
+/// Evaluates `raw` inside root `base` (with container-relative working directory
+/// `cwd`) as `(uid, gid, groups)`, following symlinks confined to `base` and
+/// checking directory search (`X_OK`) and file execute permissions at each step.
+fn inspect_target_in(
+    base: &Path,
+    cwd: &Path,
+    raw: &[u8],
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_override: bool,
+    has_dac_search: bool,
+) -> TargetCheck {
+    use std::collections::VecDeque;
+    use std::ffi::{OsStr, OsString};
+    use std::path::Component;
+
+    let push_parts = |bytes: &[u8], dst: &mut VecDeque<OsString>| {
+        for c in Path::new(OsStr::from_bytes(bytes)).components() {
+            match c {
+                Component::Normal(n) => dst.push_back(n.to_owned()),
+                Component::ParentDir => dst.push_back(OsString::from("..")),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+
+    let mut cur_parts: Vec<OsString> = Vec::new();
+    if raw.first() != Some(&b'/') {
+        for c in cwd.components() {
+            match c {
+                Component::Normal(n) => cur_parts.push(n.to_owned()),
+                Component::ParentDir => {
+                    cur_parts.pop();
+                }
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+
+    let mut must_be_dir = raw.ends_with(b"/") || raw.ends_with(b"/.") || raw.ends_with(b"/..");
+    let mut todo = VecDeque::new();
+    push_parts(raw, &mut todo);
+
+    let build_dir = |parts: &[OsString]| -> PathBuf {
+        let mut p = base.to_path_buf();
+        for seg in parts {
+            p.push(seg);
+        }
+        p
+    };
+
+    let mut links = 0u32;
+    while let Some(seg) = todo.pop_front() {
+        let cur_dir = build_dir(&cur_parts);
+        if !cur_parts.is_empty() || base == Path::new("/") {
+            match fs::symlink_metadata(&cur_dir) {
+                Ok(m) if !m.is_dir() => return TargetCheck::NotDir,
+                Ok(m) if !can_search_dir_as(&m, uid, gid, groups, has_dac_search) => return TargetCheck::SearchDenied,
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return TargetCheck::Missing,
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return TargetCheck::NotDir,
+                Err(e) if e.raw_os_error() == Some(libc::EACCES) => return TargetCheck::SearchDenied,
+                Err(e) => return TargetCheck::Other(e),
+            }
+        }
+        if seg == ".." {
+            cur_parts.pop();
+            continue;
+        }
+        let candidate = cur_dir.join(&seg);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return TargetCheck::Missing,
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return TargetCheck::NotDir,
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => return TargetCheck::SearchDenied,
+            Err(e) => return TargetCheck::Other(e),
+        };
+        if meta.file_type().is_symlink() {
+            links += 1;
+            if links > 40 {
+                return TargetCheck::Other(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let target = match fs::read_link(&candidate) {
+                Ok(t) => t,
+                Err(e) if e.raw_os_error() == Some(libc::EACCES) => return TargetCheck::SearchDenied,
+                Err(e) => return TargetCheck::Other(e),
+            };
+            let tbytes = target.as_os_str().as_bytes();
+            if tbytes.first() == Some(&b'/') {
+                cur_parts.clear();
+            }
+            if todo.is_empty() && (tbytes.ends_with(b"/") || tbytes.ends_with(b"/.") || tbytes.ends_with(b"/..")) {
+                must_be_dir = true;
+            }
+            let mut next = VecDeque::new();
+            push_parts(tbytes, &mut next);
+            for item in next.into_iter().rev() {
+                todo.push_front(item);
+            }
+            continue;
+        }
+        if !todo.is_empty() {
+            if !meta.is_dir() {
+                return TargetCheck::NotDir;
+            }
+            cur_parts.push(seg);
+        } else if meta.is_dir() {
+            return TargetCheck::Directory;
+        } else if must_be_dir {
+            return TargetCheck::NotDir;
+        } else if can_execute_as(&meta, uid, gid, groups, has_dac_override) {
+            return TargetCheck::Executable;
+        } else {
+            return TargetCheck::PermissionDenied;
+        }
+    }
+
+    let final_dir = build_dir(&cur_parts);
+    match fs::symlink_metadata(&final_dir) {
+        Ok(m) if m.is_dir() => TargetCheck::Directory,
+        Ok(_) => TargetCheck::NotDir,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => TargetCheck::Missing,
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => TargetCheck::SearchDenied,
+        Err(e) => TargetCheck::Other(e),
+    }
+}
+
+/// Resolves `p.argv[0]` inside `base` (with container-relative working directory
+/// `cwd`) for `(uid, gid, groups)`, returning `Ok(exe_cstr)` or `Err((exit_code,
+/// docker_error_message))` matching Docker/runc's exit codes (`126` vs `127`)
+/// and wording.
+fn resolve_command_in(
+    base: &Path,
+    cwd: &Path,
+    p: &Prepared,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+) -> Result<CString, (i32, String)> {
+    let Some(argv0) = p.argv.first() else {
+        return Err((127, not_found_in_path(c"")));
+    };
+    let name = argv0.as_bytes();
+    if name.is_empty() {
+        return Err((127, not_found_in_path(argv0)));
+    }
+    let (dac_override, dac_search) = user_dac_caps(p, uid);
+    if name.contains(&b'/') {
+        let disp = argv0.to_string_lossy();
+        return match inspect_target_in(base, cwd, name, uid, gid, groups, dac_override, dac_search) {
+            TargetCheck::Executable => Ok(argv0.clone()),
+            TargetCheck::Directory => Err((126, format!("{}exec: \"{disp}\": is a directory: permission denied", sys::CANNOT_START_PROCESS))),
+            TargetCheck::PermissionDenied => Err((126, format!("{}exec: \"{disp}\": permission denied", sys::CANNOT_START_PROCESS))),
+            TargetCheck::SearchDenied => Err((126, format!("{}exec: \"{disp}\": stat {disp}: permission denied", sys::CANNOT_START_PROCESS))),
+            TargetCheck::Missing => Err((127, format!("{}exec: \"{disp}\": stat {disp}: no such file or directory", sys::CANNOT_START_PROCESS))),
+            TargetCheck::NotDir => Err((127, format!("{}exec: \"{disp}\": stat {disp}: not a directory", sys::CANNOT_START_PROCESS))),
+            TargetCheck::Other(e) => Err((127, format!("{}exec: \"{disp}\": {e}", sys::CANNOT_START_PROCESS))),
+        };
+    }
+
+    for dir in &p.path_dirs {
+        let mut full = Vec::with_capacity(dir.len() + 1 + name.len());
+        full.extend_from_slice(dir);
+        full.push(b'/');
+        full.extend_from_slice(name);
+        let Ok(c) = CString::new(full) else { continue };
+        if matches!(
+            inspect_target_in(base, cwd, c.as_bytes(), uid, gid, groups, dac_override, dac_search),
+            TargetCheck::Executable
+        ) {
+            return Ok(c);
+        }
+    }
+    Err((127, not_found_in_path(argv0)))
+}
+
+fn resolve_command(p: &Prepared, uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> Result<CString, (i32, String)> {
+    let cwd = Path::new(std::ffi::OsStr::from_bytes(p.cwd.to_bytes()));
+    resolve_command_in(Path::new("/"), cwd, p, uid, gid, groups)
+}
+
+fn resolve_command_in_cwd(p: &Prepared, uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> Result<CString, (i32, String)> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(std::ffi::OsStr::from_bytes(p.cwd.to_bytes())));
+    resolve_command_in(Path::new("/"), &cwd, p, uid, gid, groups)
+}
+
+fn find_step_executable(p: &Prepared, uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> Option<CString> {
     let name = p.argv.first()?.as_bytes();
-    // An empty name is no program: joined to a PATH directory it would name
-    // the directory itself and fail with a misleading "is a directory".
     if name.is_empty() {
         return None;
     }
     if name.contains(&b'/') {
         return Some(p.argv[0].clone());
     }
-    p.path_dirs.iter().find_map(|dir| {
-        let mut full = Vec::with_capacity(dir.len() + 1 + name.len());
-        full.extend_from_slice(dir);
-        full.push(b'/');
-        full.extend_from_slice(name);
-        let c = CString::new(full).ok()?;
-        is_executable_file(&c).then_some(c)
-    })
+    resolve_command_in_cwd(p, uid, gid, groups).ok()
 }
 
 #[cfg(test)]
@@ -5338,26 +5645,186 @@ mod tests {
         };
         let dir = missing.display().to_string();
         assert_eq!(
-            super::command_not_found(&prepared("nocommandbythatname", &dir)).as_deref(),
-            Some("unable to start container process: exec: \"nocommandbythatname\": executable file not found in $PATH")
+            super::resolve_command(&prepared("nocommandbythatname", &dir), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"nocommandbythatname\": executable file not found in $PATH".to_owned()))
         );
         // A searchable directory named `app` on $PATH is not an executable file.
         let a_only = dir_a.display().to_string();
         assert_eq!(
-            super::command_not_found(&prepared("app", &a_only)).as_deref(),
-            Some("unable to start container process: exec: \"app\": executable file not found in $PATH")
+            super::resolve_command(&prepared("app", &a_only), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"app\": executable file not found in $PATH".to_owned()))
         );
         // When a later $PATH entry has a real executable `app`, the earlier directory is skipped.
         let a_then_b = format!("{}:{}", dir_a.display(), dir_b.display());
-        assert_eq!(super::command_not_found(&prepared("app", &a_then_b)), None);
         assert_eq!(
-            super::find_executable(&prepared("app", &a_then_b)),
-            Some(std::ffi::CString::new(real_app.to_string_lossy().as_bytes()).unwrap())
+            super::resolve_command(&prepared("app", &a_then_b), 0, 0, &[0]),
+            Ok(std::ffi::CString::new(real_app.to_string_lossy().as_bytes()).unwrap())
         );
-        assert_eq!(super::command_not_found(&prepared("sh", &format!("{dir}:/bin:/usr/bin"))), None);
-        assert_eq!(super::command_not_found(&prepared("/no/such/file", &dir)), None);
-        assert_eq!(super::command_not_found(&prepared("nocommandbythatname", &format!("{dir}:bin"))), None);
+        assert!(super::resolve_command(&prepared("sh", &format!("{dir}:/bin:/usr/bin")), 0, 0, &[0]).is_ok());
+        assert_eq!(
+            super::resolve_command(&prepared("/no/such/file", &dir), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"/no/such/file\": stat /no/such/file: no such file or directory".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command(&prepared("nocommandbythatname", &format!("{dir}:bin")), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"nocommandbythatname\": executable file not found in $PATH".to_owned()))
+        );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn target_user_execute_permissions_and_path_commands_match_docker() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        use std::path::Path;
+
+        // 1. Pure POSIX + CAP_DAC_OVERRIDE permission matrix.
+        let reg = libc::S_IFREG;
+        let dir_bit = libc::S_IFDIR;
+        assert!(!super::can_execute_mode(dir_bit | 0o755, 0, 0, 0, 0, &[0], true), "directories are never executable files");
+        assert!(!super::can_execute_mode(reg | 0o644, 0, 0, 0, 0, &[0], true), "0644 is denied even for root with CAP_DAC_OVERRIDE");
+        assert!(super::can_execute_mode(reg | 0o700, 1000, 1000, 0, 0, &[0], true), "root with CAP_DAC_OVERRIDE executes 0700 owned by 1000");
+        assert!(!super::can_execute_mode(reg | 0o700, 1000, 1000, 0, 0, &[0], false), "root without CAP_DAC_OVERRIDE is denied 0700 owned by 1000");
+        assert!(!super::can_execute_mode(reg | 0o700, 0, 0, 65534, 65534, &[65534], false), "65534 is denied 0700 root:root");
+        assert!(super::can_execute_mode(reg | 0o700, 1000, 1000, 1000, 1000, &[1000], false), "owner executes 0700");
+        assert!(!super::can_execute_mode(reg | 0o070, 1000, 1000, 1000, 1000, &[1000], false), "owner bits take precedence over group bits");
+        assert!(super::can_execute_mode(reg | 0o750, 0, 2000, 65534, 65534, &[65534, 2000], false), "supplementary group grants 0750");
+        assert!(super::can_execute_mode(reg | 0o705, 0, 0, 65534, 65534, &[65534], false), "other bit grants 0705");
+
+        // 2. Container rootfs command resolution for bare names, absolute/relative paths, symlinks, and inaccessible parents.
+        let root = std::env::temp_dir().join(format!("kiri-exec-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["usr/local/bin", "usr/bin", "bin", "etc", "work", "opt/locked"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = std::fs::metadata(&root).unwrap().uid();
+        let non_owner = if owner == 65534 { 65533 } else { 65534 };
+
+        let secret = root.join("usr/local/bin/secretcmd");
+        std::fs::write(&secret, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let passwd = root.join("etc/passwd");
+        std::fs::write(&passwd, b"root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        std::fs::set_permissions(&passwd, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let busybox = root.join("bin/busybox");
+        std::fs::write(&busybox, b"\x7fELF").unwrap();
+        std::fs::set_permissions(&busybox, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("/bin/busybox", root.join("bin/sh")).unwrap();
+
+        let work_script = root.join("work/run.sh");
+        std::fs::write(&work_script, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&work_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hidden = root.join("opt/locked/tool");
+        std::fs::write(&hidden, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(root.join("opt/locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let make_p = |argv: &str, path: &str, cwd: &str, caps: u64| {
+            let mut buf = Vec::new();
+            let net = Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &[], dns_names: &[], opts: &[] };
+            let env = format!("PATH={path}");
+            encode_run(&mut buf, "c1", &[], &[argv], &[env.as_str()], cwd, "", "c1", 0, net, &[], &Limits::default(), caps, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
+            super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap()
+        };
+        let std_path = "/usr/local/bin:/usr/bin:/bin";
+
+        // `0700` binary in `/usr/local/bin/secretcmd` run as `non_owner` (`65534`):
+        // bare `$PATH` lookup skips non-executable entries and refuses start with 127
+        // (`executable file not found in $PATH`, matching Go `exec.LookPath` in runc),
+        // while slash path `/usr/local/bin/secretcmd` refuses start with 126 (`permission denied`).
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((127, "unable to start container process: exec: \"secretcmd\": executable file not found in $PATH".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/usr/local/bin/secretcmd", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((126, "unable to start container process: exec: \"/usr/local/bin/secretcmd\": permission denied".to_owned()))
+        );
+        // Owner and root (with CAP_DAC_OVERRIDE) can execute `0700`; if `/usr/bin/secretcmd` (`0755`) also exists, `non_owner` skips `/usr/local/bin/secretcmd` and runs `/usr/bin/secretcmd`.
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), owner, owner, &[owner]),
+            Ok(std::ffi::CString::new("/usr/local/bin/secretcmd").unwrap())
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), 0, 0, &[0]),
+            Ok(std::ffi::CString::new("/usr/local/bin/secretcmd").unwrap())
+        );
+        let fallback_secret = root.join("usr/bin/secretcmd");
+        std::fs::write(&fallback_secret, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fallback_secret, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Ok(std::ffi::CString::new("/usr/bin/secretcmd").unwrap())
+        );
+
+        // Slash paths: `/etc/passwd` (126), `/etc` (126), `/no/such/bin` (127), `./no/such/bin` (127), `./run.sh` in `/work` (Ok), confined `/bin/sh` symlink (Ok), locked parent dir (126).
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/etc/passwd", std_path, "/", 0), 0, 0, &[0]),
+            Err((126, "unable to start container process: exec: \"/etc/passwd\": permission denied".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/etc", std_path, "/", 0), 0, 0, &[0]),
+            Err((126, "unable to start container process: exec: \"/etc\": is a directory: permission denied".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/no/such/bin", std_path, "/", 0), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"/no/such/bin\": stat /no/such/bin: no such file or directory".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/work"), &make_p("./no/such/bin", std_path, "/work", 0), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"./no/such/bin\": stat ./no/such/bin: no such file or directory".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/work"), &make_p("./run.sh", std_path, "/work", 0), non_owner, non_owner, &[non_owner]),
+            Ok(std::ffi::CString::new("./run.sh").unwrap())
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("sh", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Ok(std::ffi::CString::new("/bin/sh").unwrap())
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/opt/locked/tool", "/opt/locked:/bin", "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((126, "unable to start container process: exec: \"/opt/locked/tool\": stat /opt/locked/tool: permission denied".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("tool", "/opt/locked:/bin", "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((127, "unable to start container process: exec: \"tool\": executable file not found in $PATH".to_owned()))
+        );
+
+        // 3. Forked `child_refuse` exit code (`126` vs `127`) and `close_from_except` preserving `status_fd`.
+        for want_code in [126, 127] {
+            let (status_r, status_w) = super::sys::pipe().unwrap();
+            let (extra_r, extra_w) = super::sys::pipe().unwrap();
+            let keep_fd = status_w.as_raw_fd();
+            let extra_fd = extra_w.as_raw_fd();
+            // SAFETY: single-syscall forked child.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                super::sys::close_from_except(3, Some(keep_fd));
+                let extra_closed = unsafe { libc::fcntl(extra_fd, libc::F_GETFD) } < 0;
+                if !extra_closed {
+                    unsafe { libc::_exit(99) };
+                }
+                super::sys::child_refuse(keep_fd, want_code, "exec: \"/x\": refused", 2);
+            }
+            drop((status_w, extra_r, extra_w));
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+            assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == want_code, "status={st:#x}");
+            assert_eq!(
+                super::exec_refused(status_r.as_raw_fd(), std::time::Duration::from_millis(200)).as_deref(),
+                Some("exec: \"/x\": refused")
+            );
+        }
+
+        std::fs::set_permissions(root.join("opt/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `network connect` to a user network (#449): the embedded DNS becomes

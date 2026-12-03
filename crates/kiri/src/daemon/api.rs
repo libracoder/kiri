@@ -4813,9 +4813,19 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     if let Some(size) = console_size(&body["ConsoleSize"]) {
         engine.exec_console(id, size);
     }
-    let stdin = engine.with_exec(id, |e| e.config.stdin).unwrap_or(false);
+    let (stdin, tty_cfg) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or((false, false));
     let (tty, rx) = match engine.exec_start(id) {
         Ok(v) => v,
+        Err(Error::BadRequest(m)) if !detach && m.starts_with("unable to start container process: ") => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let line = if tty_cfg { format!("{m}\r\n") } else { format!("{m}\n") };
+            let _ = tx.send((Stream::Stderr, line.into_bytes()));
+            drop(tx);
+            http::upgrade_if_asked(req, w)?;
+            pump(rx, tty_cfg, true, true, w)?;
+            let _ = w.shutdown(std::net::Shutdown::Write);
+            return Ok(Next::Close);
+        }
         Err(e) => {
             error(w, e)?;
             return Ok(Next::KeepAlive);
@@ -10356,5 +10366,47 @@ mod resources_disk_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exec_start_detached_returns_400_and_attached_streams_oci_refusal() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (status, msg) = status_of(Error::BadRequest(
+            "unable to start container process: exec: \"nope\": executable file not found in $PATH".into(),
+        ));
+        assert_eq!(status, 400);
+        assert!(msg.contains("executable file not found in $PATH"), "{msg}");
+
+        // Verify multiplexed vs TTY framing when an attached `exec_start` streams a pre-exec refusal.
+        for (tty, upgrade) in [(false, true), (true, false)] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let m = "unable to start container process: exec: \"/etc/passwd\": permission denied";
+            let (tx, rx) = std::sync::mpsc::channel();
+            let line = if tty { format!("{m}\r\n") } else { format!("{m}\n") };
+            tx.send((Stream::Stderr, line.into_bytes())).unwrap();
+            drop(tx);
+            let hdr = if upgrade {
+                "POST /v1.47/exec/e1/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 16\r\n\r\n{\"Detach\":false}"
+            } else {
+                "POST /v1.47/exec/e1/start HTTP/1.1\r\nHost: d\r\nContent-Length: 16\r\n\r\n{\"Detach\":false}"
+            };
+            client.write_all(hdr.as_bytes()).unwrap();
+            let mut br = std::io::BufReader::new(server.try_clone().unwrap());
+            let req = http::read_request(&mut br, |_, _| false).unwrap().unwrap();
+            http::upgrade_if_asked(&req, &mut server).unwrap();
+            pump(rx, tty, true, true, &mut server).unwrap();
+            drop((server, br));
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            if upgrade {
+                assert!(text.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{text}");
+            } else {
+                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            }
+            assert!(text.contains("exec: \"/etc/passwd\": permission denied"), "{text}");
+        }
     }
 }

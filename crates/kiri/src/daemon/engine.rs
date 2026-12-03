@@ -5057,6 +5057,9 @@ impl Engine {
         if let Err(e) = started {
             let e = self.map_guest_rofs_io(e, false);
             crate::diag::warn!("container did not start", id = &id[..12], image = spec.image, error = e);
+            let msg = kiri_proto::fmt_err_chain(&e);
+            let oci_refused = msg.starts_with("unable to start container process: ");
+            let user_refused = msg.starts_with("unable to find user ") || msg.starts_with("unable to find group ");
             match gate.0.cancelled_by() {
                 // Docker refuses a start that a removal got to first before
                 // the start touches the container: its exit code stays 0,
@@ -5065,9 +5068,28 @@ impl Engine {
                 // A stuck start that a stop or kill ended: its first process
                 // was killed, as the stop or kill would have killed it.
                 Some(Cancel::Stopped) => self.fail_start_code(&id, &spec, 128 + libc::SIGKILL),
-                None => self.fail_start(&id, &spec, &e),
+                None => {
+                    self.fail_start(&id, &spec, &e);
+                    if (oci_refused || user_refused) && exits == 0 && !spec.auto_remove {
+                        let mut st = self.lock();
+                        if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Exited && c.exits == 1) {
+                            c.status = Status::Created;
+                            c.exits = 0;
+                            c.started = None;
+                            c.finished = None;
+                        }
+                        drop(st);
+                        self.save();
+                    }
+                }
             }
-            return Err(cancelled_start_error(gate.0.cancelled_by(), &id).unwrap_or(Error::Io(e)));
+            if let Some(cancelled_err) = cancelled_start_error(gate.0.cancelled_by(), &id) {
+                return Err(cancelled_err);
+            }
+            if oci_refused {
+                return Err(Error::BadRequest(msg));
+            }
+            return Err(Error::Io(e));
         }
         if attach_extra_nets {
             for (i, extra) in spec.extra_networks.iter().enumerate() {
@@ -7314,6 +7336,10 @@ impl Engine {
     /// `docker exec` step two: start it. Output arrives on the receiver
     /// until the process exits.
     pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
+        self.exec_start_timeout(exec_id, Duration::from_secs(2))
+    }
+
+    fn exec_start_timeout(&self, exec_id: &str, pause_wait: Duration) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
         let (tx, rx) = mpsc::channel();
         let exec_security;
         let (container_id, config, env) = {
@@ -7391,6 +7417,7 @@ impl Engine {
         // for `unpause` (or stop) rather than cloning into a frozen cgroup (#948)
         // or failing the TCP upgrade with 409 (#311).
         {
+            let deadline = std::time::Instant::now() + pause_wait;
             let mut st = self.lock();
             loop {
                 match st.containers.get(&container_id) {
@@ -7407,7 +7434,19 @@ impl Engine {
                         return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
                     }
                     Some(c) if c.paused && !is_builder(c) => {
-                        st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            if let Some(x) = st.execs.get_mut(exec_id) {
+                                x.running = false;
+                                x.attached.clear();
+                            }
+                            let short = &container_id[..container_id.len().min(12)];
+                            let err = Error::Conflict(format!("Container {short} is paused, unpause the container before exec"));
+                            drop(st);
+                            self.changed.notify_all();
+                            return Err(err);
+                        }
+                        st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     _ => break,
                 }
@@ -7422,10 +7461,11 @@ impl Engine {
             }
         }
         if let Err(e) = started {
+            let code = start_exit_code(&format!("{e:?}"));
             let mut st = self.lock();
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
-                x.exit_code = Some(126);
+                x.exit_code = Some(code);
                 x.attached.clear();
             }
             drop(st);
@@ -7760,7 +7800,10 @@ fn unknown_exec_user(user: &str, read: impl Fn(&str) -> Option<String>) -> Optio
 /// it in Docker's words alone.
 fn exec_start_error(e: io::Error) -> Error {
     let why = e.to_string();
-    if why.starts_with("unable to find user ") || why.starts_with("unable to find group ") {
+    if why.starts_with("unable to find user ")
+        || why.starts_with("unable to find group ")
+        || why.starts_with("unable to start container process: ")
+    {
         Error::BadRequest(why)
     } else {
         Error::Io(e)
@@ -9809,6 +9852,7 @@ mod start_exit_tests {
         let err = |m: &str| super::exec_start_error(std::io::Error::other(m.to_owned()));
         assert!(matches!(err("unable to find user nosuchuser: no matching entries in passwd file"), super::Error::BadRequest(m) if m == "unable to find user nosuchuser: no matching entries in passwd file"));
         assert!(matches!(err("unable to find group g: no matching entries in group file"), super::Error::BadRequest(_)));
+        assert!(matches!(err("unable to start container process: exec: \"nope\": executable file not found in $PATH"), super::Error::BadRequest(_)));
         assert!(matches!(err("exec in c1: container c1 is not running"), super::Error::Io(_)));
     }
 
@@ -12749,6 +12793,64 @@ mod exit_forwards_tests {
             other => panic!("expected stopped VM error after unpause, got {other:?}"),
         }
         worker.join().unwrap();
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Regression test for #1131 / #1122 follow-ups: if a container paused
+    /// during `wait_for_start` stays paused past `pause_wait`, `exec_start`
+    /// times out with HTTP 409 `Error::Conflict` and resets `x.running = false`
+    /// instead of leaking a blocked `kiri-api` thread forever.
+    #[test]
+    fn exec_pause_wait_times_out_cleanly_when_container_stays_paused() {
+        let (engine, id, dir) = engine_running("exec-pause-timeout");
+        let guard = engine.lock().containers.get(&id).unwrap().start_gate.clone().shut();
+        let exec_id = engine
+            .exec_create(
+                &id,
+                ExecConfig {
+                    console_size: None,
+                    argv: vec!["true".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                    user: String::new(),
+                    tty: false,
+                    stdin: false,
+                    privileged: false,
+                    internal: false,
+                },
+            )
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let eng_bg = engine.clone();
+        let exec_bg = exec_id.clone();
+        let worker = std::thread::spawn(move || {
+            let res = eng_bg.exec_start_timeout(&exec_bg, Duration::from_millis(50)).map(|_| ());
+            let _ = tx.send(res);
+        });
+
+        let wait_running = std::time::Instant::now();
+        while !engine.with_exec(&exec_id, |e| e.running).unwrap_or(false) {
+            assert!(wait_running.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Freeze container and open `start_gate`, leaving `c.paused = true` permanently.
+        engine.lock().containers.get_mut(&id).unwrap().paused = true;
+        drop(guard);
+
+        match rx.recv_timeout(Duration::from_secs(2)).expect("exec_start must time out instead of blocking forever") {
+            Err(Error::Conflict(msg)) => assert!(msg.contains("is paused, unpause the container before exec"), "{msg}"),
+            other => panic!("expected Conflict after pause timeout, got {other:?}"),
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            engine.with_exec(&exec_id, |e| (e.running, e.exit_code)).unwrap(),
+            (false, None),
+            "timed-out paused exec must reset running=false without burning exit_code"
+        );
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
