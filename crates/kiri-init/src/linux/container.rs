@@ -1891,7 +1891,8 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
     }
     let mut hosts = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
     if spec.flags & run_flags::STEP != 0 {
-        // BuildKit's: the sandbox's name on the loopback line, nothing else.
+        // BuildKit's: the sandbox's name on the loopback line rather than on
+        // its transient container IP.
         hosts = format!("127.0.0.1\tlocalhost {}\n::1\tlocalhost ip6-localhost ip6-loopback\n", spec.hostname);
     } else {
         // On an IPv6-only network the IPv4 address is Kiri's own name for it.
@@ -1911,24 +1912,24 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
                 }
             }
         }
-        // On a plain Linux host there is no loopback redirect; host.docker.internal
-        // points at the bridge gateway (or 127.0.0.1 for `--network host`).
-        // On Windows (WSL 2) when `kiri hostrelay` is active (`192.168.65.254` on
-        // `lo`), host.docker.internal / host.kiri.internal / host-gateway point at
-        // `192.168.65.254` for all networks (default bridge, user networks, and
-        // `--network host`), matching Docker Desktop.
-        let host_addr = net::ip_str(net::HOST_ADDR);
-        let host_net = spec.flags & run_flags::NET_HOST != 0;
-        let mapped = host_etc_target(super::transport::is_host_process(), net::wsl_host_relay_active(), host_net, spec.net.gateway);
-        for line in spec.net.extra_hosts.iter() {
-            check_etc_line("extra_hosts", line)?;
-            if let Some(target) = mapped.as_deref() {
-                hosts.push_str(&line.replace(&host_addr, target));
-            } else {
-                hosts.push_str(line);
-            }
-            hosts.push('\n');
+    }
+    // On a plain Linux host there is no loopback redirect; host.docker.internal
+    // points at the bridge gateway (or 127.0.0.1 for `--network host`).
+    // On Windows (WSL 2) when `kiri hostrelay` is active (`192.168.65.254` on
+    // `lo`), host.docker.internal / host.kiri.internal / host-gateway point at
+    // `192.168.65.254` for all networks (default bridge, user networks, and
+    // `--network host`), matching Docker Desktop.
+    let host_addr = net::ip_str(net::HOST_ADDR);
+    let host_net = spec.flags & run_flags::NET_HOST != 0;
+    let mapped = host_etc_target(super::transport::is_host_process(), net::wsl_host_relay_active(), host_net, spec.net.gateway);
+    for line in spec.net.extra_hosts.iter() {
+        check_etc_line("extra_hosts", line)?;
+        if let Some(target) = mapped.as_deref() {
+            hosts.push_str(&line.replace(&host_addr, target));
+        } else {
+            hosts.push_str(line);
         }
+        hosts.push('\n');
     }
     let resolv = resolv_conf_checked(spec, upstream, embedded)?;
     let files = [("hosts", hosts), ("resolv.conf", resolv), ("hostname", format!("{}\n", spec.hostname))];
@@ -2640,6 +2641,64 @@ mod mount_and_etc_security_tests {
         assert_eq!(run_etc("web", &[], &["nameserver=8.8.8.8\noptions debug"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(run_etc("web", &[], &["search=corp.local\nnameserver 1.2.3.4"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(run_etc("web", &[], &["option=ndots:2\rnameserver 1.2.3.4"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_write_etc_files_includes_mapped_extra_hosts() {
+        let dir = std::env::temp_dir().join(format!("kiri-etc-step-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let extra = [
+            "198.19.248.254\thost.docker.internal host.kiri.internal",
+            "198.19.248.254\tgateway.docker.internal",
+        ];
+        let mut buf = Vec::new();
+        let net = Net {
+            bridge: "kiri0",
+            ip: [172, 17, 0, 2],
+            prefix: 16,
+            gateway: [172, 17, 0, 1],
+            extra_hosts: &extra,
+            dns_names: &[],
+            opts: &[],
+        };
+        encode_run(
+            &mut buf,
+            "kiri-step-test01",
+            &[],
+            &["sh"],
+            &[],
+            "/",
+            "",
+            "buildkitsandbox",
+            run_flags::STEP,
+            net,
+            &[],
+            &Limits::default(),
+            0,
+            &[] as &[&str],
+            &[],
+        );
+        let Ok(Msg::Run(spec)) = decode(&buf) else { panic!("decode Run") };
+        let mounted = write_etc_files(&spec, &dir, &[[8, 8, 8, 8]], None).unwrap();
+        let targets: Vec<String> = mounted.iter().map(|(_, dst)| dst.to_string_lossy().into_owned()).collect();
+        assert_eq!(targets, vec!["etc/hosts", "etc/resolv.conf"], "STEP never bind-mounts /etc/hostname");
+
+        let hosts = fs::read_to_string(dir.join("hosts")).unwrap();
+        assert!(hosts.starts_with("127.0.0.1\tlocalhost buildkitsandbox\n"), "{hosts}");
+        assert!(!hosts.contains("172.17.0.2\tbuildkitsandbox"), "{hosts}");
+        assert!(hosts.contains("\thost.docker.internal host.kiri.internal\n"), "{hosts}");
+        assert!(hosts.contains("\tgateway.docker.internal\n"), "{hosts}");
+
+        // Host target mapping across macOS VM, Linux bridge, Linux --network host, and WSL 2 hostrelay.
+        assert_eq!(host_etc_target(false, false, false, [172, 17, 0, 1]), None);
+        assert_eq!(host_etc_target(true, false, false, [172, 17, 0, 1]).as_deref(), Some("172.17.0.1"));
+        assert_eq!(host_etc_target(true, false, true, [0; 4]).as_deref(), Some("127.0.0.1"));
+        assert_eq!(host_etc_target(true, true, false, [172, 17, 0, 1]).as_deref(), Some("192.168.65.254"));
+        assert_eq!(host_etc_target(true, true, true, [0; 4]).as_deref(), Some("192.168.65.254"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -5775,14 +5775,16 @@ impl Engine {
             }
         };
         let opts: Vec<String> = lease.iter().map(|(n, _)| format!("{}={n}", kiri_proto::net_opts::NETWORK)).collect();
-        let net = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &[], dns_names: &[], opts: &opts };
+        let hosts = super::buildports::step_extra_hosts(crate::hostrelay::wsl_host_active());
+        let net = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &[], opts: &opts };
+        let env = super::buildports::step_env_with_proxy(step.env, super::proxy::container_env());
         let layers: Vec<String> = step.layers.iter().map(|(d, _)| d.clone()).collect();
         let (tx, rx) = mpsc::channel();
         self.lock().steps.insert(step.id.to_owned(), tx);
         // A step fills no volume, so its start is never held back
         // (`Engine::cancel_start` is for containers): nothing sets this.
         let no_cancel = std::sync::atomic::AtomicBool::new(false);
-        let started = vm.run(step.id, &layers, step.argv, step.env, step.cwd, step.user, step.hostname, flags, net, step.mounts, &kiri_proto::Limits::default(), 0, step.opts, &[], &no_cancel);
+        let started = vm.run(step.id, &layers, step.argv, &env, step.cwd, step.user, step.hostname, flags, net, step.mounts, &kiri_proto::Limits::default(), 0, step.opts, &[], &no_cancel);
         let result = match started {
             Err(e) => {
                 self.lock().steps.remove(step.id);
