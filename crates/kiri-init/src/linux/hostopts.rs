@@ -94,6 +94,12 @@ pub struct HostOpts {
     /// The AppArmor profile the process runs under (see `apparmor`); none
     /// leaves it as the agent is.
     pub apparmor: Option<String>,
+    /// SELinux process execution label (`system_u:system_r:container_t:s0:cX,cY`).
+    pub selinux: Option<String>,
+    /// SELinux private mount label (`system_u:object_r:container_file_t:s0:cX,cY`).
+    pub selinux_mount: Option<String>,
+    /// SELinux shared file label (`system_u:object_r:container_file_t:s0`).
+    pub selinux_shared: Option<String>,
 }
 
 fn bad(line: &str) -> io::Error {
@@ -173,6 +179,9 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             }
             ["devsync", "loop"] => o.devsync_loop = true,
             ["apparmor", p] if valid_profile(p) => o.apparmor = Some((*p).to_owned()),
+            ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
+            ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
+            ["selinux-shared", c] if super::selinux::valid_context(c) => o.selinux_shared = Some((*c).to_owned()),
             _ => return Err(bad(line)),
         }
     }
@@ -543,12 +552,24 @@ mod tests {
         assert_eq!(o.readonly, Some(vec![c"/proc/sys".to_owned(), c"/data".to_owned()]));
         assert!(o.cgroupns_host);
         assert_eq!(o.timer_slack_ns, None);
-        let buf = list(&["timerslack\t10000000", "devsync\tloop", "apparmor\tkiri-default", "ipc\tshareable", "uts\thost"]);
+        let buf = list(&[
+            "timerslack\t10000000",
+            "devsync\tloop",
+            "apparmor\tkiri-default",
+            "selinux\tsystem_u:system_r:container_t:s0:c1,c2",
+            "selinux-mount\tsystem_u:object_r:container_file_t:s0:c1,c2",
+            "selinux-shared\tsystem_u:object_r:container_file_t:s0",
+            "ipc\tshareable",
+            "uts\thost",
+        ]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         let o = parse(l).unwrap();
         assert_eq!(o.timer_slack_ns, Some(10_000_000));
         assert!(o.devsync_loop);
         assert_eq!(o.apparmor.as_deref(), Some("kiri-default"));
+        assert_eq!(o.selinux.as_deref(), Some("system_u:system_r:container_t:s0:c1,c2"));
+        assert_eq!(o.selinux_mount.as_deref(), Some("system_u:object_r:container_file_t:s0:c1,c2"));
+        assert_eq!(o.selinux_shared.as_deref(), Some("system_u:object_r:container_file_t:s0"));
         assert_eq!(o.ipc, IpcMode::Shareable);
         assert!(o.uts_host);
         let buf = list(&["ipc\tcontainer\t0123456789ab"]);
@@ -566,6 +587,12 @@ mod tests {
             "apparmor\t",
             "apparmor\ttwo words",
             "apparmor\ta\tb",
+            "selinux",
+            "selinux\t",
+            "selinux\tcontainer_t",
+            "selinux\tsystem_u:system_r:container_t:s0\",ro",
+            "selinux-mount\tsystem_u:object_r:container_file_t:s0,uid=0",
+            "selinux-shared\tsystem_u:object_r:container_file_t:s0\textra",
             "sysctl\tnet\tkernel/core_pattern\t|x",
             "sysctl\tipc\tkernel/../x\t1",
             "sysctl\tuts\tkernel/hostname\tx",

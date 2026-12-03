@@ -725,6 +725,12 @@ pub struct Spec {
     /// own WSL distro on `Caller::Host`), when created in WSL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl_distro: Option<String>,
+    /// SELinux process and mount labels (`ProcessLabel`, `MountLabel` in inspect)
+    /// assigned when the container was created on an SELinux host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mount_label: String,
 }
 
 /// Normalizes an ExposedPorts key (`"53"`, `"53/UDP"`, `"132/sctp"`) to
@@ -919,8 +925,8 @@ impl Spec {
     }
 
     /// The guest's `opts` lines for its start: [`Self::guest_opts`], and the
-    /// AppArmor profile on a Linux host that confines containers (an error
-    /// when the profile it needs is not loaded).
+    /// AppArmor profile or SELinux labels on a Linux host that confines
+    /// containers (an error when the AppArmor profile it needs is not loaded).
     pub fn start_opts(&self, net_host: bool) -> Result<Vec<String>, Error> {
         let mut lines = self.guest_opts(net_host)?;
         let host = super::apparmor::host();
@@ -930,13 +936,28 @@ impl Spec {
                 lines.push(super::apparmor::guest_line(&p));
             }
         }
+        if !self.process_label.is_empty() {
+            lines.push(super::selinux::guest_process_line(&self.process_label));
+        }
+        if !self.mount_label.is_empty() {
+            lines.push(super::selinux::guest_mount_line(&self.mount_label));
+        }
+        let needs_shared = !self.mount_label.is_empty()
+            || self.mounts.iter().any(|m| m.split('\t').nth(2).is_some_and(|w| w.split(',').any(|f| f == "relabel=z")));
+        if needs_shared
+            && let Some(shared) = super::selinux::shared_file_label()
+                .map(str::to_owned)
+                .or_else(|| super::selinux::shared_from_mount(&self.mount_label))
+        {
+            lines.push(super::selinux::guest_shared_line(&shared));
+        }
         Ok(lines)
     }
 
     /// The guest's `opts` lines for an exec: the container's ulimits and
-    /// groups, and its AppArmor profile. Never unconfined by mistake: a
-    /// profile that cannot be worked out is asked for as the default, which
-    /// the guest then refuses if it is not loaded.
+    /// groups, and its AppArmor profile and SELinux process label. Never
+    /// unconfined by mistake: an AppArmor profile that cannot be worked out is
+    /// asked for as the default, which the guest then refuses if not loaded.
     pub fn exec_opts(&self) -> Vec<String> {
         let mut lines = self.guest_opts(false).unwrap_or_default();
         let host = super::apparmor::host();
@@ -946,6 +967,9 @@ impl Spec {
                 Ok(Some(p)) => lines.push(super::apparmor::guest_line(&p)),
                 Err(_) => lines.push(super::apparmor::guest_line(super::apparmor::DEFAULT_PROFILE)),
             }
+        }
+        if !self.process_label.is_empty() {
+            lines.push(super::selinux::guest_process_line(&self.process_label));
         }
         lines
     }
@@ -3589,6 +3613,7 @@ impl Engine {
                     }
                     st.health.insert(c.id.clone(), HealthRun { health, epoch: 0, monitoring: false });
                 }
+                super::selinux::reserve_container_labels(&c.spec.process_label, &c.spec.mount_label);
                 if comes_back(&c) {
                     // Pending until it starts, also while held: a stop in the meantime cancels it.
                     c.restart_pending = true;
@@ -3881,6 +3906,7 @@ impl Engine {
                     let mut removed_layers = Vec::new();
                     if remove {
                         if let Some(c) = st.containers.remove(id) {
+                            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
                             anon = c.spec.anon_volumes;
                             removed_log = Some(c.log);
                             removed_layers = c.layers;
@@ -4509,7 +4535,7 @@ impl Engine {
 
     /// Records a container and makes sure its layers are in the guest, so
     /// `start` has nothing left to do but run it.
-    pub fn create(&self, name: Option<String>, spec: Spec, image: &Image) -> Result<String, Error> {
+    pub fn create(&self, name: Option<String>, mut spec: Spec, image: &Image) -> Result<String, Error> {
         let _pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
         let _blob_pins = self.store.hold_image(image);
         if !image.layers.is_empty() {
@@ -4540,6 +4566,29 @@ impl Engine {
                 }
             },
         };
+        if spec.process_label.is_empty() && spec.mount_label.is_empty() {
+            let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
+            let unconfined_by_mode = spec.privileged || ipc_mode == "host" || spec.pid_mode == "host";
+            let label_opts = super::selinux::parse_label_opts(&spec.security_opt).map_err(Error::BadRequest)?;
+            if let Some(donor_id) = ipc_mode.strip_prefix("container:")
+                && !label_opts.disabled
+                && !label_opts.has_process_override()
+                && label_opts.filetype.is_none()
+                && !unconfined_by_mode
+                && let Some(donor) = st.containers.get(donor_id)
+                && (!donor.spec.process_label.is_empty() || !donor.spec.mount_label.is_empty())
+            {
+                spec.process_label = donor.spec.process_label.clone();
+                spec.mount_label = donor.spec.mount_label.clone();
+                super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+            } else {
+                let (proc_lbl, mnt_lbl) = super::selinux::labels_for(&spec.security_opt, unconfined_by_mode).map_err(Error::BadRequest)?;
+                spec.process_label = proc_lbl.unwrap_or_default();
+                spec.mount_label = mnt_lbl.unwrap_or_default();
+            }
+        } else {
+            super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+        }
         st.containers.insert(
             id.clone(),
             Container {
@@ -5502,6 +5551,7 @@ impl Engine {
         drop(st);
         self.changed.notify_all();
         if let Some(c) = removed {
+            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
             if let Some(vm) = self.awake() {
                 let _ = vm.remove(id);
             }
@@ -7101,6 +7151,7 @@ impl Engine {
         // removed itself and noted its code (137 when this kill ended it);
         // noting it again, with no record to read, told its waiters 0.
         if let Some(c) = &removed {
+            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
             note_removed(&mut st, &id, c.exit_code);
         }
         st.execs.retain(|_, e| e.container_id != id);
@@ -12491,6 +12542,8 @@ mod volume_remove_tests {
             volumes_from: vec!["seed-data:ro".into()],
             pid_mode: "host".into(),
             wsl_distro: Some("Ubuntu".into()),
+            process_label: "system_u:system_r:container_t:s0:c1,c2".into(),
+            mount_label: "system_u:object_r:container_file_t:s0:c1,c2".into(),
         };
 
         let log_dir = dir.join("containers").join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");

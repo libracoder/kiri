@@ -46,6 +46,7 @@ mod pulls;
 pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;
+mod selinux;
 mod storage;
 pub mod time;
 mod top;
@@ -350,6 +351,8 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // the very first sync.
     #[cfg(target_os = "linux")]
     apparmor::init(&state_dir()?);
+    #[cfg(target_os = "linux")]
+    selinux::init();
     mirror::init_listener();
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))

@@ -586,7 +586,11 @@ fn info(engine: &Engine) -> Value {
         "CgroupVersion": "2",
         "DefaultRuntime": "kiri",
         "Runtimes": {"kiri": {"path": "kiri-init"}},
-        "SecurityOptions": super::apparmor::info_option().into_iter().chain(["name=seccomp,profile=builtin", "name=cgroupns"]).collect::<Vec<_>>(),
+        "SecurityOptions": super::apparmor::info_option()
+            .into_iter()
+            .chain(super::selinux::info_option())
+            .chain(["name=seccomp,profile=builtin", "name=cgroupns"])
+            .collect::<Vec<_>>(),
         // Compose needs it to attach in `up` and `logs -f` (#346).
         "SystemTime": time::rfc3339(std::time::SystemTime::now()),
         // Not in Docker's /info (the ping's Builder-Version header is), but
@@ -2269,6 +2273,14 @@ fn revalidate_mounts_for(
             return Err(Error::BadRequest(format!("invalid mount target {dst:?}")));
         }
         let is_tmpfs_line = words.split(',').any(|w| w == "tmpfs");
+        let mut has_relabel = false;
+        for w in words.split(',').filter(|w| !w.is_empty()) {
+            if matches!(w, "relabel=z" | "relabel=Z") {
+                has_relabel = true;
+            } else if w.starts_with("relabel=") {
+                return Err(Error::BadRequest(format!("invalid mount line {line:?}: bad relabel option")));
+            }
+        }
 
         if paired {
             let m = &info[idx];
@@ -2291,6 +2303,12 @@ fn revalidate_mounts_for(
                         return Err(Error::BadRequest(format!(
                             "invalid mount source {src}: {mac_root} exists only inside the VM; name the Mac's own path, such as /Users/…"
                         )));
+                    }
+                    if has_relabel {
+                        super::selinux::check_relabel_source(src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
+                        if !mac && old_src.starts_with('/') {
+                            super::selinux::check_relabel_source(old_src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
+                        }
                     }
                     if !mac {
                         if is_ssh_agent_sock(old_src) || is_ssh_agent_sock(src) {
@@ -2736,7 +2754,8 @@ fn parse_volumes_from(spec: &str) -> Result<(&str, bool), Error> {
     let (name, mode) = spec.split_once(':').unwrap_or((spec, ""));
     let parts: Vec<&str> = mode.split(',').filter(|m| !m.is_empty()).collect();
     let rw_modes = parts.iter().filter(|m| matches!(**m, "ro" | "rw")).count();
-    if name.is_empty() || rw_modes > 1 || parts.iter().any(|m| !matches!(*m, "ro" | "rw" | "z" | "Z" | "nocopy")) || (!mode.is_empty() && parts.is_empty()) {
+    let both_z = parts.contains(&"z") && parts.contains(&"Z");
+    if name.is_empty() || rw_modes > 1 || both_z || parts.iter().any(|m| !matches!(*m, "ro" | "rw" | "z" | "Z" | "nocopy")) || (!mode.is_empty() && parts.is_empty()) {
         return Err(Error::BadRequest(format!("invalid mode: {mode}")));
     }
     Ok((name, parts.contains(&"ro")))
@@ -2745,7 +2764,9 @@ fn parse_volumes_from(spec: &str) -> Result<(&str, bool), Error> {
 /// The mounts `--volumes-from` takes from a container: its guest lines and
 /// inspect entries (one per line), without tmpfs mounts, which Docker does
 /// not share either. With `ro` each becomes read-only; otherwise each keeps
-/// its own mode, so `:rw` does not make a read-only mount writable.
+/// its own mode, so `:rw` does not make a read-only mount writable. Private
+/// `:Z` relabelling (`relabel=Z`) is stripped so borrowing a mount does not
+/// overwrite the donor container's private MCS label.
 fn volumes_from_mounts(guest: &[String], info: &[Value], ro: bool) -> Vec<(String, Value)> {
     guest
         .iter()
@@ -2753,7 +2774,8 @@ fn volumes_from_mounts(guest: &[String], info: &[Value], ro: bool) -> Vec<(Strin
         .filter(|(_, i)| i["Type"] != "tmpfs")
         .map(|(line, i)| {
             let mut i = i.clone();
-            if !ro {
+            let has_private_relabel = line.split('\t').nth(2).is_some_and(|w| w.split(',').any(|f| f == "relabel=Z"));
+            if !ro && !has_private_relabel {
                 return (line.clone(), i);
             }
             // `source\ttarget\tflags[\t…]`: "ro" joins the flags.
@@ -2761,10 +2783,14 @@ fn volumes_from_mounts(guest: &[String], info: &[Value], ro: bool) -> Vec<(Strin
             if fields.len() < 3 {
                 fields.resize(3, String::new());
             }
-            if !fields[2].split(',').any(|f| f == "ro") {
-                fields[2] = if fields[2].is_empty() { "ro".to_owned() } else { format!("{},ro", fields[2]) };
+            let mut flags: Vec<&str> = fields[2].split(',').filter(|f| !f.is_empty() && *f != "relabel=Z").collect();
+            if ro && !flags.contains(&"ro") {
+                flags.push("ro");
             }
-            i["RW"] = json!(false);
+            fields[2] = flags.join(",");
+            if ro {
+                i["RW"] = json!(false);
+            }
             (fields.join("\t"), i)
         })
         .collect()
@@ -2896,7 +2922,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     };
     // One entry: kind is "bind" | "volume" | "tmpfs"; for binds `create_missing`
     // says whether a missing source directory is made (-v) or an error (--mount).
-    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, subpath: &str, create_missing: bool, out: &mut Mounts| -> Result<(), Error> {
+    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, mode: &str, subpath: &str, create_missing: bool, out: &mut Mounts| -> Result<(), Error> {
         check_target(dst)?;
         // A source and a target are joined with tabs for the guest; so are
         // tmpfs options. Reject a separator or NUL inside any of them.
@@ -2916,6 +2942,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
             }
             f.join(",")
         };
+        let relabel = extra.split(',').find(|x| matches!(*x, "relabel=z" | "relabel=Z")).unwrap_or("");
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Kiri's socket on a Linux host.
         let engine_sock = if kind == "bind" { super::binds::engine_socket_for_distro(src, wsl_distro) } else { None };
@@ -2927,7 +2954,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         match kind {
             "bind" if engine_sock.is_some() => {
                 out.guest.push(format!("{}\t{dst}\t{}", engine_sock.as_deref().unwrap_or_default(), flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
             }
             "bind" if ssh_sock.is_some() => {
                 if let Some(SshAgentBind::MacHost(Some(ref host_path))) = ssh_sock
@@ -2936,25 +2963,36 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                     super::ports::set_preferred_ssh_auth_sock(host_path);
                 }
                 out.guest.push(format!("{}\t{dst}\t{}", ssh_agent_source(), flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
             }
             "bind" => {
                 if !src.starts_with('/') {
                     return Err(Error::BadRequest(format!("invalid mount source {src}: must be an absolute path")));
+                }
+                if !relabel.is_empty() {
+                    super::selinux::check_relabel_source(src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
                 }
                 // Where the source is on this machine: itself, or on a Mac
                 // the path it leads to (a file Kiri keeps for /etc/passwd).
                 let here = if cfg!(target_os = "macos") { mac_source(src)? } else { Some(src.to_owned()) };
                 let Some(here) = here else {
                     // The guest makes a missing source itself, as Docker does on Linux.
-                    out.guest.push(format!("{src}\t{dst}\t{}", flag(if create_missing { "create" } else { "" })));
-                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                    let base_flags = if create_missing {
+                        if relabel.is_empty() { "create".to_owned() } else { format!("create,{relabel}") }
+                    } else {
+                        relabel.to_owned()
+                    };
+                    out.guest.push(format!("{src}\t{dst}\t{}", flag(&base_flags)));
+                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
                     return Ok(());
                 };
+                if !relabel.is_empty() && here != src {
+                    super::selinux::check_relabel_source(&here, std::path::Path::new("/")).map_err(Error::BadRequest)?;
+                }
                 prepare_bind_source(src, &here, create_missing)?;
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(relabel)));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
@@ -2988,7 +3026,12 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 let path = super::volumes::guest_path(&name);
                 // When mounting a subpath, never auto-copy the container target's
                 // image contents into the volume root.
-                let copy = if extra.contains("nocopy") || !subpath.is_empty() { "create" } else { "create,copyup" };
+                let has_nocopy = extra.split(',').any(|x| x == "nocopy");
+                let mut copy = if has_nocopy || !subpath.is_empty() { "create".to_owned() } else { "create,copyup".to_owned() };
+                if !relabel.is_empty() {
+                    copy.push(',');
+                    copy.push_str(relabel);
+                }
                 // A volume with driver options (`type=nfs`, `o=bind` …) is
                 // mounted at its path by the guest at start, then bound in.
                 let vol = super::volumes::guest_mount_fields(
@@ -2997,7 +3040,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                     resolve_server,
                 );
                 let sub_field = if subpath.is_empty() { String::new() } else { format!("\tsubpath={subpath}") };
-                out.guest.push(format!("{path}\t{dst}\t{}{vol}{sub_field}", flag(copy)));
+                out.guest.push(format!("{path}\t{dst}\t{}{vol}{sub_field}", flag(&copy)));
                 let mut info = json!({"Type": "volume", "Name": name, "Source": path, "Destination": dst, "Driver": "local", "Mode": "z", "RW": !ro, "Propagation": ""});
                 if !subpath.is_empty() {
                     info["Subpath"] = json!(subpath);
@@ -3022,10 +3065,24 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     for b in strings(&host["Binds"]).unwrap_or_default() {
         let (src, dst, opts) = super::binds::split_for(&b, wsl, wsl_distro, windows_compose)?;
         let (src, dst, opts) = (src.as_str(), dst.as_str(), opts.as_str());
+        let has_z = opts.split(',').any(|o| o == "z");
+        let has_big_z = opts.split(',').any(|o| o == "Z");
+        if has_z && has_big_z {
+            return Err(Error::BadRequest(format!("invalid mode: {opts}")));
+        }
         let ro = opts.split(',').any(|o| o == "ro");
         let kind = if src.starts_with('/') { "bind" } else { "volume" };
-        let extra = if opts.split(',').any(|o| o == "nocopy") { "nocopy" } else { "" };
-        add(kind, src, dst, ro, extra, "", true, &mut out)?;
+        let mut extra_parts = Vec::new();
+        if opts.split(',').any(|o| o == "nocopy") {
+            extra_parts.push("nocopy");
+        }
+        if has_z {
+            extra_parts.push("relabel=z");
+        } else if has_big_z {
+            extra_parts.push("relabel=Z");
+        }
+        let extra = extra_parts.join(",");
+        add(kind, src, dst, ro, &extra, opts, "", true, &mut out)?;
     }
     for m in mounts {
         let kind = m["Type"].as_str().unwrap_or("bind");
@@ -3076,13 +3133,13 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
             validate_volume_options(&options, wsl, wsl_distro, windows_compose)?;
             engine.volume_ensure_with_distro(src, m["VolumeOptions"]["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
         }
-        add(kind, src, dst, ro, &extra, subpath, false, &mut out)?;
+        add(kind, src, dst, ro, &extra, "", subpath, false, &mut out)?;
     }
     if let Some(map) = host["Tmpfs"].as_object() {
         for (dst, opts) in map {
             // `--tmpfs /x:noexec,size=64m`: flags and options alike.
             let opts = opts.as_str().unwrap_or("").split(',').filter(|o| !o.is_empty() && *o != "tmpfs").collect::<Vec<_>>().join(",");
-            add("tmpfs", "", dst, false, &opts, "", false, &mut out)?;
+            add("tmpfs", "", dst, false, &opts, "", "", false, &mut out)?;
         }
     }
     // `--volumes-from other[:ro]`: every volume and bind of the other
@@ -3122,7 +3179,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     for dst in anonymous {
         let taken = out.info.iter().any(|i| i["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.trim_end_matches('/')));
         if !taken {
-            add("volume", "", &dst, false, "", "", false, &mut out)?;
+            add("volume", "", &dst, false, "", "", "", false, &mut out)?;
         }
     }
     Ok(out)
@@ -3823,8 +3880,9 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         super::seccomp::Choice::Unconfined => true,
         super::seccomp::Choice::Default => false,
     };
-    // So is an AppArmor profile name the kernel could not be asked for.
+    // So is an AppArmor profile name or SELinux label option the kernel could not be asked for.
     super::apparmor::choice(&security_opt).map_err(Error::BadRequest)?;
+    super::selinux::parse_label_opts(&security_opt).map_err(Error::BadRequest)?;
     // NetworkMode `bridge` too: Docker joins only the endpoints' networks
     // when there are any, whatever the mode names (k3d sends `bridge` with
     // its cluster network, #727), unless they list bridge.
@@ -4051,6 +4109,8 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         volumes_from: strings(&host["VolumesFrom"]).unwrap_or_default(),
         pid_mode,
         wsl_distro: record_wsl_distro,
+        process_label: String::new(),
+        mount_label: String::new(),
         mounts: mounts.guest,
         mount_info: mounts.info,
         mount_request: mount_request(&body, &image_cfg),
@@ -4511,6 +4571,8 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
         c.started.is_some(),
         super::apparmor::host(),
     ));
+    v["ProcessLabel"] = json!(c.spec.process_label);
+    v["MountLabel"] = json!(c.spec.mount_label);
     for key in ["MaskedPaths", "ReadonlyPaths"] {
         v["HostConfig"][key] = super::hostopts::system_paths(&c.spec.host_opts, key, c.spec.privileged);
     }
@@ -10446,5 +10508,149 @@ mod resources_disk_tests {
             }
             assert!(text.contains("exec: \"/etc/passwd\": permission denied"), "{text}");
         }
+    }
+
+    #[test]
+    fn selinux_binds_relabel_modes_inspect_labels_and_security_opt_validation() {
+        let root = std::env::temp_dir().join(format!("kiri-selinux-api-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kiri-selinux-binds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let sub_a = dir.join("a");
+        let sub_b = dir.join("b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let (sa, sb) = (sub_a.to_str().unwrap(), sub_b.to_str().unwrap());
+
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": std::env::consts::ARCH, "os": "linux", "config": {"Cmd": ["true"]}});
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = w.finish().unwrap();
+        let image = kiri_image::archive::from_config("selinux-api:1".into(), &cfg_digest, &cfg, Vec::new());
+        engine.store.put_image(image.clone()).unwrap();
+
+        // 1. `:z`, `:Z`, `:ro,Z`, `:Z,ro`, and `:rw,z` preserve Mode in inspect and encode `relabel=` for kiri-init.
+        let m = mounts(
+            &json!({"HostConfig": {"Binds": [
+                format!("{sa}:/shared:z"),
+                format!("{sb}:/priv:ro,Z"),
+            ]}}),
+            &engine,
+            &image,
+        )
+        .unwrap();
+        assert_eq!(m.info[0]["Mode"], "z");
+        assert_eq!(m.info[0]["RW"], true);
+        assert!(m.guest[0].ends_with("\t/shared\trelabel=z"), "{:?}", m.guest[0]);
+        assert_eq!(m.info[1]["Mode"], "ro,Z");
+        assert_eq!(m.info[1]["RW"], false);
+        assert!(m.guest[1].ends_with("\t/priv\trelabel=Z,ro"), "{:?}", m.guest[1]);
+
+        // `--volumes-from` keeps shared `relabel=z` while stripping private `relabel=Z`.
+        let borrowed = volumes_from_mounts(&m.guest, &m.info, false);
+        assert!(borrowed[0].0.ends_with("\t/shared\trelabel=z"), "{:?}", borrowed[0].0);
+        assert!(borrowed[1].0.ends_with("\t/priv\tro"), "private relabel=Z stripped: {:?}", borrowed[1].0);
+
+        // 2. Conflicting `:z,Z` / `:Z,z` fails with Docker's `invalid mode: ...` error.
+        for bad_mode in ["z,Z", "Z,z"] {
+            let Err(err) = mounts(
+                &json!({"HostConfig": {"Binds": [format!("{sa}:/mnt:{bad_mode}")]}}),
+                &engine,
+                &image,
+            ) else {
+                panic!("expected {bad_mode} to fail");
+            };
+            assert!(matches!(err, Error::BadRequest(ref msg) if msg == &format!("invalid mode: {bad_mode}")), "{err:?}");
+            assert!(matches!(parse_volumes_from(&format!("db:{bad_mode}")), Err(Error::BadRequest(_))));
+        }
+
+        // 3. Dangerous host roots (`/`, `/etc`, `/usr`, `/var`, `/tmp`) are refused with `:z` or `:Z`.
+        for bad_root in ["/", "/etc", "/usr", "/var", "/bin", "/tmp"] {
+            let Err(err) = mounts(
+                &json!({"HostConfig": {"Binds": [format!("{bad_root}:/mnt:Z")]}}),
+                &engine,
+                &image,
+            ) else {
+                panic!("expected {bad_root} relabel to fail");
+            };
+            let Error::BadRequest(msg) = err else { panic!("{bad_root}: {err:?}") };
+            if bad_root != "/" {
+                assert!(msg.contains("SELinux relabelling"), "{bad_root}: {msg}");
+            }
+        }
+
+        // Revalidation at start/cp also blocks tampered relabel options or dangerous sources.
+        assert!(
+            revalidate_mounts_for(
+                &engine,
+                &["/etc\t/mnt\trelabel=Z".to_owned()],
+                &[json!({"Type": "bind", "Source": "/etc", "Destination": "/mnt", "Mode": "Z", "RW": true})],
+                |_| None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            revalidate_mounts_for(
+                &engine,
+                &[format!("{sa}\t/mnt\trelabel=evil")],
+                &[json!({"Type": "bind", "Source": sa, "Destination": "/mnt", "Mode": "Z", "RW": true})],
+                |_| None,
+                false,
+            )
+            .is_err()
+        );
+
+        // 4. `POST /containers/create` validates `--security-opt label=...` upfront and exposes ProcessLabel/MountLabel in inspect.
+        let bad_create = Request::internal(
+            "POST",
+            "/containers/create",
+            &[],
+            serde_json::to_vec(&json!({
+                "Image": "selinux-api:1",
+                "Cmd": ["true"],
+                "HostConfig": {"SecurityOpt": ["label=bogus:val"]},
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(create_inner(&bad_create, &engine, &Caller::Host, None), Err(Error::BadRequest(_))));
+
+        let ok_create = Request::internal(
+            "POST",
+            "/containers/create",
+            &[("name", "se-ok")],
+            serde_json::to_vec(&json!({
+                "Image": "selinux-api:1",
+                "Cmd": ["true"],
+                "HostConfig": {
+                    "Binds": [format!("{sa}:/shared:z")],
+                    "SecurityOpt": ["label=type:spc_t", "label=level:s0:c5,c9"],
+                },
+            }))
+            .unwrap(),
+        );
+        let created = create_inner(&ok_create, &engine, &Caller::Host, None).unwrap();
+        let cid = created["Id"].as_str().unwrap().to_owned();
+        let inspected = container_inspect(&engine, &cid).unwrap();
+        assert!(inspected.get("ProcessLabel").is_some());
+        assert!(inspected.get("MountLabel").is_some());
+        assert_eq!(inspected["Mounts"][0]["Mode"], "z");
+
+        // Verify Spec::start_opts and Spec::exec_opts carry SELinux labels across start and exec.
+        let mut labeled_spec = engine.with(&cid, |c| c.spec.clone()).unwrap();
+        labeled_spec.process_label = "system_u:system_r:container_t:s0:c5,c9".into();
+        labeled_spec.mount_label = "system_u:object_r:container_file_t:s0:c5,c9".into();
+        let s_opts = labeled_spec.start_opts(false).unwrap();
+        assert!(s_opts.contains(&"selinux\tsystem_u:system_r:container_t:s0:c5,c9".to_owned()), "{s_opts:?}");
+        assert!(s_opts.contains(&"selinux-mount\tsystem_u:object_r:container_file_t:s0:c5,c9".to_owned()), "{s_opts:?}");
+        assert!(s_opts.contains(&"selinux-shared\tsystem_u:object_r:container_file_t:s0".to_owned()), "{s_opts:?}");
+        let e_opts = labeled_spec.exec_opts();
+        assert!(e_opts.contains(&"selinux\tsystem_u:system_r:container_t:s0:c5,c9".to_owned()), "{e_opts:?}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

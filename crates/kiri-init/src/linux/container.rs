@@ -444,6 +444,9 @@ struct HostApplied {
     masked: Option<Vec<CString>>,
     readonly: Option<Vec<CString>>,
     apparmor: Option<String>,
+    selinux: Option<String>,
+    selinux_mount: Option<String>,
+    selinux_shared: Option<String>,
 }
 
 /// Docker's default capability set as a mask.
@@ -652,10 +655,18 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
+    let mut host = super::hostopts::parse(spec.opts)?;
     let layers: Vec<&str> = spec.layers.iter().collect();
     let writable_rootfs = spec.flags & run_flags::READONLY_ROOTFS == 0;
     let volatile_rootfs = writable_rootfs && (spec.flags & run_flags::STEP != 0);
-    let rootfs = super::roots::acquire_opts(paths, spec.id, &layers, writable_rootfs, volatile_rootfs)?;
+    let rootfs = super::roots::acquire_opts_labeled(
+        paths,
+        spec.id,
+        &layers,
+        writable_rootfs,
+        volatile_rootfs,
+        host.selinux_mount.as_deref(),
+    )?;
     let base = paths.containers.join(spec.id);
 
     let cgroup = paths.cgroup.join(spec.id);
@@ -677,7 +688,6 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         super::cgroup::apply_limits(&cgroup, &spec.limits).map_err(cleanup)?;
     }
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
-    let mut host = super::hostopts::parse(spec.opts).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
     }
@@ -739,12 +749,27 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         prepared.domainname = None;
     }
     prepared.timer_slack_ns = host.timer_slack_ns;
-    prepared.host = HostApplied { rlimits: host.rlimits.clone(), groups: host.groups.clone(), nodes, masked, readonly, apparmor: host.apparmor.clone() };
+    prepared.host = HostApplied {
+        rlimits: host.rlimits.clone(),
+        groups: host.groups.clone(),
+        nodes,
+        masked,
+        readonly,
+        apparmor: host.apparmor.clone(),
+        selinux: host.selinux.clone(),
+        selinux_mount: host.selinux_mount.clone(),
+        selinux_shared: host.selinux_shared.clone(),
+    };
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
     let etc_dir = PathBuf::from("/run/kiri").join(spec.id);
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
     let nameserver = embedded_dns.then(|| embedded_address(spec)).or_else(|| host_network_resolver(spec, net.bridges, net.dns));
     prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver).map_err(cleanup)?;
+    if let Some(shared) = host.selinux_shared.as_deref().or(host.selinux_mount.as_deref()) {
+        for (src, _) in &prepared.etc_files {
+            super::selinux::set_file_label(src, shared).map_err(cleanup)?;
+        }
+    }
     (prepared.mounts, prepared.net_volumes) = if spec.flags & run_flags::STEP != 0 {
         let lines = super::stepmounts::prepare(spec.mounts.iter().map(str::to_owned), &base, &paths.layers).map_err(cleanup)?;
         parse_mount_lines_opts(lines.iter().map(String::as_str), true)
@@ -771,7 +796,9 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             let shm_dir = etc_dir.join("shm");
             fs::create_dir_all(&shm_dir).map_err(cleanup)?;
             let shm_c = sys::cstr(&shm_dir).map_err(cleanup)?;
-            let shm_opt = CString::new(format!("mode=1777,size={}k", prepared.shm_size.div_ceil(1024))).expect("no NUL");
+            let shm_base = format!("mode=1777,size={}k", prepared.shm_size.div_ceil(1024));
+            let shm_lbl = host.selinux_shared.as_deref().or(host.selinux_mount.as_deref());
+            let shm_opt = CString::new(super::selinux::append_context(&shm_base, shm_lbl)).expect("no NUL");
             sys::mount(c"shm", &shm_c, c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, Some(&shm_opt)).map_err(cleanup)?;
             if !user_shm {
                 prepared.shm = ShmMount::Bind(shm_c);
@@ -1236,10 +1263,22 @@ static VOLATILE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// this, which keeps it to one mount per container.
 #[allow(dead_code)]
 pub(super) fn mount_rootfs(paths: &Paths, id: &str, image_layers: &[&str], writable: bool) -> io::Result<PathBuf> {
-    mount_rootfs_opts(paths, id, image_layers, writable, false)
+    mount_rootfs_opts_labeled(paths, id, image_layers, writable, false, None)
 }
 
+#[allow(dead_code)]
 pub(super) fn mount_rootfs_opts(paths: &Paths, id: &str, image_layers: &[&str], writable: bool, volatile: bool) -> io::Result<PathBuf> {
+    mount_rootfs_opts_labeled(paths, id, image_layers, writable, volatile, None)
+}
+
+pub(super) fn mount_rootfs_opts_labeled(
+    paths: &Paths,
+    id: &str,
+    image_layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
     let fresh_base = !base.exists();
@@ -1299,20 +1338,38 @@ pub(super) fn mount_rootfs_opts(paths: &Paths, id: &str, image_layers: &[&str], 
     } else {
         plain_upper(&base, writable).map_err(|e| map_rofs_error(&base, writable, e))?
     };
-    let rest = format!(",upperdir={},workdir={},{}", upper.display(), work.display(), overlay_features(plain));
+    let base_rest = format!(",upperdir={},workdir={},{}", upper.display(), work.display(), overlay_features(plain));
+    let rest = super::selinux::append_context(&base_rest, mount_label);
+    let reset_work = || -> io::Result<()> {
+        let _ = super::rmtree::remove_all(&work);
+        fs::create_dir_all(&work).map_err(|e| map_rofs_error(&base, writable, e))
+    };
+    let mount_plain = |opts_rest: &str| -> io::Result<()> {
+        match sys::mount_overlay(&rootfs, &lower, opts_rest, 0) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if mount_label.is_some()
+                    && e.raw_os_error() == Some(libc::EINVAL)
+                    && !super::selinux::is_enforcing() =>
+            {
+                reset_work()?;
+                sys::mount_overlay(&rootfs, &lower, &base_rest, 0).map_err(|e2| map_rofs_error(&base, writable, e2))
+            }
+            Err(e) => Err(map_rofs_error(&base, writable, e)),
+        }
+    };
     let use_volatile = volatile && writable && fresh_base && VOLATILE_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed);
     if use_volatile {
         let vrest = format!("{rest},volatile");
         if let Err(e) = sys::mount_overlay(&rootfs, &lower, &vrest, 0) {
-            if e.raw_os_error() == Some(libc::EINVAL) {
+            if e.raw_os_error() == Some(libc::EINVAL) && mount_label.is_none() {
                 VOLATILE_SUPPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
-            let _ = super::rmtree::remove_all(&work);
-            fs::create_dir_all(&work).map_err(|e2| map_rofs_error(&base, writable, e2))?;
-            sys::mount_overlay(&rootfs, &lower, &rest, 0).map_err(|e2| map_rofs_error(&base, writable, e2))?;
+            reset_work()?;
+            mount_plain(&rest)?;
         }
     } else {
-        sys::mount_overlay(&rootfs, &lower, &rest, 0).map_err(|e| map_rofs_error(&base, writable, e))?;
+        mount_plain(&rest)?;
     }
     if writable {
         let ro_err = if fresh_base {
@@ -1354,10 +1411,16 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
     let cgroup_fd = fs::File::open(paths.cgroup.join(spec.container_id))?;
 
     let mut prepared = prepare(spec.argv, spec.env, spec.cwd, spec.user, None, spec.flags, spec.caps)?;
-    // The container's ulimits, groups and AppArmor profile apply to its
-    // execs too, as with runc.
+    // The container's ulimits, groups, AppArmor profile, and SELinux process
+    // label apply to its execs too, as with runc.
     let host = super::hostopts::parse(spec.opts)?;
-    prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, apparmor: host.apparmor, ..Default::default() };
+    prepared.host = HostApplied {
+        rlimits: host.rlimits,
+        groups: host.groups,
+        apparmor: host.apparmor,
+        selinux: host.selinux,
+        ..Default::default()
+    };
     // An exec runs under its container's profile, not the default.
     prepared.profile = profile.to_vec();
     // Closed at the child's execve, or said on before it fails (see
@@ -2176,6 +2239,13 @@ pub(super) fn use_embedded_dns(id: &str, is_kiri: impl Fn([u8; 4]) -> bool) -> i
     Ok(Some(servers))
 }
 
+/// SELinux bind/volume relabelling mode (`:z` vs `:Z`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relabel {
+    Shared,
+    Private,
+}
+
 /// One mount, resolved before clone.
 pub(super) struct Mount {
     /// A guest path, or None for a tmpfs.
@@ -2194,6 +2264,8 @@ pub(super) struct Mount {
     /// Fill an empty volume from the image's files at the target, as
     /// Docker does the first time a volume is used.
     copy_up: bool,
+    /// SELinux `:z` (`Shared`) or `:Z` (`Private`) relabelling request.
+    relabel: Option<Relabel>,
     /// tmpfs options (`size=64m,mode=1777`).
     tmpfs_opts: Option<CString>,
     /// tmpfs mount flags (`noexec`, `nosuid`, `nodev`, `ro`).
@@ -2457,15 +2529,40 @@ fn parse_mount_lines_opts<'a>(
             let rel = given_target.trim_start_matches('/');
             let target = CString::new(if rel.is_empty() { "." } else { rel })?;
             let ro = flags.contains(&"ro");
+            let mut relabel = None;
+            for w in &flags {
+                match *w {
+                    "relabel=z" => {
+                        if relabel == Some(Relabel::Private) {
+                            return Err(bad());
+                        }
+                        relabel = Some(Relabel::Shared);
+                    }
+                    "relabel=Z" => {
+                        if relabel == Some(Relabel::Shared) {
+                            return Err(bad());
+                        }
+                        relabel = Some(Relabel::Private);
+                    }
+                    w if w.starts_with("relabel=") => return Err(bad()),
+                    _ => {}
+                }
+            }
             if flags.contains(&"tmpfs") {
+                if relabel.is_some() {
+                    return Err(bad());
+                }
                 let opts: Vec<&str> = flags.iter().copied().filter(|f| f.contains('=')).collect();
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
                 continue;
             }
             check_vm_mount_source(src)?;
+            if relabel.is_some() {
+                super::selinux::check_relabel_path(Path::new(src))?;
+            }
             // A missing source becomes a directory, as Docker does; one that is
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
@@ -2535,6 +2632,7 @@ fn parse_mount_lines_opts<'a>(
                 ro,
                 dir,
                 copy_up,
+                relabel,
                 tmpfs_opts: None,
                 tmpfs_flags: 0,
                 loop_mount,
@@ -2975,10 +3073,29 @@ fn harden_cgroup_mounts(root: BorrowedFd<'_>, t: &Path) -> io::Result<()> {
 /// target is looked up inside `root`, so an image's symlink cannot point
 /// the mount, the copy-up or the new directory outside the container.
 pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount, privileged: bool) -> io::Result<()> {
+    apply_mount_labeled(root, image, m, privileged, None, None)
+}
+
+pub(super) fn apply_mount_labeled(
+    root: BorrowedFd<'_>,
+    image: Option<BorrowedFd<'_>>,
+    m: &Mount,
+    privileged: bool,
+    selinux_mount: Option<&str>,
+    selinux_shared: Option<&str>,
+) -> io::Result<()> {
     let t = Path::new(std::ffi::OsStr::from_bytes(m.target.to_bytes()));
     if let Some(opts) = &m.tmpfs_opts {
         let at = inroot::open(root, t, Last::Dir)?;
-        return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(opts));
+        let opts_with_ctx;
+        let data: &CStr = match selinux_mount {
+            Some(lbl) => {
+                opts_with_ctx = CString::new(super::selinux::append_context(&opts.to_string_lossy(), Some(lbl)))?;
+                &opts_with_ctx
+            }
+            None => opts,
+        };
+        return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(data));
     }
     let src = m.source.as_ref().expect("bind mounts have a source");
     let src_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
@@ -3034,6 +3151,17 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
                 copy_tree(image_path, src_path)?;
             }
         }
+    }
+    let relabel_ctx = match m.relabel {
+        Some(Relabel::Private) => selinux_mount,
+        Some(Relabel::Shared) => selinux_shared.or(selinux_mount),
+        None if m.within.is_none() && src_path.starts_with("/var/lib/kiri/volumes/") => selinux_shared,
+        None => None,
+    };
+    if let Some(lbl) = relabel_ctx
+        && m.within.is_none()
+    {
+        super::selinux::relabel_tree(src_path, lbl)?;
     }
     // A stage path or volume subpath: looked up inside the stage/volume now,
     // in this child's own mount namespace, and bound through `/proc/self/fd/N`.
@@ -3424,7 +3552,17 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         uts_host: _,
         timer_slack_ns: _,
         // Paths, numbers and names only.
-        host: HostApplied { rlimits: _, groups: _, nodes: _, masked: _, readonly: _, apparmor: _ },
+        host: HostApplied {
+            rlimits: _,
+            groups: _,
+            nodes: _,
+            masked: _,
+            readonly: _,
+            apparmor: _,
+            selinux: _,
+            selinux_mount: _,
+            selinux_shared: _,
+        },
         root_ready,
         cgroup_ready,
         exec_ready,
@@ -3552,7 +3690,15 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
         }
     }
     for m in &p.mounts {
-        apply_mount(root, image.as_ref().map(|f| f.as_fd()), m, p.privileged).unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
+        apply_mount_labeled(
+            root,
+            image.as_ref().map(|f| f.as_fd()),
+            m,
+            p.privileged,
+            p.host.selinux_mount.as_deref(),
+            p.host.selinux_shared.as_deref(),
+        )
+        .unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
     }
     drop(image);
 
@@ -3581,8 +3727,15 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             unsafe { libc::lchown(d.as_ptr(), uid, gid) };
         }
     }
-    api_paths(root, p.privileged, p.host.readonly.as_deref().unwrap_or_default(), p.host.masked.as_deref().unwrap_or_default(), null.as_ref())
-        .unwrap_or_else(|e| fail("masked paths", e));
+    api_paths(
+        root,
+        p.privileged,
+        p.host.readonly.as_deref().unwrap_or_default(),
+        p.host.masked.as_deref().unwrap_or_default(),
+        null.as_ref(),
+        p.host.selinux_mount.as_deref(),
+    )
+    .unwrap_or_else(|e| fail("masked paths", e));
     if let Some(flags) = root_remount_flags(p.readonly_rootfs, p.nodev_root) {
         // Only the root itself: volumes, tmpfs and /dev stay as they are.
         sys::mount(c"none", c"/", c"none", flags, None).unwrap_or_else(|e| fail(if p.readonly_rootfs { "read-only root" } else { "nodev root" }, e));
@@ -3771,6 +3924,9 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // as docker-init runs under Docker's profile.
     if let Some(profile) = &p.host.apparmor {
         super::apparmor::apply(profile, console && p.init).unwrap_or_else(|e| fail("apparmor", e));
+    }
+    if let Some(label) = &p.host.selinux {
+        super::selinux::apply(label, console && p.init).unwrap_or_else(|e| fail("selinux", e));
     }
 
     if p.no_new_privs {
@@ -3964,7 +4120,9 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
     // the host's device nodes. On a Linux host that broke every terminal on
     // the machine. A privileged container gets copies of the host's devices
     // on its own tmpfs instead, as runc does.
-    sys::mount(c"tmpfs", c"dev", c"tmpfs", libc::MS_NOSUID, Some(c"mode=755,size=65536k"))?;
+    let mount_lbl = host.selinux_mount.as_deref();
+    let dev_opts = CString::new(super::selinux::append_context("mode=755,size=65536k", mount_lbl)).expect("no NUL");
+    sys::mount(c"tmpfs", c"dev", c"tmpfs", libc::MS_NOSUID, Some(&dev_opts))?;
     if privileged {
         copy_host_devices(Path::new("/dev"), Path::new("dev"))?;
     }
@@ -3993,12 +4151,28 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
     for d in [c"dev/pts", c"dev/mqueue"] {
         sys::mkdir(d, 0o755);
     }
-    sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
+    let pts_base = "newinstance,ptmxmode=0666,mode=0620,gid=5";
+    match mount_lbl {
+        Some(lbl) => {
+            let pts_opts = CString::new(super::selinux::append_context(pts_base, Some(lbl))).expect("no NUL");
+            match sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(&pts_opts)) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
+                    let _ = super::selinux::set_file_label(c"dev/pts", lbl);
+                    let _ = super::selinux::set_file_label(c"dev/pts/ptmx", lbl);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        None => sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?,
+    }
     match shm_mode {
         ShmMount::Private => {
             sys::mkdir(c"dev/shm", 0o755);
             if !replaced(c"dev/shm") {
-                let shm = CString::new(format!("mode=1777,size={}k", shm_size.div_ceil(1024))).expect("no NUL");
+                let shm_base = format!("mode=1777,size={}k", shm_size.div_ceil(1024));
+                let shm = CString::new(super::selinux::append_context(&shm_base, mount_lbl)).expect("no NUL");
                 sys::mount(c"shm", c"dev/shm", c"tmpfs", nosuid_nodev_noexec, Some(&shm))?;
             }
         }
@@ -4011,7 +4185,20 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
         }
     }
     if !replaced(c"dev/mqueue") {
-        sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
+        match mount_lbl {
+            Some(lbl) => {
+                let mq_opts = CString::new(super::selinux::append_context("", Some(lbl))).expect("no NUL");
+                match sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, Some(&mq_opts)) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                        sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
+                        let _ = super::selinux::set_file_label(c"dev/mqueue", lbl);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            None => sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?,
+        }
     }
     sys::mkdir(c"sys/fs/cgroup", 0o755);
     sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | ro, None)?;
@@ -4020,7 +4207,7 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
         harden_proc()?;
     }
     if !privileged && host.masked.is_none() {
-        mask_proc();
+        mask_proc(mount_lbl);
     }
     Ok(())
 }
@@ -4223,15 +4410,16 @@ fn harden_proc() -> io::Result<()> {
 }
 
 /// Hides what Docker's default `maskedPaths` does, relative to the container root.
-fn mask_proc() {
+fn mask_proc(mount_label: Option<&str>) {
     // Hide files that leak host memory or kernel addresses, by covering them
     // with /dev/null (already created above).
     for p in [c"proc/kcore", c"proc/keys", c"proc/latency_stats", c"proc/timer_list", c"proc/timer_stats", c"proc/sched_debug", c"proc/interrupts"] {
         let _ = sys::mount(c"dev/null", p, c"none", libc::MS_BIND, None);
     }
     // Directories to hide, covered with an empty read-only tmpfs.
+    let mask_opts = CString::new(super::selinux::append_context("size=0k", mount_label)).expect("no NUL");
     for p in [c"proc/scsi", c"proc/acpi", c"proc/asound", c"sys/firmware", c"sys/devices/virtual/powercap"] {
-        let _ = sys::mount(c"tmpfs", p, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(c"size=0k"));
+        let _ = sys::mount(c"tmpfs", p, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(&mask_opts));
     }
 }
 
@@ -4303,7 +4491,14 @@ fn lookup_existing(root: BorrowedFd<'_>, path: &Path) -> io::Result<Option<(Owne
 }
 
 /// The API's own `ReadonlyPaths` and `MaskedPaths`, applied after pivot_root as runc does.
-fn api_paths(root: BorrowedFd<'_>, privileged: bool, readonly: &[CString], masked: &[CString], null: Option<&OwnedFd>) -> io::Result<()> {
+fn api_paths(
+    root: BorrowedFd<'_>,
+    privileged: bool,
+    readonly: &[CString],
+    masked: &[CString],
+    null: Option<&OwnedFd>,
+    mount_label: Option<&str>,
+) -> io::Result<()> {
     if privileged {
         return Ok(());
     }
@@ -4326,13 +4521,14 @@ fn api_paths(root: BorrowedFd<'_>, privileged: bool, readonly: &[CString], maske
         let keep = st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC);
         sys::remount(&target, (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY) as libc::c_ulong | keep)?;
     }
+    let mask_opts = CString::new(super::selinux::append_context("size=0k", mount_label)).expect("no NUL");
     for p in masked {
         let null = null.ok_or_else(|| io::Error::other("no /dev/null to mask with"))?;
         let path = Path::new(std::ffi::OsStr::from_bytes(p.as_bytes()));
         let Some((fd, is_dir)) = lookup_existing(root, path)? else { continue };
         let target = proc_fd(&fd);
         if is_dir {
-            sys::mount(c"tmpfs", &target, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(c"size=0k"))?;
+            sys::mount(c"tmpfs", &target, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(&mask_opts))?;
         } else {
             let src = proc_fd(null);
             sys::mount(&src, &target, c"none", libc::MS_BIND, None)?;
@@ -5891,7 +6087,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -6282,8 +6478,8 @@ mod tests {
         assert!(super::lookup_existing(r.as_fd(), Path::new("/")).unwrap().is_none(), "root itself is not returned");
         assert_eq!(super::lookup_existing(r.as_fd(), Path::new("/custom/loop_a")).unwrap_err().raw_os_error(), Some(libc::ELOOP));
         let paths = [std::ffi::CString::new("/etc/os-release").unwrap()];
-        assert!(super::api_paths(r.as_fd(), true, &paths, &paths, None).is_ok(), "privileged skips api_paths");
-        assert!(super::api_paths(r.as_fd(), false, &[], &paths, None).is_err(), "unprivileged applies masked paths");
+        assert!(super::api_paths(r.as_fd(), true, &paths, &paths, None, None).is_ok(), "privileged skips api_paths");
+        assert!(super::api_paths(r.as_fd(), false, &[], &paths, None, None).is_err(), "unprivileged applies masked paths");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -6627,5 +6823,35 @@ mod tests {
             assert_eq!(libc::kill(pid, 0), -1);
             assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         }
+    }
+
+    #[test]
+    fn parse_mount_lines_handles_selinux_relabel_and_rejects_bad_flags_or_roots() {
+        let dir = std::env::temp_dir().join(format!("kiri-init-mount-relabel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let lines = [
+            format!("{}\t/shared\trelabel=z", a.display()),
+            format!("{}\t/priv\trelabel=Z,ro", b.display()),
+        ];
+        let parsed = super::parse_mount_lines(lines.iter().map(String::as_str)).unwrap();
+        assert_eq!(parsed[0].relabel, Some(super::Relabel::Shared));
+        assert!(!parsed[0].ro);
+        assert_eq!(parsed[1].relabel, Some(super::Relabel::Private));
+        assert!(parsed[1].ro);
+
+        for bad in [
+            format!("{}\t/x\trelabel=z,relabel=Z", a.display()),
+            format!("{}\t/x\trelabel=bogus", a.display()),
+            "tmpfs\t/x\ttmpfs,relabel=z".to_owned(),
+            "/\t/x\trelabel=Z".to_owned(),
+            "/etc\t/x\trelabel=z".to_owned(),
+        ] {
+            assert!(super::parse_mount_lines([bad.as_str()].into_iter()).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
