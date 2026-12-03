@@ -19,6 +19,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri-image/src/registry.rs::a_pull_challenge_on_head_does_not_drop_the_push_scope`
 
+### #1182 Windows: launch `kiri-win.exe --background` and wait for `\\.\pipe\kiri` on `kiri engine start` (unreleased)
+- Fixes: #1182 (`kiri engine start` and `kiri start` on Windows ran a one-shot `wsl.exe ... kiri engine start` and exited 0 when `kiri-win.exe` was not running, leaving `\\.\pipe\kiri` absent and allowing WSL to auto-terminate the engine distro seconds later)
+- Caused: none known
+- Caused by: #983
+- Check: `crates/kiri/src/wsl.rs::windows_engine_start_locates_kiri_win_and_classifies_wake_errors`
+
 ### #1082 Builder: raise `/grpc` concurrent `Solve` stream cap and pace rewritten `SolveRequest` HTTP/2 flow control (unreleased)
 - Fixes: #1082 (`docker compose build` with 17 or more services on the built-in builder failed with `Unavailable: the connection is draining` because `POST /grpc` capped concurrent `Control/Solve` streams at 16 and terminated the HTTP/2 connection with `GOAWAY`, and sent rewritten multi-frame `SolveRequest` `DATA` frames without pacing against `buildkitd`'s HTTP/2 receive windows or absorbing pre-credited `WINDOW_UPDATE` increments)
 - Caused: #1174 (`write_server_data_paced` waited indefinitely in `Condvar::wait` when `buildkitd` ended a stream early via `RST_STREAM`, `HEADERS+END_STREAM`, `DATA+END_STREAM`, or `GOAWAY`, resurrected a `65,535` stream window and wrote `DATA` onto already-reset streams when a sibling stream received `WINDOW_UPDATE`, triggering connection-level `GOAWAY(STREAM_CLOSED)`, and hung on client disconnect while flow-control windows were zero)
@@ -315,7 +321,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #983 CLI: add `kiri engine start | stop | restart | status [--json]` across macOS, Linux, and Windows (unreleased)
 - Fixes: #983 Add CLI commands to start, stop and inspect the Kiri engine
-- Caused: none known
+- Caused: #1182 (`kiri engine start` on Windows exited 0 after running `wsl.exe` without launching `kiri-win.exe --background` or verifying `\\.\pipe\kiri`)
 - Caused by: -
 - Check: `crates/kiri/src/engine_cli.rs`, `crates/kiri-win/src/refuse.rs`
 
