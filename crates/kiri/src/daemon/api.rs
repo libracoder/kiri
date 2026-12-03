@@ -2352,7 +2352,7 @@ fn revalidate_mounts_for(
                         let (opt_flags, _) = super::volumes::mount_options(v.options.get("o").map_or("", String::as_str));
                         if opt_flags & 4096 != 0 {
                             let raw_dev = v.options.get("device").map_or("", String::as_str);
-                            let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref())?;
+                            let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref(), false)?;
                             if guest_share_path(&trans, mac_root) {
                                 return Err(Error::BadRequest(format!("invalid volume bind device {raw_dev}")));
                             }
@@ -2381,7 +2381,7 @@ fn revalidate_mounts_for(
                                 && mac
                             {
                                 let raw_dev = v.options.get("device").map_or("", String::as_str);
-                                let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref())?;
+                                let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref(), false)?;
                                 let fresh_dev = mac_source(&trans)?.map_or(trans, |r| format!("{mac_root}{r}"));
                                 let sub_tail = line_subpath.map_or_else(String::new, |s| format!("\tsubpath={s}"));
                                 out.push(format!("{old_src}\t{dst}\t{words}\t{kind}\t{fresh_dev}\t{flags_hex}\t{data}{sub_tail}"));
@@ -2666,23 +2666,25 @@ fn check_volume_device_for(options: &std::collections::BTreeMap<String, String>,
 /// Resolves a local bind volume's `device` path for WSL integration or Windows
 /// drive-letter paths before passing it to the guest, while keeping the raw
 /// `device` option in `volumes.json` for `docker volume inspect`.
-fn volume_bind_source(device: &str, wsl: Option<&super::binds::Wsl>, wsl_distro: Option<&str>) -> Result<String, Error> {
-    match (wsl, wsl_distro) {
-        (_, Some(d)) => super::binds::distro_source(device, d, wsl),
-        (Some(w), None) => super::binds::source(device, w),
-        _ => Ok(device.to_owned()),
-    }
+fn volume_bind_source(
+    device: &str,
+    wsl: Option<&super::binds::Wsl>,
+    wsl_distro: Option<&str>,
+    windows_compose: bool,
+) -> Result<String, Error> {
+    super::binds::mount_source(device, wsl, wsl_distro, windows_compose)
 }
 
 fn validate_volume_options(
     options: &std::collections::BTreeMap<String, String>,
     wsl: Option<&super::binds::Wsl>,
     wsl_distro: Option<&str>,
+    windows_compose: bool,
 ) -> Result<(), Error> {
     let (flags, _) = super::volumes::mount_options(options.get("o").map_or("", String::as_str));
     if flags & 4096 != 0 && (wsl.is_some() || wsl_distro.is_some()) {
         let device = options.get("device").map_or("", String::as_str);
-        let translated = volume_bind_source(device, wsl, wsl_distro)?;
+        let translated = volume_bind_source(device, wsl, wsl_distro, windows_compose)?;
         let mut checked = options.clone();
         checked.insert("device".into(), translated);
         return check_volume_device(&checked);
@@ -2881,6 +2883,10 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         }
     }
     let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() };
+    // From the docker CLI on Windows (into WSL), `C:\src:/app` and the like,
+    // or from an integrated WSL distro (`wsl_distro`).
+    let wsl = super::binds::wsl();
+    let windows_compose = is_windows_compose(caller, &body["Labels"]);
     let check_target = |t: &str| -> Result<(), Error> {
         if !t.starts_with('/') {
             return Err(Error::BadRequest(format!("invalid mount target {t}: must be an absolute path")));
@@ -2970,11 +2976,11 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 // must not be reachable this way either: not as a virtiofs
                 // tag, and not as a bind of /mnt/mac.
                 let vol_distro = v.wsl_distro.as_deref().or(wsl_distro);
-                validate_volume_options(&v.options, super::binds::wsl(), vol_distro)?;
+                validate_volume_options(&v.options, wsl, vol_distro, windows_compose)?;
                 let (opt_flags, _) = super::volumes::mount_options(v.options.get("o").map_or("", String::as_str));
                 let bind_guest_dev = if opt_flags & 4096 != 0 {
                     let raw_dev = v.options.get("device").map_or("", String::as_str);
-                    let translated = volume_bind_source(raw_dev, super::binds::wsl(), vol_distro)?;
+                    let translated = volume_bind_source(raw_dev, wsl, vol_distro, windows_compose)?;
                     Some(guest_bind_source(&translated)?)
                 } else {
                     None
@@ -3013,11 +3019,8 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         }
         Ok(())
     };
-    // From the docker CLI on Windows (into WSL), `C:\src:/app` and the like,
-    // or from an integrated WSL distro (`wsl_distro`).
-    let wsl = super::binds::wsl();
     for b in strings(&host["Binds"]).unwrap_or_default() {
-        let (src, dst, opts) = super::binds::split_for(&b, wsl, wsl_distro)?;
+        let (src, dst, opts) = super::binds::split_for(&b, wsl, wsl_distro, windows_compose)?;
         let (src, dst, opts) = (src.as_str(), dst.as_str(), opts.as_str());
         let ro = opts.split(',').any(|o| o == "ro");
         let kind = if src.starts_with('/') { "bind" } else { "volume" };
@@ -3027,10 +3030,10 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     for m in mounts {
         let kind = m["Type"].as_str().unwrap_or("bind");
         let src = m["Source"].as_str().unwrap_or("");
-        let src = match (wsl, wsl_distro) {
-            (_, Some(d)) if kind == "bind" => super::binds::distro_source(src, d, wsl)?,
-            (Some(w), None) if kind == "bind" => super::binds::source(src, w)?,
-            _ => src.to_owned(),
+        let src = if kind == "bind" {
+            super::binds::mount_source(src, wsl, wsl_distro, windows_compose)?
+        } else {
+            src.to_owned()
         };
         let src = src.as_str();
         let dst = m["Target"].as_str().unwrap_or("");
@@ -3070,7 +3073,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 d => return Err(Error::BadRequest(format!("Kiri supports only local volumes, not {d}"))),
             }
             let options = super::volumes::local_options(&driver_opts["Options"]).map_err(Error::BadRequest)?;
-            validate_volume_options(&options, wsl, wsl_distro)?;
+            validate_volume_options(&options, wsl, wsl_distro, windows_compose)?;
             engine.volume_ensure_with_distro(src, m["VolumeOptions"]["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
         }
         add(kind, src, dst, ro, &extra, subpath, false, &mut out)?;
@@ -3227,7 +3230,8 @@ fn volume_create(req: &Request, engine: &Engine, caller: &super::caller::Caller)
     };
     let options = super::volumes::local_options(&body["DriverOpts"]).map_err(Error::BadRequest)?;
     let wsl_distro = caller.wsl_distro();
-    validate_volume_options(&options, super::binds::wsl(), wsl_distro)?;
+    let windows_compose = is_windows_compose(caller, &body["Labels"]);
+    validate_volume_options(&options, super::binds::wsl(), wsl_distro, windows_compose)?;
     let v = engine.volume_ensure_with_distro(&name, body["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
     Ok(volume_json(&v))
 }
@@ -3723,6 +3727,34 @@ fn looks_windows_drive_path(s: &str) -> bool {
     let s = s.strip_prefix(r"\\?\").unwrap_or(s);
     let b = s.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// Whether `caller` is the Windows host CLI running Docker Compose against a
+/// project located on a Windows drive (`C:\...`, `I:/...`), rather than inside
+/// a `\\wsl.localhost\<distro>\...` UNC folder (#417).
+fn is_windows_compose(caller: &Caller, labels: &Value) -> bool {
+    if *caller != Caller::Host {
+        return false;
+    }
+    let mut saw_drive = false;
+    for p in [
+        "com.docker.compose.project.working_dir",
+        "com.docker.compose.project.config_files",
+        "com.docker.compose.project.environment_file",
+    ]
+    .into_iter()
+    .filter_map(|k| labels[k].as_str())
+    .flat_map(|v| v.split(',').map(str::trim))
+    .filter(|v| !v.is_empty())
+    {
+        if unc_wsl_distro(p).is_some() {
+            return false;
+        }
+        if looks_windows_drive_path(p) {
+            saw_drive = true;
+        }
+    }
+    saw_drive
 }
 
 fn created_wsl_distro(caller: &Caller, engine_distro: Option<&str>, labels: &Value) -> Option<String> {
@@ -9977,6 +10009,12 @@ mod resources_disk_tests {
         assert_eq!(created_wsl_distro(&Caller::Host, None, &empty), None);
         assert_eq!(created_wsl_distro(&Caller::Container, Some("Ubuntu"), &empty), None);
         assert_eq!(created_wsl_distro(&Caller::Wsl("../evil".into()), Some("kiri"), &empty), None);
+        assert!(is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.working_dir": r"I:\src\docker\apache1"})));
+        assert!(is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.config_files": r"I:\src\docker\apache1\compose.yaml"})));
+        assert!(is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.environment_file": "C:/proj/.env"})));
+        assert!(!is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.config_files": r"\\wsl.localhost\Ubuntu-24.04\home\me\compose.yaml"})));
+        assert!(!is_windows_compose(&Caller::Wsl("Ubuntu".into()), &json!({"com.docker.compose.project.working_dir": r"I:\src\docker\apache1"})));
+        assert!(!is_windows_compose(&Caller::Host, &empty));
 
         let base_spec = || -> super::super::engine::Spec {
             serde_json::from_value(json!({

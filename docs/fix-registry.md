@@ -19,6 +19,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: #899
 - Check: `compose-parallel-23-grpc`, `crates/kiri/src/daemon/grpc.rs::proxy_grpc_handles_many_parallel_solve_and_status_streams_without_draining`
 
+### #417 Resolve Windows Compose drive paths for bind mounts (unreleased)
+- Fixes: #417 (with `COMPOSE_CONVERT_WINDOWS_PATHS=1`, a relative project bind or local `o=bind` volume converted to `/i/.../` resolved inside the WSL engine distro and appeared empty)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/binds.rs::windows_compose_resolves_converted_drive_mounts`
+
 ### #1177 Windows & WSL: refresh stale host IPs across Wi-Fi changes, guard `Hub::retire_if` and half-close `EOF` delivery, and fall back when Desktop is unmounted (unreleased)
 - Fixes: post-merge regressions from #1109 (`load_persisted_windows_host_ips_from` marked `win-host-ips.json` as live `from_windows: true` at startup, `lookup_host_ip_in` appended probed addresses via `.extend()` instead of replacing stale ones, and `before_container_op` skipped syncing within 2 s, breaking `-p <new_wifi_ip>:port:cport` with `EADDRNOTAVAIL` and accepting stale Wi-Fi IPs), #1149 (`Hub::retire` retired the active bridge unconditionally on trailing `EMFILE` close frames from an already-replaced bridge and `try_send` could drop semantic client half-close `EOF` when `CTL_QUEUE` was full), and #1119 (`diag::save_report` failed when `FOLDERID_Desktop` returned `None` or an unmounted OneDrive folder instead of falling back to `%USERPROFILE%\Desktop`, `%USERPROFILE%`, and `temp_dir()`)
 - Caused: none known

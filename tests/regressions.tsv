@@ -132,6 +132,7 @@ top-width	#625	docker top ignored column widths such as pid:8
 top-title-refused	#625	docker top accepted a PID title on a column other than pid, which Docker refuses
 top-title-no-pid	#625	docker top with a renamed pid column did not give Docker's error
 tests/ui/setup-wsl-unknown.js	#627	Windows' first start flashed Install WSL before kiri-win said whether WSL is there
+crates/kiri/src/daemon/binds.rs::windows_compose_resolves_converted_drive_mounts	#417	Windows Compose sent a drive path as /i/project/www, so Kiri mounted an empty directory in WSL instead of the project's files
 crates/kiri-win/src/diag.rs::report_uses_the_shell_desktop	#1050	Windows diagnostics guessed the Desktop under the profile and could not save a report on a redirected Desktop
 crates/kiri-win/src/diag.rs::save_report_writes_into_redirected_unicode_desktop	#1050	saving a Windows diagnostics report failed when the shell Desktop lived under a redirected OneDrive or Unicode folder
 crates/kiri/src/wsl.rs::windows_cli_report_prefers_shell_desktop_over_profile_guess	#1050	kiri diag report on Windows guessed %USERPROFILE%\Desktop instead of asking the shell for FOLDERID_Desktop
