@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1159 Keep the push scope when a blob HEAD requests pull (unreleased)
+- Fixes: #1159 (a push cached a pull-only Bearer token and the registry refused the upload)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-image/src/registry.rs::a_pull_challenge_on_head_does_not_drop_the_push_scope`
+
 ### #1082 Builder: raise `/grpc` concurrent `Solve` stream cap and pace rewritten `SolveRequest` HTTP/2 flow control (unreleased)
 - Fixes: #1082 (`docker compose build` with 17 or more services on the built-in builder failed with `Unavailable: the connection is draining` because `POST /grpc` capped concurrent `Control/Solve` streams at 16 and terminated the HTTP/2 connection with `GOAWAY`, and sent rewritten multi-frame `SolveRequest` `DATA` frames without pacing against `buildkitd`'s HTTP/2 receive windows or absorbing pre-credited `WINDOW_UPDATE` increments)
 - Caused: #1174 (`write_server_data_paced` waited indefinitely in `Condvar::wait` when `buildkitd` ended a stream early via `RST_STREAM`, `HEADERS+END_STREAM`, `DATA+END_STREAM`, or `GOAWAY`, resurrected a `65,535` stream window and wrote `DATA` onto already-reset streams when a sibling stream received `WINDOW_UPDATE`, triggering connection-level `GOAWAY(STREAM_CLOSED)`, and hung on client disconnect while flow-control windows were zero)
