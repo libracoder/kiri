@@ -325,6 +325,7 @@ impl McsPool {
     }
 
     /// Reserves `label`'s MCS pair (if it has one).
+    #[cfg(test)]
     pub fn reserve(&mut self, label: &str) {
         if let Some(pair) = parse_mcs_pair(label) {
             *self.in_use.entry(pair).or_insert(0) += 1;
@@ -382,20 +383,6 @@ fn global_pool() -> &'static Mutex<McsPool> {
     POOL.get_or_init(|| Mutex::new(McsPool::new()))
 }
 
-pub fn reserve_label(label: &str) {
-    global_pool()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .reserve(label);
-}
-
-pub fn release_label(label: &str) {
-    global_pool()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .release(label);
-}
-
 pub fn reserve_container_labels(process_label: &str, mount_label: &str) {
     global_pool()
         .lock()
@@ -408,6 +395,21 @@ pub fn release_container_labels(process_label: &str, mount_label: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .release_container(process_label, mount_label);
+}
+
+/// Whether `:z` / `:Z` bind-mount relabelling will run for a container with
+/// `security_opt` and `unconfined_by_mode` on `host` (matching
+/// `opencontainers/selinux` `label.Relabel`, which is a no-op when SELinux is
+/// disabled or the container's `MountLabel` is empty).
+pub fn relabel_active(security_opt: &[String], unconfined_by_mode: bool, host: &Host) -> bool {
+    host.confines()
+        && parse_label_opts(security_opt)
+            .is_ok_and(|opts| !opts.disabled && (!unconfined_by_mode || opts.has_process_override()))
+}
+
+/// Whether `:z` / `:Z` bind-mount relabelling will run on [`host()`].
+pub fn host_relabels(security_opt: &[String], unconfined_by_mode: bool) -> bool {
+    relabel_active(security_opt, unconfined_by_mode, host())
 }
 
 /// Computes `(process_label, mount_label)` for a new container.
@@ -462,25 +464,31 @@ pub fn labels_for(
     labels_for_in(security_opt, unconfined_by_mode, host(), &mut pool)
 }
 
-/// Top-level system paths that `:z` and `:Z` must never relabel, matching
-/// Podman and runc's host safety checks while allowing subdirectories such as
-/// `/home/alice/data`, `/tmp/work`, or `/var/tmp/build`.
+/// System paths that `:z` and `:Z` must never relabel when SELinux is active,
+/// matching `opencontainers/selinux` (`excludePaths` in `selinux_linux.go`)
+/// while allowing subdirectories such as `/home/alice/data`, `/tmp/work`, or
+/// `/var/tmp/build`.
 const FORBIDDEN_RELABEL_TARGETS: &[&str] = &[
     "/",
     "/bin",
     "/boot",
     "/dev",
     "/etc",
+    "/etc/passwd",
+    "/etc/pki",
+    "/etc/shadow",
     "/home",
     "/lib",
     "/lib32",
     "/lib64",
     "/libx32",
+    "/media",
     "/opt",
     "/proc",
     "/root",
     "/run",
     "/sbin",
+    "/srv",
     "/sys",
     "/tmp",
     "/usr",
@@ -493,6 +501,7 @@ const FORBIDDEN_RELABEL_TARGETS: &[&str] = &[
     "/var",
     "/var/lib",
     "/var/lib/kiri",
+    "/var/log",
     "/var/run",
 ];
 
@@ -953,7 +962,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kiri-relabel-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
         std::fs::create_dir_all(root.join("home/alice/project")).unwrap();
+        std::fs::create_dir_all(root.join("opt/app")).unwrap();
         std::fs::create_dir_all(root.join("tmp/work")).unwrap();
         std::fs::create_dir_all(root.join("var/tmp/data")).unwrap();
         std::os::unix::fs::symlink(root.join("etc"), root.join("tmp/link_to_etc")).unwrap();
@@ -961,8 +972,12 @@ mod tests {
         for bad in [
             "/",
             "/etc",
+            "/etc/passwd",
+            "/etc/pki",
+            "/etc/shadow",
             "/usr",
             "/var",
+            "/var/log",
             "/bin",
             "/sbin",
             "/lib",
@@ -974,6 +989,9 @@ mod tests {
             "/run",
             "/home",
             "/root",
+            "/opt",
+            "/srv",
+            "/media",
             "/tmp",
             "/var/lib/kiri",
             "/tmp/../etc",
@@ -982,9 +1000,21 @@ mod tests {
             assert!(check_relabel_source(bad, &root).is_err(), "{bad} must be refused");
         }
 
-        for ok in ["/home/alice", "/home/alice/project", "/tmp/work", "/var/tmp/data"] {
+        for ok in ["/home/alice", "/home/alice/project", "/opt/app", "/tmp/work", "/var/tmp/data"] {
             check_relabel_source(ok, &root).unwrap_or_else(|e| panic!("{ok} should be allowed: {e}"));
         }
+
+        let loaded = Host::Loaded(Policy {
+            enforcing: true,
+            process: Context::parse("system_u:system_r:container_t:s0").unwrap(),
+            file: Context::parse("system_u:object_r:container_file_t:s0").unwrap(),
+            shared_file: "system_u:object_r:container_file_t:s0".into(),
+        });
+        assert!(!relabel_active(&[], false, &Host::Absent));
+        assert!(relabel_active(&[], false, &loaded));
+        assert!(!relabel_active(&["label=disable".into()], false, &loaded));
+        assert!(!relabel_active(&[], true, &loaded));
+        assert!(relabel_active(&["label=type:spc_t".into()], true, &loaded));
 
         let _ = std::fs::remove_dir_all(&root);
     }

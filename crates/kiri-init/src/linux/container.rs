@@ -2560,9 +2560,6 @@ fn parse_mount_lines_opts<'a>(
                 continue;
             }
             check_vm_mount_source(src)?;
-            if relabel.is_some() {
-                super::selinux::check_relabel_path(Path::new(src))?;
-            }
             // A missing source becomes a directory, as Docker does; one that is
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
@@ -6826,7 +6823,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_mount_lines_handles_selinux_relabel_and_rejects_bad_flags_or_roots() {
+    fn parse_mount_lines_handles_selinux_relabel_and_rejects_bad_flags() {
         let dir = std::env::temp_dir().join(format!("kiri-init-mount-relabel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let a = dir.join("a");
@@ -6836,22 +6833,30 @@ mod tests {
         let lines = [
             format!("{}\t/shared\trelabel=z", a.display()),
             format!("{}\t/priv\trelabel=Z,ro", b.display()),
+            "/tmp\t/host-tmp\trelabel=z".to_owned(),
         ];
         let parsed = super::parse_mount_lines(lines.iter().map(String::as_str)).unwrap();
         assert_eq!(parsed[0].relabel, Some(super::Relabel::Shared));
         assert!(!parsed[0].ro);
         assert_eq!(parsed[1].relabel, Some(super::Relabel::Private));
         assert!(parsed[1].ro);
+        assert_eq!(parsed[2].relabel, Some(super::Relabel::Shared));
 
         for bad in [
             format!("{}\t/x\trelabel=z,relabel=Z", a.display()),
             format!("{}\t/x\trelabel=bogus", a.display()),
             "tmpfs\t/x\ttmpfs,relabel=z".to_owned(),
-            "/\t/x\trelabel=Z".to_owned(),
-            "/etc\t/x\trelabel=z".to_owned(),
         ] {
             assert!(super::parse_mount_lines([bad.as_str()].into_iter()).is_err(), "{bad}");
         }
+        assert_eq!(
+            super::super::selinux::check_relabel_path(std::path::Path::new("/")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::super::selinux::check_relabel_path(std::path::Path::new("/tmp")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

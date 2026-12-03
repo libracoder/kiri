@@ -941,15 +941,11 @@ impl Spec {
         }
         if !self.mount_label.is_empty() {
             lines.push(super::selinux::guest_mount_line(&self.mount_label));
-        }
-        let needs_shared = !self.mount_label.is_empty()
-            || self.mounts.iter().any(|m| m.split('\t').nth(2).is_some_and(|w| w.split(',').any(|f| f == "relabel=z")));
-        if needs_shared
-            && let Some(shared) = super::selinux::shared_file_label()
-                .map(str::to_owned)
-                .or_else(|| super::selinux::shared_from_mount(&self.mount_label))
-        {
-            lines.push(super::selinux::guest_shared_line(&shared));
+            if let Some(shared) = super::selinux::shared_from_mount(&self.mount_label)
+                .or_else(|| super::selinux::shared_file_label().map(str::to_owned))
+            {
+                lines.push(super::selinux::guest_shared_line(&shared));
+            }
         }
         Ok(lines)
     }
@@ -4791,7 +4787,7 @@ impl Engine {
         // A bind source that is a link is followed again at every start, as
         // Docker does: re-pointing it between runs (a `current` release
         // link) mounts the new target; stale pre-fix mounts are refused here.
-        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info) {
+        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty()) {
             Ok(m) => m,
             Err(e) => {
                 self.fail_start(&id, &spec, &e);
@@ -8931,7 +8927,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
     if !matches!(op, kiri_proto::copy_op::IN | kiri_proto::copy_op::OUT | kiri_proto::copy_op::STAT) {
         return Ok((Vec::new(), flags));
     }
-    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info)?;
+    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty())?;
     let flags = if op == kiri_proto::copy_op::IN && spec.readonly_rootfs {
         flags | kiri_proto::copy_flags::READONLY_ROOTFS
     } else {

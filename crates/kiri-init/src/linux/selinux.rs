@@ -29,16 +29,21 @@ const FORBIDDEN_RELABEL_PATHS: &[&str] = &[
     "/boot",
     "/dev",
     "/etc",
+    "/etc/passwd",
+    "/etc/pki",
+    "/etc/shadow",
     "/home",
     "/lib",
     "/lib32",
     "/lib64",
     "/libx32",
+    "/media",
     "/opt",
     "/proc",
     "/root",
     "/run",
     "/sbin",
+    "/srv",
     "/sys",
     "/tmp",
     "/usr",
@@ -51,6 +56,7 @@ const FORBIDDEN_RELABEL_PATHS: &[&str] = &[
     "/var",
     "/var/lib",
     "/var/lib/kiri",
+    "/var/log",
     "/var/run",
 ];
 
@@ -369,13 +375,14 @@ pub fn relabel_tree_with(path: &Path, attr: &CStr, label: &str, root: &Path) -> 
     }
 
     let top_fd = open_dir_nofollow(libc::AT_FDCWD, &path_c)?;
-    fsetxattr_if_needed(top_fd.as_raw_fd(), attr, label)?;
     let top_list = fs::read_dir(format!("/proc/self/fd/{}", top_fd.as_raw_fd()))?;
     let mut stack: Vec<(OwnedFd, fs::ReadDir)> = vec![(top_fd, top_list)];
 
     while let Some((dir_fd, list)) = stack.last_mut() {
         let Some(next) = list.next() else {
-            stack.pop();
+            let (done_fd, _) = stack.pop().unwrap();
+            // Relabel each directory after its children so `path` itself is relabelled last.
+            fsetxattr_if_needed(done_fd.as_raw_fd(), attr, label)?;
             continue;
         };
         let entry = match next {
@@ -399,7 +406,6 @@ pub fn relabel_tree_with(path: &Path, attr: &CStr, label: &str, root: &Path) -> 
         if kind == libc::S_IFDIR {
             match open_dir_nofollow(dfd, &name_c) {
                 Ok(sub_fd) => {
-                    fsetxattr_if_needed(sub_fd.as_raw_fd(), attr, label)?;
                     let sub_list = match fs::read_dir(format!("/proc/self/fd/{}", sub_fd.as_raw_fd())) {
                         Ok(rd) => rd,
                         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,

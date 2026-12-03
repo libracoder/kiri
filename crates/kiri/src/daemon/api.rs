@@ -2216,16 +2216,33 @@ fn fresh_bind_sources_with(guest: &[String], info: &[Value], engine_socket: impl
 /// and `docker cp` time, refusing stale pre-fix `/mnt/mac` shares, symlink
 /// escapes, tab-smuggled `Destination` fields, and disallowed volume drivers,
 /// while refreshing Mac bind symlinks and Linux/WSL socket paths.
-pub(super) fn revalidate_and_refresh_mounts(engine: &Engine, guest: &[String], info: &[Value]) -> Result<Vec<String>, Error> {
-    revalidate_mounts_for(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"))
+pub(super) fn revalidate_and_refresh_mounts(
+    engine: &Engine,
+    guest: &[String],
+    info: &[Value],
+    selinux_relabels: bool,
+) -> Result<Vec<String>, Error> {
+    revalidate_mounts_for_selinux(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"), selinux_relabels)
 }
 
+#[cfg(test)]
 fn revalidate_mounts_for(
     engine: &Engine,
     guest: &[String],
     info: &[Value],
     engine_socket: impl Fn(&str) -> Option<String>,
     mac: bool,
+) -> Result<Vec<String>, Error> {
+    revalidate_mounts_for_selinux(engine, guest, info, engine_socket, mac, false)
+}
+
+fn revalidate_mounts_for_selinux(
+    engine: &Engine,
+    guest: &[String],
+    info: &[Value],
+    engine_socket: impl Fn(&str) -> Option<String>,
+    mac: bool,
+    selinux_relabels: bool,
 ) -> Result<Vec<String>, Error> {
     let mac_root = if mac { "/mnt/mac" } else { "" };
     for m in info {
@@ -2304,7 +2321,7 @@ fn revalidate_mounts_for(
                             "invalid mount source {src}: {mac_root} exists only inside the VM; name the Mac's own path, such as /Users/…"
                         )));
                     }
-                    if has_relabel {
+                    if has_relabel && selinux_relabels {
                         super::selinux::check_relabel_source(src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
                         if !mac && old_src.starts_with('/') {
                             super::selinux::check_relabel_source(old_src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
@@ -2885,7 +2902,28 @@ fn mounts(body: &Value, engine: &Engine, image: &kiri_image::Image) -> Result<Mo
     mounts_for(body, engine, image, &super::caller::Caller::Host)
 }
 
+#[cfg(test)]
+fn mounts_with_selinux(body: &Value, engine: &Engine, image: &kiri_image::Image, selinux_relabels: bool) -> Result<Mounts, Error> {
+    mounts_for_selinux(body, engine, image, &super::caller::Caller::Host, selinux_relabels)
+}
+
 fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: &super::caller::Caller) -> Result<Mounts, Error> {
+    let host = &body["HostConfig"];
+    let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
+    let unconfined_by_mode = host["Privileged"].as_bool().unwrap_or(false)
+        || host["IpcMode"].as_str() == Some("host")
+        || host["PidMode"].as_str() == Some("host");
+    let selinux_relabels = super::selinux::host_relabels(&security_opt, unconfined_by_mode);
+    mounts_for_selinux(body, engine, image, caller, selinux_relabels)
+}
+
+fn mounts_for_selinux(
+    body: &Value,
+    engine: &Engine,
+    image: &kiri_image::Image,
+    caller: &super::caller::Caller,
+    selinux_relabels: bool,
+) -> Result<Mounts, Error> {
     let wsl_distro = caller.wsl_distro();
     let host = &body["HostConfig"];
     let mounts = host["Mounts"].as_array().into_iter().flatten();
@@ -2969,7 +3007,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 if !src.starts_with('/') {
                     return Err(Error::BadRequest(format!("invalid mount source {src}: must be an absolute path")));
                 }
-                if !relabel.is_empty() {
+                if !relabel.is_empty() && selinux_relabels {
                     super::selinux::check_relabel_source(src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
                 }
                 // Where the source is on this machine: itself, or on a Mac
@@ -2986,7 +3024,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                     out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
                     return Ok(());
                 };
-                if !relabel.is_empty() && here != src {
+                if !relabel.is_empty() && selinux_relabels && here != src {
                     super::selinux::check_relabel_source(&here, std::path::Path::new("/")).map_err(Error::BadRequest)?;
                 }
                 prepare_bind_source(src, &here, create_missing)?;
@@ -3153,6 +3191,13 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
             let dst = i["Destination"].as_str().unwrap_or_default().trim_end_matches('/').to_owned();
             if out.info.iter().any(|m| m["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.as_str())) {
                 continue;
+            }
+            if selinux_relabels
+                && i["Type"] == "bind"
+                && line.split('\t').nth(2).is_some_and(|w| w.split(',').any(|f| matches!(f, "relabel=z" | "relabel=Z")))
+                && let Some(bsrc) = i["Source"].as_str()
+            {
+                super::selinux::check_relabel_source(bsrc, std::path::Path::new("/")).map_err(Error::BadRequest)?;
             }
             // The volume is the other container's too: kept, never taken
             // with this one on `--rm`.
@@ -10566,31 +10611,56 @@ mod resources_disk_tests {
             assert!(matches!(parse_volumes_from(&format!("db:{bad_mode}")), Err(Error::BadRequest(_))));
         }
 
-        // 3. Dangerous host roots (`/`, `/etc`, `/usr`, `/var`, `/tmp`) are refused with `:z` or `:Z`.
-        for bad_root in ["/", "/etc", "/usr", "/var", "/bin", "/tmp"] {
-            let Err(err) = mounts(
+        // 3. When SELinux relabelling is active, dangerous host roots (`/`, `/etc`, `/etc/passwd`, `/usr`, `/var`, `/tmp`)
+        //    are refused; when SELinux relabelling is inactive (macOS, Windows, Ubuntu, `--privileged`, or `label=disable`),
+        //    `:z` and `:Z` remain a non-breaking no-op matching Docker 29 / `opencontainers/selinux`.
+        for bad_root in ["/", "/etc", "/etc/passwd", "/usr", "/var", "/bin", "/tmp"] {
+            let Err(err) = mounts_with_selinux(
                 &json!({"HostConfig": {"Binds": [format!("{bad_root}:/mnt:Z")]}}),
                 &engine,
                 &image,
+                true,
             ) else {
-                panic!("expected {bad_root} relabel to fail");
+                panic!("expected {bad_root} relabel to fail when SELinux relabelling is active");
             };
             let Error::BadRequest(msg) = err else { panic!("{bad_root}: {err:?}") };
             if bad_root != "/" {
                 assert!(msg.contains("SELinux relabelling"), "{bad_root}: {msg}");
             }
         }
-
-        // Revalidation at start/cp also blocks tampered relabel options or dangerous sources.
         assert!(
-            revalidate_mounts_for(
+            mounts_with_selinux(
+                &json!({"HostConfig": {"Binds": ["/tmp:/mnt:z"]}}),
+                &engine,
+                &image,
+                false,
+            )
+            .is_ok(),
+            "non-SELinux hosts and label=disable must allow -v /tmp:/mnt:z as a no-op"
+        );
+
+        // Revalidation at start/cp blocks dangerous sources when `selinux_relabels` is true and always blocks tampered relabel options.
+        assert!(
+            revalidate_mounts_for_selinux(
                 &engine,
                 &["/etc\t/mnt\trelabel=Z".to_owned()],
                 &[json!({"Type": "bind", "Source": "/etc", "Destination": "/mnt", "Mode": "Z", "RW": true})],
                 |_| None,
                 false,
+                true,
             )
             .is_err()
+        );
+        assert!(
+            revalidate_mounts_for_selinux(
+                &engine,
+                &["/tmp\t/mnt\trelabel=z".to_owned()],
+                &[json!({"Type": "bind", "Source": "/tmp", "Destination": "/mnt", "Mode": "z", "RW": true})],
+                |_| None,
+                false,
+                false,
+            )
+            .is_ok()
         );
         assert!(
             revalidate_mounts_for(
@@ -10638,8 +10708,15 @@ mod resources_disk_tests {
         assert!(inspected.get("MountLabel").is_some());
         assert_eq!(inspected["Mounts"][0]["Mode"], "z");
 
-        // Verify Spec::start_opts and Spec::exec_opts carry SELinux labels across start and exec.
-        let mut labeled_spec = engine.with(&cid, |c| c.spec.clone()).unwrap();
+        // Verify Spec::start_opts and Spec::exec_opts carry SELinux labels across start and exec,
+        // and omit `selinux-mount` / `selinux-shared` when `mount_label` is empty (`label=disable` or `--privileged`).
+        let mut unlabeled_spec = engine.with(&cid, |c| c.spec.clone()).unwrap();
+        unlabeled_spec.process_label.clear();
+        unlabeled_spec.mount_label.clear();
+        let u_opts = unlabeled_spec.start_opts(false).unwrap();
+        assert!(!u_opts.iter().any(|l| l.starts_with("selinux")), "{u_opts:?}");
+
+        let mut labeled_spec = unlabeled_spec;
         labeled_spec.process_label = "system_u:system_r:container_t:s0:c5,c9".into();
         labeled_spec.mount_label = "system_u:object_r:container_file_t:s0:c5,c9".into();
         let s_opts = labeled_spec.start_opts(false).unwrap();
