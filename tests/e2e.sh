@@ -2481,6 +2481,20 @@ t update-clear-cpu-quota "-1 60000 0|max 60000|max 60000" bash -ec "
   echo \"\$config|\$live|\$again\"
 "
 t update-kept "268435456" bash -c "$D restart -t 1 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
+t update-clear-pids-limit "64|0|max|max|23" bash -ec "
+  id=\$($D run -d --network none --pids-limit 64 alpine sleep 120)
+  trap '$D rm -f \"\$id\" >/dev/null' EXIT
+  pids() { $D exec \"\$id\" cat /sys/fs/cgroup/pids.max; }
+  $D update --cpu-shares 512 \"\$id\" >/dev/null
+  kept=\$(pids)
+  $D update --pids-limit=-1 \"\$id\" >/dev/null
+  config=\$($D inspect -f '{{json .HostConfig.PidsLimit}}' \"\$id\")
+  live=\$(pids)
+  $D restart -t 1 \"\$id\" >/dev/null
+  restarted=\$(pids)
+  $D update --pids-limit=23 \"\$id\" >/dev/null
+  echo \"\$kept|\$config|\$live|\$restarted|\$(pids)\"
+"
 t update-restart-policy "always" bash -c "$D update --restart always lim >/dev/null && $D inspect -f '{{.HostConfig.RestartPolicy.Name}}' lim"
 t restart-policy-refused "update=1 policy=no run=125" bash -c "
   $D rm -f lim-restart lim-negative-restart >/dev/null 2>&1
