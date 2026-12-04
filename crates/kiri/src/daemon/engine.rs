@@ -6115,25 +6115,45 @@ impl Engine {
         }
     }
 
-    /// Running containers' domains, for the router's "not found" page.
-    pub fn domains(&self) -> Vec<String> {
+    /// Running containers for the router's index page: where each answers,
+    /// and its Compose project. Earliest `(created, id)` wins a
+    /// domain two containers claim, as `route` resolves it.
+    pub fn index(&self) -> Vec<super::domains::IndexEntry> {
         let suffix = if super::dns::installed() { "kiri.local" } else { "kiri.localhost" };
         let mut v = self.each(|c| {
             if c.status != Status::Running || (c.spec.network_mode != "host" && c.ip.is_none()) {
                 return None;
             }
+            let label = |k: &str| c.spec.labels.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let (project, service) = (label("com.docker.compose.project"), label("com.docker.compose.service"));
+            let compose = valid_domain_name(&project) && valid_domain_name(&service);
             let chosen = c
                 .spec
                 .labels
                 .get(DOMAIN_LABEL)
                 .and_then(|v| v.as_str())
                 .and_then(|raw| raw.split(',').map(own_name).find(|d| !d.is_empty()));
-            let base = chosen.or_else(|| valid_domain_name(&c.name).then(|| c.name.to_ascii_lowercase()))?;
-            Some(format!("{base}.{suffix}"))
+            let base = if compose && chosen.is_none() {
+                format!("{}.{}", service.to_ascii_lowercase(), project.to_ascii_lowercase())
+            } else {
+                chosen.or_else(|| valid_domain_name(&c.name).then(|| c.name.to_ascii_lowercase()))?
+            };
+            Some((
+                c.created,
+                c.id.clone(),
+                super::domains::IndexEntry {
+                    domain: format!("{base}.{suffix}"),
+                    name: c.name.clone(),
+                    project: compose.then_some(project),
+                    service: compose.then_some(service),
+                },
+            ))
         });
-        v.sort();
-        v.dedup();
-        v
+        v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<_> = v.into_iter().filter(|(_, _, e)| seen.insert(e.domain.clone())).map(|(_, _, e)| e).collect();
+        out.sort_by(|a, b| a.domain.cmp(&b.domain));
+        out
     }
 
     /// Containers attached to a network.
@@ -13197,8 +13217,8 @@ mod exit_forwards_tests {
         }
         assert_eq!(engine.route("custom.kiri.localhost").unwrap().id, spoof_id);
 
-        // `domains()` deduplicates, excludes unroutable `blackhole`, and rejects invalid domain syntax.
-        let listed = engine.domains();
+        // `index()` deduplicates, excludes unroutable `blackhole`, and rejects invalid domain syntax.
+        let listed: Vec<String> = engine.index().into_iter().map(|e| e.domain).collect();
         assert_eq!(listed.iter().filter(|d| d.starts_with("custom.")).count(), 1, "{listed:?}");
         assert!(!listed.iter().any(|d| d.starts_with("blackhole.") || d.contains('/')), "{listed:?}");
 
