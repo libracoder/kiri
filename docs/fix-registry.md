@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1166 Refuse an unsupported custom cgroup parent at create (unreleased)
+- Fixes: the `CgroupParent` item in #213 (`docker create --cgroup-parent` silently accepted a parent the engine did not apply)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::create_refuses_a_custom_cgroup_parent_before_allocating_resources`
+
 ### #1194 Windows: elevate offline `ext4.vhdx` compaction via UAC and wait for `vmwp.exe` lock release (unreleased)
 - Fixes: #1194 (`storage::compact_vhdx` ran `Optimize-VHD` and `diskpart.exe` via un-elevated `CreateProcessW`, failing with Win32 `ERROR_ELEVATION_REQUIRED` (`os error 740`) when `kiri-win.exe` ran under a standard desktop user token or when a second "Run as administrator" launch delegated via `WM_SHOW` to the non-elevated tray instance, ran compaction before `vmwp.exe` or sibling WSL 2 distros released `ext4.vhdx`, and decoded `diskpart.exe` OEM output as WSL UTF-16LE)
 - Caused: none known
