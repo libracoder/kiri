@@ -53,6 +53,7 @@ link-missing	#600	a missing --link container was a 404, so the docker CLI pulled
 netns-missing	#600	a missing --network container: was a 404, so the docker CLI pulled the image first
 limit-shares-default	#612	--cpu-shares 1024, Docker's default, gave less CPU weight than setting nothing
 limit-shares-inspect	#612	inspect did not give back the --cpu-shares asked for
+crates/kiri/src/daemon/api.rs::create_refuses_a_custom_cgroup_parent_before_allocating_resources	#213	container create accepted a custom cgroup parent and then ran the container in the engine's own cgroup
 update-clear-cpu-quota	#129	docker update --cpu-quota=-1 succeeded but kept throttling the container, including after a restart
 crates/kiri/src/daemon/api.rs::a_cpu_quota_can_be_removed_and_set_again	#129	limits_from and Limits did not preserve signed --cpu-quota=-1 across create, update, --cpus, period-only updates, and persisted 0.3.0 records
 crates/kiri/src/daemon/api.rs::cpu_limits_validate_bounds_reject_conflicts_and_match_docker_inspect	#1120	limits_from accepted out-of-range CpuPeriod, CpuQuota, and sub-0.01 NanoCpus (truncating 1..=9999 to unlimited), conflated NanoCpus with CpuQuota/CpuPeriod in inspect, and accepted conflicting NanoCpus and CpuQuota/CpuPeriod options
