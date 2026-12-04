@@ -175,6 +175,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri/src/daemon/nativebuild.rs::forge_build_tracks_live_progress_steps_logs_warnings_and_persists_history`, `crates/kiri/src/daemon/nativebuild.rs::forge_unterminated_printf_cached_is_not_counted_as_cache_hit`, `crates/kiri/src/daemon/nativebuild.rs::forge_history_index_reads_summaries_without_step_logs_and_keeps_running_builds`, `crates/kiri/src/daemon/nativebuild.rs::forge_list_snapshot_keeps_build_completing_between_active_and_disk_reads`, `crates/kiri/src/daemon/nativebuild.rs::forge_history_index_file_cannot_collide_with_build_id_endpoints`, `crates/kiri/src/daemon/nativebuild.rs::forge_build_caps_total_logs_steps_and_warnings`, `crates/kiri/src/builds.rs::forge_and_buildkit_lists_merge_newest_first_and_validate_ids`, `crates/kiri/src/builds.rs::merge_keeps_buildx_builder_named_forge_separate_and_preserves_running_over_limit`, `crates/kiri/src/builds.rs::buildkit_detail_and_layers_emit_source_and_status_and_evict_cache`, `tests/ui/builds-running.js`
 
+### #1166 Refuse an unsupported custom cgroup parent at create (unreleased)
+- Fixes: the `CgroupParent` item in #213 (`docker create --cgroup-parent` silently accepted a parent the engine did not apply)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::create_refuses_a_custom_cgroup_parent_before_allocating_resources`
+
 ### #1194 Windows: elevate offline `ext4.vhdx` compaction via UAC and wait for `vmwp.exe` lock release (unreleased)
 - Fixes: #1194 (`storage::compact_vhdx` ran `Optimize-VHD` and `diskpart.exe` via un-elevated `CreateProcessW`, failing with Win32 `ERROR_ELEVATION_REQUIRED` (`os error 740`) when `kiri-win.exe` ran under a standard desktop user token or when a second "Run as administrator" launch delegated via `WM_SHOW` to the non-elevated tray instance, ran compaction before `vmwp.exe` or sibling WSL 2 distros released `ext4.vhdx`, and decoded `diskpart.exe` OEM output as WSL UTF-16LE)
 - Caused: non-OEM Unicode paths under `diskpart /s` (`kiri-admin.ps1 -CompactVhdx -NoOptimizeVhd` and `compact_vhdx_diskpart_direct`) lost non-OEM characters in `OEMCP`, resolved by temporary NTFS junction/hardlink aliasing

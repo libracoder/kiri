@@ -4090,6 +4090,9 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         return Err(Error::BadRequest("no image specified".into()));
     }
     let host = &body["HostConfig"];
+    if !host["CgroupParent"].is_null() && host["CgroupParent"] != "" {
+        return Err(Error::BadRequest("unsupported --cgroup-parent: Kiri manages the parent cgroup for its containers".into()));
+    }
     let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
     // A seccomp profile Kiri cannot apply fails the create, before anything
     // (volumes) is made for it.
@@ -6340,6 +6343,39 @@ mod tests {
             };
             assert_eq!(actual, expected, "{policy}");
         }
+    }
+
+    #[test]
+    fn create_refuses_a_custom_cgroup_parent_before_allocating_resources() {
+        let (root, engine) = engine_in("cgroup-parent", false);
+        let mut image = test_image("cgroup-test:1");
+        image.platform = format!("linux/{}", go_arch());
+        engine.store.put_image(image).unwrap();
+        let make = |name: &str, mut host: Value| {
+            host["NetworkMode"] = json!("none");
+            let body = json!({"Image": "cgroup-test:1", "Cmd": ["true"], "HostConfig": host});
+            let req = Request::internal("POST", "/containers/create", &[("name", name)], serde_json::to_vec(&body).unwrap());
+            create(&req, &engine)
+        };
+        let refused = make(
+            "custom-parent",
+            json!({"CgroupParent": "tenant.slice", "Binds": ["parent-data:/data"]}),
+        );
+        assert!(
+            matches!(refused, Err(Error::BadRequest(ref message)) if message.contains("--cgroup-parent")),
+            "{refused:?}"
+        );
+        assert!(engine.resolve("custom-parent").is_err());
+        assert!(engine.volume_get("parent-data").is_none());
+        for (name, host) in [
+            ("absent", json!({})),
+            ("empty", json!({"CgroupParent": ""})),
+            ("null", json!({"CgroupParent": null})),
+        ] {
+            make(name, host).unwrap();
+        }
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
