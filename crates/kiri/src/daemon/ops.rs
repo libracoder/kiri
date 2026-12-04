@@ -27,6 +27,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
     Some(match (m, p) {
         ("GET", "/events") => events(req, engine, w),
         ("GET", "/system/df") => reply(w, system_df(engine), 200),
+        ("GET", "/kiri/disk-usage") => reply(w, system_df_with(engine, false), 200),
         ("GET", "/kiri/volumes/sizes") => reply(w, volume_sizes(engine), 200),
         ("POST", "/containers/prune") => reply(w, container_prune(req, engine), 200),
         ("POST", "/images/prune") => reply(w, image_prune(req, engine), 200),
@@ -491,12 +492,21 @@ impl DiskUsage {
 /// guest doesn't answer, so does every layer, and containers and volumes go
 /// unmeasured, as before.
 fn system_df(engine: &Engine) -> Result<Value, Error> {
+    system_df_with(engine, true)
+}
+
+/// `system df`, booting a sleeping VM to measure it only when `wake` is set.
+/// Settings > Storage asks with `wake` off (`GET /kiri/disk-usage`), so opening
+/// it never starts the VM: asleep, layers count at their download size and
+/// containers and volumes go unmeasured, as when the guest doesn't answer.
+fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     let images = engine.store.images()?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
-    let measured = {
+    let link = if wake { engine.vm().ok() } else { engine.awake_link() };
+    let measured = link.and_then(|vm| {
         let _awake = engine.hold_awake();
-        engine.vm().ok().and_then(|vm| vm.usage(std::time::Duration::from_secs(120)))
-    };
+        vm.usage(std::time::Duration::from_secs(120))
+    });
     let du = measured.as_deref().map(DiskUsage::parse);
     if let Some(d) = &du {
         engine.cache_volume_sizes(None, d.volumes.clone());

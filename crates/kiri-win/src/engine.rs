@@ -2026,6 +2026,14 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "volumesizes" => {
             spawn_volume_sizes();
         }
+        // Settings > Storage: what uses Kiri's space, without waking the VM.
+        "diskusage" => {
+            crate::win::spawn_logged("kiri-disk-usage", || {
+                let mut v = if crate::serve::is_stopped() { json!({}) } else { client::get_background("/kiri/disk-usage").unwrap_or_else(|_| json!({})) };
+                v["type"] = "diskusage".into();
+                emit(v.to_string());
+            });
+        }
         "storagepick" => {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {
                 if let Some(p) = path {

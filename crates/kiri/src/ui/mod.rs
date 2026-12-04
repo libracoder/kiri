@@ -884,6 +884,14 @@ fn storage_status() {
     }
 }
 
+/// Settings > Storage: the engine's disk usage (images, containers, volumes,
+/// build cache), as `docker system df` reports it, for the usage bar.
+fn disk_usage() {
+    let mut v = client::get_background("/kiri/disk-usage").unwrap_or_else(|_| serde_json::json!({}));
+    v["type"] = "diskusage".into();
+    emit(v.to_string());
+}
+
 /// Volumes view: reads each volume's disk usage asynchronously without waking
 /// a sleeping VM or blocking `refresh()`. Single-flight with coalesced re-run
 /// so repeated UI messages never accumulate background threads.
@@ -3123,6 +3131,11 @@ fn handle_with(
         }
         "volumesizes" => {
             spawn_volume_sizes();
+            Ok(())
+        }
+        // Settings > Storage: what uses Kiri's space, without waking the VM.
+        "diskusage" => {
+            std::thread::spawn(disk_usage);
             Ok(())
         }
         "storagepick" => {
