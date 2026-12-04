@@ -6,7 +6,8 @@
 //! `k8s.io`), their logs (logs.rs), ExecSync, and the streaming server
 //! for exec, attach and port-forward (stream.rs). The ImageService
 //! (image.rs): pull, list, status, remove and ImageFsInfo, over the same
-//! blobs Docker's images use.
+//! blobs Docker's images use. Each list call has a Stream* twin (KEP-5825)
+//! that sends the same list in messages of at most 100 items.
 
 mod containers;
 mod image;
@@ -38,6 +39,10 @@ pub const NS: &str = "k8s.io";
 /// GetContainerEvents subscribers, and events queued for each.
 const MAX_SUBSCRIBERS: usize = 64;
 const EVENT_QUEUE: usize = 1024;
+
+/// Items in each message of the Stream* list calls (KEP-5825). Every
+/// message holds at least one: an empty list is no message at all.
+const STREAM_CHUNK: usize = 100;
 
 /// The CRI version Kiri speaks, and the kubelet's own `Version` field.
 const API_VERSION: &str = "v1";
@@ -137,6 +142,28 @@ impl tokio_stream::Stream for Events {
     fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
         self.0.poll_recv(cx).map(|o| o.map(Ok))
     }
+}
+
+/// A list cut into messages of at most `STREAM_CHUNK` items, in order.
+fn chunks<T>(items: Vec<T>) -> Vec<Vec<T>> {
+    let mut out = Vec::with_capacity(items.len().div_ceil(STREAM_CHUNK));
+    let mut it = items.into_iter().peekable();
+    while it.peek().is_some() {
+        out.push(it.by_ref().take(STREAM_CHUNK).collect());
+    }
+    out
+}
+
+/// A Stream* call's answer: the list its List twin gives, each message
+/// made by `wrap`, then the end of the stream.
+fn chunked<T, R: Send + 'static>(items: Vec<T>, wrap: impl Fn(Vec<T>) -> R) -> BoxStream<R> {
+    let msgs: Vec<Result<R, Status>> = chunks(items).into_iter().map(|c| Ok(wrap(c))).collect();
+    Box::pin(tokio_stream::iter(msgs))
+}
+
+/// ListPodSandboxMetrics' list.
+fn pod_metrics(ctx: &Ctx) -> Vec<pb::PodSandboxMetrics> {
+    pods::list_stats(ctx, None).iter().map(metrics::of_pod).collect()
 }
 
 fn peer_of<T>(req: &Request<T>) -> Option<Peer> {
@@ -270,6 +297,11 @@ impl runtime_service_server::RuntimeService for Runtime {
         run(&self.0, move |ctx| Ok(pb::ListPodSandboxResponse { items: pods::list(ctx, f) })).await
     }
 
+    async fn stream_pod_sandboxes(&self, req: Request<pb::StreamPodSandboxesRequest>) -> Result<Response<BoxStream<pb::StreamPodSandboxesResponse>>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(chunked(pods::list(ctx, f), |pod_sandboxes| pb::StreamPodSandboxesResponse { pod_sandboxes }))).await
+    }
+
     async fn create_container(&self, req: Request<pb::CreateContainerRequest>) -> Result<Response<pb::CreateContainerResponse>, Status> {
         let peer = peer_of(&req);
         let r = req.into_inner();
@@ -295,6 +327,11 @@ impl runtime_service_server::RuntimeService for Runtime {
     async fn list_containers(&self, req: Request<pb::ListContainersRequest>) -> Result<Response<pb::ListContainersResponse>, Status> {
         let f = req.into_inner().filter;
         run(&self.0, move |ctx| Ok(pb::ListContainersResponse { containers: containers::list(ctx, f) })).await
+    }
+
+    async fn stream_containers(&self, req: Request<pb::StreamContainersRequest>) -> Result<Response<BoxStream<pb::StreamContainersResponse>>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(chunked(containers::list(ctx, f), |containers| pb::StreamContainersResponse { containers }))).await
     }
 
     async fn container_status(&self, req: Request<pb::ContainerStatusRequest>) -> Result<Response<pb::ContainerStatusResponse>, Status> {
@@ -344,6 +381,11 @@ impl runtime_service_server::RuntimeService for Runtime {
         run(&self.0, move |ctx| Ok(pb::ListContainerStatsResponse { stats: containers::list_stats(ctx, f) })).await
     }
 
+    async fn stream_container_stats(&self, req: Request<pb::StreamContainerStatsRequest>) -> Result<Response<BoxStream<pb::StreamContainerStatsResponse>>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(chunked(containers::list_stats(ctx, f), |container_stats| pb::StreamContainerStatsResponse { container_stats }))).await
+    }
+
     async fn pod_sandbox_stats(&self, req: Request<pb::PodSandboxStatsRequest>) -> Result<Response<pb::PodSandboxStatsResponse>, Status> {
         let id = req.into_inner().pod_sandbox_id;
         run(&self.0, move |ctx| pods::stats(ctx, &id).map(|s| pb::PodSandboxStatsResponse { stats: Some(s) })).await
@@ -354,12 +396,21 @@ impl runtime_service_server::RuntimeService for Runtime {
         run(&self.0, move |ctx| Ok(pb::ListPodSandboxStatsResponse { stats: pods::list_stats(ctx, f) })).await
     }
 
+    async fn stream_pod_sandbox_stats(&self, req: Request<pb::StreamPodSandboxStatsRequest>) -> Result<Response<BoxStream<pb::StreamPodSandboxStatsResponse>>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(chunked(pods::list_stats(ctx, f), |pod_sandbox_stats| pb::StreamPodSandboxStatsResponse { pod_sandbox_stats }))).await
+    }
+
     async fn list_metric_descriptors(&self, _: Request<pb::ListMetricDescriptorsRequest>) -> Result<Response<pb::ListMetricDescriptorsResponse>, Status> {
         Ok(Response::new(pb::ListMetricDescriptorsResponse { descriptors: metrics::descriptors() }))
     }
 
     async fn list_pod_sandbox_metrics(&self, _: Request<pb::ListPodSandboxMetricsRequest>) -> Result<Response<pb::ListPodSandboxMetricsResponse>, Status> {
-        run(&self.0, move |ctx| Ok(pb::ListPodSandboxMetricsResponse { pod_metrics: pods::list_stats(ctx, None).iter().map(metrics::of_pod).collect() })).await
+        run(&self.0, move |ctx| Ok(pb::ListPodSandboxMetricsResponse { pod_metrics: pod_metrics(ctx) })).await
+    }
+
+    async fn stream_pod_sandbox_metrics(&self, _: Request<pb::StreamPodSandboxMetricsRequest>) -> Result<Response<BoxStream<pb::StreamPodSandboxMetricsResponse>>, Status> {
+        run(&self.0, move |ctx| Ok(chunked(pod_metrics(ctx), |pod_sandbox_metrics| pb::StreamPodSandboxMetricsResponse { pod_sandbox_metrics }))).await
     }
 
     async fn get_container_events(&self, _: Request<pb::GetEventsRequest>) -> Result<Response<BoxStream<pb::ContainerEventResponse>>, Status> {
@@ -435,6 +486,15 @@ mod tests {
         assert_eq!((c[0].status, c[1].status, c[1].reason.as_str(), c[1].message.as_str()), (true, false, "NetworkPluginNotReady", "no network config in /etc/cni/net.d"));
         let c = conditions(true, cni_ready(&Err("x".into())));
         assert_eq!(c[1].reason, "KiriStopped");
+    }
+
+    #[test]
+    fn stream_messages_hold_1_to_100_items_in_order() {
+        for (n, sizes) in [(0, vec![]), (1, vec![1]), (99, vec![99]), (100, vec![100]), (101, vec![100, 1]), (250, vec![100, 100, 50]), (300, vec![100, 100, 100])] {
+            let c = chunks((0..n).collect::<Vec<u32>>());
+            assert_eq!(c.iter().map(Vec::len).collect::<Vec<_>>(), sizes, "{n} items");
+            assert_eq!(c.concat(), (0..n).collect::<Vec<_>>(), "{n} items: each once, in order");
+        }
     }
 
     #[test]

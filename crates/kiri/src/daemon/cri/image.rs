@@ -13,10 +13,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kiri_api_proto::runtime::v1::{
-    image_service_server, AuthConfig, FilesystemIdentifier, FilesystemUsage, Image, ImageFsInfoRequest, ImageFsInfoResponse, ImageSpec, ImageStatusRequest, ImageStatusResponse, Int64Value, ListImagesRequest,
-    ListImagesResponse, PullImageRequest, PullImageResponse, RemoveImageRequest, RemoveImageResponse, UInt64Value,
+    image_service_server, AuthConfig, FilesystemIdentifier, FilesystemUsage, Image, ImageFilter, ImageFsInfoRequest, ImageFsInfoResponse, ImageSpec, ImageStatusRequest, ImageStatusResponse, Int64Value,
+    ListImagesRequest, ListImagesResponse, PullImageRequest, PullImageResponse, RemoveImageRequest, RemoveImageResponse, StreamImagesRequest, StreamImagesResponse, UInt64Value,
 };
 use kiri_image::Reference;
+use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 
 use crate::daemon::containerd::transfer::{self, Asker, Progress};
@@ -134,6 +135,14 @@ fn to_pb(f: &Found) -> Image {
     }
 }
 
+/// ListImages' list: the image the filter names, or every one.
+fn list(ctx: &Ctx, f: Option<ImageFilter>) -> Vec<Image> {
+    match f.and_then(|f| f.image).map(|i| i.image).filter(|i| !i.is_empty()) {
+        Some(w) => find(ctx, &w).iter().map(to_pb).collect(),
+        None => grouped(ctx).values().map(to_pb).collect(),
+    }
+}
+
 fn credentials(a: AuthConfig) -> Option<kiri_image::Credentials> {
     let c = kiri_image::Credentials {
         username: a.username,
@@ -153,14 +162,17 @@ fn spec_of(s: Option<ImageSpec>) -> Result<String, Status> {
 #[tonic::async_trait]
 impl image_service_server::ImageService for Images {
     async fn list_images(&self, req: Request<ListImagesRequest>) -> Result<Response<ListImagesResponse>, Status> {
-        let want = req.into_inner().filter.and_then(|f| f.image).map(|i| i.image).filter(|i| !i.is_empty());
+        let f = req.into_inner().filter;
         let ctx = self.0.clone();
-        let images = blocking(move || match want {
-            Some(w) => find(&ctx, &w).iter().map(to_pb).collect(),
-            None => grouped(&ctx).values().map(to_pb).collect(),
-        })
-        .await?;
+        let images = blocking(move || list(&ctx, f)).await?;
         Ok(Response::new(ListImagesResponse { images }))
+    }
+
+    async fn stream_images(&self, req: Request<StreamImagesRequest>) -> Result<Response<BoxStream<StreamImagesResponse>>, Status> {
+        let f = req.into_inner().filter;
+        let ctx = self.0.clone();
+        let images = blocking(move || list(&ctx, f)).await?;
+        Ok(Response::new(super::chunked(images, |images| StreamImagesResponse { images })))
     }
 
     /// A missing image is no error: `image` is left out.
