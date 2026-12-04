@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1198 Network & registries: add SOCKS5 proxy support and Docker Hub TLS reset guidance (unreleased)
+- Fixes: no issue (macOS `scutil --proxy` ignored `SOCKSEnable`/`SOCKSProxy`/`SOCKSPort`, Windows `Internet Settings\ProxyServer` ignored `socks=` entries, `kiri-image` and Kiri's HTTP clients lacked pure-Rust RFC 1928 / RFC 1929 SOCKS5 `CONNECT` tunnelling and remote domain resolution, and Docker Hub TLS handshake resets or un-evaluated PAC scripts surfaced raw transport errors without `Settings -> Registries` or `Settings -> Network` guidance; diagnostic report `930d05`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-image/tests/socks5_proxy.rs::socks5_tunnels_tls_registry_with_auth_remote_dns_and_no_proxy_bypass`, `crates/kiri/src/daemon/proxy.rs::scutil_and_custom_urls_support_socks5_and_container_loopback_rewrite`, `crates/kiri-win/src/engine.rs::windows_proxy_parses_socks_and_relays_loopback_ports`, `crates/kiri/src/daemon/api.rs::failed_pulls_say_what_to_fix`
+
 ### #1175 UI: preserve per-container Terminal command history across page visits (unreleased)
 - Fixes: #1175 (`openDetail()` reset `term.history` to `[]` and left `#term-in` un-cleared on the shared `termEl` element, so leaving a Compose service or standalone container page and reopening its Terminal tab lost all previously executed commands for `ArrowUp` and `ArrowDown`)
 - Caused: none known

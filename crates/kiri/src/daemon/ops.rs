@@ -723,7 +723,9 @@ fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
 fn search(req: &Request) -> Result<Value, Error> {
     let term = req.query("term").unwrap_or_default();
     let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
-    let results = kiri_image::Client::new().search(term, limit).map_err(|e| Error::BadRequest(format!("search failed: {e}")))?;
+    let results = kiri_image::Client::new()
+        .search(term, limit)
+        .map_err(|e| Error::BadRequest(format!("search failed: {}", super::api::format_registry_transport_error(&e, "docker.io", false))))?;
     let f = filters(req, &["is-official", "is-automated", "stars"])?;
     let rows: Vec<Value> = results
         .into_iter()

@@ -246,7 +246,10 @@ fn ensure_image(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<kiri_image
     let reference = Reference::parse(PINNED).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     let pulled = Client::new()
         .pull(&engine.store, &reference, &Platform::host_linux(), &|_| {})
-        .map_err(|e| Error::Io(io::Error::other(format!("pulling {IMAGE}: {e}"))))?;
+        .map_err(|e| {
+            let detail = super::api::format_registry_transport_error(&e, &reference.registry, true);
+            Error::Io(io::Error::other(format!("pulling {IMAGE}: {detail}")))
+        })?;
     if !is_pinned(&engine.store, &pulled) {
         let _ = engine.store.remove_image(&pulled.name);
         return Err(Error::Io(io::Error::other(format!("pulled {PINNED} did not match pinned BuildKit config"))));

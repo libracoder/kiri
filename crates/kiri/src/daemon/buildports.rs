@@ -1330,7 +1330,7 @@ impl Ports {
             .map_err(|e| match e {
                 kiri_image::registry::Error::NotFound(m) => Error::NotFound(m),
                 kiri_image::registry::Error::Cancelled => Error::Io(io::Error::other(crate::forge_rpc::CANCELED)),
-                e => Error::Io(io::Error::other(e.to_string())),
+                e => Error::Io(io::Error::other(super::api::format_registry_transport_error(&e, &r.registry, true))),
             })?;
         self.engine.emit_image("pull", &image.config_digest, &image.name);
         match self.resolve_local(reference, &image.name, &[&image.platform])? {

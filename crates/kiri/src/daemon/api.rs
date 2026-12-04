@@ -1306,7 +1306,7 @@ fn resources_payload(
 /// no_proxy: [..], pac}`, used while the mode is "system".
 fn set_host_proxy(req: &Request) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-    let url = |k: &str| body[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(|v| if v.contains("://") { v.to_owned() } else { format!("http://{v}") });
+    let url = |k: &str| body[k].as_str().and_then(super::proxy::normalize_proxy_url);
     let no_proxy = body["no_proxy"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_owned).collect();
     super::proxy::set_host(super::proxy::Effective { http: url("http"), https: url("https"), no_proxy, pac: body["pac"].as_bool().unwrap_or(false) });
     // kiri-win's relay to Windows' loopback: {"7892": 41234}. A kiri-win
@@ -1333,14 +1333,26 @@ fn set_host_roots(req: &Request, caller: &Caller) -> Result<Value, Error> {
     super::hostroots::set(&body).map_err(Error::Io)
 }
 
+fn validate_custom_proxy(k: &str, v: &str) -> Result<(), Error> {
+    if v.is_empty() {
+        return Ok(());
+    }
+    match ureq::Proxy::new(v) {
+        Ok(p) if matches!(p.protocol(), ureq::ProxyProtocol::Socks4 | ureq::ProxyProtocol::Socks4A) => {
+            Err(Error::BadRequest(format!("{k} proxy: SOCKS4 is not supported; use socks5:// or socks5h://")))
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::BadRequest(format!("{k} proxy: not a proxy address: {v}"))),
+    }
+}
+
 fn set_proxy(req: &Request) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let mode = body["mode"].as_str().filter(|m| ["system", "custom", "none"].contains(m)).ok_or_else(|| Error::BadRequest("mode must be system, custom or none".into()))?;
     let field = |k: &str| body[k].as_str().unwrap_or("").trim().to_owned();
-    for k in ["http", "https"] {
-        let v = field(k);
-        if mode == "custom" && !v.is_empty() && ureq::Proxy::new(&v).is_err() {
-            return Err(Error::BadRequest(format!("{k} proxy: not a proxy address: {v}")));
+    if mode == "custom" {
+        for k in ["http", "https"] {
+            validate_custom_proxy(k, &field(k))?;
         }
     }
     super::proxy::save(&json!({"mode": mode, "http": field("http"), "https": field("https"), "no_proxy": field("no_proxy"), "containers": body["containers"].as_bool().unwrap_or(false)}))
@@ -1594,7 +1606,10 @@ fn auth(req: &Request) -> Result<Value, Error> {
         Err(kiri_image::registry::Error::Status { status: 401 | 403, body, .. }) => {
             Err(Error::Unauthorized(if body.is_empty() { "unauthorized: incorrect username or password".into() } else { body }))
         }
-        Err(e) => Err(Error::BadRequest(format!("login to {server} failed: {e}"))),
+        Err(e) => {
+            let detail = format_registry_transport_error(&e, &server, false);
+            Err(Error::BadRequest(format!("login to {server} failed: {detail}")))
+        }
     }
 }
 
@@ -1753,10 +1768,12 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
                     message = why;
                 }
             }
+            let eff = super::proxy::effective();
             let proxy = super::proxy::shown();
+            let has_mirrors = super::daemon_json::current().usable_mirrors().next().is_some();
             if let Some(why) = local_network_hint(&e, &reference.registry, proxy.is_some(), &crate::flavor::APP.to_string()) {
                 message = format!("{message}. {why}");
-            } else if let Some(why) = pull_hint(&e, &reference.registry, proxy.as_deref()) {
+            } else if let Some(why) = pull_hint_with(&e, &reference.registry, proxy.as_deref(), eff.pac, has_mirrors) {
                 message = format!("{why} ({message})");
             }
             line(json!({"errorDetail": {"message": message}, "error": message}))
@@ -1836,32 +1853,135 @@ fn private_addr(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn is_hub_registry(registry: &str) -> bool {
+    let r = registry.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = r.strip_prefix("https://").or_else(|| r.strip_prefix("http://")).unwrap_or(&r);
+    let host = host.split('/').next().unwrap_or(host);
+    let host = match host.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        _ => host,
+    };
+    host.is_empty() || host == "docker.io" || host.ends_with(".docker.io") || host == "hub.docker.com"
+}
+
+/// Formats a registry error, enriching transport/TLS failures (such as Docker
+/// Hub TLS handshake resets or un-evaluated PAC scripts) with actionable
+/// `Settings → Registries` / `Settings → Network` guidance while leaving status
+/// and `NotFound` errors untouched.
+pub(crate) fn format_registry_transport_error(
+    e: &kiri_image::registry::Error,
+    registry: &str,
+    mirrors_apply: bool,
+) -> String {
+    let raw = e.to_string();
+    if !matches!(e, kiri_image::registry::Error::Http(_)) {
+        return raw;
+    }
+    let eff = super::proxy::effective();
+    let proxy = super::proxy::shown();
+    let suppress_mirrors = !mirrors_apply
+        || super::daemon_json::current().usable_mirrors().next().is_some();
+    match pull_hint_with(e, registry, proxy.as_deref(), eff.pac, suppress_mirrors) {
+        Some(why) => format!("{why} ({raw})"),
+        None => raw,
+    }
+}
+
 /// What a failed pull most likely means, in words that say what to fix: the
 /// network, the proxy, a login or the registry's rate limit. None when the
 /// error says it well enough itself.
+#[cfg(test)]
 fn pull_hint(e: &kiri_image::registry::Error, registry: &str, proxy: Option<&str>) -> Option<String> {
+    pull_hint_with(e, registry, proxy, false, false)
+}
+
+fn pull_hint_with(
+    e: &kiri_image::registry::Error,
+    registry: &str,
+    proxy: Option<&str>,
+    pac: bool,
+    has_mirrors: bool,
+) -> Option<String> {
     use kiri_image::registry::Error;
-    let name = if registry == "docker.io" || registry.ends_with(".docker.io") { "Docker Hub".to_owned() } else { registry.to_owned() };
+    let is_hub = is_hub_registry(registry);
+    let name = if is_hub { "Docker Hub".to_owned() } else { registry.to_owned() };
+    let auth_scheme = |p: &str| {
+        if p.starts_with("socks5h://") {
+            "socks5h"
+        } else if p.starts_with("socks") {
+            "socks5"
+        } else if p.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        }
+    };
     match e {
         Error::Http(m) => {
             let m = m.to_ascii_lowercase();
-            let refused = m.contains("refused") || m.contains("reset") || m.contains("unexpected eof") || m.contains("broken pipe");
+            let proxy_auth = m.contains("proxy authentication") || m.contains("proxy server responded 407");
+            let conn_reset = m.contains("reset")
+                || m.contains("unexpected eof")
+                || m.contains("unexpected end of file")
+                || m.contains("connection aborted");
+            let refused = m.contains("refused") || conn_reset || m.contains("broken pipe");
+            let tls_reset = m.contains("tls handshake eof")
+                || m.contains("close_notify")
+                || m.contains("received corrupt message")
+                || m.starts_with("tls:")
+                || m.contains(" tls:")
+                || (is_hub && m.contains("rustls:"));
             let timeout = m.contains("timeout") || m.contains("timed out");
-            let lookup = ["lookup", "resolve", "dns", "not known", "host not found", "no address"].iter().any(|w| m.contains(w));
+            let lookup = ["lookup", "resolve", "dns", "not known", "host not found", "no address"]
+                .iter()
+                .any(|w| m.contains(w));
+            let unreachable = m.contains("unreachable");
             Some(match proxy {
+                Some(p) if proxy_auth => format!(
+                    "the proxy {p} asked for a login: put it in the proxy address, {}://user:password@host:port",
+                    auth_scheme(p)
+                ),
                 Some(p) if refused => format!("the proxy {p} refused the connection or closed it: is it running?"),
                 Some(p) if timeout => format!("no answer from the proxy {p}"),
                 Some(p) if lookup => format!("couldn't look up the proxy {p}"),
                 Some(p) => format!("couldn't reach {name} through the proxy {p}"),
-                None if lookup => format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network"),
-                None if refused || timeout || m.contains("unreachable") => format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network"),
+                None if pac && (lookup || refused || tls_reset || timeout || unreachable) => {
+                    if is_hub && !has_mirrors {
+                        "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries".to_owned()
+                    } else {
+                        format!("couldn't reach {name}: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network")
+                    }
+                }
+                None if lookup => {
+                    if is_hub && !has_mirrors {
+                        "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    } else {
+                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network")
+                    }
+                }
+                None if is_hub && (tls_reset || conn_reset) => {
+                    if !has_mirrors {
+                        "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    } else {
+                        "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    }
+                }
+                None if is_hub && !has_mirrors && (timeout || refused || unreachable) => {
+                    "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                }
+                None if refused || tls_reset || timeout || unreachable => {
+                    format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network")
+                }
                 None => return None,
             })
         }
         Error::Status { status: 429, .. } => Some(format!("{name} limits how many pulls it serves: docker login raises the limit, or try again later")),
-        Error::Status { status: 401 | 403, .. } => Some(format!("{name} asked for a login: docker login{}", if name == "Docker Hub" { String::new() } else { format!(" {registry}") })),
+        Error::Status { status: 401 | 403, .. } => Some(format!("{name} asked for a login: docker login{}", if is_hub { String::new() } else { format!(" {registry}") })),
         Error::Status { status: 407, .. } => Some(match proxy {
-            Some(p) => format!("the proxy {p} asked for a login: put it in the proxy address, http://user:password@host:port"),
+            Some(p) => format!(
+                "the proxy {p} asked for a login: put it in the proxy address, {}://user:password@host:port",
+                auth_scheme(p)
+            ),
             None => "a proxy asked for a login".to_owned(),
         }),
         _ => None,
@@ -8859,7 +8979,49 @@ mod network_option_tests {
         let p = Some("http://127.0.0.1:7892");
         assert_eq!(super::pull_hint(&http("io: Connection refused (os error 111)"), "docker.io", p).unwrap(), "the proxy http://127.0.0.1:7892 refused the connection or closed it: is it running?");
         assert_eq!(super::pull_hint(&http("timeout: connect"), "docker.io", p).unwrap(), "no answer from the proxy http://127.0.0.1:7892");
-        assert_eq!(super::pull_hint(&http("timeout: connect"), "docker.io", None).unwrap(), "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network");
+        assert_eq!(
+            super::pull_hint(&http("io: SOCKS5 proxy authentication required"), "docker.io", Some("socks5h://127.0.0.1:1080")).unwrap(),
+            "the proxy socks5h://127.0.0.1:1080 asked for a login: put it in the proxy address, socks5h://user:password@host:port"
+        );
+        assert_eq!(
+            super::pull_hint(&http("timeout: connect"), "docker.io", None).unwrap(),
+            "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network"
+        );
+        assert_eq!(
+            super::pull_hint_with(&http("timeout: connect"), "docker.io", None, false, true).unwrap(),
+            "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network"
+        );
+        for tls_err in [
+            "io: tls handshake eof",
+            "io: Connection reset by peer (os error 54)",
+            "io: Connection aborted (os error 53)",
+            "rustls: peer closed connection without sending TLS close_notify",
+            "tls: handshake failed",
+        ] {
+            assert_eq!(
+                super::pull_hint_with(&http(tls_err), "docker.io", None, false, false).unwrap(),
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "{tls_err}"
+            );
+            assert_eq!(
+                super::pull_hint_with(&http(tls_err), "auth.docker.io", None, false, false).unwrap(),
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "{tls_err}"
+            );
+        }
+        assert_eq!(
+            super::pull_hint_with(&http("io: tls handshake eof"), "docker.io", None, true, false).unwrap(),
+            "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries"
+        );
+        assert_eq!(
+            super::pull_hint_with(&http("timeout: connect"), "ghcr.io", None, true, false).unwrap(),
+            "couldn't reach ghcr.io: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network"
+        );
+        // UnknownIssuer on a private/local registry is a certificate trust issue, not a Docker Hub TLS reset.
+        assert_eq!(
+            super::pull_hint_with(&http("rustls: invalid peer certificate: UnknownIssuer"), "127.0.0.1:5444", None, false, false),
+            None
+        );
         assert!(super::pull_hint(&http("io: failed to lookup address information"), "ghcr.io", None).unwrap().starts_with("couldn't look up ghcr.io"));
         let status = |status| Error::Status { url: "u".into(), status, body: String::new() };
         assert!(super::pull_hint(&status(429), "docker.io", None).unwrap().starts_with("Docker Hub limits"));
@@ -8867,6 +9029,21 @@ mod network_option_tests {
         assert_eq!(super::pull_hint(&status(401), "docker.io", None).unwrap(), "Docker Hub asked for a login: docker login");
         assert_eq!(super::pull_hint(&status(500), "docker.io", None), None);
         assert_eq!(super::pull_hint(&Error::NotFound("no such image".into()), "docker.io", p), None);
+
+        // Custom proxy validation accepts HTTP/HTTPS/SOCKS5/SOCKS5h and rejects SOCKS4.
+        for valid in [
+            "127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            "https://proxy.corp:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://alice:pw@127.0.0.1:10808",
+            "socks://127.0.0.1:1080",
+        ] {
+            super::validate_custom_proxy("https", valid).expect(valid);
+        }
+        for invalid in ["socks4://127.0.0.1:1080", "socks4a://127.0.0.1:1080", "ftp://127.0.0.1:21"] {
+            assert!(super::validate_custom_proxy("https", invalid).is_err(), "{invalid}");
+        }
     }
 
     /// macOS's "No route to host" from a registry on the local network says
