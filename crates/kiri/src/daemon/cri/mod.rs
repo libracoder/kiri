@@ -430,6 +430,12 @@ impl runtime_service_server::RuntimeService for Runtime {
         Ok(Response::new(pb::RuntimeConfigResponse { linux: Some(pb::LinuxRuntimeConfiguration { cgroup_driver: pb::CgroupDriver::Cgroupfs as i32 }) }))
     }
 
+    /// Best effort, after the kubelet has set the pod's cgroup: recorded.
+    async fn update_pod_sandbox_resources(&self, req: Request<pb::UpdatePodSandboxResourcesRequest>) -> Result<Response<pb::UpdatePodSandboxResourcesResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| pods::update_resources(ctx, &r).map(|()| pb::UpdatePodSandboxResourcesResponse {})).await
+    }
+
     async fn update_runtime_config(&self, req: Request<UpdateRuntimeConfigRequest>) -> Result<Response<UpdateRuntimeConfigResponse>, Status> {
         let cidr = req.into_inner().runtime_config.and_then(|c| c.network_config).map(|n| n.pod_cidr).unwrap_or_default();
         if !cidr.is_empty() {

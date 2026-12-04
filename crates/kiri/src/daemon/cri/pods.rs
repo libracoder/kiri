@@ -139,6 +139,8 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
         runtime_handler: r.runtime_handler.clone(),
         hostname: c.hostname.clone(),
         cgroup_parent: linux.cgroup_parent.clone(),
+        overhead: None,
+        resources: None,
     };
     // The name is reserved while the record lives (containerd's rule).
     ctx.cri.store.mutate(|recs| {
@@ -274,6 +276,7 @@ pub fn status(ctx: &Ctx, id: &str, verbose: bool) -> Result<pb::PodSandboxStatus
             "netNamespaceClosed": !holder_running(ctx, &p.id),
             "runtimeHandler": p.runtime_handler,
             "config": {"metadata": {"name": p.name, "uid": p.uid, "namespace": p.namespace, "attempt": p.attempt}, "hostname": p.hostname, "log_directory": p.log_dir},
+            "resources": {"overhead": p.overhead, "resources": p.resources},
         });
         info.insert("info".to_owned(), v.to_string());
     }
@@ -298,6 +301,23 @@ pub fn list(ctx: &Ctx, f: Option<pb::PodSandboxFilter>) -> Vec<pb::PodSandbox> {
             })
         })
         .collect()
+}
+
+/// UpdatePodSandboxResources: the kubelet has set the pod's cgroup itself
+/// and tells the runtime, best effort. Kiri records what it was given.
+#[allow(clippy::result_large_err)]
+pub fn update_resources(ctx: &Ctx, r: &pb::UpdatePodSandboxResourcesRequest) -> Result<(), Status> {
+    ctx.cri.store.mutate(|recs| record_resources(recs, r))
+}
+
+#[allow(clippy::result_large_err)]
+fn record_resources(recs: &mut store::Records, r: &pb::UpdatePodSandboxResourcesRequest) -> Result<(), Status> {
+    let id = r.pod_sandbox_id.as_str();
+    let k = store::resolve(&recs.pods, id).map(str::to_owned);
+    let Some(p) = k.and_then(|k| recs.pods.get_mut(&k)) else { return Err(Status::not_found(format!("sandbox {id:?} not found"))) };
+    p.overhead = r.overhead.as_ref().map(super::containers::record);
+    p.resources = r.resources.as_ref().map(super::containers::record);
+    Ok(())
 }
 
 /// PodSandboxStats: its containers', and the holder's network.
@@ -348,4 +368,49 @@ fn stats_of(ctx: &Ctx, p: &PodRec) -> pb::PodSandboxStats {
 pub fn list_stats(ctx: &Ctx, f: Option<pb::PodSandboxStatsFilter>) -> Vec<pb::PodSandboxStats> {
     let pods: Vec<PodRec> = ctx.cri.store.lock().pods.values().filter(|p| p.ready).cloned().collect();
     pods.iter().filter(|p| f.as_ref().is_none_or(|f| (f.id.is_empty() || p.id.starts_with(&f.id)) && store::selects(&p.labels, &f.label_selector))).map(|p| stats_of(ctx, p)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(id: &str, shares: i64) -> pb::UpdatePodSandboxResourcesRequest {
+        let res = |shares| pb::LinuxContainerResources { cpu_period: 100_000, cpu_quota: 50_000, cpu_shares: shares, memory_limit_in_bytes: 1 << 28, ..Default::default() };
+        pb::UpdatePodSandboxResourcesRequest { pod_sandbox_id: id.into(), overhead: Some(res(16)), resources: Some(res(shares)) }
+    }
+
+    #[test]
+    fn update_resources_records_them_on_the_pod() {
+        let dir = std::env::temp_dir().join(format!("kiri-cri-podres-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = store::Store::open(&dir);
+        s.mutate(|r| {
+            r.pods.insert("p1abc".into(), PodRec { id: "p1abc".into(), ready: true, ..Default::default() });
+            Ok(())
+        })
+        .unwrap();
+        s.mutate(|r| record_resources(r, &req("p1abc", 512))).unwrap();
+        // A prefix names the pod, as for the other pod calls; the newest wins.
+        s.mutate(|r| record_resources(r, &req("p1", 1024))).unwrap();
+        drop(s);
+        // Kept across a restart.
+        let s = store::Store::open(&dir);
+        let r = s.lock();
+        let p = &r.pods["p1abc"];
+        assert_eq!(p.resources.as_ref().map(|x| (x.cpu_period, x.cpu_quota, x.cpu_shares, x.memory)), Some((100_000, 50_000, 1024, 1 << 28)));
+        assert_eq!(p.overhead.as_ref().map(|x| x.cpu_shares), Some(16));
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_resources_of_no_pod_is_not_found() {
+        let mut r = store::Records::default();
+        r.pods.insert("p1".into(), PodRec { id: "p1".into(), ..Default::default() });
+        r.pods.insert("p2".into(), PodRec { id: "p2".into(), ..Default::default() });
+        for id in ["", "nope", "p"] {
+            assert_eq!(record_resources(&mut r, &req(id, 2)).unwrap_err().code(), tonic::Code::NotFound, "{id:?}");
+        }
+        assert!(r.pods.values().all(|p| p.resources.is_none() && p.overhead.is_none()));
+    }
 }

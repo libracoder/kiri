@@ -46,6 +46,13 @@ pub struct PodRec {
     /// The pod's resources (kubelet's pod overhead), as given.
     #[serde(default)]
     pub cgroup_parent: String,
+    /// The pod-level overhead and resources the kubelet last gave
+    /// (UpdatePodSandboxResources). Recorded only: the kubelet has set the
+    /// pod's cgroup itself before it calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhead: Option<Resources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
 }
 
 impl PodRec {

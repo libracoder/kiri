@@ -218,7 +218,12 @@ fn resources(r: Option<&pb::LinuxContainerResources>) -> Result<(Value, Resource
     if !r.unified.is_empty() {
         out["unified"] = json!(r.unified);
     }
-    let rec = Resources {
+    Ok((out, record(r)))
+}
+
+/// What the CRI records of resources: CPU, memory, OOM score, unified.
+pub(super) fn record(r: &pb::LinuxContainerResources) -> Resources {
+    Resources {
         cpu_period: r.cpu_period,
         cpu_quota: r.cpu_quota,
         cpu_shares: r.cpu_shares,
@@ -226,8 +231,7 @@ fn resources(r: Option<&pb::LinuxContainerResources>) -> Result<(Value, Resource
         oom_score_adj: r.oom_score_adj,
         memory_swap: r.memory_swap_limit_in_bytes,
         unified: kv(&r.unified),
-    };
-    Ok((out, rec))
+    }
 }
 
 /// Makes a container's OCI spec from its CRI config.
