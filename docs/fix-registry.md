@@ -13,15 +13,69 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1190 Linux: enforce SELinux `container_t` + MCS confinement, `:z` / `:Z` bind relabelling, and `--security-opt label=...` (unreleased)
+- Fixes: no issue (Linux hosts with SELinux active and `container-selinux` installed previously ran containers unconfined as `unconfined_service_t`, ignored `:z` and `:Z` bind-mount relabelling and `--security-opt label=...`, omitted `name=selinux` from `docker info` `SecurityOptions` and `ProcessLabel`/`MountLabel` from `docker inspect`, and did not recommend `container-selinux` in RPM packaging)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/selinux.rs::label_security_opts_validate_and_prevent_context_injection`, `crates/kiri/src/daemon/selinux.rs::start_classifies_absent_no_policy_no_permission_and_loaded`, `crates/kiri/src/daemon/api.rs::selinux_binds_relabel_modes_inspect_labels_and_security_opt_validation`, `crates/kiri-init/src/linux/selinux.rs::relabel_tree_labels_nested_files_and_never_follows_symlinks_outside`
+
+### #260 Packaging & CLI: recommend GTK 3 and WebKitGTK 4.1 in Linux `.rpm` and `.deb` packages and report missing window libraries in `kiri ui` (unreleased)
+- Fixes: #260 (the full `kiri` `.rpm` and `.deb` declared hard `Requires:` / `Depends:` on GTK 3 and WebKitGTK 4.1 instead of `Recommends:`, preventing `dnf install` on RHEL, Rocky Linux and AlmaLinux without EPEL and forcing GUI libraries onto headless `--no-install-recommends` servers, while `kiri ui` failed with raw `ld.so` output when those libraries were absent; related to #532)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/main.rs::missing_window_libs_parses_ld_trace_and_formats_guidance`
+
+### #1183 Build SSH & tests: accept explicit-parameter PKCS#8 EC keys and isolate parallel 3-OS unit tests (unreleased)
+- Fixes: no issue (macOS `/usr/bin/openssl` LibreSSL writes explicit RFC 3279 NIST curve parameters in `openssl genpkey -algorithm EC` PKCS#8 keys, which `ring` rejected with `x509: unsupported private key type` during `kiri build --ssh`; parallel multi-threaded unit runs could also collide on `compose::tests::tdir`, `fork()` fd inheritance in `kiri-init`, `ETXTBSY` in `tools::tests`, and non-AppArmor WSL 2 `apparmor_parser` stderr)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/sshfwd.rs::explicit_domain_and_redundant_curve_pkcs8_ec_keys_parse_and_sign`
+
+### #1159 Keep the push scope when a blob HEAD requests pull (unreleased)
+- Fixes: #1159 (a push cached a pull-only Bearer token and the registry refused the upload)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-image/src/registry.rs::a_pull_challenge_on_head_does_not_drop_the_push_scope`
+
+### #1182 Windows: launch `kiri-win.exe --background` and wait for `\\.\pipe\kiri` on `kiri engine start` (unreleased)
+- Fixes: #1182 (`kiri engine start` and `kiri start` on Windows ran a one-shot `wsl.exe ... kiri engine start` and exited 0 when `kiri-win.exe` was not running, leaving `\\.\pipe\kiri` absent and allowing WSL to auto-terminate the engine distro seconds later)
+- Caused: none known
+- Caused by: #983
+- Check: `crates/kiri/src/wsl.rs::windows_engine_start_locates_kiri_win_and_classifies_wake_errors`
+
 ### #1082 Builder: raise `/grpc` concurrent `Solve` stream cap and pace rewritten `SolveRequest` HTTP/2 flow control (unreleased)
 - Fixes: #1082 (`docker compose build` with 17 or more services on the built-in builder failed with `Unavailable: the connection is draining` because `POST /grpc` capped concurrent `Control/Solve` streams at 16 and terminated the HTTP/2 connection with `GOAWAY`, and sent rewritten multi-frame `SolveRequest` `DATA` frames without pacing against `buildkitd`'s HTTP/2 receive windows or absorbing pre-credited `WINDOW_UPDATE` increments)
-- Caused: none known
+- Caused: #1174 (`write_server_data_paced` waited indefinitely in `Condvar::wait` when `buildkitd` ended a stream early via `RST_STREAM`, `HEADERS+END_STREAM`, `DATA+END_STREAM`, or `GOAWAY`, resurrected a `65,535` stream window and wrote `DATA` onto already-reset streams when a sibling stream received `WINDOW_UPDATE`, triggering connection-level `GOAWAY(STREAM_CLOSED)`, and hung on client disconnect while flow-control windows were zero)
 - Caused by: #899
 - Check: `compose-parallel-23-grpc`, `crates/kiri/src/daemon/grpc.rs::proxy_grpc_handles_many_parallel_solve_and_status_streams_without_draining`
 
+### #417 Resolve Windows Compose drive paths for bind mounts (unreleased)
+- Fixes: #417 (with `COMPOSE_CONVERT_WINDOWS_PATHS=1`, a relative project bind or local `o=bind` volume converted to `/i/.../` resolved inside the WSL engine distro and appeared empty)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/binds.rs::windows_compose_resolves_converted_drive_mounts`
+
+### #1177 Windows & WSL: refresh stale host IPs across Wi-Fi changes, guard `Hub::retire_if` and half-close `EOF` delivery, and fall back when Desktop is unmounted (unreleased)
+- Fixes: post-merge regressions from #1109 (`load_persisted_windows_host_ips_from` marked `win-host-ips.json` as live `from_windows: true` at startup, `lookup_host_ip_in` appended probed addresses via `.extend()` instead of replacing stale ones, and `before_container_op` skipped syncing within 2 s, breaking `-p <new_wifi_ip>:port:cport` with `EADDRNOTAVAIL` and accepting stale Wi-Fi IPs), #1149 (`Hub::retire` retired the active bridge unconditionally on trailing `EMFILE` close frames from an already-replaced bridge and `try_send` could drop semantic client half-close `EOF` when `CTL_QUEUE` was full), and #1119 (`diag::save_report` failed when `FOLDERID_Desktop` returned `None` or an unmounted OneDrive folder instead of falling back to `%USERPROFILE%\Desktop`, `%USERPROFILE%`, and `temp_dir()`)
+- Caused: none known
+- Caused by: #1109, #1119, #1149
+- Check: `crates/kiri/src/daemon/ports.rs::wifi_ip_change_replaces_stale_host_ips_without_spawning_ipconfig_on_wildcard_ports`, `crates/kiri-win/src/ports.rs::before_container_op_syncs_immediately_without_two_second_skip`, `crates/kiri-win/src/serve.rs::retire_if_ignores_trailing_exhaustion_from_replaced_bridge_and_delivers_eof_under_full_ctl_queue`, `crates/kiri-win/src/diag.rs::save_report_falls_back_when_shell_desktop_is_missing_or_unmounted`
+
+### #1163 WSL & Linux: autoload `kvm_intel` or `kvm_amd` when `/dev/kvm` is missing (unreleased)
+- Fixes: no issue (WSL 2 ships x86 KVM as loadable `kvm_intel`/`kvm_amd` modules without `udev` in `kiri-linux` or non-udev distros, leaving `/dev/kvm` absent for nested virtualisation and `--device /dev/kvm` containers until manually probed)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-init/src/linux/hostopts.rs::kvm_module_for_cpuinfo_and_kiri_start_autoload`
+
+### #1174 Builder: wake paced `/grpc` writes on peer stream termination and client disconnect without poisoning sibling streams (unreleased)
+- Fixes: no issue (when a multi-frame `SolveRequest` filled `buildkitd`'s `65,535` HTTP/2 window, `write_server_data_paced` deadlocked on `RST_STREAM`, early `HEADERS+END_STREAM` / `DATA+END_STREAM`, or `GOAWAY`, wrote `DATA` frames onto already-reset streams when a sibling `WINDOW_UPDATE` woke the condvar so `buildkitd` aborted all parallel Compose builds with `GOAWAY(STREAM_CLOSED)`, and stayed parked in `Condvar::wait` after client `Ctrl-C` disconnect)
+- Caused: none known
+- Caused by: #1153
+- Check: `crates/kiri/src/daemon/grpc.rs::paced_solve_aborts_cleanly_on_rst_stream_early_trailers_and_goaway_without_poisoning_sibling_streams`, `crates/kiri/src/daemon/grpc.rs::paced_solve_exits_promptly_when_client_disconnects_with_zero_window`
+
 ### #1119 Save and reveal a diagnostics report on the Windows Desktop (unreleased)
 - Fixes: #1050 (diagnostics report saving in `kiri-win` and `kiri diag report` guessed `%USERPROFILE%\Desktop` instead of resolving `FOLDERID_Desktop`, and `win::resolve` looked for `explorer.exe` under `System32` instead of the Windows directory)
-- Caused: none known
+- Caused: #1177 (`diag::save_report` required `FOLDERID_Desktop` to exist on disk without falling back when OneDrive Desktop was unmounted or running without a shell Desktop)
 - Caused by: -
 - Check: `crates/kiri-win/src/diag.rs::report_uses_the_shell_desktop`, `crates/kiri-win/src/diag.rs::save_report_writes_into_redirected_unicode_desktop`, `crates/kiri/src/wsl.rs::windows_cli_report_prefers_shell_desktop_over_profile_guess`, `crates/kiri-win/src/win.rs::explorer_resolves_to_the_installed_shell`
 
@@ -30,6 +84,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused: none known
 - Caused by: -
 - Check: `crates/kiri/src/daemon/storage.rs::wsl_reclaim_requires_windows_ui_while_native_linux_succeeds`, `crates/kiri/src/daemon/storage.rs::http_api_and_cli_reclaim_surface_409_guidance_on_wsl_and_200_on_native_linux`
+
+### #1178 Daemon: validate CPU limits, apply guest cgroup updates before saving state, and reject `--uts host` hostname conflicts (unreleased)
+- Fixes: no issue (follow-up to #1120 and #1092: `limits_from` accepted out-of-range `CpuPeriod`, `CpuQuota`, and sub-`0.01` `NanoCpus` values while conflating `NanoCpus` with `CpuQuota`/`CpuPeriod` in `inspect` and accepting conflicting options; `Engine::update` overwrote `spec.limits` and wrote `containers.json` before applying live guest cgroup updates; `POST /containers/create` accepted explicit `Hostname`/`Domainname` alongside `UTSMode: "host"` instead of returning Docker's `400` conflict error, and `kiri import` forwarded Docker's synthetic `Config.Hostname` on `UTSMode: "host"` containers)
+- Caused: none known
+- Caused by: #1092, #1120
+- Check: `crates/kiri/src/daemon/api.rs::cpu_limits_validate_bounds_reject_conflicts_and_match_docker_inspect`, `crates/kiri/src/daemon/engine.rs::failed_guest_update_preserves_container_limits_and_persisted_state`, `crates/kiri/src/daemon/api.rs::uts_host_rejects_hostname_and_domainname_while_allowing_empty`, `crates/kiri/src/import.rs::builds_the_create_body`
 
 ### #1134 Packaging: harden macOS Homebrew formula support and complete NixOS flake (unreleased)
 - Fixes: no issue (macOS Homebrew formula installs via `$(brew --prefix)/bin/kiri` persisted versioned `Cellar/kiri/<version>` paths across `kiri setup`, wrote a duplicate `dev.kiri.daemon.plist` alongside `homebrew.mxcl.kiri.plist`, and allowed self-update into `Cellar`; Linux/NixOS lacked `kiri` vs `kiri-lite` flake split, `overlays.default`, `services.kiri.{enableDockerCli,users,socketGroup}`, NixOS `systemd.services.kiri.path`, and `/run/current-system/sw` tool/plugin lookups)
@@ -49,6 +109,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: #705
 - Check: `fwdrop-ufw-build-mirror`, `crates/kiri-init/src/linux/firewall.rs::input_drop_allows_dns_and_ipv4_build_mirror_port_and_tracks_port_changes`, `crates/kiri-init/src/linux/firewall.rs::wsl_nft_docker_user_and_input_drop_forwarding_without_iptables_binary`, `crates/kiri/src/daemon/mirror.rs::upload_endpoint_follows_settled_bridge_gateway_and_serves_current_engine`
 
+### #1176 Setup, services & DNS: stamp copied Windows CLI plugins, watch live Docker Desktop plugins, guard Homebrew LaunchAgent and WSL socket toggles, and answer `NXDOMAIN` on DoH `Supplemental` misses (unreleased)
+- Fixes: #1150 follow-up (cross-volume `Copy-Item` in `setup-tools.ps1` and `kiri.ps1` omitted `.kiri-cli-plugins.json` and `repair_windows_config` had no SHA-256 content fallback, misclassifying Kiri's own copied plugins as foreign; installing or uninstalling Docker Desktop while `kiri-win` ran did not re-heal `~/.docker/cli-plugins`), #1054 follow-up (`setup.rs` `SYSTEM_PLUGIN_DIRS` omitted Apple Silicon Homebrew `/opt/homebrew/lib/docker/cli-plugins` and NixOS system plugin paths), #1134 follow-up (`set_start_at_login` fell back to creating a duplicate `dev.kiri.daemon.plist` when `brew services` was active without `~/Library/LaunchAgents/homebrew.mxcl.kiri.plist` or without `<key>RunAtLoad</key>`), #1131 follow-up (`kiri.service` `ExecStartPost` and `maybe_link_docker_sock` recreated `/run/docker.sock` on restart after WSL socket integration was disabled on an engine distro), and #1145 follow-up (macOS `Supplemental` DoH/DoT domains with no UDP servers answered `SERVFAIL` instead of `NXDOMAIN` when `DNSServiceGetAddrInfo` completed cleanly with `NoSuchRecord`)
+- Caused: none known
+- Caused by: #1054, #1131, #1134, #1145, #1150
+- Check: `crates/kiri/src/dockerctx.rs::unstamped_copied_cli_plugins_are_stamped_yield_to_desktop_and_keep_foreign_copies`, `crates/kiri-win/src/engine.rs::external_plugin_watcher_detects_docker_desktop_install_and_uninstall_transitions`, `crates/kiri/src/setup.rs::apple_silicon_homebrew_plugins_and_brew_services_login_toggle_never_create_duplicate_plist`, `crates/kiri-win/src/wslsync.rs::engine_distro_install_sh_and_wsl_integration_match_linux_host`, `crates/kiri/src/daemon/dns.rs::supplemental_doh_resolver_returns_nxdomain_and_nodata_without_udp_servers`
+
 ### #1132 macOS, guest & client: serialise `daemon.lock`, macOS read-only storage diagnostics, netlink `ENOBUFS` recovery, and idempotent stop (unreleased)
 - Fixes: #768 follow-up (when Mac SSD low free space caused sparse `vm/data.img` block allocation to fail and remounted `/var/lib/kiri` read-only inside the VM, macOS showed Linux `dmesg`/`fsck` instructions instead of Mac low-disk and `kiri engine restart` guidance), #590 follow-up (`Response::error()` returned `""` on empty error bodies and UI container `stop` surfaced `404` on an already auto-removed `--rm` container), plus macOS split-brain second daemon startup race (`daemon.lock`, 30 s LaunchAgent wait, and single-flight update guards) and guest `Netlink` `ENOBUFS` (`os error 105`) under `k3s` and multi-bridge dumps
 - Caused: none known
@@ -60,6 +126,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused: none known
 - Caused by: #918
 - Check: `crates/kiri/src/daemon/engine.rs::compose_stack_12gib_deflates_to_used_plus_headroom_and_regrows_on_spike`, `crates/kiri/src/daemon/engine.rs::sparse_committed_as_is_clamped_and_does_not_pin_ram`
+
+### #1179 Builder & guest: restore Forge step hostnames and proxy env, raise netlink `SO_SNDBUF` with egress rollback, and fall back cleanly when `nft_masq` is missing (unreleased)
+- Fixes: #1155 (on managed Ubuntu Linux sandboxes where `nft_masq` is unavailable and cannot be autoloaded, `install_nat` rejected `masq4_rule` with `ENOENT`, deleted `kiri0`, and failed every bridged container start), #1158 (on macOS with Cloudflare WARP or large VPN split-tunnel route tables, `Netlink::open` left `SO_SNDBUF` at `wmem_default` so batches of 325 or more IPv4 CIDRs failed with `EMSGSIZE`, `Netlink::request` left unread ACKs on error, and `set_egress_routes` kept failed routes in `EGRESS_ROUTES` so `kiri0` could not come up), plus #1039 `0.3.0` regressions where `Engine::step_run` hardcoded `extra_hosts: &[]` and omitted `proxy::container_env()` while `write_etc_files` skipped `extra_hosts` for `run_flags::STEP`
+- Caused: none known
+- Caused by: #1039, #1085, #1132
+- Check: `crates/kiri/src/daemon/buildports.rs::step_hosts_and_proxy_env_preserve_explicit_overrides`, `crates/kiri-init/src/linux/container.rs::step_write_etc_files_includes_mapped_extra_hosts`, `crates/kiri-init/src/linux/netlink.rs::netlink_sndbuf_and_large_egress_batch_and_error_drain`, `crates/kiri-init/src/linux/net.rs::set_egress_routes_rolls_back_on_failed_refresh`, `crates/kiri-init/src/linux/net.rs::nft_masq_missing_falls_back_without_tearing_down_bridge`, `crates/kiri-init/src/linux/firewall.rs::nat_masq_changes_syncs_and_cleans_postrouting_idempotently`
 
 ### #1131 Windows & WSL: bring `install.sh` `kiri.service` to Linux package parity, support WSL integration in an existing user engine distro, and fix `start-stall-exec` `start_gate` race (unreleased)
 - Fixes: #1125 (`contrib/wsl/install.sh` wrote a minimal `kiri.service` lacking `KIRI_SOCKET`, `KIRI_SOCKET_GROUP`, `RuntimeDirectory`, `/run/docker.sock` link hooks, and `LimitNPROC`/`LimitCORE`/`TasksMax=infinity`, printed `/var/lib/kiri-daemon/.kiri/run/docker.sock` instead of `/run/kiri/docker.sock`, had no opt-in Linux `docker`/Compose/`buildx` installer, and `parse_wsl_distros` hid an existing user WSL distro chosen to run the engine from Settings -> Resources -> WSL integration), #311 (`exec_create` with `--user` blocked on a shut `start_gate` during volume fill so a concurrent `docker pause` froze the container before `exec_start` and failed the TCP upgrade with `409`)
@@ -75,9 +147,15 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1149 Windows & WSL bridge: close half-closed Unix sockets, raise bridge `RLIMIT_NOFILE`, and recover cleanly on `kiri engine restart` (unreleased)
 - Fixes: #1049 (`kiri-win` omitted `CLOSE` frames after half-closed pipe connections finished with `EOF` and `kiri bridge` kept `Conn` entries, writer threads, and connected client `UnixStream` descriptors open until hitting the 10,240 soft `RLIMIT_NOFILE` limit with `os error 24`, misreported bridge descriptor exhaustion as `"Kiri's engine did not start"`, and `kiri engine restart` on Windows neither fell through past a failed bridge pipe nor prevented an async stop from racing the subsequent wake)
-- Caused: none known
+- Caused: #1177 (trailing `EMFILE` close frames from a dying bridge called unconditional `hub.retire()` even after a replacement bridge had started, and `try_send` could drop semantic client half-close `EOF` under a full `CTL_QUEUE`)
 - Caused by: -
 - Check: `crates/kiri/src/bridge.rs::half_close_keepalive_errors_upgrades_and_aborts_leak_zero_fds_or_entries`, `crates/kiri-win/src/serve.rs::half_closed_completed_replies_send_close_and_exhausted_bridge_is_retired`, `crates/kiri-win/src/refuse.rs::bridge_exhaustion_is_reported_as_bridge_failure_not_engine_start_failure`, `crates/kiri/src/engine_cli.rs::recoverable_stop_pipe_errors_fall_through_while_moving_and_unsetup_abort`
+
+### #1180 Guest & daemon: check target-user execute permissions and path commands before start, bound paused `exec_start` wait, close i386 `socketcall(SYS_SOCKET)` vsock bypass, and drain `.trash` on low disk space (unreleased)
+- Fixes: #1121 follow-up (`container_child` checked `access(X_OK)` as `uid 0` and ignored slash-path commands so `0700 root:root` binaries run as a non-root user and missing/non-executable path commands passed `root_ready`, transitioned fresh containers out of `created`, and let `docker exec -d` succeed with HTTP `200` on missing commands), #311 follow-up (`Engine::exec_start` waited without a timeout on `changed.wait` if a container paused during `wait_for_start` stayed paused), #1015 follow-up (32-bit `socketcall(SYS_SOCKET)` on x86-64 hid the socket domain in userspace memory past `deny_vsock` until answered with `ENOSYS`), #1113 follow-up (`layers::receive` and `copy::layer_unpack` could hit a false `ENOSPC` while `kiri-trash` had not yet finished unlinking pending `.trash/reap-*` trees)
+- Caused: none known
+- Caused by: #1122, #1129, #1131, #1147
+- Check: `run-path-missing-created`, `run-user-0700-126`, `exec-detach-missing-fails`, `crates/kiri-init/src/linux/container.rs::target_user_execute_permissions_and_path_commands_match_docker`, `crates/kiri/src/daemon/api.rs::exec_start_detached_returns_400_and_attached_streams_oci_refusal`, `crates/kiri/src/daemon/engine.rs::exec_pause_wait_times_out_cleanly_when_container_stays_paused`, `crates/kiri-init/src/linux/seccomp.rs::kernel_seccomp_executes_i386_elf_and_blocks_int80_escapes`, `crates/kiri-init/src/linux/rmtree.rs::drain_trash_for_space_skips_ample_disk_and_drains_when_low_or_forced`, `crates/kiri-init/src/linux/layers.rs::layer_unpack_drains_pending_trash_before_hitting_enospc`
 
 ### #1130 Windows: excluded-port backoff, fallible thread spawns, NUL-clean distro, and non-empty errors (unreleased)
 - Fixes: no issue (Windows diagnostic reports: `ports.rs` retried `WSAEACCES` `10013` excluded ports every 3 s across every host interface without `winnat` guidance, bare `std::thread::spawn` panicked `kiri-win` under `ERROR_COMMITMENT_LIMIT` `1455`, legacy `setup.json` `"distro"` values with UTF-16 NUL bytes failed `wsl.exe` invocation, and `client::Response::error()` / `engine::expect_done` could surface empty errors or fail `stop` on vanished `--rm` containers as a follow-up to #590)
@@ -111,7 +189,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1109 Skip `ipconfig.exe` probe on published port starts when `kiri-win` reported host IPs or WSL interop is off (unreleased)
 - Fixes: no issue (starting a container with `-p` on Windows stalled for 10 s because WSL's NAT `eth0` address was absent from `kiri-win`'s host IP list, causing `is_windows_host_ip` to spawn `ipconfig.exe` inside Kiri's interop-disabled WSL distro where `/init` timed out after 10 s)
-- Caused: none known
+- Caused: #1177 (`load_persisted_windows_host_ips_from` loaded `win-host-ips.json` with `from_windows: true` and `lookup_host_ip_in` extended rather than replaced probed addresses, skipping `ipconfig.exe` and retaining stale host IPs across Wi-Fi changes)
 - Caused by: #857
 - Check: `crates/kiri/src/daemon/ports.rs::a_list_from_windows_answers_without_running_ipconfig`, `crates/kiri/src/daemon/ports.rs::persisted_windows_host_ips_round_trip_without_running_ipconfig`, `crates/kiri/src/daemon/ports.rs::ipconfig_runs_while_windows_has_sent_no_list`, `crates/kiri/src/daemon/ports.rs::wsl_interop_guard_skips_ipconfig_when_interop_is_disabled`
 
@@ -261,7 +339,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #983 CLI: add `kiri engine start | stop | restart | status [--json]` across macOS, Linux, and Windows (unreleased)
 - Fixes: #983 Add CLI commands to start, stop and inspect the Kiri engine
-- Caused: none known
+- Caused: #1182 (`kiri engine start` on Windows exited 0 after running `wsl.exe` without launching `kiri-win.exe --background` or verifying `\\.\pipe\kiri`)
 - Caused by: -
 - Check: `crates/kiri/src/engine_cli.rs`, `crates/kiri-win/src/refuse.rs`
 

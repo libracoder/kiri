@@ -725,6 +725,12 @@ pub struct Spec {
     /// own WSL distro on `Caller::Host`), when created in WSL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl_distro: Option<String>,
+    /// SELinux process and mount labels (`ProcessLabel`, `MountLabel` in inspect)
+    /// assigned when the container was created on an SELinux host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mount_label: String,
 }
 
 /// Normalizes an ExposedPorts key (`"53"`, `"53/UDP"`, `"132/sctp"`) to
@@ -792,13 +798,15 @@ pub struct Limits {
     /// swap in bytes, -1 for no swap limit, 0 for none given.
     #[serde(default)]
     pub memory_swap: i64,
+    /// `--cpus` in nanoseconds (`HostConfig.NanoCpus`), 0 when CPU limits
+    /// were not set via `NanoCpus` or after `--cpu-quota=-1` clears it.
+    #[serde(default)]
+    pub nano_cpus: i64,
 }
 
 impl Limits {
     pub fn nano_cpus(&self) -> i64 {
-        let nanos = i128::from(self.cpu_quota.max(0)) * 1_000_000_000;
-        let cpus = nanos.checked_div(i128::from(self.cpu_period)).unwrap_or(0);
-        i64::try_from(cpus).unwrap_or(i64::MAX)
+        self.nano_cpus
     }
 
     /// `HostConfig.MemorySwap` as Docker reports it: twice the memory limit
@@ -822,11 +830,16 @@ impl Limits {
     }
 
     pub fn wire(&self) -> kiri_proto::Limits {
+        let (cpu_quota, cpu_period) = if self.nano_cpus > 0 {
+            ((self.nano_cpus / 10_000) as u64, 100_000)
+        } else {
+            // The guest represents unlimited CPU time as zero.
+            (self.cpu_quota.max(0) as u64, self.cpu_period)
+        };
         kiri_proto::Limits {
             memory_max: self.memory_max,
-            // The guest represents unlimited CPU time as zero.
-            cpu_quota: self.cpu_quota.max(0) as u64,
-            cpu_period: self.cpu_period,
+            cpu_quota,
+            cpu_period,
             cpu_weight: self.cpu_weight,
             pids_max: self.pids_max,
             shm_size: self.shm_size,
@@ -912,8 +925,8 @@ impl Spec {
     }
 
     /// The guest's `opts` lines for its start: [`Self::guest_opts`], and the
-    /// AppArmor profile on a Linux host that confines containers (an error
-    /// when the profile it needs is not loaded).
+    /// AppArmor profile or SELinux labels on a Linux host that confines
+    /// containers (an error when the AppArmor profile it needs is not loaded).
     pub fn start_opts(&self, net_host: bool) -> Result<Vec<String>, Error> {
         let mut lines = self.guest_opts(net_host)?;
         let host = super::apparmor::host();
@@ -923,13 +936,24 @@ impl Spec {
                 lines.push(super::apparmor::guest_line(&p));
             }
         }
+        if !self.process_label.is_empty() {
+            lines.push(super::selinux::guest_process_line(&self.process_label));
+        }
+        if !self.mount_label.is_empty() {
+            lines.push(super::selinux::guest_mount_line(&self.mount_label));
+            if let Some(shared) = super::selinux::shared_from_mount(&self.mount_label)
+                .or_else(|| super::selinux::shared_file_label().map(str::to_owned))
+            {
+                lines.push(super::selinux::guest_shared_line(&shared));
+            }
+        }
         Ok(lines)
     }
 
     /// The guest's `opts` lines for an exec: the container's ulimits and
-    /// groups, and its AppArmor profile. Never unconfined by mistake: a
-    /// profile that cannot be worked out is asked for as the default, which
-    /// the guest then refuses if it is not loaded.
+    /// groups, and its AppArmor profile and SELinux process label. Never
+    /// unconfined by mistake: an AppArmor profile that cannot be worked out is
+    /// asked for as the default, which the guest then refuses if not loaded.
     pub fn exec_opts(&self) -> Vec<String> {
         let mut lines = self.guest_opts(false).unwrap_or_default();
         let host = super::apparmor::host();
@@ -939,6 +963,9 @@ impl Spec {
                 Ok(Some(p)) => lines.push(super::apparmor::guest_line(&p)),
                 Err(_) => lines.push(super::apparmor::guest_line(super::apparmor::DEFAULT_PROFILE)),
             }
+        }
+        if !self.process_label.is_empty() {
+            lines.push(super::selinux::guest_process_line(&self.process_label));
         }
         lines
     }
@@ -3582,6 +3609,7 @@ impl Engine {
                     }
                     st.health.insert(c.id.clone(), HealthRun { health, epoch: 0, monitoring: false });
                 }
+                super::selinux::reserve_container_labels(&c.spec.process_label, &c.spec.mount_label);
                 if comes_back(&c) {
                     // Pending until it starts, also while held: a stop in the meantime cancels it.
                     c.restart_pending = true;
@@ -3874,6 +3902,7 @@ impl Engine {
                     let mut removed_layers = Vec::new();
                     if remove {
                         if let Some(c) = st.containers.remove(id) {
+                            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
                             anon = c.spec.anon_volumes;
                             removed_log = Some(c.log);
                             removed_layers = c.layers;
@@ -4512,7 +4541,7 @@ impl Engine {
 
     /// Records a container and makes sure its layers are in the guest, so
     /// `start` has nothing left to do but run it.
-    pub fn create(&self, name: Option<String>, spec: Spec, image: &Image) -> Result<String, Error> {
+    pub fn create(&self, name: Option<String>, mut spec: Spec, image: &Image) -> Result<String, Error> {
         let _pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
         let _blob_pins = self.store.hold_image(image);
         if !image.layers.is_empty() {
@@ -4543,6 +4572,29 @@ impl Engine {
                 }
             },
         };
+        if spec.process_label.is_empty() && spec.mount_label.is_empty() {
+            let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
+            let unconfined_by_mode = spec.privileged || ipc_mode == "host" || spec.pid_mode == "host";
+            let label_opts = super::selinux::parse_label_opts(&spec.security_opt).map_err(Error::BadRequest)?;
+            if let Some(donor_id) = ipc_mode.strip_prefix("container:")
+                && !label_opts.disabled
+                && !label_opts.has_process_override()
+                && label_opts.filetype.is_none()
+                && !unconfined_by_mode
+                && let Some(donor) = st.containers.get(donor_id)
+                && (!donor.spec.process_label.is_empty() || !donor.spec.mount_label.is_empty())
+            {
+                spec.process_label = donor.spec.process_label.clone();
+                spec.mount_label = donor.spec.mount_label.clone();
+                super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+            } else {
+                let (proc_lbl, mnt_lbl) = super::selinux::labels_for(&spec.security_opt, unconfined_by_mode).map_err(Error::BadRequest)?;
+                spec.process_label = proc_lbl.unwrap_or_default();
+                spec.mount_label = mnt_lbl.unwrap_or_default();
+            }
+        } else {
+            super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+        }
         st.containers.insert(
             id.clone(),
             Container {
@@ -4745,7 +4797,7 @@ impl Engine {
         // A bind source that is a link is followed again at every start, as
         // Docker does: re-pointing it between runs (a `current` release
         // link) mounts the new target; stale pre-fix mounts are refused here.
-        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info) {
+        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty()) {
             Ok(m) => m,
             Err(e) => {
                 self.fail_start(&id, &spec, &e);
@@ -5060,6 +5112,9 @@ impl Engine {
         if let Err(e) = started {
             let e = self.map_guest_rofs_io(e, false);
             crate::diag::warn!("container did not start", id = &id[..12], image = spec.image, error = e);
+            let msg = kiri_proto::fmt_err_chain(&e);
+            let oci_refused = msg.starts_with("unable to start container process: ");
+            let user_refused = msg.starts_with("unable to find user ") || msg.starts_with("unable to find group ");
             match gate.0.cancelled_by() {
                 // Docker refuses a start that a removal got to first before
                 // the start touches the container: its exit code stays 0,
@@ -5068,9 +5123,28 @@ impl Engine {
                 // A stuck start that a stop or kill ended: its first process
                 // was killed, as the stop or kill would have killed it.
                 Some(Cancel::Stopped) => self.fail_start_code(&id, &spec, 128 + libc::SIGKILL),
-                None => self.fail_start(&id, &spec, &e),
+                None => {
+                    self.fail_start(&id, &spec, &e);
+                    if (oci_refused || user_refused) && exits == 0 && !spec.auto_remove {
+                        let mut st = self.lock();
+                        if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Exited && c.exits == 1) {
+                            c.status = Status::Created;
+                            c.exits = 0;
+                            c.started = None;
+                            c.finished = None;
+                        }
+                        drop(st);
+                        self.save();
+                    }
+                }
             }
-            return Err(cancelled_start_error(gate.0.cancelled_by(), &id).unwrap_or(Error::Io(e)));
+            if let Some(cancelled_err) = cancelled_start_error(gate.0.cancelled_by(), &id) {
+                return Err(cancelled_err);
+            }
+            if oci_refused {
+                return Err(Error::BadRequest(msg));
+            }
+            return Err(Error::Io(e));
         }
         if attach_extra_nets {
             for (i, extra) in spec.extra_networks.iter().enumerate() {
@@ -5483,6 +5557,7 @@ impl Engine {
         drop(st);
         self.changed.notify_all();
         if let Some(c) = removed {
+            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
             if let Some(vm) = self.awake() {
                 let _ = vm.remove(id);
             }
@@ -5785,14 +5860,16 @@ impl Engine {
             }
         };
         let opts: Vec<String> = lease.iter().map(|(n, _)| format!("{}={n}", kiri_proto::net_opts::NETWORK)).collect();
-        let net = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &[], dns_names: &[], opts: &opts };
+        let hosts = super::buildports::step_extra_hosts(crate::hostrelay::wsl_host_active());
+        let net = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &[], opts: &opts };
+        let env = super::buildports::step_env_with_proxy(step.env, super::proxy::container_env());
         let layers: Vec<String> = step.layers.iter().map(|(d, _)| d.clone()).collect();
         let (tx, rx) = mpsc::channel();
         self.lock().steps.insert(step.id.to_owned(), tx);
         // A step fills no volume, so its start is never held back
         // (`Engine::cancel_start` is for containers): nothing sets this.
         let no_cancel = std::sync::atomic::AtomicBool::new(false);
-        let started = vm.run(step.id, &layers, step.argv, step.env, step.cwd, step.user, step.hostname, flags, net, step.mounts, &kiri_proto::Limits::default(), 0, step.opts, &[], &no_cancel);
+        let started = vm.run(step.id, &layers, step.argv, &env, step.cwd, step.user, step.hostname, flags, net, step.mounts, &kiri_proto::Limits::default(), 0, step.opts, &[], &no_cancel);
         let result = match started {
             Err(e) => {
                 self.lock().steps.remove(step.id);
@@ -6578,23 +6655,31 @@ impl Engine {
         // cut while a new volume fills could end the fill half way.
         let id = self.resolve_after_start(key)?;
         let running = {
-            let mut st = self.lock();
-            let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
+            let st = self.lock();
+            let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
             if c.spec.auto_remove && restart.as_ref().is_some_and(|r| r.name != "no") {
                 return Err(Error::Conflict(format!(
                     "Cannot update container {id}: Restart policy cannot be updated because AutoRemove is enabled for the container"
                 )));
             }
+            c.status == Status::Running
+        };
+        if running {
+            if let Err(e) = self.vm()?.update(&id, limits.wire()) {
+                if self.is_running(&id) || !e.to_string().contains("is not running") {
+                    return Err(e.into());
+                }
+            }
+        }
+        {
+            let mut st = self.lock();
+            let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
             c.spec.limits = limits;
             if let Some(r) = restart {
                 c.spec.restart = r;
             }
-            c.status == Status::Running
-        };
-        self.save();
-        if running {
-            self.vm()?.update(&id, limits.wire())?;
         }
+        self.save();
         self.emit_container("update", &id, &[]);
         Ok(())
     }
@@ -7072,6 +7157,7 @@ impl Engine {
         // removed itself and noted its code (137 when this kill ended it);
         // noting it again, with no record to read, told its waiters 0.
         if let Some(c) = &removed {
+            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
             note_removed(&mut st, &id, c.exit_code);
         }
         st.execs.retain(|_, e| e.container_id != id);
@@ -7307,6 +7393,10 @@ impl Engine {
     /// `docker exec` step two: start it. Output arrives on the receiver
     /// until the process exits.
     pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
+        self.exec_start_timeout(exec_id, Duration::from_secs(2))
+    }
+
+    fn exec_start_timeout(&self, exec_id: &str, pause_wait: Duration) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
         let (tx, rx) = mpsc::channel();
         let exec_security;
         let (container_id, config, env) = {
@@ -7384,6 +7474,7 @@ impl Engine {
         // for `unpause` (or stop) rather than cloning into a frozen cgroup (#948)
         // or failing the TCP upgrade with 409 (#311).
         {
+            let deadline = std::time::Instant::now() + pause_wait;
             let mut st = self.lock();
             loop {
                 match st.containers.get(&container_id) {
@@ -7400,7 +7491,19 @@ impl Engine {
                         return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
                     }
                     Some(c) if c.paused && !is_builder(c) => {
-                        st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            if let Some(x) = st.execs.get_mut(exec_id) {
+                                x.running = false;
+                                x.attached.clear();
+                            }
+                            let short = &container_id[..container_id.len().min(12)];
+                            let err = Error::Conflict(format!("Container {short} is paused, unpause the container before exec"));
+                            drop(st);
+                            self.changed.notify_all();
+                            return Err(err);
+                        }
+                        st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     _ => break,
                 }
@@ -7415,10 +7518,11 @@ impl Engine {
             }
         }
         if let Err(e) = started {
+            let code = start_exit_code(&format!("{e:?}"));
             let mut st = self.lock();
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
-                x.exit_code = Some(126);
+                x.exit_code = Some(code);
                 x.attached.clear();
             }
             drop(st);
@@ -7753,7 +7857,10 @@ fn unknown_exec_user(user: &str, read: impl Fn(&str) -> Option<String>) -> Optio
 /// it in Docker's words alone.
 fn exec_start_error(e: io::Error) -> Error {
     let why = e.to_string();
-    if why.starts_with("unable to find user ") || why.starts_with("unable to find group ") {
+    if why.starts_with("unable to find user ")
+        || why.starts_with("unable to find group ")
+        || why.starts_with("unable to start container process: ")
+    {
         Error::BadRequest(why)
     } else {
         Error::Io(e)
@@ -8908,7 +9015,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
     if !matches!(op, kiri_proto::copy_op::IN | kiri_proto::copy_op::OUT | kiri_proto::copy_op::STAT) {
         return Ok((Vec::new(), flags));
     }
-    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info)?;
+    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty())?;
     let flags = if op == kiri_proto::copy_op::IN && spec.readonly_rootfs {
         flags | kiri_proto::copy_flags::READONLY_ROOTFS
     } else {
@@ -9880,6 +9987,7 @@ mod start_exit_tests {
         let err = |m: &str| super::exec_start_error(std::io::Error::other(m.to_owned()));
         assert!(matches!(err("unable to find user nosuchuser: no matching entries in passwd file"), super::Error::BadRequest(m) if m == "unable to find user nosuchuser: no matching entries in passwd file"));
         assert!(matches!(err("unable to find group g: no matching entries in group file"), super::Error::BadRequest(_)));
+        assert!(matches!(err("unable to start container process: exec: \"nope\": executable file not found in $PATH"), super::Error::BadRequest(_)));
         assert!(matches!(err("exec in c1: container c1 is not running"), super::Error::Io(_)));
     }
 
@@ -10673,6 +10781,55 @@ mod start_wait_tests {
             drop(engine);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn failed_guest_update_preserves_container_limits_and_persisted_state() {
+        let (engine, id, dir) = engine("update-guest-fail");
+        let orig_limits = Limits {
+            cpu_quota: 30_000,
+            cpu_period: 60_000,
+            ..Default::default()
+        };
+        let orig_restart = RestartPolicy { name: "no".into(), max_retries: 0 };
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Exited;
+            c.spec.limits = orig_limits;
+            c.spec.restart = orig_restart.clone();
+        }
+        engine.save();
+        let saved_bytes = std::fs::read(dir.join("containers.json")).unwrap();
+        engine.set_status(&id, Status::Running);
+        let (_, events) = engine.subscribe();
+
+        let new_limits = Limits {
+            nano_cpus: 1_000_000_000,
+            ..Default::default()
+        };
+        let new_restart = RestartPolicy { name: "always".into(), max_retries: 0 };
+
+        // `engine` is running without a VM (`stopped == true`), so `vm()?.update(...)` fails.
+        let err = engine.update(&id, new_limits, Some(new_restart.clone())).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "expected Io error from failed guest update, got {err:?}");
+        assert_eq!(engine.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart.clone()));
+        assert!(events.try_iter().all(|e| e["Action"] != "update"), "failed update must not emit an update event");
+
+        // `containers.json` on disk is byte-for-byte untouched and reloads with the original limits.
+        assert_eq!(std::fs::read(dir.join("containers.json")).unwrap(), saved_bytes);
+        let reloaded = boot_without_vm(&dir);
+        assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart));
+        drop(reloaded);
+
+        // Once stopped, `update` needs no guest call and persists cleanly.
+        engine.set_status(&id, Status::Exited);
+        engine.update(&id, new_limits, Some(new_restart.clone())).unwrap();
+        let reloaded = boot_without_vm(&dir);
+        assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (new_limits, new_restart));
+        drop(reloaded);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `docker rm -f` of a running `--rm` container: its exit, reported while
@@ -12414,6 +12571,7 @@ mod volume_remove_tests {
                 shm_size: 128 << 20,
                 cpu_shares: 2048,
                 memory_swap: 1024 << 20,
+                nano_cpus: 0,
             },
             caps: 0x3fff,
             cap_add: vec!["NET_ADMIN".into()],
@@ -12468,6 +12626,8 @@ mod volume_remove_tests {
             volumes_from: vec!["seed-data:ro".into()],
             pid_mode: "host".into(),
             wsl_distro: Some("Ubuntu".into()),
+            process_label: "system_u:system_r:container_t:s0:c1,c2".into(),
+            mount_label: "system_u:object_r:container_file_t:s0:c1,c2".into(),
         };
 
         let log_dir = dir.join("containers").join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
@@ -12770,6 +12930,64 @@ mod exit_forwards_tests {
             other => panic!("expected stopped VM error after unpause, got {other:?}"),
         }
         worker.join().unwrap();
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Regression test for #1131 / #1122 follow-ups: if a container paused
+    /// during `wait_for_start` stays paused past `pause_wait`, `exec_start`
+    /// times out with HTTP 409 `Error::Conflict` and resets `x.running = false`
+    /// instead of leaking a blocked `kiri-api` thread forever.
+    #[test]
+    fn exec_pause_wait_times_out_cleanly_when_container_stays_paused() {
+        let (engine, id, dir) = engine_running("exec-pause-timeout");
+        let guard = engine.lock().containers.get(&id).unwrap().start_gate.clone().shut();
+        let exec_id = engine
+            .exec_create(
+                &id,
+                ExecConfig {
+                    console_size: None,
+                    argv: vec!["true".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                    user: String::new(),
+                    tty: false,
+                    stdin: false,
+                    privileged: false,
+                    internal: false,
+                },
+            )
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let eng_bg = engine.clone();
+        let exec_bg = exec_id.clone();
+        let worker = std::thread::spawn(move || {
+            let res = eng_bg.exec_start_timeout(&exec_bg, Duration::from_millis(50)).map(|_| ());
+            let _ = tx.send(res);
+        });
+
+        let wait_running = std::time::Instant::now();
+        while !engine.with_exec(&exec_id, |e| e.running).unwrap_or(false) {
+            assert!(wait_running.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Freeze container and open `start_gate`, leaving `c.paused = true` permanently.
+        engine.lock().containers.get_mut(&id).unwrap().paused = true;
+        drop(guard);
+
+        match rx.recv_timeout(Duration::from_secs(2)).expect("exec_start must time out instead of blocking forever") {
+            Err(Error::Conflict(msg)) => assert!(msg.contains("is paused, unpause the container before exec"), "{msg}"),
+            other => panic!("expected Conflict after pause timeout, got {other:?}"),
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            engine.with_exec(&exec_id, |e| (e.running, e.exit_code)).unwrap(),
+            (false, None),
+            "timed-out paused exec must reset running=false without burning exit_code"
+        );
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

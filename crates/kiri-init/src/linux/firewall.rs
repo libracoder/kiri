@@ -167,6 +167,7 @@ fn mirror_port() -> u16 {
 const DOCKER_USER: &str = "DOCKER-USER";
 const FORWARD: &str = "FORWARD";
 const INPUT: &str = "INPUT";
+const POSTROUTING: &str = "POSTROUTING";
 
 /// Where Kiri's rules go in iptables' filter table of one family: Docker's
 /// DOCKER-USER when it is there (Docker jumps to it first and never empties
@@ -800,6 +801,83 @@ fn write_warnings(st: &mut State, text: String) {
 #[cfg(test)]
 static FORCE_NO_IPTABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Best-effort `modprobe -q <module>`, returning `true` when it exited 0.
+pub fn try_modprobe(module: &str) -> bool {
+    let Some(tool) = sbin("modprobe") else { return false };
+    std::process::Command::new(tool)
+        .args(["-q", module])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Fallback `iptables -t nat` `POSTROUTING` masquerade rules when the kernel
+/// lacks `nft_masq` (#1155), matching `netlink::masq4_rule` per bridge subnet.
+pub fn nat_masq_rules_for(subnets: &[([u8; 4], u8)]) -> Vec<Vec<String>> {
+    subnets
+        .iter()
+        .map(|&(s, p)| {
+            vec![
+                "-s".into(),
+                format!("{}.{}.{}.{}/{p}", s[0], s[1], s[2], s[3]),
+                "!".into(),
+                "-o".into(),
+                "kiri+".into(),
+                "-m".into(),
+                "comment".into(),
+                "--comment".into(),
+                "kiri".into(),
+                "-j".into(),
+                "MASQUERADE".into(),
+            ]
+        })
+        .collect()
+}
+
+/// Idempotent diff bringing Kiri's `--comment kiri` rules in `POSTROUTING` of
+/// `iptables -t nat -S POSTROUTING` in line with `subnets`.
+pub fn nat_masq_changes(listing: &str, subnets: &[([u8; 4], u8)]) -> Vec<Vec<String>> {
+    let have: Vec<Vec<String>> = kiri_lines(listing)
+        .into_iter()
+        .filter_map(|(chain, args)| (chain == POSTROUTING).then_some(args))
+        .collect();
+    let want = nat_masq_rules_for(subnets);
+    let mut out = Vec::new();
+    for args in &have {
+        if !want.contains(args) {
+            out.push([vec!["-D".to_owned(), POSTROUTING.to_owned()], args.clone()].concat());
+        }
+    }
+    for args in &want {
+        if !have.contains(args) {
+            out.push([vec!["-A".to_owned(), POSTROUTING.to_owned()], args.clone()].concat());
+        }
+    }
+    out
+}
+
+/// Syncs fallback `iptables -t nat` `POSTROUTING` masquerade rules when
+/// `nft_masq` is unavailable (#1155). Returns `true` if `iptables` listed and
+/// applied all requested rules cleanly.
+pub fn sync_nat_masquerade(subnets: &[([u8; 4], u8)]) -> bool {
+    let Some(tool) = sbin("iptables").or_else(|| sbin("iptables-legacy")) else {
+        return false;
+    };
+    let Some(listing) = run(&tool, &["-t", "nat", "-S", POSTROUTING]) else {
+        return false;
+    };
+    let mut ok = true;
+    for change in nat_masq_changes(&listing, subnets) {
+        let mut args = Vec::with_capacity(2 + change.len());
+        args.extend(["-t", "nat"]);
+        args.extend(change.iter().map(String::as_str));
+        ok &= run(&tool, &args).is_some();
+    }
+    ok
+}
+
 /// An administrator's program (iptables) by name, wherever the host keeps
 /// it: the agent's PATH may lack the sbin folders.
 fn sbin(name: &str) -> Option<PathBuf> {
@@ -1012,6 +1090,36 @@ mod tests {
         assert!(compute_forwarding_blocked(true, false, false));
         assert!(compute_forwarding_blocked(false, true, false));
         assert!(compute_forwarding_blocked(false, false, true));
+    }
+
+    #[test]
+    fn nat_masq_changes_syncs_and_cleans_postrouting_idempotently() {
+        let s1 = [([172, 17, 0, 0], 16)];
+        let s2 = [([172, 17, 0, 0], 16), ([172, 18, 0, 0], 16)];
+        let empty = "-P POSTROUTING ACCEPT\n-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE\n";
+        let add = nat_masq_changes(empty, &s1);
+        assert_eq!(
+            add,
+            vec![vec![
+                "-A", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"
+            ]]
+        );
+
+        let with_s1 = format!("{empty}-A POSTROUTING -s 172.17.0.0/16 ! -o kiri+ -m comment --comment \"kiri\" -j MASQUERADE\n");
+        assert!(nat_masq_changes(&with_s1, &s1).is_empty(), "already synced listing must produce zero mutations");
+
+        let grow = nat_masq_changes(&with_s1, &s2);
+        assert_eq!(grow.len(), 1);
+        assert_eq!(grow[0][0], "-A");
+        assert_eq!(grow[0][3], "172.18.0.0/16");
+
+        let stop = nat_masq_changes(&with_s1, &[]);
+        assert_eq!(
+            stop,
+            vec![vec![
+                "-D", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"
+            ]]
+        );
     }
 
     /// Real Linux network-namespace packet-forwarding test (#761, #1100, #1069):

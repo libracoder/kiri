@@ -46,6 +46,7 @@ mod pulls;
 pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;
+mod selinux;
 mod storage;
 pub mod time;
 mod top;
@@ -157,6 +158,8 @@ fn sudo_uid_from(raw: Option<&std::ffi::OsStr>) -> Option<u32> {
 const RUN_DOCKER_SOCK: &str = "/run/docker.sock";
 #[cfg(target_os = "linux")]
 const VAR_RUN_DOCKER_SOCK: &str = "/var/run/docker.sock";
+#[cfg(target_os = "linux")]
+const NO_DOCKER_SOCK_MARKER: &str = "/etc/kiri/no-docker-sock";
 
 #[cfg(any(target_os = "linux", test))]
 fn path_occupied(path: &std::path::Path) -> bool {
@@ -168,10 +171,16 @@ fn path_occupied(path: &std::path::Path) -> bool {
 
 /// Best-effort links `/run/docker.sock -> /run/kiri/docker.sock` when neither
 /// `/run/docker.sock` nor `/var/run/docker.sock` exists (no file, socket, or
-/// symlink), matching `kiri.service`'s `ExecStartPost`.
+/// symlink) and `/etc/kiri/no-docker-sock` is absent (#1131), matching
+/// `kiri.service`'s `ExecStartPost`.
 #[cfg(any(target_os = "linux", test))]
-fn maybe_link_docker_sock(run_link: &std::path::Path, var_run_link: &std::path::Path, target: &std::path::Path) {
-    if path_occupied(run_link) || path_occupied(var_run_link) {
+fn maybe_link_docker_sock(
+    run_link: &std::path::Path,
+    var_run_link: &std::path::Path,
+    target: &std::path::Path,
+    no_sock_marker: &std::path::Path,
+) {
+    if path_occupied(no_sock_marker) || path_occupied(run_link) || path_occupied(var_run_link) {
         return;
     }
     let _ = std::os::unix::fs::symlink(target, run_link);
@@ -342,6 +351,8 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // the very first sync.
     #[cfg(target_os = "linux")]
     apparmor::init(&state_dir()?);
+    #[cfg(target_os = "linux")]
+    selinux::init();
     mirror::init_listener();
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))
@@ -411,6 +422,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             std::path::Path::new(RUN_DOCKER_SOCK),
             std::path::Path::new(VAR_RUN_DOCKER_SOCK),
             std::path::Path::new(crate::client::SERVICE_SOCKET),
+            std::path::Path::new(NO_DOCKER_SOCK_MARKER),
         );
     }
 
@@ -1465,27 +1477,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("run/kiri")).unwrap();
         std::fs::create_dir_all(dir.join("var/run")).unwrap();
+        std::fs::create_dir_all(dir.join("etc/kiri")).unwrap();
         let target = dir.join("run/kiri/docker.sock");
         let run_link = dir.join("run/docker.sock");
         let var_run_link = dir.join("var/run/docker.sock");
+        let no_sock = dir.join("etc/kiri/no-docker-sock");
         std::fs::write(&target, "").unwrap();
 
         // Creates symlink when neither path is occupied, and removes it when pointing to target.
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), target);
         cleanup_docker_sock_symlink(&run_link, &target);
         assert!(!path_occupied(&run_link));
 
+        // Respects `/etc/kiri/no-docker-sock` when WSL socket integration was disabled (#1131).
+        std::fs::write(&no_sock, "").unwrap();
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
+        assert!(!path_occupied(&run_link), "no-docker-sock marker must suppress /run/docker.sock creation");
+        std::fs::remove_file(&no_sock).unwrap();
+
         // Does not overwrite an existing /var/run/docker.sock (file, socket, or dangling symlink).
         std::os::unix::fs::symlink("/mnt/wsl/kiri/sockets/Ubuntu/docker.sock", &var_run_link).unwrap();
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert!(!path_occupied(&run_link));
         std::fs::remove_file(&var_run_link).unwrap();
 
         // Does not overwrite or delete a /run/docker.sock owned by another engine.
         let other = dir.join("other.sock");
         std::os::unix::fs::symlink(&other, &run_link).unwrap();
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), other);
         cleanup_docker_sock_symlink(&run_link, &target);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), other);

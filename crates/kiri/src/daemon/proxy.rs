@@ -293,7 +293,10 @@ pub fn container_env() -> Vec<String> {
     if settings()["containers"] != true {
         return Vec::new();
     }
-    let e = effective();
+    container_env_for(&effective())
+}
+
+pub(super) fn container_env_for(e: &Effective) -> Vec<String> {
     let inside = |u: &str| u.replace("://127.0.0.1", "://host.docker.internal").replace("://localhost", "://host.docker.internal");
     let mut env = Vec::new();
     for (k, v) in [("HTTP_PROXY", e.http.as_deref()), ("HTTPS_PROXY", e.https.as_deref().or(e.http.as_deref()))] {

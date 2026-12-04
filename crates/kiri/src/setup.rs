@@ -714,7 +714,8 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
     default_context()?;
     let plugins = bin.join("cli-plugins");
     let extra_kiri = extra_kiri_plugin_dirs();
-    let system_dirs: Vec<&Path> = SYSTEM_PLUGIN_DIRS.iter().map(Path::new).collect();
+    let sys_bufs = system_plugin_dirs(std::env::var_os("HOMEBREW_PREFIX").as_deref());
+    let system_dirs: Vec<&Path> = sys_bufs.iter().map(PathBuf::as_path).collect();
     setup_cli_plugins_in(&docker_dir()?, &plugins, &extra_kiri, &system_dirs, &mut io::stdout())?;
     if brew_linked || home().is_ok_and(|h| no_profiles_file(&h).exists()) {
         println!("docker and kiri commands: {}", ours.display());
@@ -729,14 +730,33 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
 const CLI_PLUGINS: [&str; 2] = ["docker-compose", "docker-buildx"];
 
 /// The standard system directories the Docker CLI searches for plugins on
-/// Unix (`cli-plugins/manager/manager_unix.go` in docker/cli), after
-/// `cliPluginsExtraDirs` and `~/.docker/cli-plugins`.
-const SYSTEM_PLUGIN_DIRS: [&str; 4] = [
+/// Unix (`cli-plugins/manager/manager_unix.go` in docker/cli, Apple Silicon
+/// Homebrew `/opt/homebrew/lib/docker/cli-plugins`, and NixOS profiles), after
+/// `cliPluginsExtraDirs` and `~/.docker/cli-plugins` (#1054, #1150).
+const SYSTEM_PLUGIN_DIRS: [&str; 8] = [
+    "/opt/homebrew/lib/docker/cli-plugins",
+    "/run/current-system/sw/libexec/docker/cli-plugins",
+    "/run/current-system/sw/lib/docker/cli-plugins",
+    "/nix/var/nix/profiles/default/libexec/docker/cli-plugins",
     "/usr/local/lib/docker/cli-plugins",
     "/usr/local/libexec/docker/cli-plugins",
     "/usr/lib/docker/cli-plugins",
     "/usr/libexec/docker/cli-plugins",
 ];
+
+fn system_plugin_dirs(homebrew_prefix: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(SYSTEM_PLUGIN_DIRS.len() + 1);
+    if let Some(prefix) = homebrew_prefix.filter(|p| !p.is_empty()) {
+        out.push(PathBuf::from(prefix).join("lib/docker/cli-plugins"));
+    }
+    for dir in SYSTEM_PLUGIN_DIRS {
+        let p = PathBuf::from(dir);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
 
 fn extra_kiri_plugin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -1420,14 +1440,71 @@ pub(crate) fn set_plist_run_at_load(xml: &str, on: bool) -> Option<String> {
     Some(out)
 }
 
+/// Flips `<key>RunAtLoad</key>` in a LaunchAgent plist between `<true/>` and
+/// `<false/>`, or inserts `<key>RunAtLoad</key>` before the outer `</dict>`
+/// when a `homebrew.mxcl.kiri.plist` omits that key (#1134).
+pub(crate) fn set_or_insert_plist_run_at_load(xml: &str, on: bool) -> Option<String> {
+    if let Some(updated) = set_plist_run_at_load(xml, on) {
+        return Some(updated);
+    }
+    if xml.contains("<key>RunAtLoad</key>") {
+        return None;
+    }
+    let close_at = xml.rfind("</dict>")?;
+    let tag = if on { "<true/>" } else { "<false/>" };
+    let mut out = String::with_capacity(xml.len() + 36);
+    if let Some(nl) = xml[..close_at].rfind('\n')
+        && xml[nl + 1..close_at].chars().all(|c| c == ' ' || c == '\t')
+    {
+        out.push_str(&xml[..nl + 1]);
+        out.push_str("  <key>RunAtLoad</key>");
+        out.push_str(tag);
+        out.push('\n');
+        out.push_str(&xml[nl + 1..]);
+    } else {
+        out.push_str(&xml[..close_at]);
+        out.push_str("<key>RunAtLoad</key>");
+        out.push_str(tag);
+        out.push_str(&xml[close_at..]);
+    }
+    Some(out)
+}
+
+/// Updates `RunAtLoad` for an active `brew services` (`homebrew.mxcl.kiri`)
+/// installation without ever falling back to writing a duplicate
+/// `dev.kiri.daemon.plist`, and cleans up any stale `dev.kiri.daemon.plist` (#1134).
+pub(crate) fn set_homebrew_start_at_login_at(
+    brew_plist: &Path,
+    dup_agent_plist: &Path,
+    bootout_dup: impl FnOnce(),
+    on: bool,
+) -> io::Result<()> {
+    if dup_agent_plist.exists() {
+        bootout_dup();
+        let _ = std::fs::remove_file(dup_agent_plist);
+    }
+    match std::fs::read_to_string(brew_plist) {
+        Ok(xml) => {
+            if let Some(updated) = set_or_insert_plist_run_at_load(&xml, on) {
+                std::fs::write(brew_plist, updated)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether the LaunchAgent is set to start Kiri at sign-in (`RunAtLoad`).
 pub fn start_at_login() -> bool {
-    let plist = if is_homebrew_service_active() {
-        homebrew_agent_plist()
-    } else {
-        agent_plist()
-    };
-    plist
+    if is_homebrew_service_active() {
+        return homebrew_agent_plist()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|xml| plist_run_at_load(&xml).unwrap_or(true))
+            .unwrap_or(false);
+    }
+    agent_plist()
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|xml| plist_run_at_load(&xml))
@@ -1453,12 +1530,21 @@ pub(crate) fn set_start_at_login_at(path: &Path, exe: &Path, log: &Path, on: boo
 /// Settings → Appearance → Start Kiri at sign-in: updates `RunAtLoad` in the
 /// LaunchAgent plist while keeping the plist valid for on-demand launchd.
 pub fn set_start_at_login(on: bool) -> io::Result<()> {
-    if is_homebrew_service_active()
-        && let Ok(brew_plist) = homebrew_agent_plist()
-        && let Ok(xml) = std::fs::read_to_string(&brew_plist)
-        && let Some(updated) = set_plist_run_at_load(&xml, on)
-    {
-        return std::fs::write(&brew_plist, updated);
+    if is_homebrew_service_active() {
+        let brew_plist = homebrew_agent_plist()?;
+        let dup = agent_plist()?;
+        return set_homebrew_start_at_login_at(
+            &brew_plist,
+            &dup,
+            || {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", &format!("gui/{}/{AGENT}", uid())])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            },
+            on,
+        );
     }
     let path = agent_plist()?;
     let exe = persisted_exe()?;
@@ -2675,6 +2761,64 @@ mod tests {
             super::select_login_agent(&home, std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri"), false, |_| true),
             super::AgentSelection::Kiri(home.join("Library/LaunchAgents/dev.kiri.daemon.plist")),
         );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apple_silicon_homebrew_plugins_and_brew_services_login_toggle_never_create_duplicate_plist() {
+        // 1. Default system plugin search list covers Apple Silicon Homebrew (`/opt/homebrew/lib/docker/cli-plugins`),
+        //    NixOS `/run/current-system/sw/libexec/docker/cli-plugins`, and custom `$HOMEBREW_PREFIX`.
+        let default_dirs = super::system_plugin_dirs(None);
+        assert!(default_dirs.contains(&std::path::PathBuf::from("/opt/homebrew/lib/docker/cli-plugins")));
+        assert!(default_dirs.contains(&std::path::PathBuf::from("/run/current-system/sw/libexec/docker/cli-plugins")));
+        let custom_dirs = super::system_plugin_dirs(Some(std::ffi::OsStr::new("/Volumes/Brew")));
+        assert_eq!(custom_dirs[0], std::path::PathBuf::from("/Volumes/Brew/lib/docker/cli-plugins"));
+
+        let d = scratch("brew-login-1134");
+        let docker_dir = d.join(".docker");
+        let kiri_plugins = d.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        let arm_brew_plugins = d.join("opt/homebrew/lib/docker/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+        std::fs::create_dir_all(&arm_brew_plugins).unwrap();
+        std::fs::write(arm_brew_plugins.join("docker-compose"), "#!/bin/sh\n").unwrap();
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[arm_brew_plugins.as_path()], &mut out).unwrap();
+        assert!(
+            docker_dir.join("cli-plugins/docker-compose").symlink_metadata().is_err(),
+            "kiri setup must not shadow /opt/homebrew/lib/docker/cli-plugins/docker-compose"
+        );
+        assert_eq!(
+            std::fs::read_link(docker_dir.join("cli-plugins/docker-buildx")).unwrap(),
+            kiri_plugins.join("docker-buildx")
+        );
+
+        // 2. Active `brew services run kiri` (`homebrew.mxcl.kiri.plist` absent on disk, stale `dev.kiri.daemon.plist` present):
+        //    toggling start-at-login removes the stale duplicate and returns `Ok(())` without writing `dev.kiri.daemon.plist`.
+        let launch_agents = d.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&launch_agents).unwrap();
+        let brew_plist = launch_agents.join("homebrew.mxcl.kiri.plist");
+        let dup_plist = launch_agents.join("dev.kiri.daemon.plist");
+        std::fs::write(&dup_plist, "<plist><dict><key>Label</key><string>dev.kiri.daemon</string></dict></plist>\n").unwrap();
+        let mut booted_out = false;
+        super::set_homebrew_start_at_login_at(&brew_plist, &dup_plist, || booted_out = true, false).unwrap();
+        assert!(booted_out, "stale dev.kiri.daemon job must be booted out");
+        assert!(!dup_plist.exists(), "stale dev.kiri.daemon.plist must be removed");
+        assert!(!brew_plist.exists(), "absent homebrew.mxcl.kiri.plist must not be fabricated");
+
+        // 3. `homebrew.mxcl.kiri.plist` present without `<key>RunAtLoad</key>`: inserts `<key>RunAtLoad</key>` cleanly
+        //    and flips it back and forth without ever creating `dev.kiri.daemon.plist`.
+        let minimal_brew = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>homebrew.mxcl.kiri</string>\n</dict>\n</plist>\n";
+        std::fs::write(&brew_plist, minimal_brew).unwrap();
+        super::set_homebrew_start_at_login_at(&brew_plist, &dup_plist, || {}, false).unwrap();
+        let after_off = std::fs::read_to_string(&brew_plist).unwrap();
+        assert_eq!(super::plist_run_at_load(&after_off), Some(false), "{after_off}");
+        assert!(!dup_plist.exists());
+
+        super::set_homebrew_start_at_login_at(&brew_plist, &dup_plist, || {}, true).unwrap();
+        let after_on = std::fs::read_to_string(&brew_plist).unwrap();
+        assert_eq!(super::plist_run_at_load(&after_on), Some(true), "{after_on}");
+        assert!(!dup_plist.exists());
 
         let _ = std::fs::remove_dir_all(&d);
     }

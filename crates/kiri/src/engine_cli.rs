@@ -398,31 +398,7 @@ fn pipe_server_listening(pipe_name: &str) -> bool {
 
 #[cfg(windows)]
 fn start_silent() -> io::Result<()> {
-    let pipe = client::pipe();
-    if let Some(res) = crate::wsl::wake_via_pipe(&pipe) {
-        match res {
-            Ok(()) => {
-                crate::wsl::clear_stopped_marker();
-                return Ok(());
-            }
-            Err(e) if !matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe) => {
-                return Err(e);
-            }
-            Err(_) => {}
-        }
-    }
-    crate::wsl::clear_stopped_marker();
-    let distro = crate::wsl::distro().ok_or_else(|| io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first"))?;
-    let args = vec!["engine".to_owned(), "start".to_owned()];
-    let status = std::process::Command::new(wsl_exe())
-        .args(crate::wsl::wsl_command_args(&distro, &args))
-        .stdout(std::process::Stdio::null())
-        .status()
-        .map_err(|e| io::Error::other(format!("could not run wsl.exe ({e})")))?;
-    if !status.success() {
-        return Err(io::Error::other("could not start Kiri's engine in WSL"));
-    }
-    Ok(())
+    crate::wsl::start_windows_engine(&client::pipe())
 }
 
 #[cfg(any(windows, test))]
