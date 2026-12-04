@@ -3692,6 +3692,17 @@ function openDetailLogs(id) {
 }
 /* A container's section: Compose for a project's, Containers for the rest. Its page opens there. */
 const ctrHome = (c) => (c?.Labels?.["com.docker.compose.project"] ? "compose" : "containers");
+/* Each container's Terminal commands, kept while the window is open (capped at TERM_HISTORY_MAX) and pruned when the container is removed. */
+const TERM_HISTORY_MAX = 200;
+const termHistories = new Map();
+function pruneTermHistories() {
+  if (!termHistories.size) return;
+  const keep = new Set(ui.containers.map((c) => c.Id));
+  if (ui.detail?.id) keep.add(ui.detail.id);
+  for (const id of termHistories.keys()) {
+    if (!keep.has(id)) termHistories.delete(id);
+  }
+}
 function openDetail(id) {
   const c = ui.containers.find((x) => x.Id === id);
   if (!c) return;
@@ -3700,10 +3711,13 @@ function openDetail(id) {
   if (ui.view !== ctrHome(c)) { const nav = navState(), was = nav.going; nav.going = true; try { show(ctrHome(c)); } finally { nav.going = was; } }
   closeDetail();
   const name = c.Names[0].replace(/^\//, "");
+  let history = termHistories.get(id);
+  if (!history) { history = []; termHistories.set(id, history); }
   ui.detail = { id, name, tab: "overview", info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
-                term: { history: [], at: -1, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
+                term: { history, at: history.length, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
   logEl.textContent = ""; logEl._shown = 0;
   termEl.querySelector("#term-out").textContent = "";
+  termEl.querySelector("#term-in").value = "";
   ui.partial = { false: "", true: "" }; ui.logN = 0;
   ui.detail.stats = [];
   statsEl.innerHTML = "";
@@ -3963,7 +3977,9 @@ function probePrompt() {
 
 function runCommand(cmd) {
   const d = ui.detail, out = $("term-out") ?? termEl.querySelector("#term-out");
+  termHistories.set(d.id, d.term.history);
   d.term.history.push(cmd);
+  while (d.term.history.length > TERM_HISTORY_MAX) d.term.history.shift();
   d.term.at = d.term.history.length;
   const block = document.createElement("div"), path = wrapped(d.term, cmd);
   // The reply names the command it ran, so it finds its own block even when a later one finished first.
@@ -4027,7 +4043,7 @@ termEl.querySelector("#term-form").addEventListener("submit", (ev) => {
   const cmd = input.value.trim();
   scrollTermToPrompt();
   if (!cmd) return;
-  if (cmd === "clear") { termEl.querySelector("#term-out").textContent = ""; input.value = ""; scrollTermToPrompt(); return; }
+  if (cmd === "clear") { if (ui.detail?.term) ui.detail.term.at = ui.detail.term.history.length; termEl.querySelector("#term-out").textContent = ""; input.value = ""; scrollTermToPrompt(); return; }
   runCommand(cmd);
   input.value = "";
 });
@@ -9459,6 +9475,7 @@ window.kiri = {
         fixWatch();
         if (ui.view === "compose") cmpAsk();
         render();
+        if (Array.isArray(e.containers) && (e.containers.length > 0 || ui.vm === "running")) pruneTermHistories();
         paintEngine();
         if (ui.openAfter && ui.containers.some((c) => c.Id === ui.openAfter)) { openDetail(ui.openAfter); ui.openAfter = null; openedTab(); }
         break;

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1175 UI: preserve per-container Terminal command history across page visits (unreleased)
+- Fixes: #1175 (`openDetail()` reset `term.history` to `[]` and left `#term-in` un-cleared on the shared `termEl` element, so leaving a Compose service or standalone container page and reopening its Terminal tab lost all previously executed commands for `ArrowUp` and `ArrowDown`)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/terminal-history.js`
+
 ### #1168 macOS: attribute `/Library/LaunchDaemons/dev.kiri.docker-socket.plist` to Kiri via a signed root-owned helper and migrate legacy `/bin/sh` plists (unreleased)
 - Fixes: #1168 (`/Library/LaunchDaemons/dev.kiri.docker-socket.plist` invoked `/bin/sh -c` without `AssociatedBundleIdentifiers`, so `backgroundtaskmanagementd` displayed it as `sh` under `Unknown Developer` in Login Items & Extensions, `docker_socket_script` skipped migrating legacy plists when `/var/run/docker.sock` already pointed to Kiri, and `kiri setup --uninstall` did not clean up `/Library/PrivilegedHelperTools/dev.kiri.docker-socket`)
 - Caused: none known
