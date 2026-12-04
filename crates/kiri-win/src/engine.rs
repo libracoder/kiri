@@ -1546,6 +1546,65 @@ mod tests {
     }
 
     #[test]
+    fn windows_proxy_parses_socks_and_relays_loopback_ports() {
+        let reg_socks_only = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    socks=127.0.0.1:10808\r\n    ProxyOverride    REG_SZ    localhost;127.*;<local>\r\n";
+        let parsed = super::parse_windows_proxy_reg(reg_socks_only);
+        assert_eq!(parsed["http"], "socks5h://127.0.0.1:10808");
+        assert_eq!(parsed["https"], "socks5h://127.0.0.1:10808");
+        assert_eq!(parsed["no_proxy"], serde_json::json!(["localhost", "127.*"]));
+        assert_eq!(parsed["pac"], false);
+
+        // Default SOCKS port 1080 when omitted.
+        let reg_socks_default_port = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    socks=127.0.0.1\r\n";
+        let parsed_default = super::parse_windows_proxy_reg(reg_socks_default_port);
+        assert_eq!(parsed_default["http"], "socks5h://127.0.0.1:1080");
+        assert_eq!(parsed_default["https"], "socks5h://127.0.0.1:1080");
+
+        // Explicit http= keeps http while unset https= falls back to socks=.
+        let reg_mixed = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;socks=127.0.0.1:10808\r\n";
+        let parsed_mixed = super::parse_windows_proxy_reg(reg_mixed);
+        assert_eq!(parsed_mixed["http"], "127.0.0.1:7890");
+        assert_eq!(parsed_mixed["https"], "socks5h://127.0.0.1:10808");
+
+        // Explicit http= and https= take precedence over socks=.
+        let reg_all = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:10808\r\n";
+        let parsed_all = super::parse_windows_proxy_reg(reg_all);
+        assert_eq!(parsed_all["http"], "127.0.0.1:7890");
+        assert_eq!(parsed_all["https"], "127.0.0.1:7891");
+
+        // AutoConfigURL sets pac = true even when ProxyEnable is 0x0.
+        let reg_pac = "    ProxyEnable    REG_DWORD    0x0\r\n    AutoConfigURL    REG_SZ    http://wpad.corp/wpad.dat\r\n";
+        let parsed_pac = super::parse_windows_proxy_reg(reg_pac);
+        assert_eq!(parsed_pac["http"], serde_json::Value::Null);
+        assert_eq!(parsed_pac["https"], serde_json::Value::Null);
+        assert_eq!(parsed_pac["pac"], true);
+
+        // Loopback SOCKS5 system and custom ports are registered with the WSL relay.
+        let custom_json = br#"{"settings":{"http":"","https":"socks5://localhost:1080"}}"#;
+        let _proxy_get = super::client::mock_reply(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", custom_json.len())
+                .into_bytes()
+                .into_iter()
+                .chain(custom_json.iter().copied())
+                .collect::<Vec<_>>()
+                .as_slice(),
+        );
+        let proxy_put = super::client::mock_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        let mut requested = Vec::new();
+        super::push_windows_proxy(parsed, |ports| {
+            requested = ports.to_vec();
+            std::collections::HashMap::from([(1080, 41080), (10808, 41808)])
+        });
+        assert_eq!(requested, vec![1080, 10808]);
+        let put_req = String::from_utf8(proxy_put.lock().unwrap().clone()).unwrap();
+        let (_, body_raw) = put_req.split_once("\r\n\r\n").unwrap();
+        let sent: serde_json::Value = serde_json::from_str(body_raw).unwrap();
+        assert_eq!(sent["https"], "socks5h://127.0.0.1:10808");
+        assert_eq!(sent["relay"]["1080"], 41080);
+        assert_eq!(sent["relay"]["10808"], 41808);
+    }
+
+    #[test]
     fn saves_stop_on_quit_and_start_at_login_prefs() {
         let dir = std::env::temp_dir().join(format!("kiri-win-prefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2026,6 +2085,14 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "volumesizes" => {
             spawn_volume_sizes();
         }
+        // Settings > Storage: what uses Kiri's space, without waking the VM.
+        "diskusage" => {
+            crate::win::spawn_logged("kiri-disk-usage", || {
+                let mut v = if crate::serve::is_stopped() { json!({}) } else { client::get_background("/kiri/disk-usage").unwrap_or_else(|_| json!({})) };
+                v["type"] = "diskusage".into();
+                emit(v.to_string());
+            });
+        }
         "storagepick" => {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {
                 if let Some(p) = path {
@@ -2105,28 +2172,74 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
 
 /// Windows' proxy, from Internet Settings, for the daemon's "system" mode:
 /// `{http, https, no_proxy, pac}`. ProxyServer is `host:port` for every
-/// protocol, or `http=host:port;https=host:port`.
+/// protocol, or `http=host:port;https=host:port;socks=host:port`.
 fn windows_proxy() -> Value {
     let mut cmd = crate::win::tool("reg");
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let out = cmd.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    parse_windows_proxy_reg(&out)
+}
+
+fn format_socks_proxy(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = v.split_once("://") {
+        if rest.is_empty() {
+            return None;
+        }
+        if scheme.eq_ignore_ascii_case("socks") {
+            return Some(format!("socks5h://{rest}"));
+        }
+        return Some(format!("{}://{rest}", scheme.to_ascii_lowercase()));
+    }
+    let has_port = if v.ends_with(']') {
+        false
+    } else {
+        v.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok_and(|p| p != 0))
+    };
+    if has_port {
+        Some(format!("socks5h://{v}"))
+    } else if v.contains(':') && !v.starts_with('[') {
+        Some(format!("socks5h://[{v}]:1080"))
+    } else {
+        Some(format!("socks5h://{v}:1080"))
+    }
+}
+
+fn parse_windows_proxy_reg(out: &str) -> Value {
     let field = |name: &str| out.lines().find_map(|l| {
         let mut p = l.split_whitespace();
         (p.next()? == name).then(|| p.skip(1).collect::<Vec<_>>().join(" "))
     });
     let enabled = field("ProxyEnable").is_some_and(|v| v == "0x1");
     let server = if enabled { field("ProxyServer").unwrap_or_default() } else { String::new() };
-    let (mut http, mut https) = (None, None);
+    let server = server.trim();
+    let (mut http, mut https, mut socks) = (None, None, None);
     if server.contains('=') {
         for part in server.split(';') {
-            match part.split_once('=') {
-                Some(("http", v)) => http = Some(v.to_owned()),
-                Some(("https", v)) => https = Some(v.to_owned()),
+            let Some((k, v)) = part.split_once('=') else { continue };
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k.trim().to_ascii_lowercase().as_str() {
+                "http" => http = Some(v.to_owned()),
+                "https" => https = Some(v.to_owned()),
+                "socks" | "socks5" | "socks5h" => socks = format_socks_proxy(v),
                 _ => {}
             }
         }
+        http = http.or_else(|| socks.clone());
+        https = https.or(socks);
     } else if !server.is_empty() {
-        (http, https) = (Some(server.clone()), Some(server));
+        let normalized = if server.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("socks://")) {
+            format!("socks5h://{}", &server[8..])
+        } else {
+            server.to_owned()
+        };
+        (http, https) = (Some(normalized.clone()), Some(normalized));
     }
     let no_proxy: Vec<String> = if enabled {
         field("ProxyOverride").unwrap_or_default().split(';').map(str::trim).filter(|h| !h.is_empty() && *h != "<local>").map(str::to_owned).collect()

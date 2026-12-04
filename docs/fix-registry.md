@@ -13,6 +13,30 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1194 Windows: elevate offline `ext4.vhdx` compaction via UAC and wait for `vmwp.exe` lock release (unreleased)
+- Fixes: #1194 (`storage::compact_vhdx` ran `Optimize-VHD` and `diskpart.exe` via un-elevated `CreateProcessW`, failing with Win32 `ERROR_ELEVATION_REQUIRED` (`os error 740`) when `kiri-win.exe` ran under a standard desktop user token or when a second "Run as administrator" launch delegated via `WM_SHOW` to the non-elevated tray instance, ran compaction before `vmwp.exe` or sibling WSL 2 distros released `ext4.vhdx`, and decoded `diskpart.exe` OEM output as WSL UTF-16LE)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/storage.rs::compact_script_and_admin_helper_validate_paths_and_fallback_order`, `crates/kiri-win/src/storage.rs::compact_uac_cancel_and_utf8_diskpart_errors_classify_cleanly`, `crates/kiri-win/src/storage.rs::vhdx_unlock_wait_retries_before_escalating_to_wsl_shutdown`
+
+### #1198 Network & registries: add SOCKS5 proxy support and Docker Hub TLS reset guidance (unreleased)
+- Fixes: no issue (macOS `scutil --proxy` ignored `SOCKSEnable`/`SOCKSProxy`/`SOCKSPort`, Windows `Internet Settings\ProxyServer` ignored `socks=` entries, `kiri-image` and Kiri's HTTP clients lacked pure-Rust RFC 1928 / RFC 1929 SOCKS5 `CONNECT` tunnelling and remote domain resolution, and Docker Hub TLS handshake resets or un-evaluated PAC scripts surfaced raw transport errors without `Settings -> Registries` or `Settings -> Network` guidance; diagnostic report `930d05`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-image/tests/socks5_proxy.rs::socks5_tunnels_tls_registry_with_auth_remote_dns_and_no_proxy_bypass`, `crates/kiri/src/daemon/proxy.rs::scutil_and_custom_urls_support_socks5_and_container_loopback_rewrite`, `crates/kiri-win/src/engine.rs::windows_proxy_parses_socks_and_relays_loopback_ports`, `crates/kiri/src/daemon/api.rs::failed_pulls_say_what_to_fix`
+
+### #1175 UI: preserve per-container Terminal command history across page visits (unreleased)
+- Fixes: #1175 (`openDetail()` reset `term.history` to `[]` and left `#term-in` un-cleared on the shared `termEl` element, so leaving a Compose service or standalone container page and reopening its Terminal tab lost all previously executed commands for `ArrowUp` and `ArrowDown`)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/terminal-history.js`
+
+### #1168 macOS: attribute `/Library/LaunchDaemons/dev.kiri.docker-socket.plist` to Kiri via a signed root-owned helper and migrate legacy `/bin/sh` plists (unreleased)
+- Fixes: #1168 (`/Library/LaunchDaemons/dev.kiri.docker-socket.plist` invoked `/bin/sh -c` without `AssociatedBundleIdentifiers`, so `backgroundtaskmanagementd` displayed it as `sh` under `Unknown Developer` in Login Items & Extensions, `docker_socket_script` skipped migrating legacy plists when `/var/run/docker.sock` already pointed to Kiri, and `kiri setup --uninstall` did not clean up `/Library/PrivilegedHelperTools/dev.kiri.docker-socket`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/setup.rs::docker_socket_plist_helper_migration_and_uninstall_preserve_security_and_attribution`, `crates/kiri/src/bin/kiri_docker_socket.rs::creates_symlink_only_when_path_is_absent_and_preserves_other_engines`
+
 ### #1190 Linux: enforce SELinux `container_t` + MCS confinement, `:z` / `:Z` bind relabelling, and `--security-opt label=...` (unreleased)
 - Fixes: no issue (Linux hosts with SELinux active and `container-selinux` installed previously ran containers unconfined as `unconfined_service_t`, ignored `:z` and `:Z` bind-mount relabelling and `--security-opt label=...`, omitted `name=selinux` from `docker info` `SecurityOptions` and `ProcessLabel`/`MountLabel` from `docker inspect`, and did not recommend `container-selinux` in RPM packaging)
 - Caused: none known

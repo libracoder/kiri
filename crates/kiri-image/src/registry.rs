@@ -79,7 +79,10 @@ impl From<crate::diffid::Error> for Error {
 
 impl From<ureq::Error> for Error {
     fn from(e: ureq::Error) -> Self {
-        Error::Http(e.to_string())
+        match e {
+            ureq::Error::Tls(s) if !s.to_ascii_lowercase().contains("tls") => Error::Http(format!("tls: {s}")),
+            e => Error::Http(e.to_string()),
+        }
     }
 }
 
@@ -436,7 +439,21 @@ pub type ProxyChoice = Option<Option<(String, Vec<String>)>>;
 pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
     let Some((url, skip)) = chosen? else { return Some(None) };
     let parsed = ureq::Proxy::new(&url).ok()?;
-    let mut b = ureq::Proxy::builder(parsed.protocol()).host(parsed.host()).port(parsed.port());
+    if !matches!(
+        parsed.protocol(),
+        ureq::ProxyProtocol::Http
+            | ureq::ProxyProtocol::Https
+            | ureq::ProxyProtocol::Socks5
+            | ureq::ProxyProtocol::Socks5h
+    ) {
+        return None;
+    }
+    // Send hostnames (ATYP = 0x03) over SOCKS5 as well as SOCKS5h so local DNS
+    // poisoning never affects `socks5://` either, matching Go/Docker.
+    let mut b = ureq::Proxy::builder(parsed.protocol())
+        .host(parsed.host())
+        .port(parsed.port())
+        .resolve_target(false);
     if let Some(u) = parsed.username() {
         b = b.username(u);
     }
@@ -447,6 +464,32 @@ pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
         b = b.no_proxy(s);
     }
     b.build().ok().map(Some)
+}
+
+/// When no [`ProxySource`] is installed (`chosen` is `None`) and `ureq` picks
+/// up `socks5://` / `socks://` from environment variables, rebuilds the proxy
+/// with `resolve_target(false)` so hostnames resolve on the SOCKS5 server.
+fn env_socks_proxy_remote_dns() -> Option<ureq::Proxy> {
+    let parsed = ureq::Proxy::try_from_env()?;
+    if parsed.protocol() != ureq::ProxyProtocol::Socks5 {
+        return None;
+    }
+    let mut b = ureq::Proxy::builder(parsed.protocol())
+        .host(parsed.host())
+        .port(parsed.port())
+        .resolve_target(false);
+    if let Some(u) = parsed.username() {
+        b = b.username(u);
+    }
+    if let Some(p) = parsed.password() {
+        b = b.password(p);
+    }
+    if let Ok(raw) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            b = b.no_proxy(s);
+        }
+    }
+    b.build().ok()
 }
 
 /// Whether `url` matches any `no_proxy` entry in `skip`, supporting exact
@@ -703,6 +746,10 @@ fn cached_agent(slot: &Mutex<Option<(ProxyChoice, u64, ureq::Agent)>>, insecure:
     }
     if let Some(p) = ureq_proxy(chosen.clone()) {
         cfg = cfg.proxy(p);
+    } else if chosen.is_none()
+        && let Some(p) = env_socks_proxy_remote_dns()
+    {
+        cfg = cfg.proxy(Some(p));
     }
     // Happy Eyeballs rather than ureq's one address after another, so an
     // IPv6 address without a working route does not stall the pull.

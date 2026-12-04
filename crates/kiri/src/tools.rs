@@ -55,7 +55,7 @@ fn agent_with_proxy(proxy: Option<Option<ureq::Proxy>>) -> ureq::Agent {
     if let Some(p) = proxy {
         cfg = cfg.proxy(p);
     }
-    cfg.build().into()
+    kiri_image::agent_from_config(cfg.build())
 }
 
 /// The file's SHA-256, as lowercase hex.

@@ -181,12 +181,19 @@ pub(crate) fn verified(rel: &str) -> io::Result<PathBuf> {
         // file as is. A release must have one: otherwise building kiri-win on
         // its own would quietly skip every bundle check.
         if cfg!(debug_assertions) {
+            if !path.is_file() {
+                let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows").join(rel);
+                if contrib.is_file() {
+                    return Ok(contrib);
+                }
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
+            }
             return Ok(path);
         }
         return Err(io::Error::other(format!("this build carries no checksum for {rel}; build the bundle with `cargo xtask windows`")));
     };
     if !path.is_file() {
-        return Err(io::Error::other(format!("{rel} is missing from Kiri's folder")));
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
     }
     let got = sha256(&path)?;
     if got != want {
@@ -1338,9 +1345,12 @@ mod tests {
 
     #[test]
     fn the_admin_script_takes_one_mode_per_run() {
-        let check = admin_code().position(|l| l.contains("@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent) -eq $true).Count -ne 1) { throw"));
+        let check = admin_code().position(|l| l.contains("@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent, $CompactVhdx.IsPresent) -eq $true).Count -ne 1) { throw"));
         let first_mode = admin_code().position(|l| l.starts_with("if ($Wsl) {"));
         assert!(check.is_some() && check < first_mode, "kiri-admin.ps1 must refuse two modes before running either");
+        let compact = admin_block("CompactVhdx");
+        assert!(compact.contains("Optimize-VHD"), "kiri-admin.ps1 -CompactVhdx must try Optimize-VHD first:\n{compact}");
+        assert!(compact.contains(r#"System32\diskpart.exe"#), "kiri-admin.ps1 -CompactVhdx must fall back to System32\\diskpart.exe:\n{compact}");
     }
 
     #[test]
