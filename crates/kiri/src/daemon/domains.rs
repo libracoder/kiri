@@ -603,17 +603,149 @@ fn choose(cands: &[u16], listening: Option<&[u16]>) -> u16 {
     cands[0]
 }
 
-/// The web port for a request: certain ones at once; otherwise asks the
-/// container what it listens on, remembered for a few seconds since a page
-/// opens many connections.
+/// What a port answered to a probe `GET /`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Probe {
+    status: u16,
+    html: bool,
+    location: Option<String>,
+}
+
+/// The status and content type of an HTTP/1.x response head; `None` when
+/// the bytes are not one.
+fn parse_probe(head: &[u8]) -> Option<Probe> {
+    let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(head.len());
+    let text = String::from_utf8_lossy(&head[..end]);
+    let mut lines = text.split("\r\n");
+    let mut parts = lines.next()?.split(' ');
+    if !parts.next()?.starts_with("HTTP/1.") {
+        return None;
+    }
+    let status: u16 = parts.next()?.parse().ok()?;
+    let (mut html, mut location) = (false, None);
+    for (k, v) in lines.filter_map(|l| l.split_once(':')) {
+        let v = v.trim();
+        if k.trim().eq_ignore_ascii_case("content-type") {
+            html = v.to_ascii_lowercase().starts_with("text/html");
+        } else if k.trim().eq_ignore_ascii_case("location") {
+            location = Some(v.to_owned());
+        }
+    }
+    Some(Probe { status, html, location })
+}
+
+/// How good a probed port is for a browser, 0 best: success or redirect
+/// with HTML, client error with HTML, the same without HTML, server error.
+fn probe_rank(p: &Probe) -> Option<u8> {
+    match p.status {
+        200..=399 => Some(if p.html { 0 } else { 2 }),
+        400..=499 => Some(if p.html { 1 } else { 3 }),
+        500..=599 => Some(4),
+        _ => None,
+    }
+}
+
+/// The best-ranked probed port; ties go to the earlier candidate.
+fn pick(cands: &[u16], results: &[(u16, Option<Probe>)]) -> Option<u16> {
+    let order = |p: u16| cands.iter().position(|c| *c == p).unwrap_or(usize::MAX);
+    results.iter().filter_map(|(port, r)| Some((probe_rank(r.as_ref()?)?, order(*port), *port))).min().map(|(_, _, port)| port)
+}
+
+/// Sends `GET /` over the connection and parses the head of the answer,
+/// giving up at `timeout`.
+#[cfg(test)]
+fn probe_fd(fd: OwnedFd, host: &str, timeout: Duration) -> Option<Probe> {
+    probe_once(fd, host, "/", std::time::Instant::now() + timeout)
+}
+
+fn probe_once(fd: OwnedFd, host: &str, path: &str, deadline: std::time::Instant) -> Option<Probe> {
+    let mut conn = std::fs::File::from(fd);
+    conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/html\r\nUser-Agent: kiri-probe\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < 16 * 1024 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut pfd = libc::pollfd { fd: conn.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd, owned for the call.
+        let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    parse_probe(&buf)
+}
+
+/// The path a redirect to `location` stays on this port with: a path on
+/// the same server, or an `http` URL for the same host (and port). Other
+/// hosts, schemes and ports are not followed.
+fn same_origin_path(location: &str, host: &str, port: u16) -> Option<String> {
+    if location.starts_with('/') && !location.starts_with("//") {
+        return Some(location.to_owned());
+    }
+    let rest = location.strip_prefix("http://")?;
+    let (auth, path) = rest.split_once('/').map_or((rest, "/"), |(a, _)| (a, &rest[a.len()..]));
+    let (h, p) = auth.rsplit_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
+    (h.eq_ignore_ascii_case(host) && p.is_none_or(|p| p.parse() == Ok(port))).then(|| path.to_owned())
+}
+
+/// Probes `/`, following up to two redirects that stay on the same server,
+/// and gives the last answer. `open` makes a fresh connection for each
+/// request; the whole probe is bounded by `timeout`.
+fn probe_follow(open: impl Fn() -> Option<OwnedFd>, host: &str, port: u16, timeout: Duration) -> Option<Probe> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut path = "/".to_owned();
+    let mut last = probe_once(open()?, host, &path, deadline)?;
+    for _ in 0..2 {
+        if !(300..400).contains(&last.status) {
+            break;
+        }
+        let Some(next) = last.location.as_deref().and_then(|l| same_origin_path(l, host, port)) else { break };
+        path = next;
+        match open().and_then(|fd| probe_once(fd, host, &path, deadline)) {
+            Some(p) => last = p,
+            None => break,
+        }
+    }
+    Some(last)
+}
+
+/// The port the owner named, which is used without asking the container.
+fn fixed_port(t: &Target) -> Option<u16> {
+    t.label
+}
+
+/// The ports to probe, best first: declared ones, then the other ports the
+/// container listens on; databases and queues last.
+fn probe_candidates(t: &Target, listening: &[u16]) -> Vec<u16> {
+    let (mut out, _) = candidates(t);
+    let extra = Target { ip: t.ip, id: String::new(), label: None, published: Vec::new(), exposed: listening.iter().copied().filter(|p| !out.contains(p)).collect() };
+    out.extend(candidates(&extra).0);
+    let (web, other): (Vec<u16>, Vec<u16>) = out.into_iter().partition(|p| !NOT_WEB.contains(p));
+    [web, other].concat()
+}
+
+/// The web port for a request: the label at once; otherwise the best of
+/// the container's ports by probing them, remembered for a few seconds
+/// since a page opens many connections. When no port answers as HTTP
+/// (the service may still be starting), the port-number choice is used and
+/// not remembered.
 fn web_port(engine: &Engine, t: &Target) -> u16 {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     static SEEN: Mutex<Option<HashMap<String, (Instant, u16)>>> = Mutex::new(None);
-    let (cands, sure) = candidates(t);
-    if sure || cands.len() == 1 && !t.exposed.is_empty() {
-        return cands[0];
+    if let Some(p) = fixed_port(t) {
+        return p;
     }
     let fresh = |at: Instant| at.elapsed() < Duration::from_secs(10);
     if let Some(&(at, p)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&t.id) {
@@ -622,7 +754,22 @@ fn web_port(engine: &Engine, t: &Target) -> u16 {
         }
     }
     let on = engine.listening(&t.id).ok().map(|(reach, _)| reach);
-    let port = choose(&cands, on.as_deref());
+    let (cands, _) = candidates(t);
+    let mut ports = probe_candidates(t, on.as_deref().unwrap_or(&[]));
+    if let Some(on) = on.as_deref().filter(|l| !l.is_empty()) {
+        ports.retain(|p| on.contains(p));
+    }
+    let results: Vec<(u16, Option<Probe>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = ports
+            .iter()
+            .map(|&port| {
+                let open = move || engine.relay_to(t.ip, port).ok()?.fd.try_clone().ok();
+                (port, s.spawn(move || probe_follow(open, "localhost", port, Duration::from_millis(1500))))
+            })
+            .collect();
+        handles.into_iter().map(|(port, h)| (port, h.join().ok().flatten())).collect()
+    });
+    let Some(port) = pick(&ports, &results) else { return choose(&cands, on.as_deref()) };
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(HashMap::new);
     seen.retain(|_, (at, _)| fresh(*at));
@@ -773,7 +920,11 @@ fn escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidates, choose, default_ports, Kind, Target};
+    use super::{candidates, choose, default_ports, fixed_port, parse_probe, probe_candidates, pick, probe_fd, probe_follow, probe_rank, same_origin_path, Kind, Probe, Target};
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
 
     /// Back to the start: Kiri's routers return to 80 and 443 (or the
     /// environment's ports); a test copy's stop, unless the environment
@@ -900,5 +1051,160 @@ mod tests {
         assert_eq!(reset["http"]["port"], 80);
         assert_eq!(reset["https"]["port"], 443);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pr(status: u16, html: bool) -> Probe {
+        Probe { status, html, location: None }
+    }
+
+    #[test]
+    fn parse_probe_reads_status_and_html() {
+        let ok = parse_probe(b"HTTP/1.1 200 OK\r\ncontent-type: TEXT/HTML; charset=utf-8\r\n\r\n").unwrap();
+        assert_eq!((ok.status, ok.html), (200, true));
+        let nf = parse_probe(b"HTTP/1.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n").unwrap();
+        assert_eq!((nf.status, nf.html), (404, false));
+        for bad in [&b"SSH-2.0-OpenSSH_9\r\n"[..], b"+PONG\r\n", b"\x00\x01", b""] {
+            assert!(parse_probe(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn rank_orders_as_the_spec_says() {
+        let r = |status, html| probe_rank(&pr(status, html));
+        assert_eq!([r(200, true), r(404, true), r(200, false), r(404, false), r(500, true)], [Some(0), Some(1), Some(2), Some(3), Some(4)]);
+        assert_eq!(r(101, false), None);
+        assert_eq!(r(302, true), Some(0));
+    }
+
+    #[test]
+    fn pick_prefers_html_then_candidate_order() {
+        let cands = [3000, 8080, 9000];
+        let res = |a, b, c| vec![(3000, a), (8080, b), (9000, c)];
+        assert_eq!(pick(&cands, &res(Some(pr(500, true)), Some(pr(200, false)), Some(pr(200, true)))), Some(9000));
+        assert_eq!(pick(&cands, &res(None, Some(pr(200, true)), Some(pr(200, true)))), Some(8080));
+        assert_eq!(pick(&cands, &res(None, None, None)), None);
+        assert_eq!(pick(&cands, &res(Some(pr(500, true)), None, None)), Some(3000));
+    }
+
+    fn serve(reply: impl FnOnce(&mut UnixStream) + Send + 'static) -> (OwnedFd, std::thread::JoinHandle<String>) {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = b.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            reply(&mut b);
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        (OwnedFd::from(a), h)
+    }
+
+    #[test]
+    fn probe_fd_reads_a_split_head() {
+        let (fd, h) = serve(|s| {
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Ty").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            s.write_all(b"pe: text/html\r\n\r\n").unwrap();
+        });
+        let p = probe_fd(fd, "localhost", Duration::from_secs(2)).unwrap();
+        assert_eq!((p.status, p.html), (200, true));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn probe_fd_times_out_on_silent_server() {
+        let (fd, h) = serve(|s| {
+            let mut b = [0u8; 1];
+            let _ = s.read(&mut b);
+        });
+        let t = Instant::now();
+        assert!(probe_fd(fd, "localhost", Duration::from_millis(200)).is_none());
+        assert!(t.elapsed() < Duration::from_secs(1));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn probe_fd_rejects_non_http() {
+        let (fd, h) = serve(|s| s.write_all(b"-ERR unknown command\r\n").unwrap());
+        assert!(probe_fd(fd, "localhost", Duration::from_secs(1)).is_none());
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn probe_fd_sends_the_wanted_request() {
+        let (fd, h) = serve(|s| s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap());
+        let _ = probe_fd(fd, "localhost", Duration::from_secs(1));
+        let req = h.join().unwrap();
+        for want in ["GET / HTTP/1.1", "Host: localhost", "Accept: text/html", "Connection: close"] {
+            assert!(req.contains(want), "{req}");
+        }
+    }
+
+    #[test]
+    fn probe_candidates_adds_listening_ports_after_declared() {
+        assert_eq!(probe_candidates(&t(None, &[3000], &[80]), &[3000, 9229]), vec![3000, 80, 9229]);
+    }
+
+    #[test]
+    fn probe_candidates_keeps_databases_last() {
+        assert_eq!(probe_candidates(&t(None, &[], &[]), &[5432, 8000]), vec![8000, 5432]);
+    }
+
+    #[test]
+    fn label_is_never_probed() {
+        assert_eq!(fixed_port(&t(Some(9000), &[3000], &[80])), Some(9000));
+        assert_eq!(fixed_port(&t(None, &[3000], &[80])), None);
+    }
+
+    #[test]
+    fn same_origin_path_follows_only_this_server() {
+        assert_eq!(same_origin_path("/login", "localhost", 80).as_deref(), Some("/login"));
+        assert_eq!(same_origin_path("http://localhost/a?b=1", "localhost", 80).as_deref(), Some("/a?b=1"));
+        assert_eq!(same_origin_path("http://localhost:80", "localhost", 80).as_deref(), Some("/"));
+        for no in ["//evil.com/x", "https://localhost/", "http://other.com/", "http://localhost:81/", "login"] {
+            assert_eq!(same_origin_path(no, "localhost", 80), None, "{no}");
+        }
+    }
+
+    fn serve_each(replies: Vec<&'static str>) -> (impl Fn() -> Option<OwnedFd>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let queue = std::sync::Mutex::new(replies.into_iter());
+        let log = paths.clone();
+        let open = move || {
+            let reply = queue.lock().unwrap().next()?;
+            let log = log.clone();
+            let (fd, _h) = serve(move |s| s.write_all(reply.as_bytes()).unwrap());
+            log.lock().unwrap().push(String::new());
+            Some(fd)
+        };
+        (open, paths)
+    }
+
+    #[test]
+    fn probe_follow_uses_the_final_answer() {
+        let (open, _) = serve_each(vec!["HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"]);
+        let p = probe_follow(open, "localhost", 80, Duration::from_secs(2)).unwrap();
+        assert_eq!((p.status, p.html), (200, true));
+    }
+
+    #[test]
+    fn probe_follow_stops_at_foreign_or_endless_redirects() {
+        let (open, _) = serve_each(vec!["HTTP/1.1 301 Moved\r\nLocation: https://localhost/\r\n\r\n"]);
+        assert_eq!(probe_follow(open, "localhost", 80, Duration::from_secs(1)).unwrap().status, 301);
+        let hop = "HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n";
+        let (open, seen) = serve_each(vec![hop, hop, hop, hop]);
+        assert_eq!(probe_follow(open, "localhost", 80, Duration::from_secs(1)).unwrap().status, 302);
+        assert_eq!(seen.lock().unwrap().len(), 3, "the first request and two hops");
+    }
+
+    #[test]
+    fn probe_follow_keeps_the_redirect_when_the_target_is_dead() {
+        let (open, _) = serve_each(vec!["HTTP/1.1 302 Found\r\nLocation: /gone\r\n\r\n"]);
+        assert_eq!(probe_follow(open, "localhost", 80, Duration::from_secs(1)).unwrap().status, 302);
     }
 }
