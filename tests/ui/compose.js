@@ -38,7 +38,7 @@ t("a project's name opens its page; a service's card can be lit", () => {
   click(document.querySelector('#content tr.group [data-gopen="shop"]'));
   eq([cmp.open, cmp.map.focus, sent.some((m) => m.type === "composefile")], ["shop", null, true], "opens the page");
   cmpOpen("shop", "web");
-  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].map((b) => b.dataset.cmptab), ["structure", "services", "file", "logs"], "four tabs");
+  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].map((b) => b.dataset.cmptab), ["structure", "services", "file", "vars", "logs"], "five tabs");
   eq(document.querySelectorAll("#content .card").length, 2, "two cards on the map");
   eq(document.querySelector('.card[data-cmpcard="db"]').classList.contains("dim"), false, "what web needs stays lit");
   const lit = document.querySelector('.card[data-cmpcard="web"]');
@@ -133,7 +133,7 @@ t("a file opened that has never run: listed as Not started, and its page opens",
   kiri.on({ ...PROJECTS, projects: [...PROJECTS.projects, BLOG] });
   eq([cmp.open, sent.some((m) => m.type === "composefile" && m.name === "blog")], ["blog", true], "the project's page, asking for its file");
   eq(document.querySelector("#cmp-head .pill").textContent, "Not started", "its state");
-  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].length, 4, "the same four tabs");
+  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].length, 5, "the same five tabs");
   eq(document.querySelectorAll("#content .card").length, 2, "Structure maps its services");
   eq($("n-compose").textContent, "2", "the sidebar counts it");
 });

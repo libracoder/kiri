@@ -2065,5 +2065,17 @@
   "Updates in place — no container or Kiri restart needed.": "その場で更新 — コンテナや Kiri の再起動は不要です。",
   "Newest first": "新しい順",
   "Oldest first": "古い順",
-  "This distro runs the engine.": "このディストリビューションでエンジンが動作しています。"
+  "This distro runs the engine.": "このディストリビューションでエンジンが動作しています。",
+  "Has a default": "Has a default",
+  "Not set": "Not set",
+  "Project variables are off.": "Project variables are off.",
+  "Set": "Set",
+  "Turn on project variables": "Turn on project variables",
+  "Turn them on to give the variables in this project's compose file a value.": "Turn them on to give the variables in this project's compose file a value.",
+  "Values are kept in Kiri's state folder in plain text.": "Values are kept in Kiri's state folder in plain text.",
+  "Variables": "Variables",
+  "Variables saved": "Variables saved",
+  "Variables the compose file uses": "Variables the compose file uses",
+  "Environment variables": "Environment variables",
+  "One NAME=value per line. Lines starting with # are comments.": "One NAME=value per line. Lines starting with # are comments."
 }

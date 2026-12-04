@@ -144,7 +144,12 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
 - **Compose**: `up` (with `--build` and `--wait`), `down`, `ps`, `logs`,
   `exec`, `build:`, healthchecks, `depends_on` conditions
   (`service_healthy`, `service_completed_successfully`), `platform:`,
-  multiple networks, events
+  multiple networks, events; a project's **Variables** tab (turned on
+  there, off by default) defines `KEY=VALUE` pairs that Kiri hands to every
+  `docker compose` run of that project, so `${NAME}` in the file resolves to
+  them. They take precedence over the folder's `.env` and `--env-file`, are
+  kept with the opened-file list in Kiri's state folder in plain text, and
+  are cleared when the project is removed or forgotten
 - **USB devices (beta)**: the USB tab hands a device (a serial adapter, a
   Zigbee stick, a development board) to your containers on Mac, Windows and
   Linux, and shows where it is inside Linux with the `--device` line to

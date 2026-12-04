@@ -64,6 +64,60 @@ pub struct Project {
     pub members: Vec<Member>,
     /// The `--env-file`s it was brought up with, if any (in place of the folder's `.env`).
     pub env_files: Vec<String>,
+    /// The person's own `KEY=VALUE`s, which win over the folder's `.env`.
+    pub vars: BTreeMap<String, String>,
+}
+
+/// The window's commands [`handle`] answers. One list for the Mac's, Linux's
+/// and Windows' windows, so a new command can't be wired on one platform and
+/// dropped on another.
+pub fn is_compose_cmd(cmd: &str) -> bool {
+    matches!(cmd, "composeprojects" | "composefile" | "composeplan" | "composeapply" | "composelogs" | "composeforget" | "composecancel" | "composerestore" | "composeaction" | "composevars")
+}
+
+/// A name the person may set for a project. The rest belong to the CLI, the
+/// engine or the OS: a UI value over one of them would break the connection
+/// (`DOCKER_HOST`) or change what every child process sees.
+fn var_ok(k: &str) -> bool {
+    let reserved = |k: &str| {
+        matches!(k, "PATH" | "HOME" | "TMPDIR" | "WSLENV" | "USERPROFILE" | "SystemRoot")
+            || k.starts_with("DOCKER_") || k.starts_with("COMPOSE_") || k.starts_with("KIRI_") || k.starts_with("BUILDKIT_")
+    };
+    !k.is_empty()
+        && !reserved(k)
+        && k.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The page's `KEY=VALUE`s, checked before any is written or handed to a
+/// process. Values keep their newlines, as Compose's own env files do.
+fn parse_vars(v: &Value) -> Result<BTreeMap<String, String>, String> {
+    let Some(o) = v.as_object() else { return Err("variables must be an object".into()) };
+    if o.len() > 256 {
+        return Err("too many variables".into());
+    }
+    let mut out = BTreeMap::new();
+    for (k, val) in o {
+        if !var_ok(k) {
+            return Err(format!("{k} isn't a variable Kiri can set"));
+        }
+        let Some(s) = val.as_str() else { return Err(format!("{k} needs a string value")) };
+        if s.contains('\0') {
+            return Err(format!("{k} has a NUL byte"));
+        }
+        out.insert(k.clone(), s.to_owned());
+    }
+    Ok(out)
+}
+
+/// A docker CLI with the project's own variables in its environment. Compose
+/// gives the environment precedence over `.env` and `--env-file`, so every
+/// read and `up` of this project sees the same values. An empty set changes
+/// nothing at all.
+fn cli_for(cli: Cli, p: &Project) -> io::Result<Command> {
+    let mut cmd = cli()?;
+    cmd.envs(&p.vars);
+    Ok(cmd)
 }
 
 /// The projects among `/containers/json?all=1`, by name; the directory and
@@ -767,7 +821,9 @@ pub fn env_vars(cli: Cli, p: &Project) -> Vec<(String, String)> {
 /// environment (the shell, its `.env`, its `--env-file`s), which wins in Compose.
 fn own_env(cli: Cli, p: &Project) -> Vec<(String, String)> {
     let t = |f: &Path| std::fs::metadata(f).and_then(|m| m.modified()).ok();
-    let key = format!("{}\0{}\0{}", p.dir, p.env_files.join("\0"), p.files.join("\0"));
+    // The person's own values are part of what Compose reads: a change to
+    // them must not answer from the file-times-only cache.
+    let key = format!("{}\0{}\0{}\0{}", p.dir, p.env_files.join("\0"), p.files.join("\0"), serde_json::to_string(&p.vars).unwrap_or_default());
     let (inc_files, inc_envs) = included(p);
     let mut stamp = vec![if p.dir.is_empty() { None } else { t(&Path::new(&p.dir).join(".env")) }];
     stamp.extend(p.env_files.iter().map(|f| t(Path::new(f))));
@@ -777,13 +833,20 @@ fn own_env(cli: Cli, p: &Project) -> Vec<(String, String)> {
         return v.clone();
     }
     // An env file that isn't a regular one is never read (a pipe would hold
-    // Compose and Kiri): the environment's values alone.
+    // Compose and Kiri): the environment's values, and the person's own.
     let dotenv = (!p.dir.is_empty()).then(|| Path::new(&p.dir).join(".env"));
     if p.env_files.iter().any(|f| !std::fs::metadata(f).is_ok_and(|m| m.is_file())) || dotenv.as_deref().is_some_and(|d| !regular_or_none(d)) {
-        return std::env::vars().collect();
+        let mut own: Vec<(String, String)> = std::env::vars().collect();
+        for (k, v) in &p.vars {
+            match own.iter_mut().find(|(n, _)| n == k) {
+                Some(e) => e.1 = v.clone(),
+                None => own.push((k.clone(), v.clone())),
+            }
+        }
+        return own;
     }
     let empty = Project { dir: p.dir.clone(), env_files: p.env_files.clone(), ..Project::default() };
-    let read = cli().ok().and_then(|mut cmd| {
+    let read = cli_for(cli, p).ok().and_then(|mut cmd| {
         cmd.args(project_args(&empty, None)).args(["-f", "-", "config", "--environment"]);
         let none = if p.dir.is_empty() { Some(EmptyDir::new().ok()?) } else { None };
         if let Some(d) = &none {
@@ -1308,17 +1371,17 @@ fn compose_names(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<Var>>
         };
         let run = |cmd: Command| run_cli(cmd, draft, 30);
         // JSON; an older Compose's table; a Compose without `--variables`: the bundled one's.
-        let mut cmd = cli().ok()?;
+        let mut cmd = cli_for(cli, p).ok()?;
         cmd.args(args(true));
         if let Some(v) = run(cmd).ok().and_then(|o| variables_json(&o)) {
             return Some(v);
         }
-        let mut cmd = cli().ok()?;
+        let mut cmd = cli_for(cli, p).ok()?;
         cmd.args(args(false));
         match run(cmd) {
             Ok(o) => variables_table(&String::from_utf8_lossy(&o)),
             Err(e) if e.contains("unknown flag") => {
-                let mut cmd = bundled(&cli().ok()?)?;
+                let mut cmd = bundled(&cli_for(cli, p).ok()?)?;
                 cmd.args(args(true));
                 run(cmd).ok().and_then(|o| variables_json(&o))
             }
@@ -2186,17 +2249,76 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// The files opened in the window, as projects with no containers yet.
-fn opened(store: Store) -> Vec<Project> {
+/// compose.json: the files opened in the window and each project's own
+/// variables. Both live in one file and are written together, so saving
+/// either never drops the other.
+#[derive(Default)]
+struct Opened {
+    files: Vec<(String, String)>,
+    vars: BTreeMap<String, BTreeMap<String, String>>,
+    /// The editor's own text, by project: comments, blank lines and order
+    /// are kept for display only. `vars` stays what every CLI run receives.
+    texts: BTreeMap<String, String>,
+}
+
+fn read_opened(store: Store) -> Opened {
     let v: Value = store().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    v["opened"]
+    let files: Vec<(String, String)> = v["opened"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|o| {
-            let (name, file) = (o["name"].as_str()?, o["file"].as_str()?);
+        .filter_map(|o| Some((o["name"].as_str()?.to_owned(), o["file"].as_str()?.to_owned())))
+        .collect();
+    let vars: BTreeMap<String, BTreeMap<String, String>> = v["vars"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, o)| {
+            let set: BTreeMap<String, String> = o.as_object()?.iter().filter_map(|(k, x)| Some((k.clone(), x.as_str()?.to_owned()))).collect();
+            Some((name.clone(), set))
+        })
+        .collect();
+    let texts: BTreeMap<String, String> = v["varsText"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, x)| Some((name.clone(), x.as_str()?.to_owned())))
+        .collect();
+    Opened { files, vars, texts }
+}
+
+fn write_opened(store: Store, st: &Opened) -> io::Result<()> {
+    let path = store().ok_or_else(|| io::Error::other("Kiri has no state folder"))?;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let list: Vec<Value> = st.files.iter().map(|(n, f)| json!({"name": n, "file": f})).collect();
+    let text = json!({"opened": list, "vars": st.vars, "varsText": st.texts}).to_string();
+    let tmp = path.with_extension("json.tmp");
+    // A value may be a secret: keep the state file to its owner on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// The files opened in the window, as projects with no containers yet.
+fn opened(store: Store) -> Vec<Project> {
+    opened_from(&read_opened(store))
+}
+
+fn opened_from(st: &Opened) -> Vec<Project> {
+    st.files
+        .iter()
+        .map(|(name, file)| {
             let dir = Path::new(file).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-            Some(Project { name: name.to_owned(), dir, files: vec![file.to_owned()], members: Vec::new(), env_files: Vec::new() })
+            let own = st.vars.get(name).cloned().unwrap_or_default();
+            Project { name: name.clone(), dir, files: vec![file.clone()], members: Vec::new(), env_files: Vec::new(), vars: own }
         })
         .collect()
 }
@@ -2205,8 +2327,11 @@ fn opened(store: Store) -> Vec<Project> {
 /// files whose project hasn't (by name).
 pub fn merge(mut ran: Vec<Project>, opened: Vec<Project>) -> Vec<Project> {
     for o in opened {
-        if !ran.iter().any(|p| p.name == o.name) {
-            ran.push(o);
+        // A project that has run keeps the file its containers name;
+        // the person's own variables come from the opened list.
+        match ran.iter().position(|p| p.name == o.name) {
+            Some(i) => ran[i].vars = o.vars,
+            None => ran.push(o),
         }
     }
     ran.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2267,22 +2392,55 @@ fn all_projects(containers: &Value, store: Store) -> Vec<Project> {
     let ran = wsl_projects(containers, &host_wsl_distros(), host_wsl_automount, |p| Path::new(p).exists());
     #[cfg(not(windows))]
     let ran = projects(containers);
-    merge(ran, opened(store))
+    let st = read_opened(store);
+    let mut out = merge(ran, opened_from(&st));
+    // A project found by its containers isn't in the opened list: it still
+    // has its own variables, kept by name in compose.json.
+    for p in &mut out {
+        if let Some(own) = st.vars.get(&p.name) {
+            p.vars = own.clone();
+        }
+    }
+    out
 }
 
 /// Saves the opened list: `keep` decides what stays of what was there.
 fn save_opened(store: Store, keep: impl Fn(&str, &str) -> bool, add: Option<(&str, &str)>) -> io::Result<()> {
-    let path = store().ok_or_else(|| io::Error::other("Kiri has no state folder"))?;
-    let mut list: Vec<Value> = opened(store).into_iter().filter(|p| keep(&p.name, &p.files[0])).map(|p| json!({"name": p.name, "file": p.files[0]})).collect();
+    let mut st = read_opened(store);
+    st.files.retain(|(name, file)| keep(name, file));
     if let Some((name, file)) = add {
-        list.push(json!({"name": name, "file": file}));
+        st.files.push((name.to_owned(), file.to_owned()));
     }
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+    write_opened(store, &st)
+}
+
+/// The editor's text is kept for display only; it never reaches a process.
+fn check_var_text(text: &str) -> Result<(), String> {
+    if text.len() > 64 * 1024 {
+        return Err("too much variables text".into());
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json!({"opened": list}).to_string())?;
-    std::fs::rename(&tmp, &path)
+    if text.contains('\0') {
+        return Err("the variables text has a NUL byte".into());
+    }
+    Ok(())
+}
+
+/// Saves (or clears) a project's own variables and the editor's text.
+/// A removed or forgotten project's values go with it: both callers pass an
+/// empty set and empty text. `None` leaves the saved text alone.
+fn save_vars(store: Store, name: &str, vars: BTreeMap<String, String>, text: Option<&str>) -> io::Result<()> {
+    let mut st = read_opened(store);
+    if vars.is_empty() {
+        st.vars.remove(name);
+    } else {
+        st.vars.insert(name.to_owned(), vars);
+    }
+    match text {
+        Some(t) if !t.is_empty() => { st.texts.insert(name.to_owned(), t.to_owned()); }
+        Some(_) => { st.texts.remove(name); }
+        None => {}
+    }
+    write_opened(store, &st)
 }
 
 /// The names `docker compose` looks for, which the file dialogs offer first.
@@ -2319,7 +2477,7 @@ pub fn open_file(cli: Cli, store: Store, path: &Path) -> String {
         let path = real_path(path).map_err(|e| e.to_string())?;
         let dir = path.parent().unwrap_or(Path::new("/"));
         let file = path.to_string_lossy().into_owned();
-        let mut p = Project { name: folder_name(dir), dir: dir.to_string_lossy().into_owned(), files: vec![file.clone()], members: Vec::new(), env_files: Vec::new() };
+        let mut p = Project { name: folder_name(dir), dir: dir.to_string_lossy().into_owned(), files: vec![file.clone()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() };
         p.name = opened_name(cli, &p);
         // The name is another folder's project: never shown as this file's.
         let containers = client::get_background("/containers/json?all=1").unwrap_or_default();
@@ -2862,7 +3020,7 @@ pub fn name_note(vars: &[String]) -> Option<Value> {
 /// Whether Compose accepts the file with its real values; a run that takes
 /// too long says so (Kiri's own words), not that Compose rejects it.
 fn real_passes(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]) -> Result<bool, String> {
-    let Ok(mut cmd) = cli() else { return Ok(false) };
+    let Ok(mut cmd) = cli_for(cli, p) else { return Ok(false) };
     cmd.args(project_args(p, draft.map(|_| "-"))).args(profile_args(profiles)).args(["config", "--quiet"]);
     // How it ended, never a word it said: a failure that says "took longer" is still a failure.
     match run_ran(cmd, draft, REAL_SECS.with(|s| s.get())) {
@@ -2880,7 +3038,7 @@ thread_local! {
 /// One `config` run, with `stands` in place of their values.
 /// Compose's own words come back unkeyed; a timeout is Kiri's ([`CfgErr::own`]).
 fn config_with(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String], stands: &[Stand]) -> Result<Value, CfgErr> {
-    let mut cmd = standing(cli().map_err(|e| CfgErr::own(e.to_string()))?, stands);
+    let mut cmd = standing(cli_for(cli, p).map_err(|e| CfgErr::own(e.to_string()))?, stands);
     cmd.args(project_args(p, draft.map(|_| "-"))).args(profile_args(profiles)).args(["config", "--format", "json"]);
     let out = match run_ran(cmd, draft, 30) {
         Ran::Passed(o) => o,
@@ -2910,7 +3068,7 @@ fn same_services(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]
 /// The services' names with the real values (`config --services`): plain
 /// names, as a service's key is never interpolated.
 fn real_services(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]) -> Option<BTreeSet<String>> {
-    let mut cmd = cli().ok()?;
+    let mut cmd = cli_for(cli, p).ok()?;
     cmd.args(project_args(p, draft.map(|_| "-"))).args(profile_args(profiles)).args(["config", "--services"]);
     let out = run_cli(cmd, draft, 30).ok()?;
     Some(String::from_utf8_lossy(&out).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
@@ -3357,7 +3515,7 @@ pub fn vars_changed(steps: &mut [Step], unedited: bool, files: &[PathBuf], membe
 /// With the real values, as `up` hashes them: what it prints holds none,
 /// and its error is never shown.
 fn hashes(cli: Cli, p: &Project, draft: &str, profiles: &[String]) -> Result<HashMap<String, String>, String> {
-    let mut cmd = cli().map_err(|e| e.to_string())?;
+    let mut cmd = cli_for(cli, p).map_err(|e| e.to_string())?;
     cmd.args(project_args(p, Some("-"))).args(profile_args(profiles)).args(["config", "--hash", "*"]);
     let out = run_cli(cmd, Some(draft), 30)?;
     Ok(parse_hashes(&String::from_utf8_lossy(&out)))
@@ -4386,7 +4544,7 @@ pub fn apply(cli: Cli, store: Store, name: &str, draft: &str, base: Option<&str>
         hash = std::fs::read(&path).map(|b| file_hash(&b)).unwrap_or_default();
         remember_before(name, &path, disk, &hash);
     }
-    let mut cmd = match cli() {
+    let mut cmd = match cli_for(cli, &p) {
         Ok(c) => c,
         Err(e) => return done(false, own(&e.to_string()), true, &hidden, Some(&hash)),
     };
@@ -4883,6 +5041,7 @@ pub fn handle(cmd: &str, name: String, value: &Value, cli: Cli, store: Store, em
                     if let Err(e) = save_opened(store, |n, _| n != name, None) {
                         send(own_event(json!({"type": "composeopened"}), e.to_string()));
                     }
+                    let _ = save_vars(store, &name, BTreeMap::new(), Some(""));
                     send(json!({"type": "composeaction", "name": name, "removed": true}).to_string())
                 }
                 // Done: the page's button stops rolling.
@@ -4903,15 +5062,60 @@ pub fn handle(cmd: &str, name: String, value: &Value, cli: Cli, store: Store, em
             emit_file(file_event(&name, store));
         }
         "composelogs" => send(logs_event(cli, store, &name)),
+        // The person's own variables: get, or set and get.
+        "composevars" => send(vars_event(cli, store, &name, value.get("vars"), value["text"].as_str())),
         // Takes an opened file's project off the list (its file stays).
         "composeforget" => {
             if let Err(e) = save_opened(store, |n, _| n != name, None) {
                 send(own_event(json!({"type": "composeopened"}), e.to_string()));
             }
+            let _ = save_vars(store, &name, BTreeMap::new(), Some(""));
             send(projects_event(cli, store));
         }
         _ => {}
     });
+}
+
+/// The person's own variables for a project, and the names Compose says its
+/// file uses. With `save`, the page's set is checked and written first.
+fn vars_event(cli: Cli, store: Store, name: &str, save: Option<&Value>, text: Option<&str>) -> String {
+    let err = |e: String| own_event(json!({"type": "composevars", "name": name}), e);
+    let st = read_opened(store);
+    let mut vars = st.vars.get(name).cloned().unwrap_or_default();
+    // An older client sent only values: the saved text stays as it was.
+    let mut saved_text = st.texts.get(name).cloned();
+    if let Some(v) = save {
+        let set = match parse_vars(v) {
+            Ok(set) => set,
+            Err(e) => return err(e),
+        };
+        if let Some(t) = text {
+            if let Err(e) = check_var_text(t) {
+                return err(e);
+            }
+        }
+        if let Err(e) = save_vars(store, name, set.clone(), text) {
+            return err(e.to_string());
+        }
+        vars = set;
+        match text {
+            Some(t) if !t.is_empty() => saved_text = Some(t.to_owned()),
+            Some(_) => saved_text = None,
+            None => {}
+        }
+        // What the plan and `up` read changes with these values. The
+        // cached readings only watch files, so they must not answer
+        // with the values this project had before the save.
+        forget_readings(name);
+    }
+    let names: Vec<Value> = find(name, store)
+        .ok()
+        .and_then(|p| compose_names(cli, &p, None))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| json!({"name": v.name, "required": v.required, "default": v.default}))
+        .collect();
+    json!({"type": "composevars", "name": name, "vars": vars, "names": names, "text": saved_text}).to_string()
 }
 
 /// A list with the page's `ask` it answers.
@@ -6037,6 +6241,158 @@ mod tests {
         Project { name: "t".into(), dir: d.to_string_lossy().into_owned(), ..Project::default() }
     }
 
+    fn plain_cli() -> io::Result<Command> {
+        Ok(Command::new("docker"))
+    }
+
+    #[test]
+    fn a_projects_own_vars_reach_the_compose_cli_and_none_are_added_by_default() {
+        let p = Project { vars: BTreeMap::from([("MY_TOKEN".to_owned(), "v-1".to_owned())]), ..Project::default() };
+        let cmd = cli_for(plain_cli, &p).unwrap();
+        let envs: BTreeMap<String, String> = cmd.get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned()))).collect();
+        assert_eq!(envs.get("MY_TOKEN").map(String::as_str), Some("v-1"));
+        assert!(cli_for(plain_cli, &Project::default()).unwrap().get_envs().next().is_none(), "no vars changes nothing at all");
+    }
+
+    #[test]
+    fn var_names_the_cli_owns_are_refused() {
+        for k in ["DOCKER_HOST", "COMPOSE_PROJECT_NAME", "KIRI_SOCKET", "BUILDKIT_HOST", "PATH", "HOME", "", "1BAD", "A-B"] {
+            let mut m = serde_json::Map::new();
+            m.insert(k.to_owned(), Value::String("x".into()));
+            assert!(parse_vars(&Value::Object(m)).is_err(), "{k}");
+        }
+        assert_eq!(parse_vars(&json!({"MY_TOKEN": "a\nb"})).unwrap()["MY_TOKEN"], "a\nb");
+        assert!(parse_vars(&json!({"A": 1})).is_err());
+        assert!(parse_vars(&json!([])).is_err());
+    }
+
+    #[test]
+    fn every_compose_command_is_routed_on_every_platform() {
+        for c in ["composeprojects", "composefile", "composeplan", "composeapply", "composelogs", "composeforget", "composecancel", "composerestore", "composeaction", "composevars"] {
+            assert!(is_compose_cmd(c), "{c}");
+        }
+        assert!(!is_compose_cmd("composeopen"), "the file dialog is the window's own");
+        assert!(!is_compose_cmd("setpref"));
+    }
+
+    #[test]
+    fn saving_vars_and_opened_files_keep_each_other() {
+        fn store() -> Option<PathBuf> {
+            Some(std::env::temp_dir().join(format!("kiri-varsstate-{}", std::process::id())).join("compose.json"))
+        }
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+        save_vars(store, "shop", BTreeMap::from([("MY_TOKEN".to_owned(), "v-1".to_owned())]), None).unwrap();
+        save_opened(store, |_, _| true, Some(("shop", "/w/shop/compose.yaml"))).unwrap();
+        assert_eq!(read_opened(store).vars["shop"]["MY_TOKEN"], "v-1", "saving the list keeps them");
+        assert_eq!(opened(store)[0].vars["MY_TOKEN"], "v-1", "a project reads them back");
+        save_vars(store, "shop", BTreeMap::new(), None).unwrap();
+        assert!(read_opened(store).vars.is_empty());
+        assert_eq!(read_opened(store).files.len(), 1, "clearing them keeps the list");
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_running_project_gets_the_opened_projects_vars() {
+        let ran = Project { name: "shop".into(), files: vec!["/w/shop/compose.yaml".into()], ..Project::default() };
+        let o = Project { name: "shop".into(), vars: BTreeMap::from([("MY_TOKEN".to_owned(), "v-1".to_owned())]), ..Project::default() };
+        let got = merge(vec![ran], vec![o]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].files, ["/w/shop/compose.yaml"], "the containers still name the file");
+        assert_eq!(got[0].vars["MY_TOKEN"], "v-1");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_running_project_gets_vars_kept_by_name_without_an_opened_file() {
+        fn store() -> Option<PathBuf> {
+            Some(std::env::temp_dir().join(format!("kiri-varsran-{}", std::process::id())).join("compose.json"))
+        }
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+        save_vars(store, "shop", BTreeMap::from([("MY_TOKEN".to_owned(), "v-1".to_owned())]), None).unwrap();
+        // Found only by its containers: compose.json has no opened file for it.
+        let containers = json!([c("shop", "web", 1, "/w/shop/compose.yaml")]);
+        let got = all_projects(&containers, store);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].vars["MY_TOKEN"], "v-1", "plan and Apply see the saved values");
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_projects_vars_are_saved_checked_and_read_back() {
+        fn store() -> Option<PathBuf> {
+            Some(std::env::temp_dir().join(format!("kiri-varsevent-{}", std::process::id())).join("compose.json"))
+        }
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+        let set = json!({"MY_TOKEN": "v-1"});
+        let ev: Value = serde_json::from_str(&vars_event(dcli, store, "shop", Some(&set), None)).unwrap();
+        assert_eq!(ev["type"], "composevars");
+        assert_eq!(ev["vars"]["MY_TOKEN"], "v-1");
+        let _ = vars_event(dcli, store, "shop", Some(&json!({"DOCKER_HOST": "x"})), None);
+        let again: Value = serde_json::from_str(&vars_event(dcli, store, "shop", None, None)).unwrap();
+        assert_eq!(again["vars"]["MY_TOKEN"], "v-1", "a refused set changes nothing");
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn the_editors_text_keeps_comments_while_vars_stay_clean() {
+        fn store() -> Option<PathBuf> {
+            Some(std::env::temp_dir().join(format!("kiri-varstext-{}", std::process::id())).join("compose.json"))
+        }
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+        let text = "# a note\n\nexport MY_TOKEN=\"v-1\"\n";
+        let set = json!({"MY_TOKEN": "v-1"});
+        let ev: Value = serde_json::from_str(&vars_event(dcli, store, "shop", Some(&set), Some(text))).unwrap();
+        assert_eq!(ev["text"], text, "the answer hands the editor its own text back");
+        assert_eq!(ev["vars"]["MY_TOKEN"], "v-1");
+        assert_eq!(read_opened(store).vars["shop"]["MY_TOKEN"], "v-1", "comments never reach a CLI");
+        assert_eq!(read_opened(store).texts["shop"], text);
+        // An older client sending only values leaves the saved text alone.
+        let again: Value = serde_json::from_str(&vars_event(dcli, store, "shop", None, None)).unwrap();
+        assert_eq!(again["text"], text);
+        // A refused set changes neither, and the text itself is checked.
+        let _ = vars_event(dcli, store, "shop", Some(&json!({"DOCKER_HOST": "x"})), Some("# bad\n"));
+        assert_eq!(read_opened(store).texts["shop"], text);
+        assert!(check_var_text(&"x".repeat(64 * 1024 + 1)).is_err());
+        assert!(check_var_text("A=1\0").is_err());
+        // Removing the project clears both.
+        save_vars(store, "shop", BTreeMap::new(), Some("")).unwrap();
+        assert!(read_opened(store).vars.is_empty());
+        assert!(read_opened(store).texts.is_empty());
+        let _ = std::fs::remove_dir_all(store().unwrap().parent().unwrap());
+    }
+
+    /// Answers `config --environment` with the value the child really got,
+    /// and records each run, so a stale cache can be told from a fresh read.
+    #[cfg(unix)]
+    fn rec_env() -> io::Result<Command> {
+        let out = std::env::temp_dir().join(format!("kiri-envrec-{}", std::process::id()));
+        let mut c = Command::new("sh");
+        c.args(["-c", &format!("printf 'MY_TOKEN=%s\\n' \"$MY_TOKEN\" | tee -a '{}'", out.display()), "sh"]);
+        Ok(c)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_own_var_is_not_answered_from_the_env_cache() {
+        let out = std::env::temp_dir().join(format!("kiri-envrec-{}", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let d = tdir("varsenv");
+        let p = |v: &str| Project {
+            name: "varsenv".into(),
+            dir: d.to_string_lossy().into_owned(),
+            files: vec![d.join("compose.yaml").to_string_lossy().into_owned()],
+            vars: BTreeMap::from([("MY_TOKEN".to_owned(), v.to_owned())]),
+            ..Project::default()
+        };
+        let first: Vec<_> = env_vars(rec_env, &p("one-x1")).into_iter().filter(|(k, _)| k == "MY_TOKEN").collect();
+        assert_eq!(first.last().map(|(_, v)| v.as_str()), Some("one-x1"));
+        let second: Vec<_> = env_vars(rec_env, &p("two-x2")).into_iter().filter(|(k, _)| k == "MY_TOKEN").collect();
+        assert_eq!(second.last().map(|(_, v)| v.as_str()), Some("two-x2"), "the new value wins");
+        assert_eq!(std::fs::read_to_string(&out).unwrap().lines().filter(|l| l.contains("two-x2")).count(), 1, "the second run really used it");
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn c(project: &str, service: &str, created: i64, files: &str) -> Value {
         json!({"Id": format!("{project}-{service}"), "Names": [format!("/{project}-{service}-1")], "Image": "img", "State": "running", "Status": "Up", "Created": created,
             "Labels": {PROJECT: project, SERVICE: service, WORKDIR: format!("/w/{project}"), FILES: files}})
@@ -6053,7 +6409,7 @@ mod tests {
 
     #[test]
     fn a_draft_replaces_only_the_first_file() {
-        let p = Project { name: "shop".into(), dir: "/w".into(), files: vec!["/w/a.yaml".into(), "/w/b.yaml".into()], members: Vec::new(), env_files: Vec::new() };
+        let p = Project { name: "shop".into(), dir: "/w".into(), files: vec!["/w/a.yaml".into(), "/w/b.yaml".into()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() };
         assert_eq!(project_args(&p, Some("-")), ["compose", "--ansi", "never", "-p", "shop", "--project-directory", "/w", "-f", "-", "-f", "/w/b.yaml"]);
     }
 
@@ -6185,7 +6541,7 @@ mod tests {
     fn a_password_that_is_a_name_never_changes_the_name() {
         let d = tdir("pgword");
         std::fs::write(d.join(".env"), "POSTGRES_PASSWORD=postgres\nREDIS_PASSWORD=redis\nADMIN_PASSWORD=admin\nAPI_PASSWORD=test\nSHOP_PASSWORD=shop\n").unwrap();
-        let p = Project { name: "shop".into(), dir: d.to_string_lossy().into(), files: vec![d.join("compose.yaml").to_string_lossy().into()], members: vec![], env_files: Vec::new() };
+        let p = Project { name: "shop".into(), dir: d.to_string_lossy().into(), files: vec![d.join("compose.yaml").to_string_lossy().into()], members: vec![], env_files: Vec::new(), vars: BTreeMap::new() };
         let model = json!({"services": {"db": {"image": "postgres:16"}, "redis-cache": {"image": "redis:7", "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]}, "admin_panel": {"image": "x/admin:1"}},
             "volumes": {"redis-data": {"name": "shop_redis-data"}}, "networks": {"admin-net": {"name": "shop_admin-net"}}});
         let hider = Hider::for_project(dcli, &p, Some(&model));
@@ -6268,8 +6624,8 @@ mod tests {
     fn an_opened_project_that_has_run_shows_once() {
         let ran = projects(&json!([c("shop", "web", 1, "/w/shop/compose.yaml")]));
         let opened = vec![
-            Project { name: "shop".into(), dir: "/w/shop".into(), files: vec!["/w/shop/compose.yaml".into()], members: Vec::new(), env_files: Vec::new() },
-            Project { name: "blog".into(), dir: "/w/blog".into(), files: vec!["/w/blog/compose.yaml".into()], members: Vec::new(), env_files: Vec::new() },
+            Project { name: "shop".into(), dir: "/w/shop".into(), files: vec!["/w/shop/compose.yaml".into()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() },
+            Project { name: "blog".into(), dir: "/w/blog".into(), files: vec!["/w/blog/compose.yaml".into()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() },
         ];
         let all = merge(ran, opened);
         assert_eq!(all.iter().map(|p| (p.name.as_str(), p.members.len())).collect::<Vec<_>>(), [("blog", 0), ("shop", 1)]);
@@ -6286,7 +6642,7 @@ mod tests {
         assert_eq!(folder_name(Path::new("/w/My Shop.v2")), "myshopv2");
         assert_eq!(folder_name(Path::new("/w/_api-1")), "api-1");
         assert_eq!(folder_name(Path::new("/")), "project");
-        let p = Project { name: String::new(), dir: "/w".into(), files: vec!["/w/compose.yaml".into()], members: Vec::new(), env_files: Vec::new() };
+        let p = Project { name: String::new(), dir: "/w".into(), files: vec!["/w/compose.yaml".into()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() };
         assert_eq!(project_args(&p, None), ["compose", "--ansi", "never", "--project-directory", "/w", "-f", "/w/compose.yaml"]);
     }
 
@@ -6318,7 +6674,7 @@ mod tests {
             std::os::unix::fs::symlink(&f, d.join("link.yml")).unwrap();
             assert_eq!(valid_file(&d.join("link.yml").to_string_lossy()), Some(f.clone()), "a link to a compose file: its target");
         }
-        let p = Project { name: "x".into(), dir: "relative".into(), files: vec![f.to_string_lossy().into_owned()], members: Vec::new(), env_files: Vec::new() };
+        let p = Project { name: "x".into(), dir: "relative".into(), files: vec![f.to_string_lossy().into_owned()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() };
         assert_eq!(checked(p.clone(), tstore).unwrap().dir, d.to_string_lossy());
         assert_eq!(checked(Project { files: vec!["/etc/passwd".into()], ..p }, tstore).unwrap_err(), NO_FILE);
         let _ = std::fs::remove_dir_all(&d);
@@ -6408,7 +6764,7 @@ mod tests {
         let d = tdir("plain");
         std::fs::write(d.join(".env"), "COMPOSE_PROJECT_NAME=myapp\nDEBUG=true\nPORT=8080\nHOST=db.internal.example\nIMAGE=postgres:16-alpine3.20\nWEB_NAME=myapp\nAUTH_SERVICE=auth\n").unwrap();
         assert_eq!(secrets(dcli, &dproj(&d)).len(), 0, "a plain value was taken for a secret");
-        let p = Project { name: "myapp".into(), dir: d.to_string_lossy().into(), files: vec![], members: vec![], env_files: Vec::new() };
+        let p = Project { name: "myapp".into(), dir: d.to_string_lossy().into(), files: vec![], members: vec![], env_files: Vec::new(), vars: BTreeMap::new() };
         let model = json!({"services": {"web": {"image": "nginx"}}});
         let hider = Hider::for_project(dcli, &p, Some(&model));
         let mut images = images_of("myapp", &model);
@@ -6592,7 +6948,7 @@ mod tests {
         // Anything else as it is: a long path with no drive, a Unix path.
         assert_eq!(plain_path(PathBuf::from(r"\\?\Volume{x}\a.yaml")), PathBuf::from(r"\\?\Volume{x}\a.yaml"));
         assert_eq!(plain_path(PathBuf::from("/w/shop/compose.yaml")), PathBuf::from("/w/shop/compose.yaml"));
-        let a = project_args(&Project { name: "shop".into(), dir: plain_path(PathBuf::from(r"\\?\C:\w")).to_string_lossy().into(), files: vec![plain_path(PathBuf::from(r"\\?\C:\w\compose.yaml")).to_string_lossy().into()], members: vec![], env_files: Vec::new() }, None);
+        let a = project_args(&Project { name: "shop".into(), dir: plain_path(PathBuf::from(r"\\?\C:\w")).to_string_lossy().into(), files: vec![plain_path(PathBuf::from(r"\\?\C:\w\compose.yaml")).to_string_lossy().into()], members: vec![], env_files: Vec::new(), vars: BTreeMap::new() }, None);
         assert!(!a.iter().any(|x| x.starts_with(r"\\?\")), "{a:?}");
 
         // Multi-byte UTF-8 (2-, 3-, and 4-byte characters) right after `C:\` and `\\?\` (#1087).
@@ -6673,6 +7029,7 @@ mod tests {
             files: vec![d.join("compose.yaml").to_string_lossy().into()],
             members: (0..members).map(|i| Member { service: "web".into(), id: i.to_string(), name: String::new(), image: String::new(), state: "running".into(), status: String::new(), created: 0 }).collect(),
             env_files: Vec::new(),
+            vars: BTreeMap::new(),
         };
         let running = [proj(&a, 1)];
         assert_eq!(clash(&proj(&b, 0), &running), Some(a.to_string_lossy().into_owned()));
@@ -6739,7 +7096,7 @@ mod tests {
                 Ok(c)
             }
             let _ = std::fs::remove_file(count());
-            let p = Project { name: "flight".into(), dir: d.to_string_lossy().into(), files: vec![d.join("compose.yaml").to_string_lossy().into()], members: vec![], env_files: Vec::new() };
+            let p = Project { name: "flight".into(), dir: d.to_string_lossy().into(), files: vec![d.join("compose.yaml").to_string_lossy().into()], members: vec![], env_files: Vec::new(), vars: BTreeMap::new() };
             let ts: Vec<_> = (0..4).map(|_| { let p = p.clone(); std::thread::spawn(move || saved_config(slow, &p, &[]).is_ok()) }).collect();
             assert!(ts.into_iter().all(|t| t.join().unwrap()));
             // The values it reads with (their stand-ins) and the names its

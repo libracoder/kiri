@@ -2065,5 +2065,17 @@
   "Updates in place — no container or Kiri restart needed.": "Обновява се на място — не е нужен рестарт на контейнери или Kiri.",
   "Newest first": "Най-новите първи",
   "Oldest first": "Най-старите първи",
-  "This distro runs the engine.": "Тази дистрибуция изпълнява двигателя."
+  "This distro runs the engine.": "Тази дистрибуция изпълнява двигателя.",
+  "Has a default": "Has a default",
+  "Not set": "Not set",
+  "Project variables are off.": "Project variables are off.",
+  "Set": "Set",
+  "Turn on project variables": "Turn on project variables",
+  "Turn them on to give the variables in this project's compose file a value.": "Turn them on to give the variables in this project's compose file a value.",
+  "Values are kept in Kiri's state folder in plain text.": "Values are kept in Kiri's state folder in plain text.",
+  "Variables": "Variables",
+  "Variables saved": "Variables saved",
+  "Variables the compose file uses": "Variables the compose file uses",
+  "Environment variables": "Environment variables",
+  "One NAME=value per line. Lines starting with # are comments.": "One NAME=value per line. Lines starting with # are comments."
 }

@@ -687,6 +687,15 @@ tr.warnrow .name > div:last-child { min-width: 0; } tr.warnrow :is(.wtitle, .sub
 .cnet { display: inline-block; max-width: 28ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 /* Compose file */
 .cmp-file { display: grid; grid-template-columns: 176px minmax(0, 1.25fr) minmax(0, 1fr); gap: 12px; height: 470px; }
+/* Compose project variables: the compose file's own editor; long name lists stay folded. */
+.cmp-vars { display: flex; flex-direction: column; gap: 10px; max-width: 980px; }
+.cmp-vars .ed { flex: none; height: 320px; }
+.cmp-vars .vars-used { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 8px 12px; }
+.cmp-vars .vars-used summary { cursor: pointer; color: var(--muted); }
+.cmp-vars .vars-used ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 16px; max-height: 200px; overflow: auto; }
+.cmp-vars .vars-used li { display: flex; gap: 8px; min-width: 0; font: var(--fs-mono) var(--mono-font); }
+.cmp-vars .vars-used li .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-vars .vars-used li .state { margin-inline-start: auto; flex: none; color: var(--faint); }
 .cmp-edcol { display: flex; flex-direction: column; min-height: 0; }
 .outline { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 1px; }
 .outline .oh { font: 600 var(--fs-small) var(--ui-font); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); padding: 4px 6px 6px; }
@@ -3125,7 +3134,7 @@ const alertIco = (kind) => `<svg class="ico ${kind}" viewBox="0 0 256 256" aria-
 const copyBtn = (value, what) => `<button class="copy" data-copy="${esc(value)}" title="${tr("Copy {what}", { what: tr(what) })}" aria-label="${tr("Copy {what}", { what: tr(what) })}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.copy}"/></svg></button>`;
 
 /* Settings: the fonts and text size, applied to the whole window. */
-const prefs = { font: "System", mono: "System Mono", scale: 1, tab: "appearance", theme: "dark", accent: "blue" };
+const prefs = { font: "System", mono: "System Mono", scale: 1, tab: "appearance", theme: "dark", accent: "blue", composeVars: false };
 /* Accents; Kiri's own blue first. */
 const ACCENTS = [["blue", "Blue", "#0D6EFD"], ["purple", "Purple", "#8C6EF5"], ["orange", "Orange", "#F58228"], ["teal", "Teal", "#14B4A5"], ["pink", "Pink", "#EC408C"], ["green", "Green", "#28AA5A"]];
 /* i18n */ void [tr("Blue"), tr("Purple"), tr("Orange"), tr("Teal"), tr("Pink"), tr("Green")];
@@ -5910,7 +5919,7 @@ function groupActed(project) {
 // What each service is made of (its logo, language and role) is the engine's work
 // (ui/composetech.rs); the page only draws it. Each logo goes into the page once,
 // as a <symbol>, and every tile points at it.
-const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, logNewest: false, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "" };
+const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, logNewest: false, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "", vars: null, varErr: "", varAsked: "", varSaving: false };
 const LOGO_HEX = {};
 function cmpLogos(logos) {
   let host = document.getElementById("cmp-logos");
@@ -6092,8 +6101,8 @@ const CMP_NO_COMPOSE_FILE = "Made without a compose file";
 const cmpNoFile = (e) => e === CMP_NO_FILE ? `${tr("Kiri can't find this project's compose file.")} ${tr("Its logs, Start, Stop and Remove still work.")}`
   : e === CMP_NO_COMPOSE_FILE ? `${tr("Made without a compose file.")} ${tr("Logs, Start, Stop and Remove work.")}`
   : tr("The compose file isn't on this computer: {error}", { error: esc(e) });
-const CMP_TABS = [["structure", "Structure"], ["services", "Services"], ["file", "Compose file"], ["logs", "Logs"]];
-/* i18n */ void [tr("Structure"), tr("Services"), tr("Compose file"), tr("Logs")];
+const CMP_TABS = [["structure", "Structure"], ["services", "Services"], ["file", "Compose file"], ["vars", "Variables"], ["logs", "Logs"]];
+/* i18n */ void [tr("Structure"), tr("Services"), tr("Compose file"), tr("Variables"), tr("Logs")];
 const cmpDirty = () => cmp.file && cmp.draft != null && cmp.draft !== cmp.file.text;
 // Saved, but what runs isn't it: Apply failed after saving, or the plan (compared with
 // what runs, not the saved file) says something would change.
@@ -6180,7 +6189,8 @@ function cmpTab(p) {
     cmpFill(now);
     if (sortFlipped && now) { now.scrollTop = 0; now.scrollLeft = lLeft; }
     else if (prev && now) { now.scrollTop = lTop; now.scrollLeft = lLeft; }
-  } else cmpFileTab(p, el);
+  } else if (cmp.tab === "vars") cmpVarsTab(p, el);
+  else cmpFileTab(p, el);
 }
 
 // ---------- Structure: laid out left to right by what depends on what ----------
@@ -6344,6 +6354,74 @@ function cmpFileTab(p, el) {
   cmpDraw();
   if (!cmp.plan) cmpPlanSoon();
   cmpJump();
+}
+
+// ---------- Variables: the project's own values for its compose file ----------
+// Off until the person turns it on (prefs.composeVars). The engine keeps the
+// values in compose.json; the page edits them as .env text in the same editor
+// the Compose file tab uses, so pasting a whole .env file just works.
+const cmpVarsOn = () => prefs.composeVars === true;
+
+// .env text -> KEY=VALUE pairs. Comments, `export `, quotes and blank lines
+// follow Compose's own env-file rules; one parser for saving and for display.
+function cmpVarParse(text) {
+  const out = {};
+  for (const line of text.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || l.startsWith("#")) continue;
+    const body = l.replace(/^export\s+/, "");
+    const at = body.indexOf("=");
+    if (at < 1) continue;
+    const k = body.slice(0, at).trim(), v = body.slice(at + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
+    if (k) out[k] = v;
+  }
+  return out;
+}
+const cmpVarText = (vars) => Object.entries(vars || {}).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
+const cmpVarValues = () => cmpVarParse($("cmp-vars-ta")?.value || "");
+
+// Names blue, comments faint: the compose file editor's own colours.
+function cmpVarHl(text) {
+  return text.split("\n").map((l) => {
+    const h = esc(l || " ");
+    if (/^\s*#/.test(l)) return `<span class="c">${h}</span>`;
+    const at = l.indexOf("=");
+    return at > 0 ? `<span class="k">${esc(l.slice(0, at))}</span>${esc(l.slice(at))}` : h;
+  }).join("\n") + "\n";
+}
+function cmpVarsDraw() {
+  const ta = $("cmp-vars-ta"); if (!ta) return;
+  $("cmp-vars-pre").innerHTML = cmpVarHl(ta.value);
+  $("cmp-vars-gut").innerHTML = ta.value.split("\n").map((_, i) => `<div>${i + 1}</div>`).join("");
+  cmpVarsScroll();
+}
+function cmpVarsScroll() {
+  const ta = $("cmp-vars-ta"); if (!ta) return;
+  $("cmp-vars-pre").scrollTop = ta.scrollTop; $("cmp-vars-pre").scrollLeft = ta.scrollLeft;
+  $("cmp-vars-gut").scrollTop = ta.scrollTop;
+}
+function cmpVarsTab(p, el) {
+  if (!cmpVarsOn()) return setHTML(el, `<div class="empty"><p>${tr("Project variables are off.")}</p><p class="muted">${tr("Turn them on to give the variables in this project's compose file a value.")}</p>${btn(tr("Turn on project variables"), "data-cmpvarenable")}</div>`);
+  if (!cmp.vars || cmp.vars.name !== p.name) {
+    if (cmp.varAsked !== p.name) { cmp.varAsked = p.name; send("composevars", { name: p.name }); }
+    return setHTML(el, `<p>${cmpSpin()}</p>`);
+  }
+  const vars = cmp.vars.vars || {}, names = cmp.vars.names || [];
+  const state = (n) => Object.hasOwn(vars, n.name) ? tr("Set") : n.required ? tr("Not set") : n.default ? tr("Has a default") : tr("Not set");
+  // Long lists stay folded: the editor is what the person came here to use.
+  const used = names.length ? `<details class="vars-used"><summary>${tr("Variables the compose file uses")} (${names.length})</summary><ul>${names.map((n) => `<li><span class="mono" title="${esc(n.name)}">${esc(n.name)}</span><span class="state">${esc(state(n))}</span></li>`).join("")}</ul></details>` : "";
+  setHTML(el, `<div class="cmp-vars">
+    <div class="edhead">${svgOf("logs")}<span class="path">${tr("Environment variables")}</span><span class="state">${trn(Object.keys(vars).length, "{n} variable", "{n} variables")}</span></div>
+    <div class="ed"><div class="gut" id="cmp-vars-gut"></div><div class="body"><pre id="cmp-vars-pre"></pre><textarea id="cmp-vars-ta" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="${tr("Environment variables")}"></textarea></div></div>
+    ${cmp.varErr ? `<p class="warn">${esc(cmp.varErr)}</p>` : ""}
+    <div class="env-foot"><span class="hint">${tr("One NAME=value per line. Lines starting with # are comments.")} ${tr("Values are kept in Kiri's state folder in plain text.")}</span><span class="spacer"></span>${btn(tr("Save"), "data-cmpvarsave")}</div>
+    ${used}</div>`);
+  const ta = $("cmp-vars-ta");
+  // An older compose.json has only values: build the text from them once.
+  ta.value = typeof cmp.vars.text === "string" ? cmp.vars.text : cmpVarText(vars);
+  ta.addEventListener("input", cmpVarsDraw);
+  ta.addEventListener("scroll", cmpVarsScroll);
+  cmpVarsDraw();
 }
 function cmpScroll() {
   const ta = $("cmp-ta"); if (!ta) return;
@@ -6524,6 +6602,19 @@ function cmpEvent(e) {
     cmp.plan = e; cmp.planWait = 0; clearTimeout(cmp.planWaitT); if (cmp.tab === "file") return cmpDraw();
   }
   else if (e.type === "composelogs" && e.name === cmp.open) cmp.logs = e;
+  else if (e.type === "composevars") {
+    cmp.varErr = e.error || "";
+    if (!e.error) {
+      cmp.vars = e;
+      if (cmp.varSaving) {
+        cmp.varSaving = false;
+        toast("ok", tr("Variables saved"));
+        // Saved values change what `up -d` would do: ask for the plan again,
+        // so its steps say what would be recreated and Apply can be pressed.
+        cmpPlanSoon();
+      }
+    }
+  }
   else if (e.type === "composeapply" && cmp.applying?.name === e.name) {
     // Already being applied (the window reloaded while it ran): show that Apply, with Cancel, till it ends.
     // The person's own edit (Apply pressed on it) stays theirs once that Apply ends.
@@ -6576,6 +6667,8 @@ function composeClick(t) {
   else if ((el = t("[data-cmpgo]"))) cmpGoto(+el.dataset.cmpgo);
   else if ((el = t("[data-cmpgoto]"))) { const l = cmpLines($("cmp-ta")?.value || "").get(el.dataset.cmpgoto); if (l) cmpGoto(l); }
   else if (t("[data-cmpapply]")) cmpApply();
+  else if (t("[data-cmpvarenable]")) setPref("composeVars", true);
+  else if (t("[data-cmpvarsave]")) { cmp.varSaving = true; cmp.varErr = ""; send("composevars", { name: cmp.open, value: { vars: cmpVarValues(), text: $("cmp-vars-ta")?.value || "" } }); }
   else if (t("[data-cmpdiscard]")) {
     cmp.draft = cmp.file?.text ?? null; cmp.plan = null; cmp.conflict = null; cmp.kept = null; cmp.key = "";
     // The file gone: nothing left to keep; the tab says so until it's back, then reads it afresh.
@@ -9487,7 +9580,7 @@ window.kiri = {
         if (ui.view === "volumes") render();
         break;
       case "pull": pullEvent(e); break;
-      case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": cmpEvent(e); break;
+      case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": case "composevars": cmpEvent(e); break;
       case "usb": usbList(e); break;
       case "usbdone": usbDone(e); break;
       case "buildpruned": ui.bwPruning = false; toast(e.error ? "error" : "ok", e.error ? tr("Couldn't clear the build cache: {error}", { error: e.error }) : e.freed ? tr("Build cache cleared: freed {size}", { size: size(e.freed) }) : tr("Build cache cleared")); if (ui.view === "settings") render(); break;
