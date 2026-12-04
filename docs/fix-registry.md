@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1194 Windows: elevate offline `ext4.vhdx` compaction via UAC and wait for `vmwp.exe` lock release (unreleased)
+- Fixes: #1194 (`storage::compact_vhdx` ran `Optimize-VHD` and `diskpart.exe` via un-elevated `CreateProcessW`, failing with Win32 `ERROR_ELEVATION_REQUIRED` (`os error 740`) when `kiri-win.exe` ran under a standard desktop user token or when a second "Run as administrator" launch delegated via `WM_SHOW` to the non-elevated tray instance, ran compaction before `vmwp.exe` or sibling WSL 2 distros released `ext4.vhdx`, and decoded `diskpart.exe` OEM output as WSL UTF-16LE)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/storage.rs::compact_script_and_admin_helper_validate_paths_and_fallback_order`, `crates/kiri-win/src/storage.rs::compact_uac_cancel_and_utf8_diskpart_errors_classify_cleanly`, `crates/kiri-win/src/storage.rs::vhdx_unlock_wait_retries_before_escalating_to_wsl_shutdown`
+
 ### #1198 Network & registries: add SOCKS5 proxy support and Docker Hub TLS reset guidance (unreleased)
 - Fixes: no issue (macOS `scutil --proxy` ignored `SOCKSEnable`/`SOCKSProxy`/`SOCKSPort`, Windows `Internet Settings\ProxyServer` ignored `socks=` entries, `kiri-image` and Kiri's HTTP clients lacked pure-Rust RFC 1928 / RFC 1929 SOCKS5 `CONNECT` tunnelling and remote domain resolution, and Docker Hub TLS handshake resets or un-evaluated PAC scripts surfaced raw transport errors without `Settings -> Registries` or `Settings -> Network` guidance; diagnostic report `930d05`)
 - Caused: none known

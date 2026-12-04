@@ -345,6 +345,14 @@ if ($LASTEXITCODE -ne 0) { throw "install.sh failed in $Distro" }
 
 New-Item -ItemType Directory -Force $dir, $plugins | Out-Null
 Copy-Item (Join-Path $Bundle "kiri-win.exe") $exe -Force
+if ([IO.Path]::GetFullPath($Bundle).TrimEnd('\') -ne [IO.Path]::GetFullPath($dir).TrimEnd('\')) {
+  foreach ($helper in @("kiri.ps1", "setup-tools.ps1", "kiri-admin.ps1")) {
+    $helperSrc = Join-Path $Bundle $helper
+    if (Test-Path -LiteralPath $helperSrc -PathType Leaf) {
+      Copy-Item -LiteralPath $helperSrc -Destination (Join-Path $dir $helper) -Force
+    }
+  }
+}
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
 Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe") -Force
 Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe") -Force
