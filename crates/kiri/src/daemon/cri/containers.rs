@@ -221,7 +221,8 @@ fn resources(r: Option<&pb::LinuxContainerResources>) -> Result<(Value, Resource
     Ok((out, record(r)))
 }
 
-/// What the CRI records of resources: CPU, memory, OOM score, unified.
+/// What the CRI records of resources: CPU, memory, OOM score, cpuset,
+/// hugepage limits, swap, and unified cgroup v2 settings.
 pub(super) fn record(r: &pb::LinuxContainerResources) -> Resources {
     Resources {
         cpu_period: r.cpu_period,
@@ -229,6 +230,9 @@ pub(super) fn record(r: &pb::LinuxContainerResources) -> Resources {
         cpu_shares: r.cpu_shares,
         memory: r.memory_limit_in_bytes,
         oom_score_adj: r.oom_score_adj,
+        cpuset_cpus: r.cpuset_cpus.clone(),
+        cpuset_mems: r.cpuset_mems.clone(),
+        hugepage_limits: r.hugepage_limits.iter().map(|h| store::HugepageLimit { page_size: h.page_size.clone(), limit: h.limit }).collect(),
         memory_swap: r.memory_swap_limit_in_bytes,
         unified: kv(&r.unified),
     }

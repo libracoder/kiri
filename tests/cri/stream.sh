@@ -144,12 +144,16 @@ pod=$(crictl pods -q --label "kiri-stream=$run" 2>/dev/null | head -1)
 same "StreamPodSandboxes (one id)" $R/ListPodSandbox items $R/StreamPodSandboxes podSandboxes '{"filter":{"id":"'"$pod"'"}}' .id 1 1
 same "StreamImages (one name)" $I/ListImages images $I/StreamImages images '{"filter":{"image":{"image":"docker.io/library/kiri-stream-'$run':7"}}}' .id 1 1
 
-# UpdatePodSandboxResources: recorded on the pod, OK.
-body='{"podSandboxId":"'"$pod"'","overhead":{"cpuShares":"16","memoryLimitInBytes":"8388608"},"resources":{"cpuPeriod":"100000","cpuQuota":"50000","cpuShares":"512","memoryLimitInBytes":"268435456"}}'
+# UpdatePodSandboxResources: recorded on the pod in containerd's verbose info
+# layout (top-level overhead/resources, each {"linux":{...}}, omitted when unset).
+out=$(crictl inspectp "$pod" 2>"$tmp/err")
+unset_check=$(jq -c '[.info | has("overhead"), has("resources")]' <<<"$out" 2>&1)
+[ "$unset_check" = "[false,false]" ] && ok "PodSandboxStatus: unset overhead/resources omitted" || no "PodSandboxStatus: unset overhead/resources omitted" "got $unset_check"
+body='{"podSandboxId":"'"$pod"'","overhead":{"cpuShares":"16","memoryLimitInBytes":"8388608"},"resources":{"cpuPeriod":"100000","cpuQuota":"50000","cpuShares":"512","memoryLimitInBytes":"268435456","cpusetCpus":"0-1","hugepageLimits":[{"pageSize":"2MB","limit":"4194304"}]}}'
 out=$(g $R/UpdatePodSandboxResources "$body" 2>&1) && [ "$(jq -c . <<<"$out")" = "{}" ] && ok "UpdatePodSandboxResources: OK" || no "UpdatePodSandboxResources: OK" "$out"
 out=$(crictl inspectp "$pod" 2>"$tmp/err")
-r=$(jq -c '.info.resources | [.resources.cpu_period, .resources.cpu_quota, .resources.cpu_shares, .resources.memory, .overhead.cpu_shares, .overhead.memory]' <<<"$out" 2>&1)
-[ "$r" = "[100000,50000,512,268435456,16,8388608]" ] && ok "  recorded on the pod (crictl inspectp)" || no "  recorded on the pod (crictl inspectp)" "got $r $(cat "$tmp/err")"
+r=$(jq -c '.info | [.resources.linux.cpu_period, .resources.linux.cpu_quota, .resources.linux.cpu_shares, .resources.linux.memory_limit_in_bytes, .resources.linux.cpuset_cpus, .resources.linux.hugepage_limits[0].page_size, .resources.linux.hugepage_limits[0].limit, .overhead.linux.cpu_shares, .overhead.linux.memory_limit_in_bytes]' <<<"$out" 2>&1)
+[ "$r" = '[100000,50000,512,268435456,"0-1","2MB",4194304,16,8388608]' ] && ok "  recorded on the pod (crictl inspectp)" || no "  recorded on the pod (crictl inspectp)" "got $r $(cat "$tmp/err")"
 out=$(g $R/UpdatePodSandboxResources '{"podSandboxId":"not-a-pod","resources":{"cpuShares":"2"}}' 2>&1)
 [[ "$out" == *"Code: NotFound"* ]] && ok "UpdatePodSandboxResources: an unknown pod is NotFound" || no "UpdatePodSandboxResources: an unknown pod is NotFound" "$out"
 

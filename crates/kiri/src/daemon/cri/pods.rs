@@ -91,6 +91,29 @@ fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool) -> Result
     Ok(spec)
 }
 
+fn pod_rec(id: String, runtime_handler: String, c: &pb::PodSandboxConfig, md: &pb::PodSandboxMetadata, linux: &pb::LinuxPodSandboxConfig, nso: &pb::NamespaceOption) -> PodRec {
+    PodRec {
+        id,
+        name: md.name.clone(),
+        uid: md.uid.clone(),
+        namespace: md.namespace.clone(),
+        attempt: md.attempt,
+        labels: c.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        annotations: c.annotations.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        created: store::now(),
+        ready: false,
+        ns: [nso.network, nso.pid, nso.ipc],
+        target_id: nso.target_id.clone(),
+        log_dir: c.log_directory.clone(),
+        ip: String::new(),
+        runtime_handler,
+        hostname: c.hostname.clone(),
+        cgroup_parent: linux.cgroup_parent.clone(),
+        overhead: linux.overhead.as_ref().map(super::containers::record),
+        resources: linux.resources.as_ref().map(super::containers::record),
+    }
+}
+
 /// RunPodSandbox.
 #[allow(clippy::result_large_err)]
 pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
@@ -122,26 +145,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     let host_network = nso.network == pb::NamespaceMode::Node as i32;
     let id = engine::random_hex(32);
     let spec = holder_spec(&id, &c, host_network)?;
-    let rec = PodRec {
-        id: id.clone(),
-        name: md.name.clone(),
-        uid: md.uid.clone(),
-        namespace: md.namespace.clone(),
-        attempt: md.attempt,
-        labels: c.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        annotations: c.annotations.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        created: store::now(),
-        ready: false,
-        ns: [nso.network, nso.pid, nso.ipc],
-        target_id: nso.target_id.clone(),
-        log_dir: c.log_directory.clone(),
-        ip: String::new(),
-        runtime_handler: r.runtime_handler.clone(),
-        hostname: c.hostname.clone(),
-        cgroup_parent: linux.cgroup_parent.clone(),
-        overhead: None,
-        resources: None,
-    };
+    let rec = pod_rec(id.clone(), r.runtime_handler.clone(), &c, &md, &linux, &nso);
     // The name is reserved while the record lives (containerd's rule).
     ctx.cri.store.mutate(|recs| {
         if recs.pods.len() >= store::MAX_PODS {
@@ -259,6 +263,61 @@ pub fn status_pb(ctx: &Ctx, p: &PodRec) -> pb::PodSandboxStatus {
     }
 }
 
+/// CRI `LinuxContainerResources` as containerd's verbose PodSandboxStatus
+/// info JSON encodes it (snake_case CRI field names, zero/empty omitted).
+fn cri_linux_resources(r: &store::Resources) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    if r.cpu_period != 0 {
+        m.insert("cpu_period".into(), json!(r.cpu_period));
+    }
+    if r.cpu_quota != 0 {
+        m.insert("cpu_quota".into(), json!(r.cpu_quota));
+    }
+    if r.cpu_shares != 0 {
+        m.insert("cpu_shares".into(), json!(r.cpu_shares));
+    }
+    if r.memory != 0 {
+        m.insert("memory_limit_in_bytes".into(), json!(r.memory));
+    }
+    if r.oom_score_adj != 0 {
+        m.insert("oom_score_adj".into(), json!(r.oom_score_adj));
+    }
+    if !r.cpuset_cpus.is_empty() {
+        m.insert("cpuset_cpus".into(), json!(r.cpuset_cpus));
+    }
+    if !r.cpuset_mems.is_empty() {
+        m.insert("cpuset_mems".into(), json!(r.cpuset_mems));
+    }
+    if !r.hugepage_limits.is_empty() {
+        m.insert("hugepage_limits".into(), json!(r.hugepage_limits));
+    }
+    if !r.unified.is_empty() {
+        m.insert("unified".into(), json!(r.unified));
+    }
+    if r.memory_swap != 0 {
+        m.insert("memory_swap_limit_in_bytes".into(), json!(r.memory_swap));
+    }
+    serde_json::Value::Object(m)
+}
+
+fn verbose_info(p: &PodRec, pid: u32, running: bool) -> serde_json::Value {
+    let mut v = json!({
+        "pid": pid,
+        "processStatus": if running { "running" } else { "stopped" },
+        "netNamespaceClosed": !running,
+        "runtimeHandler": p.runtime_handler,
+        "config": {"metadata": {"name": p.name, "uid": p.uid, "namespace": p.namespace, "attempt": p.attempt}, "hostname": p.hostname, "log_directory": p.log_dir},
+    });
+    let obj = v.as_object_mut().expect("object");
+    if let Some(r) = &p.overhead {
+        obj.insert("overhead".into(), json!({"linux": cri_linux_resources(r)}));
+    }
+    if let Some(r) = &p.resources {
+        obj.insert("resources".into(), json!({"linux": cri_linux_resources(r)}));
+    }
+    v
+}
+
 /// PodSandboxStatus.
 #[allow(clippy::result_large_err)]
 pub fn status(ctx: &Ctx, id: &str, verbose: bool) -> Result<pb::PodSandboxStatusResponse, Status> {
@@ -270,15 +329,8 @@ pub fn status(ctx: &Ctx, id: &str, verbose: bool) -> Result<pb::PodSandboxStatus
     let mut info = std::collections::HashMap::new();
     if verbose {
         let pid = ctx.engine.with(&key(&p.id), |c| c.pid).unwrap_or(0);
-        let v = json!({
-            "pid": pid,
-            "processStatus": if holder_running(ctx, &p.id) { "running" } else { "stopped" },
-            "netNamespaceClosed": !holder_running(ctx, &p.id),
-            "runtimeHandler": p.runtime_handler,
-            "config": {"metadata": {"name": p.name, "uid": p.uid, "namespace": p.namespace, "attempt": p.attempt}, "hostname": p.hostname, "log_directory": p.log_dir},
-            "resources": {"overhead": p.overhead, "resources": p.resources},
-        });
-        info.insert("info".to_owned(), v.to_string());
+        let running = holder_running(ctx, &p.id);
+        info.insert("info".to_owned(), verbose_info(&p, pid, running).to_string());
     }
     Ok(pb::PodSandboxStatusResponse { status: Some(status_pb(ctx, &p)), info, containers_statuses: Vec::new(), timestamp: store::now() })
 }
@@ -303,8 +355,12 @@ pub fn list(ctx: &Ctx, f: Option<pb::PodSandboxFilter>) -> Vec<pb::PodSandbox> {
         .collect()
 }
 
-/// UpdatePodSandboxResources: the kubelet has set the pod's cgroup itself
-/// and tells the runtime, best effort. Kiri records what it was given.
+/// UpdatePodSandboxResources: in Kubernetes 1.36 and 1.37
+/// (`pkg/kubelet/kuberuntime/kuberuntime_manager.go` and
+/// `kuberuntime_container.go`), the kubelet calls this first, before setting
+/// the pod cgroup, and rejects the resize on any error except Unimplemented
+/// (calling again to roll back if setting the cgroup fails). Kiri records
+/// what it was given and answers OK.
 #[allow(clippy::result_large_err)]
 pub fn update_resources(ctx: &Ctx, r: &pb::UpdatePodSandboxResourcesRequest) -> Result<(), Status> {
     ctx.cri.store.mutate(|recs| record_resources(recs, r))
@@ -412,5 +468,76 @@ mod tests {
             assert_eq!(record_resources(&mut r, &req(id, 2)).unwrap_err().code(), tonic::Code::NotFound, "{id:?}");
         }
         assert!(r.pods.values().all(|p| p.resources.is_none() && p.overhead.is_none()));
+    }
+
+    #[test]
+    fn verbose_info_matches_containerd_layout_and_omits_unset() {
+        let empty = PodRec { id: "p1".into(), name: "n".into(), ..Default::default() };
+        let v = verbose_info(&empty, 42, true);
+        assert!(v.get("overhead").is_none(), "unset overhead must be omitted: {v}");
+        assert!(v.get("resources").is_none(), "unset resources must be omitted: {v}");
+
+        let mut r = store::Records::default();
+        r.pods.insert("p1".into(), empty);
+        let upd = pb::UpdatePodSandboxResourcesRequest {
+            pod_sandbox_id: "p1".into(),
+            overhead: Some(pb::LinuxContainerResources { cpu_shares: 16, memory_limit_in_bytes: 8 << 20, ..Default::default() }),
+            resources: Some(pb::LinuxContainerResources {
+                cpu_period: 100_000,
+                cpu_quota: 50_000,
+                cpu_shares: 512,
+                memory_limit_in_bytes: 1 << 28,
+                oom_score_adj: -500,
+                cpuset_cpus: "0-1".into(),
+                cpuset_mems: "0".into(),
+                hugepage_limits: vec![pb::HugepageLimit { page_size: "2MB".into(), limit: 4 << 20 }],
+                unified: [("memory.high".into(), "134217728".into())].into(),
+                memory_swap_limit_in_bytes: 2 << 28,
+            }),
+        };
+        record_resources(&mut r, &upd).unwrap();
+        let v = verbose_info(&r.pods["p1"], 42, true);
+        assert_eq!(v["overhead"], json!({"linux": {"cpu_shares": 16, "memory_limit_in_bytes": 8 << 20}}));
+        assert_eq!(
+            v["resources"],
+            json!({
+                "linux": {
+                    "cpu_period": 100_000,
+                    "cpu_quota": 50_000,
+                    "cpu_shares": 512,
+                    "memory_limit_in_bytes": 1 << 28,
+                    "oom_score_adj": -500,
+                    "cpuset_cpus": "0-1",
+                    "cpuset_mems": "0",
+                    "hugepage_limits": [{"page_size": "2MB", "limit": 4 << 20}],
+                    "unified": {"memory.high": "134217728"},
+                    "memory_swap_limit_in_bytes": 2 << 28,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn run_pod_sandbox_records_initial_overhead_and_resources() {
+        let md = pb::PodSandboxMetadata { name: "p".into(), namespace: "ns".into(), uid: "u".into(), attempt: 0 };
+        let linux = pb::LinuxPodSandboxConfig {
+            overhead: Some(pb::LinuxContainerResources { cpu_shares: 32, memory_limit_in_bytes: 16 << 20, ..Default::default() }),
+            resources: Some(pb::LinuxContainerResources {
+                cpu_period: 100_000,
+                cpu_quota: 25_000,
+                cpuset_cpus: "0".into(),
+                hugepage_limits: vec![pb::HugepageLimit { page_size: "2MB".into(), limit: 2 << 20 }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let c = pb::PodSandboxConfig { metadata: Some(md.clone()), linux: Some(linux.clone()), ..Default::default() };
+        let rec = pod_rec("p1".into(), String::new(), &c, &md, &linux, &pb::NamespaceOption::default());
+        assert_eq!(rec.overhead.as_ref().map(|x| (x.cpu_shares, x.memory)), Some((32, 16 << 20)));
+        assert_eq!(rec.resources.as_ref().map(|x| (x.cpu_period, x.cpu_quota)), Some((100_000, 25_000)));
+        let v = verbose_info(&rec, 1, true);
+        assert_eq!(v["overhead"]["linux"]["cpu_shares"], 32);
+        assert_eq!(v["resources"]["linux"]["cpuset_cpus"], "0");
+        assert_eq!(v["resources"]["linux"]["hugepage_limits"], json!([{"page_size": "2MB", "limit": 2 << 20}]));
     }
 }

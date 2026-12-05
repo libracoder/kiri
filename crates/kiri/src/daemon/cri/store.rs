@@ -46,9 +46,12 @@ pub struct PodRec {
     /// The pod's resources (kubelet's pod overhead), as given.
     #[serde(default)]
     pub cgroup_parent: String,
-    /// The pod-level overhead and resources the kubelet last gave
-    /// (UpdatePodSandboxResources). Recorded only: the kubelet has set the
-    /// pod's cgroup itself before it calls.
+    /// The pod-level overhead and resources from RunPodSandbox or the last
+    /// UpdatePodSandboxResources call. In Kubernetes 1.36 and 1.37
+    /// (`pkg/kubelet/kuberuntime/kuberuntime_manager.go`), the kubelet calls
+    /// UpdatePodSandboxResources first, before setting the pod cgroup, and
+    /// rejects the resize on any error except Unimplemented (calling again to
+    /// roll back if setting the cgroup fails). Kiri records them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overhead: Option<Resources>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,18 @@ pub struct MountRec {
     pub image_sub_path: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HugepageLimit {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page_size: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub limit: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Resources {
     pub cpu_period: i64,
@@ -84,6 +99,12 @@ pub struct Resources {
     pub cpu_shares: i64,
     pub memory: i64,
     pub oom_score_adj: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cpuset_cpus: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cpuset_mems: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hugepage_limits: Vec<HugepageLimit>,
     #[serde(default)]
     pub memory_swap: i64,
     #[serde(default)]
