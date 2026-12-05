@@ -521,6 +521,10 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     let diff_id = layers::recorded_diff_id(&paths.layers, digest);
                     Msg::LayerStatus { present: layers::present(&paths.layers, digest), diff_id: diff_id.as_deref().unwrap_or("") }.encode(&mut out)
                 }
+                Ok(Msg::LayerInventoryQuery) => match encode_layer_inventory(&paths.layers, &mut out) {
+                    Ok(()) => {}
+                    Err(e) => Msg::Error(&format!("layer inventory: {}", kiri_proto::fmt_err_chain(&e))).encode(&mut out),
+                },
                 // The blob follows the frame on the same stream.
                 Ok(Msg::LayerBegin(begin)) => match layers::receive(&mut conn, &begin, &paths.layers) {
                     Ok(stored) => Msg::LayerStored(kiri_proto::LayerStored {
@@ -1023,6 +1027,16 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             conn.write_all(&out)?;
         }
     }
+}
+
+fn encode_layer_inventory(layers_dir: &Path, out: &mut Vec<u8>) -> io::Result<()> {
+    let entries = layers::inventory(layers_dir)?;
+    let lines: Vec<String> = entries
+        .into_iter()
+        .map(|(hex, diff_id, unpacked_bytes)| format!("{hex}\t{diff_id}\t{unpacked_bytes}"))
+        .collect();
+    kiri_proto::encode_layer_inventory(out, &lines);
+    Ok(())
 }
 
 fn reply_to_bad_frame(frame: &[u8], e: kiri_proto::DecodeError, out: &mut Vec<u8>) -> bool {
@@ -2043,6 +2057,45 @@ mod veth_tests {
         assert!(!super::polling_paused(true, recent), "exited process never waits TTY_HUP_WAIT");
         assert!(!super::polling_paused(false, expired));
         assert!(!super::polling_paused(false, None));
+    }
+}
+
+#[cfg(test)]
+mod layer_inventory_tests {
+    #[test]
+    fn layer_inventory_query_encodes_only_done_layers_with_exact_diff_id() {
+        let dir = std::env::temp_dir().join(format!("kiri-agent-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let done_hex = "a".repeat(64);
+        let stage_hex = "b".repeat(64);
+        let diff_id = format!("sha256:{}", "c".repeat(64));
+
+        std::fs::create_dir_all(dir.join(&done_hex)).unwrap();
+        std::fs::write(dir.join(&done_hex).join("payload"), b"hello").unwrap();
+        std::fs::write(dir.join(format!("{done_hex}.done")), diff_id.as_bytes()).unwrap();
+
+        std::fs::create_dir_all(dir.join(&stage_hex)).unwrap();
+        std::fs::write(dir.join(&stage_hex).join("staged"), b"skip").unwrap();
+        std::fs::write(dir.join(format!("{stage_hex}.staging")), format!("sha256:{}\n99999\n", "d".repeat(64))).unwrap();
+
+        let mut query = Vec::new();
+        kiri_proto::Msg::LayerInventoryQuery.encode(&mut query);
+        assert_eq!(kiri_proto::decode(&query), Ok(kiri_proto::Msg::LayerInventoryQuery));
+
+        let mut reply = Vec::new();
+        super::encode_layer_inventory(&dir, &mut reply).unwrap();
+        let Ok(kiri_proto::Msg::LayerInventory(list)) = kiri_proto::decode(&reply) else {
+            panic!("expected LayerInventory");
+        };
+        let items: Vec<&str> = list.iter().collect();
+        assert_eq!(items.len(), 1, "{items:?}");
+        let parts: Vec<&str> = items[0].split('\t').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], done_hex);
+        assert_eq!(parts[1], diff_id);
+        let _: u64 = parts[2].parse().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

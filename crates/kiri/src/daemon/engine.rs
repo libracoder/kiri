@@ -2919,9 +2919,9 @@ impl Engine {
         })?;
         self.guest_storage_ro.store(false, std::sync::atomic::Ordering::Release);
         self.disk_gb.store(crate::guest::disk::current_gb(), std::sync::atomic::Ordering::Relaxed);
-        let (vm, conn) = guest.into_parts();
+        let (vm, conn, hello) = guest.into_parts();
         let me = self.me.get().cloned().unwrap_or_default();
-        let vm = Arc::new(VmLink::new(vm, conn, move |ev| {
+        let vm = Arc::new(VmLink::new(vm, conn, hello.store_id, move |ev| {
             if let Some(engine) = me.upgrade() {
                 engine.on_event(ev);
             }
