@@ -230,7 +230,7 @@ fn use_service_daemon() -> bool {
         && crate::client::alive()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn query_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -248,7 +248,7 @@ fn daemon_history(name: &str) -> io::Result<Value> {
     crate::client::get(&format!("/kiri/images/scans?name={}", query_escape(name)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn daemon_scan(name: &str, progress: &mut dyn FnMut(&str, u8)) -> io::Result<Value> {
     let mut end = None;
     let status = crate::client::post_lines_unbounded(&format!("/kiri/images/scan?name={}", query_escape(name)), |v| {
@@ -276,9 +276,19 @@ fn run_history(name: &str) -> io::Result<Value> {
     crate::scan::history(name)
 }
 
-fn run_scan(name: &str, progress: &mut dyn FnMut(&str, u8)) -> io::Result<Value> {
+#[cfg(unix)]
+fn use_daemon_scan() -> bool {
     #[cfg(target_os = "linux")]
     if use_service_daemon() {
+        return true;
+    }
+    (std::env::var_os("KIRI_DATA_DIR").is_none() || std::env::var_os("KIRI_SOCKET").is_some())
+        && crate::client::alive()
+}
+
+pub(crate) fn run_scan(name: &str, progress: &mut dyn FnMut(&str, u8)) -> io::Result<Value> {
+    #[cfg(unix)]
+    if use_daemon_scan() {
         return daemon_scan(name, progress);
     }
     crate::scan::scan(name, progress)

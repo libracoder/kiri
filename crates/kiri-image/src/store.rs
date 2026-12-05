@@ -35,6 +35,16 @@ pub struct Layer {
     pub digest: String,
     pub size: u64,
     pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpacked_bytes: Option<u64>,
+}
+
+impl Layer {
+    pub fn new(digest: String, size: u64, media_type: String) -> Self {
+        Self { digest, size, media_type, diff_id: None, unpacked_bytes: None }
+    }
 }
 
 /// What a container needs from the image config to start.
@@ -164,6 +174,17 @@ const LAYER_TARS: &str = "layer-tars";
 /// Where zero-copy layer blobs written by `kiri-forge worker` are staged on
 /// the store's own filesystem before atomic rename into `blobs/sha256/`.
 const INGEST_DIR: &str = "ingest";
+/// Persistent 32-hex identity of the guest layer store last reconciled with
+/// this host image index.
+const GUEST_STORE_ID_FILE: &str = "guest-store-id";
+
+/// Result of reconciling `images.json` against the guest's live `LayerInventory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub previous_store_id: Option<String>,
+    pub store_id_changed: bool,
+    pub removed: Vec<Image>,
+}
 
 type SharedStamps = std::sync::Arc<Mutex<Option<crate::stamps::Stamps>>>;
 
@@ -885,7 +906,9 @@ impl Store {
             }
         }
         let images = self.images()?;
-        let mut bad: Vec<String> = Vec::new();
+        let mut missing_configs = std::collections::HashSet::new();
+        let mut missing_ununpacked_layers = std::collections::HashSet::new();
+        let mut damaged: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for i in &images {
             for d in std::iter::once(i.config_digest.as_str()).chain(i.layers.iter().map(|l| l.digest.as_str())) {
@@ -893,11 +916,24 @@ impl Store {
                     continue;
                 }
                 let (Ok(hex), Ok(path)) = (digest_hex(d), self.blob_path(d)) else { continue };
+                let is_config = images.iter().any(|img| img.config_digest == d);
+                let has_ununpacked_layer_ref = images.iter().any(|img| {
+                    img.layers
+                        .iter()
+                        .any(|l| l.digest == d && !l.diff_id.as_deref().is_some_and(crate::diffid::is_lowercase_sha256))
+                });
                 let stat = match crate::stamps::Stat::of(&path) {
                     Ok(stat) => stat,
                     Err(e) if absent(&e) => {
-                        repairs.push(format!("blob {d} is missing"));
-                        bad.push(d.to_owned());
+                        if is_config {
+                            missing_configs.insert(d.to_owned());
+                        }
+                        if has_ununpacked_layer_ref {
+                            missing_ununpacked_layers.insert(d.to_owned());
+                        }
+                        if is_config || has_ununpacked_layer_ref {
+                            repairs.push(format!("blob {d} is missing"));
+                        }
                         continue;
                     }
                     // Not readable now is not gone: the image is kept, and
@@ -907,6 +943,11 @@ impl Store {
                         continue;
                     }
                 };
+                if is_config && stat.size > MAX_CONFIG {
+                    repairs.push(format!("config blob {d} is {} bytes; the limit is {MAX_CONFIG}", stat.size));
+                    missing_configs.insert(d.to_owned());
+                    continue;
+                }
                 let stamp = self.with_stamps(|s| s.get(hex).map(|st| st.stat.clone()));
                 match stamp {
                     // Unchanged since it was known whole, or never stamped:
@@ -935,13 +976,28 @@ impl Store {
                         }
                         self.with_stamps(|s| s.remove(hex));
                         crate::compress::forget_gzip_meta(&self.root, &[d.to_owned()]);
-                        bad.push(d.to_owned());
+                        damaged.push(d.to_owned());
                     }
                 }
             }
         }
-        if !bad.is_empty() {
-            for n in self.drop_images_naming(&bad)? {
+        if !missing_configs.is_empty() || !missing_ununpacked_layers.is_empty() || !damaged.is_empty() {
+            let should_drop = |i: &Image| {
+                missing_configs.contains(&i.config_digest)
+                    || damaged.iter().any(|d| d == &i.config_digest || i.layers.iter().any(|l| &l.digest == d))
+                    || i.layers.iter().any(|l| {
+                        missing_ununpacked_layers.contains(&l.digest)
+                            && !l.diff_id.as_deref().is_some_and(crate::diffid::is_lowercase_sha256)
+                    })
+            };
+            let _lock = self.lock_index()?;
+            let mut locked_images = self.read_locked()?;
+            let dropped: Vec<String> = locked_images.iter().filter(|i| should_drop(i)).map(|i| i.name.clone()).collect();
+            if !dropped.is_empty() {
+                locked_images.retain(|i| !should_drop(i));
+                self.write_index(&locked_images)?;
+            }
+            for n in dropped {
                 repairs.push(format!("dropped image {n}: a blob it names is missing or damaged; pull or build it again"));
             }
         }
@@ -1487,12 +1543,249 @@ impl Store {
         None
     }
 
+    /// Returns the persisted 32-hex guest store ID from `<root>/guest-store-id`,
+    /// or `None` if absent or malformed.
+    pub fn guest_store_id(&self) -> io::Result<Option<String>> {
+        Ok(self.read_guest_store_id_raw()?.0)
+    }
+
+    fn read_guest_store_id_raw(&self) -> io::Result<(Option<String>, bool)> {
+        match fs::read_to_string(self.root.join(GUEST_STORE_ID_FILE)) {
+            Ok(raw) => match normalize_store_id(raw.trim()) {
+                Ok(id) => Ok((Some(id), false)),
+                Err(_) => Ok((None, true)),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((None, false)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Records verified `(digest, diff_id, unpacked_bytes)` updates onto every
+    /// matching layer in `images.json` under `INDEX_LOCK`.
+    pub fn mark_layers_unpacked(&self, updates: &[(String, String, u64)]) -> io::Result<()> {
+        self.mark_layers_unpacked_matching(updates).map(|_| ())
+    }
+
+    /// As [`Store::mark_layers_unpacked`], returning the normalized `sha256:...`
+    /// layer digests that matched an image layer in `images.json`.
+    pub fn mark_layers_unpacked_matching(&self, updates: &[(String, String, u64)]) -> io::Result<std::collections::HashSet<String>> {
+        let mut matched = std::collections::HashSet::new();
+        let mut by_digest: std::collections::HashMap<String, (String, u64)> = std::collections::HashMap::new();
+        for (digest, diff_id, unpacked_bytes) in updates {
+            let Ok(hex) = digest_hex(digest) else { continue };
+            if !crate::diffid::is_lowercase_sha256(diff_id) {
+                continue;
+            }
+            let norm = format!("sha256:{}", hex.to_ascii_lowercase());
+            by_digest.insert(norm, (diff_id.clone(), *unpacked_bytes));
+        }
+        if by_digest.is_empty() {
+            return Ok(matched);
+        }
+        let _lock = self.lock_index()?;
+        let mut images = self.read_locked()?;
+        let mut changed = false;
+        for img in &mut images {
+            for l in &mut img.layers {
+                let Ok(hex) = digest_hex(&l.digest) else { continue };
+                let key = format!("sha256:{}", hex.to_ascii_lowercase());
+                if let Some((diff_id, bytes)) = by_digest.get(&key) {
+                    if l.diff_id.as_deref() != Some(diff_id.as_str()) {
+                        l.diff_id = Some(diff_id.clone());
+                        changed = true;
+                    }
+                    if (*bytes > 0 && l.unpacked_bytes != Some(*bytes)) || l.unpacked_bytes.is_none() {
+                        l.unpacked_bytes = Some(*bytes);
+                        changed = true;
+                    }
+                    matched.insert(key);
+                }
+            }
+        }
+        if changed {
+            self.write_index(&images)?;
+        }
+        Ok(matched)
+    }
+
+    /// Evicts a layer's host compressed blob (`blobs/sha256/<hex>`) and any
+    /// cached `layer-tars/<hex>` under `BLOB_LOCK` once durably unpacked in the
+    /// guest. Never evicts a blob currently pinned in `PINNED`. Returns bytes
+    /// removed from host disk.
+    pub fn evict_unpacked_blob(&self, digest: &str) -> u64 {
+        let Ok(hex) = digest_hex(digest) else { return 0 };
+        let Ok(path) = self.blob_path(digest) else { return 0 };
+        let freed = {
+            let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if pinned(&path) {
+                return 0;
+            }
+            let blob_bytes = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let removed_blob = if fs::remove_file(&path).is_ok() {
+                blob_bytes
+            } else {
+                0
+            };
+            let removed_tar = self.remove_layer_tar_sized(digest);
+            removed_blob.saturating_add(removed_tar)
+        };
+        if freed > 0 {
+            self.with_stamps(|s| s.remove(&hex.to_ascii_lowercase()));
+            crate::compress::forget_gzip_meta(&self.root, &[digest.to_owned()]);
+        }
+        freed
+    }
+
+    /// Reconciles `images.json` against the guest's `store_id` and committed
+    /// `.done` `LayerInventory` entries `(hex, diff_id, unpacked_bytes)`.
+    /// Returns the IDs (`config_digest`) of images removed because an evicted
+    /// layer was absent from the guest store.
+    pub fn reconcile_guest_layers(&self, guest_store_id: &str, inventory: &[(String, String, u64)]) -> io::Result<Vec<String>> {
+        let report = self.reconcile_guest_layers_report(guest_store_id, inventory)?;
+        let mut ids = Vec::new();
+        for img in report.removed {
+            if !ids.contains(&img.config_digest) {
+                ids.push(img.config_digest);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Detailed variant of [`Store::reconcile_guest_layers`] returning both
+    /// `store_id_changed` status and the full removed `Image` records.
+    pub fn reconcile_guest_layers_report(&self, guest_store_id: &str, inventory: &[(String, String, u64)]) -> io::Result<ReconcileReport> {
+        let norm_id = normalize_store_id(guest_store_id)?;
+        let mut inv_map: std::collections::HashMap<String, (String, u64)> = std::collections::HashMap::with_capacity(inventory.len());
+        for (hex, diff_id, bytes) in inventory {
+            let h = hex.strip_prefix("sha256:").unwrap_or(hex.as_str()).to_ascii_lowercase();
+            if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                inv_map.insert(h, (diff_id.to_ascii_lowercase(), *bytes));
+            }
+        }
+
+        let _lock = self.lock_index()?;
+        let (previous_store_id, had_corrupt_id) = self.read_guest_store_id_raw()?;
+        let store_id_changed = had_corrupt_id || previous_store_id.as_deref().is_some_and(|p| p != norm_id);
+        let images = self.read_locked()?;
+        let mut kept = Vec::with_capacity(images.len());
+        let mut removed = Vec::new();
+        let mut modified = false;
+
+        for mut img in images {
+            let config_missing = self.blob_path(&img.config_digest).is_ok_and(|p| surely_absent(&p));
+            if config_missing {
+                removed.push(img);
+                modified = true;
+                continue;
+            }
+            let mut config_diff_ids: Option<Vec<String>> = None;
+            let mut keep_image = true;
+            for (idx, l) in img.layers.iter_mut().enumerate() {
+                let Ok(hex) = digest_hex(&l.digest) else {
+                    keep_image = false;
+                    break;
+                };
+                let hex_lower = hex.to_ascii_lowercase();
+                let host_absent = self.blob_path(&l.digest).is_ok_and(|p| surely_absent(&p));
+                let inv_entry = inv_map.get(&hex_lower);
+
+                match inv_entry {
+                    Some((inv_diff, inv_bytes)) => {
+                        let conflict = inv_diff.is_empty() || l.diff_id.as_deref().is_some_and(|d| d != inv_diff);
+                        if conflict {
+                            if host_absent {
+                                keep_image = false;
+                                break;
+                            }
+                            if clear_unpacked_state(l) {
+                                modified = true;
+                            }
+                        } else if l.diff_id.is_some() {
+                            if (*inv_bytes > 0 && l.unpacked_bytes != Some(*inv_bytes)) || l.unpacked_bytes.is_none() {
+                                l.unpacked_bytes = Some(*inv_bytes);
+                                modified = true;
+                            }
+                        } else if host_absent {
+                            if !inv_diff.is_empty() {
+                                let ids = match &config_diff_ids {
+                                    Some(ids) => ids,
+                                    None => {
+                                        let parsed = self
+                                            .read_config(&img.config_digest)
+                                            .ok()
+                                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                                            .and_then(|v| {
+                                                crate::diffid::parse_config_diff_ids(&v)
+                                                    .ok()
+                                                    .map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                                            })
+                                            .unwrap_or_default();
+                                        config_diff_ids = Some(parsed);
+                                        config_diff_ids.as_ref().expect("set above")
+                                    }
+                                };
+                                if ids.get(idx).map(String::as_str) == Some(inv_diff.as_str()) {
+                                    l.diff_id = Some(inv_diff.clone());
+                                    l.unpacked_bytes = Some(*inv_bytes);
+                                    modified = true;
+                                } else {
+                                    keep_image = false;
+                                    break;
+                                }
+                            } else {
+                                keep_image = false;
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        if host_absent {
+                            keep_image = false;
+                            break;
+                        }
+                        if clear_unpacked_state(l) {
+                            modified = true;
+                        }
+                    }
+                }
+            }
+            if keep_image {
+                kept.push(img);
+            } else {
+                removed.push(img);
+                modified = true;
+            }
+        }
+
+        if modified {
+            self.write_index(&kept)?;
+            for old in &removed {
+                self.remove_unused_blobs(old, &kept);
+            }
+        }
+        if previous_store_id.as_deref() != Some(&norm_id) || had_corrupt_id {
+            crate::jsonfile::replace_at(&self.root.join(GUEST_STORE_ID_FILE), norm_id.as_bytes(), crate::jsonfile::Durable::Now, "")?;
+        }
+        Ok(ReconcileReport { previous_store_id, store_id_changed, removed })
+    }
+
     /// Replaces the index with `images`, see [`crate::jsonfile::replace`].
     /// Callers hold the index lock.
     fn write_index(&self, images: &[Image]) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(images).map_err(io::Error::other)?;
         crate::jsonfile::replace_at(&self.root.join("images.json"), &bytes, crate::jsonfile::Durable::Now, "index")
     }
+}
+
+fn clear_unpacked_state(layer: &mut Layer) -> bool {
+    layer.diff_id.take().is_some() | layer.unpacked_bytes.take().is_some()
+}
+
+fn normalize_store_id(id: &str) -> io::Result<String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid guest store_id {id:?}")));
+    }
+    Ok(id.to_ascii_lowercase())
 }
 
 /// Writes a blob to a temporary file, hashing as it goes, and only moves it
@@ -1852,7 +2145,7 @@ mod tests {
             digest: "sha256:manifest".into(),
             index_digest: None,
             config_digest: format!("sha256:{}", "3".repeat(64)),
-            layers: vec![Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
+            layers: vec![Layer::new(layer.clone(), size, "application/vnd.oci.image.layer.v1.tar".into())],
             size,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -1888,7 +2181,7 @@ mod tests {
             digest: "sha256:manifest".into(),
             index_digest: None,
             config_digest: path.clone(),
-            layers: vec![Layer { digest: path, size: 12, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
+            layers: vec![Layer::new(path, 12, "application/vnd.oci.image.layer.v1.tar".into())],
             size: 12,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -2253,7 +2546,7 @@ mod tests {
             w.write_all(bytes).unwrap();
             w.finish().unwrap()
         };
-        let layer = |(digest, size): &(String, u64)| Layer { digest: digest.clone(), size: *size, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let layer = |(digest, size): &(String, u64)| Layer::new(digest.clone(), *size, "application/vnd.oci.image.layer.v1.tar".into());
         let (shared, old_layer, new_layer) = (put(b"base layer"), put(b"layer of the first build"), put(b"layer of the second build"));
         let (old_cfg, new_cfg) = (put(b"{\"created\":\"first\"}"), put(b"{\"created\":\"second\"}"));
         let (old_man, old_idx) = (put(b"{\"schemaVersion\":2,\"first\":true}"), put(b"{\"schemaVersion\":2,\"manifests\":[]}"));
@@ -2347,7 +2640,7 @@ mod tests {
             digest: cfg_digest.into(),
             index_digest: None,
             config_digest: cfg_digest.into(),
-            layers: vec![Layer { digest: layer_digest.into(), size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
+            layers: vec![Layer::new(layer_digest.into(), layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
             size: layer_size,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -2468,7 +2761,7 @@ mod integ_tests {
             digest: format!("sha256:{}", "1".repeat(64)),
             index_digest: None,
             config_digest: config,
-            layers: layers.iter().map(|(d, s)| Layer { digest: d.clone(), size: *s, media_type: "application/vnd.oci.image.layer.v1.tar".into() }).collect(),
+            layers: layers.iter().map(|(d, s)| Layer::new(d.clone(), *s, "application/vnd.oci.image.layer.v1.tar".into())).collect(),
             size: 0,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -3072,6 +3365,112 @@ mod integ_tests {
             assert_eq!(store.evict_layer_tars(0), (1, sz2));
         }
         assert_eq!(store.blobs_hashed(), 0, "all stamps remain valid across monotonic touch updates");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn single_copy_check_eviction_and_reconciliation_invariants() {
+        let (root, store) = fresh("single-copy");
+        let l_evicted = put_blob(&store, b"layer-evicted-bytes");
+        let l_asleep = put_blob(&store, b"layer-asleep-bytes");
+        let l_missing = put_blob(&store, b"layer-missing-bytes");
+        let d_evicted = sha256_digest(b"tar-evicted");
+        let d_asleep = sha256_digest(b"tar-asleep");
+        let d_missing = sha256_digest(b"tar-missing");
+
+        // 1. Put images whose configs stay on disk.
+        let make_img = |name: &str, l: &(String, u64), diff_id: &str| {
+            let mut img = image(&store, name, std::slice::from_ref(l));
+            let cfg_bytes = format!(r#"{{"rootfs":{{"type":"layers","diff_ids":["{diff_id}"]}}}}"#).into_bytes();
+            let cfg = put_blob(&store, &cfg_bytes);
+            img.config_digest = cfg.0.clone();
+            img.digest = cfg.0;
+            img
+        };
+        let img_evicted = make_img("evicted:1", &l_evicted, &d_evicted);
+        let img_asleep = make_img("asleep:1", &l_asleep, &d_asleep);
+        let img_missing = make_img("missing:1", &l_missing, &d_missing);
+        let d_nocfg = sha256_digest(b"tar-nocfg");
+        let cfg_dropped_img = make_img("no-cfg:1", &l_asleep, &d_nocfg);
+        for im in [&img_evicted, &img_asleep, &img_missing, &cfg_dropped_img] {
+            store.put_image(im.clone()).unwrap();
+        }
+
+        // Mark only `l_evicted` unpacked, then try evicting while pinned vs unpinned.
+        store
+            .mark_layers_unpacked(&[(l_evicted.0.clone(), d_evicted.clone(), 4096)])
+            .unwrap();
+        let (tar_path, tar_pin) = store
+            .layer_tar(&l_evicted.0, &d_evicted, &mut |w| w.write_all(b"tar-evicted"))
+            .unwrap();
+        let blob_pin = store.pin(&l_evicted.0);
+        assert_eq!(store.evict_unpacked_blob(&l_evicted.0), 0, "pinned blob must be spared");
+        assert!(store.blob_path(&l_evicted.0).unwrap().is_file());
+        assert!(tar_path.is_file());
+        drop(blob_pin);
+        drop(tar_pin);
+
+        let freed = store.evict_unpacked_blob(&l_evicted.0);
+        assert!(freed >= l_evicted.1);
+        assert!(!store.blob_path(&l_evicted.0).unwrap().exists());
+        assert!(!tar_path.exists());
+
+        // Delete `l_missing` (diff_id is None) and `cfg_dropped_img`'s config blob.
+        fs::remove_file(store.blob_path(&l_missing.0).unwrap()).unwrap();
+        fs::remove_file(store.blob_path(&cfg_dropped_img.config_digest).unwrap()).unwrap();
+
+        // Store::check() keeps `evicted:1` (`diff_id.is_some()`), keeps `asleep:1`
+        // (host blob present), and drops `missing:1` and `no-cfg:1`.
+        store.check().unwrap();
+        let mut left = names(&store);
+        left.sort();
+        assert_eq!(left, ["asleep:1", "evicted:1"]);
+
+        // Reconcile on matching store_id when guest inventory still has `l_evicted`: keeps both.
+        let store_id_1 = "0123456789abcdef0123456789abcdef";
+        let inv_evicted = vec![(digest_hex(&l_evicted.0).unwrap().to_owned(), d_evicted.clone(), 8192)];
+        assert!(store.reconcile_guest_layers(store_id_1, &inv_evicted).unwrap().is_empty());
+        assert_eq!(store.guest_store_id().unwrap().as_deref(), Some(store_id_1));
+        let updated_evicted = store.find("evicted:1").unwrap().unwrap();
+        assert_eq!(updated_evicted.layers[0].unpacked_bytes, Some(8192));
+
+        // Simulate data.img swap/wipe (different store_id + empty inventory):
+        // drops `evicted:1` (unrecoverable) while retaining `asleep:1` (blob still in blobs/sha256/),
+        // and clears any stale `diff_id` / `unpacked_bytes` if `asleep:1` had them marked before wipe.
+        store
+            .mark_layers_unpacked(&[(l_asleep.0.clone(), d_asleep.clone(), 2048)])
+            .unwrap();
+        let store_id_2 = "fedcba9876543210fedcba9876543210";
+        let report = store.reconcile_guest_layers_report(store_id_2, &[]).unwrap();
+        assert!(report.store_id_changed);
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.removed[0].name, "evicted:1");
+        assert_eq!(store.guest_store_id().unwrap().as_deref(), Some(store_id_2));
+        let survivor = store.find("asleep:1").unwrap().unwrap();
+        assert!(store.has_blob(&l_asleep.0, l_asleep.1));
+        assert_eq!(survivor.layers[0].diff_id, None, "stale diff_id cleared when store-id changed");
+        assert_eq!(survivor.layers[0].unpacked_bytes, None);
+
+        // Empty `inv_diff` with `l.diff_id.is_some()` clears stale state when host
+        // blob is present and drops the image when the host blob is absent.
+        store
+            .mark_layers_unpacked(&[(l_asleep.0.clone(), d_asleep.clone(), 2048)])
+            .unwrap();
+        let inv_empty_asleep = vec![(digest_hex(&l_asleep.0).unwrap().to_owned(), String::new(), 2048)];
+        let rep_empty_host_ok = store.reconcile_guest_layers_report(store_id_2, &inv_empty_asleep).unwrap();
+        assert!(rep_empty_host_ok.removed.is_empty());
+        let cleared = store.find("asleep:1").unwrap().unwrap();
+        assert_eq!(cleared.layers[0].diff_id, None);
+        assert_eq!(cleared.layers[0].unpacked_bytes, None);
+
+        store
+            .mark_layers_unpacked(&[(l_asleep.0.clone(), d_asleep.clone(), 2048)])
+            .unwrap();
+        fs::remove_file(store.blob_path(&l_asleep.0).unwrap()).unwrap();
+        let rep_empty_host_gone = store.reconcile_guest_layers_report(store_id_2, &inv_empty_asleep).unwrap();
+        assert_eq!(rep_empty_host_gone.removed.len(), 1);
+        assert_eq!(rep_empty_host_gone.removed[0].name, "asleep:1");
+
         fs::remove_dir_all(&root).unwrap();
     }
 

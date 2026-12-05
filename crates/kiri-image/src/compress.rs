@@ -254,11 +254,10 @@ pub fn cached_outgoing_layer(store: &Store, layer: &Layer) -> io::Result<Option<
     let src = store.verified_blob_path(&layer.digest)?;
     let stat = Stat::of(&src)?;
     Ok(with_gzip_records(store.root(), |r| {
-        r.by_hex.get(plain_hex).filter(|m| m.stat == stat).map(|m| Layer {
-            digest: m.gzip_digest.clone(),
-            size: m.gzip_size,
-            media_type: GZIP_LAYER.into(),
-        })
+        r.by_hex
+            .get(plain_hex)
+            .filter(|m| m.stat == stat)
+            .map(|m| Layer::new(m.gzip_digest.clone(), m.gzip_size, GZIP_LAYER.into()))
     }))
 }
 
@@ -352,7 +351,75 @@ pub fn outgoing(store: &Store, layer: &Layer) -> io::Result<Outgoing> {
         );
     }
     let mut out = out;
-    out.layer = Layer { digest, size, media_type: GZIP_LAYER.into() };
+    out.layer = Layer::new(digest, size, GZIP_LAYER.into());
+    Ok(out)
+}
+
+/// Callback type that reconstructs an uncompressed tar stream for an evicted
+/// layer digest from the guest VM into `out`, returning written byte count.
+pub type PackLayerFn<'a> = &'a dyn Fn(&str, &mut dyn Write) -> io::Result<u64>;
+
+struct TarIntoGzip<W: Write> {
+    gz: crate::goflate::GzipWriter<Hashing<W>>,
+    tar_hasher: Sha256,
+    tar_bytes: u64,
+}
+
+impl<W: Write> Write for TarIntoGzip<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.gz.write(buf)?;
+        self.tar_hasher.update(&buf[..n]);
+        self.tar_bytes = self.tar_bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.gz.flush()
+    }
+}
+
+/// Reconstructs an evicted layer via `pack` and gzip-compresses it with Go's
+/// level-6 deflate (`goflate`) into a temporary file inside `<store>/tmp/`,
+/// returning an [`Outgoing`] whose `layer.diff_id` holds the uncompressed tar
+/// SHA-256 of the packed stream (`layer.unpacked_bytes` holds its tar length).
+/// The temporary file is removed when [`Outgoing`] drops.
+pub fn outgoing_packed_gzip(
+    store: &Store,
+    layer_digest: &str,
+    pack: impl FnOnce(&str, &mut dyn Write) -> io::Result<u64>,
+) -> io::Result<Outgoing> {
+    let path = store.root().join("tmp").join(format!(
+        "pack.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut out = Outgoing {
+        layer: Layer::new(String::new(), 0, GZIP_LAYER.into()),
+        path,
+        temporary: true,
+    };
+    let file = File::create(&out.path)?;
+    let gz_sink = Hashing {
+        inner: BufWriter::with_capacity(256 * 1024, file),
+        hasher: Sha256::new(),
+        written: 0,
+    };
+    let mut sink = TarIntoGzip {
+        gz: crate::goflate::GzipWriter::new(gz_sink, LEVEL)?,
+        tar_hasher: Sha256::new(),
+        tar_bytes: 0,
+    };
+    pack(layer_digest, &mut sink)?;
+    let mut gz_sink = sink.gz.finish()?;
+    gz_sink.flush()?;
+    with_gzip_records(store.root(), |r| r.compressed += 1);
+    let gz_digest = format!("sha256:{}", hex(&gz_sink.hasher.finalize()));
+    let gz_size = gz_sink.written;
+    let diff_id = format!("sha256:{}", hex(&sink.tar_hasher.finalize()));
+    let mut layer = Layer::new(gz_digest, gz_size, GZIP_LAYER.into());
+    layer.diff_id = Some(diff_id);
+    layer.unpacked_bytes = Some(sink.tar_bytes);
+    out.layer = layer;
     Ok(out)
 }
 
@@ -415,7 +482,7 @@ mod tests {
         let mut w = store.ingest().unwrap();
         w.write_all(bytes).unwrap();
         let (digest, size) = w.finish().unwrap();
-        Layer { digest, size, media_type: media_type.into() }
+        Layer::new(digest, size, media_type.into())
     }
 
     fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {

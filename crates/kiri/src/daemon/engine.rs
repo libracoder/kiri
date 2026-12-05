@@ -1932,6 +1932,10 @@ struct State {
     /// until the container is inserted into `containers`), with refcounts so
     /// concurrent `prune_layers` never deletes a layer being unpacked (#722).
     pinned_layers: HashMap<String, usize>,
+    /// Layer digests durably committed (`.done`) in the active guest session
+    /// (seeded from boot `LayerInventory` and updated by non-`NO_SYNC` guest
+    /// unpacks, `send_layer`, and `sync_build_layers`), mapping `digest -> diff_id`.
+    durable_unpacked: HashMap<String, String>,
     /// Build steps running now, by id: where their output and exit go.
     /// Not containers: `docker ps` never lists them.
     steps: HashMap<String, Sender<StepEvent>>,
@@ -1945,27 +1949,34 @@ pub(super) struct LayerPin<'a> {
 
 impl Drop for LayerPin<'_> {
     fn drop(&mut self) {
-        if self.digests.is_empty() {
-            return;
-        }
-        let mut st = self.engine.lock();
-        for d in &self.digests {
-            if let Some(n) = st.pinned_layers.get_mut(d) {
-                *n -= 1;
-                if *n == 0 {
-                    st.pinned_layers.remove(d);
-                }
-            }
+        self.engine.unpin_layer_digests(&self.digests);
+    }
+}
+
+/// Owned `'static` variant of [`LayerPin`] for traits whose pin guard must
+/// cross crate boundaries without borrowing `&Engine`.
+pub(super) struct OwnedLayerPin {
+    engine: Weak<Engine>,
+    digests: Vec<String>,
+}
+
+impl Drop for OwnedLayerPin {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.upgrade() {
+            engine.unpin_layer_digests(&self.digests);
         }
     }
 }
 
-/// Unpacks pulled layers in the guest as they download (see
-/// [`Engine::layer_tee`]).
+/// Unpacks pulled layers in the guest as they download and deduplicates shared
+/// already-unpacked layers (`LayerTee::has_unpacked`) without waking a sleeping
+/// macOS VM.
 pub struct GuestUnpack<'a> {
-    vm: Arc<VmLink>,
+    engine: &'a Engine,
+    vm: Option<Arc<VmLink>>,
     diff_ids: kiri_image::store::DiffIds,
-    _awake: AwakeHold<'a>,
+    _awake: Option<AwakeHold<'a>>,
+    unpacked: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// Read and write deadline on a guest layer-unpack stream so a stalled
@@ -1995,7 +2006,8 @@ fn set_unpack_timeouts(fd: std::os::fd::RawFd, timeout: Duration) -> io::Result<
 impl kiri_image::registry::LayerTee for GuestUnpack<'_> {
     fn open(&self, layer: &kiri_image::Layer) -> Option<Box<dyn kiri_image::registry::LayerSink>> {
         use std::os::fd::AsRawFd;
-        let stream = self.vm.connect(kiri_proto::COPY_PORT).ok()?;
+        let vm = self.vm.as_ref()?;
+        let stream = vm.connect(kiri_proto::COPY_PORT).ok()?;
         set_unpack_timeouts(stream.fd.as_raw_fd(), UNPACK_IO_TIMEOUT).ok()?;
         let f = std::fs::File::from(stream.fd.try_clone().ok()?);
         let mut header = Vec::new();
@@ -2008,9 +2020,105 @@ impl kiri_image::registry::LayerTee for GuestUnpack<'_> {
             &[],
             &[],
         );
-        UnpackSink::spawn(Some(stream), f, header, layer.digest.clone(), self.diff_ids.clone())
-            .ok()
-            .map(|s| Box::new(s) as Box<dyn kiri_image::registry::LayerSink>)
+        UnpackSink::spawn(
+            Some(stream),
+            f,
+            header,
+            layer.digest.clone(),
+            self.diff_ids.clone(),
+            Some(Arc::clone(vm)),
+            Arc::clone(&self.unpacked),
+        )
+        .ok()
+        .map(|s| Box::new(s) as Box<dyn kiri_image::registry::LayerSink>)
+    }
+
+    fn has_unpacked(&self, layer: &kiri_image::Layer) -> Option<kiri_image::registry::UnpackedLayer> {
+        if !self.engine.store.native_checks() {
+            return None;
+        }
+        let host_absent = self.engine.store.blob_path(&layer.digest).is_ok_and(|p| {
+            matches!(
+                std::fs::metadata(&p).err().map(|e| e.kind()),
+                Some(io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+            )
+        });
+        if !host_absent {
+            return None;
+        }
+        let entry = self.engine.store.verified_layer_entry(&layer.digest)?;
+        if entry.size != layer.size {
+            return None;
+        }
+        let diff_id = entry.diff_id?;
+        // Pin first in `Engine::pinned_layers` so a concurrent `prune_layers`
+        // cannot delete the unpacked layer before `put_image` records the new tag.
+        let pin = self.engine.pin_layers_owned(std::slice::from_ref(&layer.digest));
+        if let Some(vm) = &self.vm
+            && !vm.has_layer(&layer.digest, &diff_id).unwrap_or(false)
+        {
+            return None;
+        }
+        Some(kiri_image::registry::UnpackedLayer {
+            diff_id,
+            unpacked_bytes: entry.unpacked_bytes.unwrap_or(entry.size),
+            pin: Box::new(pin),
+        })
+    }
+
+    fn finish_pull(&self, image: &mut kiri_image::Image) {
+        let Some(vm) = &self.vm else {
+            return;
+        };
+        let mut newly = std::mem::take(&mut *self.unpacked.lock().unwrap_or_else(|e| e.into_inner()));
+        // Also pick up layers that hit `store.pin_existing` on disk if already
+        // durably unpacked (`.done`) in this guest instance.
+        for l in &image.layers {
+            if !newly.iter().any(|(d, _)| d == &l.digest)
+                && let Some(diff_id) = self.engine.store.known_diff_id(&l.digest)
+                && self.engine.is_layer_durable(&l.digest, &diff_id)
+                && vm.has_layer(&l.digest, &diff_id).unwrap_or(false)
+            {
+                newly.push((l.digest.clone(), diff_id));
+            }
+        }
+        if newly.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(String, String, u64)> = Vec::with_capacity(newly.len());
+        for (digest, diff_id) in newly {
+            if updates.iter().any(|(d, _, _)| d == &digest) {
+                continue;
+            }
+            let unpacked_bytes = self
+                .engine
+                .store
+                .known_unpacked_len(&digest)
+                .unwrap_or_else(|| {
+                    image
+                        .layers
+                        .iter()
+                        .find(|l| l.digest == digest)
+                        .map_or(0, |l| l.size)
+                });
+            updates.push((digest, diff_id, unpacked_bytes));
+        }
+        if let Err(e) = self.engine.store.mark_layers_unpacked(&updates) {
+            crate::diag::warn!("failed to record unpacked pull layers", error = e);
+            return;
+        }
+        for (digest, diff_id, _) in &updates {
+            self.engine.note_durable_unpacked(digest, diff_id);
+        }
+        for l in &mut image.layers {
+            if let Some((_, did, bytes)) = updates.iter().find(|(d, _, _)| d == &l.digest) {
+                l.diff_id = Some(did.clone());
+                l.unpacked_bytes = Some(*bytes);
+            }
+        }
+        for (digest, _, _) in &updates {
+            self.engine.store.evict_unpacked_blob(digest);
+        }
     }
 }
 
@@ -2039,6 +2147,8 @@ struct UnpackSink {
     aborted: bool,
     digest: String,
     diff_ids: kiri_image::store::DiffIds,
+    vm: Option<Arc<VmLink>>,
+    unpacked: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl UnpackSink {
@@ -2048,6 +2158,8 @@ impl UnpackSink {
         header: Vec<u8>,
         digest: String,
         diff_ids: kiri_image::store::DiffIds,
+        vm: Option<Arc<VmLink>>,
+        unpacked: Arc<Mutex<Vec<(String, String)>>>,
     ) -> io::Result<Self> {
         use std::io::Write;
         use std::sync::atomic::Ordering;
@@ -2078,6 +2190,8 @@ impl UnpackSink {
             aborted: false,
             digest,
             diff_ids,
+            vm,
+            unpacked,
         })
     }
 
@@ -2169,7 +2283,16 @@ impl kiri_image::registry::LayerSink for UnpackSink {
                 self.diff_ids.record(&self.digest, line);
             }
             match answer {
-                Ok(kiri_proto::Msg::CopyDone) if keep => Ok(()),
+                Ok(kiri_proto::Msg::CopyDone) if keep => {
+                    if let Some(vm) = &self.vm {
+                        vm.note_unpacked_layer(&self.digest, diff_id);
+                    }
+                    self.unpacked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((self.digest.clone(), diff_id.to_owned()));
+                    Ok(())
+                }
                 Ok(kiri_proto::Msg::Error(m)) => Err(io::Error::other(m.to_owned())),
                 _ if !keep && line == "present" => Err(io::Error::other(format!("the guest had the layer already; that it unpacks to {diff_id}, as the image's config says, is not known here"))),
                 _ if !keep => Err(io::Error::other(format!("unpacks to {line}, the image's config says {diff_id}"))),
@@ -2317,6 +2440,12 @@ type TrimDiskFixture = Box<dyn Fn(&Engine, Duration) -> io::Result<(u64, u64, u6
 #[cfg(test)]
 type RemoveVolumeFixture = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 
+#[cfg(test)]
+type HasLayerFixture = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+#[cfg(test)]
+type PackLayerFixture = Box<dyn Fn(&str, &mut dyn io::Write) -> io::Result<u64> + Send + Sync>;
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
@@ -2334,6 +2463,10 @@ pub struct Engine {
     trim_disk_fixture: OnceLock<TrimDiskFixture>,
     #[cfg(test)]
     remove_volume_fixture: OnceLock<RemoveVolumeFixture>,
+    #[cfg(test)]
+    pub(super) has_layer_fixture: OnceLock<HasLayerFixture>,
+    #[cfg(test)]
+    pub(super) pack_layer_fixture: OnceLock<PackLayerFixture>,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
     /// Operations in progress that hold the VM awake ([`Engine::hold_awake`]).
@@ -2613,6 +2746,10 @@ impl Engine {
             trim_disk_fixture: OnceLock::new(),
             #[cfg(test)]
             remove_volume_fixture: OnceLock::new(),
+            #[cfg(test)]
+            has_layer_fixture: OnceLock::new(),
+            #[cfg(test)]
+            pack_layer_fixture: OnceLock::new(),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
@@ -2969,20 +3106,32 @@ impl Engine {
             Some(keep) => vm.retain(keep)?,
             None => crate::diag::warn!("kept every container's files and layers: the container list was damaged"),
         }
+        // Reconcile host `images.json` against the guest's `.store-id` and
+        // committed `LayerInventory` BEFORE `retain_layers` so lost guest disks
+        // drop unrecoverable images first and retained-layer pruning stays accurate.
+        let inv = vm.layer_inventory()?;
+        vm.seed_inventory(&inv);
+        let _ = self.reconcile_boot_inventory(vm.store_id(), &inv)?;
         // And every unpacked layer no image or container uses. Skipped if
         // the image list can't be read, rather than deleting everything, and
         // while a damaged copy of it is kept: images cut from the list may
         // still be someone's (#440).
-        if let Some(layers) = self.retained_layers() {
-            vm.retain_layers(&layers)?;
-            if self.record_retained_layers(&layers) > 0 {
+        let retained = self.retained_layers();
+        if let Some(layers) = &retained {
+            vm.retain_layers(layers)?;
+            if self.record_retained_layers(layers) > 0 {
                 self.mark_disk_dirty();
             }
         }
         *self.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = ceiling;
         *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::for_boot(balloon);
         self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.lock().vm_booted_at = Some(std::time::Instant::now());
+        {
+            let mut st = self.lock();
+            st.vm_booted_at = Some(std::time::Instant::now());
+            st.durable_unpacked.clear();
+            seed_durable_unpacked_map(&mut st.durable_unpacked, &inv, retained.as_deref());
+        }
         #[cfg(target_os = "macos")]
         if shared_nat {
             self.ensure_uplink(&vm);
@@ -2994,6 +3143,51 @@ impl Engine {
         drop(waking);
         self.recover_vm();
         Ok(vm)
+    }
+
+    /// Reconciles `Store` image state against the guest's persistent `.store-id`
+    /// and committed `LayerInventory`, logging warnings and emitting `"untag"`
+    /// then `"delete"` events for images whose evicted layers vanished.
+    fn reconcile_boot_inventory(
+        &self,
+        guest_store_id: &str,
+        inv: &[(String, String, u64)],
+    ) -> io::Result<kiri_image::store::ReconcileReport> {
+        let report = self.store.reconcile_guest_layers_report(guest_store_id, inv)?;
+        if report.store_id_changed {
+            crate::diag::warn!(
+                "guest layer store ID changed (data.img or /var/lib/kiri wiped or replaced); reconciling images",
+                guest_store_id = guest_store_id,
+                previous_store_id = report.previous_store_id.as_deref().unwrap_or(""),
+                removed = report.removed.len()
+            );
+        } else if !report.removed.is_empty() {
+            crate::diag::warn!(
+                "removed images whose unpacked guest layers were missing at boot",
+                removed = report.removed.len()
+            );
+        }
+        if !report.removed.is_empty() {
+            for img in &report.removed {
+                self.emit_image("untag", &img.config_digest, &img.name);
+            }
+            let remaining_configs: HashSet<String> = self
+                .store
+                .images()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|img| img.config_digest)
+                .collect();
+            let mut deleted_configs = HashSet::new();
+            for img in &report.removed {
+                if !remaining_configs.contains(&img.config_digest)
+                    && deleted_configs.insert(img.config_digest.clone())
+                {
+                    self.emit_image("delete", &img.config_digest, &img.name);
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// The VM if it is awake; never boots it.
@@ -4404,6 +4598,7 @@ impl Engine {
                     st.vm_crashes = st.vm_crashes.saturating_add(1);
                 }
                 st.vm_booted_at = None;
+                st.durable_unpacked.clear();
                 let delay = restart_backoff(st.vm_crashes.saturating_sub(1));
                 st.vm_recovery_at = st.containers.values().any(recover_after_vm_loss).then(|| std::time::Instant::now() + delay);
                 st.execs.retain(|_, e| e.running || e.exit_code.is_some());
@@ -4838,6 +5033,21 @@ impl Engine {
         })
     }
 
+    /// As [`Engine::image_pinned`], and atomically pins all layer digests in
+    /// [`Engine::retained_layers`] while holding `INDEX_LOCK` so concurrent
+    /// `docker rmi` -> `prune_layers` cannot delete guest-only evicted layers.
+    pub(super) fn image_pinned_with_layers(
+        &self,
+        name: &str,
+    ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
+        self.store.with_images(|images| {
+            let image = image_named(images.to_vec(), name)?;
+            let pins = self.store.hold_image(&image);
+            let layer_pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
+            Some((image, pins, layer_pin))
+        })
+    }
+
     /// The config Labels of each of `images`, which must be the whole image
     /// list (`store.images()`): a config is read from disk only the first
     /// time it is seen, and entries for images not in the list are dropped.
@@ -4879,24 +5089,53 @@ impl Engine {
         Ok(ancestor_ids(&self.store.images()?, values))
     }
 
+    fn pin_layer_digests(&self, digests: &[String]) {
+        if digests.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        for d in digests {
+            *st.pinned_layers.entry(d.clone()).or_insert(0) += 1;
+        }
+    }
+
+    fn unpin_layer_digests(&self, digests: &[String]) {
+        if digests.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        for d in digests {
+            if let Some(n) = st.pinned_layers.get_mut(d) {
+                *n -= 1;
+                if *n == 0 {
+                    st.pinned_layers.remove(d);
+                }
+            }
+        }
+    }
+
     /// Keeps `digests` in `retained_layers` until the returned guard drops,
     /// so a concurrent `prune_layers` cannot delete layers while a container
     /// is being created from them (#722).
-    pub(super) fn pin_layers<'a>(&'a self, digests: impl IntoIterator<Item = &'a str>) -> LayerPin<'a> {
+    pub(super) fn pin_layers<'a, 'b>(&'a self, digests: impl IntoIterator<Item = &'b str>) -> LayerPin<'a> {
         let digests: Vec<String> = digests.into_iter().map(str::to_owned).collect();
-        if !digests.is_empty() {
-            let mut st = self.lock();
-            for d in &digests {
-                *st.pinned_layers.entry(d.clone()).or_insert(0) += 1;
-            }
-        }
+        self.pin_layer_digests(&digests);
         LayerPin { engine: self, digests }
+    }
+
+    pub(super) fn pin_layers_owned(&self, digests: &[String]) -> OwnedLayerPin {
+        let owned = digests.to_vec();
+        self.pin_layer_digests(&owned);
+        OwnedLayerPin {
+            engine: self.me.get().cloned().unwrap_or_default(),
+            digests: owned,
+        }
     }
 
     /// Every layer digest the guest must keep (every image's, every running
     /// and stopped container's, and every in-flight create's). `None` when
     /// either list is damaged or unreadable: then nothing is deleted (#440).
-    fn retained_layers(&self) -> Option<Vec<String>> {
+    pub(super) fn retained_layers(&self) -> Option<Vec<String>> {
         if self.keeps_everything() {
             return None;
         }
@@ -5121,28 +5360,162 @@ impl Engine {
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(keep) = self.retained_layers() else { return Ok(0) };
         send(&keep)?;
+        let keep_set: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+        self.lock().durable_unpacked.retain(|d, _| keep_set.contains(d.as_str()));
         Ok(self.record_retained_layers(&keep))
     }
 
-    /// Sends the guest every layer of these `(digest, expected_diff_id)` it
-    /// doesn't already have unpacked with the matching `diff_id`.
-    fn ensure_layers<'a>(&self, vm: &VmLink, layers: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<()> {
+    pub(super) fn note_durable_unpacked(&self, digest: &str, diff_id: &str) {
+        if !digest.is_empty() && !diff_id.is_empty() {
+            self.lock().durable_unpacked.insert(digest.to_owned(), diff_id.to_owned());
+        }
+    }
+
+    /// Whether `digest` was durably `.done`-unpacked in the active VM session
+    /// with matching `diff_id`.
+    pub(super) fn has_durable_guest_unpack(&self, digest: &str, expected_diff_id: &str) -> bool {
+        !expected_diff_id.is_empty()
+            && self
+                .lock()
+                .durable_unpacked
+                .get(digest)
+                .is_some_and(|d| d == expected_diff_id)
+    }
+
+    /// Whether `digest` is confirmed durably committed (`.done`) in the guest
+    /// via the active session's `.done` tracker or a verified `images.json` entry.
+    pub(super) fn is_layer_durable(&self, digest: &str, expected_diff_id: &str) -> bool {
+        !expected_diff_id.is_empty()
+            && (self.has_durable_guest_unpack(digest, expected_diff_id)
+                || self
+                    .store
+                    .verified_layer_entry(digest)
+                    .is_some_and(|e| e.diff_id.as_deref() == Some(expected_diff_id)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_durable_unpacked_for_test(&self, inv: &[(String, String, u64)], retained: Option<&[String]>) {
+        seed_durable_unpacked_map(&mut self.lock().durable_unpacked, inv, retained);
+    }
+
+    /// Sends the guest every layer of these `(digest, expected_diff_id, size_hint)`
+    /// it doesn't already have durably unpacked with the matching `diff_id` (or
+    /// any present copy for `NO_SYNC` build steps when `require_durable == false`).
+    /// Records durably unpacked `(digest, diff_id, unpacked_bytes)` in `images.json`
+    /// and evicts unpinned host copies for digests marked in `images.json`;
+    /// returns the subset of updates that were marked in `images.json`.
+    fn ensure_layers<'a>(
+        &self,
+        vm: &VmLink,
+        layers: impl Iterator<Item = (&'a str, &'a str, Option<u64>)>,
+        require_durable: bool,
+    ) -> io::Result<Vec<(String, String, u64)>> {
+        self.ensure_layers_with(
+            |d, w| vm.has_layer(d, w).map_err(|e| self.map_guest_rofs_io(e, true)),
+            |d, w, p| vm.send_layer(d, w, p).map_err(|e| self.map_guest_rofs_io(e, true)),
+            layers,
+            require_durable,
+        )
+    }
+
+    fn ensure_layers_with<'a>(
+        &self,
+        mut has_layer: impl FnMut(&str, &str) -> io::Result<bool>,
+        mut send_layer: impl FnMut(&str, &str, &std::path::Path) -> io::Result<(String, u64)>,
+        layers: impl Iterator<Item = (&'a str, &'a str, Option<u64>)>,
+        require_durable: bool,
+    ) -> io::Result<Vec<(String, String, u64)>> {
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
-        for (digest, expected_diff_id) in layers {
-            let _blob_pin = self.store.pin(digest);
-            if !vm.has_layer(digest, expected_diff_id).map_err(|e| self.map_guest_rofs_io(e, true))? {
-                // Checked first: a blob changed on disk since it was
-                // verified is hashed again, and a damaged one is never sent.
-                vm.send_layer(digest, expected_diff_id, &self.store.verified_blob_path(digest)?)
-                    .map_err(|e| self.map_guest_rofs_io(e, true))?;
+        let mut unpacked: Vec<(String, String, u64)> = Vec::new();
+        for (digest, expected_diff_id, layer_size) in layers {
+            {
+                let _blob_pin = self.store.pin(digest);
+                let durable_confirmed = self.is_layer_durable(digest, expected_diff_id);
+                let guest_has = has_layer(digest, expected_diff_id)?;
+                if !guest_has || (require_durable && !durable_confirmed) {
+                    // Checked first: a blob changed on disk since it was
+                    // verified is hashed again, and a damaged one is never sent.
+                    let (got_diff_id, unpacked_bytes) =
+                        send_layer(digest, expected_diff_id, &self.store.verified_blob_path(digest)?)?;
+                    if !got_diff_id.is_empty() {
+                        self.note_durable_unpacked(digest, &got_diff_id);
+                        unpacked.push((digest.to_owned(), got_diff_id, unpacked_bytes));
+                    }
+                } else if durable_confirmed
+                    && !expected_diff_id.is_empty()
+                    && self.store.blob_path(digest).is_ok_and(|p| p.is_file())
+                {
+                    let unpacked_bytes = self
+                        .store
+                        .known_unpacked_len(digest)
+                        .or(layer_size)
+                        .or_else(|| {
+                            self.store
+                                .verified_layer_entry(digest)
+                                .map(|e| e.unpacked_bytes.unwrap_or(e.size))
+                        })
+                        .or_else(|| {
+                            self.store
+                                .blob_path(digest)
+                                .ok()
+                                .and_then(|p| std::fs::metadata(&p).ok().map(|m| m.len()))
+                        })
+                        .unwrap_or(0);
+                    unpacked.push((digest.to_owned(), expected_diff_id.to_owned(), unpacked_bytes));
+                }
             }
             self.note_ensured_layer(digest);
         }
-        Ok(())
+        if !unpacked.is_empty() {
+            let marked = self.store.mark_layers_unpacked_matching(&unpacked)?;
+            unpacked.retain(|(d, _, _)| {
+                kiri_image::store::digest_hex(d)
+                    .ok()
+                    .is_some_and(|h| marked.contains(&format!("sha256:{}", h.to_ascii_lowercase())))
+            });
+            for (d, _, _) in &unpacked {
+                self.store.evict_unpacked_blob(d);
+            }
+        }
+        Ok(unpacked)
     }
 
-    /// Ensures a container's layers are unpacked in the guest with their
-    /// verified `diff_id`s before it starts again or is copied from.
+    /// Evicts any host compressed layer blobs of `image` that are already
+    /// durably marked unpacked in `images.json` (and skips any blob still
+    /// held by concurrent `PINNED` readers).
+    pub(super) fn evict_image_blobs(&self, image: &Image) {
+        for l in &image.layers {
+            if self.store.verified_layer_entry(&l.digest).is_some() {
+                self.store.evict_unpacked_blob(&l.digest);
+            }
+        }
+    }
+
+    /// Whether `digest` is durably unpacked in the guest VM with verified
+    /// `expected_diff_id`.
+    pub(super) fn has_unpacked_layer(&self, digest: &str, expected_diff_id: &str) -> bool {
+        #[cfg(test)]
+        if let Some(fixture) = self.has_layer_fixture.get() {
+            return fixture(digest, expected_diff_id);
+        }
+        self.vm()
+            .ok()
+            .is_some_and(|vm| vm.has_layer(digest, expected_diff_id).unwrap_or(false))
+    }
+
+    /// Streams an uncompressed OCI tar for evicted layer `digest` from the
+    /// guest VM (`PackLayer`), returning bytes written.
+    pub(crate) fn pack_layer(&self, digest: &str, out: &mut dyn io::Write) -> io::Result<u64> {
+        #[cfg(test)]
+        if let Some(fixture) = self.pack_layer_fixture.get() {
+            return fixture(digest, out);
+        }
+        let _awake = self.hold_awake();
+        self.vm()?.pack_layer(digest, out)
+    }
+
+    /// Ensures a container's layers are durably `.done`-unpacked in the guest
+    /// with their verified `diff_id`s before it starts again or is copied from.
     fn restore_layers(&self, vm: &VmLink, layers: &[String]) -> Result<(), Error> {
         let mut missing: Vec<(&str, String)> = Vec::new();
         for digest in layers {
@@ -5152,7 +5525,8 @@ impl Engine {
                 None => None,
             };
             let want = expected.as_deref().unwrap_or("");
-            if !vm.has_layer(digest, want)? {
+            let durable_ok = want.is_empty() || self.is_layer_durable(digest, want);
+            if !vm.has_layer(digest, want)? || !durable_ok {
                 let Some(want) = expected else {
                     return Err(Error::Conflict(format!(
                         "layer {digest} is gone from the engine and no image has it any more: remove this container and create it again"
@@ -5173,7 +5547,12 @@ impl Engine {
                 )));
             }
         }
-        Ok(self.ensure_layers(vm, missing.iter().map(|(d, w)| (*d, w.as_str())))?)
+        let unpacked = self.ensure_layers(vm, missing.iter().map(|(d, w)| (*d, w.as_str(), None)), true)?;
+        drop(pins);
+        for (d, _, _) in &unpacked {
+            self.store.evict_unpacked_blob(d);
+        }
+        Ok(())
     }
 
     fn prepare_create_layers(&self, image: &Image) -> io::Result<()> {
@@ -5183,7 +5562,16 @@ impl Engine {
             return fixture(self);
         }
         let vm = self.vm()?;
-        self.ensure_layers(&vm, image.layers.iter().zip(&diff_ids).map(|(l, d)| (l.digest.as_str(), d.as_str())))
+        self.ensure_layers(
+            &vm,
+            image
+                .layers
+                .iter()
+                .zip(&diff_ids)
+                .map(|(l, d)| (l.digest.as_str(), d.as_str(), Some(l.size))),
+            true,
+        )?;
+        Ok(())
     }
 
     /// Records a container and makes sure its layers are in the guest, so
@@ -5285,6 +5673,8 @@ impl Engine {
         if persist {
             self.save();
         }
+        drop(_blob_pins);
+        self.evict_image_blobs(image);
         self.emit_container("create", &id, &[]);
         Ok(id)
     }
@@ -6476,7 +6866,14 @@ impl Engine {
     /// [`Engine::step_layer`].
     pub fn step_run(&self, step: &StepSpec<'_>, cancelled: &dyn Fn() -> bool, output: &mut dyn FnMut(Stream, &[u8])) -> Result<(i32, bool), Error> {
         let vm = self.vm()?;
-        self.ensure_layers(&vm, step.layers.iter().chain(step.mount_layers).map(|(d, m)| (d.as_str(), m.as_str())))?;
+        self.ensure_layers(
+            &vm,
+            step.layers
+                .iter()
+                .chain(step.mount_layers)
+                .map(|(d, m)| (d.as_str(), m.as_str(), None)),
+            false,
+        )?;
         // stdin is a pipe closed at once, as BuildKit gives a RUN (a fifo
         // that reads end of file), not /dev/null.
         let mut flags = run_flags::STEP | run_flags::STDIN;
@@ -6611,14 +7008,15 @@ impl Engine {
     }
 
     /// Commits staged build layers (`+digest`) with one `syncfs` barrier and/or
-    /// deletes ephemeral builder layers (`-digest`).
-    pub fn sync_build_layers(&self, ops: &[String]) -> Result<(), Error> {
+    /// deletes ephemeral builder layers (`-digest`). Returns `Ok(true)` only when
+    /// `SYNC_LAYERS` ran on a live guest and committed with `CopyDone`.
+    pub fn sync_build_layers(&self, ops: &[String]) -> Result<bool, Error> {
         if ops.is_empty() || !self.is_awake() {
-            return Ok(());
+            return Ok(false);
         }
         let _awake = self.hold_awake();
         let Some(vm) = self.awake() else {
-            return Ok(());
+            return Ok(false);
         };
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
@@ -6627,7 +7025,7 @@ impl Engine {
         std::io::Write::write_all(&mut f, &out)?;
         let frame = super::api::guest_frame(&mut f)?;
         match kiri_proto::decode(&frame) {
-            Ok(kiri_proto::Msg::CopyDone) => Ok(()),
+            Ok(kiri_proto::Msg::CopyDone) => Ok(true),
             Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(self.map_guest_rofs_io(io::Error::other(m.to_owned()), true))),
             other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
         }
@@ -6639,7 +7037,8 @@ impl Engine {
     pub(super) fn ensure_build_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), Error> {
         let _awake = self.hold_awake();
         let vm = self.vm()?;
-        Ok(self.ensure_layers(&vm, layers)?)
+        self.ensure_layers(&vm, layers.map(|(d, w)| (d, w, None)), true)?;
+        Ok(())
     }
 
     /// Unpacks a build-created tar layer into the guest layer store via
@@ -6743,7 +7142,38 @@ impl Engine {
         }
         let awake = self.hold_awake();
         let vm = self.awake()?;
-        Some(GuestUnpack { vm, diff_ids: self.store.diff_ids(), _awake: awake })
+        Some(GuestUnpack {
+            engine: self,
+            vm: Some(vm),
+            diff_ids: self.store.diff_ids(),
+            _awake: Some(awake),
+            unpacked: Arc::default(),
+        })
+    }
+
+    /// Pull tee that streams unpacks into the guest when `stream_unpack` is true
+    /// and the VM is already awake, while still checking already-unpacked
+    /// shared layers (`has_unpacked`) even when the VM is asleep on macOS.
+    pub fn pull_tee(&self, stream_unpack: bool) -> Option<GuestUnpack<'_>> {
+        if !self.store.native_checks() {
+            return None;
+        }
+        let (awake, vm) = if stream_unpack && self.is_awake() {
+            let awake = self.hold_awake();
+            match self.awake() {
+                Some(vm) => (Some(awake), Some(vm)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Some(GuestUnpack {
+            engine: self,
+            vm,
+            diff_ids: self.store.diff_ids(),
+            _awake: awake,
+            unpacked: Arc::default(),
+        })
     }
 
     /// Sends the guest the layer (blob digest, expected diff_id) if it lacks
@@ -6753,7 +7183,7 @@ impl Engine {
     pub fn layer_xattrs(&self, digest: &str, expected_diff_id: &str, lines: &[String]) -> Result<(), Error> {
         let _awake = self.hold_awake();
         let vm = self.vm()?;
-        self.ensure_layers(&vm, std::iter::once((digest, expected_diff_id)))?;
+        self.ensure_layers(&vm, std::iter::once((digest, expected_diff_id, None)), false)?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
         kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::LAYER_XATTRS, "-", digest, 0, lines, &[]);
@@ -8655,6 +9085,34 @@ fn name_in_use(name: &str, holder: &str) -> Error {
     Error::Conflict(format!(
         "Conflict. The container name \"/{name}\" is already in use by container \"{holder}\". You have to remove (or rename) that container to be able to reuse that name."
     ))
+}
+
+/// Seeds `durable_unpacked` from committed boot `LayerInventory` entries
+/// `(hex, diff_id, unpacked_bytes)` that survived `retained` pruning.
+fn seed_durable_unpacked_map(
+    target: &mut HashMap<String, String>,
+    inv: &[(String, String, u64)],
+    retained: Option<&[String]>,
+) {
+    let keep_set: Option<std::collections::HashSet<&str>> =
+        retained.map(|v| v.iter().map(String::as_str).collect());
+    for (hex, diff_id, _) in inv {
+        if diff_id.is_empty() {
+            continue;
+        }
+        let raw_hex = hex.strip_prefix("sha256:").unwrap_or(hex.as_str());
+        if raw_hex.len() != 64 || !raw_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let norm_diff = diff_id.to_ascii_lowercase();
+        if !kiri_image::diffid::is_lowercase_sha256(&norm_diff) {
+            continue;
+        }
+        let digest = format!("sha256:{}", raw_hex.to_ascii_lowercase());
+        if keep_set.as_ref().is_none_or(|k| k.contains(digest.as_str())) {
+            target.insert(digest, norm_diff);
+        }
+    }
 }
 
 /// The image `name` means: a name, an ID, or `name@digest` and
@@ -12615,7 +13073,7 @@ mod layer_gc_tests {
             config_digest: hex_digest(cfg),
             layers: layers
                 .iter()
-                .map(|d| kiri_image::Layer { digest: (*d).into(), size: 1024, media_type: "application/vnd.oci.image.layer.v1.tar".into() })
+                .map(|d| kiri_image::Layer::new((*d).into(), 1024, "application/vnd.oci.image.layer.v1.tar".into()))
                 .collect(),
             size: layers.len() as u64 * 1024,
             platform: "linux/arm64".into(),
@@ -14412,6 +14870,8 @@ mod unpack_answer_tests {
             b"header".to_vec(),
             "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
             store.diff_ids(),
+            None,
+            std::sync::Arc::default(),
         )
         .unwrap();
 
@@ -14484,6 +14944,8 @@ mod unpack_answer_tests {
             b"HDR!".to_vec(),
             digest.into(),
             store.diff_ids(),
+            None,
+            std::sync::Arc::default(),
         )
         .unwrap();
         sink.write_all(b"hello ").unwrap();
@@ -14494,6 +14956,344 @@ mod unpack_answer_tests {
         assert_eq!(peer.join().unwrap(), b"hello vsock world");
         assert_eq!(store.diff_ids().get(digest).as_deref(), Some(diff_id));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asleep_pull_tee_deduplicates_evicted_layers_without_waking_vm() {
+        use kiri_image::registry::LayerTee as _;
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-asleep-pull-tee-{}", super::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        engine.store.use_native_checks();
+
+        let tar = vec![1u8; 2048];
+        let diff = kiri_image::store::sha256_digest(&tar);
+        let gz = vec![0x1f, 0x8b, 0x08, 0x00];
+        let mut lw = engine.store.ingest().unwrap();
+        lw.write_all(&gz).unwrap();
+        let (layer_digest, layer_size) = lw.finish().unwrap();
+
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "arm64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&diff]},
+        });
+        let mut cw = engine.store.ingest().unwrap();
+        cw.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = cw.finish().unwrap();
+
+        let mut layer = kiri_image::Layer::new(
+            layer_digest.clone(),
+            layer_size,
+            "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+        );
+        layer.diff_id = Some(diff.clone());
+        layer.unpacked_bytes = Some(tar.len() as u64);
+        let img = kiri_image::archive::from_config("base:evicted".into(), &cfg_digest, &cfg, vec![layer.clone()]);
+        engine.store.put_image(img).unwrap();
+        assert!(engine.store.evict_unpacked_blob(&layer_digest) >= layer_size);
+
+        // With VM asleep, `pull_tee(false)` never wakes VM, returns None from `open`
+        // (keeping newly downloaded blobs on host until first wake), and still hits
+        // `has_unpacked` with a live pin for already-evicted shared layers.
+        let tee = engine.pull_tee(false).expect("pull_tee active under native checks");
+        assert!(!engine.is_awake());
+        assert!(tee.open(&layer).is_none());
+        let reused = tee.has_unpacked(&layer).expect("evicted shared layer reused");
+        assert_eq!(reused.diff_id, diff);
+        assert_eq!(reused.unpacked_bytes, 2048);
+        assert!(
+            engine.retained_layers().unwrap().contains(&layer_digest),
+            "pin held in Engine::pinned_layers while UnpackedLayer is live"
+        );
+        drop(reused);
+        drop(tee);
+        assert!(!engine.is_awake());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boot_reconciliation_drops_unrecoverable_images_and_emits_untag_and_delete_events() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-boot-reconcile-{}", super::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        let (_recent, rx) = engine.subscribe();
+
+        let tar1 = vec![0x11u8; 512];
+        let diff1 = kiri_image::store::sha256_digest(&tar1);
+        let tar2 = vec![0x22u8; 768];
+        let diff2 = kiri_image::store::sha256_digest(&tar2);
+
+        let put_blob = |bytes: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (d_gone, s_gone) = put_blob(b"compressed-gone");
+        let (d_asleep, s_asleep) = put_blob(b"compressed-asleep");
+
+        let mk_img = |name: &str, layer_d: &str, layer_s: u64, diff: &str, unpacked: Option<u64>| {
+            let cfg = serde_json::json!({
+                "os": "linux",
+                "architecture": "arm64",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [diff]},
+            });
+            let (cfg_d, _) = put_blob(&serde_json::to_vec(&cfg).unwrap());
+            let mut l = kiri_image::Layer::new(
+                layer_d.to_owned(),
+                layer_s,
+                "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            );
+            if let Some(ub) = unpacked {
+                l.diff_id = Some(diff.to_owned());
+                l.unpacked_bytes = Some(ub);
+            }
+            let mut img = kiri_image::archive::from_config(name.into(), &cfg_d, &cfg, vec![l]);
+            img.digest = cfg_d;
+            img
+        };
+
+        // Two tags sharing the same evicted layer/config, plus one asleep-pulled image still on disk.
+        let evicted_a = mk_img("gone:1", &d_gone, s_gone, &diff1, Some(tar1.len() as u64));
+        let mut evicted_b = evicted_a.clone();
+        evicted_b.name = "gone:2".into();
+        let asleep = mk_img("asleep:1", &d_asleep, s_asleep, &diff2, None);
+
+        engine.store.put_image(evicted_a.clone()).unwrap();
+        engine.store.put_image(evicted_b.clone()).unwrap();
+        engine.store.put_image(asleep.clone()).unwrap();
+        assert!(engine.store.evict_unpacked_blob(&d_gone) >= s_gone);
+
+        // Initial boot with healthy inventory keeps all three images.
+        let store_id_1 = "0123456789abcdef0123456789abcdef";
+        let inv_ok = vec![(
+            d_gone.trim_start_matches("sha256:").to_owned(),
+            diff1.clone(),
+            tar1.len() as u64,
+        )];
+        let rep1 = engine.reconcile_boot_inventory(store_id_1, &inv_ok).unwrap();
+        assert!(rep1.removed.is_empty());
+        assert_eq!(engine.store.images().unwrap().len(), 3);
+
+        // Wiped/replaced guest store ID with empty inventory drops both unrecoverable
+        // evicted tags (`untag` before single `delete`) while retaining `asleep:1`.
+        let store_id_2 = "fedcba9876543210fedcba9876543210";
+        let rep2 = engine.reconcile_boot_inventory(store_id_2, &[]).unwrap();
+        assert!(rep2.store_id_changed);
+        assert_eq!(rep2.removed.len(), 2);
+        let remaining: Vec<String> = engine.store.images().unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(remaining, vec!["asleep:1".to_owned()]);
+
+        let events: Vec<_> = rx.try_iter().collect();
+        let actions: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e["Action"].as_str())
+            .collect();
+        assert_eq!(actions, vec!["untag", "untag", "delete"]);
+        assert_eq!(events[2]["Actor"]["ID"].as_str(), Some(evicted_a.config_digest.as_str()));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retained_layers_keeps_pinned_evicted_layer_after_image_removal() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-pin-evicted-{}", super::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        engine.store.use_native_checks();
+
+        let tar = vec![0x33u8; 1024];
+        let diff = kiri_image::store::sha256_digest(&tar);
+        let mut lw = engine.store.ingest().unwrap();
+        lw.write_all(&tar).unwrap();
+        let (layer_digest, layer_size) = lw.finish().unwrap();
+
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "arm64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&diff]},
+        });
+        let mut cw = engine.store.ingest().unwrap();
+        cw.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = cw.finish().unwrap();
+
+        let mut layer = kiri_image::Layer::new(
+            layer_digest.clone(),
+            layer_size,
+            "application/vnd.oci.image.layer.v1.tar".into(),
+        );
+        layer.diff_id = Some(diff);
+        layer.unpacked_bytes = Some(layer_size);
+        let mut img = kiri_image::archive::from_config("evicted-pin:1".into(), &cfg_digest, &cfg, vec![layer]);
+        img.digest = cfg_digest;
+        engine.store.put_image(img).unwrap();
+        assert!(engine.store.evict_unpacked_blob(&layer_digest) >= layer_size);
+        assert!(!engine.store.blob_path(&layer_digest).unwrap().exists());
+
+        // Pin atomically via `image_pinned_with_layers`, then remove the image via
+        // `store.remove_image`: `retained_layers()` must still keep the evicted
+        // layer until the LayerPin drops.
+        let (_img, _blob_pins, layer_pin) = engine
+            .image_pinned_with_layers("evicted-pin:1")
+            .unwrap()
+            .expect("evicted image resolves");
+        engine.store.remove_image("evicted-pin:1").unwrap();
+        assert!(
+            engine.retained_layers().unwrap().contains(&layer_digest),
+            "pinned guest-only evicted layer must stay retained after concurrent rmi"
+        );
+        drop(layer_pin);
+        assert!(
+            !engine.retained_layers().unwrap().contains(&layer_digest),
+            "unpinned evicted layer is eligible for prune once pin drops"
+        );
+
+        // With VM asleep, `sync_build_layers` returns `Ok(false)` (did not run).
+        assert_eq!(engine.sync_build_layers(&[format!("+{layer_digest}")]).unwrap(), false);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_layers_are_not_marked_or_evicted_and_boot_inventory_seeds_durability() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-staging-durable-{}", super::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        engine.store.use_native_checks();
+
+        let make_img = |name: &str, byte: u8| {
+            let tar = vec![byte; 1024];
+            let diff = kiri_image::store::sha256_digest(&tar);
+            let mut lw = engine.store.ingest().unwrap();
+            lw.write_all(&tar).unwrap();
+            let (layer_digest, layer_size) = lw.finish().unwrap();
+
+            let cfg = serde_json::json!({
+                "os": "linux",
+                "architecture": "arm64",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&diff]},
+            });
+            let mut cw = engine.store.ingest().unwrap();
+            cw.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let (cfg_digest, _) = cw.finish().unwrap();
+
+            let layer = kiri_image::Layer::new(
+                layer_digest.clone(),
+                layer_size,
+                "application/vnd.oci.image.layer.v1.tar".into(),
+            );
+            let img = kiri_image::archive::from_config(name.into(), &cfg_digest, &cfg, vec![layer]);
+            engine.store.put_image(img).unwrap();
+            (layer_digest, layer_size, diff, tar.len() as u64)
+        };
+
+        let (stage_digest, stage_size, stage_diff, stage_tar_len) = make_img("staging-only:1", 0x41);
+        assert!(!engine.is_layer_durable(&stage_digest, &stage_diff));
+
+        // 1. Build-step mode (`require_durable = false`) with `has_layer == true`
+        // (simulating an uncommitted `NO_SYNC` `.staging` layer): reuses the
+        // guest copy without `send_layer`, NEVER marks `diff_id`, and NEVER
+        // evicts the host blob.
+        let mut sent = 0usize;
+        let updates = engine
+            .ensure_layers_with(
+                |d, w| Ok(d == stage_digest && w == stage_diff),
+                |_, _, _| {
+                    sent += 1;
+                    Ok((stage_diff.clone(), stage_tar_len))
+                },
+                std::iter::once((stage_digest.as_str(), stage_diff.as_str(), Some(stage_size))),
+                false,
+            )
+            .unwrap();
+        assert_eq!(sent, 0);
+        assert!(updates.is_empty());
+        assert_eq!(engine.store.find("staging-only:1").unwrap().unwrap().layers[0].diff_id, None);
+        assert!(engine.store.has_blob(&stage_digest, stage_size));
+
+        // 2. Create/restore mode (`require_durable = true`) with the same
+        // uncommitted `.staging` layer MUST NOT skip `send_layer`: it promotes
+        // to `.done`, notes durability, marks `images.json`, and evicts.
+        let promoted = engine
+            .ensure_layers_with(
+                |d, w| Ok(d == stage_digest && w == stage_diff),
+                |d, w, blob| {
+                    assert_eq!(d, stage_digest);
+                    assert_eq!(w, stage_diff);
+                    assert!(blob.is_file());
+                    sent += 1;
+                    Ok((w.to_owned(), stage_tar_len))
+                },
+                std::iter::once((stage_digest.as_str(), stage_diff.as_str(), Some(stage_size))),
+                true,
+            )
+            .unwrap();
+        assert_eq!(sent, 1);
+        assert_eq!(promoted.len(), 1);
+        assert!(engine.has_durable_guest_unpack(&stage_digest, &stage_diff));
+        assert_eq!(
+            engine.store.find("staging-only:1").unwrap().unwrap().layers[0].diff_id.as_deref(),
+            Some(stage_diff.as_str())
+        );
+        assert!(!engine.store.blob_path(&stage_digest).unwrap().exists());
+
+        // 3. Boot inventory seeding (`seed_durable_unpacked_for_test`) populates
+        // retained `.done` entries while ignoring empty diff_ids and unretained
+        // orphans, allowing `require_durable = true` to skip `send_layer` and
+        // evict cleanly; `prune_layers_with` later drops unretained entries.
+        let (boot_digest, boot_size, boot_diff, _) = make_img("boot-done:1", 0x42);
+        let orphan_digest = format!("sha256:{}", "e".repeat(64));
+        let legacy_digest = format!("sha256:{}", "d".repeat(64));
+        let retained = engine.retained_layers().unwrap();
+        engine.seed_durable_unpacked_for_test(
+            &[
+                (boot_digest.trim_start_matches("sha256:").to_owned(), boot_diff.clone(), boot_size),
+                (orphan_digest.trim_start_matches("sha256:").to_owned(), boot_diff.clone(), 123),
+                (legacy_digest.trim_start_matches("sha256:").to_owned(), String::new(), 123),
+            ],
+            Some(&retained),
+        );
+        assert!(engine.has_durable_guest_unpack(&boot_digest, &boot_diff));
+        assert!(!engine.has_durable_guest_unpack(&orphan_digest, &boot_diff));
+        assert!(!engine.has_durable_guest_unpack(&legacy_digest, ""));
+
+        let boot_updates = engine
+            .ensure_layers_with(
+                |d, w| Ok(d == boot_digest && w == boot_diff),
+                |_, _, _| panic!("boot-seeded .done layer must not call send_layer"),
+                std::iter::once((boot_digest.as_str(), boot_diff.as_str(), Some(boot_size))),
+                true,
+            )
+            .unwrap();
+        assert_eq!(boot_updates.len(), 1);
+        assert_eq!(
+            engine.store.find("boot-done:1").unwrap().unwrap().layers[0].diff_id.as_deref(),
+            Some(boot_diff.as_str())
+        );
+        assert!(!engine.store.blob_path(&boot_digest).unwrap().exists());
+
+        engine.store.remove_image("boot-done:1").unwrap();
+        engine.prune_layers_with(|_| Ok(())).unwrap();
+        assert!(!engine.has_durable_guest_unpack(&boot_digest, &boot_diff));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -14514,11 +15314,7 @@ mod disk_dirty_tests {
             config_digest: format!("sha256:{}", format!("{cfg:0>64}")),
             layers: layers
                 .iter()
-                .map(|d| kiri_image::Layer {
-                    digest: (*d).into(),
-                    size: 1,
-                    media_type: "application/vnd.oci.image.layer.v1.tar".into(),
-                })
+                .map(|d| kiri_image::Layer::new((*d).into(), 1, "application/vnd.oci.image.layer.v1.tar".into()))
                 .collect(),
             size: 0,
             platform: "linux/arm64".into(),

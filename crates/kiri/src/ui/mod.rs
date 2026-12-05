@@ -2798,12 +2798,13 @@ fn handle_with(
             let name = msg.name;
             std::thread::spawn(move || {
                 let mut last = (String::new(), 255u8);
-                let r = crate::scan::scan(&name, &mut |phase, pct| {
+                let mut on_progress = |phase: &str, pct: u8| {
                     if (phase, pct) != (last.0.as_str(), last.1) {
                         last = (phase.to_owned(), pct);
                         emit(serde_json::json!({"type": "scanprogress", "name": name, "phase": phase, "pct": pct}).to_string());
                     }
-                });
+                };
+                let r = crate::scan_cli::run_scan(&name, &mut on_progress);
                 emit(match r {
                     Ok(res) => serde_json::json!({"type": "scanresult", "name": name, "result": res}),
                     Err(e) => serde_json::json!({"type": "scanresult", "name": name, "error": e.to_string()}),

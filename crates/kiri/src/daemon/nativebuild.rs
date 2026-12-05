@@ -2156,11 +2156,11 @@ mod tests {
             "forge-live:1".into(),
             &cfg_digest,
             &cfg,
-            vec![kiri_image::Layer {
-                digest: layer_digest,
-                size: layer_size,
-                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
-            }],
+            vec![kiri_image::Layer::new(
+                layer_digest,
+                layer_size,
+                "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            )],
         );
         engine.store.put_image(image).unwrap();
 

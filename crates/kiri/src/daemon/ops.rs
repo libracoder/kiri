@@ -517,7 +517,14 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     let cached_volumes = (!wake && du.is_none()).then(|| engine.volume_sizes_snapshot(VOLUME_SIZES_TTL));
     // With the uncompressed copy the native builder keeps of a pulled
     // layer, as Docker counts an image's unpacked snapshots in its size.
-    let layer_size = |l: &kiri_image::Layer| du.as_ref().and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied()).unwrap_or(l.size) + engine.store.layer_tar_size(&l.digest);
+    // When VM is asleep (or guest omitted a layer), fall back to recorded
+    // `unpacked_bytes` when available, otherwise download size.
+    let layer_size = |l: &kiri_image::Layer| {
+        du.as_ref()
+            .and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied())
+            .unwrap_or_else(|| l.unpacked_bytes.unwrap_or(l.size))
+            + engine.store.layer_tar_size(&l.digest)
+    };
     // How many images use each layer, for each image's shared size.
     let mut users: HashMap<&str, usize> = HashMap::new();
     for i in &images {
@@ -1226,7 +1233,7 @@ mod disk_usage_tests {
         let config = serde_json::json!({"os": "linux", "architecture": kiri_image::Platform::host_linux().architecture, "config": {}, "rootfs": {"type": "layers", "diff_ids": [diff_id]}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let (layer, size) = put(&gz);
-        let mut image = kiri_image::archive::from_config("pulled:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let mut image = kiri_image::archive::from_config("pulled:1".into(), &cfg, &config, vec![kiri_image::Layer::new(layer.clone(), size, "application/vnd.oci.image.layer.v1.tar+gzip".into())]);
         image.digest = cfg.clone();
         engine.store.put_image(image).unwrap();
         let df = |e: &super::Engine| super::system_df(e).unwrap();
@@ -1453,11 +1460,11 @@ mod disk_usage_tests {
             "used:1".into(),
             &cfg_digest,
             &cfg,
-            vec![kiri_image::Layer {
-                digest: in_use_layer.clone(),
-                size: in_use_size,
-                media_type: "application/vnd.oci.image.layer.v1.tar".into(),
-            }],
+            vec![kiri_image::Layer::new(
+                in_use_layer.clone(),
+                in_use_size,
+                "application/vnd.oci.image.layer.v1.tar".into(),
+            )],
         );
         let spec: super::super::engine::Spec = serde_json::from_value(serde_json::json!({
             "image": "used:1", "image_id": img.config_digest, "entrypoint": [], "cmd": ["true"],
@@ -1511,6 +1518,71 @@ mod disk_usage_tests {
         let live_miss = super::system_df_with(&engine, true).unwrap();
         let find_live = |n: &str| live_miss["Volumes"].as_array().unwrap().iter().find(|v| v["Name"] == n).unwrap()["UsageData"]["Size"].as_i64().unwrap();
         assert_eq!(find_live("pg_data"), -1);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn system_df_asleep_prefers_unpacked_bytes_over_compressed_size() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-df-unpacked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let put = |bytes: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [kiri_image::store::sha256_digest(b"tar")]},
+        });
+        let (cfg_d, _) = put(&serde_json::to_vec(&cfg).unwrap());
+        let (l1_d, l1_sz) = put(b"gzipped-small");
+        let (l2_d, l2_sz) = put(b"asleep-no-unpacked-bytes");
+        let mut l1 = kiri_image::Layer::new(l1_d, l1_sz, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+        l1.diff_id = Some(kiri_image::store::sha256_digest(b"tar"));
+        l1.unpacked_bytes = Some(4096);
+        let l2 = kiri_image::Layer::new(l2_d, l2_sz, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(
+                "unpacked-df:1".into(),
+                &cfg_d,
+                &cfg,
+                vec![l1],
+            ))
+            .unwrap();
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(
+                "asleep-df:1".into(),
+                &cfg_d,
+                &cfg,
+                vec![l2],
+            ))
+            .unwrap();
+
+        let df = super::system_df_with(&engine, false).unwrap();
+        assert!(!engine.is_awake());
+        let size_of = |tag: &str| {
+            df["Images"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["RepoTags"][0] == tag)
+                .unwrap()["Size"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(size_of("unpacked-df:1"), 4096);
+        assert_eq!(size_of("asleep-df:1"), l2_sz);
+        assert_eq!(df["LayersSize"].as_u64().unwrap(), 4096 + l2_sz);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);

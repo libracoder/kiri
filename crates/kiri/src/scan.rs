@@ -174,7 +174,20 @@ fn ensure_grype_in(root: &Path, progress: &mut dyn FnMut(u8)) -> io::Result<()> 
 
 /// The image as an OCI layout Grype can read: hard links to the store's
 /// blobs (a copy if they can't be linked) and a manifest written for it.
-fn layout(store: &kiri_image::Store, i: &kiri_image::Image, to: &Path) -> io::Result<()> {
+/// When a layer blob was evicted from host disk (`diff_id.is_some()`), calls
+/// `pack` to stream an uncompressed tar into the temporary OCI layout,
+/// rewrites the temporary layout's config `diff_ids` if needed, and returns
+/// `(repacked_diff_id -> original_diff_id)` pairs for restoring `layerID`
+/// attribution in `grype.json`.
+fn layout_with_pack(
+    store: &kiri_image::Store,
+    i: &kiri_image::Image,
+    to: &Path,
+    pack: Option<kiri_image::compress::PackLayerFn<'_>>,
+) -> io::Result<std::collections::HashMap<String, String>> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Write as _;
+
     let _held = store.hold_image(i);
     let blobs = to.join("blobs/sha256");
     std::fs::create_dir_all(&blobs)?;
@@ -186,16 +199,118 @@ fn layout(store: &kiri_image::Store, i: &kiri_image::Image, to: &Path) -> io::Re
         }
         Ok(std::fs::metadata(&at)?.len())
     };
-    let config_size = put(&i.config_digest)?;
-    let mut layers = Vec::new();
-    for l in &i.layers {
-        put(&l.digest)?;
-        layers.push(json!({"mediaType": l.media_type, "digest": l.digest, "size": l.size}));
+    struct HashWriter<W> {
+        inner: W,
+        hasher: Sha256,
+        written: u64,
     }
+    impl<W: io::Write> io::Write for HashWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.hasher.update(&buf[..n]);
+            self.written += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    let mut layers = Vec::with_capacity(i.layers.len());
+    let mut replacements: Vec<Option<String>> = Vec::with_capacity(i.layers.len());
+    let mut packed_by_digest: std::collections::HashMap<String, (String, u64)> =
+        std::collections::HashMap::new();
+    for (idx, l) in i.layers.iter().enumerate() {
+        let host_present = store.blob_path(&l.digest).is_ok_and(|p| p.is_file());
+        if host_present {
+            put(&l.digest)?;
+            layers.push(json!({"mediaType": l.media_type, "digest": l.digest, "size": l.size}));
+            replacements.push(None);
+        } else if let Some((repacked_diff_id, tar_size)) = packed_by_digest.get(&l.digest) {
+            layers.push(json!({
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": repacked_diff_id,
+                "size": tar_size,
+            }));
+            replacements.push(Some(repacked_diff_id.clone()));
+        } else if let Some(pack_fn) = pack
+            && l.diff_id.is_some()
+        {
+            let part = blobs.join(format!(".part-{idx}"));
+            let file = std::fs::File::create(&part)?;
+            let mut hw = HashWriter {
+                inner: io::BufWriter::with_capacity(256 * 1024, file),
+                hasher: Sha256::new(),
+                written: 0,
+            };
+            let pack_res = pack_fn(&l.digest, &mut hw).and_then(|_| hw.flush());
+            if let Err(e) = pack_res {
+                drop(hw);
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+            let HashWriter { hasher, written: tar_size, .. } = hw;
+            let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            let final_path = blobs.join(&hex);
+            if !final_path.exists() {
+                std::fs::rename(&part, &final_path)?;
+            } else {
+                let _ = std::fs::remove_file(&part);
+            }
+            let repacked_diff_id = format!("sha256:{hex}");
+            packed_by_digest.insert(l.digest.clone(), (repacked_diff_id.clone(), tar_size));
+            layers.push(json!({
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": repacked_diff_id,
+                "size": tar_size,
+            }));
+            replacements.push(Some(repacked_diff_id));
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("not found: layer blob {}", l.digest),
+            ));
+        }
+    }
+
+    let mut diff_id_map = std::collections::HashMap::new();
+    let (config_digest, config_size) = if replacements.iter().any(Option::is_some) {
+        let orig_cfg = store.read_config(&i.config_digest)?;
+        if let Some(orig_ids) = serde_json::from_slice::<Value>(&orig_cfg)
+            .ok()
+            .and_then(|v| {
+                kiri_image::diffid::parse_config_diff_ids(&v)
+                    .ok()
+                    .map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>())
+            })
+        {
+            for (orig_id, rep) in orig_ids.iter().zip(&replacements) {
+                if let Some(new_id) = rep
+                    && new_id != orig_id
+                {
+                    diff_id_map.insert(new_id.clone(), orig_id.clone());
+                }
+            }
+        }
+        match kiri_image::diffid::rewrite_config_if_changed(&orig_cfg, &replacements)? {
+            Some((new_digest, new_bytes)) => {
+                std::fs::write(blobs.join(kiri_image::store::digest_hex(&new_digest)?), &new_bytes)?;
+                (new_digest, new_bytes.len() as u64)
+            }
+            None => {
+                let sz = put(&i.config_digest)?;
+                (i.config_digest.clone(), sz)
+            }
+        }
+    } else {
+        let sz = put(&i.config_digest)?;
+        (i.config_digest.clone(), sz)
+    };
+
     let manifest = serde_json::to_vec(&json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": i.config_digest, "size": config_size},
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest, "size": config_size},
         "layers": layers,
     }))?;
     let digest = kiri_image::store::sha256_digest(&manifest);
@@ -204,18 +319,92 @@ fn layout(store: &kiri_image::Store, i: &kiri_image::Image, to: &Path) -> io::Re
     std::fs::write(
         to.join("index.json"),
         serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest, "size": manifest.len()}]}))?,
-    )
+    )?;
+    Ok(diff_id_map)
 }
+
+/// Optional callback acquiring extra pin guards while `INDEX_LOCK` is held
+/// during image resolution in `scan_in`.
+pub(crate) type OnImagePinFn<'a> = &'a dyn Fn(&kiri_image::Image) -> Box<dyn std::any::Any>;
 
 /// Scans the image (a name or an ID). `progress(phase, percent)`, with phase
 /// "scanner" (downloading Grype), "database" or "scanning".
 pub fn scan(name: &str, progress: &mut dyn FnMut(&str, u8)) -> io::Result<Value> {
-    scan_in(&root()?, name, progress)
+    scan_with_hooks(None, name, None, None, progress)
 }
 
-fn scan_in(root: &Path, name: &str, progress: &mut dyn FnMut(&str, u8)) -> io::Result<Value> {
+/// As [`scan`], reconstructing evicted layer blobs via `pack` and holding
+/// guest layer pins via `pin_guest` against concurrent `docker rmi`.
+pub(crate) fn scan_with_hooks(
+    store_root: Option<&Path>,
+    name: &str,
+    pack: Option<kiri_image::compress::PackLayerFn<'_>>,
+    pin_guest: Option<OnImagePinFn<'_>>,
+    progress: &mut dyn FnMut(&str, u8),
+) -> io::Result<Value> {
+    let owned_root;
+    let r = match store_root {
+        Some(p) => p,
+        None => {
+            owned_root = root()?;
+            &owned_root
+        }
+    };
+    scan_in(r, name, pack, pin_guest, progress)
+}
+
+fn remap_grype_report_layer_ids(
+    report_path: &Path,
+    diff_id_map: &std::collections::HashMap<String, String>,
+) -> io::Result<()> {
+    if diff_id_map.is_empty() {
+        return Ok(());
+    }
+    let raw = std::fs::read(report_path)?;
+    let mut doc: Value = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    if let Some(matches) = doc.get_mut("matches").and_then(Value::as_array_mut) {
+        for m in matches {
+            if let Some(locs) = m
+                .get_mut("artifact")
+                .and_then(|a| a.get_mut("locations"))
+                .and_then(Value::as_array_mut)
+            {
+                for loc in locs {
+                    if let Some(id) = loc.get("layerID").and_then(Value::as_str).map(str::to_owned)
+                        && let Some(orig) = diff_id_map.get(&id)
+                    {
+                        loc["layerID"] = Value::String(orig.clone());
+                    }
+                }
+            }
+        }
+    }
+    std::fs::write(report_path, serde_json::to_vec(&doc).map_err(io::Error::other)?)
+}
+
+struct ScanTempGuard {
+    tmp: PathBuf,
+    dir: Option<PathBuf>,
+}
+
+impl Drop for ScanTempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.tmp);
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn scan_in(
+    root: &Path,
+    name: &str,
+    pack: Option<kiri_image::compress::PackLayerFn<'_>>,
+    pin_guest: Option<OnImagePinFn<'_>>,
+    progress: &mut dyn FnMut(&str, u8),
+) -> io::Result<Value> {
     let store = kiri_image::Store::open(root)?;
-    let (i, _, _, _blob_pins) = crate::builds::stored_pinned(&store, name)?;
+    let (i, _, _, _blob_pins, _guest_pins) = crate::builds::stored_pinned_with(&store, name, pin_guest)?;
     {
         let mut r = RUNNING.lock().unwrap();
         if !r.get_or_insert_with(HashSet::new).insert(i.config_digest.clone()) {
@@ -239,20 +428,22 @@ fn scan_in(root: &Path, name: &str, progress: &mut dyn FnMut(&str, u8)) -> io::R
         std::fs::create_dir_all(&dir)?;
         let tmp = store.root().join("tmp").join(format!("scan-{}-{}", std::process::id(), kiri_image::store::digest_hex(&i.config_digest)?));
         let _ = std::fs::remove_dir_all(&tmp);
-        layout(&store, &i, &tmp)?;
+        let mut temp_guard = ScanTempGuard {
+            tmp: tmp.clone(),
+            dir: Some(dir.clone()),
+        };
+        let diff_id_map = layout_with_pack(&store, &i, &tmp, pack)?;
         let report = dir.join("grype.json.part");
         let sbom = dir.join("sbom.cdx.json.part");
         let target = format!("oci-dir:{}", tmp.display());
         let mut c = command_in(root, &["-q", &target, "-o", &format!("json={}", report.display()), "-o", &format!("cyclonedx-json={}", sbom.display())]);
         c.env("GRYPE_DB_AUTO_UPDATE", "false");
-        let out = run(c, "The scan failed");
+        run(c, "The scan failed")?;
         let _ = std::fs::remove_dir_all(&tmp);
-        if let Err(e) = out {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
+        remap_grype_report_layer_ids(&report, &diff_id_map)?;
         std::fs::rename(&report, dir.join("grype.json"))?;
         std::fs::rename(&sbom, dir.join("sbom.cdx.json"))?;
+        temp_guard.dir = None;
         // Invalidate any cached summary if a second scan ran in the same second.
         let _ = std::fs::remove_file(dir.join("summary.json"));
         // Only the newest KEEP.
@@ -571,11 +762,11 @@ mod tests {
                 digest: config_digest.clone(),
                 index_digest: None,
                 config_digest: config_digest.clone(),
-                layers: vec![kiri_image::Layer {
-                    digest: layer_digest,
-                    size: layer_bytes.len() as u64,
-                    media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
-                }],
+                layers: vec![kiri_image::Layer::new(
+                    layer_digest,
+                    layer_bytes.len() as u64,
+                    "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+                )],
                 size: layer_bytes.len() as u64,
                 platform: "linux/arm64".to_owned(),
                 created: "2026-11-16T20:00:00Z".to_owned(),
@@ -633,7 +824,7 @@ EOF
         std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut phases = Vec::new();
-        let report = scan_in(&dir, "demo:1", &mut |phase, pct| phases.push((phase.to_owned(), pct))).unwrap();
+        let report = scan_in(&dir, "demo:1", None, None, &mut |phase, pct| phases.push((phase.to_owned(), pct))).unwrap();
         assert!(phases.iter().any(|(p, _)| p == "database"), "{phases:?}");
         assert!(phases.iter().any(|(p, _)| p == "scanning"), "{phases:?}");
 
@@ -658,7 +849,7 @@ EOF
         assert!(hist_table.contains("1 Critical, 1 Negligible"), "{hist_table}");
 
         // Missing image gives a clear error.
-        let missing = scan_in(&dir, "no-such-image:latest", &mut |_, _| {}).unwrap_err().to_string();
+        let missing = scan_in(&dir, "no-such-image:latest", None, None, &mut |_, _| {}).unwrap_err().to_string();
         assert_eq!(missing, "no image no-such-image:latest in Kiri");
         let missing_hist = history_in(&dir, "no-such-image:latest").unwrap_err().to_string();
         assert_eq!(missing_hist, "no image no-such-image:latest in Kiri");
@@ -682,5 +873,105 @@ EOF
         for x in v.iter().take(5) {
             println!("  {} {} {} {} fixed {} layer {} base {}", x["severity"], x["id"], x["package"], x["version"], x["fixed"], x["layer"], x["base"]);
         }
+    }
+
+    #[test]
+    fn layout_and_scan_reconstruct_evicted_layer_and_preserve_layer_attribution() {
+        let dir = std::env::temp_dir().join(format!("kiri-scan-evicted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let orig_diff = format!("sha256:{}", "1".repeat(64));
+        let evicted_layer = format!("sha256:{}", "2".repeat(64));
+        let cfg_bytes = serde_json::to_vec(&json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "created": "2026-11-16T20:00:00Z",
+            "rootfs": {"type": "layers", "diff_ids": [&orig_diff]},
+            "history": [{"created": "2026-11-16T20:00:00Z", "created_by": "ADD app /"}]
+        }))
+        .unwrap();
+        let cfg_digest = kiri_image::store::sha256_digest(&cfg_bytes);
+        std::fs::write(store.blob_path(&cfg_digest).unwrap(), &cfg_bytes).unwrap();
+
+        let mut layer = kiri_image::Layer::new(
+            evicted_layer.clone(),
+            128,
+            "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+        );
+        layer.diff_id = Some(orig_diff.clone());
+        layer.unpacked_bytes = Some(512);
+        let img = kiri_image::archive::from_config("scan-evicted:1".into(), &cfg_digest, &serde_json::from_slice(&cfg_bytes).unwrap(), vec![layer]);
+        store.put_image(img.clone()).unwrap();
+
+        let repacked_tar = b"repacked tar for grype".to_vec();
+        let repacked_diff = kiri_image::store::sha256_digest(&repacked_tar);
+        let pack = |digest: &str, out: &mut dyn std::io::Write| -> io::Result<u64> {
+            assert_eq!(digest, evicted_layer);
+            out.write_all(&repacked_tar)?;
+            Ok(repacked_tar.len() as u64)
+        };
+
+        let tmp = dir.join("oci-layout-out");
+        let diff_map = layout_with_pack(&store, &img, &tmp, Some(&pack)).unwrap();
+        assert_eq!(diff_map.get(&repacked_diff), Some(&orig_diff));
+
+        // Verify temporary OCI layout config references repacked_diff and layer blob exists.
+        let idx: Value = serde_json::from_slice(&std::fs::read(tmp.join("index.json")).unwrap()).unwrap();
+        let man_digest = idx["manifests"][0]["digest"].as_str().unwrap();
+        let man: Value = serde_json::from_slice(
+            &std::fs::read(tmp.join("blobs/sha256").join(man_digest.strip_prefix("sha256:").unwrap())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(man["layers"][0]["mediaType"], "application/vnd.oci.image.layer.v1.tar");
+        assert_eq!(man["layers"][0]["digest"], repacked_diff);
+        let tmp_cfg_digest = man["config"]["digest"].as_str().unwrap();
+        let tmp_cfg: Value = serde_json::from_slice(
+            &std::fs::read(tmp.join("blobs/sha256").join(tmp_cfg_digest.strip_prefix("sha256:").unwrap())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tmp_cfg["rootfs"]["diff_ids"], json!([repacked_diff]));
+
+        // Verify grype.json layerID remapping restores `orig_diff`.
+        let report_path = dir.join("report.json");
+        std::fs::write(
+            &report_path,
+            serde_json::to_vec(&json!({
+                "matches": [{
+                    "vulnerability": {"id": "CVE-2026-1", "severity": "High", "fix": {"state": "not-fixed"}},
+                    "artifact": {"name": "openssl", "version": "1", "type": "apk", "locations": [{"layerID": repacked_diff}]}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        remap_grype_report_layer_ids(&report_path, &diff_map).unwrap();
+        let remapped: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        assert_eq!(remapped["matches"][0]["artifact"]["locations"][0]["layerID"], orig_diff);
+
+        // If layout_with_pack fails inside scan_in (e.g. pack returns error), ScanTempGuard
+        // removes the partial tmp directory and leaves no empty scan timestamp dir behind.
+        std::fs::create_dir_all(dir.join("scanner/db")).unwrap();
+        let bin = dir.join("scanner/grype");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("scanner/db/ready"), b"ok").unwrap();
+        let fail_pack = |_d: &str, _out: &mut dyn std::io::Write| -> io::Result<u64> {
+            Err(io::Error::other("simulated pack failure"))
+        };
+        let err = scan_in(&dir, "scan-evicted:1", Some(&fail_pack), None, &mut |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("simulated pack failure"), "{err}");
+        let leftover_tmp: Vec<_> = std::fs::read_dir(store.root().join("tmp"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("scan-"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "scan temp layout should be cleaned up on error");
+        let scans_dir = scan_dir_in(&dir, &cfg_digest).unwrap();
+        assert_eq!(scan_times(&scans_dir).len(), 0, "failed scan must leave no empty scan timestamp dir");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

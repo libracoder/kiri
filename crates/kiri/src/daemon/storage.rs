@@ -1639,11 +1639,11 @@ mod reclaim_regression_1139 {
             "kept:1".into(),
             &cfg_digest,
             &cfg,
-            vec![kiri_image::Layer {
-                digest: kept_layer.clone(),
-                size: kept_size,
-                media_type: "application/vnd.oci.image.layer.v1.tar".into(),
-            }],
+            vec![kiri_image::Layer::new(
+                kept_layer.clone(),
+                kept_size,
+                "application/vnd.oci.image.layer.v1.tar".into(),
+            )],
         );
         engine.store.put_image(img).unwrap();
 

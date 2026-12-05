@@ -2622,7 +2622,7 @@ mod tests {
             IMAGE.into(),
             &spoof_cfg_digest,
             &spoof_cfg,
-            vec![kiri_image::Layer { digest: real_layer_digest.clone(), size: real_layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }],
+            vec![kiri_image::Layer::new(real_layer_digest.clone(), real_layer_size, "application/vnd.oci.image.layer.v1.tar+gzip".into())],
         );
         assert!(!is_pinned(&store, &spoof_img), "unpinned config_digest must be rejected");
 
@@ -2644,7 +2644,7 @@ mod tests {
             IMAGE.into(),
             PINNED_CONFIGS[0],
             &pinned_cfg,
-            vec![kiri_image::Layer { digest: evil_layer_digest, size: evil_layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }],
+            vec![kiri_image::Layer::new(evil_layer_digest, evil_layer_size, "application/vnd.oci.image.layer.v1.tar+gzip".into())],
         );
         assert!(!is_pinned(&store, &mismatched_layers), "mismatched layer diff_id under pinned config must be rejected");
 
@@ -2654,7 +2654,7 @@ mod tests {
             "mirror.gcr.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea".into(),
             PINNED_CONFIGS[0],
             &pinned_cfg,
-            vec![kiri_image::Layer { digest: real_layer_digest, size: real_layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }],
+            vec![kiri_image::Layer::new(real_layer_digest, real_layer_size, "application/vnd.oci.image.layer.v1.tar+gzip".into())],
         );
         from_mirror.index_digest = Some("sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea".into());
         assert!(is_pinned(&store, &from_mirror));

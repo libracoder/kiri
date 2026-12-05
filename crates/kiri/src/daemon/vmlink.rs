@@ -22,7 +22,7 @@ use kiri_vmm::Vm;
 #[derive(Debug)]
 pub enum Reply {
     LayerStatus(bool, String),
-    LayerStored(String),
+    LayerStored(String, u64),
     LayerInventory(Vec<String>),
     /// The process's PID, as the agent's kernel numbers it, and whether
     /// its root is still being made (see `VmLink::run`).
@@ -404,7 +404,7 @@ impl Channel {
                         continue;
                     }
                     Ok(Msg::LayerStatus { present, diff_id }) => Reply::LayerStatus(present, diff_id.to_owned()),
-                    Ok(Msg::LayerStored(s)) => Reply::LayerStored(s.diff_id.to_owned()),
+                    Ok(Msg::LayerStored(s)) => Reply::LayerStored(s.diff_id.to_owned(), s.unpacked_bytes),
                     Ok(Msg::LayerInventory(lines)) => Reply::LayerInventory(lines.iter().map(str::to_owned).collect()),
                     Ok(Msg::Started { pid, starting, .. }) => Reply::Started(pid, starting),
                     Ok(Msg::Stats(s)) => Reply::Stats(s),
@@ -546,6 +546,77 @@ impl Channel {
             other => Err(io::Error::other(format!("expected LayerInventory, got {other:?}"))),
         }
     }
+
+    fn has_layer(&self, cache: &Mutex<HashMap<String, String>>, digest: &str, expected_diff_id: &str) -> io::Result<bool> {
+        {
+            let cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(recorded) = cached.get(digest)
+                && !recorded.is_empty()
+                && (expected_diff_id.is_empty() || recorded == expected_diff_id)
+            {
+                return Ok(true);
+            }
+        }
+        match self.call(|o| Msg::LayerQuery(digest).encode(o), None)? {
+            Reply::LayerStatus(present, diff_id) => {
+                let matches = present && !diff_id.is_empty() && (expected_diff_id.is_empty() || diff_id == expected_diff_id);
+                let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if matches {
+                    cached.insert(digest.to_owned(), diff_id);
+                } else {
+                    cached.remove(digest);
+                }
+                Ok(matches)
+            }
+            other => Err(io::Error::other(format!("expected LayerStatus, got {other:?}"))),
+        }
+    }
+
+    fn send_layer(
+        &self,
+        cache: &Mutex<HashMap<String, String>>,
+        digest: &str,
+        expected_diff_id: &str,
+        blob: &Path,
+    ) -> io::Result<(String, u64)> {
+        // Opened first, its size from the open file, so a missing blob
+        // fails here rather than half-way through the request.
+        let file = File::open(blob)?;
+        let size = file.metadata()?.len();
+        let (got_diff_id, unpacked_bytes) =
+            match self.call_long(|o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o), Some((file, size)))? {
+                Reply::LayerStored(diff_id, unpacked_bytes) => (diff_id, unpacked_bytes),
+                other => return Err(io::Error::other(format!("expected LayerStored, got {other:?}"))),
+            };
+        if !expected_diff_id.is_empty() && got_diff_id != expected_diff_id {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(digest);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("layer {digest} unpacked to {got_diff_id} in guest, expected {expected_diff_id}"),
+            ));
+        }
+        if !got_diff_id.is_empty() {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(digest.to_owned(), got_diff_id.clone());
+        }
+        Ok((got_diff_id, unpacked_bytes))
+    }
+}
+
+fn seed_layer_cache(cache: &Mutex<HashMap<String, String>>, inv: &[(String, String, u64)]) {
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    for (hex, diff_id, _) in inv {
+        if !diff_id.is_empty() {
+            let digest = if hex.starts_with("sha256:") {
+                hex.clone()
+            } else {
+                format!("sha256:{hex}")
+            };
+            cached.insert(digest, diff_id.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -634,17 +705,26 @@ impl VmLink {
         })
     }
 
-    #[allow(dead_code)] // Wired in Storage Phase 3B.1-B.
     pub(crate) fn store_id(&self) -> &str {
         &self.store_id
     }
 
-    #[allow(dead_code)] // Wired in Storage Phase 3B.1-B.
     pub(crate) fn layer_inventory(&self) -> io::Result<Vec<(String, String, u64)>> {
         self.rpc.layer_inventory()
     }
 
-    #[allow(dead_code)] // Wired in Storage Phase 3B.1-B.
+    /// Pre-warms `VmLink`'s in-memory layer cache from boot `LayerInventory` entries
+    /// `(hex, diff_id, unpacked_bytes)` and returns entries with `sha256:<hex>` digests.
+    pub(crate) fn seed_inventory(&self, inv: &[(String, String, u64)]) {
+        seed_layer_cache(&self.layers, inv);
+    }
+
+    pub(crate) fn note_unpacked_layer(&self, digest: &str, diff_id: &str) {
+        if !diff_id.is_empty() {
+            self.layers.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.to_owned(), diff_id.to_owned());
+        }
+    }
+
     pub(crate) fn pack_layer(&self, digest: &str, out: &mut dyn Write) -> io::Result<u64> {
         let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
         if !is_64_hex(hex) {
@@ -690,50 +770,11 @@ impl VmLink {
     /// Returns `Ok(false)` if missing, legacy (empty marker), or `diff_id` mismatches
     /// so the caller re-unpacks the layer.
     pub fn has_layer(&self, digest: &str, expected_diff_id: &str) -> io::Result<bool> {
-        {
-            let cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(recorded) = cached.get(digest)
-                && !recorded.is_empty()
-                && (expected_diff_id.is_empty() || recorded == expected_diff_id)
-            {
-                return Ok(true);
-            }
-        }
-        match self.call(|o| Msg::LayerQuery(digest).encode(o), None)? {
-            Reply::LayerStatus(present, diff_id) => {
-                let matches = present && !diff_id.is_empty() && (expected_diff_id.is_empty() || diff_id == expected_diff_id);
-                let mut cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
-                if matches {
-                    cached.insert(digest.to_owned(), diff_id);
-                } else {
-                    cached.remove(digest);
-                }
-                Ok(matches)
-            }
-            other => Err(io::Error::other(format!("expected LayerStatus, got {other:?}"))),
-        }
+        self.rpc.has_layer(&self.layers, digest, expected_diff_id)
     }
 
-    pub fn send_layer(&self, digest: &str, expected_diff_id: &str, blob: &Path) -> io::Result<()> {
-        // Opened first, its size from the open file, so a missing blob
-        // fails here rather than half-way through the request.
-        let file = File::open(blob)?;
-        let size = file.metadata()?.len();
-        let got_diff_id = match self.call_long(|o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o), Some((file, size)))? {
-            Reply::LayerStored(diff_id) => diff_id,
-            other => return Err(io::Error::other(format!("expected LayerStored, got {other:?}"))),
-        };
-        if !expected_diff_id.is_empty() && got_diff_id != expected_diff_id {
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).remove(digest);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("layer {digest} unpacked to {got_diff_id} in guest, expected {expected_diff_id}"),
-            ));
-        }
-        if !got_diff_id.is_empty() {
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.to_owned(), got_diff_id);
-        }
-        Ok(())
+    pub fn send_layer(&self, digest: &str, expected_diff_id: &str, blob: &Path) -> io::Result<(String, u64)> {
+        self.rpc.send_layer(&self.layers, digest, expected_diff_id, blob)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1841,5 +1882,70 @@ mod tests {
         let err = pack_layer_from_stream(&mut host_file, &digest, &mut Vec::new()).unwrap_err();
         peer.join().unwrap();
         assert!(err.to_string().contains("disk read i/o error"), "{err}");
+    }
+
+    #[test]
+    fn seed_inventory_and_send_layer_warm_cache_and_report_unpacked_bytes() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("kiri-vmlink-seed-{}", super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob_path = dir.join("blob.tar");
+        std::fs::write(&blob_path, b"layer-tar-bytes").unwrap();
+
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = Channel::new(
+            std::os::fd::OwnedFd::from(socket).into(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .unwrap();
+
+        let h1 = "1".repeat(64);
+        let d1 = format!("sha256:{h1}");
+        let diff1 = format!("sha256:{}", "2".repeat(64));
+        let d2 = format!("sha256:{}", "3".repeat(64));
+        let diff2 = format!("sha256:{}", "4".repeat(64));
+        let diff2_peer = diff2.clone();
+        let d2_peer = d2.clone();
+
+        let cache = Mutex::new(HashMap::new());
+        seed_layer_cache(&cache, &[(h1, diff1.clone(), 4096)]);
+        // Warm cache hit does not even touch the wire!
+        assert!(channel.has_layer(&cache, &d1, &diff1).unwrap());
+
+        let guest = std::thread::spawn(move || {
+            let mut req = Vec::new();
+            read_frame(&mut peer_file, &mut req).unwrap();
+            let Msg::LayerBegin(lb) = kiri_proto::decode(&req).unwrap() else { panic!() };
+            assert_eq!(lb.digest, d2_peer);
+            assert_eq!(lb.size, 15);
+            let mut body = vec![0u8; 15];
+            io::Read::read_exact(&mut peer_file, &mut body).unwrap();
+            assert_eq!(&body, b"layer-tar-bytes");
+            let mut out = Vec::new();
+            Msg::LayerStored(kiri_proto::LayerStored {
+                unpacked_bytes: 65536,
+                elapsed_ns: 123,
+                diff_id: &diff2_peer,
+            })
+            .encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+
+        let (got_diff, got_bytes) = channel.send_layer(&cache, &d2, &diff2, &blob_path).unwrap();
+        assert_eq!(got_diff, diff2);
+        assert_eq!(got_bytes, 65536);
+        // `send_layer` populated the cache so subsequent `has_layer` short-circuits cleanly.
+        assert!(channel.has_layer(&cache, &d2, &diff2).unwrap());
+
+        let _keep = guest.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -286,7 +286,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         // inside WSL: its layers and its Grype scans (crate::scan), as the
         // Mac's window reads them itself.
         ("GET", "/kiri/images/layers") => return reply(w, crate::builds::image_layers(req.query("name").unwrap_or_default()).map_err(Error::Io), 200),
-        ("POST", "/kiri/images/scan") => return image_scan(req, w),
+        ("POST", "/kiri/images/scan") => return image_scan(req, engine, w),
         ("GET", "/kiri/images/scans") => return reply(w, crate::scan::history(req.query("name").unwrap_or_default()).map_err(Error::Io), 200),
         ("GET", "/kiri/images/scan") => {
             let at = req.query("at").and_then(|a| a.parse().ok());
@@ -948,7 +948,17 @@ fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error
     // With another tag on the same image, removing this one only untags it.
     // Another image sharing `config_digest` with different layer blobs is NOT
     // another tag on these blobs, so removing this one still checks containers.
-    let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name && o.layers == i.layers);
+    let same_layers = |a: &[kiri_image::Layer], b: &[kiri_image::Layer]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.digest == y.digest && x.size == y.size && x.media_type == y.media_type)
+    };
+    let other_tags = engine
+        .store
+        .images()?
+        .iter()
+        .any(|o| o.config_digest == i.config_digest && o.name != i.name && same_layers(&o.layers, &i.layers));
     let mine = |c: &super::engine::Container| c.layers.is_empty() || c.layers.iter().eq(i.layers.iter().rev().map(|l| &l.digest));
     let in_use = if other_tags { Vec::new() } else { engine.each(|c| (c.spec.image_id == i.config_digest && mine(c)).then(|| c.short_id().to_owned())) };
     if let Some(c) = in_use.first() {
@@ -1153,7 +1163,7 @@ fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<St
             return Err(Error::Io(e));
         }
     };
-    let layers = vec![kiri_image::Layer { digest: digest.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
+    let layers = vec![kiri_image::Layer::new(digest.clone(), size, "application/vnd.oci.image.layer.v1.tar".into())];
     let name = name.unwrap_or_else(|| config_digest.clone());
     if let Err(e) = engine.store.put_image(kiri_image::archive::from_config(name.clone(), &config_digest, &cfg, layers)) {
         drop((config_pin, layer_pin));
@@ -1198,19 +1208,21 @@ fn tar_header(block: &[u8]) -> bool {
 fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
     let mut images = Vec::new();
     let mut _lookup_pins = Vec::new();
+    let mut _layer_pins = Vec::new();
     for n in names {
-        match engine.image_pinned(n) {
-            Ok(Some((i, pins))) => {
+        match engine.image_pinned_with_layers(n) {
+            Ok(Some((i, pins, layer_pin))) => {
                 images.push(i);
                 _lookup_pins.extend(pins);
+                _layer_pins.push(layer_pin);
             }
             Ok(None) => return reply(w, Err(Error::NotFound(format!("No such image: {n}"))), 200),
             Err(e) => return reply(w, Err(Error::Io(e)), 200),
         }
     }
-    // Held from here to the end of the stream; a blob already gone is an
-    // error reply, not an archive cut short.
-    let _held = match kiri_image::archive::hold(&engine.store, &images) {
+    // Held from here to the end of the stream; a blob already gone (and not
+    // unpacked in the guest) is an error reply, not an archive cut short.
+    let _held = match kiri_image::archive::hold_with_pack(&engine.store, &images, true) {
         Ok(p) => p,
         Err(e) => return reply(w, Err(Error::Io(e)), 200),
     };
@@ -1226,23 +1238,35 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
         }
     }
     let out = io::BufWriter::with_capacity(256 * 1024, Chunked(w));
-    kiri_image::archive::save(&engine.store, &images, out)?;
+    let pack = |d: &str, buf: &mut dyn io::Write| engine.pack_layer(d, buf);
+    kiri_image::archive::save_with_pack(&engine.store, &images, out, Some(&pack))?;
     http::end(w)?;
     Ok(Next::KeepAlive)
 }
 
 /// Scans an image with Grype, streamed as JSON lines: `{phase, pct}` as it
 /// goes (crate::scan::scan's progress), then `{result}` or `{error}`.
-fn image_scan(req: &Request, w: &mut UnixStream) -> io::Result<Next> {
+fn image_scan(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
     let line = |w: &mut UnixStream, v: Value| {
         let mut s = v.to_string();
         s.push('\n');
         http::chunk(w, s.as_bytes())
     };
     http::begin_stream(w, 200, "application/json")?;
-    let r = crate::scan::scan(req.query("name").unwrap_or_default(), &mut |phase, pct| {
-        let _ = line(w, json!({"phase": phase, "pct": pct}));
-    });
+    let pack = |d: &str, out: &mut dyn io::Write| engine.pack_layer(d, out);
+    let pin_guest = |img: &kiri_image::Image| -> Box<dyn std::any::Any> {
+        let digests: Vec<String> = img.layers.iter().map(|l| l.digest.clone()).collect();
+        Box::new(engine.pin_layers_owned(&digests))
+    };
+    let r = crate::scan::scan_with_hooks(
+        Some(engine.store.root()),
+        req.query("name").unwrap_or_default(),
+        Some(&pack),
+        Some(&pin_guest),
+        &mut |phase, pct| {
+            let _ = line(w, json!({"phase": phase, "pct": pct}));
+        },
+    );
     line(w, match r {
         Ok(res) => json!({"result": res}),
         Err(e) => json!({"error": e.to_string()}),
@@ -1637,8 +1661,8 @@ fn auth(req: &Request) -> Result<Value, Error> {
 fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::Result<Next> {
     let tag = req.query("tag").unwrap_or_default();
     let full = if tag.is_empty() { name.to_owned() } else { format!("{name}:{tag}") };
-    let (image, _blob_pins, target) = match (engine.image_pinned(&full), Reference::parse(&full)) {
-        (Ok(Some((i, pins))), Ok(r)) => (i, pins, r),
+    let (image, _blob_pins, _layer_pin, target) = match (engine.image_pinned_with_layers(&full), Reference::parse(&full)) {
+        (Ok(Some((i, pins, layer_pin))), Ok(r)) => (i, pins, layer_pin, r),
         (Ok(None), _) => return reply(w, Err(Error::NotFound(format!("An image does not exist locally with the tag: {full}"))), 200),
         (Err(e), _) => return reply(w, Err(Error::Io(e)), 200),
         (_, Err(e)) => return reply(w, Err(Error::BadRequest(e.to_string())), 200),
@@ -1652,11 +1676,18 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
     };
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     line(json!({"status": format!("The push refers to repository [{}]", if target.registry == "docker.io" { format!("docker.io/{}", target.repository) } else { format!("{}/{}", target.registry, target.repository) })}));
-    let result = client_for(req).push(&engine.store, &image, &target, &|p| match p {
-        kiri_image::PushProgress::Exists { digest } => line(json!({"status": "Layer already exists", "progressDetail": {}, "id": short(&digest)})),
-        kiri_image::PushProgress::Uploading { digest, .. } => line(json!({"status": "Pushing", "progressDetail": {}, "id": short(&digest)})),
-        kiri_image::PushProgress::Pushed { digest } => line(json!({"status": "Pushed", "progressDetail": {}, "id": short(&digest)})),
-    });
+    let pack = |d: &str, buf: &mut dyn io::Write| engine.pack_layer(d, buf);
+    let result = client_for(req).push_with_pack(
+        &engine.store,
+        &image,
+        &target,
+        &|p| match p {
+            kiri_image::PushProgress::Exists { digest } => line(json!({"status": "Layer already exists", "progressDetail": {}, "id": short(&digest)})),
+            kiri_image::PushProgress::Uploading { digest, .. } => line(json!({"status": "Pushing", "progressDetail": {}, "id": short(&digest)})),
+            kiri_image::PushProgress::Pushed { digest } => line(json!({"status": "Pushed", "progressDetail": {}, "id": short(&digest)})),
+        },
+        Some(&pack),
+    );
     match result {
         Ok((digest, size)) => {
             if let Err(e) = engine.store.set_pushed(&image.name, &image.config_digest, &digest) {
@@ -1756,7 +1787,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     if _pull_awake.is_some() {
         let _ = engine.vm();
     }
-    let tee = (!loopback).then(|| engine.layer_tee()).flatten();
+    let tee = engine.pull_tee(!loopback);
     let tee = tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
     let mut result = client.pull_tee(&engine.store, reference, &wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
@@ -4179,8 +4210,9 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         parse_signal(s)?;
     }
 
-    let (image, _blob_pins) = engine.image_pinned(image_name)?.ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
-    let _layer_pin = engine.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
+    let (image, _blob_pins, _layer_pin) = engine
+        .image_pinned_with_layers(image_name)?
+        .ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
     if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
         return Err(Error::BadRequest(why));
     }
@@ -4314,6 +4346,8 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         restart,
     };
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
+    drop(_blob_pins);
+    engine.evict_image_blobs(&image);
     Ok(json!({"Id": id, "Warnings": warnings}))
 }
 
@@ -8033,12 +8067,12 @@ mod tests {
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         // Built here: the layer is its plain tar, its digest the diff id.
         let (plain, size) = put(&tar_bytes);
-        let built = kiri_image::archive::from_config("built:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: plain, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }]);
+        let built = kiri_image::archive::from_config("built:1".into(), &cfg, &config, vec![kiri_image::Layer::new(plain, size, "application/vnd.oci.image.layer.v1.tar".into())]);
         // Loaded: the same image with its layer gzipped, as BuildKit sends it.
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&tar_bytes).unwrap();
         let (blob, size) = put(&gz.finish().unwrap());
-        let src = kiri_image::archive::from_config("loaded:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: blob.clone(), size, media_type: "application/vnd.docker.image.rootfs.diff.tar.gzip".into() }]);
+        let src = kiri_image::archive::from_config("loaded:1".into(), &cfg, &config, vec![kiri_image::Layer::new(blob.clone(), size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into())]);
         let mut archive = Vec::new();
         kiri_image::archive::save(&engine.store, &[src], &mut archive).unwrap();
         engine.store.put_image(built).unwrap();
@@ -8076,7 +8110,7 @@ mod tests {
         });
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let (layer, size) = put(&layer_gz);
-        let layers = vec![kiri_image::Layer { digest: layer, size, media_type: "application/vnd.docker.image.rootfs.diff.tar.gzip".into() }];
+        let layers = vec![kiri_image::Layer::new(layer, size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into())];
         let image = kiri_image::archive::from_config("demo:gz".into(), &cfg, &config, layers);
         let mut plain = Vec::new();
         kiri_image::archive::save(&engine.store, &[image], &mut plain).unwrap();
@@ -8698,16 +8732,16 @@ mod tests {
         let (cfg_digest, _) = w.finish().unwrap();
 
         let layers = vec![
-            kiri_image::Layer {
-                digest: "sha256:7a48b8f0c8f6814ce77ef58a6d6e23c948fd30a793ce9d03c2a8b136c1317a49".into(),
-                size: 1024,
-                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
-            },
-            kiri_image::Layer {
-                digest: "sha256:aa57db58390911503d469fd9510d6f16ab424c25a8322d669a030e44ef73d421".into(),
-                size: 2048,
-                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
-            },
+            kiri_image::Layer::new(
+                "sha256:7a48b8f0c8f6814ce77ef58a6d6e23c948fd30a793ce9d03c2a8b136c1317a49".into(),
+                1024,
+                "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            ),
+            kiri_image::Layer::new(
+                "sha256:aa57db58390911503d469fd9510d6f16ab424c25a8322d669a030e44ef73d421".into(),
+                2048,
+                "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            ),
         ];
         let image = kiri_image::archive::from_config("demo:diffids".into(), &cfg_digest, &cfg, layers.clone());
         engine.store.put_image(image).unwrap();

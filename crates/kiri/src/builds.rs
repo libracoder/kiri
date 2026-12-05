@@ -747,9 +747,27 @@ pub(crate) fn stored(store: &kiri_image::Store, name: &str) -> io::Result<(kiri_
 /// returned pins are dropped.
 #[cfg(not(windows))]
 pub(crate) fn stored_pinned(store: &kiri_image::Store, name: &str) -> io::Result<(kiri_image::Image, Value, Value, Vec<kiri_image::store::Pin>)> {
+    let (i, manifest, config, pins, _) = stored_pinned_with(store, name, None)?;
+    Ok((i, manifest, config, pins))
+}
+
+/// As [`stored_pinned`], invoking `on_found(&image)` while `INDEX_LOCK` is held
+/// so daemon callers can acquire guest layer pins atomically against `docker rmi`.
+#[cfg(not(windows))]
+pub(crate) fn stored_pinned_with(
+    store: &kiri_image::Store,
+    name: &str,
+    on_found: Option<&dyn Fn(&kiri_image::Image) -> Box<dyn std::any::Any>>,
+) -> io::Result<(
+    kiri_image::Image,
+    Value,
+    Value,
+    Vec<kiri_image::store::Pin>,
+    Option<Box<dyn std::any::Any>>,
+)> {
     let r = kiri_image::Reference::parse(name).ok();
     let id = name.trim_start_matches("sha256:");
-    let (i, pins) = store
+    let (i, pins, extra) = store
         .with_images(|images| {
             let found = images
                 .iter()
@@ -758,12 +776,13 @@ pub(crate) fn stored_pinned(store: &kiri_image::Store, name: &str) -> io::Result
                 .or_else(|| images.iter().find(|i| !id.is_empty() && i.config_digest.trim_start_matches("sha256:").starts_with(id)))
                 .cloned()?;
             let pins = store.hold_image(&found);
-            Some((found, pins))
+            let extra = on_found.map(|f| f(&found));
+            Some((found, pins, extra))
         })?
         .ok_or_else(|| io::Error::other(format!("no image {name} in Kiri")))?;
     let manifest = json!({"config": {"digest": i.config_digest}, "layers": i.layers.iter().map(|l| json!({"size": l.size, "digest": l.digest})).collect::<Vec<_>>()});
     let config: Value = serde_json::from_slice(&store.read_config(&i.config_digest)?).map_err(io::Error::other)?;
-    Ok((i, manifest, config, pins))
+    Ok((i, manifest, config, pins, extra))
 }
 
 /// One platform's image: the config's history lines paired with the
