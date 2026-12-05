@@ -4684,10 +4684,32 @@ fn matches_exposed(c: &Container, filters: &[PortFilter]) -> bool {
 }
 
 fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health", "publish", "expose"])?;
+    let f = filters(
+        req,
+        &[
+            "id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health",
+            "publish", "expose", "before", "since", "is-task",
+        ],
+    )?;
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
         return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
     }
+    if let Some(bad) = f.values("status").and_then(|v| {
+        v.iter().find(|v| !matches!(v.as_str(), "created" | "restarting" | "running" | "removing" | "paused" | "exited" | "dead"))
+    }) {
+        return Err(Error::BadRequest(format!(
+            "invalid filter 'status={bad}': invalid value for state ({bad}): must be one of created, running, paused, restarting, removing, exited, dead"
+        )));
+    }
+    let exited: Option<Vec<i32>> = f
+        .values("exited")
+        .map(|vals| {
+            vals.iter()
+                .map(|v| v.parse::<i32>().map_err(|e| Error::BadRequest(format!("invalid filter 'exited={v}': {e}"))))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let is_task = f.bool("is-task").map_err(Error::BadRequest)?;
     let publish_filters = parse_port_filters(&f, "publish")?;
     let expose_filters = parse_port_filters(&f, "expose")?;
     let limit = match req.query("limit").filter(|v| !v.is_empty()) {
@@ -4699,17 +4721,22 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         }
         None => None,
     };
+    let resolve_ids = |key: &str| -> Result<Vec<String>, Error> {
+        f.values(key).unwrap_or_default().iter().map(|v| engine.resolve(v)).collect()
+    };
+    let (before_ids, since_ids) = (resolve_ids("before")?, resolve_ids("since")?);
     let health = engine.health_statuses();
     // Docker matches the image each `ancestor` value names, by ID (#442).
     let ancestors = f.values("ancestor").map(|v| engine.ancestor_ids(v)).transpose()?;
-    // A status filter or a limit lists stopped containers without --all, as Docker does.
+    // A status filter or a limit lists stopped containers without --all, as Docker does;
+    // `before` and `since` keep Docker's default running-only visibility unless `all` is set.
     let all = req.flag("all")
         || limit.is_some()
         || f.values("status").is_some()
         || f.values("exited").is_some();
     let mut rows = engine.each_with_networks(|c, networks| {
-        if !all && c.status != Status::Running {
-            return None;
+        if (!all && c.status != Status::Running) || is_task == Some(true) {
+            return Some((c.created, c.id.clone(), None));
         }
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
         let first = (!c.spec.left_all_networks)
@@ -4719,7 +4746,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             && f.name(&c.name)
             && f.labels(&labels)
             && f.any("status", |v| v == state_word(c))
-            && f.any("exited", |v| c.status == Status::Exited && v.parse() == Ok(c.exit_code))
+            && exited.as_ref().is_none_or(|codes| c.status == Status::Exited && codes.contains(&c.exit_code))
             && ancestors.as_ref().is_none_or(|ids| ids.contains(&c.spec.image_id))
             && f.any("network", |v| {
                 first.is_some_and(|n| n.name == v || n.id.starts_with(v))
@@ -4730,7 +4757,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             && matches_published(c, &publish_filters)
             && matches_exposed(c, &expose_filters);
         if !keep {
-            return None;
+            return Some((c.created, c.id.clone(), None));
         }
         let mut row = json!({
             "Id": c.id,
@@ -4758,16 +4785,30 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if let Some(distro) = spec_wsl_distro(&c.spec) {
             row["KiriWslDistro"] = json!(distro);
         }
-        Some((c.created, row))
+        Some((c.created, c.id.clone(), Some(row)))
     });
-    rows.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1["Id"].as_str().cmp(&b.1["Id"].as_str()))
-    });
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let anchor_pos = |id: &str| {
+        rows.iter()
+            .position(|(_, cid, _)| cid == id)
+            .ok_or_else(|| Error::NotFound(format!("No such container: {id}")))
+    };
+    let start = before_ids
+        .iter()
+        .try_fold(0usize, |acc, id| Ok::<_, Error>(acc.max(anchor_pos(id)? + 1)))?;
+    let end = since_ids
+        .iter()
+        .try_fold(rows.len(), |acc, id| Ok::<_, Error>(acc.min(anchor_pos(id)?)))?;
+    let mut rows: Vec<Value> = rows
+        .into_iter()
+        .take(end)
+        .skip(start)
+        .filter_map(|(_, _, row)| row)
+        .collect();
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
-    Ok(Value::Array(rows.into_iter().map(|(_, v)| v).collect()))
+    Ok(Value::Array(rows))
 }
 
 fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]) -> Value {
@@ -4991,7 +5032,7 @@ fn network_matches(f: &Filters, dangling: Option<bool>, engine: &Engine, n: &sup
         && f.any("driver", |v| v == n.driver)
         && f.labels(&labels)
         && f.any("scope", |v| v == "local")
-        && f.any("type", |v| (v == "custom") != n.builtin())
+        && f.any("type", |v| (v == "custom" && !n.builtin()) || (v == "builtin" && n.builtin()))
         && dangling.is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
 }
 
@@ -4999,6 +5040,9 @@ const NETWORK_FILTERS: &[&str] = &["name", "id", "driver", "label", "label!", "s
 
 fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
+    if f.values("type").is_some_and(|vals| vals.iter().any(|v| !matches!(v.as_str(), "builtin" | "custom"))) {
+        return Err(Error::BadRequest("invalid value for filter 'type': must be 'builtin' or 'custom'".into()));
+    }
     let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     Ok(Value::Array(list.iter().filter(|n| network_matches(&f, dangling, engine, n)).map(|n| network_json(engine, n, false)).collect()))
@@ -5986,6 +6030,226 @@ mod tests {
             names(&[("limit", "1"), ("filters", r#"{"name":["first"]}"#)]),
             ["/first"]
         );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ps_before_since_and_is_task_filters_follow_docker() {
+        let (root, engine) = engine_in("ps-before-since", false);
+        let image = test_image("local:1");
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let mut created_ids = Vec::new();
+        for name in ["first", "second", "third", "fourth", "tie-a", "tie-b"] {
+            let id = engine.create(Some(name.into()), spec.clone(), &image).unwrap();
+            created_ids.push((name.to_owned(), id));
+        }
+        drop(engine);
+
+        // Order: fourth (ns+3) > third (ns+2) > second (ns+1) > first (ns+0),
+        // and tie-a / tie-b share ns-10 so tie-breaking follows ascending ID.
+        let records = root.join("containers.json");
+        let mut saved: Vec<Value> = serde_json::from_slice(&std::fs::read(&records).unwrap()).unwrap();
+        let mut tie_ids = Vec::new();
+        for record in &mut saved {
+            match record["name"].as_str().unwrap() {
+                "first" => record["created_ns"] = json!(1_000_000_000u64),
+                "second" => record["created_ns"] = json!(1_000_000_001u64),
+                "third" => record["created_ns"] = json!(1_000_000_002u64),
+                "fourth" => record["created_ns"] = json!(1_000_000_003u64),
+                "tie-a" | "tie-b" => {
+                    record["created_ns"] = json!(900_000_000u64);
+                    tie_ids.push(record["id"].as_str().unwrap().to_owned());
+                }
+                other => panic!("unexpected container {other}"),
+            }
+        }
+        std::fs::write(&records, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let id_of = |name: &str| {
+            created_ids
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap()
+                .1
+                .clone()
+        };
+        // first and third are running; second, fourth, tie-a, tie-b stay created (stopped).
+        engine.set_status(&id_of("first"), Status::Running);
+        engine.set_status(&id_of("third"), Status::Running);
+
+        let names = |query: &[(&str, &str)]| {
+            let req = Request::internal("GET", "/containers/json", query, Vec::new());
+            list(&req, &engine)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["Names"][0].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // `before` and `since` do NOT force `all=true`, and resolve stopped anchors.
+        assert_eq!(names(&[("filters", r#"{"before":["fourth"]}"#)]), ["/third", "/first"]);
+        assert_eq!(names(&[("filters", r#"{"since":["second"]}"#)]), ["/third"]);
+        assert_eq!(names(&[("filters", r#"{"before":["third"]}"#)]), ["/first"]);
+        assert_eq!(names(&[("filters", r#"{"since":["third"]}"#)]), Vec::<String>::new());
+
+        // With `all=1`: name, `/name`, short prefix, and full ID all resolve.
+        let third_id = id_of("third");
+        let second_id = id_of("second");
+        // Check exact ordering including tie-a/tie-b sorted by ascending ID.
+        tie_ids.sort();
+        let tie_earlier = engine.resolve(&tie_ids[0]).unwrap();
+        let tie_later = engine.resolve(&tie_ids[1]).unwrap();
+        let tie_earlier_name = format!("/{}", engine.with(&tie_earlier, |c| c.name.clone()).unwrap());
+        let tie_later_name = format!("/{}", engine.with(&tie_later, |c| c.name.clone()).unwrap());
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"before":["{}"]}}"#, &third_id[..8]))]),
+            vec!["/second".to_owned(), "/first".to_owned(), tie_earlier_name.clone(), tie_later_name.clone()]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"since":["first"],"before":["{second_id}"]}}"#))]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", r#"{"since":["/first"],"before":["fourth"]}"#)]),
+            ["/third", "/second"]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", r#"{"before":["fourth","third"]}"#)]),
+            vec!["/second".to_owned(), "/first".to_owned(), tie_earlier_name.clone(), tie_later_name.clone()]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", r#"{"since":["first","second"]}"#)]),
+            ["/fourth", "/third"]
+        );
+        assert!(names(&[("all", "1"), ("filters", r#"{"before":["second"],"since":["second"]}"#)]).is_empty());
+
+        // Tie-breaking within identical `created_ns` walks `(c.created, &c.id)` newest-first.
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"before":["{tie_earlier}"]}}"#))]),
+            vec![tie_later_name]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"since":["{tie_later}"],"before":["first"]}}"#))]),
+            vec![tie_earlier_name]
+        );
+
+        // Unknown `before` / `since` return 404; invalid `status` takes 400 precedence before 404.
+        for key in ["before", "since"] {
+            let f = format!(r#"{{"{key}":["does-not-exist"]}}"#);
+            let req = Request::internal("GET", "/containers/json", &[("filters", &f)], Vec::new());
+            assert!(matches!(list(&req, &engine), Err(Error::NotFound(m)) if m.contains("No such container")));
+        }
+        let bad_and_missing = Request::internal(
+            "GET",
+            "/containers/json",
+            &[("filters", r#"{"status":["bogus"],"before":["does-not-exist"]}"#)],
+            Vec::new(),
+        );
+        assert!(matches!(list(&bad_and_missing, &engine), Err(Error::BadRequest(_))));
+
+        // `is-task`: false/0 keep containers without forcing all; true/1 match none; invalid bools return 400.
+        assert_eq!(names(&[("filters", r#"{"is-task":["false"]}"#)]), ["/third", "/first"]);
+        assert_eq!(names(&[("filters", r#"{"is-task":["0"]}"#)]), ["/third", "/first"]);
+        assert!(names(&[("all", "1"), ("filters", r#"{"is-task":["true"]}"#)]).is_empty());
+        assert!(names(&[("all", "1"), ("filters", r#"{"is-task":["1"]}"#)]).is_empty());
+        for bad in [r#"{"is-task":["yes"]}"#, r#"{"is-task":["TRUE"]}"#, r#"{"is-task":["true","false"]}"#] {
+            let req = Request::internal("GET", "/containers/json", &[("filters", bad)], Vec::new());
+            assert!(matches!(list(&req, &engine), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ps_status_exited_and_network_type_filters_validate_values() {
+        let (root, engine) = engine_in("ps-net-validate", false);
+        let image = test_image("local:1");
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let c_created = engine.create(Some("c-created".into()), spec.clone(), &image).unwrap();
+        let c_running = engine.create(Some("c-running".into()), spec.clone(), &image).unwrap();
+        let c_exited_0 = engine.create(Some("c-exited-0".into()), spec.clone(), &image).unwrap();
+        let c_exited_42 = engine.create(Some("c-exited-42".into()), spec.clone(), &image).unwrap();
+        let c_exited_neg = engine.create(Some("c-exited-neg".into()), spec, &image).unwrap();
+        let _ = c_created;
+        engine.set_status(&c_running, Status::Running);
+        engine.exit_for_test(&c_exited_0, 0);
+        engine.exit_for_test(&c_exited_42, 42);
+        engine.exit_for_test(&c_exited_neg, -1);
+
+        let ps_names = |f: &str| {
+            let req = Request::internal("GET", "/containers/json", &[("filters", f)], Vec::new());
+            list(&req, &engine).map(|v| {
+                let mut got: Vec<String> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["Names"][0].as_str().unwrap().to_owned())
+                    .collect();
+                got.sort();
+                got
+            })
+        };
+
+        for valid_empty in ["restarting", "removing", "paused", "dead"] {
+            let f = format!(r#"{{"status":["{valid_empty}"]}}"#);
+            assert!(ps_names(&f).unwrap().is_empty(), "status={valid_empty}");
+        }
+        assert_eq!(ps_names(r#"{"status":["created"]}"#).unwrap(), ["/c-created"]);
+        assert_eq!(ps_names(r#"{"status":["running"]}"#).unwrap(), ["/c-running"]);
+        assert_eq!(
+            ps_names(r#"{"status":["exited"]}"#).unwrap(),
+            ["/c-exited-0", "/c-exited-42", "/c-exited-neg"]
+        );
+        for bad in [r#"{"status":["bogus"]}"#, r#"{"status":["running","bogus"]}"#] {
+            assert!(matches!(ps_names(bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        // `exited` validates integers upfront and ignores non-exited containers.
+        assert_eq!(ps_names(r#"{"exited":["0"]}"#).unwrap(), ["/c-exited-0"]);
+        assert_eq!(ps_names(r#"{"exited":["-1","42"]}"#).unwrap(), ["/c-exited-42", "/c-exited-neg"]);
+        for bad in [r#"{"exited":["abc"]}"#, r#"{"exited":["0","abc"]}"#, r#"{"exited":[""]}"#] {
+            assert!(matches!(ps_names(bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        // `GET /networks` validates `type` against `builtin` and `custom`.
+        engine.lock_net().create("custom-net", Default::default()).unwrap();
+        let net_names = |f: &str| {
+            let req = Request::internal("GET", "/networks", &[("filters", f)], Vec::new());
+            networks(&req, &engine).map(|v| {
+                let mut got: Vec<String> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["Name"].as_str().unwrap().to_owned())
+                    .collect();
+                got.sort();
+                got
+            })
+        };
+        assert_eq!(net_names(r#"{"type":["builtin"]}"#).unwrap(), ["bridge", "host", "none"]);
+        assert_eq!(net_names(r#"{"type":["custom"]}"#).unwrap(), ["custom-net"]);
+        assert_eq!(
+            net_names(r#"{"type":["builtin","custom"]}"#).unwrap(),
+            ["bridge", "custom-net", "host", "none"]
+        );
+        for bad in [r#"{"type":["bogus"]}"#, r#"{"type":["custom","bogus"]}"#] {
+            assert!(matches!(net_names(bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }

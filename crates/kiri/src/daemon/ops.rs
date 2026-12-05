@@ -731,19 +731,36 @@ fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
     Ok(Value::Array(rows))
 }
 
-fn search(req: &Request) -> Result<Value, Error> {
-    let term = req.query("term").unwrap_or_default();
-    let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
-    let results = kiri_image::Client::new()
-        .search(term, limit)
-        .map_err(|e| Error::BadRequest(format!("search failed: {}", super::api::format_registry_transport_error(&e, "docker.io", false))))?;
+fn parse_search_filters(req: &Request) -> Result<(Option<bool>, Option<bool>, Option<u64>), Error> {
     let f = filters(req, &["is-official", "is-automated", "stars"])?;
     let official = f.bool("is-official").map_err(Error::BadRequest)?;
-    let rows: Vec<Value> = results
+    let automated = f.bool("is-automated").map_err(Error::BadRequest)?;
+    let min_stars = f
+        .values("stars")
+        .map(|vals| {
+            vals.iter().try_fold(0u64, |acc, s| {
+                let n = s
+                    .parse::<u64>()
+                    .map_err(|e| Error::BadRequest(format!("invalid filter 'stars={s}': {e}")))?;
+                Ok::<_, Error>(acc.max(n))
+            })
+        })
+        .transpose()?;
+    Ok((official, automated, min_stars))
+}
+
+fn filter_search_results(
+    results: Vec<Value>,
+    official: Option<bool>,
+    automated: Option<bool>,
+    min_stars: Option<u64>,
+) -> Vec<Value> {
+    results
         .into_iter()
         .filter(|r| {
             official.is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
-                && f.any("stars", |s| r["star_count"].as_u64().unwrap_or(0) >= s.parse().unwrap_or(0))
+                && automated.is_none_or(|a| r["is_automated"].as_bool().unwrap_or(false) == a)
+                && min_stars.is_none_or(|m| r["star_count"].as_u64().unwrap_or(0) >= m)
         })
         .map(|r| {
             json!({
@@ -754,8 +771,17 @@ fn search(req: &Request) -> Result<Value, Error> {
                 "is_automated": r["is_automated"],
             })
         })
-        .collect();
-    Ok(Value::Array(rows))
+        .collect()
+}
+
+fn search(req: &Request) -> Result<Value, Error> {
+    let (official, automated, min_stars) = parse_search_filters(req)?;
+    let term = req.query("term").unwrap_or_default();
+    let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+    let results = kiri_image::Client::new()
+        .search(term, limit)
+        .map_err(|e| Error::BadRequest(format!("search failed: {}", super::api::format_registry_transport_error(&e, "docker.io", false))))?;
+    Ok(Value::Array(filter_search_results(results, official, automated, min_stars)))
 }
 
 fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
@@ -779,18 +805,49 @@ fn epoch(v: Option<&str>) -> Option<f64> {
     v.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
 }
 
+/// Strips any tag or digest from an image reference and drops canonical Docker Hub
+/// prefixes (`docker.io/`, `library/`) so `alpine` matches `alpine:latest` and
+/// `docker.io/library/alpine:latest`, matching Docker's `reference.FamiliarName`.
+fn familiar_image_name(image: &str) -> Option<String> {
+    if image.is_empty() || image.starts_with("sha256:") {
+        return None;
+    }
+    if let Ok(r) = kiri_image::Reference::parse(image) {
+        return Some(if r.registry == "docker.io" {
+            r.repository.strip_prefix("library/").unwrap_or(&r.repository).to_owned()
+        } else {
+            format!("{}/{}", r.registry, r.repository)
+        });
+    }
+    let without_digest = image.split_once('@').map_or(image, |(n, _)| n);
+    Some(
+        without_digest
+            .rsplit_once(':')
+            .filter(|(_, t)| !t.contains('/'))
+            .map_or(without_digest, |(r, _)| r)
+            .to_owned(),
+    )
+}
+
 fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
     let typ = ev["Type"].as_str().unwrap_or_default();
     let action = ev["Action"].as_str().unwrap_or_default();
     let actor = ev["Actor"]["ID"].as_str().unwrap_or_default();
     let attrs = &ev["Actor"]["Attributes"];
     let name = attrs["name"].as_str().unwrap_or_default();
+    let scope = ev["scope"].as_str().unwrap_or("local");
+    let image_name = if typ == "image" { attrs["name"].as_str() } else { attrs["image"].as_str() };
+    let image_familiar = f.values("image").and_then(|_| image_name.and_then(familiar_image_name));
     f.any("type", |v| v == typ)
         && f.any("event", |v| action == v || action.split(':').next() == Some(v))
         && f.any("container", |v| typ == "container" && (actor.starts_with(v) || name == v))
-        && f.any("image", |v| attrs["image"].as_str() == Some(v) || (typ == "image" && actor == v))
+        && f.any("image", |v| {
+            actor == v || image_name.is_some_and(|n| n == v) || image_familiar.as_deref() == Some(v)
+        })
         && f.any("network", |v| typ == "network" && (actor.starts_with(v) || name == v))
         && f.any("volume", |v| typ == "volume" && actor == v)
+        && f.any("scope", |v| v == scope)
+        && f.any("daemon", |v| typ == "daemon" && (actor.starts_with(v) || name == v))
         && f.labels(attrs)
 }
 
@@ -906,6 +963,171 @@ mod events_tests {
         let only_c3 = Filters::parse(Some(r#"{"container":["c3"]}"#)).unwrap();
         assert!(replayed(&recent, &only_c3, None, Some(2.5)).is_empty());
         assert_eq!(ids(replayed(&recent, &only_c3, None, Some(3.0))), ["c3"]);
+    }
+
+    #[test]
+    fn events_filter_matches_image_scope_and_daemon_like_docker() {
+        use super::event_matches;
+
+        let parse = |raw: &str| Filters::parse(Some(raw)).unwrap();
+        let ctr_ev = json!({
+            "Type": "container",
+            "Action": "create",
+            "Actor": {"ID": "ctr123456", "Attributes": {"name": "alpine", "image": "alpine:latest"}},
+            "scope": "local",
+            "timeNano": 1_000_000_000u64,
+        });
+        let hub_ev = json!({
+            "Type": "container",
+            "Action": "start",
+            "Actor": {"ID": "ctr2", "Attributes": {"name": "web", "image": "docker.io/library/alpine:latest"}},
+            "scope": "local",
+        });
+        let port_ev = json!({
+            "Type": "container",
+            "Action": "create",
+            "Actor": {"ID": "ctr3", "Attributes": {"name": "app", "image": "localhost:5000/app:v1"}},
+            "scope": "local",
+        });
+        let img_ev = json!({
+            "Type": "image",
+            "Action": "tag",
+            "Actor": {"ID": "sha256:0123456789abcdef", "Attributes": {"name": "myorg/demo:2"}},
+            "scope": "local",
+        });
+        let untagged_img_ev = json!({
+            "Type": "image",
+            "Action": "delete",
+            "Actor": {"ID": "sha256:deadbeef", "Attributes": {"name": "sha256:deadbeef"}},
+            "scope": "local",
+        });
+        let daemon_ev = json!({
+            "Type": "daemon",
+            "Action": "reload",
+            "Actor": {"ID": "kiri", "Attributes": {"name": "kiri"}},
+            "scope": "local",
+        });
+
+        // `image` matches exact tag, tag-stripped familiar name, image `attrs["name"]`, and `Actor.ID`,
+        // without confusing container `attrs["name"]` (`"alpine"` container running `busybox`) for an image.
+        assert!(event_matches(&parse(r#"{"image":["alpine:latest"]}"#), &ctr_ev));
+        assert!(event_matches(&parse(r#"{"image":["alpine"]}"#), &ctr_ev));
+        assert!(event_matches(&parse(r#"{"image":["ctr123456"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"image":["alpine:3.21"]}"#), &ctr_ev));
+        let wrong_ctr = json!({
+            "Type": "container",
+            "Action": "create",
+            "Actor": {"ID": "ctr999", "Attributes": {"name": "alpine", "image": "busybox:latest"}},
+            "scope": "local",
+        });
+        assert!(!event_matches(&parse(r#"{"image":["alpine"]}"#), &wrong_ctr));
+
+        assert!(event_matches(&parse(r#"{"image":["alpine"]}"#), &hub_ev));
+        assert!(event_matches(&parse(r#"{"image":["docker.io/library/alpine:latest"]}"#), &hub_ev));
+        assert!(!event_matches(&parse(r#"{"image":["alpine:latest"]}"#), &hub_ev));
+
+        assert!(event_matches(&parse(r#"{"image":["localhost:5000/app:v1"]}"#), &port_ev));
+        assert!(event_matches(&parse(r#"{"image":["localhost:5000/app"]}"#), &port_ev));
+        assert!(!event_matches(&parse(r#"{"image":["localhost"]}"#), &port_ev));
+
+        assert!(event_matches(&parse(r#"{"image":["myorg/demo:2"]}"#), &img_ev));
+        assert!(event_matches(&parse(r#"{"image":["myorg/demo"]}"#), &img_ev));
+        assert!(event_matches(&parse(r#"{"image":["sha256:0123456789abcdef"]}"#), &img_ev));
+        assert!(!event_matches(&parse(r#"{"image":["sha256"]}"#), &untagged_img_ev));
+        assert!(event_matches(&parse(r#"{"image":["sha256:deadbeef"]}"#), &untagged_img_ev));
+
+        // `scope` matches `ev["scope"]` (`"local"` in Kiri) and rejects `"swarm"`.
+        assert!(event_matches(&parse(r#"{"scope":["local"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"scope":["swarm"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"scope":["bogus"]}"#), &ctr_ev));
+        let swarm_ev = json!({"Type": "node", "Action": "update", "Actor": {"ID": "n1", "Attributes": {}}, "scope": "swarm"});
+        assert!(event_matches(&parse(r#"{"scope":["swarm"]}"#), &swarm_ev));
+        assert!(!event_matches(&parse(r#"{"scope":["local"]}"#), &swarm_ev));
+
+        // `daemon` matches only `Type == "daemon"` events by ID prefix or name, never leaking container/image events.
+        assert!(!event_matches(&parse(r#"{"daemon":["other"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"daemon":["kiri"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"daemon":["other"]}"#), &img_ev));
+        assert!(event_matches(&parse(r#"{"daemon":["kiri"]}"#), &daemon_ev));
+        assert!(event_matches(&parse(r#"{"daemon":["ki"]}"#), &daemon_ev));
+        assert!(!event_matches(&parse(r#"{"daemon":["other"]}"#), &daemon_ev));
+
+        // End-to-end with Engine::emit_image and Engine::create via subscribe()/replayed().
+        let root = std::env::temp_dir().join(format!("kiri-events-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "alpine:latest".into(),
+            digest: "sha256:0123".into(),
+            index_digest: None,
+            config_digest: "sha256:0123".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": "alpine:latest", "image_id": "sha256:0123", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        engine.emit_image("pull", "sha256:0123", "alpine:latest");
+        engine.create(Some("ev-web".into()), spec, &image).unwrap();
+        let (recent, _rx) = engine.subscribe();
+        assert_eq!(replayed(&recent, &parse(r#"{"image":["alpine"]}"#), Some(0.0), None).len(), 2);
+        assert!(replayed(&recent, &parse(r#"{"scope":["swarm"]}"#), Some(0.0), None).is_empty());
+        assert!(replayed(&recent, &parse(r#"{"daemon":["other"]}"#), Some(0.0), None).is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{Error, Request, filter_search_results, parse_search_filters, search};
+    use serde_json::json;
+
+    #[test]
+    fn search_filters_validate_stars_and_evaluate_is_automated() {
+        // Invalid filter values fail upfront with 400 without making registry calls.
+        for bad in [
+            r#"{"is-automated":["yes"]}"#,
+            r#"{"is-automated":["true","false"]}"#,
+            r#"{"stars":["abc"]}"#,
+            r#"{"stars":["10","abc"]}"#,
+            r#"{"stars":["-1"]}"#,
+            r#"{"bogus":["1"]}"#,
+        ] {
+            let req = Request::internal("GET", "/images/search", &[("term", "alpine"), ("filters", bad)], Vec::new());
+            assert!(matches!(search(&req), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        let sample = vec![
+            json!({"name": "alpine", "description": "Official", "star_count": 1000, "is_official": true, "is_automated": false}),
+            json!({"name": "user/auto-high", "description": "Auto", "star_count": 250, "is_official": false, "is_automated": true}),
+            json!({"name": "user/auto-low", "description": "Auto low", "star_count": 15, "is_official": false, "is_automated": true}),
+            json!({"name": "user/manual", "description": "Manual", "star_count": 300, "is_official": false, "is_automated": false}),
+        ];
+        let run = |f: &str| -> Vec<String> {
+            let req = Request::internal("GET", "/images/search", &[("term", "alpine"), ("filters", f)], Vec::new());
+            let (official, automated, min_stars) = parse_search_filters(&req).unwrap();
+            filter_search_results(sample.clone(), official, automated, min_stars)
+                .into_iter()
+                .map(|r| r["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        assert_eq!(run(r#"{"is-automated":["true"]}"#), ["user/auto-high", "user/auto-low"]);
+        assert_eq!(run(r#"{"is-automated":["1"],"stars":["50"]}"#), ["user/auto-high"]);
+        assert_eq!(run(r#"{"is-automated":["false"]}"#), ["alpine", "user/manual"]);
+        assert_eq!(run(r#"{"is-official":["false"],"is-automated":["0"]}"#), ["user/manual"]);
+        assert_eq!(run(r#"{"stars":["10","200"]}"#), ["alpine", "user/auto-high", "user/manual"]);
+        assert_eq!(run(r#"{"stars":["200","10"]}"#), ["alpine", "user/auto-high", "user/manual"]);
     }
 }
 

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1246 Engine: fix Docker `--filter` parity across container list, networks, events, and image search (unreleased)
+- Fixes: no issue (`GET /containers/json` rejected `before`, `since`, and `is-task` filters, accepted unknown `status` values and non-integer `exited` values instead of returning HTTP 400, and silently defaulted invalid inputs; `GET /networks` treated invalid `type` values such as `bogus` as `builtin` instead of returning HTTP 400; `GET /events` ignored `scope` and `daemon` filters and failed to match `attrs["name"]`, `Actor.ID`, or tag-stripped familiar image names for `image`; `GET /images/search` ignored `is-automated` and parsed non-numeric `stars` as `0` instead of returning HTTP 400. Aligns all four endpoints with Docker Engine 29 semantics without forcing `all=true` for `before`/`since`.)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::ps_before_since_and_is_task_filters_follow_docker`, `crates/kiri/src/daemon/api.rs::ps_status_exited_and_network_type_filters_validate_values`, `crates/kiri/src/daemon/ops.rs::events_filter_matches_image_scope_and_daemon_like_docker`, `crates/kiri/src/daemon/ops.rs::search_filters_validate_stars_and_evaluate_is_automated`
+
 ### #1245 Engine: support `publish` and `expose` filters on `GET /containers/json` (unreleased)
 - Fixes: no issue (`GET /containers/json` rejected `publish` and `expose` container filters as unknown filter keys; adds `PortFilter` supporting `<port>[/<proto>]` and `<start>-<end>[/<proto>]` with default `tcp` and case-insensitive `tcp`/`udp`/`sctp` plus upfront `400 Bad Request` validation, matches `publish` against active bound host ports (`c.forwards.bound`) so stopped and `--network host` containers do not match as in Docker, matches `expose` against `c.spec.exposed` and `c.spec.ports` container ports across running and `--all` containers, and preserves OR semantics within a key and AND semantics across filter keys)
 - Caused: none known
