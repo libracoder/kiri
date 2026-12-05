@@ -3,6 +3,7 @@
 //! `webkit.messageHandlers.kiri`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
@@ -19,7 +20,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration};
 
-use super::{Cmd, PAGE, diag, emit, engine, json_str, menu_state, prefs, reopen_after_exit, update_check};
+use super::{Cmd, MenuContainer, PAGE, diag, emit, engine, json_str, menu_state, prefs, reopen_after_exit, update_check};
+use crate::client;
 
 thread_local! {
     /// The page, reachable from closures the engine thread schedules on the
@@ -718,11 +720,19 @@ impl MessageHandler {
     }
 }
 
+/// A Compose project's running containers, as its menu item remembers them.
+struct MenuProject {
+    name: String,
+    ids: Vec<String>,
+}
+
 struct AppIvars {
     tx: Sender<Cmd>,
     engine: RefCell<Option<JoinHandle<()>>>,
     /// The containers the menu bar menu lists, by item tag.
     shown: RefCell<Vec<(String, Option<String>)>>,
+    /// The projects the menu bar menu lists, by item tag.
+    projects: RefCell<Vec<MenuProject>>,
 }
 
 define_class!(
@@ -871,27 +881,95 @@ define_class!(
                 }
             }
         }
+
+        /// A project's item: its page in the window.
+        #[unsafe(method(openProject:))]
+        fn open_project(&self, sender: Option<&AnyObject>) {
+            // SAFETY: the sender is the NSMenuItem the action came from.
+            let tag: isize = sender.map_or(-1, |s| unsafe { msg_send![s, tag] });
+            let Some(name) = usize::try_from(tag).ok().and_then(|i| self.ivars().projects.borrow().get(i).map(|p| p.name.clone())) else { return };
+            show_window(self.mtm());
+            let mut ev = String::from(r#"{"type":"project","name":"#);
+            json_str(&mut ev, &name);
+            ev.push('}');
+            emit(ev);
+        }
+
+        /// A project's Stop and Restart act on every container it has running.
+        #[unsafe(method(stopProject:))]
+        fn stop_project(&self, sender: Option<&AnyObject>) {
+            self.project_action(sender, "stop");
+        }
+
+        #[unsafe(method(restartProject:))]
+        fn restart_project(&self, sender: Option<&AnyObject>) {
+            self.project_action(sender, "restart");
+        }
     }
 );
+
+impl AppDelegate {
+    /// Sends the daemon `action` for each of a project's running containers,
+    /// off the main thread: a slow stop never holds the menu up.
+    fn project_action(&self, sender: Option<&AnyObject>, action: &'static str) {
+        // SAFETY: the sender is the NSMenuItem the action came from.
+        let tag: isize = sender.map_or(-1, |s| unsafe { msg_send![s, tag] });
+        let Some(ids) = usize::try_from(tag).ok().and_then(|i| self.ivars().projects.borrow().get(i).map(|p| p.ids.clone())) else { return };
+        std::thread::spawn(move || {
+            for id in ids {
+                match client::request("POST", &format!("/containers/{id}/{action}"), None) {
+                    Ok(r) if r.ok() => {}
+                    Ok(r) => diag::error!("the menu could not change a project's container", action = action, id = id, error = r.error()),
+                    Err(e) => diag::error!("the menu could not reach the engine", action = action, id = id, error = e),
+                }
+            }
+        });
+    }
+}
+
+/// The menu's entries: a Compose project's running containers together in
+/// one entry, where its first one appears; the others on their own in order.
+fn menu_entries(running: &[MenuContainer]) -> Vec<(Option<&str>, Vec<&MenuContainer>)> {
+    let mut order: Vec<(Option<&str>, Vec<&MenuContainer>)> = Vec::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for c in running {
+        match c.project.as_deref() {
+            Some(project) => match seen.get(project).copied() {
+                Some(at) => order[at].1.push(c),
+                None => {
+                    seen.insert(project, order.len());
+                    order.push((Some(project), vec![c]));
+                }
+            },
+            None => order.push((None, vec![c])),
+        }
+    }
+    order
+}
 
 impl AppDelegate {
     fn fill_menu(&self, menu: &NSMenu) {
         let mtm = self.mtm();
         menu.removeAllItems();
         let state = menu_state();
-        let add = |title: &str, action: Option<objc2::runtime::Sel>, key: &str, tag: isize| {
+        let item = |title: &str, action: Option<objc2::runtime::Sel>, key: &str, tag: isize| {
             // SAFETY: standard menu item construction on the main thread; the
             // target is this delegate, which lives for the app's life.
             unsafe {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), action, &NSString::from_str(key));
                 if action.is_some() {
                     item.setTarget(Some(self));
-                } else {
-                    item.setEnabled(false);
                 }
                 item.setTag(tag);
-                menu.addItem(&item);
+                item
             }
+        };
+        let add = |title: &str, action: Option<objc2::runtime::Sel>, key: &str, tag: isize| {
+            let item = item(title, action, key, tag);
+            if action.is_none() {
+                item.setEnabled(false);
+            }
+            menu.addItem(&item);
         };
         let l = super::lang::resolve(prefs()["lang"].as_str());
         let tr = |en: &str| super::lang::tr(l, en);
@@ -899,19 +977,56 @@ impl AppDelegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let mut shown = self.ivars().shown.borrow_mut();
         shown.clear();
-        if state.running.is_empty() {
+        let mut projects = self.ivars().projects.borrow_mut();
+        projects.clear();
+        // Running containers in the order they came, a Compose project's
+        // together in one entry where its first appears; the others as before.
+        let order = menu_entries(&state.running);
+        if order.is_empty() {
             add(&tr("No containers running"), None, "", 0);
         }
-        for (i, (id, name, url)) in state.running.iter().take(12).enumerate() {
-            let title = match url {
-                Some(u) => format!("{name}  ·  {}", u.trim_start_matches("http://")),
-                None => name.clone(),
+        for (project, members) in order.iter().take(12) {
+            let Some(project) = project else {
+                let c = members[0];
+                let title = match &c.url {
+                    Some(u) => format!("{}  ·  {}", c.name, u.trim_start_matches("http://")),
+                    None => c.name.clone(),
+                };
+                let at = shown.len();
+                shown.push((c.id.clone(), c.url.clone()));
+                add(&title, Some(sel!(openContainer:)), "", at as isize);
+                continue;
             };
-            add(&title, Some(sel!(openContainer:)), "", i as isize);
-            shown.push((id.clone(), url.clone()));
+            let mut names: HashMap<&str, usize> = HashMap::new();
+            for c in members {
+                *names.entry(c.service.as_deref().unwrap_or(&c.name)).or_default() += 1;
+            }
+            let sub = NSMenu::new(mtm);
+            for c in members {
+                let label = match c.service.as_deref() {
+                    Some(service) if names[service] == 1 => service,
+                    _ => c.name.as_str(),
+                };
+                let title = match &c.url {
+                    Some(u) => format!("{label}  ·  {}", u.trim_start_matches("http://")),
+                    None => label.to_owned(),
+                };
+                let at = shown.len();
+                shown.push((c.id.clone(), c.url.clone()));
+                sub.addItem(&item(&title, Some(sel!(openContainer:)), "", at as isize));
+            }
+            sub.addItem(&NSMenuItem::separatorItem(mtm));
+            let group = projects.len() as isize;
+            sub.addItem(&item(&tr("Open project"), Some(sel!(openProject:)), "", group));
+            sub.addItem(&item(&tr("Stop all"), Some(sel!(stopProject:)), "", group));
+            sub.addItem(&item(&tr("Restart all"), Some(sel!(restartProject:)), "", group));
+            let head = item(project, None, "", 0);
+            head.setSubmenu(Some(&sub));
+            menu.addItem(&head);
+            projects.push(MenuProject { name: project.to_string(), ids: members.iter().map(|c| c.id.clone()).collect() });
         }
-        if state.running.len() > 12 {
-            add(&tr("and {n} more…").replace("{n}", &(state.running.len() - 12).to_string()), Some(sel!(openWindow:)), "", 0);
+        if order.len() > 12 {
+            add(&tr("and {n} more…").replace("{n}", &(order.len() - 12).to_string()), Some(sel!(openWindow:)), "", 0);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add(&tr("Open Kiri"), Some(sel!(openWindow:)), "o", 0);
@@ -926,7 +1041,7 @@ impl AppDelegate {
 
 impl AppDelegate {
     fn new(mtm: MainThreadMarker, tx: Sender<Cmd>, engine: JoinHandle<()>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(AppIvars { tx, engine: RefCell::new(Some(engine)), shown: RefCell::new(Vec::new()) });
+        let this = Self::alloc(mtm).set_ivars(AppIvars { tx, engine: RefCell::new(Some(engine)), shown: RefCell::new(Vec::new()), projects: RefCell::new(Vec::new()) });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
@@ -971,7 +1086,7 @@ mod tests {
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
     use objc2_foundation::NSPoint;
 
-    use super::{PRESS, press_for_drag, record_press};
+    use super::{PRESS, MenuContainer, menu_entries, press_for_drag, record_press};
 
     fn mouse_event(kind: NSEventType, window_number: isize, event_number: isize) -> Retained<NSEvent> {
         // SAFETY: AppKit event constructor with valid value arguments and a nil graphics context.
@@ -1026,5 +1141,23 @@ mod tests {
         assert!(press_for_drag(7, 1, || None).is_none());
         let fallback = press_for_drag(7, 1, || Some(down)).expect("current mouse-down fallback");
         assert_eq!(fallback.eventNumber(), 104);
+    }
+
+    #[test]
+    fn a_compose_projects_containers_share_one_entry_where_its_first_is() {
+        let c = |id: &str, project: Option<&str>| MenuContainer {
+            id: id.into(),
+            name: id.into(),
+            project: project.map(str::to_owned),
+            service: None,
+            url: None,
+        };
+        let running = [c("solo-1", None), c("api-1", Some("shop")), c("solo-2", None), c("db-1", Some("shop")), c("web-1", Some("blog"))];
+        let order = menu_entries(&running);
+        let ids: Vec<(Option<&str>, Vec<&str>)> = order.iter().map(|(p, cs)| (*p, cs.iter().map(|c| c.id.as_str()).collect())).collect();
+        assert_eq!(
+            ids,
+            vec![(None, vec!["solo-1"]), (Some("shop"), vec!["api-1", "db-1"]), (None, vec!["solo-2"]), (Some("blog"), vec!["web-1"])]
+        );
     }
 }

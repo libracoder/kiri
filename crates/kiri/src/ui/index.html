@@ -9750,6 +9750,7 @@ window.kiri = {
         else { ui.stErr = ""; storageConfirm(e); }
         break;
       case "detail": openDetail(e.id); break;
+      case "project": cmpOpen(e.name); break;
       case "inspect":
         if (ui.detail?.id === e.id) {
           ui.detail.info = e.info;
