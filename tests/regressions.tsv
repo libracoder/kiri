@@ -3,6 +3,16 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri/src/daemon/daemon_json.rs::builder_gc_default_keep_storage_is_parsed_and_preserved	#1217	daemon.json builder.gc.defaultKeepStorage was ignored when determining BuildKit GC maxUsedSpace
+crates/kiri/src/daemon/builder.rs::cache_cap_and_config	#1217	disk_total() used uncapped host statvfs on macOS and config_toml omitted BuildKit minFreeSpace
+crates/kiri/src/daemon/builder.rs::paused_builder_is_not_unpaused_by_cache_poll_and_orphaned_volume_prunes_safely	#1217	passive system df unpaused paused BuildKit containers via exec_create, and orphaned builder volumes left after CLI container prune were skipped by /build/prune
+crates/kiri/src/daemon/builder.rs::set_settings_triggers_refresh_only_when_cache_limit_changes_and_idle	#1217	changing cache_gb in /kiri/builder did not refresh a stopped builder's buildkitd.toml or track cache_limit in Registries
+crates/kiri/src/daemon/ops.rs::system_df_uses_cached_volume_sizes_only_without_wake	#1217	GET /kiri/disk-usage returned -1 volume sizes when the VM was asleep even when volume_sizes_snapshot held cached sizes
+crates/kiri/src/ui/storage_prune.rs::storage_prune_runs_build_before_containers_and_images	#1217	storage_prune ran container prune before /build/prune, orphan-pruning stopped BuildKit containers before BuildKit GC ran
+crates/kiri/src/update.rs::clean_stale_removes_old_or_partial_stages_and_keeps_valid_newer_and_downloads	#1217	macOS startup left stale .kiri-update directories and partial archives beside Kiri.app
+crates/kiri-win/src/update.rs::clean_stale_reclaims_old_or_partial_msis_even_with_locked_log_and_keeps_valid_newer	#1217	Windows startup left stale or partial Kiri-*.msi installers in %LOCALAPPDATA%\Kiri\updates
+crates/kiri-win/src/setup.rs::clean_stale_downloads_deletes_only_when_setup_done_is_true	#1217	Windows setup left downloaded WSL and Ubuntu installers in %LOCALAPPDATA%\Kiri\downloads after completion
+tests/ui/storage-usage.js	#1217	Settings -> Storage counted builder volume twice or omitted asleep/Forge build cache and lacked a dismissible >2 GiB reclaim banner
 crates/kiri/src/daemon/engine.rs::fifteen_idle_containers_6gib_with_high_committed_as_and_zero_psi_shrinks_balloon	#1210	on 0.3.0 a 6 GiB VM with 15 idle containers, high virtual Committed_AS, ~3 GiB MemAvailable and 0.00 PSI stayed pinned at the ceiling instead of deflating safely
 crates/kiri/src/daemon/engine.rs::balloon_oom_protection_invariants_hold_across_pressure_growth_and_floors	#1210	balloon shrink must preserve #988/#1083 PSI stall growth, deflation-lag hold, active/idle floors, and configured memory_min_mib
 crates/kiri/src/daemon/engine.rs::balloon_diagnostic_logging_tracks_reasons_without_spam	#1210	daemon.log emitted nothing when the balloon adjusted or held its target, leaving ceiling vs stall vs floor states opaque

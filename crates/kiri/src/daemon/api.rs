@@ -327,7 +327,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("DELETE", "/kiri/storage/old") => return reply(w, super::storage::remove_old(engine), 200),
         ("GET", "/kiri/builder") => return reply(w, Ok(super::builder::settings_report(engine)), 200),
         ("GET", "/kiri/builder/check") => return reply(w, super::builder::check_forge_update(), 200),
-        ("POST", "/kiri/builder") => return reply(w, super::builder::set_settings(req).map(|()| super::builder::settings_report(engine)), 200),
+        ("POST", "/kiri/builder") => return reply(w, super::builder::set_settings(req, engine).map(|()| super::builder::settings_report(engine)), 200),
         ("POST", "/kiri/builder/update") => return reply(w, super::builder::update_forge(engine), 200),
         ("GET", "/kiri/watch-roots") => return reply(w, Ok(watch_roots(engine)), 200),
         ("POST", "/kiri/fs-events") => return reply(w, fs_events(req, engine), 204),

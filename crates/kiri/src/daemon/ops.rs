@@ -499,8 +499,9 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
 
 /// `system df`, booting a sleeping VM to measure it only when `wake` is set.
 /// Settings > Storage asks with `wake` off (`GET /kiri/disk-usage`), so opening
-/// it never starts the VM: asleep, layers count at their download size and
-/// containers and volumes go unmeasured, as when the guest doesn't answer.
+/// it never starts the VM: asleep, layers count at their download size,
+/// containers go unmeasured, and local volumes reuse cached sizes from
+/// [`Engine::volume_sizes_snapshot`] when available.
 fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     let images = engine.store.images()?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
@@ -513,6 +514,7 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     if let Some(d) = &du {
         engine.cache_volume_sizes(None, d.volumes.clone());
     }
+    let cached_volumes = (!wake && du.is_none()).then(|| engine.volume_sizes_snapshot(VOLUME_SIZES_TTL));
     // With the uncompressed copy the native builder keeps of a pulled
     // layer, as Docker counts an image's unpacked snapshots in its size.
     let layer_size = |l: &kiri_image::Layer| du.as_ref().and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied()).unwrap_or(l.size) + engine.store.layer_tar_size(&l.digest);
@@ -576,7 +578,14 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
         .volume_list()
         .iter()
         .map(|v| {
-            let size = du.as_ref().and_then(|d| d.volumes.get(&v.name)).map_or(-1, |b| *b as i64);
+            let size = match &du {
+                Some(d) => d.volumes.get(&v.name).map_or(-1, |b| i64::try_from(*b).unwrap_or(i64::MAX)),
+                None => cached_volumes
+                    .as_ref()
+                    .filter(|_| v.options.is_empty())
+                    .and_then(|snap| snap.sizes.get(&v.name))
+                    .map_or(-1, |&b| i64::try_from(b).unwrap_or(i64::MAX)),
+            };
             json!({
                 "Name": v.name,
                 "Driver": "local",
@@ -1241,6 +1250,45 @@ mod disk_usage_tests {
         assert!(!engine.store.has_blob(&orphan, orphan_size));
         assert!(engine.store.has_blob(&in_use_layer, in_use_size));
         assert!(engine.store.has_blob(&cfg_digest, cfg_size));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_df_uses_cached_volume_sizes_only_without_wake() {
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("kiri-ops-df-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        engine.volume_ensure("pg_data", json!({}), false).unwrap();
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("type".to_owned(), "tmpfs".to_owned());
+        opts.insert("device".to_owned(), "tmpfs".to_owned());
+        engine.volume_ensure_with("nfs_vol", json!({}), opts).unwrap();
+
+        engine.cache_volume_sizes(None, HashMap::from([("pg_data".to_owned(), 55_000_000)]));
+
+        let asleep = super::system_df_with(&engine, false).unwrap();
+        let vols = asleep["Volumes"].as_array().unwrap();
+        let find = |n: &str| vols.iter().find(|v| v["Name"] == n).unwrap()["UsageData"]["Size"].as_i64().unwrap();
+        assert_eq!(find("pg_data"), 55_000_000, "asleep df should reuse cached volume size");
+        assert_eq!(find("nfs_vol"), -1, "driver-opts volume stays unknown (-1)");
+
+        // Even after TTL expires while VM stays asleep, cached snapshot is reused instead of -1.
+        engine.set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(600), HashMap::from([("pg_data".to_owned(), 77_000_000)]));
+        let stale_asleep = super::system_df_with(&engine, false).unwrap();
+        let find_stale = |n: &str| stale_asleep["Volumes"].as_array().unwrap().iter().find(|v| v["Name"] == n).unwrap()["UsageData"]["Size"].as_i64().unwrap();
+        assert_eq!(find_stale("pg_data"), 77_000_000);
+
+        // Raw `/system/df` (`wake = true`) without VM still returns `-1` (Docker-compatible).
+        let live_miss = super::system_df_with(&engine, true).unwrap();
+        let find_live = |n: &str| live_miss["Volumes"].as_array().unwrap().iter().find(|v| v["Name"] == n).unwrap()["UsageData"]["Size"].as_i64().unwrap();
+        assert_eq!(find_live("pg_data"), -1);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);

@@ -48,6 +48,7 @@ mod detail;
 mod hub;
 mod k8s;
 mod lastlogs;
+mod storage_prune;
 mod logins;
 mod weblogin;
 mod needs;
@@ -1115,35 +1116,11 @@ fn storage_reclaim(tx: Sender<Cmd>) {
 }
 
 fn storage_prune(tx: Sender<Cmd>) {
-    let mut freed = 0u64;
-    let mut containers = 0usize;
-    let mut images = 0usize;
-    let mut err: Option<String> = None;
-    for (endpoint, kind) in [("/containers/prune", "c"), ("/images/prune", "i"), ("/build/prune?all=1", "b")] {
-        match client::request("POST", endpoint, None) {
-            Ok(r) if r.ok() => {
-                let v = r.json();
-                freed = freed.saturating_add(v["SpaceReclaimed"].as_u64().unwrap_or(0));
-                if kind == "c" {
-                    containers = v["ContainersDeleted"].as_array().map_or(0, Vec::len);
-                } else if kind == "i" {
-                    images = v["ImagesDeleted"].as_array().map_or(0, Vec::len);
-                }
-            }
-            Ok(r) => {
-                err = Some(r.error());
-                break;
-            }
-            Err(e) => {
-                err = Some(e.to_string());
-                break;
-            }
-        }
-    }
-    let ev = match err {
-        Some(e) => serde_json::json!({"type": "storagepruned", "error": e}),
-        None => serde_json::json!({"type": "storagepruned", "freed": freed, "containers": containers, "images": images}),
-    };
+    let ev = storage_prune::run_with(|endpoint| match client::request("POST", endpoint, None) {
+        Ok(r) if r.ok() => Ok(r.json()),
+        Ok(r) => Err(r.error()),
+        Err(e) => Err(e.to_string()),
+    });
     emit(ev.to_string());
     storage_status();
     let _ = tx.send(Cmd::Refresh);

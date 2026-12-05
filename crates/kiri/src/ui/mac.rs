@@ -61,6 +61,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
             Err(e) => diag::error!("the staged update did not install", error = e),
         }
     }
+    crate::update::clean_stale();
     let (tx, rx) = mpsc::channel();
     let engine_tx = tx.clone();
     let engine = std::thread::Builder::new().name("kiri-engine".into()).spawn(move || engine(rx, engine_tx))?;

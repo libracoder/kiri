@@ -393,6 +393,65 @@ fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn staged_in(dir: &Path, current: &str) -> Option<String> {
+    let version = std::fs::read_to_string(dir.join("version")).ok()?.trim().to_owned();
+    (dir.join("Kiri.app").is_dir() && newer(&version, current)).then_some(version)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ignorable_clean_error(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clean_stale_at(dir: &Path, current: &str) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if staged_in(dir, current).is_none() {
+        if let Err(e) = std::fs::remove_dir_all(dir)
+            && !ignorable_clean_error(&e)
+        {
+            #[cfg(unix)]
+            crate::diag::warn!("stale update cleanup failed", path = dir.display(), error = e);
+            #[cfg(not(unix))]
+            let _ = e;
+        }
+        return;
+    }
+    for name in ["Kiri.old.app", "Kiri.tar.gz", "unpacked"] {
+        let p = dir.join(name);
+        if let Ok(m) = std::fs::symlink_metadata(&p) {
+            let res = if m.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            if let Err(e) = res
+                && !ignorable_clean_error(&e)
+            {
+                #[cfg(unix)]
+                crate::diag::warn!("stale update remnant cleanup failed", path = p.display(), error = e);
+                #[cfg(not(unix))]
+                let _ = e;
+            }
+        }
+    }
+}
+
+/// Removes `<app.parent()>/.kiri-update` when staged data is no longer newer
+/// than this build or holds partial remnants (`Kiri.old.app`, `.tar.gz`,
+/// `unpacked/`) without a valid newer staged app. Silently ignores permission
+/// and read-only filesystem errors. Never touches `~/Downloads`.
+#[cfg(target_os = "macos")]
+pub fn clean_stale() {
+    let Some(_stage_guard) = try_enter_single_flight(&STAGE_IN_FLIGHT) else { return };
+    let Ok(app) = app() else { return };
+    if is_homebrew_formula_bundle(&app) {
+        return;
+    }
+    let Ok(dir) = stage_dir(&app) else { return };
+    clean_stale_at(&dir, env!("CARGO_PKG_VERSION"));
+}
+
 /// The staged update's version, when there is one newer than this build.
 #[cfg(target_os = "macos")]
 pub fn staged() -> Option<String> {
@@ -401,8 +460,7 @@ pub fn staged() -> Option<String> {
         return None;
     }
     let dir = stage_dir(&app).ok()?;
-    let version = std::fs::read_to_string(dir.join("version")).ok()?.trim().to_owned();
-    (dir.join("Kiri.app").is_dir() && newer(&version, env!("CARGO_PKG_VERSION"))).then_some(version)
+    staged_in(&dir, env!("CARGO_PKG_VERSION"))
 }
 
 /// Swaps the staged app in for the running one, checking it again first:
@@ -1484,5 +1542,55 @@ mod tests {
         assert!(took < Duration::from_secs(2), "stopping took {took:?}");
         // SAFETY: signal 0 only asks whether the process is there.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the exited engine was left a zombie");
+    }
+
+    #[test]
+    fn clean_stale_removes_old_or_partial_stages_and_keeps_valid_newer_and_downloads() {
+        let root = std::env::temp_dir().join(format!("kiri-update-clean-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stage = root.join(".kiri-update");
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let keep_dl = downloads.join("Kiri-0.1.0.dmg");
+        std::fs::write(&keep_dl, b"user file").unwrap();
+
+        // 1. Staged version equal or older than current is removed.
+        std::fs::create_dir_all(stage.join("Kiri.app")).unwrap();
+        std::fs::write(stage.join("version"), "0.2.0\n").unwrap();
+        super::clean_stale_at(&stage, "0.2.0");
+        assert!(!stage.exists(), "equal version stage must be removed");
+        assert!(keep_dl.is_file(), "Downloads must never be touched");
+
+        // 2. Partial .tar.gz / unpacked / Kiri.old.app without a valid newer staged dir is removed.
+        std::fs::create_dir_all(stage.join("unpacked")).unwrap();
+        std::fs::create_dir_all(stage.join("Kiri.old.app")).unwrap();
+        std::fs::write(stage.join("Kiri.tar.gz"), b"partial").unwrap();
+        super::clean_stale_at(&stage, "0.2.0");
+        assert!(!stage.exists(), "partial remnants without valid staged dir must be removed");
+
+        // 3. Valid newer staged update is preserved, while leftover Kiri.old.app / .tar.gz / unpacked are removed.
+        std::fs::create_dir_all(stage.join("Kiri.app")).unwrap();
+        std::fs::write(stage.join("version"), "0.3.0").unwrap();
+        std::fs::create_dir_all(stage.join("Kiri.old.app")).unwrap();
+        std::fs::write(stage.join("Kiri.tar.gz"), b"old tgz").unwrap();
+        super::clean_stale_at(&stage, "0.2.0");
+        assert!(stage.join("Kiri.app").is_dir(), "newer staged app must stay");
+        assert!(stage.join("version").is_file(), "newer version marker must stay");
+        assert!(!stage.join("Kiri.old.app").exists(), "old backup alongside valid stage removed");
+        assert!(!stage.join("Kiri.tar.gz").exists(), "leftover tgz alongside valid stage removed");
+
+        // 4. Unwritable stage directory ignores PermissionDenied silently (except root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_parent = root.join("ro");
+            let ro_stage = ro_parent.join(".kiri-update");
+            std::fs::create_dir_all(ro_stage.join("Kiri.old.app")).unwrap();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            super::clean_stale_at(&ro_stage, "0.2.0");
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

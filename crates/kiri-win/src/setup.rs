@@ -155,6 +155,25 @@ fn saved() -> Saved {
     saved_from(&dir().join("setup.json"))
 }
 
+/// Removes `%LOCALAPPDATA%\Kiri\downloads` once `setup.json` records `done = true`.
+/// Never deletes `downloads` while `done == false`, so a reboot or retry keeps
+/// downloaded WSL/Ubuntu installers intact.
+pub fn clean_stale_downloads() {
+    clean_stale_downloads_in(&dir());
+}
+
+fn clean_stale_downloads_in(root: &Path) {
+    let dl = root.join("downloads");
+    let Ok(meta) = std::fs::symlink_metadata(&dl) else { return };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if !saved_from(&root.join("setup.json")).done {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dl);
+}
+
 /// The WSL distro setup put the engine in, if it has.
 pub(crate) fn saved_distro() -> Option<String> {
     saved().distro.as_deref().and_then(clean_distro_name)
@@ -1087,6 +1106,7 @@ fn finish() {
     s.components_on_at = None;
     s.last_error = None;
     save(&s);
+    clean_stale_downloads();
     crate::serve::set_setup_pending(false);
     let exe = dir().join("kiri-win.exe");
     if autostart {
@@ -1659,5 +1679,31 @@ mod tests {
         perms.set_readonly(false);
         std::fs::set_permissions(&tmp, perms).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_stale_downloads_deletes_only_when_setup_done_is_true() {
+        let root = std::env::temp_dir().join(format!("kiri-setup-dl-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("downloads");
+        std::fs::create_dir_all(&dl).unwrap();
+        let wsl_msi = dl.join("wsl.3.0.3.0.x64.msi");
+        std::fs::write(&wsl_msi, b"installer").unwrap();
+
+        // 1. Missing setup.json -> done is false -> keeps downloads intact.
+        super::clean_stale_downloads_in(&root);
+        assert!(wsl_msi.is_file(), "must keep downloads when setup.json is missing");
+
+        // 2. setup.json with done: false -> keeps downloads intact for reboot/resume.
+        super::save_to(&root.join("setup.json"), &super::Saved { done: false, linux: Some("ubuntu".into()), ..Default::default() });
+        super::clean_stale_downloads_in(&root);
+        assert!(wsl_msi.is_file(), "must keep downloads while setup done == false");
+
+        // 3. setup.json with done: true -> removes downloads directory.
+        super::save_to(&root.join("setup.json"), &super::Saved { done: true, linux: Some("ubuntu".into()), ..Default::default() });
+        super::clean_stale_downloads_in(&root);
+        assert!(!dl.exists(), "must remove downloads once setup done == true");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

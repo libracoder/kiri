@@ -3076,6 +3076,21 @@ const isBuildWorker = (c) => /^\/?buildx_buildkit_/.test(c.Names?.[0] || "");
 const BUILDKIT_IMAGE = "moby/buildkit:buildx-stable-1";
 const isBuilderImage = (i) => !!i.RepoTags?.length && i.RepoTags.every((t) => t === BUILDKIT_IMAGE);
 const isBuilderVolume = (v) => /^buildx_buildkit_.+_state$/.test(v.Name || "");
+const isForgeCache = (b) => {
+  const id = String(b?.ID || ""), desc = String(b?.Description || "");
+  return desc.startsWith("kiri ") || /^(?:sha256:)?[0-9a-f]{64}(?:\.|$)/i.test(id);
+};
+function buildCacheSizes(df = ui.diskUsage) {
+  const n = (x) => (typeof x === "number" && x > 0 ? x : 0);
+  const bvol = (df?.Volumes || []).filter(isBuilderVolume).reduce((a, v) => a + n(v.UsageData?.Size), 0);
+  let bk = 0, native = 0;
+  for (const b of df?.BuildCache || []) {
+    if (isForgeCache(b)) native += n(b.Size);
+    else bk += n(b.Size);
+  }
+  const buildkit = Math.max(bk, bvol);
+  return { buildkit, native, total: buildkit + native };
+}
 const isDigest = (tag) => /^[a-z0-9]+:[0-9a-f]{32,}$/.test(tag);
 const digestShort = (tag) => tag.slice(0, tag.indexOf(":") + 9);
 // A tag that is a commit or content hash (CI tags images with them): its first 12, like an image ID; the whole tag on hover.
@@ -4876,8 +4891,13 @@ function buildAsk(engine) {
    it takes, and clearing its cache. Made on the first build, not before. */
 function builderPref() {
   const img = ui.builderImage, vol = ui.builderVolume;
-  if (!img && !vol) return `<div class="pref"><span class="t">${tr("Kiri's builder")}</span><span class="d">${tr("Not set up yet. It's made on your first build, which downloads BuildKit (about 110 MB) once.")}</span></div>`;
-  const parts = img && vol ? tr("BuildKit {size} and its build cache", { size: size(img.Size) }) : img ? tr("BuildKit {size}", { size: size(img.Size) }) : tr("its build cache");
+  const { total: cacheBytes } = buildCacheSizes();
+  if (!img && !vol && !(cacheBytes > 0)) return `<div class="pref"><span class="t">${tr("Kiri's builder")}</span><span class="d">${tr("Not set up yet. It's made on your first build, which downloads BuildKit (about 110 MB) once.")}</span></div>`;
+  const hasCache = !!vol || cacheBytes > 0;
+  const parts = img && hasCache
+    ? (cacheBytes > 0 ? tr("BuildKit {size} and build cache {cache}", { size: size(img.Size), cache: size(cacheBytes) }) : tr("BuildKit {size} and its build cache", { size: size(img.Size) }))
+    : img ? tr("BuildKit {size}", { size: size(img.Size) })
+    : cacheBytes > 0 ? tr("Build cache {size}", { size: size(cacheBytes) }) : tr("its build cache");
   return `<div class="pref"><span class="t">${tr("Kiri's builder")}</span><span class="d">${tr("{parts}. Not listed in Images or Volumes: it's docker build's machinery.", { parts })}</span>
     <button class="btn sm" data-buildprune${ui.bwPruning ? " disabled" : ""}>${ui.bwPruning ? tr("Clearing…") : tr("Clear build cache")}</button></div>`;
 }
@@ -5208,7 +5228,8 @@ function storagePruneRow(moving) {
   const stoppedN = ui.containers.filter((c) => c.State !== "running").length;
   const danglingImgs = ui.images.filter((i) => !(i.RepoTags || []).some((t) => t && t !== "<none>:<none>" && !t.startsWith("sha256:")));
   const danglingSize = danglingImgs.reduce((a, i) => a + (i.Size || 0), 0);
-  const hasCache = !!ui.builderVolume;
+  const { total: cacheBytes } = buildCacheSizes();
+  const hasCache = !!ui.builderVolume || cacheBytes > 0;
   const hasUnused = stoppedN > 0 || danglingImgs.length > 0 || hasCache;
   let d = "";
   if (ui.stPruning) {
@@ -5220,7 +5241,10 @@ function storagePruneRow(moving) {
       const cnt = trn(danglingImgs.length, "{n} untagged image", "{n} untagged images");
       parts.push(danglingSize > 0 ? tr("{count} ({size})", { count: cnt, size: size(danglingSize) }) : cnt);
     }
-    if (hasCache) parts.push(tr("build cache"));
+    if (hasCache) {
+      const lbl = tr("build cache");
+      parts.push(cacheBytes > 0 ? tr("{count} ({size})", { count: lbl, size: size(cacheBytes) }) : lbl);
+    }
     d = `${parts.join(" · ")}.`;
   } else if (ui.stPruned && ui.stPruned.freed > 0) {
     d = tr("No stopped containers, untagged images or build cache · {freed}.", {
@@ -5248,8 +5272,8 @@ function storageParts(s) {
   const ctrs = df.Containers || [];
   const running = ctrs.filter((c) => c.State === "running").reduce((a, c) => a + n(c.SizeRw), 0);
   const stopped = ctrs.filter((c) => c.State !== "running").reduce((a, c) => a + n(c.SizeRw), 0);
-  const vols = (df.Volumes || []).reduce((a, v) => a + n(v.UsageData?.Size), 0);
-  const cache = (df.BuildCache || []).reduce((a, b) => a + n(b.Size), 0);
+  const vols = (df.Volumes || []).filter((v) => !isBuilderVolume(v)).reduce((a, v) => a + n(v.UsageData?.Size), 0);
+  const cache = buildCacheSizes(df).total;
   const parts = [
     { k: "img", label: tr("Images"), bytes: Math.max(0, n(df.LayersSize) - unusedImg), view: "images" },
     { k: "ctr", label: tr("Containers"), bytes: running, view: "containers" },
@@ -5283,6 +5307,33 @@ function storageUsage(s) {
   </div>`;
 }
 
+const ST_RECLAIM_BANNER_MIN = 2 * 1024 ** 3;
+const ST_RECLAIM_DISMISS_KEY = "kiri.stReclaimDismissed";
+function stReclaimDismissedBytes() {
+  try { return Number(localStorage.getItem(ST_RECLAIM_DISMISS_KEY) || "") || 0; } catch { return 0; }
+}
+function setStReclaimDismissed(bytes) {
+  try {
+    if (bytes > 0) localStorage.setItem(ST_RECLAIM_DISMISS_KEY, String(bytes));
+    else localStorage.removeItem(ST_RECLAIM_DISMISS_KEY);
+  } catch {}
+}
+function storageReclaimBanner(s, moving) {
+  if (LINUX || moving || ui.stReclaiming || s.state === "unavailable" || s.vhdx_sparse) return "";
+  if (!(s.reclaimable > ST_RECLAIM_BANNER_MIN) || s.reclaimable <= stReclaimDismissedBytes()) return "";
+  const desc = WIN
+    ? tr("Returns unused space in {vhdx} to Windows. Compacting restarts the engine.", { vhdx: '<span class="mono">ext4.vhdx</span>' })
+    : tr("Returns unused blocks in the VM disk to {os} without stopping containers.", { os: OS });
+  return `<div class="st-box warn" data-streclaimbanner role="status">
+    <div class="st-hd"><svg class="i" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.harddrive}"/></svg><span>${tr("Reclaim {size}", { size: size(s.reclaimable) })}</span></div>
+    <p>${desc}</p>
+    <div class="st-row">
+      <button class="btn primary" data-streclaim>${WIN ? tr("Compact disk…") : tr("Reclaim space")}</button>
+      <button class="btn" data-streclaimdismiss>${tr("Dismiss")}</button>
+    </div>
+  </div>`;
+}
+
 function storagePane() {
   const s = ui.storage;
   if (!s) return `<div class="pane"><h3>${tr("Storage")}</h3><p class="muted">${tr("Loading…")}</p></div>`;
@@ -5312,6 +5363,7 @@ function storagePane() {
   return `<div class="pane"><h3>${tr("Storage")}</h3>
     ${unavail ? storageUnavailableBox(s, false) : ""}
     ${!unavail ? storageUsage(s) : ""}
+    ${storageReclaimBanner(s, moving)}
     ${progressBox}
     ${errBox}
     ${oldRow}
@@ -9496,7 +9548,7 @@ window.kiri = {
       case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": cmpEvent(e); break;
       case "usb": usbList(e); break;
       case "usbdone": usbDone(e); break;
-      case "buildpruned": ui.bwPruning = false; toast(e.error ? "error" : "ok", e.error ? tr("Couldn't clear the build cache: {error}", { error: e.error }) : e.freed ? tr("Build cache cleared: freed {size}", { size: size(e.freed) }) : tr("Build cache cleared")); if (ui.view === "settings") render(); break;
+      case "buildpruned": ui.bwPruning = false; send("diskusage"); toast(e.error ? "error" : "ok", e.error ? tr("Couldn't clear the build cache: {error}", { error: e.error }) : e.freed ? tr("Build cache cleared: freed {size}", { size: size(e.freed) }) : tr("Build cache cleared")); if (ui.view === "settings") render(); break;
       case "hub":
         (e.kind === "search" ? pp.search : pp.tags).set(e.key, e.error ? { error: e.error } : { items: e.items || [] });
         if (pp.open && pp.mode === "search" && e.kind === "search") ppList();
@@ -9716,6 +9768,7 @@ window.kiri = {
           stopRestartOverlay();
         }
         if (e.reclaimable > 0) ui.stReclaimed = null;
+        if (e.state === "ok" && typeof e.reclaimable === "number" && e.reclaimable <= ST_RECLAIM_BANNER_MIN && stReclaimDismissedBytes() > 0) setStReclaimDismissed(0);
         if (ui.view === "settings" || e.state === "unavailable" || wasUnavail) render();
         break;
       }
@@ -9726,6 +9779,7 @@ window.kiri = {
           toast("error", tr("Couldn't reclaim disk space: {error}", { error: e.error }));
         } else {
           ui.stReclaimed = e;
+          if (!(e.reclaimable > ST_RECLAIM_BANNER_MIN)) setStReclaimDismissed(0);
           if (ui.storage && e.after != null) {
             ui.storage = { ...ui.storage, disk_host: e.after, ...(e.in_use != null ? { disk_in_use: e.in_use } : {}), reclaimable: e.reclaimable ?? 0 };
           }
@@ -9850,8 +9904,9 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-g]"))) projectAsk(el.dataset.project, el.dataset.g);
   else if ((el = t("[data-group]"))) toggleGroup(el);
   else if (composeClick(t)) {}
-  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") { send("storage"); send("diskusage"); } if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
+  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") { send("storage"); send("diskusage"); } if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); send("diskusage"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
   else if (t("[data-stpick]")) { ui.stErr = ""; send("storagepick"); }
+  else if (t("[data-streclaimdismiss]")) { setStReclaimDismissed(ui.storage?.reclaimable || 0); render(); }
   else if (t("[data-streclaim]")) {
     if (WIN) {
       confirmRemove(tr("Compact WSL disk?"), tr("Compacting {vhdx} returns unused space to Windows and briefly restarts Kiri's engine and running containers.", { vhdx: '<span class="mono">ext4.vhdx</span>' }), tr("Compact disk"), () => { ui.stReclaiming = true; ui.stReclaimed = null; startRestartOverlay("reclaim", tr("Compacting {vhdx} and restarting the engine…", { vhdx: '<span class="mono">ext4.vhdx</span>' }), tr("Restarting engine…")); send("storagereclaim"); render(); }, "primary");

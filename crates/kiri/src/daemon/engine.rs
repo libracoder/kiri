@@ -3820,6 +3820,20 @@ impl Engine {
         c.save();
     }
 
+    #[cfg(test)]
+    pub(super) fn set_running_paused_for_test(&self, id: &str, paused: bool) {
+        let mut st = self.lock();
+        if let Some(c) = st.containers.get_mut(id) {
+            c.status = Status::Running;
+            c.paused = paused;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn exec_count_for_test(&self) -> usize {
+        self.lock().execs.len()
+    }
+
     /// Queries `(in_use, capacity)` of the guest data disk while the VM is
     /// awake without waking a sleeping VM.
     #[cfg(target_os = "macos")]

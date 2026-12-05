@@ -294,7 +294,7 @@ fn platform_matches(template: &str, arch: &str) -> bool {
     template.split(';').next().is_some_and(|p| p.trim().eq_ignore_ascii_case(arch))
 }
 
-fn staged_in(dir: &Path) -> Option<String> {
+fn staged_version_in(dir: &Path, current: &str) -> Option<String> {
     if let Ok(bytes) = std::fs::read(dir.join("release.json"))
         && let Ok(rel) = serde_json::from_slice::<Release>(&bytes)
     {
@@ -302,7 +302,7 @@ fn staged_in(dir: &Path) -> Option<String> {
         if is_version(&version)
             && valid_sha256_hex(&rel.sha256)
             && dir.join(format!("Kiri-{version}.msi")).is_file()
-            && newer(&version, CURRENT)
+            && newer(&version, current)
         {
             return Some(version);
         }
@@ -310,7 +310,61 @@ fn staged_in(dir: &Path) -> Option<String> {
     }
     let raw = std::fs::read_to_string(dir.join("version")).ok()?;
     let version = raw.trim().strip_prefix('v').unwrap_or(raw.trim()).to_owned();
-    (is_version(&version) && dir.join(format!("Kiri-{version}.msi")).is_file() && newer(&version, CURRENT)).then_some(version)
+    (is_version(&version) && dir.join(format!("Kiri-{version}.msi")).is_file() && newer(&version, current)).then_some(version)
+}
+
+fn staged_in(dir: &Path) -> Option<String> {
+    staged_version_in(dir, CURRENT)
+}
+
+fn is_stray_msi_or_part(name: &str, keep_msi: Option<&str>) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".part") {
+        return true;
+    }
+    lower.starts_with("kiri-")
+        && lower.ends_with(".msi")
+        && keep_msi.is_none_or(|keep| !lower.eq_ignore_ascii_case(keep))
+}
+
+/// Cleans stale installers and partial downloads from `dir`:
+/// - When a valid staged update newer than `current` exists, preserves it and
+///   only removes stray `Kiri-*.msi` / `*.part` files that do not match it.
+/// - Otherwise selectively deletes `Kiri-*.msi` and `*.part` files first, then
+///   attempts `remove_dir_all`, so a locked `.log` file never blocks reclaiming
+///   large installer files.
+fn clean_stale_in(dir: &Path, current: &str) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let valid = staged_version_in(dir, current);
+    let keep_msi = valid.as_deref().map(|v| format!("Kiri-{v}.msi"));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if is_stray_msi_or_part(name, keep_msi.as_deref()) {
+                let p = entry.path();
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    if valid.is_none() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Removes stale staged updates or partial `.msi.part` downloads on startup.
+#[cfg(windows)]
+pub fn clean_stale() {
+    if RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(dir) = stage_dir() else { return };
+    clean_stale_in(&dir, CURRENT);
 }
 
 /// `%LOCALAPPDATA%\Kiri` — refuses to fall back to `.` or world-writable `%TEMP%`.
@@ -1440,5 +1494,51 @@ mod tests {
         assert!(!super::platform_matches("x64;1033", "arm64"));
         assert!(!super::platform_matches("Arm64;1033", "x64"));
         assert!(!super::platform_matches("Intel;1033", "x64"));
+    }
+
+    #[test]
+    fn clean_stale_reclaims_old_or_partial_msis_even_with_locked_log_and_keeps_valid_newer() {
+        let root = std::env::temp_dir().join(format!("kiri-win-update-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stage = root.join("updates");
+
+        // 1. Version equal to current in release.json -> selective delete of Kiri-*.msi & .part + dir cleanup.
+        std::fs::create_dir_all(&stage).unwrap();
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let rel = Release { version: "0.2.0".into(), url: "https://download.runkiri.com/Kiri-0.2.0-x86_64.msi".into(), sha256: sha.into(), ..Default::default() };
+        std::fs::write(stage.join("release.json"), serde_json::to_vec(&rel).unwrap()).unwrap();
+        std::fs::write(stage.join("version"), "0.2.0").unwrap();
+        std::fs::write(stage.join("Kiri-0.2.0.msi"), b"msi").unwrap();
+        std::fs::write(stage.join("Kiri.msi.part"), b"part").unwrap();
+        super::clean_stale_in(&stage, "0.2.0");
+        assert!(!stage.exists(), "stale same-version stage dir should be removed");
+
+        // 2. Stray MSI/part without version/release.json or with an open log file: MSI & .part are removed first.
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("version"), "0.1.9").unwrap();
+        std::fs::write(stage.join("Kiri-0.1.9.msi"), b"old msi").unwrap();
+        std::fs::write(stage.join("Kiri.msi.part"), b"partial").unwrap();
+        let log_file = std::fs::File::create(stage.join("update.log")).unwrap();
+        super::clean_stale_in(&stage, "0.2.0");
+        drop(log_file);
+        assert!(!stage.join("Kiri-0.1.9.msi").exists(), "old MSI deleted selectively");
+        assert!(!stage.join("Kiri.msi.part").exists(), "partial download deleted selectively");
+
+        // 3. Valid newer staged MSI stays, while stray older MSI and .part beside it are reclaimed.
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage).unwrap();
+        let newer_rel = Release { version: "0.3.0".into(), url: "https://download.runkiri.com/Kiri-0.3.0-x86_64.msi".into(), sha256: sha.into(), ..Default::default() };
+        std::fs::write(stage.join("release.json"), serde_json::to_vec(&newer_rel).unwrap()).unwrap();
+        std::fs::write(stage.join("version"), "0.3.0").unwrap();
+        std::fs::write(stage.join("Kiri-0.3.0.msi"), b"newer msi").unwrap();
+        std::fs::write(stage.join("Kiri-0.1.8.msi"), b"stray msi").unwrap();
+        std::fs::write(stage.join("Kiri.msi.part"), b"stray part").unwrap();
+        super::clean_stale_in(&stage, "0.2.0");
+        assert!(stage.join("Kiri-0.3.0.msi").is_file(), "valid newer staged MSI must stay");
+        assert!(stage.join("release.json").is_file(), "valid release metadata must stay");
+        assert!(!stage.join("Kiri-0.1.8.msi").exists(), "stray MSI removed");
+        assert!(!stage.join("Kiri.msi.part").exists(), "stray .part removed");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
