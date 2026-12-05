@@ -2,30 +2,68 @@
 //! node (`localhost_ref`, or the legacy `localhost/<path>`), and the
 //! container runs under what it holds, or is not created.
 //!
-//! containerd reads that file as it is named. Kiri reads it only:
-//! - below `seccomp_root` in `/etc/kiri/cri.toml`, by default the kubelet's
-//!   `/var/lib/kubelet/seccomp` (set it where the kubelet's `--root-dir` is
-//!   elsewhere);
-//! - through `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` from that root, so
-//!   neither `..` nor a symbolic link leads out of it;
-//! - when it is a regular file owned by root, of at most [`MAX_PROFILE`]
-//!   bytes, holding one JSON object with the keys of a profile: the OCI
-//!   spec's, Docker's `archMap`, and the Security Profiles Operator's own
-//!   `state`, `disabled` and `baseProfileName` (it writes its whole spec,
-//!   with the base profile's rules already merged in). Those last four
-//!   filter nothing and are dropped, as containerd drops them; any other key
-//!   is refused.
+//! containerd and CRI-O read that file wherever it is. Kiri reads it only
+//! from a root that `/etc/kiri/cri.toml` trusts:
 //!
-//! The profile is compiled by [`super::compile`] when the container's spec
-//! is lowered, so one Kiri cannot apply fails the create too. Anything wrong
-//! is an error: Kiri's default filter never stands in for the file.
+//! - `seccomp_root`, by default the kubelet's `/var/lib/kubelet/seccomp`
+//!   (set it where the kubelet's `--root-dir` is elsewhere). Only root may
+//!   own what is in it.
+//! - each `[[seccomp_trusted_root]]`, with the uids that may own what is in
+//!   it. There are none unless they are listed.
+//!
+//! `/` is never a root, and neither is anything on procfs or sysfs. The
+//! Security Profiles Operator, for example, makes
+//! `/var/lib/kubelet/seccomp/operator` a link to its own root, where its
+//! daemon writes each profile as uid 65535; its pods load only with:
+//!
+//! ```toml
+//! seccomp_root = "/var/lib/kubelet/seccomp"   # the default
+//!
+//! [[seccomp_trusted_root]]
+//! path = "/var/lib/security-profiles-operator"
+//! owners = [0, 65535]
+//! ```
+//!
+//! How a reference is read ([`load`]):
+//! 1. It must be an absolute path without `.` or `..`. It is opened with
+//!    `O_PATH`, which reads nothing, following its links but no magic link
+//!    (`/proc/<pid>/root`); the kernel then says where it leads.
+//! 2. That place must lie beneath a root, as the root is reached now (a
+//!    root may itself be reached through links, as a moved `--root-dir`
+//!    is). The longest such root is the one.
+//! 3. It is opened again from `/`, one name at a time, each from the
+//!    directory above it with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|
+//!    RESOLVE_NO_MAGICLINKS)`, so no link is followed. Each directory down to
+//!    the root must be owned by root, and the root, each directory below it
+//!    and the file by one of the root's owners. None may be writable by
+//!    group or others, or lie on procfs or sysfs.
+//! 4. What is found so must be a regular file, and the very file (device
+//!    and inode) the reference led to, or nothing is read: a link changed
+//!    in between cannot lead anywhere else. Only then is it opened for
+//!    reading, through its own descriptor, so a device or FIFO never is.
+//! 5. It must be at most [`MAX_PROFILE`] bytes of one JSON object with the
+//!    keys of a profile: the OCI spec's, Docker's `archMap`, and the Security
+//!    Profiles Operator's own `state`, `disabled` and `baseProfileName` (it
+//!    writes its whole spec, with the base profile's rules already merged
+//!    in). Those last four filter nothing and are dropped, as containerd's
+//!    decoder drops them; any other key is refused.
+//!
+//! `cri.toml` is read again for each profile: a change needs no restart, and
+//! a file that cannot be read fails only the creates made while it cannot.
+//! The profile is compiled by [`super::compile`] when the container is
+//! created, so one Kiri cannot apply fails the create too. Anything wrong is
+//! an error: Kiri's default filter never stands in for the file.
+
+use serde_json::Value;
 
 /// The kubelet's own seccomp root, under its default `--root-dir`.
 pub const DEFAULT_ROOT: &str = "/var/lib/kubelet/seccomp";
 
 /// The node's CRI settings.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const CONFIG: &str = "/etc/kiri/cri.toml";
+
+/// The table that adds a trusted root.
+pub const TRUSTED: &str = "seccomp_trusted_root";
 
 /// Far above any real profile (Docker's default is about 20 KiB), and far
 /// below the 1 MiB a container's spec may take.
@@ -39,32 +77,94 @@ const KEYS: [&str; 7] = ["defaultAction", "defaultErrnoRet", "architectures", "f
 /// own spec.
 const DROPPED: [&str; 4] = ["archMap", "state", "disabled", "baseProfileName"];
 
-/// `seccomp_root` from the text of `cri.toml` (`None`: there is no file),
-/// or [`DEFAULT_ROOT`]. Only that top-level key is read here, as a TOML
-/// string without escapes; anything else about it is an error.
-pub fn root_from(toml: Option<&str>) -> Result<String, String> {
-    let mut found = None;
-    for line in toml.unwrap_or_default().lines() {
+/// A directory profiles are read from, and the uids that may own what is
+/// in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub path: String,
+    pub owners: Vec<u32>,
+}
+
+/// The roots the text of `cri.toml` gives (`None`: there is no file):
+/// `seccomp_root` (or [`DEFAULT_ROOT`]) first, owned by root, then each
+/// `[[seccomp_trusted_root]]`. Only those keys are read here, each value on
+/// its line: a path as a TOML string without escapes, owners as a list of
+/// uids. Anything else about them is an error.
+pub fn config_from(toml: Option<&str>) -> Result<Vec<Root>, String> {
+    #[derive(PartialEq)]
+    enum At {
+        Top,
+        Trusted,
+        Other,
+    }
+    let mut at = At::Top;
+    let mut root = None;
+    let mut extra: Vec<(Option<&str>, Option<Vec<u32>>)> = Vec::new();
+    for (n, line) in toml.unwrap_or_default().lines().enumerate() {
         let line = line.trim();
-        if line.starts_with('[') {
-            break; // a table: top-level keys come first
-        }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        if key.trim() != "seccomp_root" {
+        let bad = |what: String| format!("{CONFIG}, line {}: {what}", n + 1);
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if found.is_some() {
-            return Err(format!("{CONFIG}: seccomp_root is set twice"));
+        if let Some(header) = line.strip_prefix('[') {
+            let table = header.strip_prefix('[').and_then(|t| t.split_once("]]")).map(|(t, _)| t.trim());
+            at = if table == Some(TRUSTED) {
+                extra.push((None, None));
+                At::Trusted
+            } else {
+                At::Other
+            };
+            continue;
         }
-        found = Some(string(value.trim()).ok_or_else(|| format!("{CONFIG}: seccomp_root must be a quoted path without escapes"))?);
+        let Some((key, value)) = line.split_once('=') else {
+            if at == At::Trusted {
+                return Err(bad(format!("{line:?} in [[{TRUSTED}]] is not a key = value line")));
+            }
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match at {
+            At::Top if key == "seccomp_root" => {
+                if root.is_some() {
+                    return Err(bad("seccomp_root is set twice".into()));
+                }
+                root = Some(string(value).ok_or_else(|| bad("seccomp_root must be a quoted path without escapes".into()))?);
+            }
+            At::Top | At::Other => {}
+            At::Trusted => {
+                let e = extra.last_mut().expect("a table was opened");
+                match key {
+                    "path" if e.0.is_none() => e.0 = Some(string(value).ok_or_else(|| bad("path must be a quoted path without escapes".into()))?),
+                    "owners" if e.1.is_none() => e.1 = Some(uids(value).ok_or_else(|| bad("owners must be a list of uids, such as [0, 65535]".into()))?),
+                    "path" | "owners" => return Err(bad(format!("{key} is set twice"))),
+                    k => return Err(bad(format!("unknown key {k:?} in [[{TRUSTED}]]"))),
+                }
+            }
+        }
     }
-    let root = found.unwrap_or(DEFAULT_ROOT);
-    let ok = root.starts_with('/') && !root.contains('\0') && !root.split('/').any(|c| c == "." || c == "..");
-    if !ok {
-        return Err(format!("{CONFIG}: seccomp_root {root:?} must be an absolute path without . or .."));
+    let mut roots = vec![Root { path: dir("seccomp_root", root.unwrap_or(DEFAULT_ROOT))?, owners: vec![0] }];
+    for (path, owners) in extra {
+        let path = path.ok_or_else(|| format!("{CONFIG}: a [[{TRUSTED}]] has no path"))?;
+        let owners = owners.ok_or_else(|| format!("{CONFIG}: [[{TRUSTED}]] {path:?} has no owners"))?;
+        let path = dir(TRUSTED, path)?;
+        if roots.iter().any(|r| r.path == path) {
+            return Err(format!("{CONFIG}: {path} is listed twice"));
+        }
+        roots.push(Root { path, owners });
     }
-    let trimmed = root.trim_end_matches('/');
-    Ok(if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() })
+    Ok(roots)
+}
+
+/// A root as written: absolute, without `.` or `..`, and not `/`.
+fn dir(key: &str, p: &str) -> Result<String, String> {
+    if !p.starts_with('/') || p.contains('\0') || p.split('/').any(|c| c == "." || c == "..") {
+        return Err(format!("{CONFIG}: {key} {p:?} must be an absolute path without . or .."));
+    }
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("{CONFIG}: {key} must not be /: profiles are read only from a directory kept for them"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// A TOML basic ("...") or literal ('...') string with nothing after it
@@ -77,43 +177,66 @@ fn string(v: &str) -> Option<&str> {
     (!(q == '"' && s.contains('\\')) && (rest.is_empty() || rest.starts_with('#'))).then_some(s)
 }
 
-/// The configured root, read once.
-#[cfg(target_os = "linux")]
-pub fn root() -> Result<&'static str, String> {
-    static ROOT: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
-    let r = ROOT.get_or_init(|| match std::fs::read_to_string(CONFIG) {
-        Ok(text) => root_from(Some(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => root_from(None),
-        Err(e) => Err(format!("{CONFIG}: {e}")),
-    });
-    r.as_deref().map_err(Clone::clone)
+/// A one-line TOML list of uids, not empty, with nothing after it but a
+/// comment.
+fn uids(v: &str) -> Option<Vec<u32>> {
+    let (list, rest) = v.strip_prefix('[')?.split_once(']')?;
+    let rest = rest.trim();
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    let ids: Option<Vec<u32>> = list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| s.parse::<u32>().ok().filter(|u| *u != u32::MAX)).collect();
+    ids.filter(|l| !l.is_empty())
 }
 
-/// The path below `root` that `reference` names, checked by its text: it
-/// must be absolute, without `.` or `..`, and under the root.
-pub fn below(root: &str, reference: &str) -> Result<String, String> {
-    let name = || format!("seccomp profile {reference:?}");
+/// The roots in `cri.toml`, read now; no file gives the defaults.
+#[cfg(target_os = "linux")]
+pub fn config() -> Result<Vec<Root>, String> {
+    config_at(std::path::Path::new(CONFIG))
+}
+
+fn config_at(path: &std::path::Path) -> Result<Vec<Root>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => config_from(Some(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => config_from(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// A reference's text: an absolute path without `.` or `..`.
+pub fn check_reference(reference: &str) -> Result<(), String> {
     if !reference.starts_with('/') || reference.contains('\0') {
-        return Err(format!("{}: the path must be absolute", name()));
+        return Err(format!("seccomp profile {reference:?}: the path must be absolute"));
     }
-    let parts: Vec<&str> = reference.split('/').filter(|c| !c.is_empty()).collect();
-    if parts.iter().any(|c| *c == "." || *c == "..") {
-        return Err(format!("{}: . and .. are refused", name()));
+    if reference.split('/').any(|c| c == "." || c == "..") {
+        return Err(format!("seccomp profile {reference:?}: . and .. are refused"));
     }
-    let base: Vec<&str> = root.split('/').filter(|c| !c.is_empty()).collect();
-    if parts.len() <= base.len() || parts[..base.len()] != base[..] {
-        return Err(format!("{} is outside the seccomp root {root} (seccomp_root in {CONFIG})", name()));
-    }
-    Ok(parts[base.len()..].join("/"))
+    Ok(())
 }
 
-/// The profile `reference` names, read below `root` and checked; `owner` is
-/// the uid the file must belong to (root's, but for the tests).
+/// The names of `path` below the directory `root`, both as the kernel
+/// gives them (absolute, without links); `None` unless it is below it.
+pub fn below<'a>(root: &str, path: &'a str) -> Option<Vec<&'a str>> {
+    let rest = path.strip_prefix(root.trim_end_matches('/'))?.strip_prefix('/')?;
+    let parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The profile `reference` names, read from the root it leads into and
+/// checked (see the module's text).
 #[cfg(target_os = "linux")]
-pub fn load(root: &str, reference: &str, owner: u32) -> Result<serde_json::Value, String> {
-    use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd};
+pub fn load(roots: &[Root], reference: &str) -> Result<Value, String> {
+    walk::load("/", &[0], roots, reference)
+}
+
+#[cfg(target_os = "linux")]
+mod walk {
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    use super::{below, check_reference, profile, Root, CONFIG, MAX_PROFILE};
+    use serde_json::Value;
 
     #[repr(C)]
     struct OpenHow {
@@ -124,48 +247,167 @@ pub fn load(root: &str, reference: &str, owner: u32) -> Result<serde_json::Value
     const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
     const RESOLVE_BENEATH: u64 = 0x08;
+    /// One name below a directory already checked, through no link.
+    const STEP: u64 = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+    const SYSFS_MAGIC: i64 = 0x6265_6572;
 
-    let rel = below(root, reference)?;
-    let name = || format!("seccomp profile {reference:?}");
-    // The root itself may be reached through links (a moved --root-dir).
-    let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(root).map_err(|e| format!("seccomp root {root}: {e}"))?;
-    let path = std::ffi::CString::new(rel).map_err(|_| format!("{}: the path must be absolute", name()))?;
-    // O_NONBLOCK: a FIFO planted there opens at once and is refused below.
-    let how = OpenHow { flags: (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS };
-    // SAFETY: openat2 with a valid dirfd, a NUL-terminated path and an
-    // open_how of the stated size; the result is owned right away.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, dir.as_raw_fd(), path.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
-    if fd < 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(match e.raw_os_error() {
+    /// `openat2` for the path only (`O_PATH`): nothing is read or opened.
+    fn open_path(dir: RawFd, path: &str, flags: i32, resolve: u64) -> io::Result<OwnedFd> {
+        let path = std::ffi::CString::new(path).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let how = OpenHow { flags: (flags | libc::O_PATH | libc::O_CLOEXEC) as u64, mode: 0, resolve };
+        // SAFETY: openat2 with a NUL-terminated path and an open_how of the
+        // stated size; the result is owned right away.
+        let fd = unsafe { libc::syscall(libc::SYS_openat2, dir, path.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    }
+
+    fn stat(fd: &OwnedFd) -> io::Result<libc::stat> {
+        // SAFETY: fstat fills a zeroed stat on a descriptor we hold.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn fs_type(fd: &OwnedFd) -> io::Result<i64> {
+        // SAFETY: fstatfs fills a zeroed statfs on a descriptor we hold.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Ok(st.f_type as i64)
+    }
+
+    /// Where a descriptor is, as the kernel says.
+    fn path_of(fd: &OwnedFd) -> io::Result<String> {
+        let p = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        p.into_os_string().into_string().map_err(|_| io::Error::other("the path is not UTF-8"))
+    }
+
+    fn same(a: &libc::stat, b: &libc::stat) -> bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    fn who(owners: &[u32]) -> String {
+        match owners {
+            [0] => "only root".to_owned(),
+            _ => format!("only uids {}", owners.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    /// Whether what `fd` holds can be trusted: on neither procfs nor sysfs,
+    /// owned by one of `owners`, writable by neither group nor others.
+    fn check(fd: &OwnedFd, owners: &[u32], what: &dyn Fn() -> String) -> Result<libc::stat, String> {
+        let st = stat(fd).map_err(|e| format!("{}: {e}", what()))?;
+        match fs_type(fd).map_err(|e| format!("{}: {e}", what()))? {
+            PROC_SUPER_MAGIC => return Err(format!("{} is on procfs", what())),
+            SYSFS_MAGIC => return Err(format!("{} is on sysfs", what())),
+            _ => {}
+        }
+        if !owners.contains(&st.st_uid) {
+            return Err(format!("{} is owned by uid {}: {} may own it", what(), st.st_uid, who(owners)));
+        }
+        if st.st_mode & 0o022 != 0 {
+            return Err(format!("{} is writable by group or others", what()));
+        }
+        Ok(st)
+    }
+
+    /// [`super::load`], with the walk starting at `top`, whose directories
+    /// down to a root `above` must own (`/` and root, but for the tests).
+    pub fn load(top: &str, above: &[u32], roots: &[Root], reference: &str) -> Result<Value, String> {
+        check_reference(reference)?;
+        let name = || format!("seccomp profile {reference:?}");
+        // Where the reference leads, its links followed: nothing is read.
+        let target = open_path(libc::AT_FDCWD, reference, 0, RESOLVE_NO_MAGICLINKS).map_err(|e| match e.raw_os_error() {
             Some(libc::ENOENT) => format!("{}: no such file", name()),
-            Some(libc::ELOOP) => format!("{}: a symbolic link on its path is refused", name()),
-            Some(libc::EXDEV) => format!("{} leads outside the seccomp root {root}", name()),
+            Some(libc::ELOOP) => format!("{}: too many links, or a magic link, on its path", name()),
             Some(libc::ENOSYS) => format!("{}: reading it needs openat2 (Linux 5.6 or later)", name()),
             _ => format!("{}: {e}", name()),
-        });
+        })?;
+        let led_to = stat(&target).map_err(|e| format!("{}: {e}", name()))?;
+        let resolved = path_of(&target).map_err(|e| format!("{}: {e}", name()))?;
+
+        // The root it lies beneath, each root as it is reached now.
+        let mut found: Option<(&Root, String, OwnedFd)> = None;
+        for r in roots {
+            let fd = match open_path(libc::AT_FDCWD, &r.path, libc::O_DIRECTORY, RESOLVE_NO_MAGICLINKS) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => return Err(format!("seccomp root {}: {e}", r.path)),
+            };
+            let real = path_of(&fd).map_err(|e| format!("seccomp root {}: {e}", r.path))?;
+            if real == "/" {
+                return Err(format!("seccomp root {} leads to /: profiles are read only from a directory kept for them", r.path));
+            }
+            if below(&real, &resolved).is_some() && found.as_ref().is_none_or(|(_, f, _)| real.len() > f.len()) {
+                found = Some((r, real, fd));
+            }
+        }
+        let Some((root, real, root_fd)) = found else {
+            let first = roots.first().map_or(super::DEFAULT_ROOT, |r| r.path.as_str());
+            let others = if roots.len() > 1 { " and every trusted root" } else { "" };
+            return Err(format!("{} is outside the seccomp root {first}{others} (seccomp_root and [[{}]] in {CONFIG})", name(), super::TRUSTED));
+        };
+
+        // From the top down to the root, one name at a time.
+        let to_root = below(top, &real).ok_or_else(|| format!("seccomp root {real} is not below {top}"))?;
+        let mut dir = open_path(libc::AT_FDCWD, top, libc::O_DIRECTORY, RESOLVE_NO_SYMLINKS).map_err(|e| format!("{top}: {e}"))?;
+        check(&dir, above, &|| format!("{}: directory {top}", name()))?;
+        let mut path = top.trim_end_matches('/').to_owned();
+        for (i, c) in to_root.iter().enumerate() {
+            path = format!("{path}/{c}");
+            dir = open_path(dir.as_raw_fd(), c, libc::O_DIRECTORY, STEP).map_err(|e| format!("seccomp root {} changed while {} was read: {path}: {e}", root.path, name()))?;
+            let owners = if i + 1 == to_root.len() { &root.owners[..] } else { above };
+            check(&dir, owners, &|| format!("{}: directory {path}", name()))?;
+        }
+        let root_now = stat(&root_fd).map_err(|e| format!("seccomp root {}: {e}", root.path))?;
+        if !same(&stat(&dir).map_err(|e| format!("{path}: {e}"))?, &root_now) {
+            return Err(format!("seccomp root {} changed while {} was read", root.path, name()));
+        }
+
+        // Below the root: each directory, then the file.
+        let parts = below(&real, &resolved).expect("found below it");
+        for (i, c) in parts.iter().enumerate() {
+            path = format!("{path}/{c}");
+            let last = i + 1 == parts.len();
+            let fd = open_path(dir.as_raw_fd(), c, if last { libc::O_NOFOLLOW } else { libc::O_DIRECTORY }, STEP).map_err(|e| format!("{} changed while it was read: {path}: {e}", name()))?;
+            if last && stat(&fd).map_err(|e| format!("{}: {e}", name()))?.st_mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(format!("{} is not a regular file", name()));
+            }
+            check(&fd, &root.owners, &|| if last { name() } else { format!("{}: directory {path}", name()) })?;
+            dir = fd;
+        }
+        if !same(&stat(&dir).map_err(|e| format!("{}: {e}", name()))?, &led_to) {
+            return Err(format!("{} changed while it was read", name()));
+        }
+
+        // Read through the descriptor checked: that same regular file.
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC).open(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|e| format!("{}: {e}", name()))?;
+        let meta = file.metadata().map_err(|e| format!("{}: {e}", name()))?;
+        if meta.dev() != led_to.st_dev as u64 || meta.ino() != led_to.st_ino as u64 {
+            return Err(format!("{} changed while it was read", name()));
+        }
+        let mut text = String::new();
+        file.take(MAX_PROFILE + 1).read_to_string(&mut text).map_err(|e| format!("{}: {e}", name()))?;
+        if text.len() as u64 > MAX_PROFILE {
+            return Err(format!("{} is larger than {MAX_PROFILE} bytes", name()));
+        }
+        profile(&text).map_err(|e| format!("{}: {e}", name()))
     }
-    // SAFETY: a fresh descriptor nothing else owns.
-    let file = unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) };
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", name()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", name()));
-    }
-    if meta.uid() != owner {
-        return Err(format!("{} is owned by uid {}: only root's profiles are read", name(), meta.uid()));
-    }
-    let mut text = String::new();
-    file.take(MAX_PROFILE + 1).read_to_string(&mut text).map_err(|e| format!("{}: {e}", name()))?;
-    if text.len() as u64 > MAX_PROFILE {
-        return Err(format!("{} is larger than {MAX_PROFILE} bytes", name()));
-    }
-    profile(&text).map_err(|e| format!("{}: {e}", name()))
 }
 
 /// A profile file's text as the spec's `linux.seccomp`: one JSON object
 /// with the OCI keys, the [`DROPPED`] ones taken out.
-pub fn profile(text: &str) -> Result<serde_json::Value, String> {
-    let mut v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+pub fn profile(text: &str) -> Result<Value, String> {
+    let mut v: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
     let o = v.as_object_mut().ok_or("not a JSON object")?;
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str()) && !DROPPED.contains(&k.as_str())) {
         return Err(format!("unknown key {k:?}"));
@@ -178,30 +420,78 @@ pub fn profile(text: &str) -> Result<serde_json::Value, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_root_comes_from_cri_toml() {
-        assert_eq!(root_from(None).unwrap(), DEFAULT_ROOT);
-        assert_eq!(root_from(Some("node = true\n")).unwrap(), DEFAULT_ROOT);
-        assert_eq!(root_from(Some("# c\nnode = true\nseccomp_root = \"/data/kubelet/seccomp/\"  # moved\n")).unwrap(), "/data/kubelet/seccomp");
-        assert_eq!(root_from(Some("seccomp_root='/srv/k'\n")).unwrap(), "/srv/k");
-        assert_eq!(root_from(Some("seccomp_root = \"/\"")).unwrap(), "/");
-        // A key in a table is not the top-level one.
-        assert_eq!(root_from(Some("[cni]\nseccomp_root = \"/x\"\n")).unwrap(), DEFAULT_ROOT);
-        for bad in ["seccomp_root = /x", "seccomp_root = \"x/y\"", "seccomp_root = \"/a/../b\"", "seccomp_root = \"/a\\\\b\"", "seccomp_root = \"/a\" b", "seccomp_root = \"/a\nseccomp_root = \"/b\""] {
-            assert!(root_from(Some(bad)).is_err(), "{bad:?} was taken");
-        }
+    fn root(path: &str, owners: &[u32]) -> Root {
+        Root { path: path.into(), owners: owners.to_vec() }
     }
 
     #[test]
-    fn references_must_lie_below_the_root() {
-        let r = "/var/lib/kubelet/seccomp";
-        assert_eq!(below(r, "/var/lib/kubelet/seccomp/operator/ns/p.json").unwrap(), "operator/ns/p.json");
-        assert_eq!(below(r, "/var/lib/kubelet/seccomp//a.json").unwrap(), "a.json");
-        assert_eq!(below("/", "/tmp/a.json").unwrap(), "tmp/a.json");
-        for bad in ["a.json", "/var/lib/kubelet/seccomp", "/var/lib/kubelet/seccomp/", "/var/lib/kubelet/seccomp/../x.json", "/var/lib/kubelet/seccomp/./a.json", "/var/lib/kubelet/seccompx/a.json", "/etc/passwd", "/var/lib/kubelet/seccomp/a\0"] {
-            assert!(below(r, bad).is_err(), "{bad:?} was taken");
+    fn the_roots_come_from_cri_toml() {
+        let only = |toml: &str| config_from(Some(toml));
+        assert_eq!(config_from(None).unwrap(), [root(DEFAULT_ROOT, &[0])]);
+        assert_eq!(only("node = true\n").unwrap(), [root(DEFAULT_ROOT, &[0])]);
+        assert_eq!(only("# c\nnode = true\nseccomp_root = \"/data/kubelet/seccomp/\"  # moved\n").unwrap(), [root("/data/kubelet/seccomp", &[0])]);
+        assert_eq!(only("seccomp_root='/srv/k'\n").unwrap(), [root("/srv/k", &[0])]);
+        // The Security Profiles Operator's root, as the docs give it.
+        let spo = "seccomp_root = \"/var/lib/kubelet/seccomp\"\n\n[[seccomp_trusted_root]]\npath = \"/var/lib/security-profiles-operator\"\nowners = [0, 65535]  # its daemon\n";
+        assert_eq!(only(spo).unwrap(), [root(DEFAULT_ROOT, &[0]), root("/var/lib/security-profiles-operator", &[0, 65535])]);
+        let two = "[[ seccomp_trusted_root ]]\nowners = [7,]\npath = '/a'\n[cni]\npath = \"x\"\n[[seccomp_trusted_root]]\npath = \"/b/\"\nowners = [0]\n";
+        assert_eq!(only(two).unwrap(), [root(DEFAULT_ROOT, &[0]), root("/a", &[7]), root("/b", &[0])]);
+        // A key in another table is not the top-level one.
+        assert_eq!(only("[cni]\nseccomp_root = \"/x\"\n").unwrap(), [root(DEFAULT_ROOT, &[0])]);
+        let t = |body: &str| format!("[[seccomp_trusted_root]]\n{body}");
+        for bad in [
+            "seccomp_root = /x".to_owned(),
+            "seccomp_root = \"x/y\"".into(),
+            "seccomp_root = \"/a/../b\"".into(),
+            "seccomp_root = \"/a\\\\b\"".into(),
+            "seccomp_root = \"/a\" b".into(),
+            "seccomp_root = \"/a\nseccomp_root = \"/b\"".into(),
+            // `/` is never a root.
+            "seccomp_root = \"/\"".into(),
+            "seccomp_root = \"//\"".into(),
+            t("path = \"/\"\nowners = [0]"),
+            t("path = \"/a\""),
+            t("owners = [0]"),
+            t("path = \"/a\"\nowners = []"),
+            t("path = \"/a\"\nowners = [-1]"),
+            t("path = \"/a\"\nowners = [4294967295]"),
+            t("path = \"/a\"\nowners = 0"),
+            t("path = \"/a\"\nowners = [0]\nowners = [1]"),
+            t("path = \"/a\"\nowners = [0]\nmode = 1"),
+            t("path = \"/var/lib/kubelet/seccomp\"\nowners = [0]"),
+        ] {
+            assert!(only(&bad).is_err(), "{bad:?} was taken");
         }
-        assert!(below(r, "/etc/a.json").unwrap_err().contains("outside the seccomp root"));
+        assert!(only("seccomp_root = \"/\"").unwrap_err().contains("must not be /"));
+    }
+
+    /// A `cri.toml` that cannot be read fails the creates made then, and is
+    /// read again for the next one: the error is not kept.
+    #[test]
+    fn a_config_error_is_not_kept() {
+        let dir = std::env::temp_dir().join(format!("kiri-seccomp-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = dir.join("cri.toml");
+        std::fs::create_dir_all(&at).unwrap(); // a directory, which cannot be read as the file
+        assert!(config_at(&at).is_err());
+        std::fs::remove_dir(&at).unwrap();
+        assert_eq!(config_at(&at).unwrap(), [root(DEFAULT_ROOT, &[0])]);
+        std::fs::write(&at, "seccomp_root = \"/srv/k\"\n").unwrap();
+        assert_eq!(config_at(&at).unwrap(), [root("/srv/k", &[0])]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn references_are_plain_absolute_paths() {
+        assert!(check_reference("/var/lib/kubelet/seccomp/operator/ns/p.json").is_ok());
+        for bad in ["a.json", "/var/lib/kubelet/seccomp/../x.json", "/var/lib/kubelet/seccomp/./a.json", "/var/lib/kubelet/seccomp/a\0"] {
+            assert!(check_reference(bad).is_err(), "{bad:?} was taken");
+        }
+        assert_eq!(below("/var/lib/k", "/var/lib/k/a/b.json").unwrap(), ["a", "b.json"]);
+        assert_eq!(below("/", "/tmp/a.json").unwrap(), ["tmp", "a.json"]);
+        for (r, p) in [("/var/lib/k", "/var/lib/k"), ("/var/lib/k", "/var/lib/kx/a.json"), ("/var/lib/k", "/etc/a.json")] {
+            assert!(below(r, p).is_none(), "{p} below {r}");
+        }
     }
 
     #[test]
@@ -215,40 +505,195 @@ mod tests {
         assert!(profile(r#"{"defaultAction":"SCMP_ACT_ALLOW","comment":"x"}"#).unwrap_err().contains("comment"));
     }
 
-    /// The checks on the file itself, in a root of the test's own (owned by
-    /// the user running it, which stands for root here).
+    /// The tree the file tests read from, under a top of the test's own
+    /// (owned by the user running it, who stands for root here).
+    #[cfg(target_os = "linux")]
+    struct Tree {
+        top: std::path::PathBuf,
+        me: u32,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Tree {
+        fn new(name: &str) -> Tree {
+            let top = std::env::temp_dir().join(format!("kiri-seccomp-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            std::fs::create_dir_all(&top).unwrap();
+            // SAFETY: geteuid cannot fail.
+            let t = Tree { top, me: unsafe { libc::geteuid() } };
+            t.mode("", 0o755);
+            t
+        }
+        fn at(&self, p: &str) -> String {
+            format!("{}/{p}", self.top.display()).trim_end_matches('/').to_owned()
+        }
+        fn mode(&self, p: &str, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.at(p), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fn dir(&self, p: &str) {
+            let mut sofar = String::new();
+            for c in p.split('/') {
+                sofar = if sofar.is_empty() { c.to_owned() } else { format!("{sofar}/{c}") };
+                let _ = std::fs::create_dir(self.at(&sofar));
+                self.mode(&sofar, 0o755);
+            }
+        }
+        fn file(&self, p: &str, text: &str) {
+            std::fs::write(self.at(p), text).unwrap();
+            self.mode(p, 0o644);
+        }
+        fn link(&self, p: &str, to: &str) {
+            std::os::unix::fs::symlink(to, self.at(p)).unwrap();
+        }
+        fn load(&self, roots: &[Root], reference: &str) -> Result<Value, String> {
+            walk::load(&self.at(""), &[self.me], roots, reference)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.top);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const P: &str = r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["sethostname"],"action":"SCMP_ACT_ERRNO"}]}"#;
+
+    /// The checks on the file itself.
     #[cfg(target_os = "linux")]
     #[test]
     fn only_a_plain_file_below_the_root_is_read() {
-        use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("kiri-seccomp-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let root = dir.join("root");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(dir.join("outside.json"), r#"{"defaultAction":"SCMP_ACT_ALLOW"}"#).unwrap();
-        std::fs::write(root.join("sub/p.json"), r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["sethostname"],"action":"SCMP_ACT_ERRNO"}]}"#).unwrap();
-        symlink(dir.join("outside.json"), root.join("link.json")).unwrap();
-        symlink(&dir, root.join("up")).unwrap();
-        let fifo = std::ffi::CString::new(root.join("fifo.json").to_str().unwrap()).unwrap();
-        // SAFETY: a plain mkfifo on a NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        std::fs::write(root.join("big.json"), vec![b' '; MAX_PROFILE as usize + 1]).unwrap();
-        // SAFETY: geteuid cannot fail.
-        let me = unsafe { libc::geteuid() };
-        let r = root.to_str().unwrap();
-        let at = |p: &str| format!("{r}/{p}");
+        let t = Tree::new("file");
+        t.dir("k/sub");
+        t.file("outside.json", P);
+        t.file("k/sub/p.json", P);
+        t.link("k/link.json", &t.at("outside.json"));
+        t.link("k/up", &t.at(""));
+        std::fs::write(t.at("k/big.json"), vec![b' '; MAX_PROFILE as usize + 1]).unwrap();
+        t.mode("k/big.json", 0o644);
+        let roots = [root(&t.at("k"), &[t.me])];
+        let load = |p: &str| t.load(&roots, &t.at(p));
 
-        let p = load(r, &at("sub/p.json"), me).unwrap();
-        assert_eq!(p["syscalls"][0]["names"][0], "sethostname");
-        assert!(load(r, &at("missing.json"), me).unwrap_err().contains("no such file"));
-        assert!(load(r, &at("link.json"), me).unwrap_err().contains("symbolic link"));
-        assert!(load(r, &at("up/outside.json"), me).unwrap_err().contains("symbolic link"));
-        assert!(load(r, &at("../outside.json"), me).is_err());
-        assert!(load(r, dir.join("outside.json").to_str().unwrap(), me).unwrap_err().contains("outside the seccomp root"));
-        assert!(load(r, &at("fifo.json"), me).unwrap_err().contains("not a regular file"));
-        assert!(load(r, &at("sub"), me).unwrap_err().contains("not a regular file"));
-        assert!(load(r, &at("big.json"), me).unwrap_err().contains("larger"));
-        assert!(load(r, &at("sub/p.json"), me + 1).unwrap_err().contains("only root's"));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load("k/sub/p.json").unwrap()["syscalls"][0]["names"][0], "sethostname");
+        assert!(load("k/missing.json").unwrap_err().contains("no such file"));
+        assert!(load("k/link.json").unwrap_err().contains("outside the seccomp root"));
+        assert!(load("k/up/outside.json").unwrap_err().contains("outside the seccomp root"));
+        assert!(load("k/../outside.json").unwrap_err().contains(". and .."));
+        assert!(load("outside.json").unwrap_err().contains("outside the seccomp root"));
+        assert!(load("k/sub").unwrap_err().contains("not a regular file"));
+        assert!(load("k").unwrap_err().contains("outside the seccomp root"));
+        assert!(load("k/big.json").unwrap_err().contains("larger"));
+        // A link that stays below the root leads to a file it checks.
+        t.link("k/again.json", &t.at("k/sub/p.json"));
+        assert!(load("k/again.json").is_ok());
+        let theirs = [root(&t.at("k"), &[t.me + 1])];
+        assert!(t.load(&theirs, &t.at("k/sub/p.json")).unwrap_err().contains(&format!("is owned by uid {}", t.me)));
+    }
+
+    /// A FIFO (or a device) is looked at through `O_PATH` only: it is never
+    /// opened, so a writer waiting on it stays waiting.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_or_device_is_never_opened() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let t = Tree::new("fifo");
+        t.dir("k");
+        let fifo = t.at("k/fifo.json");
+        let c = std::ffi::CString::new(fifo.as_str()).unwrap();
+        // SAFETY: a plain mkfifo on a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        t.mode("k/fifo.json", 0o644);
+        let opened = std::sync::Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (fifo, opened) = (fifo.clone(), opened.clone());
+            std::thread::spawn(move || {
+                let f = std::fs::OpenOptions::new().write(true).open(&fifo);
+                opened.store(true, Ordering::SeqCst);
+                f.is_ok()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let roots = [root(&t.at("k"), &[t.me])];
+        assert!(t.load(&roots, &fifo).unwrap_err().contains("not a regular file"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!opened.load(Ordering::SeqCst), "the FIFO was opened for reading");
+        let _release = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+        assert!(writer.join().unwrap());
+        // A device the same way: never opened, and refused.
+        let dev = [root("/dev", &[0])];
+        assert!(walk::load("/", &[0], &dev, "/dev/null").unwrap_err().contains("not a regular file"));
+    }
+
+    /// Group- or world-writable files and directories are refused, from the
+    /// top down to the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_writable_by_others_is_trusted() {
+        let t = Tree::new("writable");
+        t.dir("k/gw");
+        t.dir("mid/k2");
+        t.file("k/p.json", P);
+        t.file("k/ww.json", P);
+        t.mode("k/ww.json", 0o646);
+        t.file("k/gw/p.json", P);
+        t.mode("k/gw", 0o775);
+        t.file("mid/k2/p.json", P);
+        t.mode("mid", 0o775);
+        let roots = [root(&t.at("k"), &[t.me]), root(&t.at("mid/k2"), &[t.me])];
+        let load = |p: &str| t.load(&roots, &t.at(p));
+        assert!(load("k/p.json").is_ok());
+        assert!(load("k/ww.json").unwrap_err().contains("writable by group or others"));
+        let e = load("k/gw/p.json").unwrap_err();
+        assert!(e.contains("directory") && e.contains("/k/gw is writable by group or others"), "{e}");
+        let e = load("mid/k2/p.json").unwrap_err();
+        assert!(e.contains("/mid is writable by group or others"), "{e}");
+        t.mode("k", 0o777);
+        assert!(load("k/p.json").unwrap_err().contains("writable by group or others"));
+        t.mode("k", 0o755);
+        t.mode("", 0o775);
+        assert!(load("k/p.json").unwrap_err().contains("writable by group or others"));
+        t.mode("", 0o755);
+    }
+
+    /// The Security Profiles Operator's layout: a link in the kubelet's
+    /// root to the operator's own, whose daemon owns the files there. They
+    /// load only once that root is trusted, with that owner.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trusted_root_takes_its_owners_profiles() {
+        let t = Tree::new("spo");
+        t.dir("kubelet/seccomp");
+        t.dir("spo/default");
+        t.file("spo/default/p.json", P);
+        t.link("kubelet/seccomp/operator", &t.at("spo"));
+        let reference = t.at("kubelet/seccomp/operator/default/p.json");
+        let kubelet = root(&t.at("kubelet/seccomp"), &[t.me + 1]);
+        assert!(t.load(std::slice::from_ref(&kubelet), &reference).unwrap_err().contains("outside the seccomp root"));
+        let spo = [kubelet.clone(), root(&t.at("spo"), &[t.me + 1, t.me])];
+        assert_eq!(t.load(&spo, &reference).unwrap()["syscalls"][0]["names"][0], "sethostname");
+        // Named by its own path too.
+        assert!(t.load(&spo, &t.at("spo/default/p.json")).is_ok());
+        let not_theirs = [kubelet, root(&t.at("spo"), &[t.me + 1])];
+        assert!(t.load(&not_theirs, &reference).unwrap_err().contains("is owned by uid"));
+        // A root that is a link is followed to where it is now.
+        t.link("spo-link", &t.at("spo"));
+        let linked = [root(&t.at("spo-link"), &[t.me])];
+        assert!(t.load(&linked, &reference).is_ok());
+    }
+
+    /// `/`, procfs and sysfs are never roots, even reached through a link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slash_procfs_and_sysfs_are_never_roots() {
+        let t = Tree::new("special");
+        t.link("slash", "/");
+        assert!(t.load(&[root(&t.at("slash"), &[0, t.me])], "/etc/hostname").unwrap_err().contains("leads to /"));
+        let proc = [root("/proc/self", &[0])];
+        assert!(walk::load("/", &[0], &proc, "/proc/self/status").unwrap_err().contains("procfs"));
+        let sys = [root("/sys/kernel", &[0])];
+        assert!(walk::load("/", &[0], &sys, "/sys/kernel/uevent_seqnum").unwrap_err().contains("sysfs"));
     }
 }
