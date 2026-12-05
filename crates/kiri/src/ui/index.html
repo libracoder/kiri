@@ -7367,8 +7367,8 @@ const blSpan = (a, b) => (a && b ? Date.parse(b) - Date.parse(a) : a ? Date.now(
 const blInternal = (name) => !/^\[([^\]]* )?\d+\/\d+\]/.test(name || "");
 function pickBuild(b) {
   ui.bl.sel = b; ui.bl.d = null; ui.bl.open = new Set(); ui.bl.confirm = null; ui.bl.layers = null; ui.bl.plat = null; ui.bl.asking = b.id;
-  send("build", { name: b.builder, id: b.id });
-  if (ui.bl.tab === "layers" || ui.bl.tab === "security") send("buildlayers", { name: b.builder, id: b.id });
+  send("build", { name: b.builder, source: b.source, id: b.id });
+  if (ui.bl.tab === "layers" || ui.bl.tab === "security") send("buildlayers", { name: b.builder, source: b.source, id: b.id });
 }
 
 function renderBuilds() {
@@ -7391,11 +7391,11 @@ function renderBuilds() {
   if (listEl.getAttribute("aria-label") !== listLabel) listEl.setAttribute("aria-label", listLabel);
   const listHtml = items.length ? items.map((x) => {
     const k = blKind(x.status);
-    return `<button class="bl-item" role="option" data-key="${esc(x.id)}" data-bl="${esc(x.id)}" aria-selected="${b.sel?.id === x.id}">
+    return `<button class="bl-item" role="option" data-key="${esc((x.source || "") + ":" + x.id)}" data-bl="${esc(x.id)}" data-blsrc="${esc(x.source || "")}" aria-selected="${b.sel?.id === x.id && (b.sel?.source || "") === (x.source || "")}">
       <span class="bl-st ${k}" title="${tr(blWord[k])}">${k === "run" ? '<i class="spin"></i>' : BL_ICON(k === "ok" ? "checkcircle" : k === "fail" ? "xcircle" : "minus")}</span>
       <span class="bl-txt"><b>${esc(x.name || x.id)}</b><small>${blDur(blSpan(x.started, x.completed))}${x.started ? ` · ${ago(Date.parse(x.started) / 1000)}` : ""}</small></span></button>`;
   }).join("") : `<p class="bl-none">${tr("No build matches.")}</p>`;
-  const selId = b.sel?.id || "", sameBuild = selId === detailEl._buildId;
+  const selId = b.sel?.id || "", selKey = b.sel ? `${b.sel.source || ""}:${b.sel.id}` : "", sameBuild = selKey === detailEl._buildId;
   if (listHtml !== listEl._html && !(sameBuild && hasSelectionIn(listEl))) {
     const lTop = listEl.scrollTop, focusBl = document.activeElement?.closest?.(".bl-item")?.dataset.bl;
     morph(listEl, listHtml);
@@ -7406,7 +7406,7 @@ function renderBuilds() {
     }
   }
   const tab = ["layers", "security"].includes(b.tab) ? b.tab : "steps";
-  const stateKey = `${selId}|${tab}|${b.steps}|${b.internal ? 1 : 0}|${b.confirm || ""}|${b.plat || ""}|${[...b.open].join("\0")}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}`;
+  const stateKey = `${selKey}|${tab}|${b.steps}|${b.internal ? 1 : 0}|${b.confirm || ""}|${b.plat || ""}|${[...b.open].join("\0")}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}`;
   if (sameBuild && stateKey === detailEl._stateKey && hasSelectionIn(detailEl)) return;
   const detailHtml = buildDetail();
   if (sameBuild && detailHtml === detailEl._html && (detailEl.childElementCount > 0 || !detailHtml)) {
@@ -7442,7 +7442,7 @@ function renderBuilds() {
   }
   detailEl._html = detailHtml;
   detailEl._stateKey = stateKey;
-  detailEl._buildId = selId;
+  detailEl._buildId = selKey;
 }
 
 function buildDetail() {
@@ -7498,7 +7498,7 @@ function buildDetail() {
     <button role="tab" data-bltab="security" aria-selected="${tab === "security"}">${tr("Security")}</button>
   </div>`;
   const pane = tab === "security" ? blSecurity() : tab === "layers" ? blLayers()
-    : `${bar}<div class="bl-steps" data-key="bl-steps">${rows || `<p class="bl-none">${tr("No steps here.")}</p>`}</div>`;
+    : `${bar}<div class="bl-steps" data-key="bl-steps">${rows || (d.waiting ? `<div class="bl-loading muted">${esc(d.waiting)}</div>` : `<p class="bl-none">${tr("No steps here.")}</p>`)}</div>`;
   return `${head}${meta}${err}${warnList}${tabs}${pane}`;
 }
 
@@ -7506,6 +7506,7 @@ function buildDetail() {
 // config BuildKit keeps with the build. Biggest first is one click away.
 function blLayers() {
   const L = ui.bl.layers;
+  if (L && !L.error && L.unavailable) return `<p class="bl-none">${esc(L.unavailable)}</p>`;
   if (L && !L.error && !L.images?.length) return `<p class="bl-none">${tr("This build made no image: it failed before exporting, or its output was the cache only.")}</p>`;
   return layersView(L, ui.bl.plat, { own: tr("Added by this build"), base: tr("From the base image") });
 }
@@ -7556,6 +7557,7 @@ function blSecurity() {
   const L = ui.bl.layers;
   if (!L) return `<div class="bl-loading muted">${tr("Reading the image…")}</div>`;
   if (L.error) return `<p class="bl-none">${esc(L.error)}</p>`;
+  if (L.unavailable) return `<p class="bl-none">${esc(L.unavailable)}</p>`;
   if (!L.images?.length) return `<p class="bl-none">${tr("This build made no image to scan: it failed before exporting, or its output was the cache only.")}</p>`;
   const im = L.images.find((i) => i.platform === ui.bl.plat) || L.images[0];
   const img = ui.images.find((i) => i.Id === im.config_digest);
@@ -7708,10 +7710,12 @@ document.addEventListener("submit", (ev) => {
 document.addEventListener("click", (ev) => {
   const t = (q) => ev.target.closest(q), b = ui.bl;
   let el;
-  if ((el = t("[data-bl]"))) { const x = b.items.find((i) => i.id === el.dataset.bl); if (x && x.id !== b.sel?.id) { pickBuild(x); renderBuilds(); } }
+  if ((el = t("[data-bl]"))) { const x = b.items.find((i) => i.id === el.dataset.bl && (!el.dataset.blsrc || (i.source || "") === el.dataset.blsrc)); if (x && (x.id !== b.sel?.id || (x.source || "") !== (b.sel?.source || ""))) { pickBuild(x); renderBuilds(); } }
   else if ((el = t("[data-bltab]"))) {
     b.tab = el.dataset.bltab;
-    if ((b.tab === "layers" || b.tab === "security") && b.sel && b.layers?.id !== b.sel.id) send("buildlayers", { name: b.sel.builder, id: b.sel.id });
+    if ((b.tab === "layers" || b.tab === "security") && b.sel && (b.layers?.id !== b.sel.id || (b.layers?.source || "") !== (b.sel.source || ""))) {
+      send("buildlayers", { name: b.sel.builder, source: b.sel.source, id: b.sel.id });
+    }
     renderBuilds();
   }
   else if ((el = t("[data-blplat]"))) { b.plat = el.dataset.blplat; renderBuilds(); }
@@ -7725,7 +7729,7 @@ document.addEventListener("click", (ev) => {
     const a = el.dataset.blrm;
     if (a === "ask") b.confirm = b.sel?.id;
     else if (a === "no") b.confirm = null;
-    else if (b.sel) { send("rmbuild", { name: b.sel.builder, id: b.sel.id }); b.items = b.items.filter((x) => x.id !== b.sel.id); b.sel = null; b.d = null; b.confirm = null; if (b.items[0]) pickBuild(b.items[0]); }
+    else if (b.sel) { send("rmbuild", { name: b.sel.builder, source: b.sel.source, id: b.sel.id }); b.items = b.items.filter((x) => x.id !== b.sel.id || (x.source || "") !== (b.sel.source || "")); b.sel = null; b.d = null; b.layers = null; b.plat = null; b.asking = null; b.confirm = null; if (b.items[0]) pickBuild(b.items[0]); }
     render();
   }
 });
@@ -9629,11 +9633,18 @@ window.kiri = {
         const b = ui.bl;
         // Two builders can share one BuildKit (kiri and kiri-build): its builds come once per builder, and are one build.
         const seen = new Set();
-        b.items = (e.builds || b.items || []).filter((x) => !seen.has(x.id) && seen.add(x.id)); b.error = e.error || "";
-        const sel = b.sel && b.items.find((x) => x.id === b.sel.id);
+        b.items = (e.builds || b.items || []).filter((x) => { const k = `${x.source || ""}:${x.id}`; return !seen.has(k) && seen.add(k); }); b.error = e.error || "";
+        const sel = b.sel && b.items.find((x) => x.id === b.sel.id && (x.source || "") === (b.sel.source || ""));
         if (!sel && b.items.length) pickBuild(b.items[0]);
         // One ask at a time for a running build: each reads its log for a moment (#923).
-        else if (sel && (sel.status !== b.sel.status || (blKind(sel.status) === "run" && b.asking !== sel.id))) { b.sel = sel; b.asking = sel.id; send("build", { name: sel.builder, id: sel.id }); }
+        else if (sel && (sel.status !== b.sel.status || (blKind(sel.status) === "run" && b.asking !== sel.id))) {
+          const finishedNow = blKind(b.sel.status) === "run" && blKind(sel.status) !== "run";
+          b.sel = sel; b.asking = sel.id; send("build", { name: sel.builder, source: sel.source, id: sel.id });
+          if (finishedNow) {
+            b.layers = null;
+            if (b.tab === "layers" || b.tab === "security") send("buildlayers", { name: sel.builder, source: sel.source, id: sel.id });
+          }
+        }
         if (ui.view === "builds") render(); else if ($("n-builds")) $("n-builds").textContent = b.items.length;
         break;
       }
@@ -9649,8 +9660,14 @@ window.kiri = {
       }
       case "scanhistory": { const x = ui.scans.get(e.name) || {}; x.history = e.scans || []; x.histErr = e.error || null; ui.scans.set(e.name, x); rerenderScan(); break; }
       case "imagelayers": if (ui.imgd?.name === e.name) { ui.imgd.layers = e; if (ui.view === "images") render(); } break;
-      case "buildlayers": if (ui.bl.sel?.id === e.id) { ui.bl.layers = e; if (ui.view === "builds") renderBuilds(); } break;
-      case "build": if (ui.bl.asking === e.id) ui.bl.asking = null; if (ui.bl.sel?.id === e.id) { ui.bl.d = e; if (ui.view === "builds") renderBuilds(); } break;
+      case "buildlayers": if (ui.bl.sel?.id === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) {
+        if (e.status && blKind(e.status) === "run" && blKind(ui.bl.sel.status) !== "run") break;
+        ui.bl.layers = e; if (ui.view === "builds") renderBuilds();
+      } break;
+      case "build":
+        if (ui.bl.asking === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) ui.bl.asking = null;
+        if (ui.bl.sel?.id === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) { ui.bl.d = e; if (ui.view === "builds") renderBuilds(); }
+        break;
       case "usedcontext": ui.ctxSwitching = false; if (e.error) toast("error", tr("Couldn't switch docker: {error}", { error: e.error })); if (ui.view === "settings") render(); break;
       case "importsources": ui.imp.sources = e.sources; { const s = e.sources.find((x) => x.id === ui.imp.source) || e.sources.find((x) => x.running && x.id === ui.status?.context) || e.sources.find((x) => x.running) || e.sources[0]; if (s) { ui.imp.source = s.id; if (s.running) send("inventory", { name: s.id }); } } if (ui.view === "settings") render(); break;
       case "inventory": ui.imp.inv = e; if (ui.view === "settings") render(); renderImportStrip(); drawImportModal(); break;
