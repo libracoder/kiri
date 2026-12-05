@@ -287,4 +287,102 @@ mod tests {
         drop(r);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A data directory of its own for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kiri-cri-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn add_pod(s: &Store, id: &str) -> Result<(), Status> {
+        s.mutate(|r| {
+            r.pods.insert(id.into(), PodRec { id: id.into(), ..Default::default() });
+            Ok(())
+        })
+    }
+
+    fn pods(s: &Store) -> Vec<String> {
+        s.lock().pods.keys().cloned().collect()
+    }
+
+    /// The files in `<data>/containerd` whose bytes are `bytes`.
+    fn holding(dir: &Path, bytes: &[u8]) -> Vec<String> {
+        let files = std::fs::read_dir(dir.join("containerd")).unwrap().flatten();
+        files.filter(|e| std::fs::read(e.path()).is_ok_and(|b| b == bytes)).map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn a_failed_write_is_an_error_and_changes_nothing() {
+        let dir = scratch("write");
+        let s = Store::open(&dir);
+        add_pod(&s, "p1").unwrap();
+        // The temp file's name taken by a directory: the write fails, as on
+        // a full or read-only disk, for root too.
+        let tmp = dir.join("containerd/cri.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(add_pod(&s, "p2").is_err(), "a change that was not saved was reported saved");
+        assert_eq!(pods(&s), ["p1"], "memory holds a change that is not on the disk");
+        std::fs::remove_dir(&tmp).unwrap();
+        add_pod(&s, "p3").unwrap();
+        drop(s);
+        assert_eq!(pods(&Store::open(&dir)), ["p1", "p3"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_torn_cri_json_is_kept_aside_and_the_last_good_copy_used() {
+        let dir = scratch("torn");
+        let s = Store::open(&dir);
+        add_pod(&s, "p1").unwrap();
+        add_pod(&s, "p2").unwrap();
+        drop(s);
+        // What a power cut leaves when the disk loses the end of a write.
+        let file = dir.join("containerd/cri.json");
+        let whole = std::fs::read(&file).unwrap();
+        let torn = whole[..whole.len() / 2].to_vec();
+        std::fs::write(&file, &torn).unwrap();
+        let s = Store::open(&dir);
+        let kept = holding(&dir, &torn);
+        assert_eq!(kept.len(), 1, "the torn file was written over");
+        assert!(kept[0].starts_with("cri.json.corrupt-"), "kept as {}", kept[0]);
+        // The copy from before the last change.
+        assert_eq!(pods(&s), ["p1"]);
+        add_pod(&s, "p3").unwrap();
+        assert_eq!(holding(&dir, &torn), kept, "a save went over the kept file");
+        drop(s);
+        assert_eq!(pods(&Store::open(&dir)), ["p1", "p3"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn with_no_good_copy_it_starts_empty_and_keeps_both() {
+        let dir = scratch("none");
+        let cd = dir.join("containerd");
+        std::fs::create_dir_all(&cd).unwrap();
+        std::fs::write(cd.join("cri.json"), b"{\"pods\":{\"p").unwrap();
+        std::fs::write(cd.join("cri.json.prev"), b"").unwrap();
+        let s = Store::open(&dir);
+        assert!(pods(&s).is_empty());
+        add_pod(&s, "p1").unwrap();
+        assert_eq!(holding(&dir, b"{\"pods\":{\"p").len(), 1, "the torn file was written over");
+        let mut aside: Vec<String> = std::fs::read_dir(&cd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".corrupt-")).collect();
+        aside.sort();
+        assert!(aside.len() == 2 && aside[0].starts_with("cri.json.corrupt-") && aside[1].starts_with("cri.json.prev.corrupt-"), "{aside:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_cut_between_its_renames_loses_nothing_saved() {
+        let dir = scratch("cut");
+        let s = Store::open(&dir);
+        add_pod(&s, "p1").unwrap();
+        add_pod(&s, "p2").unwrap();
+        drop(s);
+        // A crash once cri.json became cri.json.prev, before the new file
+        // took its name.
+        std::fs::rename(dir.join("containerd/cri.json"), dir.join("containerd/cri.json.prev")).unwrap();
+        assert_eq!(pods(&Store::open(&dir)), ["p1", "p2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
