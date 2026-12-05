@@ -610,3 +610,4 @@ crates/kiri/src/daemon/ops.rs::image_prune_refuses_a_dangling_value_docker_refus
 crates/kiri/src/daemon/filters.rs::bool_filters_read_like_docker	#1193	volume and network lists and image search read a boolean filter other than true/1 as false instead of refusing it as Docker does
 crates/kiri-image/src/reference.rs::path_separators_follow_docker_grammar	#1192	Reference::parse accepted repository names Docker rejects as an invalid reference format (`my..app`, `a._b`, `a___b`, `a-.b`), so `docker tag alpine my..app` made a tag Docker would refuse
 tests/ui/logs-5000-lines.js	#1211	with 5,000 lines in a container's Logs tab, each new line restyled every line (a :has() rule on #content), lagging the whole machine on Windows
+crates/kiri/src/daemon/api.rs::docker_info_reports_memory_while_the_vm_sleeps	#1215	/info reported MemTotal 0 while the VM slept, so docker info said 0B and minikube refused to start

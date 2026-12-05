@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1215 Engine: `docker info` reports the VM's memory while it sleeps, not 0 (unreleased)
+- Fixes: no issue (`/info` read `MemTotal` only from an awake guest and reported 0 while the VM slept, before its first boot or after the idle sleep, so `docker info` said `Total Memory: 0B` and `minikube start --driver=docker` exited with `RSRC_DOCKER_MEMORY` ("only has 0MiB available"); it now reports the memory the VM boots with, or the host's on Linux)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::docker_info_reports_memory_while_the_vm_sleeps`
+
 ### #1218 UI: a container's Logs tab no longer restyles every line for each new one (unreleased)
 - Fixes: #1211 (with 5,000 lines in a container's Logs tab, each batch of new lines froze the window ~230 ms on Windows: `#content:has(> #dbody > :is(.term, .console)) > :not(#dbody)` made every appended line restyle the whole log; the rule now drops its `:has()` condition, as `flex-shrink` only applies while `#content` is a flex column)
 - Caused: none known
