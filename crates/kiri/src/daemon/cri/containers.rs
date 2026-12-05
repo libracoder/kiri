@@ -142,15 +142,8 @@ fn seccomp(p: Option<&pb::SecurityProfile>, path: &str, privileged: bool) -> Res
 }
 
 fn apparmor(p: Option<&pb::SecurityProfile>, legacy: &str) -> Result<(), Status> {
-    if let Some(p) = p
-        && p.profile_type == pb::security_profile::ProfileType::Localhost as i32
-    {
-        return Err(invalid("apparmor: Kiri's kernel has no AppArmor; a Localhost profile cannot be applied"));
-    }
-    match legacy {
-        "" | "runtime/default" | "unconfined" => Ok(()),
-        p => Err(invalid(format!("apparmor profile {p:?}: Kiri's kernel has no AppArmor"))),
-    }
+    // The fields alone; what this host applies is `cri::apparmor::container_opt`.
+    super::apparmor::want(p, legacy).map(drop).map_err(invalid)
 }
 
 /// The container's OCI process args: containerd's rules for command,
@@ -267,6 +260,7 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         #[allow(deprecated)]
         apparmor(s.apparmor.as_ref(), &s.apparmor_profile)?;
     }
+    let apparmor = super::apparmor::container_opt(sc, privileged)?;
     let ns = sc.and_then(|s| s.namespace_options.clone()).unwrap_or_default();
     if ns.pid == pb::NamespaceMode::Node as i32 && pod.ns[1] != pb::NamespaceMode::Node as i32 {
         return Err(invalid("host PID namespace requires a hostPID pod sandbox"));
@@ -434,6 +428,7 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         pid_ns,
         ipc_pod: ns.ipc == pb::NamespaceMode::Pod as i32,
         ipc_host: ns.ipc == pb::NamespaceMode::Node as i32,
+        apparmor,
         ..Default::default()
     };
     Ok(Made { oci, rec })
@@ -728,6 +723,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let user = c.user.clone();
     let stop_signal = signal_number(c.stop_signal).filter(|s| *s != 0);
     let tty = c.tty;
+    let apparmor = c.apparmor.clone();
     let id = c.id.clone();
     let own = tasks::Own {
         io: Box::new(move |eid: &str| {
@@ -758,6 +754,10 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
             }
             spec.mounts.extend(image_mounts);
             spec.volume_layers = volume_layers;
+            // The AppArmor profile, for the start and every exec.
+            if !apparmor.is_empty() {
+                spec.security_opt.push(format!("apparmor={apparmor}"));
+            }
             // The image's VOLUMEs: anonymous volumes filled from the
             // image, as containerd's CRI makes them; they go with the task.
             if !config_volumes.is_empty() {
@@ -985,7 +985,10 @@ pub fn status_of(ctx: &Ctx, id: &str, verbose: bool) -> Result<pb::ContainerStat
     let mut info = std::collections::HashMap::new();
     if verbose {
         let t = tasks::info(NS, &c.id, "");
-        let oci = ctx.meta.read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()));
+        let mut oci = ctx.meta.read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()));
+        if let (Some(o), Some(p)) = (oci.as_mut(), super::apparmor::spec_profile(&c.apparmor)) {
+            o["process"]["apparmorProfile"] = json!(p);
+        }
         let v = json!({
             "sandboxID": c.pod,
             "pid": t.map_or(0, |t| t.pid),

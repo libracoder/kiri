@@ -150,6 +150,9 @@ pub struct CtrRec {
     pub gid: i64,
     pub groups: Vec<i64>,
     pub stop_signal: i32,
+    /// The engine's `apparmor=` option (`cri::apparmor`); empty leaves it to the engine.
+    #[serde(default)]
+    pub apparmor: String,
     pub resources: Resources,
     pub args: Vec<String>,
     /// The PID namespace: `node` (host), `pod` (the holder's), `target:<id>`,

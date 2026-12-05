@@ -9,6 +9,7 @@
 //! blobs Docker's images use. Each list call has a Stream* twin (KEP-5825)
 //! that sends the same list in messages of at most 100 items and under 4 MiB.
 
+mod apparmor;
 mod containers;
 mod image;
 mod logs;
