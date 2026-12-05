@@ -5060,8 +5060,15 @@ impl Engine {
                 }
             }
         }
-        if total_deleted > 0 || total_reclaimed > 0 {
-            crate::diag::info!("pruned unreferenced host blobs", deleted = total_deleted, bytes = total_reclaimed);
+        let (evicted_tars, evicted_tar_bytes) = self.store.evict_layer_tars(self.store.layer_tar_cap_bytes());
+        total_reclaimed = total_reclaimed.saturating_add(evicted_tar_bytes);
+        if total_deleted > 0 || total_reclaimed > 0 || evicted_tars > 0 {
+            crate::diag::info!(
+                "pruned unreferenced host blobs",
+                deleted = total_deleted,
+                evicted_tars = evicted_tars,
+                bytes = total_reclaimed
+            );
         }
         (total_deleted, total_reclaimed)
     }
@@ -12858,6 +12865,49 @@ mod layer_gc_tests {
         assert!(!engine.store.has_blob(&store_pin_blob, store_pin_size));
         assert!(!engine.store.has_blob(&orphan2, orphan2_size));
         assert!(engine.store.has_blob(&kept_layer, kept_size));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_blobs_evicts_layer_tars_over_cap_and_preserves_blobs() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-prune-tars-{}", super::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = boot_without_vm(&root);
+        let put = |data: &[u8]| -> (String, u64) {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let (l1, s1) = put(b"layer-tar-one");
+        let (l2, s2) = put(b"layer-tar-two");
+        engine.store.put_image(test_image("kept:1", "k", &[&l1, &l2])).unwrap();
+
+        let (t1, p1) = engine.store.layer_tar(&l1, &l1, &mut |w| w.write_all(b"layer-tar-one")).unwrap();
+        drop(p1);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let (t2, p2) = engine.store.layer_tar(&l2, &l2, &mut |w| w.write_all(b"layer-tar-two")).unwrap();
+        let tar1_sz = std::fs::metadata(&t1).unwrap().len();
+        let tar2_sz = std::fs::metadata(&t2).unwrap().len();
+
+        // While p2 is pinned, prune_blobs with cap = 0 evicts only unpinned t1 while keeping blobs.
+        engine.store.set_layer_tar_cap_bytes(0);
+        let (deleted_blobs, reclaimed) = engine.prune_blobs();
+        assert_eq!(deleted_blobs, 0);
+        assert_eq!(reclaimed, tar1_sz);
+        assert!(!t1.exists());
+        assert!(t2.exists());
+        assert!(engine.store.has_blob(&l1, s1));
+        assert!(engine.store.has_blob(&l2, s2));
+
+        // Dropping p2 allows the next prune_blobs pass to evict t2 as well.
+        drop(p2);
+        assert_eq!(engine.prune_blobs(), (0, tar2_sz));
+        assert!(!t2.exists());
+        assert!(engine.store.has_blob(&l2, s2));
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);

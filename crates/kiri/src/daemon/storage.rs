@@ -1663,6 +1663,19 @@ mod reclaim_regression_1139 {
         assert!(!engine.store.has_blob(&lin_orphan, lin_orphan_size));
         assert!(engine.store.has_blob(&kept_layer, kept_size));
 
+        // Reclaim also evicts cached layer tars over cap via Engine::prune_blobs while keeping blobs.
+        let (tar_path, tar_pin) = engine
+            .store
+            .layer_tar(&kept_layer, &kept_layer, &mut |w| w.write_all(b"kept-image-layer"))
+            .unwrap();
+        let tar_size = std::fs::metadata(&tar_path).unwrap().len();
+        drop(tar_pin);
+        engine.store.set_layer_tar_cap_bytes(0);
+        let res_evict = reclaim_non_macos_with(&engine, false).unwrap();
+        assert_eq!(res_evict["reclaimed"], tar_size);
+        assert!(!tar_path.exists());
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

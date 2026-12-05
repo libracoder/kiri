@@ -148,7 +148,15 @@ pub struct Store {
     tars_made: AtomicU64,
     /// Whether the native builder uses this store ([`Store::use_native_checks`]).
     native: std::sync::atomic::AtomicBool,
+    /// Optional per-store cap override (bytes) for `layer-tars/`; when `None`,
+    /// uses `KIRI_LAYER_TAR_CACHE_MB` or [`DEFAULT_LAYER_TAR_CAP_BYTES`].
+    layer_tar_cap: Mutex<Option<u64>>,
 }
+
+/// Default cap on cached unpacked layer tars in `layer-tars/` (1 GiB).
+pub const DEFAULT_LAYER_TAR_CAP_BYTES: u64 = 1 << 30;
+/// Environment variable overriding the `layer-tars/` cache cap in MiB.
+const LAYER_TAR_CAP_ENV: &str = "KIRI_LAYER_TAR_CACHE_MB";
 
 /// Where the unpacked tars of compressed layer blobs are kept
 /// ([`Store::layer_tar`]), one file per blob, named as the blob is.
@@ -392,6 +400,7 @@ impl Store {
             tar_stamps: SharedStamps::default(),
             tars_made: AtomicU64::new(0),
             native: std::sync::atomic::AtomicBool::new(false),
+            layer_tar_cap: Mutex::new(None),
         })
     }
 
@@ -493,8 +502,166 @@ impl Store {
         self.tars_made.load(Ordering::Relaxed)
     }
 
+    /// Overrides the `layer-tars/` cache cap in bytes for this [`Store`]
+    /// (`0` evicts all unpinned tars immediately). Useful in tests without
+    /// mutating process-wide environment variables.
+    pub fn set_layer_tar_cap_bytes(&self, cap_bytes: u64) {
+        *self.layer_tar_cap.lock().unwrap_or_else(|e| e.into_inner()) = Some(cap_bytes);
+    }
+
+    /// Effective `layer-tars/` cache cap in bytes: the per-store override if
+    /// set, else `KIRI_LAYER_TAR_CACHE_MB` (MiB), else
+    /// [`DEFAULT_LAYER_TAR_CAP_BYTES`] (1 GiB).
+    pub fn layer_tar_cap_bytes(&self) -> u64 {
+        if let Some(cap) = *self.layer_tar_cap.lock().unwrap_or_else(|e| e.into_inner()) {
+            return cap;
+        }
+        parse_layer_tar_cap_bytes(std::env::var(LAYER_TAR_CAP_ENV).ok().as_deref())
+    }
+
+    /// Total bytes occupied by cached tar files in `layer-tars/`.
+    pub fn layer_tars_total_bytes(&self) -> u64 {
+        let Ok(entries) = fs::read_dir(self.root.join(LAYER_TARS)) else { return 0 };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "stamps" || hex64_lower(&name).is_none() {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path())
+                && meta.is_file()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+
     fn with_tar_stamps<T>(&self, f: impl FnOnce(&mut crate::stamps::Stamps) -> T) -> T {
         with_stamps_at(&self.tar_stamps, &self.root.join(LAYER_TARS).join("stamps"), f)
+    }
+
+    fn touch_layer_tar_and_stamp(&self, path: &Path, hex: &str, want: &str, expected: crate::stamps::Stat, already_stamped: bool) {
+        if touch_file_mtime(path).is_ok()
+            && let Ok(new_stat) = crate::stamps::Stat::of(path)
+            && new_stat.ino == expected.ino
+            && new_stat.size == expected.size
+        {
+            self.with_tar_stamps(|s| {
+                s.set(
+                    hex,
+                    crate::stamps::Stamp {
+                        stat: new_stat,
+                        diff_id: Some(want.to_owned()),
+                    },
+                )
+            });
+            return;
+        }
+        if !already_stamped {
+            self.with_tar_stamps(|s| {
+                s.set(
+                    hex,
+                    crate::stamps::Stamp {
+                        stat: expected,
+                        diff_id: Some(want.to_owned()),
+                    },
+                )
+            });
+        }
+    }
+
+    /// Evicts the least-recently-used unpinned unpacked tars from `layer-tars/`
+    /// until total unpinned bytes are `<= cap_bytes`, returning
+    /// `(evicted_count, freed_bytes)`.
+    ///
+    /// Holds [`BLOB_LOCK`] (respecting the `#1240` lock order: never acquires
+    /// `INDEX_LOCK`, and only touches `PINNED` and `tar_stamps` under
+    /// [`BLOB_LOCK`]), skips any entry currently held by a [`Pin`], sorts
+    /// remaining entries oldest-first by modification time, and removes each
+    /// selected tar together with its `tar_stamps` entry.
+    pub fn evict_layer_tars(&self, cap_bytes: u64) -> (usize, u64) {
+        struct Entry {
+            path: PathBuf,
+            stamp_key: String,
+            lower: String,
+            size: u64,
+            mtime: std::time::SystemTime,
+        }
+
+        let dir = self.root.join(LAYER_TARS);
+        let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return (0, 0);
+        };
+        let mut candidates = Vec::new();
+        let mut total_unpinned = 0u64;
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "stamps" {
+                continue;
+            }
+            let Some(lower) = hex64_lower(&name) else {
+                continue;
+            };
+            let path = entry.path();
+            let canonical = dir.join(&lower);
+            if pinned(&path) || (canonical != path && pinned(&canonical)) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total_unpinned = total_unpinned.saturating_add(size);
+            candidates.push(Entry {
+                path,
+                stamp_key: name,
+                lower,
+                size,
+                mtime,
+            });
+        }
+        if total_unpinned <= cap_bytes || candidates.is_empty() {
+            return (0, 0);
+        }
+        candidates.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.lower.cmp(&b.lower)));
+        let mut evicted = 0usize;
+        let mut freed = 0u64;
+        let mut removed_keys = Vec::new();
+        for c in candidates {
+            if total_unpinned <= cap_bytes {
+                break;
+            }
+            let gone = match fs::remove_file(&c.path) {
+                Ok(()) => {
+                    evicted += 1;
+                    freed = freed.saturating_add(c.size);
+                    true
+                }
+                Err(e) if absent(&e) => true,
+                Err(_) => false,
+            };
+            if gone {
+                total_unpinned = total_unpinned.saturating_sub(c.size);
+                if c.lower != c.stamp_key {
+                    removed_keys.push(c.lower);
+                }
+                removed_keys.push(c.stamp_key);
+            }
+        }
+        if !removed_keys.is_empty() {
+            self.with_tar_stamps(|s| {
+                for key in &removed_keys {
+                    s.remove(key);
+                }
+            });
+        }
+        (evicted, freed)
     }
 
     /// The uncompressed tar of the compressed layer blob `digest`, which
@@ -505,9 +672,11 @@ impl Store {
     /// blob, so no image ever names it and what is pushed or saved is the
     /// blob as pulled. A kept tar is trusted while its stat is the one
     /// stamped when it was checked (one stat), read whole and checked again
-    /// otherwise, and made again if it is not `diff_id`. It goes when its
-    /// blob does (an image removed, a blob found damaged), and the start-up
-    /// check removes any whose blob is gone.
+    /// otherwise, and made again if it is not `diff_id`. Hits refresh its
+    /// modification time so LRU eviction ([`Store::evict_layer_tars`]) keeps
+    /// active base layers warm; it also goes when its blob does (an image
+    /// removed, a blob found damaged), and the start-up check removes any
+    /// whose blob is gone.
     pub fn layer_tar(&self, digest: &str, diff_id: &str, unpack: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, Pin)> {
         let hex = digest_hex(digest)?.to_owned();
         let want = digest_hex(diff_id)?.to_owned();
@@ -522,13 +691,14 @@ impl Store {
         if let Ok(stat) = crate::stamps::Stat::of(&path) {
             let stamped = self.with_tar_stamps(|s| s.get(&hex).is_some_and(|st| st.stat == stat && st.diff_id.as_deref() == Some(want.as_str())));
             if stamped {
+                self.touch_layer_tar_and_stamp(&path, &hex, &want, stat, true);
                 return Ok((path, pin));
             }
             self.hashed.fetch_add(1, Ordering::Relaxed);
             let mut h = Sha256::new();
             io::copy(&mut File::open(&path)?, &mut HashWriter(&mut h))?;
             if hex_of(&h.finalize()) == want && crate::stamps::Stat::of(&path).ok().as_ref() == Some(&stat) {
-                self.with_tar_stamps(|s| s.set(&hex, crate::stamps::Stamp { stat, diff_id: Some(want.clone()) }));
+                self.touch_layer_tar_and_stamp(&path, &hex, &want, stat, false);
                 return Ok((path, pin));
             }
             log_error(&format!("the unpacked copy of layer {digest} was not {diff_id}; unpacking it again"));
@@ -557,11 +727,20 @@ impl Store {
             fs::rename(&tmp, &path)?;
         }
         self.tars_made.fetch_add(1, Ordering::Relaxed);
+        // Set mtime via the same monotonic CLOCK_REALTIME floor used on cache
+        // hits so newly unpacked tars never inherit a coarser kernel jiffy
+        // timestamp older than an earlier hit (e.g. Linux ext4 CONFIG_HZ=250).
+        let _ = touch_file_mtime(&path);
         if let Ok(stat) = crate::stamps::Stat::of(&path) {
             self.with_tar_stamps(|s| s.set(&hex, crate::stamps::Stamp { stat, diff_id: Some(want) }));
         }
         // Unpacked from the blob and hashed: what the blob unpacks to.
         self.diff_ids().record(digest, diff_id);
+        drop(_making);
+        let cap = self.layer_tar_cap_bytes();
+        if self.layer_tars_total_bytes() > cap {
+            self.evict_layer_tars(cap);
+        }
         Ok((path, pin))
     }
 
@@ -1515,6 +1694,40 @@ fn dropped_text(names: &[String]) -> String {
 fn hex64_lower(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     (lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit())).then_some(lower)
+}
+
+fn parse_layer_tar_cap_bytes(raw: Option<&str>) -> u64 {
+    raw.map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1 << 20))
+        .unwrap_or(DEFAULT_LAYER_TAR_CAP_BYTES)
+}
+
+static LAST_TAR_MTIME_NS: AtomicU64 = AtomicU64::new(0);
+
+fn next_layer_tar_mtime() -> std::time::SystemTime {
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    // Advance by at least 1 us so consecutive creations and hits within one
+    // clock/filesystem tick stay strictly ordered across ext4, APFS, and NTFS.
+    const MIN_STEP_NS: u64 = 1_000;
+    let mut prev = LAST_TAR_MTIME_NS.load(Ordering::Relaxed);
+    loop {
+        let next = now_ns.max(prev.saturating_add(MIN_STEP_NS));
+        match LAST_TAR_MTIME_NS.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return std::time::UNIX_EPOCH + std::time::Duration::from_nanos(next),
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
+fn touch_file_mtime(path: &Path) -> io::Result<()> {
+    let mtime = next_layer_tar_mtime();
+    match File::options().write(true).open(path) {
+        Ok(f) => f.set_modified(mtime),
+        Err(_) => File::open(path)?.set_modified(mtime),
+    }
 }
 
 fn build_keep_hexes(images: &[Image], keep_digests: &[String]) -> std::collections::HashSet<String> {
@@ -2658,6 +2871,207 @@ mod integ_tests {
         assert_eq!(store.prune_unreferenced_blobs(&[]).unwrap(), (0, 0));
         assert!(store.has_blob(&survivor.0, survivor.1));
         assert!(!store.has_prune_candidates(&[]).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn layer_tar_lru_eviction_keeps_newest_and_pinned_and_regenerates_evicted() {
+        let (root, store) = fresh("layer-tar-lru");
+        let p1 = vec![b'1'; 16_384];
+        let p2 = vec![b'2'; 16_384];
+        let p3 = vec![b'3'; 16_384];
+        let d1 = sha256_digest(&p1);
+        let d2 = sha256_digest(&p2);
+        let d3 = sha256_digest(&p3);
+        let b1 = put_blob(&store, b"compressed-1");
+        let b2 = put_blob(&store, b"compressed-2");
+        let b3 = put_blob(&store, b"compressed-3");
+
+        let make = |blob: &(String, u64), payload: &[u8], diff: &str| {
+            let bytes = payload.to_vec();
+            store.layer_tar(&blob.0, diff, &mut |w| w.write_all(&bytes)).unwrap()
+        };
+
+        let (path1, pin1) = make(&b1, &p1, &d1);
+        let sz1 = fs::metadata(&path1).unwrap().len();
+        drop(pin1);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let (path2, pin2) = make(&b2, &p2, &d2);
+        let sz2 = fs::metadata(&path2).unwrap().len();
+        drop(pin2);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let (path3, pin3) = make(&b3, &p3, &d3);
+        assert!(fs::metadata(&path3).unwrap().len() > 0);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        // Cache hit on b1 refreshes its mtime and tar_stamps entry without re-hashing or re-unpacking.
+        let (_, hit_pin) = make(&b1, &p1, &d1);
+        drop(hit_pin);
+        let (_, hit_pin2) = make(&b1, &p1, &d1);
+        drop(hit_pin2);
+        assert_eq!(store.layer_tars_made(), 3);
+        assert_eq!(store.blobs_hashed(), 0, "mtime refresh must keep tar_stamps valid");
+        let m1 = fs::metadata(&path1).unwrap().modified().unwrap();
+        let m2 = fs::metadata(&path2).unwrap().modified().unwrap();
+        assert!(m1 > m2, "cache hit must advance b1 mtime past b2");
+
+        // Stray non-tar files in layer-tars/ (stamps and temp files) must stay untouched.
+        let stamp_tmp = root.join(LAYER_TARS).join("stamps.999.0.tmp");
+        fs::write(&stamp_tmp, b"tmp").unwrap();
+
+        // Cap fits 1 unpinned tar (sz1): b2 (oldest unpinned) is evicted; b1 (warmed) and b3 (pinned) stay.
+        let (evicted, freed) = store.evict_layer_tars(sz1);
+        assert_eq!((evicted, freed), (1, sz2));
+        assert!(!path2.exists(), "oldest unpinned tar must be evicted");
+        assert_eq!(store.layer_tar_size(&b2.0), 0);
+        assert!(path1.exists(), "recently hit unpinned tar must stay warm");
+        assert!(path3.exists(), "pinned tar must never be evicted");
+        assert!(stamp_tmp.exists());
+
+        // Evicted tar b2 is transparently regenerated with exact diff_id verification on next request.
+        let bad_diff = sha256_digest(b"wrong-diff-id");
+        assert!(
+            store
+                .layer_tar(&b2.0, &bad_diff, &mut |w| w.write_all(&p2))
+                .is_err()
+        );
+        assert!(!path2.exists());
+
+        let (regen_path, regen_pin) = make(&b2, &p2, &d2);
+        assert_eq!(regen_path, path2);
+        assert_eq!(fs::read(&regen_path).unwrap(), p2);
+        assert_eq!(store.layer_tars_made(), 4);
+
+        // Creating a new tar past the per-store cap auto-evicts the oldest unpinned tar (b3,
+        // created before b1 was warmed and before b2 was regenerated) while keeping pinned b4.
+        drop(pin3);
+        drop(regen_pin);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p4 = vec![b'4'; 16_384];
+        let d4 = sha256_digest(&p4);
+        let b4 = put_blob(&store, b"compressed-4");
+        store.set_layer_tar_cap_bytes(sz1 + sz2);
+        let (path4, pin4) = make(&b4, &p4, &d4);
+        assert!(path4.exists());
+        assert!(!path3.exists(), "b3 (oldest unpinned) must be auto-evicted once total exceeds cap");
+        assert!(path1.exists() && path2.exists(), "warmed b1 and regenerated b2 stay within cap");
+        drop(pin4);
+
+        assert_eq!(DEFAULT_LAYER_TAR_CAP_BYTES, 1 << 30);
+        assert_eq!(parse_layer_tar_cap_bytes(None), DEFAULT_LAYER_TAR_CAP_BYTES);
+        assert_eq!(parse_layer_tar_cap_bytes(Some("0")), 0);
+        assert_eq!(parse_layer_tar_cap_bytes(Some(" 256 ")), 256 << 20);
+        assert_eq!(parse_layer_tar_cap_bytes(Some("not-a-number")), DEFAULT_LAYER_TAR_CAP_BYTES);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn layer_tar_cap_zero_evicts_all_unpinned_while_sparing_pinned() {
+        let (root, store) = fresh("layer-tar-zero");
+        let p1 = vec![b'a'; 8192];
+        let p2 = vec![b'b'; 8192];
+        let p3 = vec![b'c'; 8192];
+        let (d1, d2, d3) = (sha256_digest(&p1), sha256_digest(&p2), sha256_digest(&p3));
+        let b1 = put_blob(&store, b"blob-a");
+        let b2 = put_blob(&store, b"blob-b");
+        let b3 = put_blob(&store, b"blob-c");
+
+        let (path1, pin1) = store.layer_tar(&b1.0, &d1, &mut |w| w.write_all(&p1)).unwrap();
+        let (path2, pin2) = store.layer_tar(&b2.0, &d2, &mut |w| w.write_all(&p2)).unwrap();
+        let (path3, pin3) = store.layer_tar(&b3.0, &d3, &mut |w| w.write_all(&p3)).unwrap();
+        let sz1 = fs::metadata(&path1).unwrap().len();
+        let sz2 = fs::metadata(&path2).unwrap().len();
+        let sz3 = fs::metadata(&path3).unwrap().len();
+        drop(pin2);
+        drop(pin3);
+
+        // With pin1 held, cap_bytes = 0 evicts only b2 and b3 while sparing b1.
+        let (evicted, freed) = store.evict_layer_tars(0);
+        assert_eq!((evicted, freed), (2, sz2 + sz3));
+        assert!(path1.exists(), "pinned tar must survive cap_bytes = 0");
+        assert!(!path2.exists() && !path3.exists());
+        assert_eq!(store.layer_tar_size(&b1.0), sz1);
+        assert_eq!(store.layer_tars_total_bytes(), sz1);
+
+        // Once pin1 is dropped, cap_bytes = 0 evicts the last tar as well.
+        drop(pin1);
+        assert_eq!(store.evict_layer_tars(0), (1, sz1));
+        assert!(!path1.exists());
+        assert_eq!(store.layer_tars_total_bytes(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_layer_tar_and_eviction_never_drops_pinned_tars() {
+        let (root, store) = fresh("layer-tar-race");
+        let payload = vec![b'r'; 16_384];
+        let diff = sha256_digest(&payload);
+        let blob = put_blob(&store, b"race-blob");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let _ = store.evict_layer_tars(0);
+                }
+            });
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..40 {
+                        let (path, pin) = store.layer_tar(&blob.0, &diff, &mut |w| w.write_all(&payload)).unwrap();
+                        assert_eq!(fs::read(&path).expect("pinned layer tar vanished"), payload);
+                        drop(pin);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            stop.store(true, Ordering::Release);
+        });
+        assert!(store.evict_layer_tars(0).0 <= 1);
+        assert_eq!(store.layer_tars_total_bytes(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn layer_tar_zero_sleep_evicts_hit_before_newly_created_on_coarse_tick() {
+        let (root, store) = fresh("layer-tar-zero-sleep");
+        let payload_len = 8192;
+        for round in 0..20u8 {
+            let p1 = vec![round.wrapping_mul(2).wrapping_add(1); payload_len];
+            let p2 = vec![round.wrapping_mul(2).wrapping_add(2); payload_len];
+            let d1 = sha256_digest(&p1);
+            let d2 = sha256_digest(&p2);
+            let b1 = put_blob(&store, format!("blob-1-{round}").as_bytes());
+            let b2 = put_blob(&store, format!("blob-2-{round}").as_bytes());
+
+            // Create b1, hit b1 (cache hit updates mtime), then immediately create b2 with zero sleep.
+            let (path1, pin1) = store.layer_tar(&b1.0, &d1, &mut |w| w.write_all(&p1)).unwrap();
+            let sz1 = fs::metadata(&path1).unwrap().len();
+            let (_, hit_pin1) = store.layer_tar(&b1.0, &d1, &mut |w| w.write_all(&p1)).unwrap();
+            drop((pin1, hit_pin1));
+
+            let (path2, pin2) = store.layer_tar(&b2.0, &d2, &mut |w| w.write_all(&p2)).unwrap();
+            let sz2 = fs::metadata(&path2).unwrap().len();
+            drop(pin2);
+
+            let m1 = fs::metadata(&path1).unwrap().modified().unwrap();
+            let m2 = fs::metadata(&path2).unwrap().modified().unwrap();
+            assert!(
+                m2 > m1,
+                "round {round}: newly created b2 must have newer mtime than prior hit b1 ({m2:?} <= {m1:?})"
+            );
+
+            // Cap fits one tar: older hit b1 must be evicted while newly created b2 stays.
+            assert_eq!(store.evict_layer_tars(sz2), (1, sz1), "round {round}");
+            assert!(!path1.exists(), "round {round}: older hit b1 must be evicted");
+            assert!(path2.exists(), "round {round}: newly created b2 must stay");
+
+            assert_eq!(store.evict_layer_tars(0), (1, sz2));
+        }
+        assert_eq!(store.blobs_hashed(), 0, "all stamps remain valid across monotonic touch updates");
         fs::remove_dir_all(&root).unwrap();
     }
 

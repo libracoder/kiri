@@ -377,6 +377,11 @@ impl Drop for Ports {
         // Engine::prune_blobs sees the transition and refreshes cache_records.
         self.engine.bump_forge_epoch();
         self.pins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cap = self.engine.store.layer_tar_cap_bytes();
+        let (evicted, freed) = self.engine.store.evict_layer_tars(cap);
+        if evicted > 0 {
+            crate::diag::info!("evicted cached layer tars", evicted = evicted, bytes = freed, cap = cap);
+        }
     }
 }
 
@@ -2862,5 +2867,103 @@ mod tests {
         assert!(!merged_lower.iter().any(|e| e.starts_with("HTTPS_PROXY=")), "{merged_lower:?}");
         assert!(!merged_lower.iter().any(|e| e.starts_with("NO_PROXY=")), "{merged_lower:?}");
         assert!(merged_lower.contains(&"HTTP_PROXY=http://host.docker.internal:8888".to_owned()));
+    }
+
+    #[test]
+    fn post_build_drop_evicts_oldest_layer_tars_and_next_build_regenerates_from_blob() {
+        let root = std::env::temp_dir().join(format!("kiri-ports-evict-{}", super::super::engine::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let body1 = vec![b'1'; 16_384];
+        let body2 = vec![b'2'; 16_384];
+        let d1 = pulled(&engine, "localhost:1/evict1:1", &body1);
+        let d2 = pulled(&engine, "localhost:1/evict2:1", &body2);
+
+        let img1 = engine.store.find("localhost:1/evict1:1").unwrap().unwrap();
+        let img2 = engine.store.find("localhost:1/evict2:1").unwrap().unwrap();
+        let l1_blob = &img1.layers[0];
+        let l2_blob = &img2.layers[0];
+
+        let fetch_via_rpc = |ports: &Ports, layer: &kiri_image::Layer, diff_id: &Digest| -> Vec<u8> {
+            let (s1, _s2) = UnixStream::pair().unwrap();
+            let writer = Arc::new(Mutex::new(s1));
+            let (ok, mut fds) = ports
+                .handle_rpc(
+                    1,
+                    "fetch_layer",
+                    &json!({
+                        "layer": {
+                            "digest": layer.digest,
+                            "media_type": layer.media_type,
+                            "size": layer.size,
+                            "diff_id": diff_id.as_str(),
+                        }
+                    }),
+                    Vec::new(),
+                    &writer,
+                )
+                .unwrap();
+            assert!(ok["stream_token"].is_null(), "expected cached tar fd: {ok}");
+            assert_eq!(fds.len(), 1);
+            let mut a = tar::Archive::new(File::from(fds.remove(0)));
+            for entry in a.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                if entry.path_bytes().as_ref() == b"etc/f" {
+                    let mut out = Vec::new();
+                    entry.read_to_end(&mut out).unwrap();
+                    return out;
+                }
+            }
+            panic!("missing etc/f in fetched layer");
+        };
+
+        // Build 1 fetches both pulled layers; while Ports lives, both tars remain pinned and intact.
+        let ports1 = Ports::new(engine.clone());
+        assert_eq!(fetch_via_rpc(&ports1, l1_blob, &d1), body1);
+        let sz1 = engine.store.layer_tar_size(&l1_blob.digest);
+        assert!(sz1 > 0);
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(fetch_via_rpc(&ports1, l2_blob, &d2), body2);
+        let sz2 = engine.store.layer_tar_size(&l2_blob.digest);
+        assert_eq!(sz2, sz1);
+        assert_eq!(ports1.unpacked.load(Ordering::Relaxed), 2);
+
+        // Configure cap for only one tar; while ports1 still holds pins, neither tar can be evicted.
+        engine.store.set_layer_tar_cap_bytes(sz2);
+        assert_eq!(engine.store.evict_layer_tars(sz2), (0, 0));
+        assert!(engine.store.layer_tar_path(&l1_blob.digest).unwrap().exists());
+        assert!(engine.store.layer_tar_path(&l2_blob.digest).unwrap().exists());
+
+        // Dropping ports1 releases pins and evicts oldest tar (l1) down to cap while keeping newest (l2).
+        drop(ports1);
+        assert_eq!(engine.store.layer_tar_size(&l1_blob.digest), 0);
+        assert_eq!(engine.store.layer_tar_size(&l2_blob.digest), sz2);
+        assert!(engine.store.has_blob(&l1_blob.digest, l1_blob.size), "canonical compressed blob stays");
+
+        // Build 2 transparently regenerates evicted l1 from blobs/sha256 with exact diff_id verification.
+        std::thread::sleep(Duration::from_millis(25));
+        let ports2 = Ports::new(engine.clone());
+        assert_eq!(fetch_via_rpc(&ports2, l1_blob, &d1), body1);
+        assert_eq!(ports2.unpacked.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.store.layer_tar_size(&l1_blob.digest), sz1);
+        // While l1 is pinned by ports2, unpinned bytes equal sz2 <= cap so l2 stays;
+        // once ports2 drops and releases l1's pin, Ports::drop evicts older l2 and keeps l1.
+        assert_eq!(engine.store.layer_tar_size(&l2_blob.digest), sz2);
+        drop(ports2);
+        assert_eq!(engine.store.layer_tar_size(&l1_blob.digest), sz1);
+        assert_eq!(engine.store.layer_tar_size(&l2_blob.digest), 0);
+
+        // Build 3 with cap = 0: l1 is spared while pinned in ports3, then evicted on Ports::drop.
+        engine.store.set_layer_tar_cap_bytes(0);
+        let ports3 = Ports::new(engine.clone());
+        assert_eq!(fetch_via_rpc(&ports3, l1_blob, &d1), body1);
+        assert_eq!(ports3.unpacked.load(Ordering::Relaxed), 0, "l1 is already warm on disk");
+        assert_eq!(engine.store.evict_layer_tars(0), (0, 0));
+        assert_eq!(engine.store.layer_tar_size(&l1_blob.digest), sz1);
+        drop(ports3);
+        assert_eq!(engine.store.layer_tar_size(&l1_blob.digest), 0);
+        assert!(engine.store.has_blob(&l1_blob.digest, l1_blob.size));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
