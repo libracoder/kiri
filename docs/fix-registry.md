@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1135 Machines: keep an image user that already has the host uid (unreleased)
+- Fixes: #1214 (`kiri machine create --image` renamed an image user with the host uid to the host user and moved its home into the homes folder, so a machine brought over from OrbStack lost its user and home; on Alpine it failed with "the user ... could not be added")
+- Caused: none known
+- Caused by: -
+- Check: `machine-existing-user`, `crates/kiri/src/machine.rs::shell_user_runs_as_whoever_the_machine_has_with_its_home`
+
 ### #1176 follow-up macOS setup: keep SYSTEM_PLUGIN_DIRS to Docker CLI's own system dirs (unreleased)
 - Fixes: #1309 (#1176 added `/opt/homebrew/lib/docker/cli-plugins`, `$HOMEBREW_PREFIX/lib/docker/cli-plugins`, and NixOS plugin directories to `SYSTEM_PLUGIN_DIRS` in `crates/kiri/src/setup.rs`, assuming the `docker` CLI searches them automatically; upstream `docker/cli` only searches `/usr/local/lib/docker/cli-plugins`, `/usr/local/libexec/docker/cli-plugins`, `/usr/lib/docker/cli-plugins`, `/usr/libexec/docker/cli-plugins`, `~/.docker/cli-plugins`, and `cliPluginsExtraDirs`, so upgrading from 0.3.0 to 0.3.1 or 0.3.2 on a Mac with an unconfigured Homebrew `docker-compose` binary removed Kiri's `cliPluginsExtraDirs` entry without symlinking `docker-compose` into `~/.docker/cli-plugins`, breaking `docker compose` and the Compose view with `unknown flag: --ansi`. Restricts `SYSTEM_PLUGIN_DIRS` in `crates/kiri/src/setup.rs` to those four standard directories and removes `system_plugin_dirs()`, while also running `setup_cli_plugins_in` in `relink_cli_plugins_in` when migrating Kiri Lite from a `cliPluginsExtraDirs`-only config)
 - Caused: none known
