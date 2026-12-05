@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1201 macOS: Quit and Restart engine no longer wait 35 s for an engine the window started (unreleased)
+- Fixes: #1201 (`update::stop_engine` decided the engine was still running with `kill(pid, 0)` alone; an engine the window started itself (`spawn_daemon`) is the window's child and is never waited for, so after it exited on SIGTERM it stayed a zombie that `kill(pid, 0)` still found: Quit waited SIGTERM's 30 s and SIGKILL's 5 s, then logged `engine did not stop on quit`, and `restart_engine` failed with `the engine (process N) did not stop`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/update.rs::an_engine_the_window_started_counts_as_stopped_once_it_exits`
+
 ### #1162 Builds: show live progress and history for `kiri-forge` builds (unreleased)
 - Fixes: #1162 (`kiri build` / `kiri-forge` builds streamed progress only to the CLI and were omitted from the Builds view, which queried only `docker buildx history`; adds daemon-side live step, log, warning, and persisted `_index.json` history tracking with per-build log/step/warning caps, `0o700` history directory permissions on Unix, source-aware BuildKit/Forge merging and cache eviction, and UI live-progress/layers support)
 - Caused: none known
