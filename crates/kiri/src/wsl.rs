@@ -287,10 +287,11 @@ pub(crate) fn write_stopped_marker() {
 /// pipe/stream so a running `kiri-win.exe` updates its stopped gate, marker,
 /// WSL distro, and window/tray immediately.
 pub(crate) fn post_over_stream(mut stream: impl Read + Write, endpoint: &str) -> io::Result<()> {
-    write!(
-        stream,
+    // The Windows pipe puts each write in its own message.
+    let request = format!(
         "POST {endpoint} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-    )?;
+    );
+    stream.write_all(request.as_bytes())?;
     stream.flush()?;
     let mut r = BufReader::new(stream);
     let mut status_line = String::new();
@@ -361,10 +362,11 @@ pub(crate) fn stop_over_stream(stream: impl Read + Write) -> io::Result<()> {
 }
 
 pub(crate) fn get_json_over_stream(mut stream: impl Read + Write, endpoint: &str) -> io::Result<serde_json::Value> {
-    write!(
-        stream,
+    // The Windows pipe puts each write in its own message.
+    let request = format!(
         "GET {endpoint} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n\r\n"
-    )?;
+    );
+    stream.write_all(request.as_bytes())?;
     stream.flush()?;
     let mut r = BufReader::new(stream);
     let mut status_line = String::new();
@@ -1228,12 +1230,13 @@ mod tests {
 
     struct MockPipe {
         sent: Vec<u8>,
+        writes: usize,
         reply: Cursor<Vec<u8>>,
     }
 
     impl MockPipe {
         fn new(reply: &[u8]) -> Self {
-            Self { sent: Vec::new(), reply: Cursor::new(reply.to_vec()) }
+            Self { sent: Vec::new(), writes: 0, reply: Cursor::new(reply.to_vec()) }
         }
     }
 
@@ -1245,6 +1248,7 @@ mod tests {
 
     impl Write for MockPipe {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
             self.sent.extend_from_slice(buf);
             Ok(buf.len())
         }
@@ -1252,6 +1256,42 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn windows_control_post_fits_in_one_pipe_message() {
+        for endpoint in ["/kiri/wake", "/kiri/stop"] {
+            let mut pipe = MockPipe::new(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            super::post_over_stream(&mut pipe, endpoint).unwrap();
+            assert_eq!(
+                pipe.writes, 1,
+                "{endpoint} request was split across pipe messages"
+            );
+            assert_eq!(
+                pipe.sent,
+                format!(
+                    "POST {endpoint} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+                .into_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn windows_control_get_fits_in_one_pipe_message() {
+        let body = r#"{"running":true}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut pipe = MockPipe::new(reply.as_bytes());
+        let json = super::get_json_over_stream(&mut pipe, "/kiri/status").unwrap();
+        assert_eq!(json["running"], true);
+        assert_eq!(pipe.writes, 1, "GET request was split across pipe messages");
+        assert_eq!(
+            pipe.sent,
+            b"GET /kiri/status HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n\r\n"
+        );
     }
 
     #[test]

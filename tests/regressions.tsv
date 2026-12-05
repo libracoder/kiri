@@ -3,6 +3,9 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri/src/wsl.rs::windows_control_post_fits_in_one_pipe_message	#1205	a split control POST could not wake Kiri after Stop in the Windows window
+crates/kiri/src/wsl.rs::windows_control_get_fits_in_one_pipe_message	#1205	a split control GET could arrive across multiple Windows pipe messages
+crates/kiri-win/src/serve.rs::stopped_pipe_accepts_split_wake_and_stop_messages	#1205	a control POST split across Windows pipe messages was refused while Kiri was stopped
 connection-close-start	#588	a start sent with Connection: close was never closed, so Docker.DotNet hung until its timeout (#520)
 http10-start-closes	#588	an HTTP/1.0 request stayed open after its answer (#479)
 keep-alive-start-stays	#588	the connection-close fix must not close a kept-alive connection
