@@ -11,6 +11,8 @@ crates/kiri/src/diag/report.rs::report_includes_vm_memory_and_balloon_reason_whe
 crates/kiri/src/wsl.rs::windows_control_post_fits_in_one_pipe_message	#1205	a split control POST could not wake Kiri after Stop in the Windows window
 crates/kiri/src/wsl.rs::windows_control_get_fits_in_one_pipe_message	#1205	a split control GET could arrive across multiple Windows pipe messages
 crates/kiri-win/src/serve.rs::stopped_pipe_accepts_split_wake_and_stop_messages	#1205	a control POST split across Windows pipe messages was refused while Kiri was stopped
+crates/kiri/src/wsl.rs::windows_detached_spawn_does_not_inherit_caller_pipes	#1182	kiri engine start and kiri start spawned kiri-win.exe --background with bInheritHandles=TRUE, leaking caller stdout and stderr pipe handles until the background process exited
+crates/kiri/src/wsl.rs::distro_from_setup_json_strips_utf16_nuls_and_bom	#1130	kiri.exe wsl::distro() read setup.json without stripping embedded UTF-16 NUL bytes and BOMs, failing wsl.exe with nul byte found in provided data
 connection-close-start	#588	a start sent with Connection: close was never closed, so Docker.DotNet hung until its timeout (#520)
 http10-start-closes	#588	an HTTP/1.0 request stayed open after its answer (#479)
 keep-alive-start-stays	#588	the connection-close fix must not close a kept-alive connection
