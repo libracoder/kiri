@@ -116,8 +116,14 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
     // The images are recorded: what they name is safe, and what nothing
     // names goes unless another image or writer has it now.
     drop(pins);
-    for d in ingested.iter().filter(|d| !used(d)) {
-        store.remove_if_unused(d)?;
+    if read.is_ok() {
+        for d in ingested.iter().filter(|d| !used(d)) {
+            store.remove_if_unused(d)?;
+        }
+    } else {
+        for d in &ingested {
+            let _ = store.remove_if_unused(d);
+        }
     }
     read
 }

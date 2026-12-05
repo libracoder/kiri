@@ -373,6 +373,10 @@ impl Drop for Ports {
         for h in streams {
             let _ = h.join();
         }
+        // Advance forge_epoch before releasing build pins so any concurrent
+        // Engine::prune_blobs sees the transition and refreshes cache_records.
+        self.engine.bump_forge_epoch();
+        self.pins.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -1333,6 +1337,10 @@ impl Ports {
                 e => Error::Io(io::Error::other(super::api::format_registry_transport_error(&e, &r.registry, true))),
             })?;
         self.engine.emit_image("pull", &image.config_digest, &image.name);
+        self.pin(&image.config_digest);
+        for l in &image.layers {
+            self.pin(&l.digest);
+        }
         match self.resolve_local(reference, &image.name, &[&image.platform])? {
             Some(resolved) => Ok(resolved),
             None => self.resolved(reference, &image),
@@ -1688,6 +1696,7 @@ impl Ports {
                     media_type: layer.media_type.clone(),
                     size: layer.size,
                 };
+                self.pin(layer.digest.as_str());
                 if !self.engine.store.has_blob(layer.digest.as_str(), layer.size) {
                     return Err(Error::NotFound(format!("layer {}", layer.digest)));
                 }

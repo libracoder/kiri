@@ -970,6 +970,7 @@ fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error
         return Ok(json!([{"Untagged": i.name}]));
     }
     engine.prune_layers();
+    let _ = engine.prune_blobs();
     engine.emit_image("delete", &i.config_digest, &i.name);
     Ok(json!([{"Untagged": i.name}, {"Deleted": i.config_digest}]))
 }
@@ -1130,15 +1131,36 @@ fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<St
     // An uncompressed layer: its digest is its diff id.
     let mut layer = engine.store.ingest()?;
     io::copy(&mut io::Cursor::new(block).chain(tar), &mut layer).map_err(|e| upload_error(gzip, e))?;
-    let (digest, size, _layer_pin) = layer.finish_pinned()?;
+    let (digest, size, layer_pin) = layer.finish_pinned()?;
     cfg["rootfs"]["diff_ids"] = json!([digest]);
-    let bytes = serde_json::to_vec(&cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
-    let mut w = engine.store.ingest()?;
-    io::Write::write_all(&mut w, &bytes)?;
-    let (config_digest, _, _config_pin) = w.finish_pinned()?;
-    let layers = vec![kiri_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
+    let bytes = match serde_json::to_vec(&cfg) {
+        Ok(b) => b,
+        Err(e) => {
+            drop(layer_pin);
+            let _ = engine.store.remove_if_unused(&digest);
+            return Err(Error::Io(io::Error::other(e)));
+        }
+    };
+    let (config_digest, _, config_pin) = match (|| -> io::Result<(String, u64, kiri_image::store::Pin)> {
+        let mut w = engine.store.ingest()?;
+        io::Write::write_all(&mut w, &bytes)?;
+        w.finish_pinned()
+    })() {
+        Ok(v) => v,
+        Err(e) => {
+            drop(layer_pin);
+            let _ = engine.store.remove_if_unused(&digest);
+            return Err(Error::Io(e));
+        }
+    };
+    let layers = vec![kiri_image::Layer { digest: digest.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
     let name = name.unwrap_or_else(|| config_digest.clone());
-    engine.store.put_image(kiri_image::archive::from_config(name.clone(), &config_digest, &cfg, layers))?;
+    if let Err(e) = engine.store.put_image(kiri_image::archive::from_config(name.clone(), &config_digest, &cfg, layers)) {
+        drop((config_pin, layer_pin));
+        let _ = engine.store.remove_if_unused(&config_digest);
+        let _ = engine.store.remove_if_unused(&digest);
+        return Err(Error::Io(e));
+    }
     engine.prune_layers();
     engine.emit_image("import", &config_digest, &name);
     Ok(config_digest)

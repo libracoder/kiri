@@ -1236,6 +1236,17 @@ mod imp {
                 } else {
                     Vec::new()
                 };
+                // 0. Ask the running WSL daemon to prune orphaned blobs and layers
+                // before `fstrim` so newly unlinked sectors are reclaimed on VHDX compaction.
+                if !crate::serve::is_stopped() && crate::client::alive_quick() {
+                    let _ = crate::client::request_within(
+                        "POST",
+                        "/kiri/storage/reclaim",
+                        None,
+                        true,
+                        Some(std::time::Duration::from_secs(10)),
+                    );
+                }
                 // 1. Discard freed ext4 blocks inside WSL.
                 let _ = wsl_run(&[
                     std::ffi::OsStr::new("-d"),

@@ -541,7 +541,6 @@ pub fn refuse_while_moving(w: &mut UnixStream) -> io::Result<()> {
     http::error(w, 503, MOVING_TEXT)
 }
 
-#[cfg(target_os = "macos")]
 fn invalidate_used_cache() {
     *USED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -662,6 +661,8 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     }
     let _guard = Guard;
     let t0 = Instant::now();
+    engine.prune_layers();
+    let _ = engine.prune_blobs();
     let root = engine.store.root();
     let before = data_img_allocated(root).unwrap_or(0);
     let (trimmed, raw_in_use, capacity) = engine.trim_disk().map_err(Error::Io)?;
@@ -700,18 +701,31 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     }))
 }
 
-/// `POST /kiri/storage/reclaim` on native Linux: no VM disk image to trim.
+/// `POST /kiri/storage/reclaim` on non-macOS hosts: prunes unreferenced host
+/// blobs and unpacked layers first, then returns native Linux or WSL guidance.
 #[cfg(not(target_os = "macos"))]
-pub fn reclaim(_engine: &Engine) -> Result<Value, Error> {
+pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     #[cfg(target_os = "linux")]
     let wsl = super::rofs::is_wsl();
     #[cfg(not(target_os = "linux"))]
     let wsl = false;
-    native_reclaim(wsl)
+    reclaim_non_macos_with(engine, wsl)
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
 const WSL_RECLAIM_CONFLICT: &str = "To reclaim disk space on Windows, open Kiri and choose Settings -> Storage -> Compact disk.";
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn reclaim_non_macos_with(engine: &Engine, wsl: bool) -> Result<Value, Error> {
+    engine.prune_layers();
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    if blob_reclaimed > 0 {
+        invalidate_used_cache();
+    }
+    let mut out = native_reclaim(wsl)?;
+    out["reclaimed"] = json!(blob_reclaimed);
+    Ok(out)
+}
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn native_reclaim(wsl: bool) -> Result<Value, Error> {
@@ -1514,6 +1528,61 @@ mod reclaim_regression_1139 {
         assert!(mac_cli.contains("Reclaimed 12.1 GB in 0.8 s"), "{mac_cli}");
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_prunes_orphaned_blobs_on_both_wsl_and_native_linux() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-reclaim-blobs-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let put = |data: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let (kept_layer, kept_size) = put(b"kept-image-layer");
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "rootfs": {"type": "layers", "diff_ids": [kept_layer]},
+        });
+        let (cfg_digest, cfg_size) = put(&serde_json::to_vec(&cfg).unwrap());
+        let img = kiri_image::archive::from_config(
+            "kept:1".into(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer {
+                digest: kept_layer.clone(),
+                size: kept_size,
+                media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            }],
+        );
+        engine.store.put_image(img).unwrap();
+
+        // WSL: reclaim still returns 409 WSL_RECLAIM_CONFLICT while sweeping orphan blobs first.
+        let (wsl_orphan, wsl_orphan_size) = put(b"wsl-orphan-blob");
+        let err = reclaim_non_macos_with(&engine, true).unwrap_err();
+        assert!(matches!(err, Error::Conflict(ref msg) if msg == WSL_RECLAIM_CONFLICT));
+        assert!(!engine.store.has_blob(&wsl_orphan, wsl_orphan_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+        assert!(engine.store.has_blob(&cfg_digest, cfg_size));
+
+        // Native Linux: reclaim sweeps orphan blobs and reports freed bytes in `reclaimed`.
+        let (lin_orphan, lin_orphan_size) = put(b"linux-orphan-blob");
+        let res = reclaim_non_macos_with(&engine, false).unwrap();
+        assert_eq!(res["native"], true);
+        assert_eq!(res["reclaimed"], lin_orphan_size);
+        assert!(!engine.store.has_blob(&lin_orphan, lin_orphan_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

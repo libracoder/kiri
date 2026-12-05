@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2364,6 +2364,12 @@ pub struct Engine {
     /// The damaged list's bytes while no copy of them could be kept: `save`
     /// keeps them aside first, and replaces nothing until it could.
     pending_copy: Mutex<Option<Vec<u8>>>,
+    /// Monotonic counter incremented when a native build `Ports` releases its
+    /// pinned blobs, so `prune_blobs` never deletes newly cached step layers
+    /// against an older `cache_records` snapshot.
+    forge_epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    forge_state_dir: Mutex<Option<PathBuf>>,
     me: OnceLock<Weak<Engine>>,
     /// Containers that come back on Start: the ones whose restart policy
     /// would have started them when the daemon came up, held because Kiri
@@ -2604,6 +2610,9 @@ impl Engine {
             on_disk: Mutex::new(None),
             syncer: Mutex::new(None),
             syncer_syncs: Arc::default(),
+            forge_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            forge_state_dir: Mutex::new(None),
             me: OnceLock::new(),
             held_restarts: Mutex::new(Vec::new()),
             power: Mutex::new(()),
@@ -4209,6 +4218,7 @@ impl Engine {
                 {
                     let _ = std::thread::Builder::new().name("kiri-layer-gc".into()).spawn(move || {
                         me.prune_layers();
+                        let _ = me.prune_blobs();
                     });
                 }
                 self.changed.notify_all();
@@ -4814,6 +4824,139 @@ impl Engine {
     fn has_unlisted_layer(&self, layers: &[String]) -> bool {
         let Ok(images) = self.store.images() else { return false };
         layers.iter().any(|d| !images.iter().any(|i| i.layers.iter().any(|l| &l.digest == d)))
+    }
+
+    /// Whether `config_digest` is no longer listed by any image in the store.
+    fn has_unlisted_config(&self, config_digest: &str) -> bool {
+        if config_digest.is_empty() {
+            return false;
+        }
+        let Ok(images) = self.store.images() else { return false };
+        !images.iter().any(|i| i.config_digest == config_digest)
+    }
+
+    /// Advances the forge build-handoff epoch before `Ports` releases build pins.
+    pub(super) fn bump_forge_epoch(&self) {
+        self.forge_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// True if any container or in-flight `create` references `digest`.
+    /// Must never acquire `Store` locks (`INDEX_LOCK` or `BLOB_LOCK`) while
+    /// holding `self.lock()` so `still_needed` inside `BLOB_LOCK` stays deadlock-free.
+    fn uses_blob(&self, digest: &str) -> bool {
+        let st = self.lock();
+        st.pinned_layers.contains_key(digest)
+            || st
+                .containers
+                .values()
+                .any(|c| c.spec.image_id == digest || c.layers.iter().any(|l| l == digest))
+    }
+
+    /// Deletes unreferenced host blobs (`blobs/sha256/`), orphaned `layer-tars/`,
+    /// and stale `tmp/` / `ingest/` files left by exited writers, returning
+    /// `(deleted_blobs, bytes_reclaimed)`.
+    pub fn prune_blobs(&self) -> (usize, u64) {
+        #[cfg(not(test))]
+        let sd = super::state_dir().ok();
+        #[cfg(test)]
+        let sd = self.forge_state_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.prune_blobs_with(sd.as_deref())
+    }
+
+    /// As [`Engine::prune_blobs`], checking `forge_state_dir` (when provided) for
+    /// `kiri-forge` step-cache digests and retrying if a concurrent build
+    /// releases pins mid-pass.
+    pub(super) fn prune_blobs_with(&self, forge_state_dir: Option<&Path>) -> (usize, u64) {
+        self.prune_blobs_inner(forge_state_dir, crate::forge_mgr::cache_records)
+    }
+
+    fn prune_blobs_inner(
+        &self,
+        forge_state_dir: Option<&Path>,
+        read_cache: impl Fn(&Path) -> io::Result<(Vec<serde_json::Value>, Vec<String>)>,
+    ) -> (usize, u64) {
+        const MAX_ATTEMPTS: usize = 3;
+        let (mut total_deleted, mut total_reclaimed) = (0usize, 0u64);
+        for attempt in 0..MAX_ATTEMPTS {
+            if self.keeps_everything() {
+                crate::diag::warn!("kept every host blob: the container list was damaged");
+                break;
+            }
+            let epoch0 = self.forge_epoch.load(std::sync::atomic::Ordering::SeqCst);
+            let mut keep: Vec<String> = {
+                let st = self.lock();
+                let mut out: Vec<String> = st
+                    .containers
+                    .values()
+                    .flat_map(|c| c.layers.iter().cloned().chain(std::iter::once(c.spec.image_id.clone())))
+                    .collect();
+                out.extend(st.pinned_layers.keys().cloned());
+                out
+            };
+            if let Some(sd) = forge_state_dir {
+                // Skip spawning `kiri-forge worker` when `build/steps` exists on disk
+                // but nothing exists outside `images.json` + container/pin digests.
+                if sd.join("build/steps").exists() && !crate::forge_mgr::worker_running(sd) {
+                    match self.store.has_prune_candidates(&keep) {
+                        Ok(false) => break,
+                        Ok(true) => {}
+                        Err(e) => {
+                            crate::diag::warn!("kept every host blob: store pre-check failed", error = e);
+                            break;
+                        }
+                    }
+                }
+                match read_cache(sd) {
+                    Ok((entries, retired)) => {
+                        for e in entries {
+                            if let Some(layer) = e["layer"].as_str() {
+                                keep.push(layer.to_owned());
+                            }
+                        }
+                        keep.extend(retired);
+                    }
+                    Err(e) => {
+                        crate::diag::warn!("kept every host blob: build cache list unavailable", error = e);
+                        break;
+                    }
+                }
+            }
+            if self.forge_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch0 {
+                if attempt + 1 < MAX_ATTEMPTS {
+                    continue;
+                }
+                crate::diag::warn!("kept remaining host blobs after concurrent build activity");
+                break;
+            }
+            let retry_epoch = std::sync::atomic::AtomicBool::new(false);
+            let still_needed = |digest: &str| -> bool {
+                if self.keeps_everything() {
+                    return true;
+                }
+                if self.forge_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch0 {
+                    retry_epoch.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+                self.uses_blob(digest)
+            };
+            match self.store.prune_unreferenced_blobs_with(&keep, &still_needed) {
+                Ok((deleted, reclaimed)) => {
+                    total_deleted = total_deleted.saturating_add(deleted);
+                    total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+                    if !retry_epoch.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    crate::diag::warn!("unreferenced host blobs left behind", error = e);
+                    break;
+                }
+            }
+        }
+        if total_deleted > 0 || total_reclaimed > 0 {
+            crate::diag::info!("pruned unreferenced host blobs", deleted = total_deleted, bytes = total_reclaimed);
+        }
+        (total_deleted, total_reclaimed)
     }
 
     /// Deletes unpacked layers in the guest that no image, container or
@@ -7567,11 +7710,14 @@ impl Engine {
         {
             crate::diag::warn!("writable layer left for the next boot", id = id, error = e);
         }
-        if let Some(c) = &removed
-            && !c.layers.is_empty()
-            && self.has_unlisted_layer(&c.layers)
-        {
-            self.prune_layers();
+        if let Some(c) = &removed {
+            let unlisted_layers = !c.layers.is_empty() && self.has_unlisted_layer(&c.layers);
+            if unlisted_layers {
+                self.prune_layers();
+            }
+            if unlisted_layers || self.has_unlisted_config(&c.spec.image_id) {
+                let _ = self.prune_blobs();
+            }
         }
         if with_volumes {
             for v in anon {
@@ -10580,6 +10726,10 @@ impl Engine {
     pub(super) fn exit_for_test(&self, id: &str, code: i32) {
         self.on_event(Event::Exited { id, code, oom: false });
     }
+
+    pub(super) fn skip_prepare_layers_for_test(&self) {
+        let _ = self.create_layer_fixture.set(Box::new(|_| Ok(())));
+    }
 }
 
 #[cfg(test)]
@@ -12431,6 +12581,119 @@ mod layer_gc_tests {
         assert!(!called2);
         drop(engine2);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn prune_blobs_keeps_containers_pins_forge_cache_and_skips_damaged_lists() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-blob-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = boot_without_vm(&root);
+        let forge_dir = root.join("forge-state");
+        std::fs::create_dir_all(&forge_dir).unwrap();
+
+        let put = |data: &[u8]| -> (String, u64) {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+
+        let (kept_layer, kept_size) = put(b"kept-image-layer");
+        let (container_layer, container_layer_size) = put(b"stopped-container-layer");
+        let (container_cfg, container_cfg_size) = put(b"stopped-container-config");
+        let (pin_layer, pin_size) = put(b"create-pin-layer");
+        let (store_pin_blob, store_pin_size) = put(b"store-pin-blob");
+        let (forge_active, forge_active_size) = put(b"forge-active-cache");
+        let (forge_retired, forge_retired_size) = put(b"forge-retired-cache");
+        let (orphan_blob, orphan_size) = put(b"orphan-blob-data");
+        let (handoff_blob, handoff_size) = put(b"concurrent-forge-handoff");
+
+        engine.store.put_image(test_image("kept:1", "k", &[&kept_layer])).unwrap();
+        insert_container(
+            &engine,
+            "c1",
+            &container_cfg,
+            vec![container_layer.clone()],
+            Status::Exited,
+        );
+        let _create_pin = engine.pin_layers([pin_layer.as_str()]);
+        let store_pin = engine.store.pin(&store_pin_blob);
+
+        let fake_cache = |_sd: &Path| {
+            Ok((
+                vec![serde_json::json!({"key": "k1", "layer": forge_active})],
+                vec![forge_retired.clone()],
+            ))
+        };
+
+        // Failure to read forge cache records aborts safely without deleting blobs.
+        let (del_err, bytes_err) = engine.prune_blobs_inner(Some(&forge_dir), |_| {
+            Err(io::Error::other("cache_records unavailable"))
+        });
+        assert_eq!((del_err, bytes_err), (0, 0));
+        assert!(engine.store.has_blob(&orphan_blob, orphan_size));
+
+        // If forge_epoch changes during cache read / pre-prune, prune_blobs_inner retries.
+        let epoch_calls = std::sync::atomic::AtomicUsize::new(0);
+        let (del_retry, _) = engine.prune_blobs_inner(Some(&forge_dir), |_sd| {
+            let call = epoch_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                engine.bump_forge_epoch();
+                return Ok((Vec::new(), Vec::new()));
+            }
+            Ok((
+                vec![
+                    serde_json::json!({"key": "k1", "layer": forge_active}),
+                    serde_json::json!({"key": "k2", "layer": handoff_blob}),
+                ],
+                vec![forge_retired.clone()],
+            ))
+        });
+        assert_eq!(epoch_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(del_retry, 1, "only orphan deleted; handoff_blob was retained after retry");
+        assert!(!engine.store.has_blob(&orphan_blob, orphan_size));
+        assert!(engine.store.has_blob(&handoff_blob, handoff_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+        assert!(engine.store.has_blob(&container_layer, container_layer_size));
+        assert!(engine.store.has_blob(&container_cfg, container_cfg_size));
+        assert!(engine.store.has_blob(&pin_layer, pin_size));
+        assert!(engine.store.has_blob(&store_pin_blob, store_pin_size));
+        assert!(engine.store.has_blob(&forge_active, forge_active_size));
+        assert!(engine.store.has_blob(&forge_retired, forge_retired_size));
+
+        // Persist c1, then verify damaged containers.json / images.json protect all blobs.
+        let (orphan2, orphan2_size) = put(b"orphan-while-damaged");
+        engine.save();
+        drop(store_pin);
+        drop(_create_pin);
+        drop(engine);
+
+        std::fs::write(root.join("containers.json.corrupt-1-0"), b"[").unwrap();
+        let engine_dmg = boot_without_vm(&root);
+        assert_eq!(engine_dmg.prune_blobs_inner(Some(&forge_dir), fake_cache), (0, 0));
+        assert!(engine_dmg.store.has_blob(&orphan2, orphan2_size));
+        drop(engine_dmg);
+        let _ = std::fs::remove_file(root.join("containers.json.corrupt-1-0"));
+
+        std::fs::write(root.join("images.json.corrupt-1-0"), b"[").unwrap();
+        let engine_img_dmg = boot_without_vm(&root);
+        assert_eq!(engine_img_dmg.prune_blobs_inner(Some(&forge_dir), fake_cache), (0, 0));
+        assert!(engine_img_dmg.store.has_blob(&orphan2, orphan2_size));
+        drop(engine_img_dmg);
+        let _ = std::fs::remove_file(root.join("images.json.corrupt-1-0"));
+
+        // Re-boot clean engine, then remove c1 -> container and leftover blobs free.
+        let engine = boot_without_vm(&root);
+        engine.remove("c1", false, false).unwrap();
+        assert!(!engine.store.has_blob(&container_layer, container_layer_size));
+        assert!(!engine.store.has_blob(&container_cfg, container_cfg_size));
+        assert!(!engine.store.has_blob(&store_pin_blob, store_pin_size));
+        assert!(!engine.store.has_blob(&orphan2, orphan2_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -1444,6 +1444,8 @@ pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         e => e,
     })?;
     let (mut ids, mut space) = native_prune(req, engine)?;
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    space = space.saturating_add(blob_reclaimed);
     if find(engine).is_none() {
         return Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}));
     }

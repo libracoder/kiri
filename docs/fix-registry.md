@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1216 Storage: prune orphaned host blobs, orphaned layer tars, and failed pull blobs safely across all sibling paths (unreleased)
+- Fixes: #1216 (failed registry pulls via mirrors or missing-platform manifests could leave newly downloaded config/layer blobs orphaned on disk, and unreferenced host blobs in `blobs/sha256/`, orphaned `layer-tars/`, and stale exited-writer `tmp/` / `ingest/` files had no garbage-collection path on `docker rmi`, `docker image prune`, `docker builder prune` / `docker system prune`, container removal, `kiri storage reclaim`, Windows `Compact disk`, or daemon start; adds `Store::prune_unreferenced_blobs_with`, `Store::has_prune_candidates`, and `Engine::prune_blobs` with index-lock corrupt-backup checks, in-lock pin/container/`forge_epoch` guards, `kiri-forge` step-cache retention, failed `import` cleanup, and WSL/Linux/macOS reclaim parity preserving #1139)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-image/src/store.rs::prune_unreferenced_blobs_sweeps_orphans_keeps_referenced_pinned_and_skips_damaged_index`, `crates/kiri-image/src/registry.rs::failed_pull_cleans_up_partially_downloaded_blobs`, `crates/kiri/src/daemon/engine.rs::prune_blobs_keeps_containers_pins_forge_cache_and_skips_damaged_lists`, `crates/kiri/src/daemon/ops.rs::image_prune_sweeps_orphaned_blobs_without_touching_container_blobs`, `crates/kiri/src/daemon/storage.rs::reclaim_prunes_orphaned_blobs_on_both_wsl_and_native_linux`
+
 ### #1234 Windows: stop `kiri engine start` leaking pipe handles and self-heal `setup.json` NULs (unreleased)
 - Fixes: #1182 follow-up and #1130 follow-up (`start_windows_engine` spawned `kiri-win.exe --background` via `std::process::Command::spawn()`, which passes `bInheritHandles = TRUE` without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, leaking inheritable caller stdout/stderr pipes and redirected handles so PowerShell `2>&1`, `cmd.exe | findstr`, and process-capture callers hung until `kiri-win.exe` exited; additionally `wsl::distro()` read `setup.json` without stripping embedded UTF-16 NUL bytes and BOMs while `setup::saved_from()` stripped NULs in memory without proactively healing legacy NUL-contaminated `setup.json` files on disk)
 - Caused: none known

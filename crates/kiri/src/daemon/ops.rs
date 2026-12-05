@@ -453,6 +453,8 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
         }
     }
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    reclaimed = reclaimed.saturating_add(blob_reclaimed);
     if any_deleted {
         engine.prune_layers();
     }
@@ -1190,6 +1192,57 @@ mod disk_usage_tests {
         assert!(!asleep_engine.is_awake(), "persisted volume sizes returned without waking asleep VM");
 
         drop(asleep_engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn image_prune_sweeps_orphaned_blobs_without_touching_container_blobs() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-image-prune-orphans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        engine.skip_prepare_layers_for_test();
+
+        let put = |data: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let (orphan, orphan_size) = put(b"unreferenced-orphan-blob");
+        let (in_use_layer, in_use_size) = put(b"container-used-layer");
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "arm64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [in_use_layer]},
+        });
+        let (cfg_digest, cfg_size) = put(&serde_json::to_vec(&cfg).unwrap());
+        let img = kiri_image::archive::from_config(
+            "used:1".into(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer {
+                digest: in_use_layer.clone(),
+                size: in_use_size,
+                media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            }],
+        );
+        let spec: super::super::engine::Spec = serde_json::from_value(serde_json::json!({
+            "image": "used:1", "image_id": img.config_digest, "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        engine.create(Some("holder".into()), spec, &img).unwrap();
+
+        let res = super::image_prune(&super::Request::internal("POST", "/images/prune", &[], Vec::new()), &engine).unwrap();
+        assert_eq!(res["SpaceReclaimed"], orphan_size);
+        assert!(!engine.store.has_blob(&orphan, orphan_size));
+        assert!(engine.store.has_blob(&in_use_layer, in_use_size));
+        assert!(engine.store.has_blob(&cfg_digest, cfg_size));
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
 }

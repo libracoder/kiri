@@ -568,12 +568,24 @@ impl Store {
     /// Removes the unpacked tar of blob `digest`, if one is kept and
     /// nothing holds it. Callers hold [`BLOB_LOCK`].
     fn remove_layer_tar(&self, digest: &str) {
-        let Ok(path) = self.layer_tar_path(digest) else { return };
-        if !pinned(&path) && fs::remove_file(&path).is_ok()
-            && let Ok(h) = digest_hex(digest)
-        {
-            self.with_tar_stamps(|s| s.remove(h));
+        let _ = self.remove_layer_tar_sized(digest);
+    }
+
+    /// Removes the unpacked tar of blob `digest`, returning its freed size
+    /// (0 when absent, pinned, or removal fails). Callers hold [`BLOB_LOCK`].
+    fn remove_layer_tar_sized(&self, digest: &str) -> u64 {
+        let Ok(path) = self.layer_tar_path(digest) else { return 0 };
+        if pinned(&path) {
+            return 0;
         }
+        let size = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&path).is_ok() {
+            if let Ok(h) = digest_hex(digest) {
+                self.with_tar_stamps(|s| s.remove(&h.to_ascii_lowercase()));
+            }
+            return size;
+        }
+        0
     }
 
     fn stamp(&self, hex: &str, path: &Path, diff_id: Option<String>) {
@@ -1114,18 +1126,186 @@ impl Store {
         Ok(())
     }
 
+    /// Fast pre-check (without modifying a damaged index or spawning external
+    /// workers) for whether `blobs/sha256/`, `layer-tars/`, `tmp/`, or
+    /// `ingest/` holds any candidate orphan outside `images.json` and
+    /// `keep_digests`.
+    pub fn has_prune_candidates(&self, keep_digests: &[String]) -> io::Result<bool> {
+        let Index::Valid(images) = self.read_index()? else {
+            return Ok(false);
+        };
+        if !matches!(crate::jsonfile::kept_copies(&self.root.join("images.json")), Ok(c) if c.is_empty()) {
+            return Ok(false);
+        }
+        let keep = build_keep_hexes(&images, keep_digests);
+        if let Ok(entries) = fs::read_dir(self.root.join("blobs/sha256")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(lower) = hex64_lower(&name)
+                    && !keep.contains(&lower)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.root.join(LAYER_TARS)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "stamps" {
+                    continue;
+                }
+                if let Some(lower) = hex64_lower(&name)
+                    && !keep.contains(&lower)
+                    && surely_absent(&self.root.join("blobs/sha256").join(&lower))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        for dir in [self.root.join("tmp"), self.root.join(INGEST_DIR)] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if leftover(&name, &entry.path()) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Deletes unreferenced blobs in `blobs/sha256/` (along with their layer
+    /// tars, diff_ids, gzip metadata, and stamps), orphaned layer tars, and
+    /// stale leftover temp files from exited writers. Returns
+    /// `(deleted_blobs_count, bytes_reclaimed)`.
+    ///
+    /// Preserves all digests referenced by `images.json`, `keep_digests`, and
+    /// active [`Pin`]s, and aborts safely (`Ok((0, 0))`) when `images.json` is
+    /// damaged.
+    pub fn prune_unreferenced_blobs(&self, keep_digests: &[String]) -> io::Result<(usize, u64)> {
+        self.prune_unreferenced_blobs_with(keep_digests, &|_| false)
+    }
+
+    /// As [`Store::prune_unreferenced_blobs`], also checking `still_needed(digest)`
+    /// under [`BLOB_LOCK`] before deleting any blob or orphaned layer tar so
+    /// concurrent container creates or step-cache handoffs cannot race.
+    pub fn prune_unreferenced_blobs_with(
+        &self,
+        keep_digests: &[String],
+        still_needed: &(dyn Fn(&str) -> bool + Sync),
+    ) -> io::Result<(usize, u64)> {
+        let _lock = self.lock_index()?;
+        let images = self.read_locked()?;
+        // Check corrupt backup copies directly while holding `_lock`: calling
+        // `self.index_damage()` here would re-enter `lock_index()` on corrupt data.
+        if !matches!(crate::jsonfile::kept_copies(&self.root.join("images.json")), Ok(c) if c.is_empty()) {
+            return Ok((0, 0));
+        }
+        let keep = build_keep_hexes(&images, keep_digests);
+        let mut deleted = Vec::new();
+        let mut deleted_hexes = Vec::new();
+        let mut reclaimed = 0u64;
+        if let Ok(entries) = fs::read_dir(self.root.join("blobs/sha256")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(lower) = hex64_lower(&name) else { continue };
+                if keep.contains(&lower) {
+                    continue;
+                }
+                let digest = format!("sha256:{lower}");
+                if let Some(bytes) = self.remove_unpinned_entry_sized(&entry.path(), &digest, still_needed) {
+                    reclaimed = reclaimed.saturating_add(bytes);
+                    deleted.push(digest);
+                    deleted_hexes.push(lower);
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.root.join(LAYER_TARS)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "stamps" {
+                    continue;
+                }
+                let Some(lower) = hex64_lower(&name) else { continue };
+                if keep.contains(&lower) || !surely_absent(&self.root.join("blobs/sha256").join(&lower)) {
+                    continue;
+                }
+                let digest = format!("sha256:{lower}");
+                let Some(canonical_tar) = self.layer_tar_path(&digest).ok() else { continue };
+                let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let path = entry.path();
+                if surely_absent(&self.root.join("blobs/sha256").join(&lower))
+                    && !pinned(&path)
+                    && (canonical_tar == path || !pinned(&canonical_tar))
+                    && !still_needed(&digest)
+                {
+                    let size = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&path).is_ok() {
+                        self.with_tar_stamps(|s| s.remove(&name));
+                        reclaimed = reclaimed.saturating_add(size);
+                    }
+                }
+            }
+        }
+        for dir in [self.root.join("tmp"), self.root.join(INGEST_DIR)] {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                if leftover(&name, &path) {
+                    let size = entry_bytes(&path);
+                    let gone = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        fs::remove_dir_all(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    if gone.is_ok() {
+                        reclaimed = reclaimed.saturating_add(size);
+                    }
+                }
+            }
+        }
+        if !deleted.is_empty() {
+            self.forget_diff_ids(&deleted);
+            crate::compress::forget_gzip_meta(&self.root, &deleted);
+            self.with_stamps(|s| {
+                for h in &deleted_hexes {
+                    s.remove(h);
+                }
+            });
+        }
+        Ok((deleted.len(), reclaimed))
+    }
+
     /// The hold check and the delete under the blob lock, which a writer's
     /// pin and rename take too ([`Ingest::finish_pinned`]): a blob written
     /// or found again by a writer between the two is never deleted.
     fn remove_unpinned(&self, digest: &str) -> bool {
-        let Ok(path) = self.blob_path(digest) else { return false };
+        self.blob_path(digest)
+            .ok()
+            .and_then(|p| self.remove_unpinned_entry_sized(&p, digest, &|_| false))
+            .is_some()
+    }
+
+    fn remove_unpinned_entry_sized(
+        &self,
+        path: &Path,
+        digest: &str,
+        still_needed: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Option<u64> {
+        let canonical = self.blob_path(digest).ok()?;
         let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if !pinned(&path) {
-            let removed = fs::remove_file(path).is_ok();
-            self.remove_layer_tar(digest);
-            return removed;
+        if pinned(path) || (canonical != path && pinned(&canonical)) || still_needed(digest) {
+            return None;
         }
-        false
+        let size = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(path).is_ok() {
+            let tar_size = self.remove_layer_tar_sized(digest);
+            return Some(size.saturating_add(tar_size));
+        }
+        let _ = self.remove_layer_tar_sized(digest);
+        None
     }
 
     /// Replaces the index with `images`, see [`crate::jsonfile::replace`].
@@ -1330,6 +1510,47 @@ pub(crate) fn hex_of(bytes: &[u8]) -> String {
 /// `; dropped images: a, b` for a log line, or nothing.
 fn dropped_text(names: &[String]) -> String {
     if names.is_empty() { String::new() } else { format!("; dropped the images naming it: {}", names.join(", ")) }
+}
+
+fn hex64_lower(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    (lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit())).then_some(lower)
+}
+
+fn build_keep_hexes(images: &[Image], keep_digests: &[String]) -> std::collections::HashSet<String> {
+    let mut keep: std::collections::HashSet<String> = images
+        .iter()
+        .flat_map(|i| i.referenced_digests())
+        .filter_map(|d| digest_hex(d).ok())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for d in keep_digests {
+        if let Ok(hex) = digest_hex(d) {
+            keep.insert(hex.to_ascii_lowercase());
+        }
+    }
+    keep
+}
+
+fn entry_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    let mut todo = vec![path.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => todo.push(p),
+                Ok(m) => total = total.saturating_add(m.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
 }
 
 /// Whether a file in `tmp/` (or a `*.tmp` beside the index) is what a write
@@ -2362,6 +2583,81 @@ mod integ_tests {
         assert!(aborted.exists());
         store.abort_ingest_file(&aborted);
         assert!(!aborted.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_unreferenced_blobs_sweeps_orphans_keeps_referenced_pinned_and_skips_damaged_index() {
+        let (root, store) = fresh("prune-blobs");
+        let kept = put_blob(&store, b"referenced-image-blob");
+        store.put_image(image(&store, "app:1", std::slice::from_ref(&kept))).unwrap();
+
+        let step_cached = put_blob(&store, b"step-cache-layer-blob");
+        let still_needed_blob = put_blob(&store, b"live-container-or-handoff-blob");
+        let pinned_live = put_blob(&store, b"in-flight-pinned-blob");
+        let _pin = store.pin(&pinned_live.0);
+
+        let orphan1 = put_blob(&store, b"orphaned-pull-blob-1");
+        let orphan2 = put_blob(&store, b"orphaned-pull-blob-2");
+        store.stamp(digest_hex(&orphan1.0).unwrap(), &store.blob_path(&orphan1.0).unwrap(), Some(orphan1.0.clone()));
+        // Cached unpacked tar of orphan1 is freed and counted in reclaimed bytes.
+        let (tar_path, tar_pin) = store
+            .layer_tar(&orphan1.0, &sha256_digest(b"unpacked-orphan1"), &mut |w| w.write_all(b"unpacked-orphan1"))
+            .unwrap();
+        let tar_sz = fs::metadata(&tar_path).unwrap().len();
+        drop(tar_pin);
+
+        // Dead-PID leftover temp files are swept while live-PID temp files stay untouched.
+        let dead_tmp = root.join("tmp").join("ingest.999999999.0");
+        fs::write(&dead_tmp, b"aborted-ingest").unwrap();
+        let mut live_ingest = store.ingest().unwrap();
+        live_ingest.write_all(b"active-ingest").unwrap();
+
+        let (count, reclaimed) = store
+            .prune_unreferenced_blobs_with(std::slice::from_ref(&step_cached.0), &|d| d == still_needed_blob.0)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(reclaimed, orphan1.1 + orphan2.1 + tar_sz + 14);
+        assert!(!dead_tmp.exists(), "dead-PID tmp file swept");
+        assert!(store.has_blob(&kept.0, kept.1));
+        assert!(store.has_blob(&step_cached.0, step_cached.1));
+        assert!(store.has_blob(&still_needed_blob.0, still_needed_blob.1));
+        assert!(store.has_blob(&pinned_live.0, pinned_live.1));
+        assert!(!store.has_blob(&orphan1.0, orphan1.1));
+        assert!(!store.has_blob(&orphan2.0, orphan2.1));
+        assert!(!tar_path.exists());
+        assert!(store.known_diff_id(&orphan1.0).is_none());
+        let (live_blob, live_blob_sz) = live_ingest.finish().unwrap();
+
+        // Orphaned unpacked layer tar whose blob is already gone gets swept too.
+        let orphan_tar_only = sha256_digest(b"tar-only-layer");
+        let (orphan_tar_path, orphan_tar_pin) = store
+            .layer_tar(&orphan_tar_only, &sha256_digest(b"tar-only-payload"), &mut |w| w.write_all(b"tar-only-payload"))
+            .unwrap();
+        let orphan_tar_sz = fs::metadata(&orphan_tar_path).unwrap().len();
+        drop(orphan_tar_pin);
+        assert!(orphan_tar_path.exists());
+
+        // Dropping pins, image, and step-cache hold sweeps all four remaining blobs + orphan tar.
+        drop(_pin);
+        store.remove_image("app:1").unwrap();
+        let (count2, reclaimed2) = store.prune_unreferenced_blobs(&[]).unwrap();
+        assert_eq!(count2, 4);
+        assert_eq!(
+            reclaimed2,
+            step_cached.1 + pinned_live.1 + still_needed_blob.1 + live_blob_sz + orphan_tar_sz
+        );
+        assert!(!store.has_blob(&live_blob, live_blob_sz));
+        assert_eq!(fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0);
+        assert!(!orphan_tar_path.exists());
+        assert!(!store.has_prune_candidates(&[]).unwrap());
+
+        // Corrupt images.json recovers without deadlocking on INDEX_LOCK and skips deletion.
+        let survivor = put_blob(&store, b"keep-while-damaged");
+        fs::write(root.join("images.json"), b"{not valid json").unwrap();
+        assert_eq!(store.prune_unreferenced_blobs(&[]).unwrap(), (0, 0));
+        assert!(store.has_blob(&survivor.0, survivor.1));
+        assert!(!store.has_prune_candidates(&[]).unwrap());
         fs::remove_dir_all(&root).unwrap();
     }
 
