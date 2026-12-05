@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The same fields as on macOS, so callers build one `Config`. On Linux,
-/// `initrd` names the agent binary (`kiri-init`); kernel, disk, shares,
-/// memory and network fields do not apply: the host provides them.
+/// `initrd` names the agent binary (`kiri-init`) and `cmdline` holds its
+/// arguments; kernel, disk, shares, memory and network fields do not apply:
+/// the host provides them.
 #[derive(Debug)]
 pub struct Config {
     pub cpus: usize,
@@ -140,7 +141,7 @@ impl Vm {
             }
         })?;
         let mut cmd = Command::new(&cfg.initrd);
-        cmd.env("KIRI_AGENT_DIR", &dir).env_remove("KIRI_SOCKET");
+        cmd.args(cfg.cmdline.split_whitespace()).env("KIRI_AGENT_DIR", &dir).env_remove("KIRI_SOCKET");
         if let Some(data) = &cfg.disk {
             cmd.env("KIRI_AGENT_DATA", data);
         } else {

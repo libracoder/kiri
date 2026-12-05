@@ -132,7 +132,7 @@ fn run(init_start_ns: u64) -> io::Result<()> {
     engine_rlimits();
     let paths = if transport::is_host_process() {
         // On a Linux host: the host's kernel filesystems, network and clock.
-        host_dirs()?
+        host_dirs(node_arg(std::env::args_os().skip(1))?)?
     } else {
         leave_initramfs()?;
         mount_kernel_filesystems()?;
@@ -153,6 +153,21 @@ fn run(init_start_ns: u64) -> io::Result<()> {
         net::remove_host_network();
     }
     served
+}
+
+/// A host agent's arguments: `--node` when its daemon runs a Kubernetes
+/// node, the only way kiri-init learns that (it never reads cri.toml).
+/// Anything else is refused rather than ignored. In the VM, the kernel
+/// passes init what it does not know of its command line; none is read.
+fn node_arg(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<bool> {
+    let mut node = false;
+    for a in args {
+        match a.to_str() {
+            Some("--node") => node = true,
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {a:?}"))),
+        }
+    }
+    Ok(node)
 }
 
 /// Sets the limits containers and build steps inherit (hostopts::agent_rlimits),
@@ -337,7 +352,7 @@ fn mount_kernel_filesystems() -> io::Result<()> {
 /// umask the containers' own processes start with must stay conventional
 /// (022), or nothing running as a non-root user in a container could read
 /// its own resolv.conf.
-fn host_dirs() -> io::Result<container::Paths> {
+fn host_dirs(node: bool) -> io::Result<container::Paths> {
     // SAFETY: umask only changes this process's file-creation mask.
     unsafe { libc::umask(0o022) };
     let root = PathBuf::from(DATA);
@@ -376,7 +391,7 @@ fn host_dirs() -> io::Result<container::Paths> {
     if AGENT_LOCK.get().is_none() {
         take_over(&root, || sweep_recorded_cgroup(&root))?;
     }
-    let (cgroup_root, cgroup) = host_cgroup()?;
+    let (cgroup_root, cgroup) = host_cgroup(node)?;
     let paths = container::Paths {
         layers: root.join("layers"),
         containers: root.join("containers"),
@@ -683,16 +698,30 @@ fn cgroup2_root() -> io::Result<PathBuf> {
 /// Started again from inside a `kiri-host` leaf (the daemon stays there
 /// when its agent restarts), it is not nested again.
 ///
+/// On a Kubernetes node (`node`), nothing moves and no controller is
+/// enabled in the agent's own cgroup, the unit's: with `KillMode=process`
+/// (node.conf), systemd could not start the next daemon in a cgroup that
+/// hands down controllers (cgroup v2's no-internal-process rule,
+/// 219/CGROUP), and `DelegateSubgroup=`, which would avoid it, needs
+/// systemd 254. Containers go in `kiri` at the top, containerd's cgroupfs
+/// layout, with controllers enabled from the root down as the kubelet's
+/// cgroupfs driver does for `kubepods`.
+///
 /// Returns `(cgroup_root, containers_cgroup)`. On a hybrid cgroup tree
 /// (stock WSL 2, where `/sys/fs/cgroup` is a tmpfs holding v1 mounts and
 /// `cgroup2` is at `/sys/fs/cgroup/unified`), `cgroup_root` is that
 /// `cgroup2` mountpoint rather than `/sys/fs/cgroup`.
-fn host_cgroup() -> io::Result<(PathBuf, PathBuf)> {
+fn host_cgroup(node: bool) -> io::Result<(PathBuf, PathBuf)> {
     let own = std::fs::read_to_string("/proc/self/cgroup")?;
     let rel = cgroup2_rel(&own);
     let root = cgroup2_root()?;
     if root != std::path::Path::new("/sys/fs/cgroup") {
         eprintln!("kiri-init: using cgroup v2 at {}", root.display());
+    }
+    if node {
+        let kiri = root.join("kiri");
+        containers_cgroup(&kiri);
+        return Ok((root, kiri));
     }
     let own = root.join(&rel);
     let mut base = own.clone();
@@ -1294,5 +1323,23 @@ mod store_id_tests {
 
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod node_arg_tests {
+    use std::ffi::OsString;
+
+    fn args(a: &[&str]) -> impl Iterator<Item = OsString> {
+        a.iter().map(OsString::from).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn only_node_is_taken_and_anything_else_is_refused() {
+        assert!(!super::node_arg(args(&[])).unwrap());
+        assert!(super::node_arg(args(&["--node"])).unwrap());
+        for bad in [&["--nodes"][..], &["node"], &["--node", "--debug"], &["--keeper"], &[""]] {
+            assert!(super::node_arg(args(bad)).is_err(), "{bad:?} taken");
+        }
     }
 }
