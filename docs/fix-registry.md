@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1135 Machines: keep an image user that already has the host uid (unreleased)
+- Fixes: #1214 (`kiri machine create --image` renamed an image user with the host uid to the host user and moved its home into the homes folder, so a machine brought over from OrbStack lost its user and home; on Alpine it failed with "the user ... could not be added")
+- Caused: none known
+- Caused by: -
+- Check: `machine-existing-user`, `crates/kiri/src/machine.rs::shell_user_runs_as_whoever_the_machine_has_with_its_home`
+
 ### #1162 Builds: show live progress and history for `kiri-forge` builds (unreleased)
 - Fixes: #1162 (`kiri build` / `kiri-forge` builds streamed progress only to the CLI and were omitted from the Builds view, which queried only `docker buildx history`; adds daemon-side live step, log, warning, and persisted `_index.json` history tracking with per-build log/step/warning caps, `0o700` history directory permissions on Unix, source-aware BuildKit/Forge merging and cache eviction, and UI live-progress/layers support)
 - Caused: none known
