@@ -2633,14 +2633,21 @@ mod tests {
             assert_eq!(read_f(&ports, &l), b"second");
         }
         let path = kept(&second).remove(0);
+        let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.windows(6).position(|w| w == b"second").unwrap();
         bytes[at..at + 6].copy_from_slice(b"SECOND");
-        std::fs::write(&path, &bytes).unwrap();
+        // Advance mtime explicitly so coarse-tick filesystems (like Linux ext4)
+        // always observe a changed stat tuple after an in-place same-size write.
+        let mut tampered = File::create(&path).unwrap();
+        tampered.write_all(&bytes).unwrap();
+        tampered.set_modified(old_mtime + Duration::from_secs(60)).unwrap();
+        drop(tampered);
         {
             let ports = Ports::new(engine.clone());
             let l = ports.find_layer(&second).unwrap().unwrap();
             assert_eq!(read_f(&ports, &l), b"second");
+            assert_eq!(ports.unpacked.load(Ordering::Relaxed), 1, "tampered kept layer must re-unpack");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

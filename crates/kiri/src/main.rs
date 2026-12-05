@@ -448,8 +448,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         return exit_cli(builderswitch::run_forge_windows_as(forge_args, Some(prog)), Some("forge"));
     }
-    let args: Vec<String> = raw_args.into_iter().skip(1).collect();
-    let parsed = Command::parse(&args);
+    let args = raw_args.get(1..).unwrap_or(&[]);
+    let parsed = Command::parse(args);
     match parsed {
         Some(Command::Help) => {
             println!("{}", usage());
