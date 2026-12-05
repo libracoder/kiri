@@ -4646,6 +4646,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         cap_add: strings(&host["CapAdd"]).unwrap_or_default(),
         cap_drop: strings(&host["CapDrop"]).unwrap_or_default(),
         security_opt,
+        seccomp_flags_as_listed: false,
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
         hostname,
         stop_signal: body["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal).or_else(|| {

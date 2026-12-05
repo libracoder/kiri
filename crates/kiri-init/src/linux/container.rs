@@ -434,6 +434,9 @@ struct Prepared {
     /// The program the daemon compiled from the container's own profile;
     /// empty for the built-in default.
     profile: Vec<u8>,
+    /// The profile is installed with `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
+    /// (all but a CRI Localhost profile that does not list it).
+    profile_spec_allow: bool,
     no_new_privs: bool,
     readonly_rootfs: bool,
     /// The root is remounted `nodev`: the device filter could not be
@@ -2120,6 +2123,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         caps: if caps == 0 { default_caps() } else { caps },
         seccomp: flags & (run_flags::PRIVILEGED | run_flags::NO_SECCOMP) == 0,
         profile: Vec::new(),
+        profile_spec_allow: flags & run_flags::PROFILE_NO_SPEC_ALLOW == 0,
         no_new_privs: flags & run_flags::NO_NEW_PRIVS != 0,
         readonly_rootfs: flags & run_flags::READONLY_ROOTFS != 0,
         nodev_root: false,
@@ -4245,6 +4249,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         caps: _,
         seccomp: _,
         profile: _,
+        profile_spec_allow: _,
         no_new_privs: _,
         readonly_rootfs: _,
         nodev_root: _,
@@ -4662,6 +4667,47 @@ fn close_range(lo: libc::c_uint, hi: libc::c_uint) {
 /// `/proc/self/fd/N` magic link is read as text and cannot lead out, and
 /// missing directories are made, as Docker does. Then, as runc checks since
 /// CVE-2024-21626, the kernel's own idea of the cwd must be inside the root.
+/// Whether the switch really happened: every uid and gid (real, effective,
+/// saved) and the supplementary groups are the ones asked for. Without
+/// no-new-privileges a container's own seccomp profile is installed before
+/// the switch (it needs CAP_SYS_ADMIN then, as in runc), and a rule that
+/// answers `setuid`, `setgid` or `setgroups` with errno 0 makes the call do
+/// nothing and say it worked: the program would run as root.
+fn switched_to(uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> io::Result<()> {
+    let (mut r, mut e, mut s) = (libc::uid_t::MAX, libc::uid_t::MAX, libc::uid_t::MAX);
+    // SAFETY: getresuid/getresgid fill three ids we own.
+    if unsafe { libc::getresuid(&mut r, &mut e, &mut s) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if [r, e, s] != [uid; 3] {
+        return Err(io::Error::other(format!("asked for uid {uid}, still uid {r}/{e}/{s} (real/effective/saved): a seccomp profile kept the switch from happening")));
+    }
+    let (mut rg, mut eg, mut sg) = (libc::gid_t::MAX, libc::gid_t::MAX, libc::gid_t::MAX);
+    // SAFETY: as above.
+    if unsafe { libc::getresgid(&mut rg, &mut eg, &mut sg) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if [rg, eg, sg] != [gid; 3] {
+        return Err(io::Error::other(format!("asked for gid {gid}, still gid {rg}/{eg}/{sg} (real/effective/saved): a seccomp profile kept the switch from happening")));
+    }
+    let mut have = vec![0 as libc::gid_t; 65536];
+    // SAFETY: getgroups writes at most `have.len()` ids into it.
+    let n = unsafe { libc::getgroups(have.len() as _, have.as_mut_ptr()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    have.truncate(n as usize);
+    let mut want = groups.to_vec();
+    for l in [&mut have, &mut want] {
+        l.sort_unstable();
+        l.dedup();
+    }
+    if have != want {
+        return Err(io::Error::other(format!("asked for groups {want:?}, have {have:?}: a seccomp profile kept the switch from happening")));
+    }
+    Ok(())
+}
+
 fn enter_cwd(cwd: &CStr) -> io::Result<()> {
     let root = inroot::open_root(Path::new("/"))?;
     let dir = inroot::open(root.as_fd(), Path::new(std::ffi::OsStr::from_bytes(cwd.to_bytes())), Last::Dir)?;
@@ -4805,7 +4851,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     } else if late_profile {
         super::seccomp::install_boundary()
     } else {
-        super::seccomp::install_profile(&p.profile)
+        super::seccomp::install_profile(&p.profile, p.profile_spec_allow)
     }
     .unwrap_or_else(|e| fail("seccomp", e));
     let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| {
@@ -4839,6 +4885,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             fail("switch user", io::Error::last_os_error());
         }
     }
+    switched_to(uid, gid, &groups).unwrap_or_else(|e| fail("switch user", e));
     // Docker creates the whole working directory path, like mkdir -p. And
     // whatever the route, a working directory outside the container's root
     // fails the start, as runc 1.1.12 does.
@@ -4846,7 +4893,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
 
     let install_late = || {
         if late_profile {
-            super::seccomp::install_late(&p.profile).unwrap_or_else(|e| fail("seccomp", e));
+            super::seccomp::install_late(&p.profile, p.profile_spec_allow).unwrap_or_else(|e| fail("seccomp", e));
         }
     };
     if p.pause {
@@ -8345,5 +8392,41 @@ mod tests {
         unsafe { libc::umount2(host_shared_c.as_ptr(), libc::MNT_DETACH) };
         let _ = fs::remove_dir_all(&base);
         unsafe { libc::_exit(0) };
+    }
+
+    /// A switch a seccomp profile turned into a no-op (errno 0 for
+    /// setuid/setgid/setgroups) is caught: the ids are looked at after it.
+    #[test]
+    fn a_user_switch_that_did_not_happen_fails() {
+        // SAFETY: plain id getters.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let mut groups = vec![0 as libc::gid_t; 65536];
+        // SAFETY: getgroups writes at most the buffer's length.
+        let n = unsafe { libc::getgroups(groups.len() as _, groups.as_mut_ptr()) };
+        groups.truncate(n as usize);
+        let mut shuffled = groups.clone();
+        shuffled.reverse();
+        assert!(super::switched_to(uid, gid, &shuffled).is_ok());
+        assert!(super::switched_to(uid + 1, gid, &groups).unwrap_err().to_string().contains(&format!("asked for uid {}", uid + 1)));
+        assert!(super::switched_to(uid, gid + 1, &groups).unwrap_err().to_string().contains(&format!("asked for gid {}", gid + 1)));
+        let mut more = groups.clone();
+        more.push(gid + 4242);
+        assert!(super::switched_to(uid, gid, &more).unwrap_err().to_string().contains("asked for groups"));
+    }
+
+    /// A CRI Localhost profile without `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
+    /// in its flags is installed without it, on a run and on an exec; every
+    /// other program keeps it.
+    #[test]
+    fn the_spec_allow_flag_follows_the_run_flag() {
+        let net = Net { bridge: "kiri1", ip: [10, 5, 0, 2], prefix: 24, gateway: [10, 5, 0, 1], extra_hosts: &[], dns_names: &[], opts: &[] };
+        for (flags, allow) in [(0, true), (run_flags::PROFILE_NO_SPEC_ALLOW, false)] {
+            let mut buf = Vec::new();
+            encode_run(&mut buf, "c1", &[], &["sh"], &[], "/", "", "c1", flags, net, &[], &Limits::default(), 0, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
+            let p = super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap();
+            assert_eq!(p.profile_spec_allow, allow);
+            assert_eq!(super::prepare(spec.argv, spec.env, spec.cwd, spec.user, None, flags, 0).unwrap().profile_spec_allow, allow, "an exec");
+        }
     }
 }

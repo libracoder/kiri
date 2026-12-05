@@ -245,6 +245,19 @@ pub fn choice(security_opt: &[String]) -> Result<Choice<'_>, String> {
     }
 }
 
+/// Whether an OCI `linux.seccomp` allows every call: an object whose
+/// `defaultAction` is `SCMP_ACT_ALLOW` and whose `syscalls` is absent, null
+/// or an empty list. Anything else in `syscalls` (`{}`, `"x"`) is a profile,
+/// which the compiler then refuses: never unconfined by a misread.
+pub fn allow_all(s: &Value) -> bool {
+    s.is_object() && s["defaultAction"] == "SCMP_ACT_ALLOW" && s["syscalls"].as_array().map_or(s["syscalls"].is_null(), Vec::is_empty)
+}
+
+/// Whether a profile's `flags` list `SECCOMP_FILTER_FLAG_SPEC_ALLOW`.
+pub fn lists_spec_allow(json: &str) -> bool {
+    serde_json::from_str::<Value>(json).is_ok_and(|v| v["flags"].as_array().is_some_and(|f| f.iter().any(|f| f == "SECCOMP_FILTER_FLAG_SPEC_ALLOW")))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Profile {

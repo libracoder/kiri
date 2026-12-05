@@ -893,6 +893,12 @@ pub struct Spec {
     /// `--security-opt` entries as given.
     #[serde(default)]
     pub security_opt: Vec<String>,
+    /// The `seccomp=<profile>` is a CRI Localhost profile, installed as
+    /// runc installs one: with `SECCOMP_FILTER_FLAG_SPEC_ALLOW` only when its
+    /// `flags` list it. A Docker profile, the default filter and the host
+    /// boundary keep it always.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seccomp_flags_as_listed: bool,
     /// `--read-only`.
     #[serde(default)]
     pub readonly_rootfs: bool,
@@ -1280,6 +1286,12 @@ impl Spec {
         }
         if self.readonly_rootfs {
             f |= run_flags::READONLY_ROOTFS;
+        }
+        if let Ok(super::seccomp::Choice::Profile(json)) = super::seccomp::choice(&self.security_opt)
+            && self.seccomp_flags_as_listed
+            && !super::seccomp::lists_spec_allow(json)
+        {
+            f |= run_flags::PROFILE_NO_SPEC_ALLOW;
         }
         f
     }
@@ -15550,6 +15562,7 @@ mod volume_remove_tests {
             cap_add: vec!["NET_ADMIN".into()],
             cap_drop: vec!["MKNOD".into()],
             security_opt: vec!["no-new-privileges:true".into()],
+            seccomp_flags_as_listed: true,
             readonly_rootfs: true,
             hostname: "api-node-1".into(),
             stop_signal: Some(15),

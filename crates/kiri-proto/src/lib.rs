@@ -94,8 +94,10 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// `run_flags::PAUSE`, `copy_op::PEER_OPEN`, and the `ipcns`/`utsns`/`pidns`
 /// joins a CRI pod's containers need: an older agent would run a held
 /// container's program at once and run a pod's containers in namespaces of
-/// their own.
-pub const PROTOCOL: u16 = 16;
+/// their own. 17 added `run_flags::PROFILE_NO_SPEC_ALLOW`: an older agent
+/// would install a CRI Localhost profile with `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
+/// it does not list, leaving the speculative store bypass unmitigated.
+pub const PROTOCOL: u16 = 17;
 
 /// Wire/record version for per-pod keepers (`/run/kiri-keeper/<pod-id>/keeper`).
 pub const KEEPER_PROTOCOL: u16 = 1;
@@ -191,7 +193,6 @@ impl KeeperRecord {
         })
     }
 }
-
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
 
@@ -911,6 +912,12 @@ pub mod run_flags {
     /// what is re-parented to it) until it is signalled. `argv` is only a
     /// name; an empty layer list gives it an empty root.
     pub const PAUSE: u32 = 1 << 22;
+    /// Install the container's own seccomp program without
+    /// `SECCOMP_FILTER_FLAG_SPEC_ALLOW`, as runc installs a profile whose
+    /// `flags` do not list it: a CRI Localhost profile. The default filter,
+    /// the host boundary and a Docker profile keep the flag. On a `Run` and
+    /// on each `Exec` of that container.
+    pub const PROFILE_NO_SPEC_ALLOW: u32 = 1 << 23;
 }
 
 /// A container's network, as `Run` carries it.
