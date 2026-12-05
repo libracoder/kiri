@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1210 Mac VM: add structured balloon diagnostics, status telemetry, and 6 GiB 15-container regression coverage (unreleased)
+- Fixes: #1210 (on v0.3.0 before #1148 landed, a 6 GiB macOS VM with 15 idle containers and large sparse `Committed_AS` stayed pinned at the ceiling while nothing in `daemon.log`, `kiri engine status`, `/info`, or `kiri diag report` explained what target or reason the balloon controller held; adds change-driven and rate-limited `balloon target` daemon logs, `BalloonReason` classification covering `psi_stall`, `demand_growth`, `cooldown`, `ws_decay`, `deflation_lag`, `reclaim`, `live_usage`, `active_floor`, `idle_floor`, `memory_min`, `ceiling`, `memory_kill`, and `disabled`, exposes `KiriMemoryBalloon`, `KiriMemoryAvailable`, `KiriMemoryCommitted`, and `KiriMemoryReason` in `/info`, `kiri engine status`, and `kiri diag report`, and adds regression coverage for the 6 GiB 15-container workload alongside #988/#1083 OOM protection)
+- Caused: none known
+- Caused by: #918
+- Check: `crates/kiri/src/daemon/engine.rs::fifteen_idle_containers_6gib_with_high_committed_as_and_zero_psi_shrinks_balloon`, `crates/kiri/src/daemon/engine.rs::balloon_oom_protection_invariants_hold_across_pressure_growth_and_floors`, `crates/kiri/src/daemon/engine.rs::balloon_diagnostic_logging_tracks_reasons_without_spam`, `crates/kiri/src/engine_cli.rs::status_report_includes_balloon_target_size_and_reason_when_awake`, `crates/kiri/src/diag/report.rs::report_includes_vm_memory_and_balloon_reason_when_awake`
+
 ### #1218 UI: a container's Logs tab no longer restyles every line for each new one (unreleased)
 - Fixes: #1211 (with 5,000 lines in a container's Logs tab, each batch of new lines froze the window ~230 ms on Windows: `#content:has(> #dbody > :is(.term, .console)) > :not(#dbody)` made every appended line restyle the whole log; the rule now drops its `:has()` condition, as `flex-shrink` only applies while `#content` is a flex column)
 - Caused: none known

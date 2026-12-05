@@ -3,6 +3,11 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri/src/daemon/engine.rs::fifteen_idle_containers_6gib_with_high_committed_as_and_zero_psi_shrinks_balloon	#1210	on 0.3.0 a 6 GiB VM with 15 idle containers, high virtual Committed_AS, ~3 GiB MemAvailable and 0.00 PSI stayed pinned at the ceiling instead of deflating safely
+crates/kiri/src/daemon/engine.rs::balloon_oom_protection_invariants_hold_across_pressure_growth_and_floors	#1210	balloon shrink must preserve #988/#1083 PSI stall growth, deflation-lag hold, active/idle floors, and configured memory_min_mib
+crates/kiri/src/daemon/engine.rs::balloon_diagnostic_logging_tracks_reasons_without_spam	#1210	daemon.log emitted nothing when the balloon adjusted or held its target, leaving ceiling vs stall vs floor states opaque
+crates/kiri/src/engine_cli.rs::status_report_includes_balloon_target_size_and_reason_when_awake	#1210	kiri engine status omitted balloon target, live size, and reason while the VM was awake
+crates/kiri/src/diag/report.rs::report_includes_vm_memory_and_balloon_reason_when_awake	#1210	kiri diag report omitted VM balloon target, current size, and reason while the VM was awake
 crates/kiri/src/wsl.rs::windows_control_post_fits_in_one_pipe_message	#1205	a split control POST could not wake Kiri after Stop in the Windows window
 crates/kiri/src/wsl.rs::windows_control_get_fits_in_one_pipe_message	#1205	a split control GET could arrive across multiple Windows pipe messages
 crates/kiri-win/src/serve.rs::stopped_pipe_accepts_split_wake_and_stop_messages	#1205	a control POST split across Windows pipe messages was refused while Kiri was stopped

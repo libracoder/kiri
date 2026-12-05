@@ -79,6 +79,18 @@ pub(crate) struct StatusReport {
     pub api_version: Option<String>,
     pub cpus: Option<u64>,
     pub memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_target_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_balloon_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_used_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_available_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_committed_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_reason: Option<String>,
     pub containers_running: Option<u64>,
     pub containers_stopped: Option<u64>,
     pub socket: String,
@@ -94,6 +106,12 @@ impl StatusReport {
             api_version: None,
             cpus: None,
             memory_bytes: None,
+            memory_target_bytes: None,
+            memory_balloon_bytes: None,
+            memory_used_bytes: None,
+            memory_available_bytes: None,
+            memory_committed_bytes: None,
+            memory_reason: None,
             containers_running: None,
             containers_stopped: None,
             socket: socket.into(),
@@ -109,6 +127,12 @@ impl StatusReport {
             api_version: None,
             cpus: None,
             memory_bytes: None,
+            memory_target_bytes: None,
+            memory_balloon_bytes: None,
+            memory_used_bytes: None,
+            memory_available_bytes: None,
+            memory_committed_bytes: None,
+            memory_reason: None,
             containers_running: None,
             containers_stopped: None,
             socket: socket.into(),
@@ -138,6 +162,9 @@ impl StatusReport {
             .as_u64()
             .filter(|&n| n > 0)
             .or_else(|| info["MemTotal"].as_u64().filter(|&n| n > 0));
+        let memory_reason = info["KiriMemoryReason"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let memory_balloon_bytes = info["KiriMemoryBalloon"].as_u64();
+        let has_balloon = awake && (memory_reason.is_some() || memory_balloon_bytes.is_some());
         Self {
             state,
             awake,
@@ -146,6 +173,12 @@ impl StatusReport {
             api_version: api_ver,
             cpus: info["NCPU"].as_u64().filter(|&n| n > 0),
             memory_bytes: mem,
+            memory_target_bytes: has_balloon.then(|| info["KiriMemoryTarget"].as_u64()).flatten(),
+            memory_balloon_bytes: if has_balloon { memory_balloon_bytes } else { None },
+            memory_used_bytes: has_balloon.then(|| info["KiriMemoryUsed"].as_u64()).flatten(),
+            memory_available_bytes: has_balloon.then(|| info["KiriMemoryAvailable"].as_u64()).flatten(),
+            memory_committed_bytes: has_balloon.then(|| info["KiriMemoryCommitted"].as_u64()).flatten(),
+            memory_reason: if has_balloon { memory_reason } else { None },
             containers_running: info["ContainersRunning"].as_u64(),
             containers_stopped: info["ContainersStopped"].as_u64(),
             socket: socket.into(),
@@ -173,11 +206,45 @@ impl StatusReport {
                 None => lines.push(format!("Resources:   {cpus} CPUs")),
             }
         }
+        if let Some(mem_line) = self.format_balloon_line() {
+            lines.push(mem_line);
+        }
         if let (Some(running), Some(stopped)) = (self.containers_running, self.containers_stopped) {
             lines.push(format!("Containers:  {running} running, {stopped} stopped"));
         }
         lines.push(format!("Socket:      {}", self.socket));
         lines.join("\n")
+    }
+
+    fn format_balloon_line(&self) -> Option<String> {
+        if !self.awake {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(target) = self.memory_target_bytes {
+            parts.push(format!("target {}", format_memory(target)));
+        }
+        if let Some(balloon) = self.memory_balloon_bytes {
+            parts.push(format!("balloon {}", format_memory(balloon)));
+        }
+        if let Some(used) = self.memory_used_bytes {
+            parts.push(format!("used {}", format_memory(used)));
+        }
+        if let Some(avail) = self.memory_available_bytes {
+            parts.push(format!("available {}", format_memory(avail)));
+        }
+        if parts.is_empty() && self.memory_reason.is_none() {
+            return None;
+        }
+        let mut detail = parts.join(", ");
+        if let Some(reason) = &self.memory_reason {
+            if detail.is_empty() {
+                detail = format!("reason: {reason}");
+            } else {
+                detail.push_str(&format!(" (reason: {reason})"));
+            }
+        }
+        Some(format!("Memory:      {detail}"))
     }
 }
 
@@ -493,6 +560,12 @@ fn collect_status() -> io::Result<StatusReport> {
                 api_version: None,
                 cpus: None,
                 memory_bytes: None,
+                memory_target_bytes: None,
+                memory_balloon_bytes: None,
+                memory_used_bytes: None,
+                memory_available_bytes: None,
+                memory_committed_bytes: None,
+                memory_reason: None,
                 containers_running: None,
                 containers_stopped: None,
                 socket: pipe,
@@ -529,6 +602,12 @@ fn collect_status() -> io::Result<StatusReport> {
             api_version: v["api_version"].as_str().map(str::to_owned),
             cpus: v["cpus"].as_u64(),
             memory_bytes: v["memory_bytes"].as_u64(),
+            memory_target_bytes: v["memory_target_bytes"].as_u64(),
+            memory_balloon_bytes: v["memory_balloon_bytes"].as_u64(),
+            memory_used_bytes: v["memory_used_bytes"].as_u64(),
+            memory_available_bytes: v["memory_available_bytes"].as_u64(),
+            memory_committed_bytes: v["memory_committed_bytes"].as_u64(),
+            memory_reason: v["memory_reason"].as_str().map(str::to_owned),
             containers_running: v["containers_running"].as_u64(),
             containers_stopped: v["containers_stopped"].as_u64(),
             socket: pipe,
@@ -747,5 +826,67 @@ mod tests {
                 "expected {fatal:?} to abort stop_silent without terminating WSL"
             );
         }
+    }
+
+    #[test]
+    fn status_report_includes_balloon_target_size_and_reason_when_awake() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let ver = json!({"KiriVersion": "0.3.1", "ApiVersion": "1.47"});
+        let report = StatusReport::from_daemon(
+            "/Users/test/.kiri/run/docker.sock",
+            &json!({
+                "KiriStopped": false,
+                "KiriVmAwake": true,
+                "KiriVersion": "0.3.1",
+                "NCPU": 4,
+                "KiriMemoryCeiling": 6 * gib,
+                "KiriMemoryTarget": 4608 * mib,
+                "KiriMemoryBalloon": 1536 * mib,
+                "KiriMemoryUsed": 2560 * mib,
+                "KiriMemoryAvailable": 3072 * mib,
+                "KiriMemoryCommitted": 10 * gib,
+                "KiriMemoryReason": "live_usage",
+                "ContainersRunning": 15,
+                "ContainersStopped": 0
+            }),
+            Some(&ver),
+        );
+        assert_eq!(report.memory_target_bytes, Some(4608 * mib));
+        assert_eq!(report.memory_balloon_bytes, Some(1536 * mib));
+        assert_eq!(report.memory_used_bytes, Some(2560 * mib));
+        assert_eq!(report.memory_available_bytes, Some(3072 * mib));
+        assert_eq!(report.memory_committed_bytes, Some(10 * gib));
+        assert_eq!(report.memory_reason.as_deref(), Some("live_usage"));
+
+        let human = report.format_human();
+        assert!(
+            human.contains("Memory:      target 4.5 GiB, balloon 1.5 GiB, used 2.5 GiB, available 3 GiB (reason: live_usage)"),
+            "{human}"
+        );
+
+        let j: Value = serde_json::to_value(&report).unwrap();
+        assert_eq!(j["memory_target_bytes"], 4608 * mib);
+        assert_eq!(j["memory_balloon_bytes"], 1536 * mib);
+        assert_eq!(j["memory_reason"], "live_usage");
+
+        // Asleep VM omits balloon telemetry and formats no Memory: line.
+        let asleep = StatusReport::from_daemon(
+            "/Users/test/.kiri/run/docker.sock",
+            &json!({
+                "KiriStopped": false,
+                "KiriVmAwake": false,
+                "KiriVersion": "0.3.1",
+                "NCPU": 4,
+                "KiriMemoryCeiling": 6 * gib,
+                "KiriMemoryReason": "asleep",
+                "ContainersRunning": 0,
+                "ContainersStopped": 15
+            }),
+            Some(&ver),
+        );
+        assert_eq!(asleep.memory_reason, None);
+        assert_eq!(asleep.memory_balloon_bytes, None);
+        assert!(!asleep.format_human().contains("Memory:"));
     }
 }
