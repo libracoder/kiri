@@ -3872,8 +3872,12 @@ pub(super) fn limits_from(h: &Value, base: super::engine::Limits) -> Result<supe
         l.cpu_shares = shares;
         l.cpu_weight = cpu_weight(shares);
     }
-    if let Some(p) = h["PidsLimit"].as_u64().filter(|p| *p > 0) {
+    if h["PidsLimit"].as_i64().is_some_and(|p| p <= 0) {
+        l.pids_max = 0;
+        l.pids_limit_cleared = true;
+    } else if let Some(p) = h["PidsLimit"].as_u64() {
         l.pids_max = u32::try_from(p).map_err(|_| Error::BadRequest("PidsLimit is too large".into()))?;
+        l.pids_limit_cleared = false;
     }
     Ok(l)
 }
@@ -4148,7 +4152,12 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         return Err(Error::BadRequest("conflicting options: hostname and the UTS mode".into()));
     }
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
-    let limits = super::engine::Limits { shm_size: host["ShmSize"].as_u64().unwrap_or(0), ..limits_from(host, super::engine::Limits::default())? };
+    let limits = super::engine::Limits {
+        shm_size: host["ShmSize"].as_u64().unwrap_or(0),
+        // Docker treats a nonpositive limit at create as unset; only an update clears it.
+        pids_limit_cleared: false,
+        ..limits_from(host, super::engine::Limits::default())?
+    };
     if let Some(s) = body["StopSignal"].as_str().filter(|s| !s.is_empty()) {
         parse_signal(s)?;
     }
@@ -4714,7 +4723,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             } else {
                 0
             },
-            "PidsLimit": if c.spec.limits.pids_max > 0 { Value::from(c.spec.limits.pids_max) } else { Value::Null },
+            "PidsLimit": c.spec.limits.pids_limit(),
             "NetworkMode": c.spec.network_mode,
             "PidMode": c.spec.pid_mode,
             "VolumesFrom": if c.spec.volumes_from.is_empty() { Value::Null } else { json!(c.spec.volumes_from) },
@@ -8760,6 +8769,46 @@ mod network_option_tests {
     }
 
     #[test]
+    fn pid_limit_updates_preserve_missing_values_and_clear_nonpositive_values() {
+        use super::super::engine::Limits;
+        let capped = limits_from(&json!({"PidsLimit": 64}), Default::default()).unwrap();
+        assert_eq!(capped.pids_limit(), Some(64));
+        for update in [json!({}), json!({"PidsLimit": null})] {
+            assert_eq!(limits_from(&update, capped).unwrap(), capped);
+        }
+        for value in [-1, 0, -7] {
+            let cleared = limits_from(&json!({"PidsLimit": value}), capped).unwrap();
+            assert_eq!(cleared.wire().pids_max, 0, "PidsLimit={value}");
+            let saved = serde_json::to_vec(&cleared).unwrap();
+            let reloaded: Limits = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(reloaded.pids_limit(), Some(0));
+            assert_eq!(limits_from(&json!({}), reloaded).unwrap(), cleared);
+            let capped_again = limits_from(&json!({"PidsLimit": 64}), cleared).unwrap();
+            assert_eq!(capped_again, capped);
+        }
+        // Old containers stored only pids_max. Zero meant the default.
+        let mut legacy = json!({"memory_max": 0, "cpu_quota": 0, "cpu_period": 0, "cpu_weight": 0, "pids_max": 0});
+        for (stored, inspected) in [(0, None), (64, Some(64))] {
+            legacy["pids_max"] = json!(stored);
+            let limits: Limits = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(limits.pids_limit(), inspected);
+        }
+    }
+
+    #[test]
+    fn inspect_treats_nonpositive_pid_limits_as_unset_at_create() {
+        for (label, value, expected) in [
+            ("null", Value::Null, Value::Null),
+            ("zero", json!(0), Value::Null),
+            ("negative", json!(-1), Value::Null),
+            ("positive", json!(64), json!(64)),
+        ] {
+            let info = inspect_after_create(label, json!({"HostConfig": {"NetworkMode": "none", "PidsLimit": value}}));
+            assert_eq!(info["HostConfig"]["PidsLimit"], expected);
+        }
+    }
+
+    #[test]
     fn cpu_shares_become_the_weight_runc_gives() {
         // Docker 29 / runc 1.3.2: 1024 is the kernel's default weight.
         for (shares, weight) in [(2, 1), (512, 59), (1024, 100), (4096, 303), (262_144, 10_000), (1, 1), (999_999, 10_000)] {
@@ -8777,12 +8826,6 @@ mod network_option_tests {
         assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": -1}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": big}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": u64::MAX}), Default::default()), Err(Error::BadRequest(_))));
-        let pids_set = limits_from(&json!({"PidsLimit": 256}), Default::default()).unwrap();
-        assert_eq!(pids_set.pids_max, 256);
-        assert_eq!(limits_from(&json!({"PidsLimit": 0}), Default::default()).unwrap().pids_max, 0);
-        assert_eq!(limits_from(&json!({"PidsLimit": -1}), Default::default()).unwrap().pids_max, 0);
-        assert_eq!(limits_from(&json!({"PidsLimit": 0}), pids_set).unwrap().pids_max, 256);
-        assert_eq!(limits_from(&json!({"PidsLimit": -1}), pids_set).unwrap().pids_max, 256);
         assert!(matches!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": big}), true), Err(Error::BadRequest(_))));
         assert!(matches!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": u64::MAX}), false), Err(Error::BadRequest(_))));
         assert_eq!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": 5}), true).unwrap().max_retries, 5);

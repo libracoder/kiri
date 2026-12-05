@@ -788,6 +788,10 @@ pub struct Limits {
     pub cpu_period: u32,
     pub cpu_weight: u32,
     pub pids_max: u32,
+    /// With a zero guest limit, inspect returns 0 after an explicit reset
+    /// and null for a container created without a limit (including old records).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pids_limit_cleared: bool,
     #[serde(default)]
     pub shm_size: u64,
     /// `--cpu-shares` as asked for, which `inspect` reports back; the
@@ -805,6 +809,10 @@ pub struct Limits {
 }
 
 impl Limits {
+    pub fn pids_limit(&self) -> Option<u32> {
+        (self.pids_max != 0 || self.pids_limit_cleared).then_some(self.pids_max)
+    }
+
     pub fn nano_cpus(&self) -> i64 {
         self.nano_cpus
     }
@@ -12500,6 +12508,7 @@ mod volume_remove_tests {
                 cpu_period: 100_000,
                 cpu_weight: 200,
                 pids_max: 256,
+                pids_limit_cleared: false,
                 shm_size: 128 << 20,
                 cpu_shares: 2048,
                 memory_swap: 1024 << 20,

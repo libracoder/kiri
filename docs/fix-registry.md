@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #129 Clear a container's PID limit on update (unreleased)
+- Fixes: the PID limit reset in #129 (`docker update --pids-limit=-1` left the earlier cap in `pids.max`)
+- Caused: none known
+- Caused by: -
+- Check: `update-clear-pids-limit`
+
 ### #1201 macOS: Quit and Restart engine no longer wait 35 s for an engine the window started (unreleased)
 - Fixes: #1201 (`update::stop_engine` decided the engine was still running with `kill(pid, 0)` alone; an engine the window started itself (`spawn_daemon`) is the window's child and is never waited for, so after it exited on SIGTERM it stayed a zombie that `kill(pid, 0)` still found: Quit waited SIGTERM's 30 s and SIGKILL's 5 s, then logged `engine did not stop on quit`, and `restart_engine` failed with `the engine (process N) did not stop`)
 - Caused: none known
