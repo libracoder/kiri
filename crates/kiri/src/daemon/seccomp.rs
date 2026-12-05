@@ -89,6 +89,9 @@ use serde_json::Value;
 use super::seccomp_names as names;
 
 mod call;
+// CRI Localhost profiles: read on a Linux host only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod localhost;
 mod tree;
 
 /// Kiri's own VM kernel (macOS), for `minKernel` where the daemon does not
