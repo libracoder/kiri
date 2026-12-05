@@ -36,6 +36,10 @@ use linux::{import, setup, update};
 
 mod announce;
 mod assemble;
+// Linux's window never updates itself: only untouched (fresh) is used there.
+// update.rs's tests check the file `kiri update --when-away` makes with it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod away;
 mod lang;
 #[cfg(unix)]
 mod term;
@@ -537,10 +541,12 @@ pub(crate) fn state_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Kiri opening for the first time on this account: no settings were saved
-/// before this run. Worked out on the first read, before anything is saved.
+/// before this run (when the window was last on screen and `kiri update
+/// --when-away` don't count: away.rs, untouched). Worked out on the first
+/// read, before anything is saved.
 fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists()))
+    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists() || std::fs::read(&p).is_ok_and(|b| away::untouched(&b))))
 }
 
 /// The language step, once: on a first start, or after an update that
@@ -709,11 +715,16 @@ fn page_gone() {
     detail::stop_stats();
 }
 
+/// One write of ui.json at a time: the page's settings and `lastSeen`
+/// (save_last_seen) each read the file, change one key and write it back.
+static PREFS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
+    let saving = PREFS_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut all = prefs();
     if !all.is_object() {
         all = serde_json::json!({});
@@ -731,12 +742,88 @@ fn set_pref(name: &str, value: serde_json::Value) {
     }
     all[name] = value;
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, all.to_string()).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+    let saved = std::fs::write(&tmp, all.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
+    drop(saving);
+    if saved.is_err() {
         emit(notice("error", &tr("Could not save the setting to ~/.kiri/ui.json")));
     }
     if name == "lang" {
         window::relang();
     }
+}
+
+/// The Mac's window is on screen: shown, and not closed since (mac.rs).
+/// Minimised or hidden with ⌘H still counts. What "seen" means for
+/// `lastSeen` (away.rs); Windows keeps its own (kiri-win's app.rs).
+#[cfg(target_os = "macos")]
+static ON_SCREEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The window came on screen (mac.rs: at launch and in show_window). Keeps
+/// when it was last seen for the check that follows, then writes now
+/// (away.rs). A page that stayed loaded while the window was closed
+/// (`page_kept`) has nothing coming that would check, so after a week away
+/// it checks now; a new page checks when it loads.
+#[cfg(target_os = "macos")]
+pub(super) fn window_shown(page_kept: bool) {
+    if ON_SCREEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let now = now_ms();
+    let away = away::shown(prefs()["lastSeen"].as_u64(), now);
+    save_last_seen(now);
+    if away && page_kept {
+        std::thread::spawn(|| feed_check(false));
+    }
+}
+
+/// The window closed (mac.rs, `windowWillClose:`).
+#[cfg(target_os = "macos")]
+pub(super) fn window_closed() {
+    ON_SCREEN.store(false, Ordering::SeqCst);
+}
+
+/// `lastSeen` in ui.json, quietly: no notice when it can't be saved, none of
+/// the defaults prefs() fills in, and not through set_pref, whose names are
+/// the page's to save.
+#[cfg(target_os = "macos")]
+fn save_last_seen(now: u64) {
+    let Some(path) = prefs_path() else { return };
+    // A first start is told apart before the file first exists.
+    fresh();
+    let _saving = PREFS_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut all = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    all["lastSeen"] = now.into();
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::write(&tmp, all.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
+}
+
+/// An automatic check's `away`: the whole days since the window was last on
+/// screen, when that is a week or more and the person lets Kiri update first
+/// (Settings → About; `kiri update --when-away`). Read before this check
+/// notes the window on screen again.
+#[cfg(target_os = "macos")]
+fn away_now() -> Option<u64> {
+    let p = prefs();
+    let now = now_ms();
+    let days = away::days(away::since(p["lastSeen"].as_u64(), now), now);
+    if ON_SCREEN.load(Ordering::SeqCst) {
+        save_last_seen(now);
+    }
+    days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
+}
+
+/// An update event with `away` when there is one; without the field
+/// otherwise, as before.
+fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
+    if let Some(days) = away {
+        ev["away"] = days.into();
+    }
+    ev.to_string()
 }
 
 
@@ -1389,6 +1476,12 @@ fn feed_check(manual: bool) {
 }
 
 fn feed_check_inner(manual: bool) {
+    // A week away from the window (away.rs), read before this check counts
+    // as the window being seen. The Mac only: Linux's window never updates itself.
+    #[cfg(target_os = "macos")]
+    let away = if manual { None } else { away_now() };
+    #[cfg(not(target_os = "macos"))]
+    let away: Option<u64> = None;
     // Kiri Dev is rebuilt from source, never updated from the feed, unless
     // KIRI_UPDATE_URL names a test feed (to try the update card and What's new).
     if crate::flavor::dev() && std::env::var_os("KIRI_UPDATE_URL").is_none() {
@@ -1408,7 +1501,7 @@ fn feed_check_inner(manual: bool) {
         return;
     }
     if let Some(v) = update::staged() {
-        emit(serde_json::json!({"type": "updateready", "version": v}).to_string());
+        emit(with_away(serde_json::json!({"type": "updateready", "version": v}), away));
         return;
     }
     if !manual && prefs()["updateAuto"] == false {
@@ -1434,7 +1527,7 @@ fn feed_check_inner(manual: bool) {
         Ok(r) if update::newer(&r.version, env!("CARGO_PKG_VERSION")) => {
             let r = with_announce(r);
             update_state("available", Some(&r.version), None);
-            emit(serde_json::json!({"type": "update", "release": r, "current": env!("CARGO_PKG_VERSION"), "manual": manual}).to_string());
+            emit(with_away(serde_json::json!({"type": "update", "release": r, "current": env!("CARGO_PKG_VERSION"), "manual": manual}), away));
         }
         Ok(r) => {
             update_state("uptodate", None, None);
@@ -2341,6 +2434,18 @@ mod tests {
         // Check for updates automatically stays off across launches.
         super::set_pref("updateAuto", false.into());
         assert_eq!(super::prefs()["updateAuto"], false);
+        // So does Update first after a week away; when the window was last
+        // on screen is the app's to write, never the page's.
+        super::set_pref("updateAway", false.into());
+        assert_eq!(super::prefs()["updateAway"], false);
+        super::set_pref("lastSeen", 5.into());
+        assert_eq!(super::prefs().get("lastSeen"), None);
+        #[cfg(target_os = "macos")]
+        {
+            super::save_last_seen(1_800_000_000_000);
+            let p = super::prefs();
+            assert_eq!((p["lastSeen"].as_u64(), p["updateAway"].as_bool(), p["font"].as_str()), (Some(1_800_000_000_000), Some(false), Some("Georgia")), "the other settings stay");
+        }
         super::set_pref("forgeSkip", "0.1.1".into());
         super::set_pref("forgeSnoozeUntil", 1700000000000u64.into());
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");

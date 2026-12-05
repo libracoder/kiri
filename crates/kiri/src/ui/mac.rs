@@ -85,6 +85,8 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     }
     window.center();
     window.makeKeyAndOrderFront(None);
+    // Before app.run(): the page's first check reads what this keeps.
+    super::window_shown(false);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     app.run();
@@ -351,6 +353,7 @@ fn show_window(mtm: MainThreadMarker) {
         if let Some(window) = w.borrow().as_ref() {
             // The page was let go of when the window closed: a new one,
             // which opens on its first section, as at launch.
+            let mut page_kept = true;
             if WEBVIEW.with(|v| v.borrow().is_none())
                 && let Some(tx) = PAGE_TX.with(|t| t.borrow().clone())
             {
@@ -360,8 +363,10 @@ fn show_window(mtm: MainThreadMarker) {
                 window.setContentView(Some(&webview));
                 WEBVIEW.with(|v| *v.borrow_mut() = Some(webview));
                 place_lights(window);
+                page_kept = false;
             }
             window.makeKeyAndOrderFront(None);
+            super::window_shown(page_kept);
         }
     });
     #[allow(deprecated)]
@@ -799,6 +804,7 @@ define_class!(
         /// The window is closing (its button, ⌘W or Close Window).
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
+            super::window_closed();
             release_page();
         }
 

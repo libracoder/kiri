@@ -40,6 +40,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 #[path = "../../kiri/src/ui/recheck.rs"]
 mod recheck;
+#[cfg(windows)]
+#[path = "../../kiri/src/ui/away.rs"]
+pub(crate) mod away;
 
 #[cfg(windows)]
 use serde_json::json;
@@ -1084,7 +1087,54 @@ pub fn check_now(manual: bool) {
 }
 
 #[cfg(windows)]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The window came on screen (app.rs, `Ui::show`): keeps when it was last
+/// seen for the check that follows, then writes now (away.rs). A page that
+/// stayed loaded while the window was in the tray dropped what was sent
+/// meanwhile and has nothing coming that would check (`page_kept`), so
+/// after a week away it checks now; a new page checks when it loads.
+#[cfg(windows)]
+pub fn window_shown(page_kept: bool) {
+    let now = now_ms();
+    let away = away::shown(crate::engine::prefs_fast()["lastSeen"].as_u64(), now);
+    crate::engine::save_last_seen(now);
+    if away && page_kept {
+        crate::win::spawn_logged("kiri-update-check", || feed_check(false));
+    }
+}
+
+/// An automatic check's `away`: the whole days since the window was last on
+/// screen, when that is a week or more and the person lets Kiri update first
+/// (Settings → About; `kiri update --when-away`). Read before this check
+/// notes the window on screen again.
+#[cfg(windows)]
+fn away_now() -> Option<u64> {
+    let p = crate::engine::prefs_fast();
+    let now = now_ms();
+    let days = away::days(away::since(p["lastSeen"].as_u64(), now), now);
+    if crate::app::is_visible() {
+        crate::engine::save_last_seen(now);
+    }
+    days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
+}
+
+/// An update event with `away` when there is one; without the field otherwise.
+#[cfg(windows)]
+fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
+    if let Some(days) = away {
+        ev["away"] = days.into();
+    }
+    ev.to_string()
+}
+
+#[cfg(windows)]
 fn feed_check(manual: bool) {
+    // A week away from the window (away.rs), read before this check counts
+    // as the window being seen.
+    let away = if manual { None } else { away_now() };
     if CURRENT.contains("-dev") {
         if manual {
             emit(notice("ok", &trf("Kiri {version} is a test build: it doesn't update itself", &[("version", &CURRENT)])));
@@ -1093,7 +1143,7 @@ fn feed_check(manual: bool) {
         return;
     }
     if let Some(v) = staged() {
-        emit(json!({"type": "updateready", "version": v}).to_string());
+        emit(with_away(json!({"type": "updateready", "version": v}), away));
         return;
     }
     if !manual && crate::engine::prefs()["updateAuto"] == false {
@@ -1104,7 +1154,7 @@ fn feed_check(manual: bool) {
         Ok(mut r) if newer(&r.version, CURRENT) => {
             crate::announce::prepare(&mut r);
             update_state("available", Some(&r.version), None);
-            emit(json!({"type": "update", "release": r, "current": CURRENT, "manual": manual}).to_string());
+            emit(with_away(json!({"type": "update", "release": r, "current": CURRENT, "manual": manual}), away));
         }
         Ok(r) => {
             update_state("uptodate", None, None);
@@ -1128,7 +1178,12 @@ pub fn download_now() {
         return;
     }
     CANCEL.store(false, Ordering::Relaxed);
-    if !crate::win::spawn_logged("kiri-update", || {
+    // One slot for the progress and the end: a window hidden in the tray
+    // meanwhile (which drops other events) gets the latest when it opens,
+    // so its download (the update card's, or the update-first screen's)
+    // never shows as stuck part way.
+    let emit = |json: String| crate::engine::emit_coalesced("updatedownload", json);
+    if !crate::win::spawn_logged("kiri-update", move || {
         let result = latest().and_then(|r| {
             let mut last = Instant::now() - Duration::from_secs(1);
             download(
