@@ -54,7 +54,8 @@ pub fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}.tmp-{}-{seq}", file.display(), std::process::id()));
     let write_res = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         io::Write::write_all(&mut f, bytes)?;
@@ -64,8 +65,11 @@ pub fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    // On Windows fs::rename fails if the destination exists; remove and rename
-    // only after the temp file is flushed, keeping the window minimal.
+    #[cfg(windows)]
+    if fs::rename(&tmp, file).is_ok() {
+        return Ok(());
+    }
+    // Fallback on Windows when replacing an existing file requires explicit unlink.
     #[cfg(windows)]
     if file.exists() {
         let _ = fs::remove_file(file);
@@ -186,6 +190,11 @@ pub fn headroom(bytes: u64) -> u64 {
 /// allocated ext4 metadata aren't repeatedly advertised as reclaimable space.
 pub const VHDX_OVERHEAD_FILE: &str = "vhdx-overhead";
 
+/// Persisted guest filesystem `(in_use, capacity)` cache (`%LOCALAPPDATA%\Kiri\vhdx-usage`),
+/// updated whenever live `wsl_disk_usage()` succeeds so stopped engines still
+/// report accurate `disk_in_use`, `disk_limit`, and `reclaimable` space.
+pub const VHDX_USAGE_FILE: &str = "vhdx-usage";
+
 /// Reclaimable bytes below 64 MiB are reported as 0 to avoid prompting
 /// pointless VHDX compaction over filesystem slack.
 pub const RECLAIM_THRESHOLD: u64 = 64 << 20;
@@ -217,11 +226,26 @@ pub fn read_vhdx_overhead(root: &Path) -> Option<u64> {
 }
 
 pub fn write_vhdx_overhead(root: &Path, bytes: u64) {
-    let path = root.join(VHDX_OVERHEAD_FILE);
-    let tmp = root.join("vhdx-overhead.tmp");
-    if fs::write(&tmp, format!("{bytes}\n")).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+    let _ = write_atomic(&root.join(VHDX_OVERHEAD_FILE), format!("{bytes}\n").as_bytes());
+}
+
+pub fn read_vhdx_usage(dir: &Path) -> Option<(u64, u64)> {
+    let text = fs::read_to_string(dir.join(VHDX_USAGE_FILE)).ok()?;
+    let mut parts = text.split_whitespace();
+    let in_use = parts.next()?.parse::<u64>().ok()?;
+    let capacity = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
     }
+    Some((in_use, capacity))
+}
+
+pub fn write_vhdx_usage(dir: &Path, in_use: u64, capacity: u64) -> io::Result<()> {
+    write_atomic(&dir.join(VHDX_USAGE_FILE), format!("{in_use} {capacity}\n").as_bytes())
+}
+
+pub fn clear_vhdx_usage(dir: &Path) {
+    let _ = clear_at(&dir.join(VHDX_USAGE_FILE));
 }
 
 /// Reclaimable bytes from host `ext4.vhdx` allocated size vs in-use bytes
@@ -229,6 +253,188 @@ pub fn write_vhdx_overhead(root: &Path, bytes: u64) {
 pub fn reclaimable_bytes(disk_host: Option<u64>, disk_in_use: Option<u64>) -> Option<u64> {
     let diff = disk_host?.saturating_sub(disk_in_use?);
     Some(if diff > RECLAIM_THRESHOLD { diff } else { 0 })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DiskMetrics {
+    pub disk_host: Option<u64>,
+    pub disk_in_use: Option<u64>,
+    pub disk_limit: Option<u64>,
+    pub reclaimable: Option<u64>,
+    pub vhdx_sparse: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct MovingProgress {
+    pub to: PathBuf,
+    pub phase: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StorageReport {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub path: PathBuf,
+    pub default: PathBuf,
+    pub custom: bool,
+    pub env: bool,
+    pub state: String,
+    pub used: Option<u64>,
+    pub free: Option<u64>,
+    pub fs: Option<String>,
+    pub disk_host: Option<u64>,
+    pub disk_in_use: Option<u64>,
+    pub disk_limit: Option<u64>,
+    pub reclaimable: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vhdx_sparse: bool,
+    pub moving: Option<MovingProgress>,
+    pub error: Option<String>,
+    pub old: Option<PathBuf>,
+}
+
+pub(crate) struct ReportInput {
+    pub path: PathBuf,
+    pub default: PathBuf,
+    pub custom: bool,
+    pub state: &'static str,
+    pub used: Option<u64>,
+    pub free: Option<u64>,
+    pub fs: Option<String>,
+    pub metrics: DiskMetrics,
+    pub moving: Option<MovingProgress>,
+    pub error: Option<String>,
+    pub old: Option<PathBuf>,
+}
+
+pub(crate) fn compute_disk_metrics(
+    root: &Path,
+    usage_dir: &Path,
+    disk_host: Option<u64>,
+    vhdx_sparse: bool,
+    live_usage: (Option<u64>, Option<u64>),
+) -> DiskMetrics {
+    let cached = if disk_host.is_some() {
+        read_vhdx_usage(usage_dir)
+    } else {
+        None
+    };
+    let raw_in_use = live_usage.0.or_else(|| cached.map(|(u, _)| u));
+    let disk_limit = live_usage.1.or_else(|| cached.map(|(_, c)| c));
+    let recorded = read_vhdx_overhead(root);
+    let (disk_in_use, clamped) = effective_vhdx_in_use(disk_host, raw_in_use, recorded);
+    if live_usage.0.is_some()
+        && let Some(updated) = clamped
+    {
+        write_vhdx_overhead(root, updated);
+    }
+    let reclaimable = reclaimable_bytes(disk_host, disk_in_use);
+    DiskMetrics {
+        disk_host,
+        disk_in_use,
+        disk_limit,
+        reclaimable,
+        vhdx_sparse,
+    }
+}
+
+pub(crate) fn build_report(input: ReportInput) -> serde_json::Value {
+    let report = StorageReport {
+        kind: "storage".to_owned(),
+        path: input.path,
+        default: input.default,
+        custom: input.custom,
+        env: false,
+        state: input.state.to_owned(),
+        used: input.used,
+        free: input.free,
+        fs: input.fs,
+        disk_host: input.metrics.disk_host,
+        disk_in_use: input.metrics.disk_in_use,
+        disk_limit: input.metrics.disk_limit,
+        reclaimable: input.metrics.reclaimable,
+        vhdx_sparse: input.metrics.vhdx_sparse,
+        moving: input.moving,
+        error: input.error,
+        old: input.old,
+    };
+    serde_json::to_value(report).expect("StorageReport serializes cleanly")
+}
+
+/// Whether offline VHDX compaction (`Optimize-VHD` / `diskpart`) should run
+/// after guest `fstrim`. Sparse VHDX files must never invoke `compact_vhdx`
+/// (which fails on sparse VHDX files and would needlessly trigger UAC).
+pub(crate) fn should_compact_vhdx(
+    vhdx_sparse: bool,
+    before: u64,
+    mid: u64,
+    effective_in_use: Option<u64>,
+) -> bool {
+    if vhdx_sparse {
+        return false;
+    }
+    match reclaimable_bytes(Some(mid), effective_in_use) {
+        Some(reclaimable) => reclaimable > 0,
+        None => mid >= before,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimOutcome {
+    pub before: u64,
+    pub after: u64,
+    pub reclaimed: u64,
+    pub in_use: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reclaim_with(
+    vhdx_dir: Option<&Path>,
+    usage_dir: &Path,
+    vhdx_exists: bool,
+    vhdx_sparse: bool,
+    mut allocated: impl FnMut() -> Option<u64>,
+    mut live_usage: impl FnMut() -> (Option<u64>, Option<u64>),
+    guest_fstrim: impl FnOnce(),
+    compact_offline: impl FnOnce() -> Option<String>,
+) -> ReclaimOutcome {
+    let before = allocated().unwrap_or(0);
+    guest_fstrim();
+    let mid = allocated().unwrap_or(before);
+    let (live_before, _) = live_usage();
+    let cached_before = read_vhdx_usage(usage_dir).map(|(u, _)| u);
+    let raw_before = live_before.or(cached_before);
+    let recorded_before = vhdx_dir.and_then(read_vhdx_overhead);
+    let (eff_before, _) = effective_vhdx_in_use(Some(mid), raw_before, recorded_before);
+    let did_compact = vhdx_exists && should_compact_vhdx(vhdx_sparse, before, mid, eff_before);
+    let compact_err = if did_compact {
+        compact_offline()
+    } else {
+        None
+    };
+    let after = allocated().unwrap_or(mid);
+    let reclaimed = before.saturating_sub(after);
+    let (live_after, _) = live_usage();
+    if vhdx_exists
+        && (vhdx_sparse || did_compact)
+        && compact_err.is_none()
+        && let (Some(raw), Some(root)) = (live_after, vhdx_dir)
+    {
+        write_vhdx_overhead(root, after.saturating_sub(raw));
+    }
+    let raw_in_use = live_after.or_else(|| read_vhdx_usage(usage_dir).map(|(u, _)| u));
+    let recorded = vhdx_dir.and_then(read_vhdx_overhead);
+    let (in_use, _) = effective_vhdx_in_use(Some(after), raw_in_use, recorded);
+    ReclaimOutcome {
+        before,
+        after,
+        reclaimed,
+        in_use,
+        error: compact_err.filter(|_| reclaimed == 0),
+    }
 }
 
 /// Message surfaced when the user declines Windows' UAC elevation prompt (or
@@ -592,6 +798,19 @@ mod imp {
         Some(((high as u64) << 32) | (low as u64))
     }
 
+    pub(super) fn is_vhdx_sparse(path: &Path) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_SPARSE_FILE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+        };
+        if !path.is_file() {
+            return false;
+        }
+        let w = wide(path);
+        // SAFETY: `w` is NUL-terminated UTF-16.
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0
+    }
+
     fn wsl_disk_usage() -> (Option<u64>, Option<u64>) {
         if !crate::client::alive_quick() {
             return (None, None);
@@ -599,7 +818,14 @@ mod imp {
         let Ok(v) = crate::client::get_quick("/kiri/storage") else {
             return (None, None);
         };
-        (v["fs_in_use"].as_u64(), v["fs_capacity"].as_u64())
+        let usage = (v["fs_in_use"].as_u64(), v["fs_capacity"].as_u64());
+        if let (Some(in_use), Some(capacity)) = usage {
+            let dir = crate::setup::dir();
+            if read_vhdx_usage(&dir) != Some((in_use, capacity)) {
+                let _ = write_vhdx_usage(&dir, in_use, capacity);
+            }
+        }
+        usage
     }
 
     fn config_path() -> PathBuf {
@@ -710,36 +936,33 @@ mod imp {
         let active = GATE.is_active();
         let m = state();
         let near = root.ancestors().find(|p| p.is_dir());
-        let (disk_host, disk_in_use, disk_limit, reclaimable) = if !is_missing && !active {
-            let host = vhdx_allocated(&root.join("ext4.vhdx"));
-            let (raw_in_use, limit) = wsl_disk_usage();
-            let recorded = read_vhdx_overhead(&root);
-            let (in_use, clamped) = effective_vhdx_in_use(host, raw_in_use, recorded);
-            if let Some(updated) = clamped {
-                write_vhdx_overhead(&root, updated);
-            }
-            let rec = reclaimable_bytes(host, in_use);
-            (host, in_use, limit, rec)
+        let metrics = if !is_missing && !active {
+            let vhdx = root.join("ext4.vhdx");
+            let host = vhdx_allocated(&vhdx);
+            let sparse = is_vhdx_sparse(&vhdx);
+            let live = wsl_disk_usage();
+            compute_disk_metrics(&root, &crate::setup::dir(), host, sparse, live)
         } else {
-            (None, None, None, None)
+            DiskMetrics::default()
         };
-        json!({
-            "type": "storage",
-            "path": root,
-            "default": default,
-            "custom": custom,
-            "env": false,
-            "state": if is_missing { "unavailable" } else if active { "moving" } else { "ok" },
-            "used": (!is_missing && !active).then(|| dir_size(&root)),
-            "free": if is_missing { None } else { near.and_then(|p| free_space(p).ok()) },
-            "fs": if is_missing { None } else { near.and_then(|p| fs_name(p).ok()) },
-            "disk_host": disk_host,
-            "disk_in_use": disk_in_use,
-            "disk_limit": disk_limit,
-            "reclaimable": reclaimable,
-            "moving": m.to.as_ref().filter(|_| active).map(|to| json!({"to": to, "phase": m.phase, "done": m.done, "total": m.total})),
-            "error": m.error,
-            "old": old,
+        let moving = m.to.as_ref().filter(|_| active).map(|to| MovingProgress {
+            to: to.clone(),
+            phase: m.phase.to_owned(),
+            done: m.done,
+            total: m.total,
+        });
+        build_report(ReportInput {
+            path: root.clone(),
+            default,
+            custom,
+            state: if is_missing { "unavailable" } else if active { "moving" } else { "ok" },
+            used: (!is_missing && !active).then(|| dir_size(&root)),
+            free: if is_missing { None } else { near.and_then(|p| free_space(p).ok()) },
+            fs: if is_missing { None } else { near.and_then(|p| fs_name(p).ok()) },
+            metrics,
+            moving,
+            error: m.error.clone(),
+            old,
         })
     }
 
@@ -864,6 +1087,9 @@ mod imp {
 
             set_phase("switching", 0, 0);
             write_marker(&target)?;
+            if is_unavail || fresh {
+                clear_vhdx_usage(&crate::setup::dir());
+            }
             if same_path(&target, &default) {
                 clear_at(&config_path())?;
             } else {
@@ -1199,9 +1425,9 @@ mod imp {
         classify_compact_result(run_res, &err_text)
     }
 
-    /// Reclaims unused space in Kiri's WSL 2 `ext4.vhdx` via `fstrim` + sparse
-    /// mode or offline VHDX compact, restarting the engine and previously
-    /// running containers if offline compaction was needed.
+    /// Reclaims unused space in Kiri's WSL 2 `ext4.vhdx` via guest `fstrim`
+    /// (plus offline VHDX compact when `ext4.vhdx` is not sparse, restarting
+    /// the engine and previously running containers when needed).
     pub fn reclaim() {
         crate::win::spawn_logged("kiri-storage-reclaim", || {
                 if GATE.is_active() {
@@ -1226,102 +1452,93 @@ mod imp {
                 let t0 = std::time::Instant::now();
                 let distro = distro_name();
                 let vhdx = current_vhdx();
-                let before = vhdx_allocated(&vhdx).unwrap_or(0);
-                let running: Vec<String> = if crate::client::alive_quick() {
-                    crate::client::get_quick("/containers/json")
-                        .ok()
-                        .and_then(|v| v.as_array().cloned())
-                        .map(|a| a.iter().filter_map(|c| c["Id"].as_str().map(str::to_owned)).collect())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                // 0. Ask the running WSL daemon to prune orphaned blobs and layers
-                // before `fstrim` so newly unlinked sectors are reclaimed on VHDX compaction.
-                if !crate::serve::is_stopped() && crate::client::alive_quick() {
-                    let _ = crate::client::request_within(
-                        "POST",
-                        "/kiri/storage/reclaim",
-                        None,
-                        true,
-                        Some(std::time::Duration::from_secs(10)),
-                    );
-                }
-                // 1. Discard freed ext4 blocks inside WSL.
-                let _ = wsl_run(&[
-                    std::ffi::OsStr::new("-d"),
-                    std::ffi::OsStr::new(&distro),
-                    std::ffi::OsStr::new("-u"),
-                    std::ffi::OsStr::new("root"),
-                    std::ffi::OsStr::new("--"),
-                    std::ffi::OsStr::new("sh"),
-                    std::ffi::OsStr::new("-c"),
-                    std::ffi::OsStr::new("fstrim /var/lib/kiri 2>/dev/null || true; fstrim / 2>/dev/null || true"),
-                ]);
-                // 2. Enable sparse VHDX if WSL supports it (can reclaim immediately).
-                let _ = wsl_run(&[
-                    std::ffi::OsStr::new("--manage"),
-                    std::ffi::OsStr::new(&distro),
-                    std::ffi::OsStr::new("--set-sparse"),
-                    std::ffi::OsStr::new("true"),
-                    std::ffi::OsStr::new("--allow-unsafe"),
-                ]);
-                let mid = vhdx_allocated(&vhdx).unwrap_or(before);
-                let (in_use_before, _) = wsl_disk_usage();
-                let still_reclaimable = reclaimable_bytes(Some(mid), in_use_before).unwrap_or(0) > 0 || mid >= before;
-                let mut compact_err: Option<String> = None;
-                if still_reclaimable && vhdx.is_file() {
-                    let was_stopped = crate::serve::is_stopped();
-                    if !was_stopped && crate::client::alive_quick() {
-                        let _ = crate::client::request("POST", "/kiri/sleep", None);
-                    }
-                    let pipe_guard = GATE.block_pipe();
-                    crate::serve::renew_bridge();
-                    let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
-                    if !wait_for_vhdx_unlock(
-                        || vhdx_exclusively_unlocked(&vhdx),
-                        std::thread::sleep,
-                        || {
-                            crate::serve::log("storage reclaim: ext4.vhdx still held after wsl --terminate; running wsl --shutdown");
-                            let _ = wsl_run(&[std::ffi::OsStr::new("--shutdown")]);
-                        },
-                    ) {
-                        crate::serve::log("storage reclaim: ext4.vhdx remained locked after wsl --shutdown wait");
-                    }
-                    if let Err(e) = compact_vhdx(&vhdx) {
-                        crate::serve::log(&format!("storage reclaim compact failed: {e}"));
-                        compact_err = Some(e.to_string());
-                    }
-                    pipe_guard.release();
-                    if !was_stopped {
-                        crate::serve::renew_bridge();
-                        let _ = crate::engine::ensure_daemon();
-                        for id in &running {
-                            let _ = crate::client::request("POST", &format!("/containers/{id}/start"), None);
+                let sparse = is_vhdx_sparse(&vhdx);
+                let usage_dir = crate::setup::dir();
+                let outcome = reclaim_with(
+                    vhdx.parent(),
+                    &usage_dir,
+                    vhdx.is_file(),
+                    sparse,
+                    || vhdx_allocated(&vhdx),
+                    wsl_disk_usage,
+                    || {
+                        // 0. Ask the running WSL daemon to prune orphaned blobs and layers
+                        // before `fstrim` so newly unlinked sectors are reclaimed on VHDX compaction.
+                        if !crate::serve::is_stopped() && crate::client::alive_quick() {
+                            let _ = crate::client::request_within(
+                                "POST",
+                                "/kiri/storage/reclaim",
+                                None,
+                                true,
+                                Some(std::time::Duration::from_secs(10)),
+                            );
                         }
-                    }
-                }
-                let after = vhdx_allocated(&vhdx).unwrap_or(mid);
-                let reclaimed = before.saturating_sub(after);
+                        // 1. Discard freed ext4 blocks inside WSL.
+                        let _ = wsl_run(&[
+                            std::ffi::OsStr::new("-d"),
+                            std::ffi::OsStr::new(&distro),
+                            std::ffi::OsStr::new("-u"),
+                            std::ffi::OsStr::new("root"),
+                            std::ffi::OsStr::new("--"),
+                            std::ffi::OsStr::new("sh"),
+                            std::ffi::OsStr::new("-c"),
+                            std::ffi::OsStr::new("fstrim /var/lib/kiri 2>/dev/null || true; fstrim / 2>/dev/null || true"),
+                        ]);
+                    },
+                    || {
+                        let running: Vec<String> = if crate::client::alive_quick() {
+                            crate::client::get_quick("/containers/json")
+                                .ok()
+                                .and_then(|v| v.as_array().cloned())
+                                .map(|a| a.iter().filter_map(|c| c["Id"].as_str().map(str::to_owned)).collect())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let was_stopped = crate::serve::is_stopped();
+                        if !was_stopped && crate::client::alive_quick() {
+                            let _ = crate::client::request("POST", "/kiri/sleep", None);
+                        }
+                        let pipe_guard = GATE.block_pipe();
+                        crate::serve::renew_bridge();
+                        let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
+                        if !wait_for_vhdx_unlock(
+                            || vhdx_exclusively_unlocked(&vhdx),
+                            std::thread::sleep,
+                            || {
+                                crate::serve::log("storage reclaim: ext4.vhdx still held after wsl --terminate; running wsl --shutdown");
+                                let _ = wsl_run(&[std::ffi::OsStr::new("--shutdown")]);
+                            },
+                        ) {
+                            crate::serve::log("storage reclaim: ext4.vhdx remained locked after wsl --shutdown wait");
+                        }
+                        let mut compact_err = None;
+                        if let Err(e) = compact_vhdx(&vhdx) {
+                            crate::serve::log(&format!("storage reclaim compact failed: {e}"));
+                            compact_err = Some(e.to_string());
+                        }
+                        pipe_guard.release();
+                        if !was_stopped {
+                            crate::serve::renew_bridge();
+                            let _ = crate::engine::ensure_daemon();
+                            for id in &running {
+                                let _ = crate::client::request("POST", &format!("/containers/{id}/start"), None);
+                            }
+                        }
+                        compact_err
+                    },
+                );
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let (raw_in_use, _) = wsl_disk_usage();
-                if compact_err.is_none()
-                    && let (Some(raw), Some(root)) = (raw_in_use, vhdx.parent())
-                {
-                    write_vhdx_overhead(root, after.saturating_sub(raw));
-                }
-                let recorded = vhdx.parent().and_then(read_vhdx_overhead);
-                let (in_use, _) = effective_vhdx_in_use(Some(after), raw_in_use, recorded);
-                if let Some(err) = compact_err && reclaimed == 0 {
+                if let Some(err) = outcome.error {
                     emit(json!({"type": "storagereclaimed", "error": err}).to_string());
                 } else {
                     emit(
                         json!({
                             "type": "storagereclaimed",
-                            "before": before,
-                            "after": after,
-                            "reclaimed": reclaimed,
-                            "in_use": in_use,
+                            "before": outcome.before,
+                            "after": outcome.after,
+                            "reclaimed": outcome.reclaimed,
+                            "in_use": outcome.in_use,
                             "elapsed_ms": elapsed_ms,
                         })
                         .to_string(),
@@ -1676,5 +1893,219 @@ mod tests {
             assert!(imp::vhdx_exclusively_unlocked(&f));
             let _ = fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn vhdx_usage_cache_round_trips_atomically_and_clears() {
+        let d = scratch("vhdx-usage");
+        assert_eq!(read_vhdx_usage(&d), None);
+
+        write_vhdx_usage(&d, 15_000_000_000, 1u64 << 40).unwrap();
+        assert_eq!(read_vhdx_usage(&d), Some((15_000_000_000, 1u64 << 40)));
+
+        // Overwrite atomically and verify no leftover temp files.
+        write_vhdx_usage(&d, 12_500_000_000, 1u64 << 40).unwrap();
+        assert_eq!(read_vhdx_usage(&d), Some((12_500_000_000, 1u64 << 40)));
+        let entries: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![VHDX_USAGE_FILE]);
+
+        // Malformed files return None cleanly.
+        fs::write(d.join(VHDX_USAGE_FILE), b"123\n").unwrap();
+        assert_eq!(read_vhdx_usage(&d), None);
+        fs::write(d.join(VHDX_USAGE_FILE), b"1 2 3\n").unwrap();
+        assert_eq!(read_vhdx_usage(&d), None);
+
+        clear_vhdx_usage(&d);
+        assert_eq!(read_vhdx_usage(&d), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn report_uses_cached_vhdx_usage_and_overhead_when_stopped_and_omits_false_vhdx_sparse() {
+        let d = scratch("report-stopped");
+        let root = d.join("wsl/kiri");
+        let usage_dir = d.join("local");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&usage_dir).unwrap();
+
+        // Populate cached usage (15 GB in use, 1 TiB virtual limit) and overhead (2.4 GB).
+        write_vhdx_usage(&usage_dir, 15_000_000_000, 1u64 << 40).unwrap();
+        write_vhdx_overhead(&root, 2_400_000_000);
+
+        // 1. Stopped engine (`live_usage = (None, None)`) with 22 GB ext4.vhdx on host
+        //    computes disk_in_use = 17.4 GB and reclaimable = 4.6 GB without false positives.
+        let metrics = compute_disk_metrics(&root, &usage_dir, Some(22_000_000_000), false, (None, None));
+        assert_eq!(metrics.disk_host, Some(22_000_000_000));
+        assert_eq!(metrics.disk_in_use, Some(17_400_000_000));
+        assert_eq!(metrics.disk_limit, Some(1u64 << 40));
+        assert_eq!(metrics.reclaimable, Some(4_600_000_000));
+        assert!(!metrics.vhdx_sparse);
+
+        let v = build_report(ReportInput {
+            path: root.clone(),
+            default: root.clone(),
+            custom: false,
+            state: "ok",
+            used: Some(22_000_000_000),
+            free: Some(100_000_000_000),
+            fs: Some("NTFS".into()),
+            metrics,
+            moving: None,
+            error: None,
+            old: None,
+        });
+        assert_eq!(v["disk_host"], 22_000_000_000u64);
+        assert_eq!(v["disk_in_use"], 17_400_000_000u64);
+        assert_eq!(v["disk_limit"], 1u64 << 40);
+        assert_eq!(v["reclaimable"], 4_600_000_000u64);
+        assert!(!v.as_object().unwrap().contains_key("vhdx_sparse"), "false vhdx_sparse must be skipped");
+
+        // 2. Stopped engine right after compaction (17.4 GB host) reports reclaimable == 0
+        //    and serializes `vhdx_sparse: true` when sparse.
+        let sparse_metrics = compute_disk_metrics(&root, &usage_dir, Some(17_400_000_000), true, (None, None));
+        assert_eq!(sparse_metrics.reclaimable, Some(0));
+        let v_sparse = build_report(ReportInput {
+            path: root.clone(),
+            default: root.clone(),
+            custom: false,
+            state: "ok",
+            used: Some(17_400_000_000),
+            free: Some(100_000_000_000),
+            fs: Some("NTFS".into()),
+            metrics: sparse_metrics,
+            moving: None,
+            error: None,
+            old: None,
+        });
+        assert_eq!(v_sparse["vhdx_sparse"], true);
+        assert_eq!(v_sparse["reclaimable"], 0);
+        let parsed: StorageReport = serde_json::from_value(v.clone()).unwrap();
+        assert!(!parsed.vhdx_sparse, "default deserialization when omitted must be false");
+
+        // 3. Missing ext4.vhdx (`disk_host == None`) while stopped never leaks stale cached numbers.
+        let absent = compute_disk_metrics(&root, &usage_dir, None, false, (None, None));
+        assert_eq!(absent, DiskMetrics::default());
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sparse_vhdx_runs_fstrim_only_and_skips_compact_vhdx() {
+        let d = scratch("sparse-reclaim");
+        let root = d.join("wsl/kiri");
+        let usage_dir = d.join("local");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&usage_dir).unwrap();
+        write_vhdx_usage(&usage_dir, 10_000_000_000, 1u64 << 40).unwrap();
+
+        // 1. Sparse ext4.vhdx: fstrim runs (shrinking host allocation online), compact_vhdx
+        //    is NEVER invoked even when reclaimable space existed before fstrim, and
+        //    vhdx-overhead is updated from post-fstrim live usage.
+        let mut alloc_calls = 0usize;
+        let mut fstrim_calls = 0usize;
+        let mut compact_calls = 0usize;
+        let out_sparse = reclaim_with(
+            Some(&root),
+            &usage_dir,
+            true,
+            true,
+            || {
+                alloc_calls += 1;
+                Some(if alloc_calls == 1 { 20_000_000_000 } else { 12_000_000_000 })
+            },
+            || (Some(10_000_000_000), Some(1u64 << 40)),
+            || fstrim_calls += 1,
+            || {
+                compact_calls += 1;
+                None
+            },
+        );
+        assert_eq!(fstrim_calls, 1);
+        assert_eq!(compact_calls, 0, "sparse VHDX must skip offline compact_vhdx and UAC");
+        assert_eq!(out_sparse.before, 20_000_000_000);
+        assert_eq!(out_sparse.after, 12_000_000_000);
+        assert_eq!(out_sparse.reclaimed, 8_000_000_000);
+        assert_eq!(out_sparse.in_use, Some(12_000_000_000));
+        assert_eq!(out_sparse.error, None);
+        assert_eq!(read_vhdx_overhead(&root), Some(2_000_000_000));
+
+        // Even if sparse VHDX reports reclaimable > 0 after fstrim, compact_vhdx stays skipped.
+        let mut compact_calls_2 = 0usize;
+        let out_sparse_noop = reclaim_with(
+            Some(&root),
+            &usage_dir,
+            true,
+            true,
+            || Some(20_000_000_000),
+            || (Some(10_000_000_000), Some(1u64 << 40)),
+            || {},
+            || {
+                compact_calls_2 += 1;
+                None
+            },
+        );
+        assert_eq!(compact_calls_2, 0);
+        assert_eq!(out_sparse_noop.reclaimed, 0);
+        assert_eq!(out_sparse_noop.error, None);
+
+        // 2. Non-sparse ext4.vhdx with reclaimable space invokes compact_vhdx.
+        let root_nonsparse = d.join("wsl/kiri-nonsparse");
+        fs::create_dir_all(&root_nonsparse).unwrap();
+        let mut alloc_nonsparse = 0usize;
+        let mut compact_nonsparse = 0usize;
+        let out_nonsparse = reclaim_with(
+            Some(&root_nonsparse),
+            &usage_dir,
+            true,
+            false,
+            || {
+                alloc_nonsparse += 1;
+                Some(if alloc_nonsparse <= 2 { 20_000_000_000 } else { 12_200_000_000 })
+            },
+            || (Some(10_000_000_000), Some(1u64 << 40)),
+            || {},
+            || {
+                compact_nonsparse += 1;
+                None
+            },
+        );
+        assert_eq!(compact_nonsparse, 1);
+        assert_eq!(out_nonsparse.reclaimed, 7_800_000_000);
+        assert_eq!(read_vhdx_overhead(&root_nonsparse), Some(2_200_000_000));
+
+        // 3. Real Win32 GetFileAttributesW sparse detection on NTFS when running on Windows.
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::IO::DeviceIoControl;
+            const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+            let fpath = d.join("probe-sparse.vhdx");
+            fs::write(&fpath, b"testvhdx").unwrap();
+            assert!(!imp::is_vhdx_sparse(&fpath));
+            let file = fs::OpenOptions::new().read(true).write(true).open(&fpath).unwrap();
+            let mut bytes_returned = 0u32;
+            // SAFETY: valid open file handle and FSCTL_SET_SPARSE takes no input/output buffers.
+            let ok = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle() as _,
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            drop(file);
+            assert_ne!(ok, 0, "FSCTL_SET_SPARSE failed: {}", io::Error::last_os_error());
+            assert!(imp::is_vhdx_sparse(&fpath));
+        }
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

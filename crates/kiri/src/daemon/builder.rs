@@ -1438,15 +1438,26 @@ fn failure(tail: &[String], code: i32) -> String {
 /// if the builder exists (started for it if stopped).
 /// `{CachesDeleted, SpaceReclaimed}`, of both.
 pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
+    prune_with_native(req, engine, native_prune)
+}
+
+fn prune_with_native(
+    req: &Request,
+    engine: &Engine,
+    prune_native: impl FnOnce(&Request, &Engine) -> Result<(Vec<String>, u64), Error>,
+) -> Result<Value, Error> {
     // Docker's daemon puts this before every prune error.
     let argv = prune_filters(req).and_then(|f| prune_argv(req, &f)).map_err(|e| match e {
         Error::BadRequest(m) => Error::BadRequest(format!("failed to prune build cache: {m}")),
         e => e,
     })?;
-    let (mut ids, mut space) = native_prune(req, engine)?;
+    let (mut ids, mut space) = prune_native(req, engine)?;
     let (_, blob_reclaimed) = engine.prune_blobs();
     space = space.saturating_add(blob_reclaimed);
     if find(engine).is_none() {
+        if space > 0 {
+            engine.mark_disk_dirty();
+        }
         return Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}));
     }
     let (id, _busy) = ensure_running(engine, &mut |_| {})?;
@@ -1459,6 +1470,9 @@ pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let (bk_ids, bk_space) = parse_prune(&text);
     ids.extend(bk_ids);
     space += bk_space;
+    if space > 0 {
+        engine.mark_disk_dirty();
+    }
     Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}))
 }
 
@@ -2415,5 +2429,26 @@ mod tests {
             assert!(matches!(err, Error::BadRequest(ref m) if m.starts_with("invalid extra host ")), "{bad:?}: {err:?}");
         }
         assert!(matches!(parse_extra_host("a,b:10.0.0.2"), Err(Error::BadRequest(_))));
+    }
+
+    #[test]
+    fn prune_marks_disk_dirty_only_when_space_reclaimed_is_nonzero() {
+        let root = std::env::temp_dir().join(format!("kiri-builder-prune-dirty-{}", super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let r = Request::internal("POST", "/build/prune", &[], Vec::new());
+
+        let zero = super::prune_with_native(&r, &engine, |_, _| Ok((Vec::new(), 0))).unwrap();
+        assert_eq!(zero["SpaceReclaimed"], 0);
+        assert!(!engine.is_disk_dirty());
+
+        let nonzero = super::prune_with_native(&r, &engine, |_, _| Ok((vec!["step1".into()], 4096))).unwrap();
+        assert_eq!(nonzero["SpaceReclaimed"], 4096);
+        assert!(engine.is_disk_dirty());
+        assert!(engine.take_disk_dirty());
+        assert!(!engine.is_disk_dirty());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

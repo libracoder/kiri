@@ -900,12 +900,14 @@ impl VmLink {
     }
 
     /// Tells the guest which unpacked layers are still used; it deletes the rest.
-    pub fn retain_layers(&self, digests: &[String]) -> io::Result<()> {
-        {
-            let keep: std::collections::HashSet<&str> = digests.iter().map(String::as_str).collect();
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).retain(|d, _| keep.contains(d.as_str()));
-        }
-        self.send(|o| kiri_proto::encode_retain_layers(o, digests))
+    /// Returns the number of cached entries evicted from this session's layer cache.
+    pub fn retain_layers(&self, digests: &[String]) -> io::Result<usize> {
+        self.send(|o| kiri_proto::encode_retain_layers(o, digests))?;
+        let keep: std::collections::HashSet<&str> = digests.iter().map(String::as_str).collect();
+        let mut cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        let before = cached.len();
+        cached.retain(|d, _| keep.contains(d.as_str()));
+        Ok(before.saturating_sub(cached.len()))
     }
 
     /// Waits for every earlier no-reply frame (such as `retain_layers`) to
@@ -991,10 +993,13 @@ impl VmLink {
     }
 
     pub fn trim_disk(&self) -> io::Result<(u64, u64, u64)> {
-        match self.call_long(|o| Msg::TrimDisk.encode(o), None)? {
-            Reply::DiskTrimmed { trimmed, in_use, capacity } => Ok((trimmed, in_use, capacity)),
-            other => Err(io::Error::other(format!("expected DiskTrimmed, got {other:?}"))),
-        }
+        parse_trim_reply(self.call_long(|o| Msg::TrimDisk.encode(o), None)?)
+    }
+
+    /// Sends `Msg::TrimDisk` with an explicit bounded RPC timeout (used by
+    /// idle auto-reclaim so a stalled guest cannot hang the sleeper loop).
+    pub fn trim_disk_timeout(&self, timeout: std::time::Duration) -> io::Result<(u64, u64, u64)> {
+        parse_trim_reply(self.rpc.call_with(timeout, true, |o| Msg::TrimDisk.encode(o), None)?)
     }
 
     /// What the agent on a Linux host found wrong with the host for `docker
@@ -1066,6 +1071,14 @@ impl VmLink {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         true
+    }
+}
+
+/// Extracts `(trimmed, in_use, capacity)` from a guest `DiskTrimmed` reply.
+fn parse_trim_reply(reply: Reply) -> io::Result<(u64, u64, u64)> {
+    match reply {
+        Reply::DiskTrimmed { trimmed, in_use, capacity } => Ok((trimmed, in_use, capacity)),
+        other => Err(io::Error::other(format!("expected DiskTrimmed, got {other:?}"))),
     }
 }
 
@@ -1480,5 +1493,57 @@ mod tests {
         assert!(matches!(reply, Reply::Pong), "expected Pong in lockstep, got {reply:?}");
         let _keep_peer_open = guest.join().unwrap();
         assert!(!channel.windows.lock().lost);
+    }
+
+    #[test]
+    fn trim_disk_timeout_bounds_stalled_guest_without_waiting_for_long_timeout() {
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+
+        // 1. Happy path within bounded timeout returns `(trimmed, in_use, capacity)`.
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket).into(),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::TrimDisk)));
+            let mut out = Vec::new();
+            Msg::DiskTrimmed { trimmed: 1024, in_use: 4096, capacity: 8192 }.encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+        let reply = channel.call_with(Duration::from_millis(500), true, |o| Msg::TrimDisk.encode(o), None).unwrap();
+        assert_eq!(parse_trim_reply(reply).unwrap(), (1024, 4096, 8192));
+        let _keep = guest.join().unwrap();
+
+        // 2. Stalled guest aborts at the bounded timeout instead of `long_timeout` (60 s).
+        let (socket2, _peer2) = UnixStream::pair().unwrap();
+        let channel2 = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket2).into(),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let t0 = Instant::now();
+        let err = channel2
+            .call_with(Duration::from_millis(60), true, |o| Msg::TrimDisk.encode(o), None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(2), "bounded trim RPC hung for {:?}", t0.elapsed());
+        assert!(channel2.windows.lock().lost);
     }
 }

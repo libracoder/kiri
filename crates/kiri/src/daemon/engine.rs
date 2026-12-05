@@ -2311,6 +2311,12 @@ type CreateLayerFixture = Box<dyn Fn(&Engine) -> io::Result<()> + Send + Sync>;
 #[cfg(test)]
 type CopyFixture = Box<dyn Fn(&Engine, u8, &str, &str, u32) -> Result<std::os::fd::OwnedFd, Error> + Send + Sync>;
 
+#[cfg(test)]
+type TrimDiskFixture = Box<dyn Fn(&Engine, Duration) -> io::Result<(u64, u64, u64)> + Send + Sync>;
+
+#[cfg(test)]
+type RemoveVolumeFixture = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
@@ -2324,6 +2330,10 @@ pub struct Engine {
     create_layer_fixture: OnceLock<CreateLayerFixture>,
     #[cfg(test)]
     copy_fixture: OnceLock<CopyFixture>,
+    #[cfg(test)]
+    trim_disk_fixture: OnceLock<TrimDiskFixture>,
+    #[cfg(test)]
+    remove_volume_fixture: OnceLock<RemoveVolumeFixture>,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
     /// Operations in progress that hold the VM awake ([`Engine::hold_awake`]).
@@ -2451,6 +2461,11 @@ pub struct Engine {
     /// and `<state_dir>/volume-sizes.json`), tracking volumes dirtied since the
     /// last guest disk measurement while leaving `GET /system/df` live.
     volume_sizes_cache: Mutex<VolumeSizesCache>,
+    /// Set when guest storage deletions occur (`remove`, layer prune, volume
+    /// delete, build cache prune) so the next macOS idle cycle runs `FITRIM`.
+    disk_dirty: std::sync::atomic::AtomicBool,
+    /// Last retained layer digest set seen on boot or live `prune_layers`.
+    retained_layers_known: Mutex<Option<HashSet<String>>>,
 }
 
 struct VolumeSizesCache {
@@ -2594,6 +2609,10 @@ impl Engine {
             create_layer_fixture: OnceLock::new(),
             #[cfg(test)]
             copy_fixture: OnceLock::new(),
+            #[cfg(test)]
+            trim_disk_fixture: OnceLock::new(),
+            #[cfg(test)]
+            remove_volume_fixture: OnceLock::new(),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
@@ -2641,10 +2660,14 @@ impl Engine {
             image_labels: Mutex::new(HashMap::new()),
             uplink: Mutex::new(serde_json::Value::Null),
             volume_sizes_cache,
+            disk_dirty: std::sync::atomic::AtomicBool::new(false),
+            retained_layers_known: Mutex::new(None),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
         engine.start_syncer();
         engine.load()?;
+        *engine.retained_layers_known.lock().unwrap_or_else(|e| e.into_inner()) =
+            engine.retained_layers().map(|v| v.into_iter().collect());
         engine.start_balloon();
         engine.start_cpu_meter();
         engine.start_sleeper();
@@ -2952,6 +2975,9 @@ impl Engine {
         // still be someone's (#440).
         if let Some(layers) = self.retained_layers() {
             vm.retain_layers(&layers)?;
+            if self.record_retained_layers(&layers) > 0 {
+                self.mark_disk_dirty();
+            }
         }
         *self.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = ceiling;
         *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::for_boot(balloon);
@@ -3344,6 +3370,13 @@ impl Engine {
             for id in &parked {
                 if let Err(e) = engine.stop(id, Duration::from_secs(10)) {
                     crate::diag::warn!("paused BuildKit container did not stop", id = &id[..12], error = format!("{e:?}"));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if engine.is_disk_dirty() {
+                super::storage::auto_reclaim_on_idle(&engine);
+                if now_secs().saturating_sub(engine.last_activity.load(std::sync::atomic::Ordering::Relaxed)) < idle {
+                    continue;
                 }
             }
             if engine.sleep_if_idle() {
@@ -3794,6 +3827,59 @@ impl Engine {
         self.awake()?.disk_usage().ok()
     }
 
+    /// Marks that guest storage deletions occurred so the next macOS idle cycle
+    /// can run an online `FITRIM` pass without waking a sleeping VM.
+    pub(crate) fn mark_disk_dirty(&self) {
+        self.disk_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Returns whether guest deletions are pending an idle `FITRIM` pass.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn is_disk_dirty(&self) -> bool {
+        self.disk_dirty.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Atomically takes and clears the pending idle-reclaim flag.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn take_disk_dirty(&self) -> bool {
+        self.disk_dirty.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether idle auto-reclaim must defer because containers, execs, holds,
+    /// or stop/shutdown transitions are active.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn idle_reclaim_blocked(&self) -> bool {
+        if self.halting() || self.sleeping.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let st = self.lock();
+        st.containers.values().any(|c| c.status == Status::Running)
+            || st.execs.values().any(|e| e.running)
+            || self.awake_needed(&st)
+    }
+
+    /// Whether the VM is currently awake (or a test trim fixture is active).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn has_awake_vm(&self) -> bool {
+        #[cfg(test)]
+        if self.trim_disk_fixture.get().is_some() {
+            return true;
+        }
+        self.awake_link().is_some()
+    }
+
+    /// Runs `TrimDisk` with a bounded RPC timeout only when the VM is already
+    /// awake, without taking `hold_awake()` or calling `touch()`.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn try_trim_disk_awake(&self, timeout: Duration) -> Option<io::Result<(u64, u64, u64)>> {
+        #[cfg(test)]
+        if let Some(fixture) = self.trim_disk_fixture.get() {
+            return Some(fixture(self, timeout));
+        }
+        let vm = self.awake_link()?;
+        Some(vm.trim_disk_timeout(timeout).map_err(|e| self.map_guest_rofs_io(e, false)))
+    }
+
     /// Wakes the VM if asleep and runs an online `FITRIM` on the guest data
     /// disk without stopping containers. Returns `(trimmed, in_use, capacity)`.
     #[cfg(target_os = "macos")]
@@ -4189,6 +4275,7 @@ impl Engine {
                     }
                     self.emit_container_with("die", id, &image, attrs.clone(), &[("exitCode", code.to_string())]);
                     if remove {
+                        self.mark_disk_dirty();
                         self.emit_container_with("destroy", id, &image, attrs, &[]);
                     }
                 }
@@ -4204,8 +4291,14 @@ impl Engine {
                 if !forgotten.is_empty() && let Some(me) = self.me.get().and_then(Weak::upgrade) {
                     let _ = std::thread::Builder::new().name("kiri-volume-rm".into()).spawn(move || {
                         if let Ok(vm) = me.vm() {
+                            let mut removed_any = false;
                             for v in forgotten {
-                                let _ = vm.remove_volume(&v);
+                                if vm.remove_volume(&v).is_ok() {
+                                    removed_any = true;
+                                }
+                            }
+                            if removed_any {
+                                me.mark_disk_dirty();
                             }
                         }
                     });
@@ -4959,6 +5052,26 @@ impl Engine {
         (total_deleted, total_reclaimed)
     }
 
+    /// Records `keep` as the latest retained layer set and returns how many
+    /// previously retained digests were dropped.
+    fn record_retained_layers(&self, keep: &[String]) -> usize {
+        let next: HashSet<String> = keep.iter().cloned().collect();
+        let mut known = self.retained_layers_known.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = match known.as_ref() {
+            Some(prev) => prev.iter().filter(|d| !next.contains(*d)).count(),
+            None => 0,
+        };
+        *known = Some(next);
+        dropped
+    }
+
+    fn note_ensured_layer(&self, digest: &str) {
+        let mut known = self.retained_layers_known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = known.as_mut() {
+            set.insert(digest.to_owned());
+        }
+    }
+
     /// Deletes unpacked layers in the guest that no image, container or
     /// in-flight create uses any more (#722). Does not boot a sleeping VM:
     /// the next boot runs the same pass (`vm_inner`). Waits for the guest
@@ -4970,16 +5083,24 @@ impl Engine {
         }
         let _awake = self.hold_awake();
         let Some(vm) = self.awake() else { return };
-        if let Err(e) = self.prune_layers_with(|keep| vm.retain_layers(keep).and_then(|()| vm.ping())) {
-            crate::diag::warn!("unpacked layers left for the next boot", error = e);
+        let mut evicted = 0usize;
+        match self.prune_layers_with(|keep| {
+            evicted = vm.retain_layers(keep)?;
+            vm.ping()
+        }) {
+            Ok(dropped) if dropped > 0 || evicted > 0 => self.mark_disk_dirty(),
+            Ok(_) => {}
+            Err(e) => crate::diag::warn!("unpacked layers left for the next boot", error = e),
         }
     }
 
     /// Runs a live `retain_layers` pass serialized with `ensure_layers`.
-    fn prune_layers_with(&self, send: impl FnOnce(&[String]) -> io::Result<()>) -> io::Result<()> {
+    /// Returns the number of previously retained layer digests dropped.
+    fn prune_layers_with(&self, send: impl FnOnce(&[String]) -> io::Result<()>) -> io::Result<usize> {
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(keep) = self.retained_layers() else { return Ok(()) };
-        send(&keep)
+        let Some(keep) = self.retained_layers() else { return Ok(0) };
+        send(&keep)?;
+        Ok(self.record_retained_layers(&keep))
     }
 
     /// Sends the guest every layer of these `(digest, expected_diff_id)` it
@@ -4994,6 +5115,7 @@ impl Engine {
                 vm.send_layer(digest, expected_diff_id, &self.store.verified_blob_path(digest)?)
                     .map_err(|e| self.map_guest_rofs_io(e, true))?;
             }
+            self.note_ensured_layer(digest);
         }
         Ok(())
     }
@@ -6062,8 +6184,10 @@ impl Engine {
         self.changed.notify_all();
         if let Some(c) = removed {
             super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
-            if let Some(vm) = self.awake() {
-                let _ = vm.remove(id);
+            if let Some(vm) = self.awake()
+                && vm.remove(id).is_ok()
+            {
+                self.mark_disk_dirty();
             }
             lock_log(&c.log).remove();
             for v in self.unshared(c.spec.anon_volumes) {
@@ -7704,11 +7828,13 @@ impl Engine {
         // retain() prunes the layer on the next boot.
         // The container is already gone: a link that broke a moment ago
         // doesn't make rm fail, retain() takes the layer on the next boot.
-        if removed.is_some()
-            && let Some(vm) = self.awake()
-            && let Err(e) = vm.remove(&id)
-        {
-            crate::diag::warn!("writable layer left for the next boot", id = id, error = e);
+        if removed.is_some() {
+            self.mark_disk_dirty();
+            if let Some(vm) = self.awake()
+                && let Err(e) = vm.remove(&id)
+            {
+                crate::diag::warn!("writable layer left for the next boot", id = id, error = e);
+            }
         }
         if let Some(c) = &removed {
             let unlisted_layers = !c.layers.is_empty() && self.has_unlisted_layer(&c.layers);
@@ -7816,8 +7942,17 @@ impl Engine {
 
     fn delete_volume_data(&self, name: &str) {
         if self.forget_volume(name) {
-            if let Ok(vm) = self.vm() {
-                let _ = vm.remove_volume(name);
+            #[cfg(test)]
+            if let Some(fixture) = self.remove_volume_fixture.get() {
+                if fixture(name).is_ok() {
+                    self.mark_disk_dirty();
+                }
+                return;
+            }
+            if let Ok(vm) = self.vm()
+                && vm.remove_volume(name).is_ok()
+            {
+                self.mark_disk_dirty();
             }
         }
     }
@@ -10729,6 +10864,24 @@ impl Engine {
 
     pub(super) fn skip_prepare_layers_for_test(&self) {
         let _ = self.create_layer_fixture.set(Box::new(|_| Ok(())));
+    }
+
+    pub(super) fn set_unstopped_for_test(&self) {
+        self.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn set_trim_disk_fixture_for_test(&self, f: TrimDiskFixture) {
+        let _ = self.trim_disk_fixture.set(f);
+    }
+
+    pub(super) fn set_idle_activity_for_test(&self, age_secs: u64) -> u64 {
+        let ts = now_secs().saturating_sub(age_secs);
+        self.last_activity.store(ts, std::sync::atomic::Ordering::Relaxed);
+        ts
+    }
+
+    pub(super) fn last_activity_for_test(&self) -> u64 {
+        self.last_activity.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -14263,5 +14416,112 @@ mod unpack_answer_tests {
         assert_eq!(peer.join().unwrap(), b"hello vsock world");
         assert_eq!(store.diff_ids().get(digest).as_deref(), Some(diff_id));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod disk_dirty_tests {
+    use super::*;
+
+    fn layer_hex(seed: u8) -> String {
+        format!("sha256:{}", format!("{seed:02x}").repeat(32))
+    }
+
+    fn img(name: &str, cfg: &str, layers: &[&str]) -> Image {
+        Image {
+            mirror: None,
+            name: name.into(),
+            digest: format!("sha256:{}", "f".repeat(64)),
+            index_digest: None,
+            config_digest: format!("sha256:{}", format!("{cfg:0>64}")),
+            layers: layers
+                .iter()
+                .map(|d| kiri_image::Layer {
+                    digest: (*d).into(),
+                    size: 1,
+                    media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+                })
+                .collect(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        }
+    }
+
+    #[test]
+    fn disk_dirty_tracks_actual_guest_deletions_and_ignores_noops() {
+        let root = std::env::temp_dir().join(format!("kiri-disk-dirty-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = boot_without_vm(&root);
+        assert!(!engine.is_disk_dirty());
+        assert!(!engine.take_disk_dirty());
+
+        // 1. Layer prune: adding/tagging or pruning with 0 deleted layers does not set disk_dirty;
+        //    removing an image drops > 0 layers.
+        let l1 = layer_hex(1);
+        let l2 = layer_hex(2);
+        engine.store.put_image(img("app:1", "a", &[&l1, &l2])).unwrap();
+        assert_eq!(engine.prune_layers_with(|_| Ok(())).unwrap(), 0);
+        assert!(!engine.is_disk_dirty());
+        engine.store.put_image(img("app:2", "a", &[&l1, &l2])).unwrap();
+        assert_eq!(engine.prune_layers_with(|_| Ok(())).unwrap(), 0);
+        engine.store.remove_image("app:1").unwrap();
+        assert_eq!(engine.prune_layers_with(|_| Ok(())).unwrap(), 0, "app:2 still retains both layers");
+        engine.store.remove_image("app:2").unwrap();
+        assert_eq!(engine.prune_layers_with(|_| Ok(())).unwrap(), 2);
+
+        // 2. Removing a non-existent container does not mark disk_dirty; removing an existing one does.
+        assert!(engine.remove("missing", false, false).is_err());
+        assert!(!engine.is_disk_dirty());
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "empty:1", "image_id": "sha256:b", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {}
+        }))
+        .unwrap();
+        let cid = engine.create(Some("c1".into()), spec, &img("empty:1", "b", &[])).unwrap();
+        engine.exit_for_test(&cid, 0);
+        assert!(!engine.is_disk_dirty(), "exiting a normal container keeps its writable layer on disk");
+        engine.remove(&cid, false, false).unwrap();
+        assert!(engine.is_disk_dirty());
+        assert!(engine.take_disk_dirty());
+        assert!(!engine.is_disk_dirty());
+
+        // --rm auto-remove container exit marks disk_dirty.
+        let rm_spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "empty:1", "image_id": "sha256:b", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": true, "network_mode": "none", "labels": {}
+        }))
+        .unwrap();
+        let rm_id = engine.create(Some("rm-c".into()), rm_spec, &img("empty:1", "b", &[])).unwrap();
+        engine.exit_for_test(&rm_id, 0);
+        assert!(engine.is_disk_dirty());
+        assert!(engine.take_disk_dirty());
+        assert!(!engine.is_disk_dirty());
+
+        // 3. Volume deletion marks disk_dirty only when the volume existed and guest deletion succeeded.
+        engine.volume_ensure("v-fail", serde_json::Value::Null, false).unwrap();
+        engine.volume_ensure("v-ok", serde_json::Value::Null, false).unwrap();
+        engine
+            .remove_volume_fixture
+            .set(Box::new(|name| {
+                if name == "v-ok" {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("guest stopped"))
+                }
+            }))
+            .ok()
+            .unwrap();
+        engine.volume_remove("v-fail", false).unwrap();
+        assert!(!engine.is_disk_dirty());
+        engine.volume_remove("v-ok", false).unwrap();
+        assert!(engine.is_disk_dirty());
+        assert!(engine.take_disk_dirty());
+        assert!(!engine.is_disk_dirty());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
