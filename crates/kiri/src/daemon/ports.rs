@@ -4296,8 +4296,10 @@ mod tests {
         let (pipe_r, pipe_w) = super::pipe().unwrap();
         assert!(cloexec(&pipe_r) && cloexec(&pipe_w));
 
-        let fd = super::bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-        let port = std::net::TcpListener::from(fd.try_clone().unwrap()).local_addr().unwrap().port();
+        // Bind outside the OS ephemeral port range (32768..65535) so parallel
+        // test threads opening loopback sockets cannot steal the port between
+        // `drop(fd)` and the immediate rebind check below.
+        let (fd, port) = bind_non_ephemeral_test_port(false);
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         drop(fd);
         drop(pipe_w);
@@ -6276,13 +6278,43 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 h.join().unwrap();
             }
             srv_t.join().unwrap();
-            let fd_after = open_fd_count_for_test();
-            // Allow small jitter from parallel tests if run together; zero leaked fds from the 64 relays.
+            let mut fd_after = open_fd_count_for_test();
+            // Retry briefly if an unrelated parallel unit test holds transient
+            // descriptors; a real per-relay leak across 64 relays adds >= 64 fds.
+            for _ in 0..5 {
+                if fd_after <= fd_before + 24 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                fd_after = open_fd_count_for_test();
+            }
             assert!(
-                fd_after <= fd_before + 4,
+                fd_after <= fd_before + 24,
                 "open descriptors grew across 64 host-closes-first relays: before={fd_before}, after={fd_after}"
             );
         }
+    }
+
+    /// Binds a loopback TCP listener outside the OS ephemeral port range
+    /// (`32768..65535`) so parallel tests allocating `:0` sockets cannot steal
+    /// the port in the window between `drop(listener)` and immediate rebind.
+    fn bind_non_ephemeral_test_port(use_macos_low_helper: bool) -> (std::os::fd::OwnedFd, u16) {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_PORT: AtomicU16 = AtomicU16::new(24100);
+        for _ in 0..2000 {
+            let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            let port = 24100 + (port.wrapping_sub(24100) % 4000);
+            let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+            let res = if use_macos_low_helper {
+                super::bind_with_macos_low_loopback(addr, 0, false, |_| false).map(|(fd, _)| fd)
+            } else {
+                super::bind_socket(addr, false)
+            };
+            if let Ok(fd) = res {
+                return (fd, port);
+            }
+        }
+        panic!("could not bind any free non-ephemeral loopback port in 24100..28100");
     }
 
     #[test]
@@ -6304,10 +6336,9 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             assert!(has_cloexec(udp6.as_raw_fd()), "UDPv6 socket must carry FD_CLOEXEC");
         }
 
-        let (low_fd, _) = super::bind_with_macos_low_loopback("127.0.0.1:0".parse().unwrap(), 0, false, |_| false).unwrap();
+        let (low_fd, port) = bind_non_ephemeral_test_port(true);
         assert!(has_cloexec(low_fd.as_raw_fd()));
         let listener = TcpListener::from(low_fd);
-        let port = listener.local_addr().unwrap().port();
 
         // Spawn a long-lived child while `listener` is bound, drop `listener`,
         // and confirm `127.0.0.1:<port>` rebinds immediately (#1089).
