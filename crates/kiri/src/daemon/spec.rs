@@ -331,7 +331,8 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     }
     let network_mode = if seen.contains("network") { "none" } else { "host" };
 
-    // Seccomp: absent → Kiri's filter; allow-all → unconfined; custom → Kiri's.
+    // Seccomp: absent → Kiri's filter; allow-all → unconfined; custom → Kiri's
+    // (a CRI container's Localhost profile is applied by the CRI at start).
     let s = &l["seccomp"];
     let mut security_opt = Vec::new();
     let allow_all = s.is_object() && s["defaultAction"].as_str() == Some("SCMP_ACT_ALLOW") && !set(&s["syscalls"]);
