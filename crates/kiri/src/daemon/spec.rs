@@ -335,7 +335,7 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     // (a CRI container's Localhost profile is applied by the CRI at start).
     let s = &l["seccomp"];
     let mut security_opt = Vec::new();
-    let allow_all = s.is_object() && s["defaultAction"].as_str() == Some("SCMP_ACT_ALLOW") && !set(&s["syscalls"]);
+    let allow_all = super::seccomp::allow_all(s);
     if s.is_object() {
         only(s, &["defaultAction", "defaultErrnoRet", "architectures", "flags", "listenerPath", "listenerMetadata", "syscalls"], "linux.seccomp")?;
         if set(&s["listenerPath"]) {
@@ -637,6 +637,11 @@ mod tests {
         // A custom profile: Kiri's default filter.
         s["linux"]["seccomp"] = json!({"defaultAction": "SCMP_ACT_ERRNO", "syscalls": [{"names": ["read"], "action": "SCMP_ACT_ALLOW"}]});
         assert!(!lower(&s, owner(), "x").unwrap().spec.security_opt.iter().any(|o| o.contains("unconfined")));
+        // Malformed rules are not allow-all: never unconfined by a misread.
+        for syscalls in [json!({}), json!("x"), json!(0)] {
+            s["linux"]["seccomp"] = json!({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": syscalls});
+            assert!(!lower(&s, owner(), "x").unwrap().spec.security_opt.iter().any(|o| o.contains("unconfined")), "{syscalls}");
+        }
         // SYS_ADMIN alone is a capability, not privileged.
         let mut s = ctr_default();
         for set in ["bounding", "effective", "permitted"] {

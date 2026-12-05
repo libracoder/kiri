@@ -128,20 +128,26 @@ fn user(sc: Option<&pb::LinuxContainerSecurityContext>, image_user: &str) -> Res
 ///   `docker run --security-opt seccomp=unconfined`: io_uring and vsock
 ///   sockets are refused, and so is a call from another architecture
 ///   (32-bit compat, x32). So `/proc/self/status` says `Seccomp: 2`, not 0.
-/// - **Localhost**: on a Linux host, the file the kubelet names, read under
-///   `seccomp_root` and checked (`seccomp::localhost`). It is kept in the
-///   container's spec, as containerd keeps it, compiled by the Docker API's
-///   compiler at create to check it, and given to the engine at start
-///   ([`own_profile`]). A missing file, one outside the root, or one Kiri
-///   cannot compile fails the create. As in containerd, the profile takes
-///   the default filter's place; it stacks with the host boundary only. The
-///   boundary is installed first and the profile after it (just before the
-///   program starts, under no-new-privileges), and an exec gets both. The
-///   kernel runs both on every call and the stricter action wins; when both
-///   return an errno, the profile's is the one seen. So a profile can
-///   narrow the boundary, never widen it, and the container shows
-///   `Seccomp: 2` with two filters. In Kiri's VM (macOS) the kubelet's
-///   files are not the daemon's, so Kiri's default filter stands in there.
+/// - **Localhost**: on a Linux host, the file the kubelet names, read from
+///   a root `cri.toml` trusts and checked (`seccomp::localhost`). It is kept
+///   in the container's spec, as containerd keeps it, compiled by the Docker
+///   API's compiler at create to check it ([`lower_for_create`]), and given
+///   to the engine at start ([`own_profile`], [`apply_start_spec`]). A missing
+///   file, one outside the roots, or one Kiri cannot compile fails the
+///   create. As in containerd and CRI-O, the profile replaces RuntimeDefault:
+///   Kiri's default filter is not under it. It stacks with the host boundary
+///   only, so a profile that allows every call is Unconfined (only the
+///   boundary stays). The boundary is installed first and the profile after
+///   it (just before the program starts, under no-new-privileges), and an
+///   exec gets both. The kernel runs both on every call and the stricter
+///   action wins; when both return an errno, the profile's is the one seen.
+///   So a profile can narrow the boundary, never widen it, and the container
+///   shows `Seccomp: 2` with two filters. `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
+///   goes with the profile only when its `flags` list it, as in runc. In
+///   Kiri's VM (macOS) the kubelet's files are not the daemon's, so a
+///   Localhost profile is refused there, as an AppArmor one is: applied or
+///   refused, never weakened.
+/// - A `localhost_ref` with any other type is refused, as in containerd.
 /// - **privileged**: no profile is read or applied, as in containerd; the
 ///   host boundary stays.
 fn seccomp(p: Option<&pb::SecurityProfile>, path: &str, privileged: bool, localhost: impl Fn(&str) -> Result<Value, String>) -> Result<Value, Status> {
@@ -151,6 +157,9 @@ fn seccomp(p: Option<&pb::SecurityProfile>, path: &str, privileged: bool, localh
     let unconfined = json!({"defaultAction": "SCMP_ACT_ALLOW"});
     let localhost = |r: &str| localhost(r).map_err(|e| invalid(format!("seccomp: {e}")));
     match p {
+        Some(p) if !p.localhost_ref.is_empty() && p.profile_type != pb::security_profile::ProfileType::Localhost as i32 => {
+            Err(invalid(format!("seccomp: localhost_ref {:?} is set, but the profile type is not Localhost (it is only for Localhost profiles)", p.localhost_ref)))
+        }
         Some(p) => match pb::security_profile::ProfileType::try_from(p.profile_type) {
             Ok(pb::security_profile::ProfileType::RuntimeDefault) => Ok(Value::Null),
             Ok(pb::security_profile::ProfileType::Unconfined) => Ok(unconfined),
@@ -170,22 +179,55 @@ fn seccomp(p: Option<&pb::SecurityProfile>, path: &str, privileged: bool, localh
 /// `linux.seccomp` that is neither absent nor allow-all. `spec::lower` maps
 /// such a profile to Kiri's default filter for other clients' specs; a CRI
 /// container's is one the kubelet asked for, so the CRI applies it.
+/// An allow-all one is the engine's `seccomp=unconfined`, from the lowering
+/// (`seccomp::allow_all` judges both).
 fn own_profile(oci: &Value) -> Option<String> {
     let s = &oci["linux"]["seccomp"];
-    let allow_all = s["defaultAction"] == "SCMP_ACT_ALLOW" && s["syscalls"].as_array().is_none_or(Vec::is_empty);
-    (s.is_object() && !allow_all).then(|| s.to_string())
+    (s.is_object() && !crate::daemon::seccomp::allow_all(s)).then(|| s.to_string())
 }
 
-/// A Localhost profile's `linux.seccomp`: the node's file on a Linux host,
-/// Kiri's default filter in its VM (see [`seccomp`]).
+/// At create: lower the OCI spec and compile any `linux.seccomp` profile for
+/// the container's capabilities, so a refused config or a profile Kiri cannot
+/// apply (or a malformed one, allow-all or not) fails the create.
+#[allow(clippy::result_large_err)]
+fn lower_for_create(oci: &Value, id: &str, image: &str) -> Result<crate::daemon::spec::Lowered, Status> {
+    let lowered = crate::daemon::spec::lower(oci, engine::Owner { namespace: NS.into(), id: id.to_owned() }, image).map_err(|e| invalid(format!("container config refused: {e}")))?;
+    let s = &oci["linux"]["seccomp"];
+    if s.is_object() {
+        crate::daemon::seccomp::compile(&s.to_string(), crate::daemon::api::profile_caps(lowered.spec.caps, lowered.spec.privileged)).map_err(|e| invalid(format!("seccomp: {e}")))?;
+    }
+    Ok(lowered)
+}
+
+/// At start: adjust the lowered engine spec with the pod's namespaces,
+/// container user/stop-signal, and any CRI Localhost seccomp profile (which is
+/// installed as runc installs one: see `seccomp_flags_as_listed`).
+fn apply_start_spec(spec: &mut engine::Spec, oci: &Value, user: &str, pod_id: &str, ipc_join: bool, pid_join: Option<String>, stop_signal: Option<u32>) {
+    if !user.is_empty() {
+        spec.user = user.to_owned();
+    }
+    spec.network_mode = format!("container:{}", engine_key(pod_id));
+    spec.hostname = String::new();
+    if let Some(p) = own_profile(oci) {
+        spec.security_opt.push(format!("seccomp={p}"));
+        spec.seccomp_flags_as_listed = true;
+    }
+    spec.pod = Some(PodJoin { ipc: ipc_join.then(|| pod_id.to_owned()), uts: Some(pod_id.to_owned()), pid: pid_join });
+    if stop_signal.is_some() {
+        spec.stop_signal = stop_signal;
+    }
+}
+
+/// A Localhost profile's `linux.seccomp`: the node's file on a Linux host;
+/// refused in Kiri's VM (see [`seccomp`]).
 fn node_profile(reference: &str) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
-    return crate::daemon::seccomp::localhost::load(crate::daemon::seccomp::localhost::root()?, reference, 0);
-    #[cfg(not(target_os = "linux"))]
     {
-        let _ = reference;
-        Ok(Value::Null)
+        use crate::daemon::seccomp::localhost;
+        localhost::load(&localhost::config()?, reference)
     }
+    #[cfg(not(target_os = "linux"))]
+    Err(format!("profile {reference:?}: Localhost profiles are applied on a Linux host only; in Kiri's VM the kubelet's files are not the engine's, so it cannot be applied"))
 }
 
 fn apparmor(p: Option<&pb::SecurityProfile>, legacy: &str) -> Result<(), Status> {
@@ -279,7 +321,9 @@ pub(super) fn record(r: &pb::LinuxContainerResources) -> Resources {
 }
 
 /// Makes a container's OCI spec from its CRI config.
-pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image::Image) -> Result<Made, Status> {
+/// `localhost` reads a Localhost seccomp profile ([`node_profile`] but in
+/// tests).
+pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image::Image, localhost: &dyn Fn(&str) -> Result<Value, String>) -> Result<Made, Status> {
     let md = c.metadata.as_ref().ok_or_else(|| invalid("container config must include metadata"))?;
     if md.name.is_empty() {
         return Err(invalid("container metadata must include a name"));
@@ -349,7 +393,7 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     let (res, res_rec) = resources(linux.resources.as_ref())?;
     #[allow(deprecated)]
     let legacy_seccomp = sc.map_or("", |s| s.seccomp_profile_path.as_str());
-    let seccomp = seccomp(sc.and_then(|s| s.seccomp.as_ref()), legacy_seccomp, privileged, node_profile)?;
+    let seccomp = seccomp(sc.and_then(|s| s.seccomp.as_ref()), legacy_seccomp, privileged, localhost)?;
     let masked: Vec<String> = match sc.map(|s| s.masked_paths.clone()) {
         _ if privileged => Vec::new(),
         Some(m) if !m.is_empty() => m,
@@ -560,7 +604,7 @@ pub fn create(ctx: &Ctx, r: pb::CreateContainerRequest, peer: Option<Peer>) -> R
     };
     let found = super::image::find(ctx, &spec).ok_or_else(|| Status::not_found(format!("image {spec:?} not found")))?;
     let id = engine::random_hex(32);
-    let mut made = make(&id, &pod, &config, &found.image)?;
+    let mut made = make(&id, &pod, &config, &found.image, &node_profile)?;
     for m in made.rec.mounts.iter_mut().filter(|m| !m.image.is_empty()) {
         let f = super::image::find(ctx, &m.image).ok_or_else(|| Status::not_found(format!("image volume {}: image {:?} not found", m.container_path, m.image)))?;
         let layers = crate::daemon::containerd::snapshots::image_layers(ctx, &f.image).map_err(status)?;
@@ -575,10 +619,7 @@ pub fn create(ctx: &Ctx, r: pb::CreateContainerRequest, peer: Option<Peer>) -> R
     made.rec.args = made.oci["process"]["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     // Lowered now, so a refused config fails here and not at start; so is
     // a seccomp profile Kiri cannot compile for the container's capabilities.
-    let lowered = crate::daemon::spec::lower(&made.oci, engine::Owner { namespace: NS.into(), id: id.clone() }, &found.image.name).map_err(|e| invalid(format!("container config refused: {e}")))?;
-    if let Some(p) = own_profile(&made.oci) {
-        crate::daemon::seccomp::compile(&p, crate::daemon::api::profile_caps(lowered.spec.caps, lowered.spec.privileged)).map_err(|e| invalid(format!("seccomp: {e}")))?;
-    }
+    let _lowered = lower_for_create(&made.oci, &id, &found.image.name)?;
     host_dirs(&made.rec.mounts, peer.as_ref());
 
     // The snapshot: the image's chain, and a writable one on it. Under a
@@ -766,8 +807,10 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let pid_host = c.pid_ns == "node" || (c.pid_ns == "pod" && pod.ns[1] == pb::NamespaceMode::Node as i32);
     let ipc_host = c.ipc_host || (c.ipc_pod && pod.ns[2] == pb::NamespaceMode::Node as i32);
     let pid_join = if pid_host { None } else { pid_target(ctx, c)? };
-    let oci = ctx.meta.read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()));
-    let profile = own_profile(&oci.ok_or_else(|| Status::not_found(format!("container {}: no spec", c.id)))?);
+    let oci = ctx
+        .meta
+        .read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()))
+        .ok_or_else(|| Status::not_found(format!("container {}: no spec", c.id)))?;
     let (image_mounts, volume_layers) = image_volumes(ctx, &c.mounts)?;
     let config_volumes = config_volumes(ctx, c);
     let engine = ctx.engine.clone();
@@ -787,11 +830,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
         }),
         stdin: c.stdin,
         adjust: Box::new(move |spec: &mut engine::Spec| {
-            if !user.is_empty() {
-                spec.user = user;
-            }
-            spec.network_mode = format!("container:{}", engine_key(&pod_id));
-            spec.hostname = String::new();
+            apply_start_spec(spec, &oci, &user, &pod_id, ipc_join, pid_join, stop_signal);
             if pid_host {
                 spec.pid_mode = "host".into();
             }
@@ -800,13 +839,6 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
                     spec.host_opts = json!({});
                 }
                 spec.host_opts["IpcMode"] = json!("host");
-            }
-            if let Some(p) = profile {
-                spec.security_opt.push(format!("seccomp={p}"));
-            }
-            spec.pod = Some(PodJoin { ipc: ipc_join.then(|| pod_id.clone()), uts: Some(pod_id.clone()), pid: pid_join });
-            if stop_signal.is_some() {
-                spec.stop_signal = stop_signal;
             }
             spec.mounts.extend(image_mounts);
             spec.volume_layers = volume_layers;
@@ -1359,42 +1391,120 @@ mod tests {
         Some(pb::SecurityProfile { profile_type: pb::security_profile::ProfileType::Localhost as i32, localhost_ref: reference.into() })
     }
 
+    /// A loader with one file, `/k/p.json`, holding `file`.
+    fn one_file(file: Value) -> impl Fn(&str) -> Result<Value, String> {
+        move |r: &str| if r == "/k/p.json" { Ok(file.clone()) } else { Err(format!("seccomp profile {r:?}: no such file")) }
+    }
+
     /// A Localhost profile the node does not have fails the create (M7),
-    /// in both the field and the legacy path: never Kiri's default filter
-    /// in its place.
-    #[cfg(target_os = "linux")]
+    /// in both the field and the legacy path, and says why: never Kiri's
+    /// default filter in its place.
     #[test]
     fn a_missing_localhost_profile_fails_the_create() {
         let pod = PodRec { id: "p".into(), ..Default::default() };
-        let missing = "/var/lib/kubelet/seccomp/kiri-test-no-such-profile.json";
-        assert!(make("c1", &pod, &with_seccomp(localhost(missing), ""), &image()).is_err());
-        assert!(make("c1", &pod, &with_seccomp(None, &format!("localhost/{missing}")), &image()).is_err());
+        let load = one_file(json!({"defaultAction": "SCMP_ACT_ERRNO"}));
+        for c in [with_seccomp(localhost("/k/q.json"), ""), with_seccomp(None, "localhost//k/q.json")] {
+            let e = make("c1", &pod, &c, &image(), &load).err().expect("refused");
+            assert_eq!(e.code(), tonic::Code::InvalidArgument);
+            assert_eq!(e.message(), "seccomp: seccomp profile \"/k/q.json\": no such file");
+        }
     }
 
-    /// A Localhost profile, as the node's file gives it, reaches the engine
-    /// and is compiled there; a privileged container reads none, as in
-    /// containerd; Unconfined stays the engine's `seccomp=unconfined`.
+    /// The node's own loader, on a Linux host: a file that is not there is
+    /// named as missing.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_localhost_profile_reaches_the_engine() {
-        let file = json!({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["sethostname"], "action": "SCMP_ACT_ERRNO"}]});
-        let load = |r: &str| if r == "/k/p.json" { Ok(file.clone()) } else { Err(format!("seccomp profile {r:?}: no such file")) };
-        assert_eq!(seccomp(localhost("/k/p.json").as_ref(), "", false, load).unwrap(), file);
-        assert_eq!(seccomp(None, "localhost//k/p.json", false, load).unwrap(), file);
-        assert!(seccomp(localhost("/k/q.json").as_ref(), "", false, load).unwrap_err().message().contains("no such file"));
-        assert_eq!(seccomp(localhost("/k/q.json").as_ref(), "", true, load).unwrap(), Value::Null);
-
+    fn the_nodes_missing_profile_is_named() {
         let pod = PodRec { id: "p".into(), ..Default::default() };
-        let mut made = make("c1", &pod, &with_seccomp(None, ""), &image()).unwrap();
-        assert_eq!(own_profile(&made.oci), None, "RuntimeDefault: Kiri's filter");
-        made.oci["linux"]["seccomp"] = file.clone();
-        let p = own_profile(&made.oci).expect("the profile goes to the engine");
-        assert_eq!(serde_json::from_str::<Value>(&p).unwrap(), file);
-        // What the engine is given at start: Docker's seccomp=<profile>.
-        let spec = engine::Spec { security_opt: vec![format!("seccomp={p}")], ..Default::default() };
-        assert!(!spec.seccomp_program().unwrap().is_empty());
-        let unconfined = seccomp(Some(&pb::SecurityProfile { profile_type: pb::security_profile::ProfileType::Unconfined as i32, ..Default::default() }), "", false, load).unwrap();
-        made.oci["linux"]["seccomp"] = unconfined;
-        assert_eq!(own_profile(&made.oci), None, "Unconfined: the engine's seccomp=unconfined, from the lowering");
+        let missing = "/var/lib/kubelet/seccomp/kiri-test-no-such-profile.json";
+        for c in [with_seccomp(localhost(missing), ""), with_seccomp(None, &format!("localhost/{missing}"))] {
+            let e = make("c1", &pod, &c, &image(), &node_profile).err().expect("refused").message().to_owned();
+            assert!(e.starts_with(&format!("seccomp: seccomp profile {missing:?}: ")) && e.contains("no such file"), "{e}");
+        }
+    }
+
+    /// In Kiri's VM the kubelet's files are not the engine's: a Localhost
+    /// profile is refused there, never replaced by Kiri's default filter.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_localhost_profile_is_refused_in_the_vm() {
+        let pod = PodRec { id: "p".into(), ..Default::default() };
+        for c in [with_seccomp(localhost("/var/lib/kubelet/seccomp/p.json"), ""), with_seccomp(None, "localhost//var/lib/kubelet/seccomp/p.json")] {
+            let e = make("c1", &pod, &c, &image(), &node_profile).err().expect("refused");
+            assert_eq!(e.code(), tonic::Code::InvalidArgument);
+            assert!(e.message().contains("Localhost profiles are applied on a Linux host only"), "{}", e.message());
+        }
+    }
+
+    /// A `localhost_ref` is for a Localhost profile only, as in containerd.
+    #[test]
+    fn a_localhost_ref_with_another_type_is_refused() {
+        let load = one_file(json!({"defaultAction": "SCMP_ACT_ALLOW"}));
+        for t in [pb::security_profile::ProfileType::RuntimeDefault, pb::security_profile::ProfileType::Unconfined] {
+            let p = pb::SecurityProfile { profile_type: t as i32, localhost_ref: "/k/p.json".into() };
+            assert!(seccomp(Some(&p), "", false, &load).unwrap_err().message().contains("not Localhost"), "{t:?}");
+        }
+    }
+
+    /// What create keeps and checks, and what start then gives the engine,
+    /// for a container whose Localhost profile is `file`: the lowered spec
+    /// adjusted by the same start path `start_inner` uses.
+    fn create_then_start(file: Value) -> Result<engine::Spec, Status> {
+        let pod = PodRec { id: "p".into(), ..Default::default() };
+        let made = make("c1", &pod, &with_seccomp(localhost("/k/p.json"), ""), &image(), &one_file(file))?;
+        let lowered = lower_for_create(&made.oci, "c1", "x")?;
+        // Start reads the kept spec back, as `start_inner` does.
+        let kept: Value = serde_json::from_str(&made.oci.to_string()).unwrap();
+        let mut spec = lowered.spec;
+        apply_start_spec(&mut spec, &kept, &made.rec.user, &pod.id, made.rec.ipc_pod, None, None);
+        Ok(spec)
+    }
+
+    /// A Localhost profile goes from create to the engine at start, compiled
+    /// at create: one Kiri cannot compile fails the create, and the start
+    /// gives the engine the profile's own program, not Kiri's default.
+    #[test]
+    fn a_localhost_profile_goes_from_create_to_start() {
+        use kiri_proto::run_flags::{NO_SECCOMP, PROFILE_NO_SPEC_ALLOW, READONLY_ROOTFS};
+        let file = json!({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["sethostname"], "action": "SCMP_ACT_ERRNO"}]});
+        let spec = create_then_start(file.clone()).unwrap();
+        let program = spec.seccomp_program().unwrap();
+        assert!(!program.is_empty(), "the profile, not Kiri's default filter");
+        assert_eq!(program, crate::daemon::seccomp::compile(&file.to_string(), crate::daemon::api::profile_caps(spec.caps, spec.privileged)).unwrap());
+        // Without SPEC_ALLOW in its flags it is installed without it, on
+        // the run and each exec (exec passes `security_flags() & !READONLY_ROOTFS`).
+        assert_eq!(spec.security_flags() & (PROFILE_NO_SPEC_ALLOW | NO_SECCOMP), PROFILE_NO_SPEC_ALLOW);
+        assert_eq!((spec.security_flags() & !READONLY_ROOTFS) & (PROFILE_NO_SPEC_ALLOW | NO_SECCOMP), PROFILE_NO_SPEC_ALLOW, "exec flags");
+        let mut listed = file.clone();
+        listed["flags"] = json!(["SECCOMP_FILTER_FLAG_SPEC_ALLOW"]);
+        let listed_spec = create_then_start(listed).unwrap();
+        assert_eq!(listed_spec.security_flags() & PROFILE_NO_SPEC_ALLOW, 0);
+        assert_eq!((listed_spec.security_flags() & !READONLY_ROOTFS) & PROFILE_NO_SPEC_ALLOW, 0, "exec flags");
+
+        // One Kiri cannot compile fails the create.
+        let e = create_then_start(json!({"defaultAction": "SCMP_ACT_NOPE"})).unwrap_err();
+        assert!(e.message().starts_with("seccomp: ") && e.message().contains("SCMP_ACT_NOPE"), "{}", e.message());
+        // Malformed rules fail it too: neither unconfined nor the default.
+        for syscalls in [json!({}), json!("x")] {
+            let e = create_then_start(json!({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": syscalls})).unwrap_err();
+            assert!(e.message().starts_with("seccomp: invalid seccomp profile"), "{syscalls}: {}", e.message());
+        }
+        // One that allows every call is Unconfined: the engine's
+        // seccomp=unconfined, only the host boundary.
+        let spec = create_then_start(json!({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": []})).unwrap();
+        assert!(spec.seccomp_program().unwrap().is_empty());
+        assert_ne!(spec.security_flags() & NO_SECCOMP, 0);
+        // RuntimeDefault: Kiri's filter, nothing of the CRI's own.
+        let pod = PodRec { id: "p".into(), ..Default::default() };
+        let made = make("c1", &pod, &with_seccomp(None, ""), &image(), &one_file(Value::Null)).unwrap();
+        let mut rt = lower_for_create(&made.oci, "c1", "x").unwrap().spec;
+        apply_start_spec(&mut rt, &made.oci, &made.rec.user, &pod.id, made.rec.ipc_pod, None, None);
+        assert!(rt.seccomp_program().unwrap().is_empty());
+        assert_eq!(rt.security_flags() & (PROFILE_NO_SPEC_ALLOW | NO_SECCOMP), 0);
+        // Privileged reads no profile, as in containerd.
+        let load = one_file(file);
+        assert_eq!(seccomp(localhost("/k/q.json").as_ref(), "", true, &load).unwrap(), Value::Null);
+        assert_eq!(seccomp(None, "localhost//k/p.json", false, &load).unwrap()["syscalls"][0]["names"][0], "sethostname");
     }
 
     /// A symlinked host path reaches the guest as the link, as a Docker
@@ -1416,7 +1526,7 @@ mod tests {
             ..Default::default()
         };
         let pod = PodRec { id: "p".into(), ..Default::default() };
-        let made = make("c1", &pod, &c, &image).unwrap();
+        let made = make("c1", &pod, &c, &image, &node_profile).unwrap();
         assert_eq!(made.rec.mounts[0].host_path, link);
         let l = crate::daemon::spec::lower(&made.oci, engine::Owner { namespace: NS.into(), id: "c1".into() }, "x").unwrap();
         let binds = crate::daemon::spec::mounts_body(&l.mounts)["HostConfig"]["Mounts"].clone();

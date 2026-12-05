@@ -8,6 +8,23 @@
 //! (image.rs): pull, list, status, remove and ImageFsInfo, over the same
 //! blobs Docker's images use. Each list call has a Stream* twin (KEP-5825)
 //! that sends the same list in messages of at most 100 items and under 4 MiB.
+//!
+//! Seccomp, per container (`containers.rs`, `seccomp()`):
+//! - RuntimeDefault, or no profile: Kiri's built-in filter, a deny list
+//!   modelled on Docker's default profile.
+//! - Unconfined: no filter but the host boundary, which every container
+//!   keeps (no vsock sockets, no io_uring, no calls from another
+//!   architecture).
+//! - Localhost: the node's file, read from a root `/etc/kiri/cri.toml`
+//!   trusts (`seccomp_root`, by default `/var/lib/kubelet/seccomp`, and any
+//!   `[[seccomp_trusted_root]]`, such as the Security Profiles Operator's;
+//!   see `seccomp::localhost`). As in containerd and CRI-O, the profile
+//!   replaces RuntimeDefault: it does not stack with Kiri's built-in filter,
+//!   only with the host boundary. So a profile can narrow the boundary but
+//!   never widen it, and one that allows every call is the same as
+//!   Unconfined. A profile that is missing, outside the roots or that Kiri
+//!   cannot compile fails the create; on macOS, where the kubelet's files
+//!   are not the engine's, a Localhost profile is refused.
 
 mod apparmor;
 mod containers;
