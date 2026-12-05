@@ -15,6 +15,7 @@ mod buildfetch;
 mod buildports;
 mod buildssh;
 mod caller;
+mod cni;
 mod containerd;
 mod cri;
 mod daemon_json;
