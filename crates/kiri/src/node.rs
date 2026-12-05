@@ -35,7 +35,7 @@ const USAGE: &str = "usage: kiri node enable [--yes] | disable [--yes]   Kiri as
 
 /// Each key `cri.toml` may hold, and whether it takes `true`/`false` or a
 /// string.
-const KEYS: [(&str, Kind); 2] = [("node", Kind::Bool), ("seccomp_root", Kind::Str)];
+const KEYS: [(&str, Kind); 4] = [("node", Kind::Bool), ("seccomp_root", Kind::Str), ("cni_conf_dir", Kind::Str), ("cni_bin_dirs", Kind::Str)];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -94,7 +94,8 @@ impl CriToml {
     }
 
     /// A string key, if set: `seccomp_root`, for localhost seccomp profiles,
-    /// which read it here once they come.
+    /// which read it here once they come; `cni_conf_dir` and `cni_bin_dirs`
+    /// (colon-separated), read by the daemon's CNI.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn string(&self, key: &str) -> Option<&str> {
         self.values.iter().find_map(|(k, v)| match v {

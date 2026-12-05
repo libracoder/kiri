@@ -230,6 +230,8 @@ fn settings_env_then_toml_then_defaults() {
 }
 
 #[test]
-fn off_a_node_there_is_no_cni() {
-    assert_eq!(node_settings(), None);
+fn cri_toml_names_the_dirs() {
+    let toml = crate::node::CriToml::parse("node = true\ncni_conf_dir = \"/var/lib/rancher/k3s/agent/etc/cni/net.d\"\ncni_bin_dirs = '/var/lib/rancher/k3s/data/current/bin'\n").unwrap();
+    let s = Settings::new(|_| None, toml.string("cni_conf_dir"), toml.string("cni_bin_dirs"));
+    assert_eq!((s.conf_dir, s.bin_dirs), (PathBuf::from("/var/lib/rancher/k3s/agent/etc/cni/net.d"), vec![PathBuf::from("/var/lib/rancher/k3s/data/current/bin")]));
 }

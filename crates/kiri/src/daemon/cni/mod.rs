@@ -26,8 +26,7 @@ pub struct Settings {
 impl Settings {
     /// `KIRI_CNI_CONF_DIR` and `KIRI_CNI_BIN_DIRS` (colon-separated), then
     /// `cri.toml`'s values, then `/etc/cni/net.d` and `/opt/cni/bin`.
-    /// [`node_settings`] calls it once node mode lands.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
     pub fn new(env: impl Fn(&str) -> Option<String>, toml_conf: Option<&str>, toml_bins: Option<&str>) -> Settings {
         let set = |v: Option<String>| v.filter(|v| !v.is_empty());
         let conf = set(env("KIRI_CNI_CONF_DIR")).or(toml_conf.map(str::to_owned)).unwrap_or_else(|| "/etc/cni/net.d".into());
@@ -36,11 +35,15 @@ impl Settings {
     }
 }
 
-/// The node's CNI settings, or `None` off a node. The one place this module
-/// meets node mode (piece 3n): on a node, `crate::node::node_mode()` is
-/// true, and `cri.toml`'s `cni_conf_dir` and `cni_bin_dirs` are passed to
-/// [`Settings::new`]. Until that lands, no daemon is a node.
+/// The node's CNI settings, or `None` off a node: the one place this
+/// module asks about node mode. `cri.toml` may set `cni_conf_dir` and
+/// `cni_bin_dirs`.
 pub fn node_settings() -> Option<Settings> {
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode() {
+        let toml = crate::node::cri_toml().ok()?;
+        return Some(Settings::new(|k| std::env::var(k).ok(), toml.string("cni_conf_dir"), toml.string("cni_bin_dirs")));
+    }
     None
 }
 
