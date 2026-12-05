@@ -141,7 +141,9 @@ impl Vm {
             }
         })?;
         let mut cmd = Command::new(&cfg.initrd);
-        cmd.args(cfg.cmdline.split_whitespace()).env("KIRI_AGENT_DIR", &dir).env_remove("KIRI_SOCKET");
+        cmd.args(cfg.cmdline.split_whitespace().filter(|w| !w.starts_with("kiri.mirror_port=")))
+            .env("KIRI_AGENT_DIR", &dir)
+            .env_remove("KIRI_SOCKET");
         if let Some(data) = &cfg.disk {
             cmd.env("KIRI_AGENT_DATA", data);
         } else {

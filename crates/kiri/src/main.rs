@@ -97,6 +97,9 @@ mod k8s;
 mod kubeconfig;
 #[cfg(unix)]
 mod machine;
+// `kiri node enable | disable`: a Linux host as a Kubernetes node.
+#[cfg(any(unix, windows))]
+mod node;
 #[cfg(unix)]
 mod registry_cli;
 #[cfg(unix)]
@@ -185,6 +188,8 @@ const USAGE_LINES: &[&str] = &[
     "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       kiri machine create NAME [--distro D] | list | shell NAME | stop | delete NAME",
+    #[cfg(target_os = "linux")]
+    "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd hosts)",
     #[cfg(target_os = "macos")]
     "       kiri vm [status | set --shared-nat on|off]   VM networking (off avoids macOS InternetSharing)",
     #[cfg(target_os = "macos")]
@@ -296,6 +301,8 @@ enum Command<'a> {
     K8s(&'a [String]),
     #[cfg(unix)]
     Machine(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Node(&'a [String]),
     #[cfg(unix)]
     Usb(&'a [String]),
     #[cfg(any(target_os = "macos", windows))]
@@ -382,6 +389,8 @@ impl<'a> Command<'a> {
             Some("k8s") => Some(Command::K8s(&args[1..])),
             #[cfg(unix)]
             Some("machine") => Some(Command::Machine(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("node") => Some(Command::Node(&args[1..])),
             #[cfg(unix)]
             Some("usb") => Some(Command::Usb(&args[1..])),
             #[cfg(any(target_os = "macos", windows))]
@@ -612,6 +621,8 @@ fn main() -> ExitCode {
         Some(Command::K8s(rest)) => k8s::run(rest),
         #[cfg(unix)]
         Some(Command::Machine(rest)) => machine::run(rest),
+        #[cfg(any(unix, windows))]
+        Some(Command::Node(rest)) => node::run(rest),
         #[cfg(unix)]
         Some(Command::Usb(rest)) => usb::run(rest),
         #[cfg(any(target_os = "macos", windows))]

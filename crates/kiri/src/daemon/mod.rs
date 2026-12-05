@@ -212,6 +212,13 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // SAFETY: geteuid cannot fail.
     #[cfg(target_os = "linux")]
     ensure_linux_root(unsafe { libc::geteuid() })?;
+    // A cri.toml it cannot read, or a node's unit with controllers in its
+    // own cgroup: exit 78, which node.conf keeps systemd from retrying.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = crate::node::check_at_start() {
+        diag::error!("engine did not start", error = &e);
+        std::process::exit(crate::node::EX_CONFIG);
+    }
     let t0 = Instant::now();
     raise_open_files();
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.

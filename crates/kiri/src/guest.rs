@@ -240,7 +240,17 @@ impl Guest {
             memory_mib: 0,
             kernel: PathBuf::new(),
             initrd: agent_binary(),
-            cmdline: crate::daemon::mirror::port().map(|p| format!("kiri.mirror_port={p}")).unwrap_or_default(),
+            // On a node, kiri-init's only view of node mode (design D, N5).
+            cmdline: {
+                let mut parts = Vec::new();
+                if let Some(p) = crate::daemon::mirror::port() {
+                    parts.push(format!("kiri.mirror_port={p}"));
+                }
+                if crate::node::node_mode() {
+                    parts.push("--node".into());
+                }
+                parts.join(" ")
+            },
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { linux_agent_data()? } else { None },
