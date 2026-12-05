@@ -451,11 +451,19 @@ impl Ui {
             // whatever was behind it: once more, shortly.
             SetTimer(Some(self.hwnd), TIMER_FOREGROUND, 400, None);
         }
+        // On screen for the person: `lastSeen` (away.rs). Not during setup,
+        // which can span a Windows restart: a ui.json made in its first run
+        // would tell the next run's language step Kiri had opened before.
+        let seen = !was_visible && !in_setup();
         if std::mem::replace(&mut self.started, true) {
-            if !was_visible && !in_setup() {
+            if seen {
                 crate::engine::window_shown();
+                crate::update::window_shown(true);
             }
             return None;
+        }
+        if seen {
+            crate::update::window_shown(false);
         }
         self.released = false;
         self.error_page = false;

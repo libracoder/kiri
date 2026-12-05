@@ -1314,6 +1314,39 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 .rdlg .rstep i { width: 6px; height: 6px; border-radius: 50%; background: var(--sun); flex: none; animation: pulse .75s infinite alternate; }
 .rdlg .rbar { width: 100%; height: 4px; border-radius: 99px; background: var(--raised); overflow: hidden; margin-top: 6px; }
 .rdlg .rbar span { display: block; height: 100%; background: var(--sun); border-radius: 99px; transition: width .35s ease; }
+/* Update first, after a week away (renderGate): the whole window, over everything but the
+   Restarting overlay (25) and the first start's layers (30, 40). Its top edge drags the window.
+   No fade in: it is often drawn while the window is hidden or unfocused, where body.away pauses
+   animations, and a paused fade would leave it see-through over the window. */
+.updgate { position: fixed; inset: 0; z-index: 20; display: grid; place-content: center; place-content: safe center; justify-items: center; text-align: center; padding: 24px 28px; overflow: auto;
+           background: radial-gradient(420px 230px at 50% 34%, color-mix(in srgb, #E0B420 8%, transparent), transparent 70%), var(--bg); }
+.updgate .ugdrag { position: absolute; top: 0; inset-inline: 0; height: var(--strip-h); }
+.updgate .masc { width: 68px; height: 55px; margin-bottom: 14px; color: color-mix(in srgb, var(--text) 85%, transparent); }
+.updgate.down .masc { animation: bob 1.5s ease-in-out infinite; }
+.updgate.down .masc .ln rect { animation: ug-dash 1s linear infinite; }
+.updgate.down .masc .ln rect:nth-child(2) { animation-delay: -.33s; }
+.updgate.down .masc .ln rect:nth-child(3) { animation-delay: -.66s; }
+.updgate:focus { outline: none; }
+.updgate h3 { font-size: var(--fs-title); font-weight: 600; letter-spacing: -.012em; }
+.updgate .sub { color: var(--muted); max-width: 320px; margin-top: 6px; text-wrap: pretty; }
+.updgate .pills { margin-top: 13px; display: inline-flex; align-items: center; gap: 7px; font: var(--fs-mono) var(--mono-font); color: var(--faint); }
+.updgate .ver { padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); background: var(--raised); color: var(--muted); }
+.updgate .ver.new { color: var(--text); border-color: color-mix(in srgb, var(--blue) 55%, var(--line)); background: color-mix(in srgb, var(--blue) 16%, transparent); }
+/* From the version you have to the new one: the arrow points the way the window reads. */
+.updgate .arr { display: inline-block; transform: scaleX(var(--dir)); }
+.updgate .bar { width: min(264px, 100%); height: 5px; border-radius: 99px; background: var(--raised); overflow: hidden; margin-top: 16px; }
+.updgate .bar i { display: block; height: 100%; width: 0; border-radius: 99px; background: var(--blue); transition: width .14s linear; }
+.updgate.ready .bar i { width: 100%; background: var(--moss); }
+.updgate .meta { margin-top: 9px; min-height: 16px; font-size: var(--fs-small); color: var(--faint); }
+/* Downloaded: the bar is full and green, and the line under it says so with a tick at its end. */
+.updgate .meta .done { display: inline-flex; align-items: center; gap: 6px; color: var(--moss); }
+.updgate .meta .done svg { flex: none; width: 13px; height: 13px; }
+.updgate .meta .done circle { fill: var(--moss); }
+.updgate .meta .done path { fill: none; stroke: var(--bg); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.updgate .acts { margin-top: 14px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.updgate .foot { margin-top: 9px; font-size: var(--fs-small); color: var(--faint); }
+@keyframes ug-dash { 0% { transform: translateX(7px); opacity: 0; } 35% { opacity: 1; } 100% { transform: translateX(-6px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .updgate .masc, .updgate .masc .ln rect { animation: none !important; } .updgate .bar i { transition: none; } }
 /* The language step's dialog takes its height from this box, not the window's:
    Text size zooms the page, and 100vh would be the unzoomed window. */
 .scrim.langstep { z-index: 40; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
@@ -2735,6 +2768,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 <div class="toasts" id="toasts" aria-live="polite"></div>
 <div id="updcard" aria-live="polite"></div>
 <div id="ctxcard" class="updcard" aria-live="polite" hidden></div>
+<div class="updgate" id="updgate" role="dialog" aria-modal="true" aria-labelledby="updgate-t" hidden></div>
 <div class="rscrim" id="rscrim" role="alertdialog" aria-modal="true" aria-live="assertive" aria-busy="true" hidden></div>
 
 <script>/*ICONS*/</script>
@@ -2951,7 +2985,7 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 
 const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched: new Map(), runWatch: new Map(), need: null, probed: new Map(), probing: new Set(), why: new Map(), startErr: {}, fixed: null, openTab: null, listening: new Map(), starting: new Map(), scans: new Map(), scanf: { sev: "", fix: false, own: false }, view: "containers", vm: "stopped", containers: [], images: [], volumes: [], volSizes: {}, volSizesLoading: false, volSizesAt: 0, volSizesKey: "", volSizesInFlight: 0, networks: [], sort: { images: { key: "pulled", desc: true } }, filter: "", suffix: "kiri.localhost", collapsed: new Set(), res: null, resDraft: {}, storage: null, stErr: "", stReclaiming: false, stReclaimed: null, stPruning: false, stPruned: null, bset: null, bsetDraft: null, vmnet: null, shellPath: null, shellPathBusy: false, proxy: null, pxDraft: {}, rports: null, rpDraft: {}, rpAt: 0, regcfg: null, regBase: null, regDraft: { insecure: [], mirrors: [] }, regAdd: { insecure: "", mirrors: "" }, dockersock: null, sockTaking: false, ctxSwitching: false,
   imp: { sources: null, source: null, inv: null, picked: { images: new Set(), volumes: new Set(), containers: new Set() }, steps: {}, running: false, summary: "" },
-  upd: null, engineStale: null, staleHidden: false, restarting: null,
+  upd: null, updGateLeft: false, engineStale: null, staleHidden: false, restarting: null,
   forgeCheck: null, forgeUpdating: false, forgeUpdatingTarget: "", forgeCardHidden: false, forgeHiddenVer: "", forgeSnoozing: false, forgeJustUpdated: null,
   // The Builds view: the list, the picked build and its detail, and how its steps show.
   bl: { items: null, error: "", sel: null, d: null, steps: "all", internal: false, open: new Set(), confirm: null, tab: "steps", layers: null, plat: null } };
@@ -7947,12 +7981,17 @@ function aboutUpdate(version) {
   const notes = u?.phase === "available" && (u.notes || "").trim() ? `<div class="updnotes"><b>${tr("What's new in {version}", { version: esc(u.version) })}</b>${notesHtml(u.notes)}</div>` : "";
   const fixed = s?.state === "test" || s?.state === "dev";
   const auto = prefs.updateAuto !== false;
+  // Update first after a week away: only where Kiri updates itself, and only while it checks by itself.
+  const away = prefs.updateAway !== false;
+  const awayRow = fixed || !auto || LINUX || s?.state === "package" ? "" : `<div class="pref"><span class="t">${tr("Update first after a week away")}</span><span class="d">${away ? tr("On: when Kiri hasn't been opened for 7 days, it downloads the newest version as it opens. It still asks before it restarts.") : tr("Off: Kiri offers the update on its card and waits for you to download it.")}</span>
+      <div class="seg" role="group" aria-label="${tr("Update first after a week away")}"><button data-updaway="0" aria-pressed="${!away}">${tr("Off")}</button><button data-updaway="1" aria-pressed="${away}">${tr("On")}</button></div></div>`;
   return `<div class="updrow">${row}</div>${notes}${forgeRow()}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}`;
+      <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}${awayRow}`;
 }
 
 function renderUpdate() {
   renderStatus();
+  renderGate();
   if (ui.view === "settings" && (prefs.tab === "about" || prefs.tab === "builds")) render();
   /* An announcement shown after updating has nothing to download: it stays until it is closed. */
   if (wnModal && wnKind !== "announce") {
@@ -7982,7 +8021,7 @@ function renderUpdate() {
       ${btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary")}
       ${u.snoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-upd="snooze1"')}${btn(tr("In a week"), 'data-upd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-upd="snooze" aria-haspopup="true"')}
       <button class="skip" data-upd="skip">${tr("Skip this version")}</button></div>${dual}`);
-  } else if (u && !u.hidden && u.phase === "ready") {
+  } else if (u && !u.hidden && u.phase === "ready" && !u.gate) {
     el.innerHTML = card("ok", tr("Kiri {version} is ready to install", { version: u.version }), tr("Restart Kiri to finish. Running containers stop, and those with a restart policy start again.") + (u.error ? `<div class="err">${esc(u.error)}</div>` : ""), "", `<div class="row">${btn(tr("Restart now"), 'data-upd="restart"', "primary")}${btn(tr("Later"), 'data-upd="later"')}</div>
       <div class="foot">${tr("Later installs it when you quit Kiri.")}</div>`);
   } else if (ui.engineStale && !ui.staleHidden && (!u || u.hidden || u.phase === "downloading")) {
@@ -8083,6 +8122,91 @@ function updateAction(a) {
   }
   renderUpdate();
 }
+
+/* Update first, after a week away (crates/kiri/src/ui/away.rs). The automatic check found a newer
+   Kiri for someone who hadn't had the window on screen for 7 days ("away" on its event): the
+   download starts by itself and the whole window waits on it (ui.upd.gate), then offers the
+   restart. Nothing restarts without a press. While it downloads there is no way past it: the
+   window waits for the update. A download that stops moving for 20 seconds lets go by itself
+   (gateLetGo) and carries on in the status bar, so a bad network never holds the window. On the
+   ready screen, Later or Esc leave it for the rest of this page's life; a failure drops it back
+   to the card. Linux's window is updated by its package manager and never asks. */
+const UG_MASC = `<svg class="masc" viewBox="0 8 64 48" aria-hidden="true"><defs><linearGradient id="ug-bx" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#EDC23A"/><stop offset="1" stop-color="#CC9A0C"/></linearGradient>
+  <clipPath id="ug-ic"><rect x="22" y="12" width="34" height="40" rx="10"/></clipPath></defs>
+  <g class="ln" fill="currentColor"><rect x="5" y="21.5" width="13" height="5" rx="2.5"/><rect x="1" y="32" width="15" height="5" rx="2.5"/><rect x="7" y="42.5" width="7" height="5" rx="2.5"/></g>
+  <g transform="translate(6 0) skewX(-10)"><rect x="22" y="12" width="34" height="40" rx="10" fill="url(#ug-bx)"/><g clip-path="url(#ug-ic)" fill="#F2CF5B"><rect x="10" y="0" width="60" height="21.5"/></g>
+  <g fill="#0F1419"><ellipse cx="41.5" cy="29" rx="3.1" ry="3.6"/><ellipse cx="50.5" cy="29" rx="3.1" ry="3.6"/></g></g></svg>`;
+const gateWanted = (away) => typeof away === "number" && !LINUX && !ui.updGateLeft;
+const GATE_STALL_MS = 20000;
+let gateStall = 0, gateGot = null;
+/* The download behind the screen hasn't moved for GATE_STALL_MS: the screen leaves, the download stays. */
+function gateLetGo() {
+  const u = ui.upd;
+  if (!u?.gate || u.phase !== "downloading") return;
+  u.gate = false;
+  ui.updGateLeft = true;
+  renderUpdate();
+}
+function renderGate() {
+  const el = $("updgate"), u = ui.upd;
+  if (!u?.gate || u.phase !== "downloading") { clearTimeout(gateStall); gateGot = null; }
+  if (!u?.gate || (u.phase !== "downloading" && u.phase !== "ready")) {
+    if (!el.hidden) { el.hidden = true; el.innerHTML = ""; delete el.dataset.phase; document.removeEventListener("keydown", gateKey, true); }
+    return;
+  }
+  const ready = u.phase === "ready";
+  if (el.hidden || el.dataset.phase !== u.phase) {
+    const from = u.current || ui.status?.version || "";
+    el.className = `updgate ${ready ? "ready" : "down"}`;
+    el.innerHTML = `<div class="ugdrag"></div>${UG_MASC}
+      <h3 id="updgate-t">${ready ? tr("Update ready") : tr("Getting Kiri {version}", { version: esc(u.version) })}</h3>
+      <p class="sub">${ready ? tr("Restart Kiri to finish. Running containers stop, and those with a restart policy start again.") : tr("You haven't opened Kiri for a while, so it's getting the newest version first.")}</p>
+      <div class="pills">${from ? `<span class="ver">${esc(from)}</span><span class="arr" aria-hidden="true">→</span>` : ""}<span class="ver new">${esc(u.version)}</span></div>
+      <div class="bar"><i></i></div><div class="meta num">${ready ? `<span class="done">${tr("Kiri {version} is ready to install", { version: esc(u.version) })}<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"/><path d="M4.9 8.3l2.1 2.1 4.1-4.5"/></svg></span>` : ""}</div>
+      ${ready ? `<div class="acts"><button class="btn primary" data-gate="restart">${tr("Restart to update")}</button><button class="btn" data-gate="later">${tr("Later")}</button></div>` : ""}
+      ${ready ? `<div class="foot">${tr("Later installs it when you quit Kiri.")}</div>` : ""}`;
+    if (el.hidden) document.addEventListener("keydown", gateKey, true);
+    el.hidden = false;
+    el.dataset.phase = u.phase;
+    el.tabIndex = -1;
+    (el.querySelector(".acts .btn") || el).focus();
+  }
+  if (ready) return;
+  if (gateGot !== u.got) { gateGot = u.got; clearTimeout(gateStall); gateStall = setTimeout(gateLetGo, GATE_STALL_MS); }
+  // Each tick changes the bar and the line where they are; the screen stays.
+  const pct = u.total ? Math.min(100, Math.round((u.got / u.total) * 100)) : 0;
+  const secs = (Date.now() - u.t0) / 1000, rate = secs > 1 ? (u.got - u.g0) / secs : 0;
+  const left = u.total && rate > 0 ? Math.max(1, Math.round((u.total - u.got) / rate)) : 0;
+  const meta = u.total ? `${tr("{got} of {total} MB", { got: mbs(u.got), total: mbs(u.total) })}${left ? ` · ${tr("about {time} left", { time: left < 90 ? `${left} s` : `${Math.round(left / 60)} min` })}` : ""}` : u.got ? `${mbs(u.got)} MB` : "";
+  el.querySelector(".bar i").style.width = `${pct}%`;
+  const m = el.querySelector(".meta");
+  if (m.innerHTML !== meta) m.innerHTML = meta;
+}
+/* The ready screen's buttons: Later is the card's Later. Restart keeps the screen under the
+   Restarting overlay, which an error drops. */
+function gateAction(a) {
+  const u = ui.upd;
+  if (!u) return;
+  if (a === "restart") return updateAction("restart");
+  u.gate = false;
+  ui.updGateLeft = true;
+  if (a === "later") updateAction("later");
+  else renderUpdate();
+}
+/* A dialog over the whole window: Esc is Later on the ready screen (nothing while it downloads),
+   Tab stays on its buttons, and no shortcut reaches the window behind it. The Restarting overlay and the first start's steps over it keep their keys. */
+function gateKey(ev) {
+  const el = $("updgate");
+  if (el.hidden || ui.restarting || $("onb") || document.querySelector(".scrim.langstep")) return;
+  if (ev.key === "Escape") { ev.preventDefault(); if (ui.upd?.phase === "ready") gateAction("later"); }
+  else if (ev.key === "Tab") {
+    const bs = [...el.querySelectorAll(".acts button")], i = bs.indexOf(document.activeElement);
+    ev.preventDefault();
+    bs[i < 0 ? 0 : (i + (ev.shiftKey ? bs.length - 1 : 1)) % bs.length]?.focus();
+  }
+  ev.stopPropagation();
+}
+$("updgate").addEventListener("click", (ev) => { const b = ev.target.closest("[data-gate]"); if (b) gateAction(b.dataset.gate); });
 
 /* What's new: the feed's notes, a small Markdown ("## New", "- a line", `code`,
    **bold**), in a window with Download. Without notes, the button opens notes_url. */
@@ -9604,6 +9728,8 @@ window.kiri = {
         // The 6-hourly check finds the same release: a card closed until the next launch stays closed.
         if (!e.manual && ui.upd?.hidden && ui.upd.version === r.version) break;
         ui.upd = { phase: "available", version: r.version, current: e.current, notes: r.notes || "", notesUrl: r.notes_url || "", announce: r.announce || null, hidden: false };
+        // A week away: the download starts as Download starts it, under the update-first screen (renderGate), and no announcement opens over it.
+        if (!e.manual && gateWanted(e.away)) { ui.upd.gate = true; updateAction("download"); break; }
         renderUpdate();
         // A wide announcement takes the window once; after that it is behind What's new, like any release.
         if (!e.manual && r.announce?.style === "wide" && prefs.announceOffered !== r.version && annParts(r.announce).any) { setPref("announceOffered", r.version); openNotes("app"); }
@@ -9625,9 +9751,15 @@ window.kiri = {
         if (ui.upd.phase !== "downloading") Object.assign(ui.upd, { phase: "downloading", t0: Date.now(), g0: e.got });
         Object.assign(ui.upd, { got: e.got, total: e.total }); renderUpdate(); break;
       case "updatestate": ui.updState = { ...e, checking: false }; if (ui.view === "settings" && prefs.tab === "about") render(); break;
-      case "updateready": if (ui.upd?.phase === "ready" && ui.upd.version === e.version && ui.upd.hidden) break; ui.upd = { notes: "", notesUrl: "", ...(ui.upd || {}), phase: "ready", version: e.version, hidden: false, error: "" }; renderUpdate(); break;
-      case "updatecancelled": if (ui.upd) Object.assign(ui.upd, { phase: "available", hidden: true }); renderUpdate(); break;
-      case "updateerror": if (ui.restarting?.kind === "update") stopRestartOverlay(); if (ui.upd) Object.assign(ui.upd, { phase: "available", hidden: false, error: e.error }); else toast("error", e.error); renderUpdate(); break;
+      case "updateready":
+        if (ui.upd?.phase === "ready" && ui.upd.version === e.version && ui.upd.hidden) break;
+        ui.upd = { notes: "", notesUrl: "", ...(ui.upd || {}), phase: "ready", version: e.version, hidden: false, error: "" };
+        // Already downloaded, found by the check after a week away: the update-first screen, ready.
+        if (gateWanted(e.away)) ui.upd.gate = true;
+        renderUpdate(); break;
+      // Either drops the update-first screen for good: the card takes over, as it always did.
+      case "updatecancelled": if (ui.upd) { ui.updGateLeft ||= !!ui.upd.gate; Object.assign(ui.upd, { phase: "available", hidden: true, gate: false }); } renderUpdate(); break;
+      case "updateerror": if (ui.restarting?.kind === "update") stopRestartOverlay(); if (ui.upd) { ui.updGateLeft ||= !!ui.upd.gate; Object.assign(ui.upd, { phase: "available", hidden: false, error: e.error, gate: false }); } else toast("error", e.error); renderUpdate(); break;
       case "enginestale": if (e.version && ui.restarting?.kind === "engine") stopRestartOverlay(); ui.engineStale = e.version; ui.staleHidden = false; renderUpdate(); break;
       case "tools": toolsBar(e); break;
       case "share": case "shares": case "shareaccount": case "sharelogin": case "shareusage": case "sharetunnels": case "sharetraffic": shEvent(e); break;
@@ -9922,6 +10054,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-open-site]"))) send("open", { name: el.dataset.openSite });
   else if ((el = t("[data-updcheck]"))) { ui.updState = { ...(ui.updState || {}), checking: true }; send("updatecheck"); render(); }
   else if ((el = t("[data-updauto]"))) setPref("updateAuto", el.dataset.updauto === "1");
+  else if ((el = t("[data-updaway]"))) setPref("updateAway", el.dataset.updaway === "1");
   else if ((el = t("[data-upd]"))) updateAction(el.dataset.upd);
   else if ((el = t("[data-https]"))) { if (!!+el.dataset.https !== !!ui.https) send("https", { value: !!+el.dataset.https }); }
   else if ((el = t("[data-impsrc]"))) { ui.imp.source = el.dataset.impsrc; ui.imp.inv = null; resetPicks(); const s = ui.imp.sources.find((x) => x.id === ui.imp.source); if (s?.running) send("inventory", { name: s.id }); render(); }
@@ -10043,7 +10176,7 @@ $("vm-toggle").addEventListener("click", (ev) => {
    window, and a double-click zooms it, like a native title bar. */
 /* Not `chrome`: WebView2 has a window.chrome that older runtimes make
    non-configurable, and redeclaring it is a SyntaxError for this whole script. */
-const dragArea = ".strip, .toolbar, aside, .navlabel, .toolbar h2, .toolbar .sub, .toolbar .spacer";
+const dragArea = ".strip, .toolbar, aside, .navlabel, .toolbar h2, .toolbar .sub, .toolbar .spacer, .ugdrag";
 const interactive = "button, input, a, select, textarea, nav, .vm, .gfind";
 document.addEventListener("mousedown", (ev) => {
   if (ev.button !== 0 || ev.detail > 1) return;
