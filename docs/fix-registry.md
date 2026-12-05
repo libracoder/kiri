@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1215 Engine: `docker info` reports the VM's memory while it sleeps, not 0 (unreleased)
+- Fixes: no issue (`/info` read `MemTotal` only from an awake guest and reported 0 while the VM slept, before its first boot or after the idle sleep, so `docker info` said `Total Memory: 0B` and `minikube start --driver=docker` exited with `RSRC_DOCKER_MEMORY` ("only has 0MiB available"); it now reports the memory the VM boots with, or the host's on Linux)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::docker_info_reports_memory_while_the_vm_sleeps`
+
 ### #1399 Engine: `docker start -ai` on an exited container delivers early stdin instead of hanging (unreleased)
 - Fixes: #1399 (`docker start -ai` on a previously exited container opens `/attach` and starts streaming stdin before `POST /start` transitions the container back to `Running`; `Engine::input` rejected writes while `!c.live && c.status == Status::Exited` with `BrokenPipe`, dropping all piped stdin and leaving the restarted shell hanging forever (diagnosed by alimony on #1399). `Engine::attach` now records the container's exit generation `c.exits` and threads it into `input_for` / `close_stdin_for`, buffering early stdin (bounded to 8 MiB with Condvar backpressure so large streams like `stdin-200mb` drain smoothly) and EOF when `c.exits` matches the attach generation and returning `BrokenPipe` if that run exits; `Event::Exited`, VM loss, and `fail_start_code` clear any unconsumed early input and `early_close`)
 - Caused: none known

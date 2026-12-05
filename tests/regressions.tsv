@@ -768,3 +768,4 @@ crates/kiri-win/src/serve.rs::eof_from_bridge_closes_pipe_when_client_keeps_writ
 tests/ui/compose-vars-apply.js	#1151	saved project variables never reached docker compose, so ${VAR} kept resolving from the shell or .env and Apply stayed disabled
 crates/kiri/src/daemon/engine.rs::attach_on_exited_container_buffers_early_stdin_and_rejects_stale_run	#1399	docker start -ai on an exited container dropped piped stdin with BrokenPipe because Engine::input rejected writes while !c.live && c.status == Status::Exited before POST /start made the container live
 stdin-restart-exited	#1399	docker start -ai on an already-exited container hung because stdin sent right behind /attach before /start was dropped
+crates/kiri/src/daemon/api.rs::docker_info_reports_memory_while_the_vm_sleeps	#1215	/info reported MemTotal 0 while the VM slept, so docker info said 0B and minikube refused to start
