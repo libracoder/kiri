@@ -7,7 +7,7 @@
 //! for exec, attach and port-forward (stream.rs). The ImageService
 //! (image.rs): pull, list, status, remove and ImageFsInfo, over the same
 //! blobs Docker's images use. Each list call has a Stream* twin (KEP-5825)
-//! that sends the same list in messages of at most 100 items.
+//! that sends the same list in messages of at most 100 items and under 4 MiB.
 
 mod containers;
 mod image;
@@ -40,9 +40,10 @@ pub const NS: &str = "k8s.io";
 const MAX_SUBSCRIBERS: usize = 64;
 const EVENT_QUEUE: usize = 1024;
 
-/// Items in each message of the Stream* list calls (KEP-5825). Every
-/// message holds at least one: an empty list is no message at all.
+/// Items and encoded byte cap per message of the Stream* list calls (KEP-5825).
+/// Every message holds at least one item; an empty list is no message at all.
 const STREAM_CHUNK: usize = 100;
+const STREAM_MAX_BYTES: usize = 4 << 20;
 
 /// The CRI version Kiri speaks, and the kubelet's own `Version` field.
 const API_VERSION: &str = "v1";
@@ -144,19 +145,33 @@ impl tokio_stream::Stream for Events {
     }
 }
 
-/// A list cut into messages of at most `STREAM_CHUNK` items, in order.
-fn chunks<T>(items: Vec<T>) -> Vec<Vec<T>> {
-    let mut out = Vec::with_capacity(items.len().div_ceil(STREAM_CHUNK));
-    let mut it = items.into_iter().peekable();
-    while it.peek().is_some() {
-        out.push(it.by_ref().take(STREAM_CHUNK).collect());
+/// A list cut into messages of at most `STREAM_CHUNK` items and at most
+/// `STREAM_MAX_BYTES` encoded bytes, in order. A single item larger than
+/// `STREAM_MAX_BYTES` still gets a message of its own.
+fn chunks<T: prost::Message>(items: Vec<T>) -> Vec<Vec<T>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = item.encoded_len();
+        // Every Stream*Response carries its repeated field as tag 1: 1-byte tag + varint len + payload.
+        let wire = 1 + prost::encoding::encoded_len_varint(len as u64) + len;
+        if !cur.is_empty() && (cur.len() >= STREAM_CHUNK || bytes.saturating_add(wire) > STREAM_MAX_BYTES) {
+            out.push(std::mem::take(&mut cur));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(wire);
+        cur.push(item);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
     }
     out
 }
 
 /// A Stream* call's answer: the list its List twin gives, each message
 /// made by `wrap`, then the end of the stream.
-fn chunked<T, R: Send + 'static>(items: Vec<T>, wrap: impl Fn(Vec<T>) -> R) -> BoxStream<R> {
+fn chunked<T: prost::Message, R: Send + 'static>(items: Vec<T>, wrap: impl Fn(Vec<T>) -> R) -> BoxStream<R> {
     let msgs: Vec<Result<R, Status>> = chunks(items).into_iter().map(|c| Ok(wrap(c))).collect();
     Box::pin(tokio_stream::iter(msgs))
 }
@@ -430,7 +445,9 @@ impl runtime_service_server::RuntimeService for Runtime {
         Ok(Response::new(pb::RuntimeConfigResponse { linux: Some(pb::LinuxRuntimeConfiguration { cgroup_driver: pb::CgroupDriver::Cgroupfs as i32 }) }))
     }
 
-    /// Best effort, after the kubelet has set the pod's cgroup: recorded.
+    /// In Kubernetes 1.36 and 1.37 (`kuberuntime_manager.go`), the kubelet
+    /// calls this before setting the pod cgroup and rejects the resize on any
+    /// error except Unimplemented: Kiri records it and answers OK.
     async fn update_pod_sandbox_resources(&self, req: Request<pb::UpdatePodSandboxResourcesRequest>) -> Result<Response<pb::UpdatePodSandboxResourcesResponse>, Status> {
         let r = req.into_inner();
         run(&self.0, move |ctx| pods::update_resources(ctx, &r).map(|()| pb::UpdatePodSandboxResourcesResponse {})).await
@@ -497,10 +514,35 @@ mod tests {
     #[test]
     fn stream_messages_hold_1_to_100_items_in_order() {
         for (n, sizes) in [(0, vec![]), (1, vec![1]), (99, vec![99]), (100, vec![100]), (101, vec![100, 1]), (250, vec![100, 100, 50]), (300, vec![100, 100, 100])] {
-            let c = chunks((0..n).collect::<Vec<u32>>());
+            let items: Vec<pb::PodSandbox> = (0..n).map(|i| pb::PodSandbox { id: format!("p{i}"), ..Default::default() }).collect();
+            let c = chunks(items);
             assert_eq!(c.iter().map(Vec::len).collect::<Vec<_>>(), sizes, "{n} items");
-            assert_eq!(c.concat(), (0..n).collect::<Vec<_>>(), "{n} items: each once, in order");
+            let ids: Vec<String> = c.into_iter().flatten().map(|p| p.id).collect();
+            assert_eq!(ids, (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>(), "{n} items: each once, in order");
         }
+    }
+
+    #[test]
+    fn stream_messages_cut_before_4_mib() {
+        use prost::Message;
+        let big = "x".repeat(600 * 1024);
+        let items: Vec<pb::PodSandbox> = (0..10)
+            .map(|i| pb::PodSandbox { id: format!("p{i}"), annotations: [("blob".into(), big.clone())].into(), ..Default::default() })
+            .collect();
+        let c = chunks(items);
+        assert!(c.len() >= 2, "10 x 600 KiB items (~6 MiB) must be split across multiple messages, got {}", c.len());
+        for batch in &c {
+            let msg = pb::StreamPodSandboxesResponse { pod_sandboxes: batch.clone() };
+            assert!(msg.encoded_len() <= 4 << 20, "message size {} exceeds 4 MiB", msg.encoded_len());
+        }
+        let ids: Vec<String> = c.into_iter().flatten().map(|p| p.id).collect();
+        assert_eq!(ids, (0..10).map(|i| format!("p{i}")).collect::<Vec<_>>());
+        // A single item larger than 4 MiB still ships in its own message.
+        let huge = pb::PodSandbox { id: "huge".into(), annotations: [("blob".into(), "x".repeat(STREAM_MAX_BYTES + 1024))].into(), ..Default::default() };
+        let c = chunks(vec![huge]);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].len(), 1);
+        assert_eq!(c[0][0].id, "huge");
     }
 
     #[test]
