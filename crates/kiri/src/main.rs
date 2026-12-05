@@ -171,6 +171,8 @@ const USAGE_LINES: &[&str] = &[
     "       kiri update [--check] [--forge] [-y|--yes]   update Kiri or Forge (with a container: docker's update)",
     #[cfg(any(target_os = "linux", windows))]
     "       kiri update --check | --forge [-y|--yes]   check for a newer Kiri or update Forge (with a container: docker's update)",
+    #[cfg(any(target_os = "macos", windows))]
+    "       kiri update --when-away [on|off]   after 14 days unopened, Kiri downloads the newest version as it opens (asks before restarting)",
     "       kiri doctor [--json]       whether Kiri works here, and what to run when a part doesn't",
     "       kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [-n N]",
     "       kiri diag report [--out PATH] [--send]   (a file to send us, tokens taken out)",
@@ -829,6 +831,7 @@ mod tests {
                 "macOS help missing `kiri setup` flags:\n{help}"
             );
             assert!(help.contains("kiri update [--check]"), "macOS help missing `kiri update [--check]`:\n{help}");
+            assert!(help.contains("kiri update --when-away [on|off]"), "macOS help missing `kiri update --when-away`:\n{help}");
             assert!(!cmds.contains(&"bridge"), "macOS help must not list Linux-only `bridge`:\n{help}");
         }
         #[cfg(target_os = "linux")]
@@ -837,6 +840,7 @@ mod tests {
             assert!(cmds.contains(&"update"), "Linux help missing `update`:\n{help}");
             assert!(help.contains("kiri update --check"), "Linux help missing `kiri update --check`:\n{help}");
             assert!(!help.contains("kiri update [--check]"), "Linux help must not list macOS `kiri update [--check]`:\n{help}");
+            assert!(!help.contains("--when-away"), "Linux's package manager updates Kiri: no `--when-away`:\n{help}");
             for mac_cmd in ["setup", "vm", "import", "bench", "boot"] {
                 assert!(!cmds.contains(&mac_cmd), "Linux help must not list macOS-only `{mac_cmd}`:\n{help}");
             }
@@ -848,6 +852,7 @@ mod tests {
             }
             assert!(help.contains("kiri update --check"), "Windows help missing `kiri update --check`:\n{help}");
             assert!(!help.contains("kiri update [--check]"), "Windows help must not list macOS `kiri update [--check]`:\n{help}");
+            assert!(help.contains("kiri update --when-away [on|off]"), "Windows help missing `kiri update --when-away`:\n{help}");
             assert!(
                 help.contains("kiri import [desktop-linux] [--images] [--volumes] [--containers]"),
                 "Windows help missing `kiri import [desktop-linux] [--images] [--volumes] [--containers]`:\n{help}"
@@ -933,6 +938,8 @@ mod tests {
             vec!["update".to_owned(), "--check".to_owned()],
             vec!["update".to_owned(), "--help".to_owned()],
             vec!["update".to_owned(), "-h".to_owned()],
+            vec!["update".to_owned(), "--when-away".to_owned()],
+            vec!["update".to_owned(), "--when-away".to_owned(), "off".to_owned()],
         ] {
             assert!(matches!(Command::parse(&args), Some(Command::Update(_))), "expected Command::Update for {args:?}");
         }

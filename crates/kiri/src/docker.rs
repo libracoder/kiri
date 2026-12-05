@@ -20,9 +20,13 @@ pub const COMMANDS: &[&str] = &[
 
 /// `kiri update` is two commands. Alone or with `--check` it updates Kiri;
 /// with anything else it is Docker's `update`, which always names a
-/// container (`kiri update --memory 256m web`).
+/// container (`kiri update --memory 256m web`). `--when-away` (Docker has
+/// none) is Kiri's, with the on or off after it.
 #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub fn is_container_update(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--when-away" || a.starts_with("--when-away=")) {
+        return false;
+    }
     args.iter().any(|a| !matches!(a.as_str(), "--check" | "--forge" | "-y" | "--yes" | "-h" | "--help"))
 }
 
@@ -561,5 +565,10 @@ mod update_tests {
         assert!(is_container_update(&a(&["--memory", "256m", "web"])));
         assert!(is_container_update(&a(&["web"])));
         assert!(is_container_update(&a(&["--restart", "always", "web"])));
+        // Update first after two weeks away: Kiri's, "off" is not a container.
+        assert!(!is_container_update(&a(&["--when-away"])));
+        assert!(!is_container_update(&a(&["--when-away", "off"])));
+        assert!(!is_container_update(&a(&["--when-away", "on"])));
+        assert!(!is_container_update(&a(&["--when-away=off"])));
     }
 }

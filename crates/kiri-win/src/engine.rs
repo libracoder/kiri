@@ -1378,10 +1378,12 @@ fn spawn_clipboard_copy(text: String) {
 }
 
 /// Kiri opening for the first time on this account: no settings were saved
-/// before this run. Worked out on the first read, before anything is saved.
+/// before this run (when the window was last on screen and `kiri update
+/// --when-away` don't count: away.rs, untouched). Worked out on the first
+/// read, before anything is saved.
 pub(crate) fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists()))
+    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists() || std::fs::read(&p).is_ok_and(|b| crate::update::away::untouched(&b))))
 }
 
 /// The language step, once: on a first start, or after an update that
@@ -1503,7 +1505,7 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -1520,6 +1522,91 @@ fn set_pref(name: &str, value: Value) {
     drop(held);
     if saved.is_err() {
         emit(notice("error", &trf("Could not save the setting to {path}", &[("path", &"%LOCALAPPDATA%\\Kiri\\ui.json")])));
+    }
+}
+
+/// In-memory `lastSeen` seeded once at startup so the Win32 UI thread never
+/// reads `ui.json` or takes the file lock in `update::window_shown`.
+static LAST_SEEN: Mutex<Option<Option<u64>>> = Mutex::new(None);
+static PENDING_LAST_SEEN: Mutex<Option<u64>> = Mutex::new(None);
+static LAST_SEEN_SAVING: AtomicBool = AtomicBool::new(false);
+
+pub fn seed_last_seen() {
+    static SEEDED: std::sync::Once = std::sync::Once::new();
+    SEEDED.call_once(|| {
+        let val = prefs_fast()["lastSeen"].as_u64();
+        let mut slot = LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(val);
+        }
+    });
+}
+
+pub fn current_last_seen() -> Option<u64> {
+    seed_last_seen();
+    LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).flatten()
+}
+
+pub fn swap_last_seen(now: u64) -> Option<u64> {
+    seed_last_seen();
+    let mut slot = LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let prev = slot.flatten();
+    *slot = Some(Some(now));
+    prev
+}
+
+/// Persists `lastSeen` asynchronously through a coalescing single-flight worker
+/// so the Win32 STA thread stays non-blocking and later timestamps never get
+/// overwritten by earlier ones.
+pub fn enqueue_last_seen(now: u64) {
+    *PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+    if LAST_SEEN_SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !crate::win::spawn_logged("kiri-last-seen", || loop {
+        let next = PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(ts) = next else {
+            LAST_SEEN_SAVING.store(false, Ordering::Release);
+            if PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+                && !LAST_SEEN_SAVING.swap(true, Ordering::AcqRel)
+            {
+                continue;
+            }
+            return;
+        };
+        save_last_seen(ts);
+    }) {
+        LAST_SEEN_SAVING.store(false, Ordering::Release);
+    }
+}
+
+/// `lastSeen` in ui.json (update.rs, away.rs), quietly: no notice when it
+/// can't be saved, none of the defaults prefs() fills in, and not through
+/// set_pref, whose names are the page's to save.
+pub fn save_last_seen(now: u64) {
+    let Some(path) = prefs_path() else { return };
+    // A first start is told apart before the file first exists.
+    fresh();
+    save_last_seen_at(&path, now);
+}
+
+/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
+/// valid JSON object; leaves corrupted, unreadable, or non-object files untouched.
+fn save_last_seen_at(path: &std::path::Path, now: u64) {
+    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
+    if let Some(e) = unlocked {
+        crate::serve::log(&format!("lastSeen: saved without the file lock: {e}"));
+    }
+    let mut all = match crate::star::read(path) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::serve::log(&format!("lastSeen: not saved so {} stays untouched: {e}", path.display()));
+            return;
+        }
+    };
+    all["lastSeen"] = now.into();
+    if let Err(e) = crate::star::write(path, &all) {
+        crate::serve::log(&format!("lastSeen: could not write {}: {e}", path.display()));
     }
 }
 
@@ -1675,6 +1762,17 @@ mod tests {
         super::set_pref("forgeSnoozeUntil", serde_json::json!(1700000000000u64));
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
+        super::save_last_seen(1_800_000_000_000);
+        assert_eq!(super::prefs()["lastSeen"], 1_800_000_000_000u64);
+        assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
+        let bad = dir.join("bad-ui.json");
+        std::fs::write(&bad, b"not json").unwrap();
+        super::save_last_seen_at(&bad, 1_900_000_000_000);
+        assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
+        let non_obj = dir.join("arr-ui.json");
+        std::fs::write(&non_obj, b"[1,2]").unwrap();
+        super::save_last_seen_at(&non_obj, 1_900_000_000_000);
+        assert_eq!(std::fs::read(&non_obj).unwrap(), b"[1,2]");
         match old {
             Some(v) => unsafe { std::env::set_var("LOCALAPPDATA", v) },
             None => unsafe { std::env::remove_var("LOCALAPPDATA") },

@@ -78,6 +78,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
     set_appearance(prefs()["theme"].as_str().unwrap_or("system"));
+    super::seed_last_seen();
     app.setMainMenu(Some(&main_menu(mtm)));
     status_item(mtm, &delegate);
     let window = make_window(mtm, tx, autostart, view)?;
@@ -91,6 +92,8 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     }
     window.center();
     window.makeKeyAndOrderFront(None);
+    // Before app.run(): the page's first check reads what this keeps.
+    super::window_shown(false);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     app.run();
@@ -386,6 +389,7 @@ fn show_window(mtm: MainThreadMarker) {
         if let Some(window) = w.borrow().as_ref() {
             // The page was let go of when the window closed: a new one,
             // which opens on its first section, as at launch.
+            let mut page_kept = true;
             if WEBVIEW.with(|v| v.borrow().is_none())
                 && let Some(tx) = PAGE_TX.with(|t| t.borrow().clone())
             {
@@ -395,17 +399,21 @@ fn show_window(mtm: MainThreadMarker) {
                 window.setContentView(Some(&webview));
                 WEBVIEW.with(|v| *v.borrow_mut() = Some(webview));
                 place_lights(window);
-            } else if NEEDS_RELOAD.with(Cell::get)
-                && let Some(webview) = WEBVIEW.with(|v| v.borrow().clone())
-                && RELOAD_GUARD.with(|g| g.borrow_mut().allow())
-            {
-                diag::warn!("reloading web content view on window reopen");
-                QUEUED.with(|q| {
-                    q.borrow_mut().get_or_insert_with(VecDeque::new);
-                });
-                load_page(&webview);
+                page_kept = false;
+            } else if NEEDS_RELOAD.with(Cell::get) {
+                page_kept = false;
+                if let Some(webview) = WEBVIEW.with(|v| v.borrow().clone())
+                    && RELOAD_GUARD.with(|g| g.borrow_mut().allow())
+                {
+                    diag::warn!("reloading web content view on window reopen");
+                    QUEUED.with(|q| {
+                        q.borrow_mut().get_or_insert_with(VecDeque::new);
+                    });
+                    load_page(&webview);
+                }
             }
             window.makeKeyAndOrderFront(None);
+            super::window_shown(page_kept);
         }
     });
     #[allow(deprecated)]
@@ -839,6 +847,7 @@ define_class!(
         /// The window is closing (its button, ⌘W or Close Window).
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
+            super::window_closed();
             release_page();
         }
 

@@ -19,7 +19,7 @@
 use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::io::Read;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -796,8 +796,10 @@ fn has_cpu(head: &[u8], want: u32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-const USAGE: &str = "usage: kiri update [--check] [--forge [-y|--yes]]";
-#[cfg(any(target_os = "linux", windows))]
+const USAGE: &str = "usage: kiri update [--check] [--forge [-y|--yes]] | --when-away [on|off]";
+#[cfg(windows)]
+const USAGE: &str = "usage: kiri update --check | --forge [-y|--yes] | --when-away [on|off]";
+#[cfg(target_os = "linux")]
 const USAGE: &str = "usage: kiri update --check | --forge [-y|--yes]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -813,20 +815,51 @@ struct CliFlags {
     check: bool,
     forge: bool,
     yes: bool,
+    when_away: Option<WhenAway>,
+}
+
+/// `--when-away`: alone it says the setting; `on` or `off` sets it. On
+/// Linux every form says why there is no such setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+enum WhenAway {
+    Show,
+    Set(bool),
+    /// Followed by a word that is neither.
+    Bad,
 }
 
 fn parse_cli_flags(args: &[String]) -> CliFlags {
     let mut f = CliFlags::default();
-    for a in args {
-        match a.as_str() {
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(a) = args.next() {
+        match a {
             "-h" | "--help" => f.help = true,
             "--check" => f.check = true,
             "--forge" => f.forge = true,
             "-y" | "--yes" => f.yes = true,
-            _ => {}
+            "--when-away" => {
+                f.when_away = Some(match args.next_if(|v| !v.starts_with('-')) {
+                    None => WhenAway::Show,
+                    Some(v) => when_away_value(v),
+                });
+            }
+            _ => {
+                if let Some(v) = a.strip_prefix("--when-away=") {
+                    f.when_away = Some(when_away_value(v));
+                }
+            }
         }
     }
     f
+}
+
+fn when_away_value(v: &str) -> WhenAway {
+    match v {
+        "on" => WhenAway::Set(true),
+        "off" => WhenAway::Set(false),
+        _ => WhenAway::Bad,
+    }
 }
 
 trait ForgeUpdater {
@@ -937,6 +970,9 @@ fn run_with_all_hooks(
     if flags.help {
         return writeln!(out, "{USAGE}");
     }
+    if let Some(w) = flags.when_away {
+        return when_away(w, out);
+    }
     if flags.forge {
         if let Some(f) = forge {
             return f.run(flags.check, flags.yes);
@@ -948,6 +984,86 @@ fn run_with_all_hooks(
     }
     let release = lookup()?;
     run_release(flags, homebrew_formula, &release, current, out, forge)
+}
+
+/// What `kiri update --when-away on|off` says it now does.
+#[cfg(any(target_os = "macos", windows, test))]
+const WHEN_AWAY_ON: &str = "Update first after two weeks away is on: when Kiri hasn't been opened for 14 days, it downloads the newest version as it opens, and still asks before it restarts.";
+#[cfg(any(target_os = "macos", windows, test))]
+const WHEN_AWAY_OFF: &str = "Update first after two weeks away is off: Kiri offers the update on its card and waits for you to download it.";
+
+/// `kiri update --when-away [on|off]`: whether the window downloads the
+/// newest Kiri by itself when it opens after two weeks away (`updateAway` in
+/// the window's ui.json, as Settings → About saves it; ui/away.rs).
+fn when_away(w: WhenAway, out: &mut dyn Write) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (w, out);
+        Err(io::Error::other("Kiri on Linux is updated by the system's package manager, so it never downloads an update itself"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let path = ui_json().ok_or_else(|| io::Error::other("can't find the folder Kiri keeps its window's settings in"))?;
+        when_away_at(&path, w, out)
+    }
+}
+
+/// The window's settings: in Kiri's folder in the home directory on the Mac
+/// (as the window's own prefs_path), in %LOCALAPPDATA%\Kiri on Windows (as
+/// kiri-win's).
+#[cfg(target_os = "macos")]
+fn ui_json() -> Option<PathBuf> {
+    crate::ui::state_dir().map(|d| d.join("ui.json"))
+}
+#[cfg(windows)]
+fn ui_json() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Kiri").join("ui.json"))
+}
+
+/// Says or sets `updateAway` in the ui.json at `path`, keeping every other
+/// setting in it as it is. A ui.json made here holds that setting alone,
+/// which both windows still take as a first start (ui/away.rs, untouched),
+/// so the window opening for the first time afterwards still asks for the
+/// language.
+#[cfg(any(target_os = "macos", windows, test))]
+fn when_away_at(path: &Path, w: WhenAway, out: &mut dyn Write) -> io::Result<()> {
+    let on = match w {
+        WhenAway::Bad => return Err(io::Error::new(io::ErrorKind::InvalidInput, "--when-away takes on or off")),
+        WhenAway::Show => {
+            let off = read_ui_json(path)?.get("updateAway") == Some(&serde_json::Value::Bool(false));
+            return writeln!(out, "{}", if off { "off" } else { "on" });
+        }
+        WhenAway::Set(on) => on,
+    };
+    #[cfg(any(target_os = "macos", windows))]
+    let (_held, _) = crate::star::settings_lock_or_here(path);
+    let mut saved = read_ui_json(path)?;
+    saved.insert("updateAway".to_owned(), on.into());
+    #[cfg(any(target_os = "macos", windows))]
+    crate::star::write(path, &serde_json::Value::Object(saved))?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::Value::Object(saved).to_string()).and_then(|()| std::fs::rename(&tmp, path))?;
+    }
+    writeln!(out, "{}", if on { WHEN_AWAY_ON } else { WHEN_AWAY_OFF })
+}
+
+/// ui.json's settings, none when the window has never saved any. A file that
+/// isn't settings is left alone rather than written over.
+#[cfg(any(target_os = "macos", windows, test))]
+fn read_ui_json(path: &Path) -> io::Result<serde_json::Map<String, serde_json::Value>> {
+    match std::fs::read(path) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(serde_json::Value::Object(m)) => Ok(m),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} isn't a settings file Kiri can read; change it in Settings → About instead", path.display()))),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
 }
 
 fn report_forge_status(out: &mut dyn Write, status: &ForgeStatus) -> io::Result<()> {
@@ -1061,8 +1177,10 @@ mod tests {
     #[test]
     fn help_skips_release_lookup() {
         #[cfg(target_os = "macos")]
-        assert_eq!(USAGE, "usage: kiri update [--check] [--forge [-y|--yes]]");
-        #[cfg(any(target_os = "linux", windows))]
+        assert_eq!(USAGE, "usage: kiri update [--check] [--forge [-y|--yes]] | --when-away [on|off]");
+        #[cfg(windows)]
+        assert_eq!(USAGE, "usage: kiri update --check | --forge [-y|--yes] | --when-away [on|off]");
+        #[cfg(target_os = "linux")]
         assert_eq!(USAGE, "usage: kiri update --check | --forge [-y|--yes]");
 
         for dev in [false, true] {
@@ -1071,6 +1189,7 @@ mod tests {
                 (&["-h"], true),
                 (&["--check", "--help"], true),
                 (&["--forge", "--help"], true),
+                (&["--when-away", "off", "--help"], true),
                 (&[], false),
                 (&["--check"], false),
             ] {
@@ -1507,6 +1626,80 @@ mod tests {
         let mut apply_out = Vec::new();
         let err = run_with_all_hooks(&[], false, true, "0.3.0", &mut apply_out, rel, None).unwrap_err();
         assert_eq!(err.to_string(), HOMEBREW_UPDATE_MESSAGE);
+    }
+
+    #[test]
+    fn when_away_takes_on_or_off_and_keeps_the_other_flags() {
+        use super::{CliFlags, WhenAway, parse_cli_flags};
+        let p = |v: &[&str]| parse_cli_flags(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(p(&["--when-away"]).when_away, Some(WhenAway::Show));
+        assert_eq!(p(&["--when-away", "on"]).when_away, Some(WhenAway::Set(true)));
+        assert_eq!(p(&["--when-away", "off"]).when_away, Some(WhenAway::Set(false)));
+        assert_eq!(p(&["--when-away=off"]).when_away, Some(WhenAway::Set(false)));
+        assert_eq!(p(&["--when-away", "maybe"]).when_away, Some(WhenAway::Bad));
+        assert_eq!(p(&["--when-away="]).when_away, Some(WhenAway::Bad));
+        // A flag after it is a flag, not its value.
+        let f = p(&["--when-away", "--help"]);
+        assert_eq!((f.when_away, f.help), (Some(WhenAway::Show), true));
+        assert_eq!(p(&["--check", "--forge", "-y"]), CliFlags { check: true, forge: true, yes: true, ..CliFlags::default() });
+        assert_eq!(p(&[]).when_away, None);
+    }
+
+    /// The setting goes into the window's own ui.json: read, one key
+    /// changed, the rest kept, written through a temporary file.
+    #[test]
+    fn when_away_reads_and_changes_one_key_of_ui_json() {
+        use super::{WHEN_AWAY_OFF, WHEN_AWAY_ON, WhenAway, when_away_at};
+        let dir = std::env::temp_dir().join(format!("kiri-when-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Kiri").join("ui.json");
+        let run = |w| {
+            let mut out = Vec::new();
+            when_away_at(&path, w, &mut out).map(|()| String::from_utf8(out).unwrap())
+        };
+        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+
+        // Before the window ever saved a setting: on, and nothing written.
+        assert_eq!(run(WhenAway::Show).unwrap(), "on\n");
+        assert!(!path.exists(), "saying the setting writes nothing");
+        // Turned off then: a ui.json with that setting alone, which the
+        // window still takes as its first start (the language step).
+        assert_eq!(run(WhenAway::Set(false)).unwrap(), format!("{WHEN_AWAY_OFF}\n"));
+        assert_eq!(read(), serde_json::json!({"updateAway": false}));
+        #[cfg(target_os = "macos")]
+        assert!(crate::ui::away::untouched(&std::fs::read(&path).unwrap()), "the window must still see a first start");
+        assert_eq!(run(WhenAway::Show).unwrap(), "off\n");
+
+        // The window's settings stay as they are.
+        std::fs::write(&path, r#"{"theme":"light","lang":"de","lastSeen":1700000000000,"updateAway":false,"columnWidths":{"c":[1,2]}}"#).unwrap();
+        assert_eq!(run(WhenAway::Set(true)).unwrap(), format!("{WHEN_AWAY_ON}\n"));
+        assert_eq!(read(), serde_json::json!({"theme": "light", "lang": "de", "lastSeen": 1700000000000u64, "updateAway": true, "columnWidths": {"c": [1, 2]}}));
+        assert_eq!(run(WhenAway::Show).unwrap(), "on\n");
+        assert!(!path.with_extension("json.tmp").exists(), "the temporary file is renamed into place");
+
+        // Neither on nor off: refused, the file untouched.
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(run(WhenAway::Bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A file that isn't settings is left alone, not written over.
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(run(WhenAway::Set(false)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(run(WhenAway::Show).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux's kiri comes from a package: there is no such setting there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn when_away_on_linux_says_the_package_manager_updates_kiri() {
+        for args in [&["--when-away"][..], &["--when-away", "off"]] {
+            let args = args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+            let mut out = Vec::new();
+            let err = run_with_lookup(&args, false, "0.3.0", &mut out, || panic!("no feed lookup")).unwrap_err();
+            assert!(err.to_string().contains("package manager"), "{err}");
+            assert!(out.is_empty());
+        }
     }
 
     /// #1201: an engine the window started itself is its child, never waited

@@ -294,6 +294,7 @@ fn main() -> std::process::ExitCode {
     if background && !setup {
         engine::send(engine::Cmd::Launch);
     }
+    engine::seed_last_seen();
     let result = app::run(
         !background || setup,
         setup,

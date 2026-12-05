@@ -40,6 +40,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 #[path = "../../kiri/src/ui/recheck.rs"]
 mod recheck;
+#[cfg(windows)]
+#[path = "../../kiri/src/ui/away.rs"]
+pub(crate) mod away;
 
 #[cfg(windows)]
 use serde_json::json;
@@ -791,7 +794,7 @@ fn fetch_and_check(release: &Release, dir: &Path, progress: &mut dyn FnMut(u64, 
     let part = dir.join("Kiri.msi.part");
     let total = if release.size > 0 { Some(release.size) } else { content_length(&release.url) };
     let mut child = curl()
-        .args(["-fsSL", "--retry", "3", "--max-time", "3600", "--max-filesize", &MAX_DOWNLOAD.to_string(), "-o"])
+        .args(["-fsSL", "--connect-timeout", "20", "--retry", "3", "--max-time", "3600", "--max-filesize", &MAX_DOWNLOAD.to_string(), "-o"])
         .arg(&part)
         .arg("--")
         .arg(&release.url)
@@ -1097,6 +1100,29 @@ fn msi_template(msi: &Path) -> io::Result<String> {
 static CANCEL: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static RESTART_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static BG_UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static MANUAL_UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+struct SingleFlightGuard<'a>(&'a AtomicBool);
+
+#[cfg(windows)]
+impl Drop for SingleFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+fn try_enter_single_flight(flag: &AtomicBool) -> Option<SingleFlightGuard<'_>> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| SingleFlightGuard(flag))
+}
 
 #[cfg(windows)]
 fn update_state(state: &str, latest: Option<&str>, error: Option<String>) {
@@ -1124,7 +1150,64 @@ pub fn check_now(manual: bool) {
 }
 
 #[cfg(windows)]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The window came on screen (app.rs, `Ui::show`): keeps when it was last
+/// seen for the check that follows, then writes now (away.rs). A page that
+/// stayed loaded while the window was in the tray dropped what was sent
+/// meanwhile and has nothing coming that would check (`page_kept`), so
+/// after two weeks away it checks now; a new page checks when it loads.
+#[cfg(windows)]
+pub fn window_shown(page_kept: bool) {
+    let now = now_ms();
+    let away = away::shown(crate::engine::swap_last_seen(now), now);
+    crate::engine::enqueue_last_seen(now);
+    if away && page_kept {
+        crate::win::spawn_logged("kiri-update-check", || feed_check(false));
+    }
+}
+
+/// An automatic check's `away`: the whole days since the window was last on
+/// screen, when that is two weeks or more and the person lets Kiri update first
+/// (Settings → About; `kiri update --when-away`). Never triggers while the window
+/// is hidden in the tray. Read before this check notes the window on screen again.
+#[cfg(windows)]
+fn away_now() -> Option<u64> {
+    if !crate::app::is_visible() {
+        return None;
+    }
+    let p = crate::engine::prefs_fast();
+    let now = now_ms();
+    let saved = crate::engine::current_last_seen().or_else(|| p["lastSeen"].as_u64());
+    let days = away::days(away::since(saved, now), now);
+    if !crate::app::is_visible() {
+        return None;
+    }
+    let _ = crate::engine::swap_last_seen(now);
+    crate::engine::enqueue_last_seen(now);
+    days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
+}
+
+/// An update event with `away` when there is one; without the field otherwise.
+#[cfg(windows)]
+fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
+    if let Some(days) = away {
+        ev["away"] = days.into();
+    }
+    ev.to_string()
+}
+
+#[cfg(windows)]
 fn feed_check(manual: bool) {
+    let flag = if manual { &MANUAL_UPDATE_CHECK_RUNNING } else { &BG_UPDATE_CHECK_RUNNING };
+    let Some(_check_guard) = try_enter_single_flight(flag) else {
+        return;
+    };
+    // Two weeks away from the window (away.rs), read before this check counts
+    // as the window being seen.
+    let away = if manual { None } else { away_now() };
     if is_test_build(CURRENT) {
         if manual {
             emit(notice("ok", &trf("Kiri {version} is a test build: it doesn't update itself", &[("version", &CURRENT)])));
@@ -1133,7 +1216,7 @@ fn feed_check(manual: bool) {
         return;
     }
     if let Some(v) = staged() {
-        emit(json!({"type": "updateready", "version": v}).to_string());
+        emit(with_away(json!({"type": "updateready", "version": v}), away));
         return;
     }
     if !manual && crate::engine::prefs()["updateAuto"] == false {
@@ -1144,7 +1227,7 @@ fn feed_check(manual: bool) {
         Ok(mut r) if newer(&r.version, CURRENT) => {
             crate::announce::prepare(&mut r);
             update_state("available", Some(&r.version), None);
-            emit(json!({"type": "update", "release": r, "current": CURRENT, "manual": manual}).to_string());
+            emit(with_away(json!({"type": "update", "release": r, "current": CURRENT, "manual": manual}), away));
         }
         Ok(r) => {
             update_state("uptodate", None, None);
@@ -1164,33 +1247,41 @@ fn feed_check(manual: bool) {
 
 #[cfg(windows)]
 pub fn download_now() {
-    if RUNNING.swap(true, Ordering::SeqCst) {
+    // One slot for the progress and the end: a window hidden in the tray
+    // meanwhile (which drops other events) gets the latest when it opens,
+    // so its download (the update card's, or the update-first screen's)
+    // never shows as stuck part way.
+    let emit = |json: String| crate::engine::emit_coalesced("updatedownload", json);
+    let Some(run_guard) = try_enter_single_flight(&RUNNING) else {
+        emit(json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
         return;
-    }
+    };
     CANCEL.store(false, Ordering::Relaxed);
-    if !crate::win::spawn_logged("kiri-update", || {
-        let result = latest().and_then(|r| {
-            let mut last = Instant::now() - Duration::from_secs(1);
-            download(
-                &r,
-                &mut |got, total| {
-                    if last.elapsed() >= Duration::from_millis(250) {
-                        last = Instant::now();
-                        emit(json!({"type": "updateprogress", "got": got, "total": total}).to_string());
-                    }
-                },
-                &CANCEL,
-            )
-            .map(|()| r.version)
-        });
-        RUNNING.store(false, Ordering::SeqCst);
+    if !crate::win::spawn_logged("kiri-update", move || {
+        let result = {
+            let _guard = run_guard;
+            latest().and_then(|r| {
+                let mut last = Instant::now() - Duration::from_secs(1);
+                download(
+                    &r,
+                    &mut |got, total| {
+                        if last.elapsed() >= Duration::from_millis(250) {
+                            last = Instant::now();
+                            emit(json!({"type": "updateprogress", "got": got, "total": total}).to_string());
+                        }
+                    },
+                    &CANCEL,
+                )
+                .map(|()| r.version)
+            })
+        };
         emit(match result {
             Ok(v) => json!({"type": "updateready", "version": v}).to_string(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => r#"{"type":"updatecancelled"}"#.to_owned(),
             Err(e) => json!({"type": "updateerror", "error": e.to_string()}).to_string(),
         });
     }) {
-        RUNNING.store(false, Ordering::SeqCst);
+        emit(json!({"type": "updateerror", "error": "could not start the update download"}).to_string());
     }
 }
 
@@ -1201,12 +1292,24 @@ pub fn cancel_download() {
 
 #[cfg(windows)]
 pub fn restart_now() {
-    match verify_staged() {
-        Ok(_) => crate::app::Handle.run(|_| {
-            // SAFETY: ends this thread's message loop; run on the window's thread.
-            unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) }
-        }),
-        Err(e) => emit(json!({"type": "updateerror", "error": e.to_string()}).to_string()),
+    if RUNNING.load(Ordering::Acquire) || RESTART_RUNNING.swap(true, Ordering::AcqRel) {
+        emit(json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
+        return;
+    }
+    if !crate::win::spawn_logged("kiri-update-restart", || {
+        match verify_staged() {
+            Ok(_) => crate::app::Handle.run(|_| {
+                // SAFETY: ends this thread's message loop; run on the window's thread.
+                unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) }
+            }),
+            Err(e) => {
+                RESTART_RUNNING.store(false, Ordering::Release);
+                emit(json!({"type": "updateerror", "error": e.to_string()}).to_string());
+            }
+        }
+    }) {
+        RESTART_RUNNING.store(false, Ordering::Release);
+        emit(json!({"type": "updateerror", "error": "could not start the update restart"}).to_string());
     }
 }
 

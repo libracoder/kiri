@@ -179,7 +179,7 @@ fn file_lock(path: &Path) -> io::Result<std::fs::File> {
 /// The settings file as it is: an empty object when there is none yet. A
 /// file that is there but cannot be read, or is not a JSON object, is an
 /// error, so nothing overwrites it and nothing asks.
-fn read(path: &Path) -> io::Result<Value> {
+pub fn read(path: &Path) -> io::Result<Value> {
     match std::fs::read(path) {
         Ok(b) => match serde_json::from_slice::<Value>(&b) {
             Ok(v) if v.is_object() => Ok(v),

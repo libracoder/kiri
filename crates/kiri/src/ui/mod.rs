@@ -36,6 +36,10 @@ use linux::{import, setup, update};
 
 mod announce;
 mod assemble;
+// Linux's window never updates itself: only untouched (fresh) is used there.
+// update.rs's tests check the file `kiri update --when-away` makes with it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod away;
 mod lang;
 #[cfg(unix)]
 mod term;
@@ -538,10 +542,12 @@ pub(crate) fn state_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Kiri opening for the first time on this account: no settings were saved
-/// before this run. Worked out on the first read, before anything is saved.
+/// before this run (when the window was last on screen and `kiri update
+/// --when-away` don't count: away.rs, untouched). Worked out on the first
+/// read, before anything is saved.
 fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists()))
+    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists() || std::fs::read(&p).is_ok_and(|b| away::untouched(&b))))
 }
 
 /// The language step, once: on a first start, or after an update that
@@ -565,14 +571,20 @@ fn prefs_path() -> Option<std::path::PathBuf> {
     Some(dir.join("ui.json"))
 }
 
-/// The settings, with the defaults for what the person hasn't picked: Kiri
-/// starts dark until Settings → Appearance says otherwise.
-pub(crate) fn prefs() -> serde_json::Value {
+/// Raw settings from ~/.kiri/ui.json without spawning `launchctl`.
+fn prefs_raw() -> serde_json::Value {
     fresh();
     let mut p: serde_json::Value = prefs_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
     if !p.is_object() {
         p = serde_json::json!({});
     }
+    p
+}
+
+/// The settings, with the defaults for what the person hasn't picked: Kiri
+/// starts dark until Settings → Appearance says otherwise.
+pub(crate) fn prefs() -> serde_json::Value {
+    let mut p = prefs_raw();
     if p.get("theme").is_none() {
         p["theme"] = "dark".into();
     }
@@ -852,7 +864,7 @@ fn star_unsaved(e: &std::io::Error) {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -887,6 +899,169 @@ fn set_pref(name: &str, value: serde_json::Value) {
     if name == "lang" {
         window::relang();
     }
+}
+
+/// The Mac's window is on screen: shown, and not closed since (mac.rs).
+/// Minimised or hidden with ⌘H still counts. What "seen" means for
+/// `lastSeen` (away.rs); Windows keeps its own (kiri-win's app.rs).
+#[cfg(target_os = "macos")]
+static ON_SCREEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// In-memory `lastSeen` seeded once at startup so the AppKit main thread never
+/// reads `ui.json`, spawns `launchctl`, or takes the file lock in [`window_shown`].
+#[cfg(target_os = "macos")]
+static LAST_SEEN: std::sync::Mutex<Option<Option<u64>>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static PENDING_LAST_SEEN: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static LAST_SEEN_SAVING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub(super) fn seed_last_seen() {
+    static SEEDED: std::sync::Once = std::sync::Once::new();
+    SEEDED.call_once(|| {
+        let val = prefs_raw()["lastSeen"].as_u64();
+        let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(val);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn current_last_seen() -> Option<u64> {
+    seed_last_seen();
+    LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flatten()
+}
+
+#[cfg(target_os = "macos")]
+fn swap_last_seen(now: u64) -> Option<u64> {
+    seed_last_seen();
+    let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = slot.flatten();
+    *slot = Some(Some(now));
+    prev
+}
+
+/// Persists `lastSeen` asynchronously through a coalescing single-flight worker
+/// so UI threads stay non-blocking and later timestamps never get overwritten by earlier ones.
+#[cfg(target_os = "macos")]
+fn enqueue_last_seen(now: u64) {
+    *PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+    if LAST_SEEN_SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("kiri-last-seen".into())
+        .spawn(|| loop {
+            let next = PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let Some(ts) = next else {
+                LAST_SEEN_SAVING.store(false, Ordering::Release);
+                if PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+                    && !LAST_SEEN_SAVING.swap(true, Ordering::AcqRel)
+                {
+                    continue;
+                }
+                return;
+            };
+            save_last_seen(ts);
+        })
+        .is_err()
+    {
+        LAST_SEEN_SAVING.store(false, Ordering::Release);
+    }
+}
+
+/// The window came on screen (mac.rs: at launch and in show_window). Keeps
+/// when it was last seen for the check that follows, then writes now
+/// (away.rs). A page that stayed loaded while the window was closed
+/// (`page_kept`) has nothing coming that would check, so after two weeks away
+/// it checks now; a new page checks when it loads.
+#[cfg(target_os = "macos")]
+pub(super) fn window_shown(page_kept: bool) {
+    if ON_SCREEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let now = now_ms();
+    let before = swap_last_seen(now);
+    let away = away::shown(before, now);
+    enqueue_last_seen(now);
+    if away && page_kept {
+        std::thread::spawn(|| feed_check(false));
+    }
+}
+
+/// The window closed (mac.rs, `windowWillClose:`).
+#[cfg(target_os = "macos")]
+pub(super) fn window_closed() {
+    ON_SCREEN.store(false, Ordering::SeqCst);
+}
+
+/// `lastSeen` in ui.json, quietly: no notice when it can't be saved, none of
+/// the defaults prefs() fills in, and not through set_pref, whose names are
+/// the page's to save.
+#[cfg(target_os = "macos")]
+fn save_last_seen(now: u64) {
+    let Some(path) = prefs_path() else { return };
+    // A first start is told apart before the file first exists.
+    fresh();
+    save_last_seen_at(&path, now);
+}
+
+/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
+/// valid JSON object; leaves corrupted, unreadable, or non-object files untouched.
+#[cfg(target_os = "macos")]
+fn save_last_seen_at(path: &std::path::Path, now: u64) {
+    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
+    if let Some(e) = unlocked {
+        diag::warn!("lastSeen: saved without the file lock", error = e);
+    }
+    let mut all = match crate::star::read(path) {
+        Ok(v) => v,
+        Err(e) => {
+            diag::warn!("lastSeen: not saved so existing settings stay untouched", path = path.display(), error = e);
+            return;
+        }
+    };
+    all["lastSeen"] = now.into();
+    if let Err(e) = crate::star::write(path, &all) {
+        diag::warn!("lastSeen: could not write settings", path = path.display(), error = e);
+    }
+}
+
+/// An automatic check's `away`: the whole days since the window was last on
+/// screen, when that is two weeks or more and the person lets Kiri update first
+/// (Settings → About; `kiri update --when-away`). Never triggers while the window
+/// is off screen. Read before this check notes the window on screen again.
+#[cfg(target_os = "macos")]
+fn away_now() -> Option<u64> {
+    if !ON_SCREEN.load(Ordering::SeqCst) {
+        return None;
+    }
+    let p = prefs_raw();
+    let now = now_ms();
+    let saved = current_last_seen().or_else(|| p["lastSeen"].as_u64());
+    let days = away::days(away::since(saved, now), now);
+    if !ON_SCREEN.load(Ordering::SeqCst) {
+        return None;
+    }
+    let _ = swap_last_seen(now);
+    enqueue_last_seen(now);
+    days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
+}
+
+/// An update event with `away` when there is one; without the field
+/// otherwise, as before.
+fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
+    if let Some(days) = away {
+        ev["away"] = days.into();
+    }
+    ev.to_string()
 }
 
 
@@ -1515,6 +1690,12 @@ fn feed_check(manual: bool) {
 }
 
 fn feed_check_inner(manual: bool) {
+    // Two weeks away from the window (away.rs), read before this check counts
+    // as the window being seen. The Mac only: Linux's window never updates itself.
+    #[cfg(target_os = "macos")]
+    let away = if manual { None } else { away_now() };
+    #[cfg(not(target_os = "macos"))]
+    let away: Option<u64> = None;
     // Kiri Dev is rebuilt from source, never updated from the feed, unless
     // KIRI_UPDATE_URL names a test feed (to try the update card and What's new).
     if crate::flavor::dev() && std::env::var_os("KIRI_UPDATE_URL").is_none() {
@@ -1534,7 +1715,7 @@ fn feed_check_inner(manual: bool) {
         return;
     }
     if let Some(v) = update::staged() {
-        emit(serde_json::json!({"type": "updateready", "version": v}).to_string());
+        emit(with_away(serde_json::json!({"type": "updateready", "version": v}), away));
         return;
     }
     if !manual && prefs()["updateAuto"] == false {
@@ -1560,7 +1741,7 @@ fn feed_check_inner(manual: bool) {
         Ok(r) if update::newer(&r.version, env!("CARGO_PKG_VERSION")) => {
             let r = with_announce(r);
             update_state("available", Some(&r.version), None);
-            emit(serde_json::json!({"type": "update", "release": r, "current": env!("CARGO_PKG_VERSION"), "manual": manual}).to_string());
+            emit(with_away(serde_json::json!({"type": "update", "release": r, "current": env!("CARGO_PKG_VERSION"), "manual": manual}), away));
         }
         Ok(r) => {
             update_state("uptodate", None, None);
@@ -1604,11 +1785,16 @@ fn announce_installed(_: Option<update::Release>) {
 /// Download on the card: fetches, checks and stages the release in the
 /// background, reporting progress a few times a second.
 fn update_download() {
+    update_download_with(emit);
+}
+
+fn update_download_with(emit_fn: fn(String)) {
     let Some(run_guard) = crate::update::try_enter_single_flight(&UPDATE_RUNNING) else {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
         return;
     };
     UPDATE_CANCEL.store(false, Ordering::Relaxed);
-    let _ = std::thread::Builder::new().name("kiri-update".into()).spawn(move || {
+    if let Err(e) = std::thread::Builder::new().name("kiri-update".into()).spawn(move || {
         let result = {
             let _guard = run_guard;
             update::latest().and_then(|r| {
@@ -1618,7 +1804,7 @@ fn update_download() {
                     &mut |got, total| {
                         if last.elapsed() >= Duration::from_millis(250) {
                             last = std::time::Instant::now();
-                            emit(serde_json::json!({"type": "updateprogress", "got": got, "total": total}).to_string());
+                            emit_fn(serde_json::json!({"type": "updateprogress", "got": got, "total": total}).to_string());
                         }
                     },
                     &UPDATE_CANCEL,
@@ -1626,21 +1812,29 @@ fn update_download() {
                 .map(|()| r.version)
             })
         };
-        emit(match result {
+        emit_fn(match result {
             Ok(v) => serde_json::json!({"type": "updateready", "version": v}).to_string(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => r#"{"type":"updatecancelled"}"#.to_owned(),
             Err(e) => serde_json::json!({"type": "updateerror", "error": e.to_string()}).to_string(),
         });
-    });
+    }) {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": format!("could not start the update download: {e}")}).to_string());
+    }
 }
 
 /// Restart now: the staged app goes in, the engine restarts on it, and the
 /// new window opens once this one has quit.
 fn update_restart() {
+    update_restart_with(emit);
+}
+
+fn update_restart_with(emit_fn: fn(String)) {
     let Some(_run_guard) = crate::update::try_enter_single_flight(&UPDATE_RUNNING) else {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
         return;
     };
     let Some(_restart_guard) = crate::update::try_enter_single_flight(&ENGINE_RESTART_RUNNING) else {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": "an engine restart is already in progress"}).to_string());
         return;
     };
     match update::install_staged() {
@@ -1652,7 +1846,7 @@ fn update_restart() {
             reopen_after_exit();
             window::quit();
         }
-        Err(e) => emit(serde_json::json!({"type": "updateerror", "error": e.to_string()}).to_string()),
+        Err(e) => emit_fn(serde_json::json!({"type": "updateerror", "error": e.to_string()}).to_string()),
     }
 }
 
@@ -2481,6 +2675,34 @@ mod tests {
         // Check for updates automatically stays off across launches.
         super::set_pref("updateAuto", false.into());
         assert_eq!(super::prefs()["updateAuto"], false);
+        // So does Update first after two weeks away; when the window was last
+        // on screen is the app's to write, never the page's.
+        super::set_pref("updateAway", false.into());
+        assert_eq!(super::prefs()["updateAway"], false);
+        super::set_pref("lastSeen", 5.into());
+        assert_eq!(super::prefs().get("lastSeen"), None);
+        #[cfg(target_os = "macos")]
+        {
+            super::save_last_seen(1_800_000_000_000);
+            let p = super::prefs();
+            assert_eq!((p["lastSeen"].as_u64(), p["updateAway"].as_bool(), p["font"].as_str()), (Some(1_800_000_000_000), Some(false), Some("Georgia")), "the other settings stay");
+
+            // Corrupted or non-object ui.json must never be wiped by save_last_seen_at.
+            let bad = dir.join("bad-ui.json");
+            std::fs::write(&bad, b"not json").unwrap();
+            super::save_last_seen_at(&bad, 1_900_000_000_000);
+            assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
+
+            let non_obj = dir.join("arr-ui.json");
+            std::fs::write(&non_obj, b"[1,2]").unwrap();
+            super::save_last_seen_at(&non_obj, 1_900_000_000_000);
+            assert_eq!(std::fs::read(&non_obj).unwrap(), b"[1,2]");
+
+            // Off-screen recheck must never emit away.
+            let was_on = super::ON_SCREEN.swap(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(super::away_now(), None);
+            super::ON_SCREEN.store(was_on, std::sync::atomic::Ordering::SeqCst);
+        }
         super::set_pref("forgeSkip", "0.1.1".into());
         super::set_pref("forgeSnoozeUntil", 1700000000000u64.into());
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
@@ -2510,6 +2732,28 @@ mod tests {
         super::set_pref("crashReports", false.into());
         assert_eq!(super::prefs().get("crashReportsSince"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_update_guards_emit_updateerror_instead_of_dropping() {
+        static EMITTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn record(s: String) {
+            EMITTED.lock().unwrap().push(s);
+        }
+        EMITTED.lock().unwrap().clear();
+
+        let _upd = crate::update::try_enter_single_flight(&super::UPDATE_RUNNING).expect("update flag free");
+        super::update_download_with(record);
+        super::update_restart_with(record);
+        drop(_upd);
+
+        let _eng = crate::update::try_enter_single_flight(&super::ENGINE_RESTART_RUNNING).expect("engine flag free");
+        super::update_restart_with(record);
+        drop(_eng);
+
+        let events: Vec<serde_json::Value> = EMITTED.lock().unwrap().drain(..).map(|s| serde_json::from_str(&s).unwrap()).collect();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e["type"] == "updateerror"));
     }
 
     #[test]
@@ -2866,7 +3110,9 @@ fn handle_with(
             Ok(())
         }
         "updaterestart" => {
-            std::thread::spawn(update_restart);
+            if let Err(e) = std::thread::Builder::new().name("kiri-update-restart".into()).spawn(update_restart) {
+                emit(serde_json::json!({"type": "updateerror", "error": format!("could not start the update restart: {e}")}).to_string());
+            }
             Ok(())
         }
         // What's new: the feed names the page; notes_url_ok says which open.
