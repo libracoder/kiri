@@ -657,3 +657,5 @@ crates/kiri-init/src/linux/copy.rs::pack_layer_round_trip_untar_in_to_pack_layer
 crates/kiri/src/daemon/vmlink.rs::hello_store_id_parses_and_validates_format_and_protocol	#1217	VmLink lacked Hello.store_id wire validation and protocol version enforcement
 crates/kiri/src/daemon/vmlink.rs::layer_inventory_parses_wire_entries_and_rejects_malformed_lines	#1217	VmLink::layer_inventory lacked wire RPC decoding and strict entry validation
 crates/kiri/src/daemon/vmlink.rs::pack_layer_from_stream_transfers_chunks_and_surfaces_errors	#1217	VmLink::pack_layer lacked COPY_PORT PACK_LAYER chunk streaming and pre/post-stream Msg::Error propagation
+crates/kiri/src/daemon/api.rs::ps_publish_and_expose_filters_match_like_docker	#1245	GET /containers/json rejected publish and expose container filters as unknown instead of matching bound host ports and exposed container ports with OR-within-key and AND-across-keys semantics
+crates/kiri/src/daemon/api.rs::ps_publish_and_expose_invalid_filters_return_bad_request_400	#1245	GET /containers/json lacked upfront 400 Bad Request validation for malformed publish and expose port, range, and protocol filter values

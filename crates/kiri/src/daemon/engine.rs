@@ -10879,6 +10879,20 @@ impl Engine {
         self.lock().containers.get_mut(id).unwrap().status = status;
     }
 
+    pub(super) fn mark_running_with_ports_for_test(
+        &self,
+        id: &str,
+        ip: [u8; 4],
+        bound: Vec<(super::ports::Binding, String, u16)>,
+    ) {
+        let mut st = self.lock();
+        let c = st.containers.get_mut(id).unwrap();
+        c.status = Status::Running;
+        c.ip = Some(ip);
+        c.first_if = Some(0);
+        c.forwards = Some(super::ports::Forwards::test_dummy(bound, None, || {}));
+    }
+
     pub(super) fn exit_for_test(&self, id: &str, code: i32) {
         self.on_event(Event::Exited { id, code, oom: false });
     }

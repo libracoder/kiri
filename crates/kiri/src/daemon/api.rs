@@ -4592,11 +4592,104 @@ fn spec_wsl_distro(spec: &super::engine::Spec) -> Option<String> {
     None
 }
 
+/// One parsed `publish` or `expose` container-list filter entry:
+/// `<port>[/<proto>]` or `<start>-<end>[/<proto>]` (`tcp`, `udp`, or `sctp`,
+/// defaulting to `tcp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PortFilter {
+    start: u16,
+    end: u16,
+    proto: &'static str,
+}
+
+impl PortFilter {
+    fn parse(key: &str, raw: &str) -> Result<Self, Error> {
+        if raw.contains(':') {
+            return Err(Error::BadRequest(format!("filter for '{key}' should not contain ':': {raw}")));
+        }
+        let (range_part, proto) = match raw.split_once('/') {
+            Some((r, p)) => {
+                let proto = match p.to_ascii_lowercase().as_str() {
+                    "tcp" => "tcp",
+                    "udp" => "udp",
+                    "sctp" => "sctp",
+                    _ => return Err(Error::BadRequest(format!("invalid filter '{key}={raw}': invalid protocol '{p}'"))),
+                };
+                (r, proto)
+            }
+            None => (raw, "tcp"),
+        };
+        let parse_num = |s: &str| -> Result<u16, Error> {
+            s.parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0 && s.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| Error::BadRequest(format!("invalid filter '{key}={raw}': invalid port '{s}'")))
+        };
+        let (start, end) = match range_part.split_once('-') {
+            Some((lo, hi)) => {
+                let start = parse_num(lo)?;
+                let end = parse_num(hi)?;
+                if end < start {
+                    return Err(Error::BadRequest(format!("invalid filter '{key}={raw}': invalid port range '{range_part}'")));
+                }
+                (start, end)
+            }
+            None => {
+                let port = parse_num(range_part)?;
+                (port, port)
+            }
+        };
+        Ok(Self { start, end, proto })
+    }
+
+    fn matches(self, port: u16, proto: &str) -> bool {
+        (self.start..=self.end).contains(&port) && self.proto.eq_ignore_ascii_case(proto)
+    }
+}
+
+fn parse_port_filters(f: &Filters, key: &str) -> Result<Vec<PortFilter>, Error> {
+    f.values(key)
+        .map(|vals| vals.iter().map(|v| PortFilter::parse(key, v)).collect())
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// Matches active bound host ports (`PublicPort` + `Type`); stopped
+/// containers and `--network host` containers have no active bindings (`Ports`
+/// is empty), matching Docker's `publish` filter.
+fn matches_published(c: &Container, filters: &[PortFilter]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let Some(fw) = &c.forwards else { return false };
+    fw.bound
+        .iter()
+        .any(|(b, _, host_port)| filters.iter().any(|pf| pf.matches(*host_port, &b.proto)))
+}
+
+/// Matches the container's exposed ports: image/create `ExposedPorts`
+/// (`c.spec.exposed`) plus published container ports (`c.spec.ports`).
+fn matches_exposed(c: &Container, filters: &[PortFilter]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    if c.spec.ports.iter().any(|b| filters.iter().any(|pf| pf.matches(b.container_port, &b.proto))) {
+        return true;
+    }
+    c.spec.exposed.iter().any(|key| {
+        let (port_str, proto) = key.split_once('/').unwrap_or((key.as_str(), "tcp"));
+        let Ok(port) = port_str.parse::<u16>() else { return false };
+        filters.iter().any(|pf| pf.matches(port, proto))
+    })
+}
+
 fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health"])?;
+    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health", "publish", "expose"])?;
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
         return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
     }
+    let publish_filters = parse_port_filters(&f, "publish")?;
+    let expose_filters = parse_port_filters(&f, "expose")?;
     let limit = match req.query("limit").filter(|v| !v.is_empty()) {
         Some(v) => {
             let n = v
@@ -4633,7 +4726,9 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
                     || c.spec.extra_networks.iter().any(|x| networks.iter().find(|n| n.name == x.name).is_some_and(|n| n.name == v || n.id.starts_with(v)))
             })
             && f.any("volume", |v| c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|n| n == v) || c.spec.mount_info.iter().any(|m| m["Destination"] == v || m["Source"] == v))
-            && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()));
+            && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()))
+            && matches_published(c, &publish_filters)
+            && matches_exposed(c, &expose_filters);
         if !keep {
             return None;
         }
@@ -10971,5 +11066,357 @@ mod resources_disk_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod ps_port_filter_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn put_image_with_ports(engine: &Engine, name: &str, exposed: Value) {
+        let cfg = json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["true"], "ExposedPorts": exposed}
+        });
+        let mut w = engine.store.ingest().unwrap();
+        io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(name.to_owned(), &digest, &cfg, Vec::new()))
+            .unwrap();
+    }
+
+    fn create_ctr(engine: &Engine, name: &str, body: Value) -> String {
+        let req = Request::internal(
+            "POST",
+            "/containers/create",
+            &[("name", name)],
+            serde_json::to_vec(&body).unwrap(),
+        );
+        create(&req, engine).unwrap()["Id"].as_str().unwrap().to_owned()
+    }
+
+    fn binding(container_port: u16, proto: &str, host_port: u16) -> super::super::ports::Binding {
+        super::super::ports::Binding {
+            container_port,
+            proto: proto.to_owned(),
+            host_ip: String::new(),
+            host_port,
+        }
+    }
+
+    fn ps_names(engine: &Engine, all: bool, filters_json: &str) -> Vec<String> {
+        let mut query = vec![("filters", filters_json)];
+        if all {
+            query.push(("all", "1"));
+        }
+        let req = Request::internal("GET", "/containers/json", &query, Vec::new());
+        let mut names: Vec<String> = list(&req, engine)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["Names"][0].as_str().unwrap().trim_start_matches('/').to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn ps_publish_and_expose_filters_match_like_docker() {
+        let dir = std::env::temp_dir().join(format!("kiri-ps-port-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+        put_image_with_ports(&engine, "plain:1", json!({}));
+        put_image_with_ports(&engine, "demo:web", json!({"80/tcp": {}, "53/udp": {}, "132/SCTP": {}}));
+
+        // 1. Running container with explicit TCP + UDP host bindings and `--expose`.
+        let explicit_id = create_ctr(
+            &engine,
+            "c_explicit",
+            json!({
+                "Image": "plain:1",
+                "ExposedPorts": {"8443/tcp": {}},
+                "HostConfig": {
+                    "PortBindings": {
+                        "80/tcp": [{"HostIp": "", "HostPort": "8080"}],
+                        "53/udp": [{"HostIp": "", "HostPort": "15353"}]
+                    }
+                }
+            }),
+        );
+        engine.mark_running_with_ports_for_test(
+            &explicit_id,
+            [10, 88, 0, 2],
+            vec![
+                (binding(80, "tcp", 8080), "0.0.0.0".into(), 8080),
+                (binding(53, "udp", 15353), "0.0.0.0".into(), 15353),
+            ],
+        );
+
+        // 2. Running container with ephemeral `-p 0:8081` bound to host port 49152.
+        let eph_id = create_ctr(
+            &engine,
+            "c_ephemeral",
+            json!({
+                "Image": "plain:1",
+                "HostConfig": {"PortBindings": {"8081/tcp": [{"HostIp": "", "HostPort": "0"}]}}
+            }),
+        );
+        engine.mark_running_with_ports_for_test(
+            &eph_id,
+            [10, 88, 0, 3],
+            vec![(binding(8081, "tcp", 0), "0.0.0.0".into(), 49152)],
+        );
+
+        // 3. Running container with `-P` (`PublishAllPorts`) from image `EXPOSE`.
+        let pall_id = create_ctr(
+            &engine,
+            "c_publish_all",
+            json!({"Image": "demo:web", "HostConfig": {"PublishAllPorts": true}}),
+        );
+        engine.mark_running_with_ports_for_test(
+            &pall_id,
+            [10, 88, 0, 4],
+            vec![
+                (binding(80, "tcp", 0), "0.0.0.0".into(), 49200),
+                (binding(53, "udp", 0), "0.0.0.0".into(), 49201),
+            ],
+        );
+
+        // 4. Running container with image `EXPOSE` + `--expose 9000` only (nothing published).
+        let exp_only_id = create_ctr(
+            &engine,
+            "c_expose_only",
+            json!({"Image": "demo:web", "ExposedPorts": {"9000": {}}}),
+        );
+        engine.mark_running_for_test(&exp_only_id, [10, 88, 0, 5]);
+
+        // 5. Running `--network host` container with `-p 18081:80`: no bound forwarders (#764).
+        let host_id = create_ctr(
+            &engine,
+            "c_host",
+            json!({
+                "Image": "plain:1",
+                "HostConfig": {
+                    "NetworkMode": "host",
+                    "PortBindings": {"18081/tcp": [{"HostIp": "", "HostPort": "18081"}]}
+                }
+            }),
+        );
+        engine.mark_running_for_test(&host_id, [0; 4]);
+
+        // 6. Created (never started) container with `-p 8080:80` and `--expose 7070/udp`.
+        let _created_id = create_ctr(
+            &engine,
+            "c_created",
+            json!({
+                "Image": "plain:1",
+                "ExposedPorts": {"7070/udp": {}},
+                "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}}
+            }),
+        );
+
+        // 7. Exited container that was previously running with `-p 8080:80` and `--expose 7071`.
+        let exited_id = create_ctr(
+            &engine,
+            "c_exited",
+            json!({
+                "Image": "plain:1",
+                "ExposedPorts": {"7071/tcp": {}},
+                "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}}
+            }),
+        );
+        engine.mark_running_with_ports_for_test(
+            &exited_id,
+            [10, 88, 0, 6],
+            vec![(binding(80, "tcp", 8080), "0.0.0.0".into(), 8080)],
+        );
+        engine.exit_for_test(&exited_id, 0);
+
+        // `publish` checks bound host port + protocol (case-insensitive, default tcp).
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080/tcp"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080/TCP"]}"#), ["c_explicit"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["8080/udp"]}"#).is_empty());
+        assert!(ps_names(&engine, false, r#"{"publish":["8080/sctp"]}"#).is_empty());
+        assert!(ps_names(&engine, false, r#"{"publish":["80"]}"#).is_empty(), "container port must not match publish");
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["15353/udp"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["15353/UDP"]}"#), ["c_explicit"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["15353"]}"#).is_empty(), "default tcp must not match udp");
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8000-8100"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080-8080"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["15350-15360/udp"]}"#), ["c_explicit"]);
+
+        // Ephemeral `-p 0:8081` and `-P` match by actual bound host port.
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["49152"]}"#), ["c_ephemeral"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["8081"]}"#).is_empty());
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["49200"]}"#), ["c_publish_all"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["49201/udp"]}"#), ["c_publish_all"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["49201"]}"#).is_empty());
+
+        // Host-network container and stopped containers have no active bindings (`Ports: []`).
+        assert!(ps_names(&engine, false, r#"{"publish":["18081"]}"#).is_empty());
+        assert_eq!(ps_names(&engine, true, r#"{"publish":["8080"]}"#), ["c_explicit"]);
+
+        // Legacy map-style filter object and OR semantics within `publish`.
+        assert_eq!(ps_names(&engine, false, r#"{"publish":{"8080":true}}"#), ["c_explicit"]);
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":{"8080":false}}"#),
+            ["c_ephemeral", "c_explicit", "c_expose_only", "c_host", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["1-65535"]}"#),
+            ["c_ephemeral", "c_explicit", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080","49152","49201/udp"]}"#),
+            ["c_ephemeral", "c_explicit", "c_publish_all"]
+        );
+
+        // `expose` checks image EXPOSE + `--expose` + `-p` container port, running and stopped (`--all`).
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["80"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["80/tcp"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["80/TCP"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert!(ps_names(&engine, false, r#"{"expose":["80/udp"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["53/udp"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert!(ps_names(&engine, false, r#"{"expose":["53"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["132/sctp"]}"#),
+            ["c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["132/SCTP"]}"#),
+            ["c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["70-90"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["8443"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["8081"]}"#), ["c_ephemeral"]);
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["9000"]}"#), ["c_expose_only"]);
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["18081"]}"#), ["c_host"]);
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["1-65535"]}"#),
+            ["c_ephemeral", "c_explicit", "c_expose_only", "c_host", "c_publish_all"]
+        );
+
+        // Stopped containers appear under `expose` when `--all` is set.
+        assert!(ps_names(&engine, false, r#"{"expose":["7070/udp"]}"#).is_empty());
+        assert_eq!(ps_names(&engine, true, r#"{"expose":["7070/udp"]}"#), ["c_created"]);
+        assert_eq!(ps_names(&engine, true, r#"{"expose":["7071"]}"#), ["c_exited"]);
+        assert_eq!(
+            ps_names(&engine, true, r#"{"expose":["80"]}"#),
+            ["c_created", "c_exited", "c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["8443","8081"]}"#),
+            ["c_ephemeral", "c_explicit"]
+        );
+
+        // AND semantics across `publish` and `expose`.
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080"],"expose":["8443"]}"#),
+            ["c_explicit"]
+        );
+        assert!(ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080","49152"],"expose":["8081"]}"#),
+            ["c_ephemeral"]
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ps_publish_and_expose_invalid_filters_return_bad_request_400() {
+        let dir = std::env::temp_dir().join(format!("kiri-ps-port-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+
+        let invalid = [
+            "",
+            "0",
+            "0/tcp",
+            "0-80",
+            "80-0",
+            "abc",
+            "99999",
+            "65536",
+            "8000-70000",
+            "8080-8000",
+            "8080/icmp",
+            "8080/",
+            "/tcp",
+            "-80",
+            "80-",
+            "+80",
+            "8080/tcp/extra",
+            "8080:80",
+            "80-81-82",
+        ];
+
+        for key in ["publish", "expose"] {
+            for bad in invalid {
+                let filters_json = json!({key: [bad]}).to_string();
+                let req = Request::internal("GET", "/containers/json", &[("filters", &filters_json)], Vec::new());
+                assert!(
+                    matches!(list(&req, &engine), Err(Error::BadRequest(_))),
+                    "{key}={bad:?} must return Error::BadRequest"
+                );
+            }
+            let mixed_json = json!({key: ["8080", "abc"]}).to_string();
+            let req = Request::internal("GET", "/containers/json", &[("filters", &mixed_json)], Vec::new());
+            assert!(
+                matches!(list(&req, &engine), Err(Error::BadRequest(_))),
+                "{key} with valid and invalid values must return Error::BadRequest"
+            );
+        }
+
+        // Verify HTTP status 400 over the real request router (`serve`).
+        for raw_filters in [r#"{"publish":["abc"]}"#, r#"{"expose":["8080/icmp"]}"#, r#"{"publish":["0"]}"#] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            let encoded: String = raw_filters
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            client
+                .write_all(
+                    format!("GET /v1.47/containers/json?filters={encoded} HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .unwrap();
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            served.join().unwrap().unwrap();
+            let status_line = raw.lines().next().unwrap();
+            assert!(status_line.starts_with("HTTP/1.1 400 "), "got {status_line:?} for {raw_filters}");
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

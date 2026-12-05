@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1245 Engine: support `publish` and `expose` filters on `GET /containers/json` (unreleased)
+- Fixes: no issue (`GET /containers/json` rejected `publish` and `expose` container filters as unknown filter keys; adds `PortFilter` supporting `<port>[/<proto>]` and `<start>-<end>[/<proto>]` with default `tcp` and case-insensitive `tcp`/`udp`/`sctp` plus upfront `400 Bad Request` validation, matches `publish` against active bound host ports (`c.forwards.bound`) so stopped and `--network host` containers do not match as in Docker, matches `expose` against `c.spec.exposed` and `c.spec.ports` container ports across running and `--all` containers, and preserves OR semantics within a key and AND semantics across filter keys)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::ps_publish_and_expose_filters_match_like_docker`, `crates/kiri/src/daemon/api.rs::ps_publish_and_expose_invalid_filters_return_bad_request_400`
+
 ### #1217 Storage (Phase 3B.1-A): bump agent protocol to 15 with `.store-id`, `LayerInventory`, and `PACK_LAYER` (unreleased)
 - Fixes: #1217 (foundational protocol and guest agent support for single-copy layer storage: bumps `kiri-proto::PROTOCOL` from `14` to `15`, extends `Hello` with `store_id`, adds `Msg::LayerInventoryQuery` / `Msg::LayerInventory` and `copy_op::PACK_LAYER`, persists `<DATA>/.store-id` atomically from `/dev/urandom` in `kiri-init`, scans committed `.done` layer inventory in `kiri-init`, implements symlink-confined chroot `pack_layer_job` streaming deterministic OCI tars via `kiri_proto::layertar` preserving whiteouts, opaque dirs, hardlinks, nanosecond PAX mtimes, and `security.*`/`user.*` xattrs while stripping `trusted.*`, and exposes `store_id()`, `layer_inventory()`, and `pack_layer()` on `VmLink`)
 - Caused: none known
