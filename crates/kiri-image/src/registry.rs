@@ -1390,6 +1390,12 @@ impl Client {
         // Newly downloaded blobs in this pull, cleaned up if `diff_ids` or
         // `put_image` rejects the image (unless cancelled).
         let fetched: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let cleanup_fetched = |pins: &Mutex<Vec<Pin>>, fetched: &Mutex<Vec<String>>| {
+            pins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for d in fetched.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                let _ = store.remove_if_unused(d);
+            }
+        };
         // Bounded: the manifest declares the size, and a config is small.
         let fetch_config = || -> Result<(), Error> {
             let _on = cancel.enter();
@@ -1408,9 +1414,26 @@ impl Client {
         // kept, as Docker keeps it.)
         let mirror = (target.registry != name.registry).then(|| target.registry.clone());
         if mirror.is_some() {
-            fetch_config().map_err(|e| if cancel.is_cancelled() { Error::Cancelled } else { e })?;
-            let cfg: ImageConfig = serde_json::from_slice(&store.read_config(&config.digest)?).map_err(|e| Error::Manifest(e.to_string()))?;
+            if let Err(e) = fetch_config() {
+                cleanup_fetched(&pins, &fetched);
+                return Err(if cancel.is_cancelled() { Error::Cancelled } else { e });
+            }
+            let cfg_bytes = match store.read_config(&config.digest) {
+                Ok(b) => b,
+                Err(e) => {
+                    cleanup_fetched(&pins, &fetched);
+                    return Err(e.into());
+                }
+            };
+            let cfg: ImageConfig = match serde_json::from_slice(&cfg_bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    cleanup_fetched(&pins, &fetched);
+                    return Err(Error::Manifest(e.to_string()));
+                }
+            };
             if cfg.os.as_deref() != Some(platform.os.as_str()) || cfg.architecture.as_deref() != Some(platform.architecture.as_str()) {
+                cleanup_fetched(&pins, &fetched);
                 return Err(Error::NoPlatform { wanted: platform.to_string(), available: vec![format!("{}/{}", cfg.os.as_deref().unwrap_or_default(), cfg.architecture.as_deref().unwrap_or_default())] });
             }
         }
@@ -1484,22 +1507,25 @@ impl Client {
         });
         // Cancelled: whatever a stopped download said, that's why.
         if cancel.is_cancelled() {
+            cleanup_fetched(&pins, &fetched);
             return Err(Error::Cancelled);
         }
         if let Some(e) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            cleanup_fetched(&pins, &fetched);
             return Err(e);
         }
         let mut pins = pins.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut fetched = fetched.into_inner().unwrap_or_else(|e| e.into_inner());
         let cleanup = |pins: &mut Vec<Pin>, fetched: &[String], e: Error| -> Error {
-            if cancel.is_cancelled() || matches!(e, Error::Cancelled) {
-                return Error::Cancelled;
-            }
             pins.clear();
             for d in fetched {
                 let _ = store.remove_if_unused(d);
             }
-            e
+            if cancel.is_cancelled() || matches!(e, Error::Cancelled) {
+                Error::Cancelled
+            } else {
+                e
+            }
         };
 
         let cfg_bytes = match store.read_config(&config.digest) {
@@ -5404,5 +5430,78 @@ mod tests {
         assert_eq!(media_type, "application/vnd.oci.image.manifest.v2+json");
         assert!(got.starts_with(b"{\"schemaVersion\":2"));
         assert_eq!(server.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn failed_pull_cleans_up_partially_downloaded_blobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": ["sha256:0000000000000000000000000000000000000000000000000000000000000000"]},
+        }))
+        .unwrap();
+        let cfg_digest = sha256_digest(&cfg_bytes);
+        let missing_layer = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v2+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_bytes.len()},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": missing_layer, "size": 123}],
+        }))
+        .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let cfg_path_suffix = format!("/blobs/{cfg_digest}");
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut c = stream;
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                if path == "/v2/" {
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if path.contains("/manifests/") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v2+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        manifest_bytes.len()
+                    );
+                    let _ = c.write_all(hdr.as_bytes());
+                    let _ = c.write_all(&manifest_bytes);
+                } else if path.ends_with(&cfg_path_suffix) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        cfg_bytes.len()
+                    );
+                    let _ = c.write_all(hdr.as_bytes());
+                    let _ = c.write_all(&cfg_bytes);
+                } else {
+                    let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                let _ = c.flush();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kiri-pull-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let name = Reference::parse(&format!("{host}/team/app:1")).unwrap();
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let res = test_client().pull_from(&store, &name, &[(name.clone(), None)], &platform, &|_| {}, &Cancel::new());
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        srv.join().unwrap();
+
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(std::fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0, "failed pull left config blob behind");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

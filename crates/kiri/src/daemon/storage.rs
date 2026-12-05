@@ -662,6 +662,7 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     }
     let _guard = Guard;
     let t0 = Instant::now();
+    let _ = engine.prune_blobs();
     let root = engine.store.root();
     let before = data_img_allocated(root).unwrap_or(0);
     let (trimmed, raw_in_use, capacity) = engine.trim_disk().map_err(Error::Io)?;
@@ -702,11 +703,14 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
 
 /// `POST /kiri/storage/reclaim` on native Linux: no VM disk image to trim.
 #[cfg(not(target_os = "macos"))]
-pub fn reclaim(_engine: &Engine) -> Result<Value, Error> {
+pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     #[cfg(target_os = "linux")]
     let wsl = super::rofs::is_wsl();
     #[cfg(not(target_os = "linux"))]
     let wsl = false;
+    if !wsl {
+        let _ = engine.prune_blobs();
+    }
     native_reclaim(wsl)
 }
 

@@ -1114,18 +1114,80 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes blobs in `blobs/sha256/` (along with their layer tars,
+    /// diff_ids, gzip metadata, and stamps) that are not referenced by any
+    /// image in `images.json`, not listed in `keep_digests`, and not currently
+    /// pinned ([`Store::pin`]). Returns `(deleted_count, bytes_reclaimed)`.
+    ///
+    /// Refuses to delete anything (`Ok((0, 0))`) when `images.json` is damaged
+    /// (`index_damage()`).
+    pub fn prune_unreferenced_blobs(&self, keep_digests: &[String]) -> io::Result<(usize, u64)> {
+        let _lock = self.lock_index()?;
+        if !matches!(self.index_damage(), Ok(None)) {
+            return Ok((0, 0));
+        }
+        let images = self.read_locked()?;
+        let mut keep: std::collections::HashSet<String> = images
+            .iter()
+            .flat_map(|i| i.referenced_digests())
+            .filter_map(|d| digest_hex(d).ok())
+            .map(str::to_owned)
+            .collect();
+        for d in keep_digests {
+            if let Ok(hex) = digest_hex(d) {
+                keep.insert(hex.to_owned());
+            }
+        }
+        let Ok(entries) = fs::read_dir(self.root.join("blobs/sha256")) else {
+            return Ok((0, 0));
+        };
+        let mut deleted = Vec::new();
+        let mut deleted_hexes = Vec::new();
+        let mut reclaimed = 0u64;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) || keep.contains(&lower) {
+                continue;
+            }
+            let digest = format!("sha256:{lower}");
+            if let Some(bytes) = self.remove_unpinned_sized(&digest) {
+                reclaimed = reclaimed.saturating_add(bytes);
+                deleted.push(digest);
+                deleted_hexes.push(lower);
+            }
+        }
+        if !deleted.is_empty() {
+            self.forget_diff_ids(&deleted);
+            crate::compress::forget_gzip_meta(&self.root, &deleted);
+            self.with_stamps(|s| {
+                for h in &deleted_hexes {
+                    s.remove(h);
+                }
+            });
+        }
+        Ok((deleted.len(), reclaimed))
+    }
+
     /// The hold check and the delete under the blob lock, which a writer's
     /// pin and rename take too ([`Ingest::finish_pinned`]): a blob written
     /// or found again by a writer between the two is never deleted.
     fn remove_unpinned(&self, digest: &str) -> bool {
-        let Ok(path) = self.blob_path(digest) else { return false };
+        self.remove_unpinned_sized(digest).is_some()
+    }
+
+    fn remove_unpinned_sized(&self, digest: &str) -> Option<u64> {
+        let path = self.blob_path(digest).ok()?;
         let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !pinned(&path) {
-            let removed = fs::remove_file(path).is_ok();
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(path).is_ok() {
+                self.remove_layer_tar(digest);
+                return Some(size);
+            }
             self.remove_layer_tar(digest);
-            return removed;
         }
-        false
+        None
     }
 
     /// Replaces the index with `images`, see [`crate::jsonfile::replace`].
@@ -2362,6 +2424,45 @@ mod integ_tests {
         assert!(aborted.exists());
         store.abort_ingest_file(&aborted);
         assert!(!aborted.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_unreferenced_blobs_sweeps_orphans_keeps_referenced_pinned_and_skips_damaged_index() {
+        let (root, store) = fresh("prune-blobs");
+        let kept = put_blob(&store, b"referenced-image-blob");
+        store.put_image(image(&store, "app:1", std::slice::from_ref(&kept))).unwrap();
+
+        let step_cached = put_blob(&store, b"step-cache-layer-blob");
+        let pinned_live = put_blob(&store, b"in-flight-pinned-blob");
+        let _pin = store.pin(&pinned_live.0);
+
+        let orphan1 = put_blob(&store, b"orphaned-pull-blob-1");
+        let orphan2 = put_blob(&store, b"orphaned-pull-blob-2");
+        store.stamp(digest_hex(&orphan1.0).unwrap(), &store.blob_path(&orphan1.0).unwrap(), Some(orphan1.0.clone()));
+
+        let (count, reclaimed) = store.prune_unreferenced_blobs(std::slice::from_ref(&step_cached.0)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(reclaimed, orphan1.1 + orphan2.1);
+        assert!(store.has_blob(&kept.0, kept.1));
+        assert!(store.has_blob(&step_cached.0, step_cached.1));
+        assert!(store.has_blob(&pinned_live.0, pinned_live.1));
+        assert!(!store.has_blob(&orphan1.0, orphan1.1));
+        assert!(!store.has_blob(&orphan2.0, orphan2.1));
+        assert!(store.known_diff_id(&orphan1.0).is_none());
+
+        // Dropping the last image and step-cache hold sweeps everything except pins.
+        drop(_pin);
+        store.remove_image("app:1").unwrap();
+        let (count2, _) = store.prune_unreferenced_blobs(&[]).unwrap();
+        assert_eq!(count2, 2);
+        assert_eq!(fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0);
+
+        // Damaged images.json skips deletion so recoverable image blobs aren't lost.
+        let survivor = put_blob(&store, b"keep-while-damaged");
+        fs::write(root.join("images.json.corrupt-test"), b"bad").unwrap();
+        assert_eq!(store.prune_unreferenced_blobs(&[]).unwrap(), (0, 0));
+        assert!(store.has_blob(&survivor.0, survivor.1));
         fs::remove_dir_all(&root).unwrap();
     }
 

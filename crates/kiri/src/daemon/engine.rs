@@ -4469,6 +4469,56 @@ impl Engine {
         }
     }
 
+    /// Deletes host-side blobs in `blobs/sha256/` that no image, container,
+    /// in-flight operation, or `kiri-forge` step cache references (#1216).
+    /// Returns `(deleted_count, bytes_reclaimed)`.
+    pub fn prune_blobs(&self) -> (usize, u64) {
+        let state_dir = super::state_dir().ok();
+        self.prune_blobs_with(state_dir.as_deref())
+    }
+
+    fn prune_blobs_with(&self, state_dir: Option<&std::path::Path>) -> (usize, u64) {
+        if self.keeps_everything() {
+            return (0, 0);
+        }
+        let mut keep: std::collections::BTreeSet<String> = {
+            let st = self.lock();
+            let mut k: std::collections::BTreeSet<String> = st.containers.values().flat_map(|c| c.layers.iter().cloned()).collect();
+            k.extend(st.pinned_layers.keys().cloned());
+            k
+        };
+        if let Some(sd) = state_dir
+            && (sd.join("build/steps").exists() || crate::forge_mgr::worker_running(sd))
+        {
+            match crate::forge_mgr::cache_records(sd) {
+                Ok((entries, _)) => {
+                    for e in entries {
+                        if let Some(layer) = e["layer"].as_str() {
+                            keep.insert(layer.to_owned());
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::diag::warn!("skipped orphaned blob prune: forge step cache unreadable", error = e);
+                    return (0, 0);
+                }
+            }
+        }
+        let keep_list: Vec<String> = keep.into_iter().collect();
+        match self.store.prune_unreferenced_blobs(&keep_list) {
+            Ok((count, bytes)) => {
+                if count > 0 {
+                    crate::diag::info!("pruned orphaned store blobs", count = count, bytes = bytes);
+                }
+                (count, bytes)
+            }
+            Err(e) => {
+                crate::diag::warn!("failed to prune orphaned store blobs", error = e);
+                (0, 0)
+            }
+        }
+    }
+
     /// Runs a live `retain_layers` pass serialized with `ensure_layers`.
     fn prune_layers_with(&self, send: impl FnOnce(&[String]) -> io::Result<()>) -> io::Result<()> {
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
@@ -13398,6 +13448,32 @@ mod unpack_answer_tests {
 
         assert_eq!(peer.join().unwrap(), b"hello vsock world");
         assert_eq!(store.diff_ids().get(digest).as_deref(), Some(diff_id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_blobs_keeps_container_and_pinned_layers_and_sweeps_orphans() {
+        let dir = std::env::temp_dir().join(format!("kiri-prune-blobs-{}", super::random_hex(6)));
+        let engine = super::boot_without_vm(&dir);
+        let mut w_keep = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w_keep, b"container-held-layer").unwrap();
+        let (keep_d, keep_sz) = w_keep.finish().unwrap();
+
+        let mut w_orphan = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w_orphan, b"orphaned-blob-data").unwrap();
+        let (orphan_d, orphan_sz) = w_orphan.finish().unwrap();
+
+        let _pin = engine.pin_layers([keep_d.as_str()]);
+        let (count, reclaimed) = engine.prune_blobs_with(None);
+        assert_eq!(count, 1);
+        assert_eq!(reclaimed, orphan_sz);
+        assert!(engine.store.has_blob(&keep_d, keep_sz));
+        assert!(!engine.store.has_blob(&orphan_d, orphan_sz));
+
+        drop(_pin);
+        let (count2, reclaimed2) = engine.prune_blobs_with(None);
+        assert_eq!(count2, 1);
+        assert_eq!(reclaimed2, keep_sz);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

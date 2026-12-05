@@ -456,6 +456,8 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if any_deleted {
         engine.prune_layers();
     }
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    reclaimed += blob_reclaimed;
     Ok(json!({"ImagesDeleted": if deleted.is_empty() { Value::Null } else { Value::Array(deleted) }, "SpaceReclaimed": reclaimed}))
 }
 

@@ -357,6 +357,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))
         .inspect_err(|e| diag::error!("engine did not start", error = e))?;
+    engine.prune_blobs();
     mirror::start(&engine);
     diag::info!("engine ready", version = env!("CARGO_PKG_VERSION"), ms = t0.elapsed().as_millis(), socket = format!("unix://{}", socket.display()));
     // Settings → Storage moved the data and started this daemon on it.
