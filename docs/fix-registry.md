@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1192 Images: reject repository names like `my..app` that Docker refuses (unreleased)
+- Fixes: no issue (`Reference::parse` accepted any combination of `.`, `_` and `-` between alphanumeric runs in a repository path component, allowing names such as `my..app`, `a._b`, `a___b` and `a-.b` that Docker's `distribution/reference` `pathComponent` grammar rejects as `invalid reference format`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-image/src/reference.rs::path_separators_follow_docker_grammar`
+
 ### #1193 Filters: refuse `dangling=yes` and other boolean values Docker refuses instead of pruning unused images (unreleased)
 - Fixes: no issue (`Filters::bool` treated any value other than `true`/`1` as `false` instead of following Docker's `GetBoolOrDefault` rules, so `docker image prune -f --filter dangling=yes` or a typo like `dangling=ture` was read as `dangling=false` and deleted every unused tagged image, and volume list, network list and image search returned the opposite set instead of HTTP 400 `invalid filter '...'`)
 - Caused: none known

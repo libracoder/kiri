@@ -605,3 +605,4 @@ crates/kiri/src/update.rs::an_engine_the_window_started_counts_as_stopped_once_i
 update-clear-pids-limit	#129	docker update --pids-limit=-1 succeeded but left the container's previous pids.max limit in place
 crates/kiri/src/daemon/ops.rs::image_prune_refuses_a_dangling_value_docker_refuses	#1193	an image prune with --filter dangling=yes (or any value but true/1 or false/0) pruned every unused tagged image instead of failing as Docker does
 crates/kiri/src/daemon/filters.rs::bool_filters_read_like_docker	#1193	volume and network lists and image search read a boolean filter other than true/1 as false instead of refusing it as Docker does
+crates/kiri-image/src/reference.rs::path_separators_follow_docker_grammar	#1192	Reference::parse accepted repository names Docker rejects as an invalid reference format (`my..app`, `a._b`, `a___b`, `a-.b`), so `docker tag alpine my..app` made a tag Docker would refuse
