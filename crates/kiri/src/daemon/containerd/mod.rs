@@ -90,6 +90,55 @@ pub struct Ctx {
     pub cri: super::cri::State,
     /// Streams clients opened (`Streaming.Stream`) for Transfer to use.
     pub streams: streaming::Registry,
+    /// Registered container cgroups for Linux engine-peer classification.
+    #[allow(dead_code)]
+    pub cgroups: Cgroups,
+}
+
+/// Registered container cgroup v2 paths (`container_id -> normalized path`
+/// relative to `/sys/fs/cgroup`) used to classify engine peers without relying
+/// on a fixed `…/kiri/<id>` prefix.
+#[derive(Debug, Default)]
+pub struct Cgroups {
+    paths: Mutex<HashMap<String, String>>,
+}
+
+impl Cgroups {
+    /// Registers a container's cgroup v2 path (relative to `/sys/fs/cgroup` or
+    /// prefixed with `/sys/fs/cgroup`). Returns `false` if `id` is empty or
+    /// `cgroup` is not a valid non-root cgroup path.
+    #[allow(dead_code)]
+    pub fn register(&self, id: &str, cgroup: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let Some(norm) = normalize_cgroup(cgroup) else {
+            return false;
+        };
+        self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned(), norm);
+        true
+    }
+
+    /// Removes any registered cgroup for `id`.
+    #[allow(dead_code)]
+    pub fn unregister(&self, id: &str) {
+        self.paths.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn contains(&self, id: &str) -> bool {
+        self.paths.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn snapshot(&self) -> Vec<(String, String)> {
+        self.paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
 }
 
 /// The variable that moves the socket.
@@ -116,7 +165,7 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     let meta = engine.meta.clone();
     let uuid = server_uuid(engine.store.root())?;
     let cri = super::cri::State::open(engine.store.root());
-    let ctx = Arc::new(Ctx { engine, meta, uuid, cri, streams: streaming::Registry::default() });
+    let ctx = Arc::new(Ctx { engine, meta, uuid, cri, streams: streaming::Registry::default(), cgroups: Cgroups::default() });
     tasks::install(&ctx);
     super::cri::install(&ctx);
     // Views of snapshots that are gone (a crash, an older run).
@@ -286,8 +335,8 @@ static SLOTS: std::sync::OnceLock<Arc<Slots>> = std::sync::OnceLock::new();
 /// The connection slot bucket engine peers share (they have no host uid).
 const ENGINE_PEERS_UID: u32 = u32::MAX - 1;
 
-/// On a Linux host: a client whose process is in one of the engine's
-/// containers (its cgroup is `…/kiri/<id>`) is that container's engine
+/// On a Linux host: a client whose process is in one of the engine's live
+/// registered container cgroups (equal or below) is that container's engine
 /// peer, so its FIFOs and logs are opened in that container's root.
 ///
 /// Fails closed: a client whose cgroup cannot be read (it exited after
@@ -296,17 +345,95 @@ const ENGINE_PEERS_UID: u32 = u32::MAX - 1;
 fn engine_peer(p: Peer) -> Result<Peer, &'static str> {
     #[cfg(target_os = "linux")]
     if let Some(pid) = p.pid.filter(|p| *p > 0) {
-        let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
-        return classify(p, pid, cg.ok().as_deref(), &containers_cgroup(), |id| CTX.get().is_some_and(|ctx| ctx.engine.with_id(id, |_| ()).is_ok()));
+        let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+        let live = match (cg.as_deref(), CTX.get()) {
+            (Some(text), Some(ctx)) => live_cgroups_for(
+                &ctx.cgroups,
+                text,
+                &containers_cgroup(),
+                |id| ctx.engine.with_id(id, |c| c.status == super::engine::Status::Running).unwrap_or(false),
+            ),
+            _ => Vec::new(),
+        };
+        return classify(p, pid, cg.as_deref(), live.iter().map(|(id, c)| (id.as_str(), c.as_str())));
     }
     Ok(p)
 }
 
-/// `engine_peer` given what `/proc/<pid>/cgroup` held (None: unreadable).
+/// Normalizes a cgroup v2 path relative to `/sys/fs/cgroup` (leading `/`, no
+/// trailing `/`). Rejects root (`/`), relative paths, `..`/`.`/empty segments,
+/// and control characters.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn classify(p: Peer, pid: i32, cgroup: Option<&str>, prefix: &str, known: impl Fn(&str) -> bool) -> Result<Peer, &'static str> {
+fn normalize_cgroup(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let rel = match raw.strip_prefix("/sys/fs/cgroup") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+        _ => raw,
+    };
+    let rel = rel.trim_end_matches('/');
+    if !rel.starts_with('/') || rel.len() <= 1 {
+        return None;
+    }
+    if rel[1..].split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    Some(rel.to_owned())
+}
+
+/// The unified cgroup v2 path (`0::...`) from a `/proc/<pid>/cgroup` snapshot.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup2_path(cgroup: &str) -> Option<&str> {
+    cgroup.lines().find_map(|l| l.strip_prefix("0::")).and_then(|p| {
+        let p = p.trim_end();
+        if !p.starts_with('/') {
+            return None;
+        }
+        let trimmed = p.trim_end_matches('/');
+        Some(if trimmed.is_empty() { "/" } else { trimmed })
+    })
+}
+
+/// Collects the live `(container_id, cgroup)` pairs relevant to `peer_cgroup`:
+/// every explicitly registered live container cgroup, plus the default
+/// `<default_prefix>/<id>` cgroup for a live container that has not registered
+/// a custom cgroup elsewhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn live_cgroups_for(
+    cgroups: &Cgroups,
+    peer_cgroup: &str,
+    default_prefix: &str,
+    mut is_running: impl FnMut(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut live: Vec<(String, String)> = cgroups
+        .snapshot()
+        .into_iter()
+        .filter(|(id, _)| is_running(id))
+        .collect();
+    if let (Some(peer_path), Some(prefix)) = (cgroup2_path(peer_cgroup), normalize_cgroup(default_prefix))
+        && let Some(id) = peer_path.strip_prefix(&prefix).and_then(|r| r.strip_prefix('/')).and_then(|r| r.split('/').next())
+        && id.len() == 64
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && !cgroups.contains(id)
+        && is_running(id)
+    {
+        live.push((id.to_owned(), format!("{prefix}/{id}")));
+    }
+    live
+}
+
+/// `engine_peer` given `/proc/<pid>/cgroup` (None: unreadable) and the set of
+/// live registered `(container_id, cgroup)` entries.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify<'a>(
+    p: Peer,
+    pid: i32,
+    cgroup: Option<&str>,
+    registered: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Peer, &'static str> {
     let Some(cg) = cgroup else { return Err("the client's cgroup cannot be read") };
-    match container_of(cg, prefix).filter(|id| known(id)) {
+    match container_of_registered(cg, registered) {
         Some(id) => Ok(Peer { kind: peer::Kind::Engine { container: id, pid: pid as u32 }, ..p }),
         None => Ok(p),
     }
@@ -319,21 +446,27 @@ fn classify(p: Peer, pid: i32, cgroup: Option<&str>, prefix: &str, known: impl F
 fn containers_cgroup() -> String {
     std::fs::read_to_string("/var/lib/kiri/agent.cgroup")
         .ok()
-        .and_then(|p| p.trim().strip_prefix("/sys/fs/cgroup").filter(|r| r.starts_with('/')).map(str::to_owned))
+        .and_then(|p| normalize_cgroup(p.trim()))
         .unwrap_or_else(|| "/kiri".to_owned())
 }
 
-/// The Kiri container a `/proc/<pid>/cgroup` names, if any: only directly
-/// under Kiri's own cgroup `prefix` (or below a container's cgroup, which a
-/// container may make), never a `kiri/<id>` elsewhere, such as in a
-/// user's delegated subtree.
+/// The registered Kiri container whose cgroup `cgroup` is equal to or below.
+/// When registered cgroups nest, the deepest match wins.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn container_of(cgroup: &str, prefix: &str) -> Option<String> {
-    cgroup.lines().filter_map(|l| l.strip_prefix("0::")).find_map(|p| {
-        let rest = p.trim_end().strip_prefix(prefix.trim_end_matches('/'))?.strip_prefix('/')?;
-        let id = rest.split('/').next()?;
-        (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
-    })
+fn container_of_registered<'a>(
+    cgroup: &str,
+    registered: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let peer_path = cgroup2_path(cgroup)?;
+    registered
+        .into_iter()
+        .filter_map(|(id, raw_cg)| {
+            let cg = normalize_cgroup(raw_cg)?;
+            let matched = peer_path == cg || peer_path.strip_prefix(&cg).is_some_and(|rest| rest.starts_with('/'));
+            matched.then_some((cg.len(), id))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, id)| id.to_owned())
 }
 
 /// A client inside the engine, relayed by the guest agent (the VM's
@@ -630,27 +763,113 @@ mod tests {
     }
 
     #[test]
-    fn engine_peers_only_under_kiris_own_cgroup() {
+    fn engine_peers_match_registered_cgroups_equal_or_below() {
         let id = "c".repeat(64);
-        assert_eq!(container_of(&format!("0::/kiri/{id}\n"), "/kiri"), Some(id.clone()));
-        assert_eq!(container_of(&format!("0::/kiri/{id}/sub\n"), "/kiri"), Some(id.clone()));
-        for bad in [format!("0::/user.slice/user-1000.slice/user@1000.service/kiri/{id}\n"), format!("0::/kiri-x/{id}\n"), format!("0::/kiri/{}\n", "c".repeat(63)), "0::/kiri\n".to_owned()] {
-            assert_eq!(container_of(&bad, "/kiri"), None, "{bad}");
+        let other = "d".repeat(64);
+        let pod_cg = format!("/kubepods/burstable/pod1/{id}");
+        let scope_cg = format!("/kubepods.slice/kubepods-besteffort.slice/kiri-{id}.scope");
+        let default_cg = format!("/system.slice/kiri.service/kiri/{id}");
+        let reg = [(id.as_str(), pod_cg.as_str())];
+
+        assert_eq!(container_of_registered(&format!("0::{pod_cg}\n"), reg), Some(id.clone()));
+        assert_eq!(container_of_registered(&format!("0::{pod_cg}/sub/leaf\n"), reg), Some(id.clone()));
+        assert_eq!(
+            container_of_registered(&format!("12:memory:/kubepods/burstable/pod1/{other}\n0::{pod_cg}/child\n"), reg),
+            Some(id.clone()),
+            "only the unified cgroup v2 line is matched"
+        );
+        assert_eq!(container_of_registered(&format!("0::{scope_cg}\n"), [(id.as_str(), scope_cg.as_str())]), Some(id.clone()));
+        assert_eq!(container_of_registered(&format!("0::{scope_cg}/app\n"), [(id.as_str(), scope_cg.as_str())]), Some(id.clone()));
+        assert_eq!(
+            container_of_registered(&format!("0::{default_cg}\n"), [(id.as_str(), format!("/sys/fs/cgroup{default_cg}").as_str())]),
+            Some(id.clone())
+        );
+
+        for bad in [
+            format!("0::/kubepods/burstable/pod1/{other}\n"),
+            format!("0::/kiri/{other}\n"),
+            format!("0::/kiri/{id}\n"),
+            format!("0::{pod_cg}2\n"),
+            format!("0::{pod_cg}-extra\n"),
+            "0::/kubepods/burstable/pod1\n".to_owned(),
+            format!("0::/user.slice/user-1000.slice{pod_cg}\n"),
+            "0::/\n".to_owned(),
+        ] {
+            assert_eq!(container_of_registered(&bad, reg), None, "{bad}");
         }
-        let host = "/system.slice/kiri.service/kiri";
-        assert_eq!(container_of(&format!("0::{host}/{id}\n"), host), Some(id.clone()));
-        assert_eq!(container_of(&format!("0::/kiri/{id}\n"), host), None);
+
+        // Deepest match wins if registered cgroups ever nest.
+        let inner_cg = format!("{pod_cg}/nested/{other}");
+        assert_eq!(
+            container_of_registered(&format!("0::{inner_cg}/leaf\n"), [(id.as_str(), pod_cg.as_str()), (other.as_str(), inner_cg.as_str())]),
+            Some(other)
+        );
     }
 
     #[test]
     fn a_peer_whose_cgroup_cannot_be_read_is_refused() {
         let id = "c".repeat(64);
+        let other = "d".repeat(64);
+        let cg = format!("/kiri/{id}");
+        let reg = [(id.as_str(), cg.as_str())];
         let host = Peer { uid: 0, gid: 0, pid: Some(7), kind: peer::Kind::HostSameKernel };
-        assert!(classify(host.clone(), 7, None, "/kiri", |_| true).is_err(), "an unreadable cgroup made a host peer");
-        let p = classify(host.clone(), 7, Some(&format!("0::/kiri/{id}\n")), "/kiri", |_| true).unwrap();
+        assert!(classify(host.clone(), 7, None, reg).is_err(), "an unreadable cgroup made a host peer");
+        assert!(classify(host.clone(), 7, None, std::iter::empty()).is_err(), "an unreadable cgroup with empty registry must still fail closed");
+        let p = classify(host.clone(), 7, Some(&format!("0::{cg}\n")), reg).unwrap();
         assert_eq!(p.kind, peer::Kind::Engine { container: id.clone(), pid: 7 });
-        assert_eq!(classify(host.clone(), 7, Some(&format!("0::/kiri/{id}\n")), "/kiri", |_| false).unwrap().kind, peer::Kind::HostSameKernel);
-        assert_eq!(classify(host.clone(), 7, Some("0::/user.slice\n"), "/kiri", |_| true).unwrap().kind, peer::Kind::HostSameKernel);
+        assert_eq!(classify(host.clone(), 7, Some(&format!("0::/kiri/{other}\n")), reg).unwrap().kind, peer::Kind::HostSameKernel);
+        assert_eq!(classify(host.clone(), 7, Some("0::/user.slice\n"), reg).unwrap().kind, peer::Kind::HostSameKernel);
+        assert_eq!(classify(host, 7, Some("0::/\n"), reg).unwrap().kind, peer::Kind::HostSameKernel);
+    }
+
+    #[test]
+    fn peer_in_registered_pod_cgroup_is_an_engine_peer() {
+        let id = "a".repeat(64);
+        let unregistered = "b".repeat(64);
+        let host = Peer { uid: 0, gid: 0, pid: Some(7), kind: peer::Kind::HostSameKernel };
+        let cgroups = Cgroups::default();
+        assert!(cgroups.register(&id, &format!("/sys/fs/cgroup/kubepods/burstable/pod1/{id}/")));
+
+        // Equal and below the registered pod cgroup classify as Engine.
+        for line in [format!("0::/kubepods/burstable/pod1/{id}\n"), format!("0::/kubepods/burstable/pod1/{id}/sub\n")] {
+            let live = live_cgroups_for(&cgroups, &line, "/kiri", |x| x == id);
+            let p = classify(host.clone(), 7, Some(&line), live.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+            assert_eq!(p.kind, peer::Kind::Engine { container: id.clone(), pid: 7 }, "{line}");
+        }
+
+        // An unregistered 64-hex cgroup (under kubepods or /kiri) stays a host peer.
+        for line in [format!("0::/kubepods/burstable/pod1/{unregistered}\n"), format!("0::/kiri/{unregistered}\n")] {
+            let live = live_cgroups_for(&cgroups, &line, "/kiri", |x| x == id);
+            let p = classify(host.clone(), 7, Some(&line), live.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+            assert_eq!(p.kind, peer::Kind::HostSameKernel, "{line}");
+        }
+
+        // Once moved to a registered cgroup, the old /kiri/<id> path no longer matches it.
+        let old_line = format!("0::/kiri/{id}\n");
+        let live = live_cgroups_for(&cgroups, &old_line, "/kiri", |x| x == id);
+        assert_eq!(classify(host.clone(), 7, Some(&old_line), live.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap().kind, peer::Kind::HostSameKernel);
+
+        // When no longer running, a registered cgroup no longer classifies as an engine peer.
+        let pod_line = format!("0::/kubepods/burstable/pod1/{id}\n");
+        let live = live_cgroups_for(&cgroups, &pod_line, "/kiri", |_| false);
+        assert_eq!(classify(host.clone(), 7, Some(&pod_line), live.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap().kind, peer::Kind::HostSameKernel);
+
+        // Unregistered default container under /kiri/<other> still works while running.
+        let default_line = format!("0::/kiri/{unregistered}/child\n");
+        let live = live_cgroups_for(&cgroups, &default_line, "/kiri", |x| x == unregistered);
+        assert_eq!(
+            classify(host.clone(), 7, Some(&default_line), live.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap().kind,
+            peer::Kind::Engine { container: unregistered, pid: 7 }
+        );
+
+        // Unregister removes the custom mapping; invalid/root paths are refused.
+        cgroups.unregister(&id);
+        let live = live_cgroups_for(&cgroups, &pod_line, "/kiri", |x| x == id);
+        assert_eq!(classify(host, 7, Some(&pod_line), live.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap().kind, peer::Kind::HostSameKernel);
+        for bad in ["", "/", "/sys/fs/cgroup", "/sys/fs/cgroup/", "kubepods/a", "/kubepods/../etc", "/kubepods/./a", "/kubepods//a", "/kubepods/a\n"] {
+            assert!(!cgroups.register(&id, bad), "must reject {bad:?}");
+        }
+        assert!(!cgroups.register("", "/kubepods/a"));
     }
 
     #[test]
