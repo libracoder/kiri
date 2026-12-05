@@ -603,3 +603,5 @@ crates/kiri/src/builds.rs::merge_keeps_buildx_builder_named_forge_separate_and_p
 crates/kiri/src/builds.rs::buildkit_detail_and_layers_emit_source_and_status_and_evict_cache	#1162	BuildKit detail and layers responses omitted `source` (breaking UI tab cache hits) and remove_for did not evict deleted ids from list caches
 crates/kiri/src/update.rs::an_engine_the_window_started_counts_as_stopped_once_it_exits	#1201	stop_engine polled kill(pid, 0) only, so an engine the window had spawned and never reaped stayed a zombie after SIGTERM and Quit waited 35 s, then reported the engine did not stop
 update-clear-pids-limit	#129	docker update --pids-limit=-1 succeeded but left the container's previous pids.max limit in place
+crates/kiri/src/daemon/ops.rs::image_prune_refuses_a_dangling_value_docker_refuses	#1193	an image prune with --filter dangling=yes (or any value but true/1 or false/0) pruned every unused tagged image instead of failing as Docker does
+crates/kiri/src/daemon/filters.rs::bool_filters_read_like_docker	#1193	volume and network lists and image search read a boolean filter other than true/1 as false instead of refusing it as Docker does
