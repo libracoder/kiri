@@ -56,6 +56,9 @@ pub struct State {
     streams: stream::Server,
     /// Each container's last CPU sample (time, usage), for usage_nano_cores.
     cpu: Mutex<HashMap<String, (i64, u64)>>,
+    /// On a node, its CNI: `NetworkReady` comes from it. `None` on the
+    /// desktop and VM path, which keeps Kiri's bridge.
+    cni: Option<Arc<super::cni::Cni>>,
 }
 
 impl std::fmt::Debug for State {
@@ -67,12 +70,17 @@ impl std::fmt::Debug for State {
 impl State {
     /// The CRI's records in `<data>/containerd/cri.json`.
     pub fn open(data: &std::path::Path) -> State {
-        State { store: store::Store::open(data), ..Default::default() }
+        let cni = super::cni::node_settings().map(|s| Arc::new(super::cni::Cni::new(s, super::cni::config::Trust::root())));
+        State { store: store::Store::open(data), cni, ..Default::default() }
     }
 }
 
 /// Hears the CRI containers' exits.
 pub fn install(ctx: &Arc<Ctx>) {
+    #[cfg(target_os = "linux")]
+    if let Some(cni) = &ctx.cri.cni {
+        super::cni::watch(Arc::downgrade(cni));
+    }
     let weak = Arc::downgrade(ctx);
     super::containerd::tasks::on_exit(Box::new(move |ns, id, code, oom| {
         if ns != NS {
@@ -146,18 +154,32 @@ pub struct Runtime(pub Arc<Ctx>);
 
 /// The two conditions the kubelet needs: the runtime can run containers
 /// (Kiri is not stopped from its window; a sleeping VM wakes on demand), and
-/// its network is up (Kiri's bridge, `kiri0`, exists).
-fn conditions(stopped: bool, bridge: bool) -> Vec<RuntimeCondition> {
+/// its network is up, or the reason and message why not. On the desktop and
+/// VM path that is Kiri's bridge, `kiri0`; on a node, its CNI network.
+fn conditions(stopped: bool, network: Result<(), (&str, String)>) -> Vec<RuntimeCondition> {
     let cond = |t: &str, ok: bool, reason: &str, message: &str| RuntimeCondition {
         r#type: t.into(),
         status: ok,
         reason: if ok { String::new() } else { reason.into() },
         message: if ok { String::new() } else { message.into() },
     };
-    vec![
-        cond("RuntimeReady", !stopped, "KiriStopped", "Kiri is stopped: start it from its window"),
-        cond("NetworkReady", !stopped && bridge, if stopped { "KiriStopped" } else { "NoBridge" }, if stopped { "Kiri is stopped: start it from its window" } else { "Kiri's bridge network is missing" }),
-    ]
+    const STOPPED: &str = "Kiri is stopped: start it from its window";
+    let (net_ok, reason, message) = match (stopped, network) {
+        (true, _) => (false, "KiriStopped", STOPPED.to_owned()),
+        (false, Ok(())) => (true, "", String::new()),
+        (false, Err((reason, message))) => (false, reason, message),
+    };
+    vec![cond("RuntimeReady", !stopped, "KiriStopped", STOPPED), cond("NetworkReady", net_ok, reason, &message)]
+}
+
+/// The bridge's absence, as a `NetworkReady` reason.
+fn bridge_ready(bridge: bool) -> Result<(), (&'static str, String)> {
+    if bridge { Ok(()) } else { Err(("NoBridge", "Kiri's bridge network is missing".into())) }
+}
+
+/// A node's CNI network, as a `NetworkReady` reason (containerd's).
+fn cni_ready(net: &Result<Arc<super::cni::Network>, String>) -> Result<(), (&'static str, String)> {
+    net.as_ref().map(|_| ()).map_err(|why| ("NetworkPluginNotReady", why.clone()))
 }
 
 #[tonic::async_trait]
@@ -175,6 +197,17 @@ impl runtime_service_server::RuntimeService for Runtime {
         let engine = &self.0.engine;
         let stopped = engine.is_stopped();
         let bridge = engine.lock_net().find("bridge").map(|n| (n.bridge.clone(), format!("{}/{}", ip(n.subnet), n.prefix)));
+        let cni = match &self.0.cri.cni {
+            Some(cni) => {
+                let c = cni.clone();
+                Some((cni.clone(), blocking(move || c.network()).await?))
+            }
+            None => None,
+        };
+        let network = match &cni {
+            Some((_, net)) => cni_ready(net),
+            None => bridge_ready(bridge.is_some()),
+        };
         let mut info = HashMap::new();
         if req.get_ref().verbose {
             let pod_cidr = self.0.cri.pod_cidr.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -186,11 +219,20 @@ impl runtime_service_server::RuntimeService for Runtime {
                 "awake": engine.is_awake(),
                 "network": {"bridge": bridge.as_ref().map(|b| &b.0), "subnet": bridge.as_ref().map(|b| &b.1), "podCIDR": pod_cidr},
                 "cgroupDriver": "cgroupfs",
+                "cni": cni.as_ref().map(|(c, net)| serde_json::json!({
+                    "confDir": c.settings.conf_dir,
+                    "binDirs": c.settings.bin_dirs,
+                    "network": net.as_ref().ok().map(|n| serde_json::json!({
+                        "name": n.conf.name, "file": n.conf.file, "cniVersion": n.conf.version,
+                        "plugins": n.plugins.iter().map(|p| serde_json::json!({"type": p.kind, "path": p.path})).collect::<Vec<_>>(),
+                    })),
+                    "error": net.as_ref().err(),
+                })),
             });
             info.insert("config".to_owned(), config.to_string());
         }
         Ok(Response::new(StatusResponse {
-            status: Some(RuntimeStatus { conditions: conditions(stopped, bridge.is_some()) }),
+            status: Some(RuntimeStatus { conditions: conditions(stopped, network) }),
             info,
             // The default handler only. No user namespaces and no recursive
             // read-only mounts yet: said so, not implied.
@@ -374,17 +416,25 @@ mod tests {
 
     #[test]
     fn both_conditions_when_running() {
-        let c = conditions(false, true);
+        let c = conditions(false, bridge_ready(true));
         assert_eq!(c.iter().map(|c| (c.r#type.as_str(), c.status)).collect::<Vec<_>>(), [("RuntimeReady", true), ("NetworkReady", true)]);
         assert!(c.iter().all(|c| c.reason.is_empty() && c.message.is_empty()));
     }
 
     #[test]
     fn stopped_says_why() {
-        let c = conditions(true, true);
+        let c = conditions(true, bridge_ready(true));
         assert!(c.iter().all(|c| !c.status && c.reason == "KiriStopped"));
-        let c = conditions(false, false);
+        let c = conditions(false, bridge_ready(false));
         assert_eq!((c[0].status, c[1].status, c[1].reason.as_str()), (true, false, "NoBridge"));
+    }
+
+    #[test]
+    fn a_node_network_comes_from_cni() {
+        let c = conditions(false, cni_ready(&Err("no network config in /etc/cni/net.d".into())));
+        assert_eq!((c[0].status, c[1].status, c[1].reason.as_str(), c[1].message.as_str()), (true, false, "NetworkPluginNotReady", "no network config in /etc/cni/net.d"));
+        let c = conditions(true, cni_ready(&Err("x".into())));
+        assert_eq!(c[1].reason, "KiriStopped");
     }
 
     #[test]
