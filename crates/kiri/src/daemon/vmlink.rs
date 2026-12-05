@@ -60,6 +60,23 @@ impl From<kiri_proto::FsEntry<'_>> for FileInfo {
 }
 
 
+/// Which agent or pod keeper owns a [`VmLink`].
+///
+/// [`LinkId::AGENT`] is the VM or node agent; each pod keeper gets its own
+/// non-zero id so container-scoped calls and [`Event::Lost`] stay scoped to
+/// the link that owns the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LinkId(pub u64);
+
+impl LinkId {
+    /// The VM or node agent's link.
+    pub const AGENT: LinkId = LinkId(0);
+
+    pub fn is_agent(self) -> bool {
+        self == Self::AGENT
+    }
+}
+
 /// Something a container did, routed to the engine.
 #[derive(Debug)]
 pub enum Event<'a> {
@@ -78,6 +95,7 @@ const FAST_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 const LONG_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub struct VmLink {
+    id: LinkId,
     rpc: Channel,
     /// Persistent 32-hex store identifier received from the guest's `Hello`.
     store_id: String,
@@ -657,6 +675,12 @@ fn parse_layer_inventory(lines: &[String]) -> io::Result<Vec<(String, String, u6
 }
 
 impl VmLink {
+    // Used by per-pod keeper links.
+    #[allow(dead_code)]
+    pub fn id(&self) -> LinkId {
+        self.id
+    }
+
     pub fn is_lost(&self) -> bool {
         self.rpc.windows.is_lost()
     }
@@ -666,11 +690,17 @@ impl VmLink {
         self.rpc.windows.lock().lost
     }
 
-    /// Starts the reader thread. `on_event` runs on that thread, so it must
-    /// not block for long: it holds up every reply behind it.
-    pub fn new(vm: Vm, conn: File, store_id: String, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<VmLink> {
+    /// Starts the reader thread for the VM / node agent link ([`LinkId::AGENT`]).
+    /// `on_event` runs on that thread, so it must not block for long: it holds
+    /// up every reply behind it.
+    pub fn new(vm: Vm, conn: File, store_id: String, on_event: impl Fn(LinkId, Event<'_>) + Send + 'static) -> io::Result<VmLink> {
+        Self::with_id(LinkId::AGENT, vm, conn, store_id, on_event)
+    }
+
+    /// Starts the reader thread for a link tagged with `id`.
+    pub fn with_id(id: LinkId, vm: Vm, conn: File, store_id: String, on_event: impl Fn(LinkId, Event<'_>) + Send + 'static) -> io::Result<VmLink> {
         let store_id = crate::guest::validate_store_id(&store_id)?;
-        let rpc = Channel::new(conn, WRITE_TIMEOUT, FAST_CALL_TIMEOUT, LONG_CALL_TIMEOUT, on_event)?;
+        let rpc = Channel::new(conn, WRITE_TIMEOUT, FAST_CALL_TIMEOUT, LONG_CALL_TIMEOUT, move |ev| on_event(id, ev))?;
         // On a Linux host the connection is a socket the agent process
         // shares with its children: one that hung before closing its copy
         // kept it open after the agent was gone, so the reader never saw
@@ -695,6 +725,7 @@ impl VmLink {
             let _ = std::fs::write(agent_dir.join("mirror-port"), format!("{port}\n"));
         }
         Ok(VmLink {
+            id,
             #[cfg(target_os = "linux")]
             agent_dir,
             rpc,

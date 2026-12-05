@@ -18,7 +18,7 @@ use kiri_image::{Image, Store};
 use kiri_proto::{Stream, run_flags};
 
 use super::network::Networks;
-use super::vmlink::{Event, VmLink};
+use super::vmlink::{Event, LinkId, VmLink};
 
 /// Dynamic memory: the VM boots with a ceiling, and the balloon keeps the
 /// guest at what it uses plus proportional headroom, returning the rest to
@@ -1445,6 +1445,8 @@ pub struct Container {
     names_sync: Arc<Mutex<()>>,
     /// See `StartGate`.
     start_gate: Arc<StartGate>,
+    /// Which link (the VM/node agent or a pod keeper) runs this container.
+    link: LinkId,
     pub id: String,
     pub name: String,
     pub spec: Spec,
@@ -2602,6 +2604,9 @@ pub struct Engine {
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
     /// memory) when idle, and boots again on the next request.
     link: Mutex<Option<Arc<VmLink>>>,
+    /// Non-agent links (one per pod keeper), keyed by [`LinkId`].
+    /// [`LinkId::AGENT`] stays in `link` so VM sleep and recovery are unchanged.
+    links: Mutex<HashMap<LinkId, Arc<VmLink>>>,
     /// Serialises retirement and boot without blocking access to the link.
     waking: Mutex<()>,
     #[cfg(test)]
@@ -2878,7 +2883,7 @@ fn ns(t: SystemTime) -> u64 {
 /// A container the VM's crash stopped, that its restart policy brings back
 /// as soon as a new VM is up (`recover_vm`).
 fn recover_after_vm_loss(c: &Container) -> bool {
-    c.vm_stopped && c.restart_pending && c.status == Status::Exited && !c.stopped_by_user && !c.spec.auto_remove
+    c.link.is_agent() && c.vm_stopped && c.restart_pending && c.status == Status::Exited && !c.stopped_by_user && !c.spec.auto_remove
         && matches!(c.spec.restart.name.as_str(), "always" | "unless-stopped")
 }
 
@@ -2906,6 +2911,7 @@ impl Engine {
             volumes,
             plugins,
             link: Mutex::new(None),
+            links: Mutex::new(HashMap::new()),
             waking: Mutex::new(()),
             #[cfg(test)]
             boot_attempts: std::sync::atomic::AtomicUsize::new(0),
@@ -3242,9 +3248,9 @@ impl Engine {
         self.disk_gb.store(crate::guest::disk::current_gb(), std::sync::atomic::Ordering::Relaxed);
         let (vm, conn, hello) = guest.into_parts();
         let me = self.me.get().cloned().unwrap_or_default();
-        let vm = Arc::new(VmLink::new(vm, conn, hello.store_id, move |ev| {
+        let vm = Arc::new(VmLink::new(vm, conn, hello.store_id, move |link, ev| {
             if let Some(engine) = me.upgrade() {
-                engine.on_event(ev);
+                engine.on_event(link, ev);
             }
         })?);
         // host.docker.internal: the guest dials back for each connection.
@@ -3379,6 +3385,84 @@ impl Engine {
     /// The VM if it is awake; never boots it.
     fn awake(&self) -> Option<Arc<VmLink>> {
         self.link.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|vm| !vm.is_disconnected()).cloned()
+    }
+
+    /// The link stored under `id`, even if already disconnected (for `is_lost`).
+    fn raw_link(&self, id: LinkId) -> Option<Arc<VmLink>> {
+        if id.is_agent() {
+            self.link.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            self.links.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+        }
+    }
+
+    /// The link for `id`: boots the agent VM for [`LinkId::AGENT`], or returns
+    /// the registered pod-keeper link.
+    fn link_of(&self, id: LinkId) -> io::Result<Arc<VmLink>> {
+        if id.is_agent() {
+            return self.vm();
+        }
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .filter(|vm| !vm.is_lost())
+            .cloned()
+            .ok_or_else(|| io::Error::other("the pod keeper stopped"))
+    }
+
+    /// The link for `id` if it is up; never boots the agent VM.
+    fn awake_link_of(&self, id: LinkId) -> Option<Arc<VmLink>> {
+        if id.is_agent() {
+            return self.awake();
+        }
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .filter(|vm| !vm.is_disconnected())
+            .cloned()
+    }
+
+    fn container_link_id(&self, id: &str) -> LinkId {
+        self.lock().containers.get(id).map_or(LinkId::AGENT, |c| c.link)
+    }
+
+    fn proc_link_id(&self, id: &str) -> LinkId {
+        let st = self.lock();
+        if let Some(c) = st.containers.get(id) {
+            return c.link;
+        }
+        st.execs
+            .get(id)
+            .and_then(|e| st.containers.get(&e.container_id))
+            .map_or(LinkId::AGENT, |c| c.link)
+    }
+
+    fn container_link(&self, id: &str) -> io::Result<Arc<VmLink>> {
+        self.link_of(self.container_link_id(id))
+    }
+
+    fn awake_container_link(&self, id: &str) -> Option<Arc<VmLink>> {
+        self.awake_link_of(self.container_link_id(id))
+    }
+
+    fn proc_link(&self, id: &str) -> io::Result<Arc<VmLink>> {
+        self.link_of(self.proc_link_id(id))
+    }
+
+    fn stop_running_per_link(&self, how: Stopping) -> Vec<String> {
+        let mut by_link: HashMap<LinkId, Vec<String>> = HashMap::new();
+        for (link, id) in self.each_all(|c| (c.status == Status::Running).then(|| (c.link, c.id.clone()))) {
+            by_link.entry(link).or_default().push(id);
+        }
+        let mut left = Vec::new();
+        for (link, ids) in by_link {
+            if let Some(vm) = self.awake_link_of(link) {
+                left.extend(self.stop_together(&vm, &ids, how));
+            }
+        }
+        left
     }
 
     fn vm_restart_candidates(&self) -> Vec<String> {
@@ -3979,16 +4063,13 @@ impl Engine {
             held.sort_by_key(|id| st.containers.get(id).is_some_and(joins_others));
         }
         *self.held_restarts.lock().unwrap_or_else(|e| e.into_inner()) = held;
-        let running = self.each_all(|c| (c.status == Status::Running).then(|| c.id.clone()));
         // All at once, as for a daemon shutdown, each with its own stop
         // signal and timeout: seven `sleep 1d`s take one timeout, not seven.
-        if let Some(vm) = self.awake().filter(|_| !running.is_empty()) {
-            self.parking.store(true, std::sync::atomic::Ordering::SeqCst);
-            let left = self.stop_together(&vm, &running, Stopping::Engine);
-            self.parking.store(false, std::sync::atomic::Ordering::SeqCst);
-            if let Some(id) = left.first() {
-                return Err(Error::Io(io::Error::other(format!("cannot stop container: {}: it did not exit after SIGKILL", &id[..12]))));
-            }
+        self.parking.store(true, std::sync::atomic::Ordering::SeqCst);
+        let left = self.stop_running_per_link(Stopping::Engine);
+        self.parking.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(id) = left.first() {
+            return Err(Error::Io(io::Error::other(format!("cannot stop container: {}: it did not exit after SIGKILL", &id[..12]))));
         }
         // Passed-through USB devices go back to the Mac, as containers stop.
         detach_usb();
@@ -4314,6 +4395,7 @@ impl Engine {
                     lifecycle: Arc::new(Mutex::new(0)),
                     names_sync: Arc::default(),
                     start_gate: Arc::default(),
+                    link: LinkId::AGENT,
                     id: s.id.clone(),
                     name: s.name,
                     layers: s.layers,
@@ -4533,7 +4615,7 @@ impl Engine {
         }
     }
 
-    fn on_event(&self, ev: Event<'_>) {
+    fn on_event(&self, link: LinkId, ev: Event<'_>) {
         match ev {
             Event::Output { id, stream, data } => {
                 let mut st = self.lock();
@@ -4766,20 +4848,39 @@ impl Engine {
                 }
             }
             Event::Pressure { mem_available_kib, mem_stall } => {
-                self.mem_available_kib.store(mem_available_kib, std::sync::atomic::Ordering::Relaxed);
-                self.memory_stall.store(mem_stall, std::sync::atomic::Ordering::Relaxed);
-                self.pressure_events.fetch_add(1, std::sync::atomic::Ordering::Release);
-                self.grow_memory();
+                if link.is_agent() {
+                    self.mem_available_kib.store(mem_available_kib, std::sync::atomic::Ordering::Relaxed);
+                    self.memory_stall.store(mem_stall, std::sync::atomic::Ordering::Relaxed);
+                    self.pressure_events.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    self.grow_memory();
+                }
             }
             Event::Lost => {
-                let end = vm_end(self.sleeping.load(std::sync::atomic::Ordering::SeqCst), SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst));
+                let is_agent = link.is_agent();
+                if !is_agent {
+                    self.links.lock().unwrap_or_else(|e| e.into_inner()).remove(&link);
+                }
+                let end = if is_agent {
+                    vm_end(self.sleeping.load(std::sync::atomic::Ordering::SeqCst), SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst))
+                } else {
+                    VmEnd::Crashed
+                };
                 let crashed = end == VmEnd::Crashed;
                 let mut st = self.lock();
-                // A step waiting on the VM hears it went: its channel closes.
-                st.steps.clear();
+                let s = &mut *st;
+                if is_agent {
+                    // A step waiting on the VM hears it went: its channel closes.
+                    s.steps.clear();
+                }
                 let mut closed = Vec::new();
                 let mut owned_lost = Vec::new();
-                for c in st.containers.values_mut() {
+                let mut affected = HashSet::new();
+                let mut save = false;
+                for c in s.containers.values_mut().filter(|c| c.link == link) {
+                    affected.insert(c.id.clone());
+                    if !c.spec.auto_remove && c.spec.owner.is_none() {
+                        save = true;
+                    }
                     if let Some(o) = c.spec.owner.as_ref().filter(|_| c.status == Status::Running) {
                         owned_lost.push((c.id.clone(), o.clone()));
                     }
@@ -4806,31 +4907,44 @@ impl Engine {
                         // A crash, not a stop: what the restart policy keeps
                         // running comes back once a new VM is up. A `docker
                         // stop` meanwhile takes this away (mark_stopped).
-                        if crashed && comes_back(c) {
+                        if is_agent && crashed && comes_back(c) {
                             c.restart_pending = true;
                         }
                     }
-                    if crashed && recover_after_vm_loss(c) {
+                    if is_agent && crashed && recover_after_vm_loss(c) {
                         c.restart_count = c.restart_count.saturating_add(1);
                     }
                 }
-                if crashed {
-                    if st.vm_booted_at.is_some_and(|at| at.elapsed() >= VM_STABLE) {
-                        st.vm_crashes = 0;
+                if is_agent {
+                    if crashed {
+                        if s.vm_booted_at.is_some_and(|at| at.elapsed() >= VM_STABLE) {
+                            s.vm_crashes = 0;
+                        }
+                        s.vm_crashes = s.vm_crashes.saturating_add(1);
                     }
-                    st.vm_crashes = st.vm_crashes.saturating_add(1);
+                    s.vm_booted_at = None;
+                    s.durable_unpacked.clear();
+                    let delay = restart_backoff(s.vm_crashes.saturating_sub(1));
+                    s.vm_recovery_at = s.containers.values().any(recover_after_vm_loss).then(|| std::time::Instant::now() + delay);
                 }
-                st.vm_booted_at = None;
-                st.durable_unpacked.clear();
-                let delay = restart_backoff(st.vm_crashes.saturating_sub(1));
-                st.vm_recovery_at = st.containers.values().any(recover_after_vm_loss).then(|| std::time::Instant::now() + delay);
-                st.execs.retain(|_, e| e.running || e.exit_code.is_some());
-                for e in st.execs.values_mut() {
-                    e.end_with_vm();
+                let containers = &s.containers;
+                let on_lost = |cid: &str| affected.contains(cid) || (is_agent && !containers.contains_key(cid));
+                s.execs.retain(|_, e| !on_lost(&e.container_id) || e.running || e.exit_code.is_some());
+                for e in s.execs.values_mut() {
+                    if on_lost(&e.container_id) {
+                        e.end_with_vm();
+                    }
                 }
-                for h in st.health.values_mut() {
-                    close_monitor(h);
+                for (cid, h) in &mut s.health {
+                    if affected.contains(cid) {
+                        close_monitor(h);
+                    }
                 }
+                let surviving_other: HashSet<String> = if is_agent {
+                    s.containers.values().filter(|c| !c.link.is_agent()).map(|c| c.id.clone()).collect()
+                } else {
+                    HashSet::new()
+                };
                 drop(st);
                 drop(closed);
                 if let Some(h) = self.owned_hooks.get() {
@@ -4838,32 +4952,50 @@ impl Engine {
                         h.exited(id, o, 255, false);
                     }
                 }
-                self.stopping_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
-                *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
-                self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
-                self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
-                self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
-                *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
-                super::ports::set_shared_nat_active(None);
+                {
+                    let mut ops = self.stopping_ops.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_agent {
+                        ops.retain(|id, _| surviving_other.contains(id));
+                    } else {
+                        for id in &affected {
+                            ops.remove(id);
+                        }
+                    }
+                }
+                if is_agent {
+                    self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
+                    self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
+                    *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
+                    super::ports::set_shared_nat_active(None);
+                }
                 self.changed.notify_all();
-                match end {
-                    // sleep_if_idle says why it slept.
-                    VmEnd::Slept => {}
-                    // The daemon's own shutdown (`systemctl stop kiri`, quitting Kiri): asked for.
-                    VmEnd::ShutDown => {
-                        self.save();
-                        crate::diag::info!("the VM stopped");
+                if is_agent {
+                    match end {
+                        // sleep_if_idle says why it slept.
+                        VmEnd::Slept => {}
+                        // The daemon's own shutdown (`systemctl stop kiri`, quitting Kiri): asked for.
+                        VmEnd::ShutDown => {
+                            self.save();
+                            crate::diag::info!("the VM stopped");
+                        }
+                        VmEnd::Crashed => {
+                            self.save();
+                            crate::diag::error!("the VM stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
+                            // vm() releases this dead link after the reader has
+                            // finished exit accounting. Never wait for it here.
+                            self.recover_vm();
+                        }
                     }
-                    VmEnd::Crashed => {
+                } else {
+                    if save {
                         self.save();
-                        crate::diag::error!("the VM stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
-                        // vm() releases this dead link after the reader has
-                        // finished exit accounting. Never wait for it here.
-                        self.recover_vm();
                     }
+                    crate::diag::warn!("a pod keeper stopped", link = link.0, containers = affected.len());
                 }
             }
         }
@@ -5866,6 +5998,7 @@ impl Engine {
                 lifecycle: Arc::new(Mutex::new(0)),
                 names_sync: Arc::default(),
                 start_gate: Arc::default(),
+                link: LinkId::AGENT,
                 id: id.clone(),
                 name,
                 layers: image.layers.iter().rev().map(|l| l.digest.clone()).collect(),
@@ -5951,6 +6084,7 @@ impl Engine {
                 lifecycle: Arc::new(Mutex::new(0)),
                 names_sync: Arc::default(),
                 start_gate: Arc::default(),
+                link: LinkId::AGENT,
                 id: id.to_owned(),
                 name: format!("{OWNED_KEY}{id}"),
                 layers,
@@ -5998,7 +6132,7 @@ impl Engine {
 
     /// Lets a held task's process exec.
     pub fn go(&self, id: &str) -> Result<(), Error> {
-        Ok(self.vm()?.go(id)?)
+        Ok(self.container_link(id)?.go(id)?)
     }
 
     /// Forgets a task's container that is not running. Its writable layer
@@ -6026,7 +6160,7 @@ impl Engine {
     /// Deletes a snapshot's writable layer in the guest, if the VM is
     /// awake; a sleeping one drops it at its next boot (`retain`).
     pub fn remove_writable(&self, id: &str) {
-        if let Some(vm) = self.awake() {
+        if let Some(vm) = self.awake_container_link(id) {
             let _ = vm.remove(id);
         }
     }
@@ -6062,7 +6196,7 @@ impl Engine {
         let lifecycle = self.lifecycle(key)?;
         let _starting = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let generation = *_starting;
-        {
+        let link = {
             let st = self.lock();
             let id = resolve(&st, key)?;
             let c = &st.containers[&id];
@@ -6081,12 +6215,17 @@ impl Engine {
             if reason != Start::User && (self.is_stopped() || self.parking.load(std::sync::atomic::Ordering::SeqCst)) {
                 return Err(Error::Io(io::Error::new(io::ErrorKind::WouldBlock, STOPPED)));
             }
-        }
+            c.link
+        };
         drop(_starting);
         let _awake = self.hold_awake();
         // Retirement and boot own no container lock. A manual action can
         // invalidate this attempt while the previous VM is stopping.
-        let prepared = self.vm_inner(reason == Start::VmRecovery);
+        let prepared = if link.is_agent() {
+            self.vm_inner(reason == Start::VmRecovery)
+        } else {
+            self.link_of(link)
+        };
         let starting = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if *starting != generation {
             // Removed meanwhile: "No such container", as on Docker.
@@ -6926,8 +7065,7 @@ impl Engine {
 
     /// `fail_start` with the exit code given.
     fn fail_start_code(&self, id: &str, spec: &Spec, code: i32) {
-        let vm = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(vm) = vm {
+        if let Some(vm) = self.raw_link(self.container_link_id(id)) {
             let _ = vm.is_lost();
         }
         let mut st = self.lock();
@@ -6975,7 +7113,7 @@ impl Engine {
         self.changed.notify_all();
         if let Some(c) = removed {
             super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
-            if let Some(vm) = self.awake()
+            if let Some(vm) = self.awake_link_of(c.link)
                 && vm.remove(id).is_ok()
             {
                 self.mark_disk_dirty();
@@ -7145,25 +7283,25 @@ impl Engine {
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_stat(&self, id: &str, path: &str) -> io::Result<super::vmlink::FileInfo> {
-        self.vm()?.fs_stat(id, path)
+        self.container_link(id)?.fs_stat(id, path)
     }
 
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_list(&self, id: &str, path: &str) -> io::Result<Vec<super::vmlink::FileInfo>> {
-        self.vm()?.fs_list(id, path)
+        self.container_link(id)?.fs_list(id, path)
     }
 
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_read(&self, id: &str, path: &str, offset: u64, len: u32) -> io::Result<Vec<u8>> {
-        self.vm()?.fs_read(id, path, offset, len)
+        self.container_link(id)?.fs_read(id, path, offset, len)
     }
 
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_read_link(&self, id: &str, path: &str) -> io::Result<Vec<u8>> {
-        self.vm()?.fs_read_link(id, path)
+        self.container_link(id)?.fs_read_link(id, path)
     }
 
     /// A stream into the guest relay towards `ip:port`.
@@ -7397,10 +7535,14 @@ impl Engine {
     /// (crates/kiri-init/src/linux/peerio.rs). The stream then carries the
     /// file's bytes. `flags`: `kiri_proto::peer_open`.
     pub fn peer_open(&self, container: &str, pid: u32, path: &str, flags: u32) -> Result<kiri_vmm::VsockStream, Error> {
-        if !self.lock().containers.get(container).is_some_and(|c| c.status == Status::Running) {
-            return Err(Error::NotFound(format!("the client's container {} is not running", &container[..container.len().min(12)])));
-        }
-        let vm = self.vm()?;
+        let link = self
+            .lock()
+            .containers
+            .get(container)
+            .filter(|c| c.status == Status::Running)
+            .map(|c| c.link)
+            .ok_or_else(|| Error::NotFound(format!("the client's container {} is not running", &container[..container.len().min(12)])))?;
+        let vm = self.link_of(link)?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
         kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::PEER_OPEN, container, path, flags, &[pid.to_string()], &[]);
@@ -7751,7 +7893,7 @@ impl Engine {
                 }
             }
         }
-        self.vm()?.input(id, data)
+        self.proc_link(id)?.input(id, data)
     }
 
     pub fn close_stdin(&self, id: &str) -> io::Result<()> {
@@ -7764,24 +7906,25 @@ impl Engine {
                 }
             }
         }
-        self.vm()?.close_stdin(id)
+        self.proc_link(id)?.close_stdin(id)
     }
 
     /// Resizes a container's (or exec's) terminal; remembered for a container
     /// that has not started yet.
     pub fn resize(&self, key: &str, rows: u16, cols: u16) -> Result<(), Error> {
         let mut st = self.lock();
-        if st.execs.contains_key(key) {
+        if let Some(e) = st.execs.get(key) {
+            let link = st.containers.get(&e.container_id).map_or(LinkId::AGENT, |c| c.link);
             drop(st);
-            return Ok(self.vm()?.resize(key, rows, cols)?);
+            return Ok(self.link_of(link)?.resize(key, rows, cols)?);
         }
         let id = resolve(&st, key)?;
         let c = st.containers.get_mut(&id).expect("resolved");
         c.size = Some((rows, cols));
-        let running = c.status == Status::Running;
+        let (running, link) = (c.status == Status::Running, c.link);
         drop(st);
         if running {
-            self.vm()?.resize(&id, rows, cols)?;
+            self.link_of(link)?.resize(&id, rows, cols)?;
         }
         Ok(())
     }
@@ -7819,6 +7962,22 @@ impl Engine {
         if let Some(a) = ip6 {
             self.lock_networks().release6(net_name, a);
         }
+    }
+
+    fn container_link_or_test(&self, id: &str) -> Result<Option<Arc<VmLink>>, Error> {
+        #[cfg(test)]
+        if self.guest_net_fixture.get().is_some() {
+            return Ok(None);
+        }
+        Ok(self.container_link(id).map(Some)?)
+    }
+
+    fn awake_container_link_or_test(&self, id: &str) -> Option<Option<Arc<VmLink>>> {
+        #[cfg(test)]
+        if self.guest_net_fixture.get().is_some() {
+            return Some(None);
+        }
+        self.awake_container_link(id).map(Some)
     }
 
     fn vm_or_test(&self) -> Result<Option<Arc<VmLink>>, Error> {
@@ -8065,7 +8224,7 @@ impl Engine {
             let ports = if needs_publish { c.spec.ports.clone() } else { Vec::new() };
             (n, was_left_all, ports)
         };
-        let vm = self.vm_or_test()?;
+        let vm = self.container_link_or_test(&id)?;
         let (attached_net, ip, ip6) = self.attach_network(vm.as_ref(), &id, n, &extra, was_left_all)?;
         let fw = if !ports.is_empty() && !attached_net.internal {
             let started = bridge_host_binding(Some(&attached_net), &ports)
@@ -8199,7 +8358,7 @@ impl Engine {
         };
         // Closing listeners joins their threads: never under self.lock().
         drop(work.old_fw);
-        let unplugged = match (self.awake_or_test(), work.n, work.ip) {
+        let unplugged = match (self.awake_container_link_or_test(&id), work.n, work.ip) {
             (Some(vm), Some(n), Some(ip)) => self.detach_guest_net(vm.as_ref(), &id, n, &net.bridge, ip),
             _ => Ok(()),
         };
@@ -8207,7 +8366,7 @@ impl Engine {
         if unplugged.is_ok()
             && work.running
             && !work.rebind_ports.is_empty()
-            && let (Some(vm), Some(target)) = (self.awake_or_test(), work.new_target)
+            && let (Some(vm), Some(target)) = (self.awake_container_link_or_test(&id), work.new_target)
         {
             match work.rebind_default.map_err(io::Error::other).and_then(|d| self.start_container_ports(vm.as_ref(), &id, &work.rebind_ports, target, d)) {
                 Ok(mut fw) => {
@@ -8237,7 +8396,7 @@ impl Engine {
         // forever, and stop, kill and rm behind it. So pause and unpause
         // wait for the start, as exec and copy do.
         let id = self.resolve_after_start(key)?;
-        {
+        let link = {
             let st = self.lock();
             let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
             if c.status != Status::Running {
@@ -8246,8 +8405,9 @@ impl Engine {
             if c.paused == paused {
                 return Err(Error::Conflict(format!("Container {} is {}paused", &id[..12], if paused { "already " } else { "not " })));
             }
-        }
-        self.vm()?.freeze(&id, paused)?;
+            c.link
+        };
+        self.link_of(link)?.freeze(&id, paused)?;
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.paused = paused;
         }
@@ -8270,7 +8430,7 @@ impl Engine {
         // the guest answered nothing else during a start: a memory limit
         // cut while a new volume fills could end the fill half way.
         let id = self.resolve_after_start(key)?;
-        let running = {
+        let (running, link) = {
             let st = self.lock();
             let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
             if c.spec.auto_remove && restart.as_ref().is_some_and(|r| r.name != "no") {
@@ -8278,10 +8438,10 @@ impl Engine {
                     "Cannot update container {id}: Restart policy cannot be updated because AutoRemove is enabled for the container"
                 )));
             }
-            c.status == Status::Running
+            (c.status == Status::Running, c.link)
         };
         if running {
-            if let Err(e) = self.vm()?.update(&id, limits.wire()) {
+            if let Err(e) = self.link_of(link)?.update(&id, limits.wire()) {
                 if self.is_running(&id) || !e.to_string().contains("is not running") {
                     return Err(e.into());
                 }
@@ -8307,7 +8467,7 @@ impl Engine {
         if !self.is_running(&id) {
             return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
         }
-        Ok((id.clone(), name, self.vm()?.container_stats(&id)?))
+        Ok((id.clone(), name, self.container_link(&id)?.container_stats(&id)?))
     }
 
     /// `docker top`.
@@ -8316,7 +8476,7 @@ impl Engine {
         if !self.is_running(&id) {
             return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
         }
-        Ok(self.vm()?.top(&id)?)
+        Ok(self.container_link(&id)?.top(&id)?)
     }
 
     /// Kiri's own: the TCP ports a running container listens on, split into
@@ -8327,7 +8487,7 @@ impl Engine {
             return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
         }
         let mode = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
-        let lines = self.vm()?.listening(&id)?;
+        let lines = self.container_link(&id)?.listening(&id)?;
         let (reach, local) = super::ports::listening(&lines, mode == "host");
         // With no network of its own to forward into (none, another container's,
         // or host networking on Linux where the container is already in the
@@ -8374,7 +8534,7 @@ impl Engine {
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
         if let Some((target, new_default, old_default)) = forwarding {
-            let vm = self.vm_or_test()?;
+            let vm = self.container_link_or_test(&id)?;
             match self.start_container_ports(vm.as_ref(), &id, &ports, target, new_default) {
                 Ok(fw) => {
                     let mut st = self.lock();
@@ -8486,7 +8646,7 @@ impl Engine {
         let updates = self.dns_names_after_rename(&id);
         // No update for a stopped container, and never a VM woken for one.
         if !updates.is_empty()
-            && let Some(vm) = self.awake()
+            && let Some(vm) = self.awake_container_link(&id)
         {
             for (bridge, ip, ip6, v4, names) in updates {
                 if let Err(e) = vm.dns_rename(&id, &bridge, ip, ip6, v4, &names) {
@@ -8578,7 +8738,7 @@ impl Engine {
         self.note_stopping_op(&[id.as_str()]);
         self.emit_container("kill", &id, &[("signal", (libc::SIGTERM).to_string())]);
         let sig = self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal).unwrap_or(libc::SIGTERM as u32);
-        if let Some(vm) = self.awake()
+        if let Some(vm) = self.awake_container_link(&id)
             && let Err(e) = vm.kill(&id, sig)
         {
             self.clear_stopping_op(&id);
@@ -8591,7 +8751,7 @@ impl Engine {
             if left.is_zero() {
                 drop(st);
                 // Never boots a VM: a lost one has already ended it.
-                if let Some(vm) = self.awake() {
+                if let Some(vm) = self.awake_container_link(&id) {
                     vm.kill(&id, libc::SIGKILL as u32)?;
                 }
                 // Docker's stop response means the process has exited, even
@@ -8620,7 +8780,7 @@ impl Engine {
     /// A frozen process cannot handle a signal; Docker thaws it first.
     fn thaw_for_signal(&self, id: &str) {
         if self.is_paused(id) {
-            if let Some(vm) = self.awake() {
+            if let Some(vm) = self.awake_container_link(id) {
                 if vm.freeze(id, false).is_ok() {
                     if let Some(c) = self.lock().containers.get_mut(id) {
                         c.paused = false;
@@ -8683,7 +8843,7 @@ impl Engine {
         gate.cancel_by.fetch_max(by as u8, std::sync::atomic::Ordering::SeqCst);
         gate.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         // Never boots a VM: a start under way has one.
-        if let Some(vm) = self.awake() {
+        if let Some(vm) = self.awake_container_link(id) {
             let _ = vm.cancel_start(id);
         }
         true
@@ -8716,7 +8876,7 @@ impl Engine {
         }
         self.note_stopping_op(&[id.as_str()]);
         self.emit_container("kill", &id, &[("signal", signal.to_string())]);
-        if let Some(vm) = self.awake()
+        if let Some(vm) = self.awake_container_link(&id)
             && let Err(e) = vm.kill(&id, signal)
         {
             self.clear_stopping_op(&id);
@@ -8754,7 +8914,7 @@ impl Engine {
             }
             self.mark_stopped(&id);
             self.note_stopping_op(&[id.as_str()]);
-            if let Some(vm) = self.awake()
+            if let Some(vm) = self.awake_container_link(&id)
                 && let Err(e) = vm.kill(&id, libc::SIGKILL as u32)
             {
                 self.clear_stopping_op(&id);
@@ -8796,9 +8956,9 @@ impl Engine {
         // retain() prunes the layer on the next boot.
         // The container is already gone: a link that broke a moment ago
         // doesn't make rm fail, retain() takes the layer on the next boot.
-        if removed.is_some() {
+        if let Some(c) = &removed {
             self.mark_disk_dirty();
-            if let Some(vm) = self.awake()
+            if let Some(vm) = self.awake_link_of(c.link)
                 && let Err(e) = vm.remove(&id)
             {
                 crate::diag::warn!("writable layer left for the next boot", id = id, error = e);
@@ -9002,7 +9162,7 @@ impl Engine {
     /// included, as an exec sees it: `Some("")` when it is not there, None
     /// when it could not be read (the exec's own start then looks).
     fn read_container_file(&self, container_id: &str, path: &str) -> Option<String> {
-        let vm = self.awake()?;
+        let vm = self.awake_container_link(container_id)?;
         let mut text = Vec::new();
         // The guest gives at most 512 KiB a read; a passwd file of 4 MiB is
         // more than any image has.
@@ -9159,7 +9319,7 @@ impl Engine {
                 }
             }
         }
-        let started = self.vm().and_then(|vm| {
+        let started = self.container_link(&container_id).and_then(|vm| {
             vm.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, caps, &exec_security.2)
         });
         if let Ok(pid) = started {
@@ -9180,7 +9340,7 @@ impl Engine {
             return Err(exec_start_error(e));
         }
         if let (true, Some((rows, cols))) = (config.tty, console)
-            && let Ok(vm) = self.vm()
+            && let Ok(vm) = self.container_link(&container_id)
         {
             let _ = vm.resize(exec_id, rows, cols);
         }
@@ -9210,11 +9370,11 @@ impl Engine {
 
     /// Signals a running exec.
     pub fn kill_exec(&self, exec_id: &str, signal: u32) -> Result<(), Error> {
-        let running = self.with_exec(exec_id, |e| e.running)?;
+        let (running, container_id) = self.with_exec(exec_id, |e| (e.running, e.container_id.clone()))?;
         if !running {
             return Err(Error::Conflict("exec is not running".into()));
         }
-        Ok(self.vm()?.kill(exec_id, signal)?)
+        Ok(self.container_link(&container_id)?.kill(exec_id, signal)?)
     }
 
     /// Non-exited user exec instances on `container_id`, for `ExecIDs` in
@@ -9342,10 +9502,7 @@ impl Engine {
         for log in self.each(|c| Some(c.log.clone())) {
             lock_log(&log).flush();
         }
-        let ids: Vec<String> = self.each_all(|c| (c.status == Status::Running).then(|| c.id.clone()));
-        if let Some(vm) = self.awake() {
-            self.stop_together(&vm, &ids, Stopping::Shutdown);
-        }
+        let _ = self.stop_running_per_link(Stopping::Shutdown);
         if let Some(vm) = self.awake() {
             vm.shutdown();
             if !vm.wait_stopped(Duration::from_secs(10)) {
@@ -11136,7 +11293,7 @@ impl Engine {
         }
         if timed_out {
             // Not left running: probes would pile up in a stuck container.
-            if let Some(vm) = self.awake() {
+            if let Some(vm) = self.awake_container_link(id) {
                 let _ = vm.kill(&exec_id, libc::SIGKILL as u32);
             }
             let until = std::time::Instant::now() + Duration::from_secs(5);
@@ -11605,7 +11762,7 @@ mod vm_recovery_tests {
         }
         let lost_at = std::time::Instant::now();
         *engine.k8s_routes.lock().unwrap() = Some((1, [10, 99, 0, 2]));
-        engine.on_event(Event::Lost);
+        engine.on_event(LinkId::AGENT, Event::Lost);
         let accounted_at = std::time::Instant::now();
         assert!(engine.k8s_routes.lock().unwrap().is_none(), "the replacement VM must install fresh Kubernetes routes");
         // A VM preparation wait must not own a container's lifecycle.
@@ -11670,7 +11827,7 @@ mod vm_recovery_tests {
         }
         // A replacement VM can die before any container has started.
         let before = std::time::Instant::now();
-        engine.on_event(Event::Lost);
+        engine.on_event(LinkId::AGENT, Event::Lost);
         let after = std::time::Instant::now();
         {
             let st = engine.lock();
@@ -11708,7 +11865,7 @@ mod vm_recovery_tests {
                 }
             }
             let before = std::time::Instant::now();
-            engine.on_event(Event::Lost);
+            engine.on_event(LinkId::AGENT, Event::Lost);
             let after = std::time::Instant::now();
             let st = engine.lock();
             let at = st.vm_recovery_at.unwrap();
@@ -11735,7 +11892,7 @@ mod vm_recovery_tests {
         assert!(engine.lock().containers[&ids["unless-live"]].stopped_by_user);
         assert!(matches!(engine.kill(&ids["always-live"], libc::SIGUSR1 as u32), Err(Error::Conflict(_))));
         engine.kill(&ids["always-live"], libc::SIGTERM as u32).expect("a terminal kill cancels a pending VM recovery");
-        engine.on_event(Event::Lost);
+        engine.on_event(LinkId::AGENT, Event::Lost);
         assert!(engine.vm_restart_candidates().is_empty());
         assert!(engine.lock().vm_recovery_at.is_none(), "no eligible containers means no automatic boot");
         let mut spec = engine.lock().containers[&ids["always-live"]].spec.clone();
@@ -11752,6 +11909,218 @@ mod vm_recovery_tests {
         waiter.join().unwrap();
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Losing one link ends only the containers running on that link and
+    /// releases only their IPs, execs, and owned-exit hooks; containers on
+    /// other links stay Running with their IPs and execs intact.
+    #[test]
+    fn losing_one_link_marks_only_its_containers_exited_and_releases_only_their_ips() {
+        let dir = std::env::temp_dir().join(format!("kiri-link-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let engine = Engine::boot(store).unwrap();
+        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ipam = super::super::network::parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.98.0.0/24"}]})).unwrap();
+        let net = engine.lock_networks().create("link-net", super::super::network::Settings { ipam, ..Default::default() }).unwrap();
+        let (mut ip_a, mut ip_b) = (net.subnet, net.subnet);
+        ip_a[3] = 10;
+        ip_b[3] = 11;
+        engine.lock_networks().reserve("link-net", ip_a).unwrap();
+        engine.lock_networks().reserve("link-net", ip_b).unwrap();
+
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let make_spec = || -> Spec {
+            serde_json::from_value(serde_json::json!({
+                "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "link-net", "labels": {}
+            }))
+            .unwrap()
+        };
+        let id_a = engine.create(Some("on-agent".into()), make_spec(), &image).unwrap();
+        let id_b = engine.create(Some("on-keeper".into()), make_spec(), &image).unwrap();
+        {
+            let mut st = engine.lock();
+            for (id, link, pid, ip) in [(&id_a, LinkId::AGENT, 101, ip_a), (&id_b, LinkId(1), 202, ip_b)] {
+                let c = st.containers.get_mut(id).unwrap();
+                c.link = link;
+                c.status = Status::Running;
+                c.pid = pid;
+                c.ip = Some(ip);
+                c.started = Some(SystemTime::now());
+            }
+            for (eid, cid) in [("exec-a", &id_a), ("exec-b", &id_b)] {
+                st.execs.insert(
+                    eid.into(),
+                    Exec {
+                        id: eid.into(),
+                        container_id: cid.clone(),
+                        config: ExecConfig {
+                            console_size: None,
+                            argv: vec!["sh".into()],
+                            env: Vec::new(),
+                            cwd: "/".into(),
+                            user: String::new(),
+                            tty: false,
+                            stdin: false,
+                            privileged: false,
+                            internal: false,
+                            caps: None,
+                            report: false,
+                        },
+                        running: true,
+                        exit_code: None,
+                        pid: 999,
+                        attached: Vec::new(),
+                    },
+                );
+            }
+        }
+        *engine.k8s_routes.lock().unwrap() = Some((1, [10, 98, 0, 2]));
+
+        // Losing keeper LinkId(1) ends only id_b and releases only ip_b.
+        engine.on_event(LinkId(1), Event::Lost);
+        {
+            let st = engine.lock();
+            let a = &st.containers[&id_a];
+            let b = &st.containers[&id_b];
+            assert_eq!(b.status, Status::Exited, "container on lost link must exit");
+            assert_eq!(b.exit_code, 255);
+            assert_eq!(b.pid, 0);
+            assert!(b.ip.is_none());
+            assert_eq!(a.status, Status::Running, "container on another link must stay running");
+            assert_eq!(a.pid, 101);
+            assert_eq!(a.ip, Some(ip_a));
+            assert!(st.execs["exec-a"].running, "exec on surviving link must stay running");
+            assert!(!st.execs["exec-b"].running, "exec on lost link must end");
+            assert_eq!(st.vm_crashes, 0, "losing a non-agent link must not count as a VM crash");
+        }
+        assert!(engine.k8s_routes.lock().unwrap().is_some(), "losing a non-agent link must not clear agent k8s routes");
+        engine.lock_networks().reserve("link-net", ip_b).expect("lost link's IP must be released");
+        engine.lock_networks().release("link-net", ip_b);
+        assert!(engine.lock_networks().reserve("link-net", ip_a).is_err(), "surviving link's IP must stay reserved");
+
+        // Now losing LinkId::AGENT ends id_a, releases ip_a, and clears agent state.
+        engine.on_event(LinkId::AGENT, Event::Lost);
+        {
+            let st = engine.lock();
+            assert_eq!(st.containers[&id_a].status, Status::Exited);
+            assert_eq!(st.containers[&id_a].exit_code, 255);
+            assert!(st.containers[&id_a].ip.is_none());
+            assert!(!st.execs["exec-a"].running);
+            assert_eq!(st.vm_crashes, 1);
+        }
+        assert!(engine.k8s_routes.lock().unwrap().is_none());
+        engine.lock_networks().reserve("link-net", ip_a).expect("agent's IP must be released when agent link is lost");
+        engine.lock_networks().release("link-net", ip_a);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn container_scoped_calls_route_by_link_without_waking_agent() {
+        struct RecordingHooks(Mutex<Vec<(String, Owner, i32)>>);
+        impl OwnedHooks for RecordingHooks {
+            fn output(&self, _: &str, _: Stream, _: &[u8]) {}
+            fn exited(&self, id: &str, owner: &Owner, code: i32, _: bool) {
+                self.0.lock().unwrap().push((id.to_owned(), owner.clone(), code));
+            }
+            fn exec_exited(&self, _: &str, _: &Owner, _: i32) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("kiri-link-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let engine = Engine::boot(store).unwrap();
+        let hooks = Arc::new(RecordingHooks(Mutex::new(Vec::new())));
+        engine.set_owned_hooks(hooks.clone());
+
+        let make_owned = |owner_id: &str| -> Spec {
+            let mut spec: Spec = serde_json::from_value(serde_json::json!({
+                "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {}
+            }))
+            .unwrap();
+            spec.owner = Some(Owner { namespace: "k8s.io".into(), id: owner_id.into() });
+            spec
+        };
+        let id_agent = "a".repeat(64);
+        let id_keeper = "b".repeat(64);
+        engine.create_owned(&id_agent, make_owned("owner-a"), Vec::new()).unwrap();
+        engine.create_owned(&id_keeper, make_owned("owner-b"), Vec::new()).unwrap();
+        {
+            let mut st = engine.lock();
+            for (id, link) in [(&id_agent, LinkId::AGENT), (&id_keeper, LinkId(7))] {
+                let c = st.containers.get_mut(id).unwrap();
+                c.link = link;
+                c.status = Status::Running;
+                c.live = true;
+                c.pid = 42;
+            }
+            st.execs.insert(
+                "exec-keeper".into(),
+                Exec {
+                    id: "exec-keeper".into(),
+                    container_id: id_keeper.clone(),
+                    config: ExecConfig {
+                        console_size: None,
+                        argv: vec!["sh".into()],
+                        env: Vec::new(),
+                        cwd: "/".into(),
+                        user: String::new(),
+                        tty: false,
+                        stdin: false,
+                        privileged: false,
+                        internal: false,
+                        caps: None,
+                        report: false,
+                    },
+                    running: true,
+                    exit_code: None,
+                    pid: 43,
+                    attached: Vec::new(),
+                },
+            );
+        }
+
+        // Calls for id_keeper and its exec route to LinkId(7), failing because
+        // no keeper is registered there, without attempting to boot the agent VM.
+        let keeper_key = format!("{OWNED_KEY}{id_keeper}");
+        for res in [
+            engine.go(&id_keeper).map_err(|e| format!("{e:?}")),
+            engine.input(&id_keeper, b"hi").map_err(|e| format!("{e:?}")),
+            engine.close_stdin(&id_keeper).map_err(|e| format!("{e:?}")),
+            engine.input("exec-keeper", b"hi").map_err(|e| format!("{e:?}")),
+            engine.close_stdin("exec-keeper").map_err(|e| format!("{e:?}")),
+            engine.resize("exec-keeper", 24, 80).map_err(|e| format!("{e:?}")),
+            engine.kill_exec("exec-keeper", 9).map_err(|e| format!("{e:?}")),
+            engine.stats(&keeper_key).map(|_| ()).map_err(|e| format!("{e:?}")),
+            engine.top(&keeper_key).map(|_| ()).map_err(|e| format!("{e:?}")),
+        ] {
+            let err = res.expect_err("unregistered keeper link must fail");
+            assert!(err.contains("pod keeper stopped"), "unexpected error: {err}");
+        }
+        assert_eq!(engine.boot_attempts.load(std::sync::atomic::Ordering::SeqCst), 0, "keeper calls must not boot the agent VM");
+
+        // Losing LinkId(7) notifies owned_hooks only for id_keeper.
+        engine.on_event(LinkId(7), Event::Lost);
+        let exited = hooks.0.lock().unwrap().clone();
+        assert_eq!(exited, vec![(id_keeper.clone(), Owner { namespace: "k8s.io".into(), id: "owner-b".into() }, 255)]);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -11935,7 +12304,7 @@ impl Engine {
     }
 
     pub(super) fn exit_for_test(&self, id: &str, code: i32) {
-        self.on_event(Event::Exited { id, code, oom: false });
+        self.on_event(LinkId::AGENT, Event::Exited { id, code, oom: false });
     }
 
     pub(super) fn skip_prepare_layers_for_test(&self) {
@@ -12647,7 +13016,7 @@ mod start_wait_tests {
             c.early_close = true;
         }
         let exits = engine.lock().containers[&id].exits;
-        engine.on_event(Event::Exited { id: &id, code: 0, oom: false });
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &id, code: 0, oom: false });
         assert_eq!(engine.take_early(&id, exits), Early::Gone);
         let st = engine.lock();
         let c = &st.containers[&id];
@@ -12678,11 +13047,11 @@ mod start_wait_tests {
         let (exited, lost, never) = (exec("exited"), exec("lost"), exec("never"));
         assert_eq!(state(&never), (false, None), "an exec not started has no exit code, as in Docker");
         let rx = attach(&exited);
-        engine.on_event(Event::Exited { id: &exited, code: 3, oom: false });
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &exited, code: 3, oom: false });
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)), "its stream ended");
         assert_eq!(state(&exited), (false, Some(3)));
         let rx = attach(&lost);
-        engine.on_event(Event::Lost);
+        engine.on_event(LinkId::AGENT, Event::Lost);
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)), "its stream ended with the VM");
         assert_eq!(state(&lost), (false, Some(255)));
         assert_eq!(state(&exited), (false, Some(3)), "a finished exec keeps its own code");
@@ -12793,7 +13162,7 @@ mod start_wait_tests {
             // The rm now waits for the exit of what it killed.
             std::thread::sleep(Duration::from_millis(150));
             assert!(!removing.is_finished(), "the rm did not wait for the exit");
-            engine.on_event(Event::Exited { id: &id, code, oom: false });
+            engine.on_event(LinkId::AGENT, Event::Exited { id: &id, code, oom: false });
             let r = removing.join().unwrap();
             assert!(r.is_ok(), "rm -f: {r:?}");
             let notes: Vec<i32> = engine.lock().removed.iter().filter(|(r, _)| *r == id).map(|(_, c)| *c).collect();
@@ -14205,6 +14574,7 @@ mod layer_gc_tests {
                 lifecycle: Arc::new(Mutex::new(0)),
                 names_sync: Arc::default(),
                 start_gate: Arc::default(),
+                link: LinkId::AGENT,
                 id: id.into(),
                 name: format!("c-{id}"),
                 layers,
@@ -14557,7 +14927,7 @@ mod exit_log_tests {
         let shrunk = ceiling / 2;
         *engine.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = shrunk;
         // Pressure carries MemAvailable (KiB) and PSI full avg10.
-        engine.on_event(Event::Pressure { mem_available_kib: 64 * 1024, mem_stall: 842 });
+        engine.on_event(LinkId::AGENT, Event::Pressure { mem_available_kib: 64 * 1024, mem_stall: 842 });
         assert_eq!(engine.mem_available_kib.load(std::sync::atomic::Ordering::Relaxed), 64 * 1024);
         assert_eq!(engine.memory_stall.load(std::sync::atomic::Ordering::Relaxed), 842);
         // Set target below ceiling again so we directly verify `relieve_memory` on OOM.
@@ -14629,7 +14999,7 @@ mod exit_log_tests {
             engine.kill(&id, libc::SIGTERM as u32).unwrap();
         }
         assert_eq!(engine.stopping_ops.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(String::as_str), Some("k8sset-1111"));
-        engine.on_event(Event::Exited { id: &id, code: 143, oom: false });
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &id, code: 143, oom: false });
         assert!(engine.stopping_ops.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
 
         // 2. Destroying a stopped container with a stale op cleans it up.
@@ -14647,7 +15017,7 @@ mod exit_log_tests {
             engine.note_stopping_op(&["orphan-a", "orphan-b"]);
         }
         assert_eq!(engine.stopping_ops.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
-        engine.on_event(Event::Lost);
+        engine.on_event(LinkId::AGENT, Event::Lost);
         assert!(engine.stopping_ops.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
@@ -15242,6 +15612,7 @@ mod volume_remove_tests {
             lifecycle: Arc::new(Mutex::new(0)),
             names_sync: Arc::default(),
             start_gate: Arc::default(),
+            link: LinkId::AGENT,
             id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             name: "full-container".into(),
             log: Arc::new(Mutex::new(logfile::Log::new(log_dir, &spec.log_config))),
@@ -15407,7 +15778,7 @@ mod exit_forwards_tests {
         };
         // Let the waiter enter `self.changed.wait`.
         std::thread::sleep(Duration::from_millis(30));
-        engine.on_event(Event::Exited { id: &id, code: 0, oom: false });
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &id, code: 0, oom: false });
         waiter.join().unwrap();
 
         assert!(saw_running_on_drop.load(Ordering::SeqCst), "c.status must still be Running while old Forwards drops");
@@ -15640,7 +16011,7 @@ mod exit_forwards_tests {
         expected_active.sort();
         assert_eq!(engine.exec_ids(&id), expected_active);
 
-        engine.on_event(Event::Exited { id: &finished, code: 127, oom: false });
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &finished, code: 127, oom: false });
         assert_eq!(engine.exec_ids(&id), vec![unstarted.clone()], "exited exec leaves ExecIDs");
         assert_eq!(engine.with_exec(&finished, |e| (e.running, e.exit_code)).unwrap(), (false, Some(127)));
 
@@ -15650,7 +16021,7 @@ mod exit_forwards_tests {
         assert_eq!(engine.lock().execs.len(), 3, "failed exec_capture must remove its own exec record");
 
         // Stopping the container drops unstarted execs so neither inspect nor a later start sees them.
-        engine.on_event(Event::Exited { id: &id, code: 0, oom: false });
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &id, code: 0, oom: false });
         assert!(engine.exec_ids(&id).is_empty());
         assert!(matches!(engine.exec_start(&unstarted), Err(Error::NotFound(m)) if m == format!("No such exec instance: {unstarted}")));
         assert!(matches!(engine.with_exec(&unstarted, |_| ()), Err(Error::NotFound(m)) if m == format!("No such exec instance: {unstarted}")));
@@ -15704,6 +16075,7 @@ mod exit_forwards_tests {
                 lifecycle: Arc::new(Mutex::new(0)),
                 names_sync: Arc::default(),
                 start_gate: Arc::default(),
+                link: LinkId::AGENT,
                 id: "k8s00000000000000000000000000000".into(),
                 name: "kiri-k8s".into(),
                 layers: Vec::new(),
