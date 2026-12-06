@@ -2,7 +2,8 @@
 //! objc2. The page talks to `super::handle` through
 //! `webkit.messageHandlers.kiri`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
@@ -38,7 +39,11 @@ thread_local! {
     static PAGE_TX: RefCell<Option<Sender<Cmd>>> = const { RefCell::new(None) };
     /// Scripts for a page made again, kept until it says `ready`: the menu
     /// bar's Settings… or a container shows the window and sends at once.
-    static QUEUED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static QUEUED: RefCell<Option<VecDeque<String>>> = const { RefCell::new(None) };
+    /// Rate-limits automatic reloads after `webViewWebContentProcessDidTerminate:`.
+    static RELOAD_GUARD: RefCell<super::ReloadGuard> = const { RefCell::new(super::ReloadGuard::new()) };
+    /// Set if the crash-loop guard paused reload so reopening the window tries again.
+    static NEEDS_RELOAD: Cell<bool> = const { Cell::new(false) };
     /// The last left mouse-down the app received (`watch_presses`), so a
     /// drag the page asks for starts where the button went down.
     static PRESS: RefCell<Option<Retained<objc2_app_kit::NSEvent>>> = const { RefCell::new(None) };
@@ -159,9 +164,36 @@ fn make_webview(mtm: MainThreadMarker, frame: NSRect, tx: Sender<Cmd>, autostart
         let navigation = NavigationPolicy::new(mtm);
         webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*navigation)));
         NAVIGATION.with(|n| *n.borrow_mut() = Some(navigation));
-        HOST_LOAD.with(|h| h.set(true));
-        webview.loadHTMLString_baseURL(&NSString::from_str(&super::assemble::page(PAGE, prefs()["lang"].as_str())), None);
+        RELOAD_GUARD.with(|g| g.borrow_mut().reset());
+        load_page(&webview);
         Retained::into_super(webview)
+    }
+}
+
+/// Loads (or reloads) Kiri's assembled local HTML page into `webview`.
+fn load_page(webview: &WKWebView) {
+    NEEDS_RELOAD.with(|n| n.set(false));
+    HOST_LOAD.with(|h| h.set(true));
+    let html = super::assemble::page(PAGE, prefs()["lang"].as_str());
+    // SAFETY: main thread, valid WKWebView loading our assembled local HTML.
+    unsafe { webview.loadHTMLString_baseURL(&NSString::from_str(&html), None) };
+}
+
+/// Recovers when macOS kills the background `WebContent` process (for instance
+/// after overnight idle/memory pressure), guarded against crash loops.
+fn recover_terminated_webview(webview: &WKWebView) {
+    // Ignore callbacks for a WKWebView already detached by `release_page`.
+    if !WEBVIEW.with(|w| w.borrow().as_ref().is_some_and(|cur| std::ptr::eq(&**cur, webview))) {
+        return;
+    }
+    let reload = RELOAD_GUARD.with(|g| {
+        QUEUED.with(|q| NEEDS_RELOAD.with(|n| super::prepare_terminated_reload(g, q, n)))
+    });
+    if reload {
+        diag::warn!("web content process terminated; reloading window");
+        load_page(webview);
+    } else {
+        diag::warn!("web content process terminated repeatedly; pausing reload");
     }
 }
 
@@ -174,6 +206,8 @@ fn release_page() {
     }
     let Some(webview) = WEBVIEW.with(|w| w.borrow_mut().take()) else { return };
     QUEUED.with(|q| *q.borrow_mut() = None);
+    NEEDS_RELOAD.with(|n| n.set(false));
+    RELOAD_GUARD.with(|g| g.borrow_mut().reset());
     NAVIGATION.with(|n| *n.borrow_mut() = None);
     // SAFETY: main thread; the content controller holds the message
     // handler, which goes with the name it was added under.
@@ -357,10 +391,19 @@ fn show_window(mtm: MainThreadMarker) {
             {
                 let frame = NSRect::new(NSPoint::new(0.0, 0.0), window.frame().size);
                 let webview = make_webview(mtm, frame, tx, false, None);
-                QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
+                QUEUED.with(|q| *q.borrow_mut() = Some(VecDeque::new()));
                 window.setContentView(Some(&webview));
                 WEBVIEW.with(|v| *v.borrow_mut() = Some(webview));
                 place_lights(window);
+            } else if NEEDS_RELOAD.with(Cell::get)
+                && let Some(webview) = WEBVIEW.with(|v| v.borrow().clone())
+                && RELOAD_GUARD.with(|g| g.borrow_mut().allow())
+            {
+                diag::warn!("reloading web content view on window reopen");
+                QUEUED.with(|q| {
+                    q.borrow_mut().get_or_insert_with(VecDeque::new);
+                });
+                load_page(&webview);
             }
             window.makeKeyAndOrderFront(None);
         }
@@ -447,14 +490,7 @@ pub(super) fn relang() {
 /// Runs JavaScript in the page. Callable from any thread.
 pub(super) fn eval(js: String) {
     DispatchQueue::main().exec_async(move || {
-        let js = QUEUED.with(|q| match q.borrow_mut().as_mut() {
-            Some(queued) => {
-                queued.push(js);
-                None
-            }
-            None => Some(js),
-        });
-        let Some(js) = js else { return };
+        let Some(js) = QUEUED.with(|q| super::queue_or_pass(&mut q.borrow_mut(), js)) else { return };
         WEBVIEW.with(|w| {
             if let Some(webview) = w.borrow().as_ref() {
                 let js = NSString::from_str(&js);
@@ -647,7 +683,7 @@ pub(super) fn font_families(mono: bool) -> Vec<String> {
 struct HandlerIvars {
     tx: Sender<Cmd>,
     autostart: bool,
-    view: Option<String>,
+    view: RefCell<Option<String>>,
 }
 
 define_class!(
@@ -701,19 +737,22 @@ define_class!(
             let ivars = self.ivars();
             let text = text.to_string();
             // A page made again has loaded: what was sent meanwhile goes in now.
-            if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|m| m["cmd"] == "ready") {
+            let initial_view = if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|m| m["cmd"] == "ready") {
                 for js in QUEUED.with(|q| q.borrow_mut().take()).unwrap_or_default() {
                     eval(js);
                 }
-            }
-            super::handle(&text, &ivars.tx, ivars.autostart, ivars.view.as_deref());
+                ivars.view.borrow_mut().take()
+            } else {
+                None
+            };
+            super::handle(&text, &ivars.tx, ivars.autostart, initial_view.as_deref());
         }
     }
 );
 
 impl MessageHandler {
     fn new(mtm: MainThreadMarker, tx: Sender<Cmd>, autostart: bool, view: Option<String>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(HandlerIvars { tx, autostart, view });
+        let this = Self::alloc(mtm).set_ivars(HandlerIvars { tx, autostart, view: RefCell::new(view) });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
@@ -954,6 +993,11 @@ define_class!(
             let allow = super::may_navigate(HOST_LOAD.with(|h| h.replace(false)), main_frame, &url);
             decision.call((if allow { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
         }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn web_content_process_did_terminate(&self, webview: &WKWebView) {
+            recover_terminated_webview(webview);
+        }
     }
 );
 
@@ -1027,5 +1071,13 @@ mod tests {
         assert!(press_for_drag(7, 1, || None).is_none());
         let fallback = press_for_drag(7, 1, || Some(down)).expect("current mouse-down fallback");
         assert_eq!(fallback.eventNumber(), 104);
+    }
+
+    #[test]
+    fn navigation_policy_registers_web_content_termination_delegate_method() {
+        use objc2::{ClassType, sel};
+        let cls = super::NavigationPolicy::class();
+        assert!(cls.responds_to(sel!(webView:decidePolicyForNavigationAction:decisionHandler:)));
+        assert!(cls.responds_to(sel!(webViewWebContentProcessDidTerminate:)));
     }
 }

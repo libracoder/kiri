@@ -11,7 +11,8 @@
 //! window quits `kiri ui` as before. Either way the engine is a system
 //! service and keeps running.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 use std::sync::mpsc;
@@ -22,7 +23,7 @@ use gtk::prelude::*;
 use javascriptcore::ValueExt;
 use webkit2gtk::{
     NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, SettingsExt, URIRequestExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
-    UserScriptInjectionTime, WebView, WebViewExt,
+    UserScriptInjectionTime, WebProcessTerminationReason, WebView, WebViewExt,
 };
 
 use super::{Cmd, PAGE, engine, prefs};
@@ -32,16 +33,20 @@ thread_local! {
     static WEBVIEW: RefCell<Option<WebView>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<gtk::Window>> = const { RefCell::new(None) };
     /// The host just started loading the page: the one navigation let through.
-    static HOST_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HOST_LOAD: Cell<bool> = const { Cell::new(false) };
     /// Where a page made again (after the window let go of its own) sends
     /// its messages.
     static PAGE_TX: RefCell<Option<mpsc::Sender<Cmd>>> = const { RefCell::new(None) };
     /// Scripts for a page made again, kept until it says `ready`: the tray
     /// menu's container items show the window and send at once.
-    static QUEUED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static QUEUED: RefCell<Option<VecDeque<String>>> = const { RefCell::new(None) };
+    /// Rate-limits automatic reloads after `web-process-terminated`.
+    static RELOAD_GUARD: RefCell<super::ReloadGuard> = const { RefCell::new(super::ReloadGuard::new()) };
+    /// Set if the crash-loop guard paused reload so reopening the window tries again.
+    static NEEDS_RELOAD: Cell<bool> = const { Cell::new(false) };
     /// Set once the local HTML view finishes loading or posts its first bridge
     /// message; left false when `WebKitWebProcess` stalls in fontconfig (#1078).
-    static INITIAL_LOAD_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INITIAL_LOAD_DONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Before the page's own scripts: which system this is.
@@ -142,16 +147,20 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
     let content = UserContentManager::new();
     content.add_script(&UserScript::new(SHIM, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
     content.register_script_message_handler("kiri");
+    let initial_view = RefCell::new(view);
     content.connect_script_message_received(Some("kiri"), move |_, message| {
         INITIAL_LOAD_DONE.with(|d| d.set(true));
         if let Some(text) = message.js_value().map(|v| v.to_str()) {
             let text = text.to_string();
             // A page made again has loaded: what was sent meanwhile goes in now.
-            if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|m| m["cmd"] == "ready") {
+            let view = if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|m| m["cmd"] == "ready") {
                 for js in QUEUED.with(|q| q.borrow_mut().take()).unwrap_or_default() {
                     eval(js);
                 }
-            }
+                initial_view.borrow_mut().take()
+            } else {
+                None
+            };
             super::handle(&text, &tx, autostart, view.as_deref());
         }
     });
@@ -192,9 +201,56 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
             INITIAL_LOAD_DONE.with(|d| d.set(true));
         }
     });
+    webview.connect_web_process_terminated(|webview, reason| {
+        recover_terminated_webview(webview, reason);
+    });
+    RELOAD_GUARD.with(|g| g.borrow_mut().reset());
+    load_page(&webview);
+    webview
+}
+
+/// Loads (or reloads) Kiri's assembled local HTML page into `webview`.
+fn load_page(webview: &WebView) {
+    NEEDS_RELOAD.with(|n| n.set(false));
     HOST_LOAD.with(|h| h.set(true));
     webview.load_html(&super::assemble::page(PAGE, super::prefs()["lang"].as_str()), None);
-    webview
+}
+
+fn should_reload_termination_reason(reason: WebProcessTerminationReason) -> bool {
+    !matches!(reason, WebProcessTerminationReason::TerminatedByApi)
+}
+
+fn termination_reason_name(reason: WebProcessTerminationReason) -> &'static str {
+    match reason {
+        WebProcessTerminationReason::Crashed => "crashed",
+        WebProcessTerminationReason::ExceededMemoryLimit => "exceeded_memory_limit",
+        WebProcessTerminationReason::TerminatedByApi => "terminated_by_api",
+        _ => "unknown",
+    }
+}
+
+/// Recovers when WebKitGTK's `WebKitWebProcess` crashes or exceeds memory
+/// limits, guarded against crash loops.
+fn recover_terminated_webview(webview: &WebView, reason: WebProcessTerminationReason) {
+    // Ignore callbacks for a WebView already detached by `release_page` or
+    // `recover_from_fontconfig_stall`.
+    if !WEBVIEW.with(|w| w.borrow().as_ref().is_some_and(|cur| cur == webview)) {
+        return;
+    }
+    let why = termination_reason_name(reason);
+    if !should_reload_termination_reason(reason) {
+        crate::diag::warn!("web content process terminated by API; skipping reload", reason = why);
+        return;
+    }
+    let reload = RELOAD_GUARD.with(|g| {
+        QUEUED.with(|q| NEEDS_RELOAD.with(|n| super::prepare_terminated_reload(g, q, n)))
+    });
+    if reload {
+        crate::diag::warn!("web content process terminated; reloading window", reason = why);
+        load_page(webview);
+    } else {
+        crate::diag::warn!("web content process terminated repeatedly; pausing reload", reason = why);
+    }
 }
 
 /// The window closed with Settings → Closing the window → Close while the tray
@@ -207,6 +263,8 @@ fn release_page(window: &gtk::Window) {
     }
     let Some(webview) = WEBVIEW.with(|v| v.borrow_mut().take()) else { return };
     QUEUED.with(|q| *q.borrow_mut() = None);
+    NEEDS_RELOAD.with(|n| n.set(false));
+    RELOAD_GUARD.with(|g| g.borrow_mut().reset());
     window.remove(&webview);
     // SAFETY: `webview` was just removed from `window` and taken out of
     // `WEBVIEW`, so nothing queries it after `gtk_widget_destroy`.
@@ -314,14 +372,7 @@ pub(super) fn relang() {}
 
 pub(super) fn eval(js: String) {
     glib::MainContext::default().invoke(move || {
-        let js = QUEUED.with(|q| match q.borrow_mut().as_mut() {
-            Some(queued) => {
-                queued.push(js);
-                None
-            }
-            None => Some(js),
-        });
-        let Some(js) = js else { return };
+        let Some(js) = QUEUED.with(|q| super::queue_or_pass(&mut q.borrow_mut(), js)) else { return };
         WEBVIEW.with(|v| {
             if let Some(webview) = v.borrow().as_ref() {
                 webview.evaluate_javascript(&js, None, None, None::<&gtk::gio::Cancellable>, |_| {});
@@ -340,10 +391,19 @@ pub(super) fn show() {
                     && let Some(tx) = PAGE_TX.with(|t| t.borrow().clone())
                 {
                     let webview = make_webview(tx, false, None);
-                    QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
+                    QUEUED.with(|q| *q.borrow_mut() = Some(VecDeque::new()));
                     window.add(&webview);
                     webview.show();
                     WEBVIEW.with(|w| *w.borrow_mut() = Some(webview));
+                } else if NEEDS_RELOAD.with(Cell::get)
+                    && let Some(webview) = WEBVIEW.with(|w| w.borrow().clone())
+                    && RELOAD_GUARD.with(|g| g.borrow_mut().allow())
+                {
+                    crate::diag::warn!("reloading web content view on window reopen");
+                    QUEUED.with(|q| {
+                        q.borrow_mut().get_or_insert_with(VecDeque::new);
+                    });
+                    load_page(&webview);
                 }
                 window.show();
                 window.present();
@@ -607,5 +667,17 @@ mod tests {
         // SAFETY: `all` returns null so no pointer is dereferenced.
         unsafe { api.disable_damage_propagation(ptr::null_mut()) };
         assert_eq!(UNREFS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn termination_reasons_reload_crashes_and_oom_but_not_explicit_api_stop() {
+        use webkit2gtk::WebProcessTerminationReason;
+
+        assert!(super::should_reload_termination_reason(WebProcessTerminationReason::Crashed));
+        assert!(super::should_reload_termination_reason(WebProcessTerminationReason::ExceededMemoryLimit));
+        assert!(!super::should_reload_termination_reason(WebProcessTerminationReason::TerminatedByApi));
+        assert_eq!(super::termination_reason_name(WebProcessTerminationReason::Crashed), "crashed");
+        assert_eq!(super::termination_reason_name(WebProcessTerminationReason::ExceededMemoryLimit), "exceeded_memory_limit");
+        assert_eq!(super::termination_reason_name(WebProcessTerminationReason::TerminatedByApi), "terminated_by_api");
     }
 }

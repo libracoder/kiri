@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1272 UI: recover macOS and Linux WebViews when renderer process terminates (unreleased)
+- Fixes: no issue (#1272; when macOS or Linux terminated an idle WebKit `WebContent` renderer process overnight or under memory pressure, `WKNavigationDelegate` in `crates/kiri/src/ui/mac.rs` and WebKitGTK `WebView` in `crates/kiri/src/ui/gtk.rs` had no termination handler, leaving the window blank and frozen until quit and relaunched; implements `webViewWebContentProcessDidTerminate:` on macOS `NavigationPolicy` and connects `web-process-terminated` on Linux WebKitGTK, adds shared wall-clock `ReloadGuard` (at most 3 reloads in 60 seconds with deferred reopen recovery via `NEEDS_RELOAD`), bounded `QUEUED` buffering (`queue_or_pass`), host stream cleanup via `page_gone()` including `k8s::stop_logs()` and `STORAGE_RO_SHOWN` reset, and single-use launch `view` consumption on initial `ready`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/mod.rs::reload_guard_allows_three_reloads_per_window_and_recovers_after_expiry`, `crates/kiri/src/ui/mod.rs::reload_guard_recovers_if_clock_moves_backwards_and_resets_cleanly`, `crates/kiri/src/ui/mod.rs::begin_terminated_reload_manages_queue_and_needs_reload_across_cap`, `crates/kiri/src/ui/mod.rs::queue_or_pass_bounds_buffered_scripts_while_reloading`, `crates/kiri/src/ui/mac.rs::navigation_policy_registers_web_content_termination_delegate_method`, `crates/kiri/src/ui/gtk.rs::termination_reasons_reload_crashes_and_oom_but_not_explicit_api_stop`
+
 ### Seccomp: deny i386 `socketcall(SYS_SOCKETPAIR)` alongside `SYS_SOCKET` with `ENOSYS` (unreleased)
 - Fixes: #1015 follow-up (#1147 follow-up; #1180 blocked `socketcall(SYS_SOCKET)` (`nr == 102`, `arg0 == 1`) with `ENOSYS`, leaving `socketcall(SYS_SOCKETPAIR)` (`arg0 == 8`) allowed even though its `args[0]` domain lives in userspace memory beyond classic BPF inspection; replaces `deny_socketcall_socket` with `deny_i386_socketcall_create` on the `AUDIT_ARCH_I386` path in both `seccomp::program()` and `seccomp::boundary()` so both `SYS_SOCKET` (1) and `SYS_SOCKETPAIR` (8) return `ENOSYS` while `SYS_CONNECT` and other non-creating subcalls stay allowed, drops `102` from the unrestricted pass list in `i386_compat_matches_every_native_rule_and_x32_stays_refused`, and extends the ELF32 `int 0x80` probe in `seccomp.rs` and `tests/e2e.sh`)
 - Caused: none known
