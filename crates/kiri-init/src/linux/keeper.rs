@@ -10,6 +10,7 @@
 // Wired to `--keeper <pod-id>` in piece 3k-2.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -20,11 +21,13 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kiri_proto::{DAEMON_LOCK_FILE, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, Msg, is_valid_pod_id};
+use kiri_proto::{DAEMON_LOCK_FILE, Exited, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, MAX_OUTPUT_CHUNK, Msg, Stream, is_valid_pod_id};
 
-use super::outbox::{CONTROLLER_BUDGET, Outbox, READER_BUDGET};
+use super::container::{self, NetCtx, Paths, Process, Root};
+use super::net::Bridges;
+use super::outbox::{CONTROLLER_BUDGET, OUTPUT_FRAME_OVERHEAD, Outbox, READER_BUDGET};
 use super::peer::{self, VerifiedPeer};
-use super::{hostopts, sys};
+use super::{cgroup, dns, hostopts, sys};
 
 /// How long liveness waits when `lock` is held but `keeper` is missing or empty
 /// (the keeper is still starting up).
@@ -575,6 +578,9 @@ pub fn spawn_keeper_with_exe(
     if let Ok(path) = std::env::var("PATH") {
         push_env("PATH", path.as_bytes())?;
     }
+    if let Some(data) = std::env::var_os("KIRI_AGENT_DATA") {
+        push_env("KIRI_AGENT_DATA", data.as_os_str().as_bytes())?;
+    }
     for (k, v) in extra_env {
         push_env(k, v.as_bytes())?;
     }
@@ -954,13 +960,184 @@ fn encode_error(msg: &str, out: &mut Vec<u8>) {
     Msg::Error(msg).encode(out);
 }
 
-fn encode_empty_inventory(out: &mut Vec<u8>) {
+fn encode_inventory(procs: &HashMap<libc::pid_t, KeeperProc>, out: &mut Vec<u8>) {
     out.clear();
-    kiri_proto::encode_inventory::<&str>(out, &[]);
+    let mut lines: Vec<String> = Vec::with_capacity(procs.len());
+    for p in procs.values() {
+        if p.run.container.is_some() || p.exited.is_some() {
+            continue;
+        }
+        let st = proc_starttime(p.run.pid as u32).unwrap_or(0);
+        let cg = p.run.cgroup().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        lines.push(format!("{}\t{}\t{}\t{}", p.run.id, p.run.pid, st, cg));
+    }
+    lines.sort();
+    kiri_proto::encode_inventory(out, &lines);
+}
+
+/// Whether `msg` is permitted from the keeper's controlling daemon (design.md
+/// K5, Piece 3b-1b). All node-wide messages (layers, bridges, host routes,
+/// SpawnKeeper, etc.) are explicitly refused.
+pub fn is_keeper_controller_msg(msg: &Msg<'_>) -> bool {
+    matches!(
+        msg,
+        Msg::Attach
+            | Msg::Hello(_)
+            | Msg::KeeperHello { .. }
+            | Msg::InventoryQuery
+            | Msg::Run(_)
+            | Msg::AwaitStart { .. }
+            | Msg::CancelStart { .. }
+            | Msg::Go { .. }
+            | Msg::Kill { .. }
+            | Msg::Exec(_)
+            | Msg::StartExec { .. }
+            | Msg::Input { .. }
+            | Msg::CloseStdin { .. }
+            | Msg::Resize { .. }
+            | Msg::Update { .. }
+            | Msg::Freeze { .. }
+            | Msg::StatsQuery { .. }
+            | Msg::TopQuery { .. }
+            | Msg::Remove { .. }
+            | Msg::Shutdown
+    )
+}
+
+const MAX_PENDING_INPUT: usize = 2 * kiri_proto::INPUT_WINDOW;
+
+struct KeeperProc {
+    run: Process,
+    received_ns: u64,
+    cloned_ns: u64,
+    /// `(exit_code, reaped_ns, oom_killed)` once reaped.
+    exited: Option<(i32, u64, bool)>,
+    input: VecDeque<u8>,
+    close_stdin_when_drained: bool,
+}
+
+impl KeeperProc {
+    fn new(run: Process, received_ns: u64, cloned_ns: u64) -> Self {
+        Self {
+            run,
+            received_ns,
+            cloned_ns,
+            exited: None,
+            input: VecDeque::new(),
+            close_stdin_when_drained: false,
+        }
+    }
+
+    fn enterable(&self) -> bool {
+        self.run.container.is_none() && self.run.entered() && self.exited.is_none()
+    }
+}
+
+fn keeper_paths() -> io::Result<Paths> {
+    let data = match std::env::var_os("KIRI_AGENT_DATA") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from(super::DATA),
+    };
+    let cgroup_root = super::cgroup2_root().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup"));
+    let paths = Paths {
+        layers: data.join("layers"),
+        containers: data.join("containers"),
+        cgroup: cgroup_root.join("kiri-pods"),
+        cgroup_root,
+    };
+    let _ = std::fs::create_dir_all(&paths.layers);
+    let _ = std::fs::create_dir_all(&paths.containers);
+    let _ = std::env::set_current_dir(&paths.layers);
+    Ok(paths)
+}
+
+fn live_pid(procs: &HashMap<libc::pid_t, KeeperProc>, id: &str) -> Option<libc::pid_t> {
+    procs
+        .values()
+        .find(|p| p.run.id == id && p.enterable())
+        .map(|p| p.run.pid)
+}
+
+fn netns_pid(procs: &HashMap<libc::pid_t, KeeperProc>, id: &str) -> Option<libc::pid_t> {
+    procs
+        .values()
+        .find(|p| p.run.id == id && p.run.container.is_none() && p.exited.is_none())
+        .map(|p| p.run.pid)
+}
+
+fn child_signals_fd() -> io::Result<OwnedFd> {
+    // SAFETY: valid sigset initialization and signalfd creation.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGCHLD);
+        if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::signalfd(-1, &set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+fn kill_and_reap_all(procs: &mut HashMap<libc::pid_t, KeeperProc>) {
+    for p in procs.values_mut() {
+        if p.exited.is_none() {
+            let _ = p.run.signal(libc::SIGKILL);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while procs.values().any(|p| p.exited.is_none()) && Instant::now() < deadline {
+        let mut status: libc::c_int = 0;
+        // SAFETY: reaping our own child processes.
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid > 0 {
+            if let Some(p) = procs.get_mut(&pid) {
+                let code = decode_wait_status(status);
+                let oom = container::oom_killed(&p.run);
+                p.exited = Some((code, sys::boottime_ns(), oom));
+            }
+        } else if pid == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        } else {
+            break;
+        }
+    }
+    for (_, p) in procs.drain() {
+        container::teardown(&p.run, false);
+    }
+}
+
+fn decode_wait_status(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        255
+    }
+}
+
+fn emit_exited(ctrl: &mut Option<CtlClient>, p: &KeeperProc, buf: &mut Vec<u8>) {
+    let Some(c) = ctrl.as_mut() else { return };
+    let (code, reaped_ns, oom_killed) = p.exited.unwrap_or((128 + libc::SIGKILL, sys::boottime_ns(), false));
+    buf.clear();
+    Msg::Exited(Exited {
+        id: &p.run.id,
+        code,
+        setup_ns: p.cloned_ns.saturating_sub(p.received_ns),
+        run_ns: reaped_ns.saturating_sub(p.cloned_ns),
+        oom_killed,
+    })
+    .encode(buf);
+    let _ = c.send_frame(buf);
 }
 
 fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
     let root = dir.parent().unwrap_or_else(|| Path::new(KEEPER_ROOT));
+    let paths = keeper_paths()?;
     let cfg = CtlConfig {
         daemon_lock_path: root.join(DAEMON_LOCK_FILE),
         own_cg: peer::own_cgroup_path(),
@@ -970,25 +1147,49 @@ fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io
         reader_full_timeout: READER_FULL_TIMEOUT,
     };
     let term = term_signals_fd()?;
-    serve_ctl_loop_with(listener, rec, &cfg, Some(term.as_raw_fd()))
+    serve_ctl_loop_with(listener, rec, &cfg, Some(term.as_raw_fd()), Some(&paths))
 }
 
-/// Non-blocking multi-client `poll()` loop for `ctl.sock` (design.md K3,
-/// Piece 3k-3b): 1 controller slot (256 KiB outbox, claimed only via `Attach`
-/// from the `daemon.lock` holder), up to 8 reader slots (64 KiB outbox each,
-/// cut after 5 s full), and 1 unclassified slot (closed after 1 s without
-/// `Attach` or `Hello`).
+/// Non-blocking multi-client `poll()` loop for `ctl.sock` and one pod's
+/// children (design.md K3/K5, Pieces 3k-3b & 3b-1b):
+/// - 1 controller slot (256 KiB outbox, claimed only via `Attach` from the
+///   `daemon.lock` holder)
+/// - up to 8 reader slots (64 KiB outbox each, cut after 5 s full)
+/// - 1 unclassified slot (closed after 1 s without `Attach` or `Hello`)
+/// - pod holder, containers, and execs managed as direct children with
+///   `CLONE_PIDFD`, signaled only via `pidfd_send_signal`, with stdio and exits
+///   routed through the controller's non-blocking outbox.
 pub fn serve_ctl_loop_with(
     listener: &UnixListener,
     rec: &KeeperRecord,
     cfg: &CtlConfig,
     stop_fd: Option<RawFd>,
+    paths: Option<&Paths>,
+) -> io::Result<()> {
+    let sigchld = child_signals_fd()?;
+    let mut procs: HashMap<libc::pid_t, KeeperProc> = HashMap::new();
+    let res = serve_ctl_inner(listener, rec, cfg, stop_fd, sigchld.as_raw_fd(), paths, &mut procs);
+    kill_and_reap_all(&mut procs);
+    res
+}
+
+fn serve_ctl_inner(
+    listener: &UnixListener,
+    rec: &KeeperRecord,
+    cfg: &CtlConfig,
+    stop_fd: Option<RawFd>,
+    sigchld_fd: RawFd,
+    paths: Option<&Paths>,
+    procs: &mut HashMap<libc::pid_t, KeeperProc>,
 ) -> io::Result<()> {
     let lfd = listener.as_raw_fd();
     let mut controller: Option<CtlClient> = None;
     let mut readers: Vec<CtlClient> = Vec::with_capacity(MAX_READERS);
     let mut unclassified: Option<CtlClient> = None;
     let mut reply_buf = Vec::with_capacity(256);
+    let mut bridges = Bridges::default();
+    let mut dns_srv = dns::Dns::default();
+    let mut failed_starts: HashMap<String, String> = HashMap::new();
 
     loop {
         // 1. Enforce deadlines before polling.
@@ -1026,8 +1227,10 @@ pub fn serve_ctl_loop_with(
             }
         };
 
-        // 3. Build pollfd table: [stop_fd?], [listener?], [unclassified?], [controller?], [readers...].
-        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + MAX_READERS);
+        // 3. Build pollfd table.
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(4 + MAX_READERS + procs.len() * 3);
+        let sigchld_idx = pfds.len();
+        pfds.push(libc::pollfd { fd: sigchld_fd, events: libc::POLLIN, revents: 0 });
         let stop_idx = stop_fd.map(|fd| {
             let idx = pfds.len();
             pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
@@ -1061,7 +1264,6 @@ pub fn serve_ctl_loop_with(
         let reader_base = pfds.len();
         for r in &readers {
             let mut ev: libc::c_short = 0;
-            // Apply back-pressure to a reader whose outbox is already at budget.
             if r.outbox.full_for().is_none() {
                 ev |= libc::POLLIN;
             }
@@ -1069,6 +1271,33 @@ pub fn serve_ctl_loop_with(
                 ev |= libc::POLLOUT;
             }
             pfds.push(libc::pollfd { fd: r.fd(), events: ev, revents: 0 });
+        }
+
+        // Container stdio descriptors (only read stdout/stderr when controller
+        // outbox has room, applying back-pressure without blocking the loop).
+        let mut io_watches: Vec<(libc::pid_t, u8, usize)> = Vec::new();
+        for (&pid, p) in procs.iter() {
+            let overhead = OUTPUT_FRAME_OVERHEAD + p.run.id.len();
+            let can_out = controller.as_ref().is_some_and(|c| c.outbox.can_queue_output(overhead));
+            if can_out {
+                if let Some(ref fd) = p.run.stdout {
+                    let idx = pfds.len();
+                    pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                    io_watches.push((pid, 1, idx));
+                }
+                if let Some(ref fd) = p.run.stderr {
+                    let idx = pfds.len();
+                    pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                    io_watches.push((pid, 2, idx));
+                }
+            }
+            if !p.input.is_empty()
+                && let Some(ref fd) = p.run.stdin
+            {
+                let idx = pfds.len();
+                pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 });
+                io_watches.push((pid, 0, idx));
+            }
         }
 
         // SAFETY: `pfds` is a valid mutable slice of `pollfd`.
@@ -1088,7 +1317,122 @@ pub fn serve_ctl_loop_with(
             return Ok(());
         }
 
-        // 5. Flush and process readers (collect indices to drop in reverse).
+        // 4b. Drain child stdio (stdout/stderr reads + stdin writes).
+        for (pid, which, idx) in io_watches {
+            let rev = pfds[idx].revents;
+            if rev == 0 {
+                continue;
+            }
+            let Some(p) = procs.get_mut(&pid) else { continue };
+            match which {
+                0 => {
+                    if let Some(ref fd) = p.run.stdin {
+                        let raw = fd.as_raw_fd();
+                        let mut written_total = 0usize;
+                        while !p.input.is_empty() {
+                            let (front, _) = p.input.as_slices();
+                            // SAFETY: valid slice and non-blocking stdin pipe/pty.
+                            let n = unsafe { libc::write(raw, front.as_ptr().cast(), front.len()) };
+                            if n > 0 {
+                                p.input.drain(..n as usize);
+                                written_total += n as usize;
+                            } else if n < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.raw_os_error() == Some(libc::EAGAIN) {
+                                    break;
+                                }
+                                p.input.clear();
+                                p.run.stdin = None;
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        if written_total > 0
+                            && let Some(ref mut c) = controller
+                        {
+                            reply_buf.clear();
+                            Msg::InputConsumed { id: &p.run.id, bytes: written_total as u32 }.encode(&mut reply_buf);
+                            let _ = c.send_frame(&reply_buf);
+                        }
+                        if p.input.is_empty() && p.close_stdin_when_drained {
+                            p.run.stdin = None;
+                        }
+                    }
+                }
+                1 | 2 => {
+                    let stream = if which == 1 { Stream::Stdout } else { Stream::Stderr };
+                    let slot = if which == 1 { &mut p.run.stdout } else { &mut p.run.stderr };
+                    let overhead = OUTPUT_FRAME_OVERHEAD + p.run.id.len();
+                    let room = controller
+                        .as_ref()
+                        .map_or(0, |c| c.outbox.output_room(overhead).min(MAX_OUTPUT_CHUNK));
+                    if room == 0 {
+                        continue;
+                    }
+                    if let Some(ref fd) = *slot {
+                        let mut buf = vec![0u8; room];
+                        // SAFETY: valid writable buffer and non-blocking pipe/pty fd.
+                        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                        if n > 0 {
+                            if let Some(ref mut c) = controller {
+                                reply_buf.clear();
+                                Msg::Output { id: &p.run.id, stream, data: &buf[..n as usize] }.encode(&mut reply_buf);
+                                let _ = c.outbox.send_output(c.fd(), &reply_buf);
+                            }
+                        } else if n == 0 {
+                            *slot = None;
+                        } else {
+                            let err = io::Error::last_os_error();
+                            if !matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 4c. Reap exited children on SIGCHLD.
+        if pfds[sigchld_idx].revents & libc::POLLIN != 0 {
+            let mut siginfo = [0u8; 128];
+            // SAFETY: draining signalfd into stack buffer.
+            while unsafe { libc::read(sigchld_fd, siginfo.as_mut_ptr().cast(), siginfo.len()) } > 0 {}
+            loop {
+                let mut status: libc::c_int = 0;
+                // SAFETY: non-blocking waitpid for any child of this keeper.
+                let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                if pid <= 0 {
+                    break;
+                }
+                if let Some(p) = procs.get_mut(&pid) {
+                    let code = decode_wait_status(status);
+                    let oom = container::oom_killed(&p.run);
+                    p.exited = Some((code, sys::boottime_ns(), oom));
+                    // Drop stdin immediately on exit.
+                    p.run.stdin = None;
+                    p.input.clear();
+                }
+            }
+        }
+
+        // Finish any exited process whose stdio streams have drained (or when no
+        // controller is attached to drain them).
+        let done_pids: Vec<libc::pid_t> = procs
+            .iter()
+            .filter(|(_, p)| p.exited.is_some() && (p.run.stdout.is_none() && p.run.stderr.is_none() || controller.is_none()))
+            .map(|(&pid, _)| pid)
+            .collect();
+        for pid in done_pids {
+            if let Some(p) = procs.remove(&pid) {
+                emit_exited(&mut controller, &p, &mut reply_buf);
+                let shared = p.run.netns != 0 && procs.values().any(|o| o.run.netns == p.run.netns);
+                container::teardown(&p.run, shared);
+            }
+        }
+
+        // 5. Flush and process readers.
         let mut drop_readers: Vec<usize> = Vec::new();
         let mut shutdown_requested = false;
         for (i, r) in readers.iter_mut().enumerate() {
@@ -1118,14 +1462,14 @@ pub fn serve_ctl_loop_with(
                                 }
                             }
                             Ok(Msg::InventoryQuery) => {
-                                encode_empty_inventory(&mut reply_buf);
+                                encode_inventory(procs, &mut reply_buf);
                                 if r.send_frame(&reply_buf).is_err() {
                                     fatal = true;
                                     break;
                                 }
                             }
-                            Ok(Msg::StatsQuery { .. }) => {
-                                encode_error("no such container", &mut reply_buf);
+                            Ok(Msg::StatsQuery { id }) => {
+                                handle_stats_query(procs, paths, id, &mut reply_buf);
                                 if r.send_frame(&reply_buf).is_err() {
                                     fatal = true;
                                     break;
@@ -1139,6 +1483,7 @@ pub fn serve_ctl_loop_with(
                                         break;
                                     }
                                 } else {
+                                    kill_and_reap_all(procs);
                                     reply_buf.clear();
                                     Msg::Ack.encode(&mut reply_buf);
                                     let _ = r.send_frame(&reply_buf);
@@ -1183,6 +1528,7 @@ pub fn serve_ctl_loop_with(
             let has_buf = controller.as_ref().is_some_and(|c| !c.read_buf.is_empty());
             if rev != 0 || has_buf {
                 let mut drop_ctrl = false;
+                let mut do_shutdown = false;
                 if let Some(ref mut c) = controller {
                     if rev & libc::POLLOUT != 0 && c.outbox.flush(c.fd()).is_err() {
                         drop_ctrl = true;
@@ -1196,6 +1542,13 @@ pub fn serve_ctl_loop_with(
                         loop {
                             match c.pop_frame() {
                                 Ok(Some(frame)) => match kiri_proto::decode(&frame) {
+                                    Ok(msg) if !is_keeper_controller_msg(&msg) => {
+                                        encode_error("node-wide message refused by keeper", &mut reply_buf);
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
                                     Ok(Msg::Attach | Msg::Hello(_) | Msg::KeeperHello { .. }) => {
                                         encode_keeper_hello(rec, &mut reply_buf);
                                         if c.send_frame(&reply_buf).is_err() {
@@ -1204,27 +1557,279 @@ pub fn serve_ctl_loop_with(
                                         }
                                     }
                                     Ok(Msg::InventoryQuery) => {
-                                        encode_empty_inventory(&mut reply_buf);
+                                        encode_inventory(procs, &mut reply_buf);
                                         if c.send_frame(&reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
                                     }
-                                    Ok(Msg::StatsQuery { .. }) => {
-                                        encode_error("no such container", &mut reply_buf);
+                                    Ok(Msg::Run(spec)) => {
+                                        let received_ns = sys::boottime_ns();
+                                        match paths {
+                                            None => encode_error("keeper has no container paths configured", &mut reply_buf),
+                                            Some(p) => {
+                                                let join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NETNS)
+                                                    .next()
+                                                    .and_then(|t| netns_pid(procs, t));
+                                                let pid_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::PIDNS)
+                                                    .next()
+                                                    .and_then(|t| live_pid(procs, t));
+                                                let ipc_join_pid = spec
+                                                    .opts
+                                                    .iter()
+                                                    .find_map(|l| l.strip_prefix("ipc\tcontainer\t"))
+                                                    .or_else(|| kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::IPCNS).next())
+                                                    .and_then(|t| live_pid(procs, t));
+                                                let uts_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::UTSNS)
+                                                    .next()
+                                                    .and_then(|t| live_pid(procs, t));
+                                                failed_starts.remove(spec.id);
+                                                match container::spawn(
+                                                    &spec,
+                                                    p,
+                                                    NetCtx {
+                                                        bridges: &mut bridges,
+                                                        dns: &mut dns_srv,
+                                                        upstream_dns: &[],
+                                                        join_pid,
+                                                        pid_join_pid,
+                                                        ipc_join_pid,
+                                                        uts_join_pid,
+                                                    },
+                                                ) {
+                                                    Ok(run) => {
+                                                        let cloned_ns = sys::boottime_ns();
+                                                        let pid = run.pid;
+                                                        let starting = !run.entered();
+                                                        reply_buf.clear();
+                                                        Msg::Started { id: &run.id, pid: pid as u32, starting }.encode(&mut reply_buf);
+                                                        procs.insert(pid, KeeperProc::new(run, received_ns, cloned_ns));
+                                                    }
+                                                    Err(e) => encode_error(&container::start_error(&format!("run {}", spec.id), &e), &mut reply_buf),
+                                                }
+                                            }
+                                        }
                                         if c.send_frame(&reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
+                                        }
+                                    }
+                                    Ok(Msg::AwaitStart { id }) => {
+                                        if let Some(why) = failed_starts.remove(id) {
+                                            encode_error(&why, &mut reply_buf);
+                                        } else if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.run.container.is_none()) {
+                                            match p.run.root() {
+                                                Root::Ready => {
+                                                    reply_buf.clear();
+                                                    Msg::Started { id, pid: p.run.pid as u32, starting: false }.encode(&mut reply_buf);
+                                                }
+                                                Root::Starting => {
+                                                    reply_buf.clear();
+                                                    Msg::Started { id, pid: p.run.pid as u32, starting: true }.encode(&mut reply_buf);
+                                                }
+                                                Root::Ended => encode_error("container start failed before root ready", &mut reply_buf),
+                                            }
+                                        } else {
+                                            encode_error(&format!("container {id} is not running"), &mut reply_buf);
+                                        }
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::CancelStart { id }) => {
+                                        if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.run.container.is_none() && p.exited.is_none()) {
+                                            p.run.cancel();
+                                        }
+                                    }
+                                    Ok(Msg::Go { id }) => {
+                                        match procs.values_mut().find(|p| p.run.id == id && p.run.container.is_none()).and_then(|p| p.run.hold.take()) {
+                                            Some(go) => {
+                                                // SAFETY: writing one wake byte to a pipe we own.
+                                                unsafe { libc::write(go.as_raw_fd(), b"g".as_ptr().cast(), 1) };
+                                                reply_buf.clear();
+                                                Msg::Ack.encode(&mut reply_buf);
+                                            }
+                                            None => encode_error(&format!("container {id} is not held"), &mut reply_buf),
+                                        }
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::Kill { id, signal }) => {
+                                        if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.exited.is_none())
+                                            && p.run.wait_root() != Root::Ended
+                                        {
+                                            let _ = p.run.signal(signal as libc::c_int);
+                                        }
+                                    }
+                                    Ok(Msg::Exec(spec)) => {
+                                        let received_ns = sys::boottime_ns();
+                                        match paths {
+                                            None => encode_error("keeper has no container paths configured", &mut reply_buf),
+                                            Some(p) => {
+                                                let target = procs
+                                                    .values()
+                                                    .find(|t| t.run.id == spec.container_id && t.enterable())
+                                                    .map(|t| (t.run.pid, t.run.cgroup().map(Path::to_path_buf), t.run.seccomp.clone()));
+                                                match target {
+                                                    None => encode_error(&format!("container {} is not running", spec.container_id), &mut reply_buf),
+                                                    Some((tpid, cg, profile)) => {
+                                                        let cg = cg.unwrap_or_else(|| p.cgroup.join(spec.container_id));
+                                                        match container::exec(&spec, tpid, p, &cg, &profile) {
+                                                            Ok(run) => {
+                                                                let cloned_ns = sys::boottime_ns();
+                                                                let pid = run.pid;
+                                                                reply_buf.clear();
+                                                                Msg::Started { id: &run.id, pid: pid as u32, starting: false }.encode(&mut reply_buf);
+                                                                procs.insert(pid, KeeperProc::new(run, received_ns, cloned_ns));
+                                                            }
+                                                            Err(e) => encode_error(&container::start_error(&format!("exec {}", spec.exec_id), &e), &mut reply_buf),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::StartExec { id }) => {
+                                        match procs.values_mut().find(|p| p.run.id == id && p.run.container.is_none() && p.exited.is_none()) {
+                                            Some(p) => match p.run.start_exec() {
+                                                Ok(()) => {
+                                                    reply_buf.clear();
+                                                    Msg::Ack.encode(&mut reply_buf);
+                                                }
+                                                Err(e) => encode_error(&format!("start exec {id}: {e}"), &mut reply_buf),
+                                            },
+                                            None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
+                                        }
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::Input { id, data }) => {
+                                        if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.exited.is_none()) {
+                                            if p.input.len() + data.len() > MAX_PENDING_INPUT {
+                                                p.input.clear();
+                                                p.run.stdin = None;
+                                            } else {
+                                                p.input.extend(data);
+                                            }
+                                        }
+                                    }
+                                    Ok(Msg::CloseStdin { id }) => {
+                                        if let Some(p) = procs.values_mut().find(|p| p.run.id == id) {
+                                            if p.input.is_empty() {
+                                                p.run.stdin = None;
+                                            } else {
+                                                p.close_stdin_when_drained = true;
+                                            }
+                                        }
+                                    }
+                                    Ok(Msg::Resize { id, rows, cols }) => {
+                                        if let Some(p) = procs.values().find(|p| p.run.id == id && p.run.tty && p.exited.is_none())
+                                            && let Some(ref fd) = p.run.stdout
+                                        {
+                                            sys::resize_pty(fd.as_raw_fd(), rows, cols);
+                                        }
+                                    }
+                                    Ok(Msg::Update { id, limits }) => {
+                                        match netns_pid(procs, id).and_then(|pid| procs.get(&pid)) {
+                                            Some(p) => {
+                                                let cg = p.run.cgroup().map(Path::to_path_buf).or_else(|| paths.map(|pa| pa.cgroup.join(id)));
+                                                match cg {
+                                                    Some(cg) => match cgroup::apply_limits(&cg, &limits) {
+                                                        Ok(()) => {
+                                                            reply_buf.clear();
+                                                            Msg::Ack.encode(&mut reply_buf);
+                                                        }
+                                                        Err(e) => encode_error(&format!("update: {e}"), &mut reply_buf),
+                                                    },
+                                                    None => encode_error("no cgroup for container", &mut reply_buf),
+                                                }
+                                            }
+                                            None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
+                                        }
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::Freeze { id, frozen }) => {
+                                        match netns_pid(procs, id).and_then(|pid| procs.get(&pid)) {
+                                            Some(p) => {
+                                                let cg = p.run.cgroup().map(Path::to_path_buf).or_else(|| paths.map(|pa| pa.cgroup.join(id)));
+                                                match cg {
+                                                    Some(cg) => match cgroup::freeze(&cg, frozen) {
+                                                        Ok(()) => {
+                                                            reply_buf.clear();
+                                                            Msg::Ack.encode(&mut reply_buf);
+                                                        }
+                                                        Err(e) => encode_error(&format!("freeze: {e}"), &mut reply_buf),
+                                                    },
+                                                    None => encode_error("no cgroup for container", &mut reply_buf),
+                                                }
+                                            }
+                                            None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
+                                        }
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::StatsQuery { id }) => {
+                                        handle_stats_query(procs, paths, id, &mut reply_buf);
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::TopQuery { id }) => {
+                                        match live_pid(procs, id) {
+                                            Some(pid) => {
+                                                let cg = procs
+                                                    .get(&pid)
+                                                    .and_then(|p| p.run.cgroup())
+                                                    .map(Path::to_path_buf)
+                                                    .or_else(|| paths.map(|pa| pa.cgroup.join(id)));
+                                                match cg {
+                                                    Some(cg) => {
+                                                        let lines = cgroup::top(&cg);
+                                                        reply_buf.clear();
+                                                        kiri_proto::encode_top(&mut reply_buf, &lines);
+                                                    }
+                                                    None => encode_error("no cgroup for container", &mut reply_buf),
+                                                }
+                                            }
+                                            None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
+                                        }
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::Remove { id }) => {
+                                        if let Some(p) = paths
+                                            && !procs.values().any(|pr| pr.run.id == id)
+                                        {
+                                            container::remove(p, id);
                                         }
                                     }
                                     Ok(Msg::Shutdown) => {
+                                        kill_and_reap_all(procs);
                                         reply_buf.clear();
                                         Msg::Ack.encode(&mut reply_buf);
                                         let _ = c.send_frame(&reply_buf);
-                                        return Ok(());
+                                        do_shutdown = true;
+                                        break;
                                     }
                                     Ok(_) => {
-                                        encode_error("keeper command not yet implemented", &mut reply_buf);
+                                        encode_error("node-wide message refused by keeper", &mut reply_buf);
                                         if c.send_frame(&reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
@@ -1246,6 +1851,9 @@ pub fn serve_ctl_loop_with(
                             drop_ctrl = true;
                         }
                     }
+                }
+                if do_shutdown {
+                    return Ok(());
                 }
                 if drop_ctrl {
                     controller = None;
@@ -1328,6 +1936,29 @@ pub fn serve_ctl_loop_with(
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+fn handle_stats_query(procs: &HashMap<libc::pid_t, KeeperProc>, paths: Option<&Paths>, id: &str, out: &mut Vec<u8>) {
+    match netns_pid(procs, id) {
+        Some(pid) => {
+            let cg = procs
+                .get(&pid)
+                .and_then(|p| p.run.cgroup())
+                .map(Path::to_path_buf)
+                .or_else(|| paths.map(|pa| pa.cgroup.join(id)));
+            match cg {
+                Some(cg) => match cgroup::stats(&cg, pid) {
+                    Ok(s) => {
+                        out.clear();
+                        Msg::ContainerStats(s).encode(out);
+                    }
+                    Err(e) => encode_error(&format!("stats: {e}"), out),
+                },
+                None => encode_error(&format!("container {id} has no cgroup"), out),
+            }
+        }
+        None => encode_error(&format!("container {id} is not running"), out),
     }
 }
 
@@ -1797,7 +2428,7 @@ mod tests {
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
-            serve_ctl_loop_with(&listener, &rec_bg, &cfg, Some(stop_r.as_raw_fd())).unwrap();
+            serve_ctl_loop_with(&listener, &rec_bg, &cfg, Some(stop_r.as_raw_fd()), None).unwrap();
             drop(stop_r);
         });
 
@@ -1892,5 +2523,84 @@ mod tests {
         drop(stalled_readers);
         drop(daemon_lock);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn node_wide_messages_are_refused_by_keeper_and_pidfd_avoids_pid_reuse() {
+        // 1. Verify controller message allowlist refuses node-wide operations.
+        assert!(is_keeper_controller_msg(&Msg::Attach));
+        assert!(is_keeper_controller_msg(&Msg::InventoryQuery));
+        assert!(is_keeper_controller_msg(&Msg::Kill { id: "c1", signal: 15 }));
+        assert!(is_keeper_controller_msg(&Msg::Shutdown));
+        assert!(!is_keeper_controller_msg(&Msg::LayerQuery("sha256:aa")));
+        assert!(!is_keeper_controller_msg(&Msg::SpawnKeeper { pod_id: "a", cgroup_parent: "/kiri-pods" }));
+        assert!(!is_keeper_controller_msg(&Msg::UplinkQuery));
+        assert!(!is_keeper_controller_msg(&Msg::UsageQuery));
+        assert!(!is_keeper_controller_msg(&Msg::DiskUsageQuery));
+
+        // 2. Over ctl.sock, an attached controller sending node-wide messages gets refused.
+        let root = PathBuf::from(format!("/tmp/kk-nw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_root(&root).unwrap();
+        let pod = "8".repeat(64);
+        let dir = create_pod_dir(&root, &pod).unwrap();
+        let sock_path = dir.join(CTL_SOCK_FILE);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (pid, starttime, dev, ino) = self_identity().unwrap();
+        let rec = make_record(&pod, pid, starttime, dev, ino);
+        let daemon_lock_path = root.join(DAEMON_LOCK_FILE);
+        let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&daemon_lock_path).unwrap();
+        assert!(try_lock_ex(&daemon_lock).unwrap());
+
+        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let cfg = CtlConfig {
+            daemon_lock_path,
+            own_cg: peer::own_cgroup_path(),
+            installed_bins: Vec::new(),
+            exit_on_controller_eof: true,
+            unclassified_timeout: Duration::from_secs(1),
+            reader_full_timeout: Duration::from_secs(5),
+        };
+        let rec_bg = rec.clone();
+        let server = std::thread::spawn(move || {
+            serve_ctl_loop_with(&listener, &rec_bg, &cfg, Some(stop_r.as_raw_fd()), None).unwrap();
+            drop(stop_r);
+        });
+
+        let mut ctrl = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_msg(&mut ctrl, Msg::Attach);
+        assert!(matches!(kiri_proto::decode(&recv_frame(&mut ctrl)).unwrap(), Msg::KeeperHello { .. }));
+
+        for bad in [
+            Msg::LayerQuery("sha256:abcd"),
+            Msg::SpawnKeeper { pod_id: &pod, cgroup_parent: "/kiri-pods" },
+            Msg::UplinkQuery,
+        ] {
+            send_msg(&mut ctrl, bad);
+            let f = recv_frame(&mut ctrl);
+            match kiri_proto::decode(&f).unwrap() {
+                Msg::Error(e) => assert!(e.contains("node-wide message refused"), "got {e}"),
+                other => panic!("expected node-wide refusal, got {other:?}"),
+            }
+        }
+        drop(ctrl);
+        drop(stop_w);
+        server.join().unwrap();
+        drop(daemon_lock);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 3. pidfd_send_signal kills the pinned process and returns ESRCH once reaped
+        //    (guaranteeing a reused PID number can never be signalled).
+        let sleep_bin = if Path::new("/bin/sleep").exists() { "/bin/sleep" } else { "/usr/bin/sleep" };
+        let mut child = Command::new(sleep_bin).arg("30").spawn().unwrap();
+        let pfd = sys::pidfd_open(child.id()).unwrap();
+        sys::pidfd_send_signal(pfd.as_raw_fd(), libc::SIGKILL).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        let err = sys::pidfd_send_signal(pfd.as_raw_fd(), 0).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "dead pidfd must return ESRCH, got {err}");
     }
 }

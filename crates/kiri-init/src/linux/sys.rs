@@ -606,13 +606,18 @@ pub struct CloneArgs {
 }
 
 pub const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+/// Linux `<linux/sched.h>` `CLONE_PIDFD`: atomically return a pidfd for the child.
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
 
-/// A started child: its pid, and whether clone3 placed it in its cgroup.
+/// A started child: its pid, optional pidfd (when requested via `clone3_pidfd`),
+/// and whether clone3 placed it in its cgroup.
 pub struct Cloned {
     pub pid: libc::pid_t,
     /// False when the child was started with clone(2): the caller must move
     /// it into `CloneArgs::cgroup` itself before letting it run.
     pub into_cgroup: bool,
+    /// Pidfd obtained atomically via `CLONE_PIDFD` (or `pidfd_open` fallback).
+    pub pidfd: Option<OwnedFd>,
 }
 
 /// Whether clone3 is unavailable rather than refusing this request: an old
@@ -631,7 +636,7 @@ fn clone3_unavailable(errno: Option<i32>) -> bool {
 /// would be rooted at the agent's cgroup. The caller unshares it after
 /// moving the child.
 fn clone_flags(args: &CloneArgs) -> libc::c_ulong {
-    ((args.flags & 0xffff_ffff & !(libc::CLONE_NEWCGROUP as u64)) | (args.exit_signal & 0xff)) as libc::c_ulong
+    ((args.flags & 0xffff_ffff & !(libc::CLONE_NEWCGROUP as u64) & !CLONE_PIDFD) | (args.exit_signal & 0xff)) as libc::c_ulong
 }
 
 /// Like fork(), but straight into new namespaces and a cgroup. Returns 0 in
@@ -663,7 +668,7 @@ pub unsafe fn clone3(args: &CloneArgs) -> io::Result<Cloned> {
         if ret > 0 {
             CLONE3_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
         }
-        return Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: true });
+        return Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: true, pidfd: None });
     }
     let e = io::Error::last_os_error();
     if !clone3_unavailable(e.raw_os_error()) {
@@ -682,7 +687,30 @@ pub unsafe fn clone3(args: &CloneArgs) -> io::Result<Cloned> {
         let e = io::Error::last_os_error();
         return Err(io::Error::new(e.kind(), format!("clone: {e}")));
     }
-    Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: false })
+    Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: false, pidfd: None })
+}
+
+/// Like [`clone3`], but sets `CLONE_PIDFD` so the parent atomically receives
+/// a pidfd for the child (falling back to `pidfd_open(2)` if `clone(2)` was
+/// used).
+///
+/// # Safety
+/// Same single-threaded precondition as [`clone3`].
+pub unsafe fn clone3_pidfd(args: &mut CloneArgs) -> io::Result<Cloned> {
+    let mut raw_pidfd: RawFd = -1;
+    args.flags |= CLONE_PIDFD;
+    args.pidfd = (&mut raw_pidfd as *mut RawFd) as u64;
+    // SAFETY: caller upholds single-threadedness; `raw_pidfd` lives until syscall returns.
+    let mut cloned = unsafe { clone3(args) }?;
+    if cloned.pid > 0 {
+        if cloned.into_cgroup && raw_pidfd >= 0 {
+            // SAFETY: `clone3(CLONE_PIDFD)` wrote a fresh O_CLOEXEC fd into `raw_pidfd`.
+            cloned.pidfd = Some(unsafe { OwnedFd::from_raw_fd(raw_pidfd) });
+        } else {
+            cloned.pidfd = pidfd_open(cloned.pid as u32).ok();
+        }
+    }
+    Ok(cloned)
 }
 
 /// Makes this thread's namespace view like `unshare(2)`: a new cgroup

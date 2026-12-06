@@ -83,6 +83,9 @@ pub struct Process {
     /// For an exec, the container it runs in.
     pub container: Option<String>,
     pub pid: libc::pid_t,
+    /// Atomic pidfd obtained from `CLONE_PIDFD` (or `pidfd_open`), used for
+    /// race-free signaling via `pidfd_send_signal` (Piece 3b-1b).
+    pub pidfd: Option<OwnedFd>,
     /// Pipe read end, or the pty master for a TTY.
     pub stdout: Option<OwnedFd>,
     /// None for a TTY: the terminal merges both streams.
@@ -154,6 +157,18 @@ pub enum Root {
 }
 
 impl Process {
+    /// Signals this process using `pidfd_send_signal` when a `pidfd` is held
+    /// (preventing PID-reuse races), falling back to `kill(2)` otherwise.
+    pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
+        if let Some(ref pfd) = self.pidfd {
+            sys::pidfd_send_signal(pfd.as_raw_fd(), sig)
+        } else {
+            // SAFETY: fallback only when no pidfd is available (e.g. unit test fixtures).
+            let r = unsafe { libc::kill(self.pid, sig) };
+            if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        }
+    }
+
     /// Host-side veth currently plugged in as container interface `ifname`.
     pub fn veth_for(&self, ifname: &str) -> Option<&str> {
         self.veths.iter().find(|(iface, _)| iface == ifname).map(|(_, host)| host.as_str())
@@ -331,6 +346,7 @@ impl Process {
             id: id.to_owned(),
             container: None,
             pid,
+            pidfd: None,
             stdout: None,
             stderr: None,
             stdin: None,
@@ -1006,7 +1022,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if spec.flags & run_flags::PID_HOST == 0 && !shared_pid {
         flags |= libc::CLONE_NEWPID as u64;
     }
-    let args = CloneArgs { flags, exit_signal: libc::SIGCHLD as u64, cgroup: cgroup_fd.as_raw_fd() as u64, ..Default::default() };
+    let mut args = CloneArgs { flags, exit_signal: libc::SIGCHLD as u64, cgroup: cgroup_fd.as_raw_fd() as u64, ..Default::default() };
 
     // A shared PID namespace: this child stays in the agent's, where nothing
     // in the other container can see it, until it is in its own mounts and
@@ -1017,7 +1033,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     // Worked out here, so the child's first step allocates nothing.
     let close_first = sys::close_ranges(&child_fds(&prepared, &child_io));
     // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
-    let cloned = unsafe { sys::clone3(&args) };
+    let cloned = unsafe { sys::clone3_pidfd(&mut args) };
     if let Ok(c) = &cloned
         && c.pid == 0
     {
@@ -1102,6 +1118,11 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         child_pid.set(real);
     }
     let pid = child_pid.get();
+    let pidfd = if pid == cloned.pid {
+        cloned.pidfd
+    } else {
+        sys::pidfd_open(pid as u32).ok()
+    };
     let child_netns = if flags & libc::CLONE_NEWNET as u64 != 0 {
         let f = fs::File::open(format!("/proc/{pid}/ns/net")).ok();
         netns = f.as_ref().map_or(0, netns_inode);
@@ -1269,6 +1290,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         id: spec.id.to_owned(),
         container: None,
         pid,
+        pidfd,
         stdout,
         stderr,
         stdin,
@@ -1764,10 +1786,12 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
             return Err(io::Error::other(why));
         }
     }
+    let exec_pidfd = sys::pidfd_open(pid as u32).ok();
     Ok(Process {
         id: spec.exec_id.to_owned(),
         container: Some(spec.container_id.to_owned()),
         pid,
+        pidfd: exec_pidfd,
         stdout,
         stderr,
         stdin,
