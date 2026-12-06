@@ -1072,6 +1072,7 @@ pub fn is_keeper_controller_msg(msg: &Msg<'_>) -> bool {
             | Msg::Remove { .. }
             | Msg::NetnsPin { .. }
             | Msg::NetnsUnpin { .. }
+            | Msg::ReopenLog { .. }
             | Msg::Shutdown
     )
 }
@@ -1086,6 +1087,12 @@ struct KeeperProc {
     exited: Option<(i32, u64, bool)>,
     input: VecDeque<u8>,
     close_stdin_when_drained: bool,
+    /// Dedicated log-writer container slot when this container logs via the keeper (3l-1/3l-2).
+    log_slot: Option<usize>,
+    /// Lock-free 64 KiB stdout ring owned by the log-writer thread until `mark_eof()`.
+    log_stdout: Option<*const super::logwriter::StreamSlot>,
+    /// Lock-free 64 KiB stderr ring owned by the log-writer thread until `mark_eof()`.
+    log_stderr: Option<*const super::logwriter::StreamSlot>,
 }
 
 impl KeeperProc {
@@ -1097,6 +1104,9 @@ impl KeeperProc {
             exited: None,
             input: VecDeque::new(),
             close_stdin_when_drained: false,
+            log_slot: None,
+            log_stdout: None,
+            log_stderr: None,
         }
     }
 
@@ -1121,6 +1131,12 @@ fn keeper_paths(pod_dir: &Path, pod_id: &str) -> Paths {
     }
 }
 
+struct PendingLogOpen {
+    raw_frame: Vec<u8>,
+    received_ns: u64,
+    log_slot: usize,
+}
+
 enum RootJobKind {
     MountForRun {
         call_id: u64,
@@ -1128,6 +1144,7 @@ enum RootJobKind {
         received_ns: u64,
         base: PathBuf,
         rootfs: PathBuf,
+        log_slot: Option<usize>,
     },
     Unmount,
     Remove {
@@ -1262,7 +1279,85 @@ fn child_signals_fd() -> io::Result<OwnedFd> {
     }
 }
 
-fn kill_and_reap_all(procs: &mut HashMap<libc::pid_t, KeeperProc>, procs_dir: Option<&Path>) {
+fn start_mount_for_run(
+    raw_frame: Vec<u8>,
+    call_id: u64,
+    received_ns: u64,
+    log_slot: Option<usize>,
+    p: &Paths,
+    rec: &KeeperRecord,
+    root_jobs: &mut Vec<PendingRootJob>,
+) -> Result<(), String> {
+    let (id_c, base, rootfs, layers_owned, writable_rootfs, volatile_rootfs, selinux_mount, need_mount) = {
+        let Ok(Msg::Run(spec)) = kiri_proto::decode(&raw_frame) else {
+            return Err("internal error: invalid Run frame".to_owned());
+        };
+        let host = super::hostopts::parse(spec.opts).map_err(|e| format!("run {}: {e}", spec.id))?;
+        let base = p.containers.join(spec.id);
+        let rootfs = base.join("rootfs");
+        let layers_owned: Vec<String> = spec.layers.iter().map(str::to_owned).collect();
+        let layer_refs: Vec<&str> = layers_owned.iter().map(String::as_str).collect();
+        let writable_rootfs = spec.flags & kiri_proto::run_flags::READONLY_ROOTFS == 0;
+        let volatile_rootfs = writable_rootfs && (spec.flags & kiri_proto::run_flags::STEP != 0);
+        let selinux_mount = host.selinux_mount.clone();
+        let need_mount = super::roots::reserve(&base, &layer_refs, selinux_mount.as_deref());
+        (spec.id.to_owned(), base, rootfs, layers_owned, writable_rootfs, volatile_rootfs, selinux_mount, need_mount)
+    };
+    let paths_c = p.clone();
+    let pod_id_c = rec.pod_id.clone();
+    let id_for_err = id_c.clone();
+    let base_c = base.clone();
+    let rootfs_c = rootfs.clone();
+    match spawn_roots_helper(move || {
+        let pods_root = paths_c.containers.parent().unwrap_or_else(|| Path::new("/var/lib/kiri/pods"));
+        container::ensure_pod_roots_dir(pods_root, &pod_id_c)?;
+        if paths_c.layers.is_dir() {
+            let _ = std::env::set_current_dir(&paths_c.layers);
+        }
+        if need_mount {
+            let lrefs: Vec<&str> = layers_owned.iter().map(String::as_str).collect();
+            container::mount_rootfs_opts_labeled(
+                &paths_c,
+                &id_c,
+                &lrefs,
+                writable_rootfs,
+                volatile_rootfs,
+                selinux_mount.as_deref(),
+            )?;
+        } else if writable_rootfs {
+            container::ensure_writable_rootfs(&base_c, &rootfs_c)?;
+        }
+        Ok(())
+    }) {
+        Ok((pid, pipe_r)) => {
+            root_jobs.push(PendingRootJob {
+                pid,
+                pipe_r,
+                buf: Vec::new(),
+                reaped: false,
+                kind: RootJobKind::MountForRun {
+                    call_id,
+                    raw_frame,
+                    received_ns,
+                    base,
+                    rootfs,
+                    log_slot,
+                },
+            });
+            Ok(())
+        }
+        Err(e) => {
+            super::roots::forget(&base);
+            Err(format!("run {id_for_err}: fork roots helper: {e}"))
+        }
+    }
+}
+
+fn kill_and_reap_all(
+    procs: &mut HashMap<libc::pid_t, KeeperProc>,
+    procs_dir: Option<&Path>,
+    log_writer: &mut super::logwriter::LogWriter,
+) {
     for p in procs.values_mut() {
         if p.exited.is_none() {
             let _ = p.run.signal(libc::SIGKILL);
@@ -1290,7 +1385,20 @@ fn kill_and_reap_all(procs: &mut HashMap<libc::pid_t, KeeperProc>, procs_dir: Op
             break;
         }
     }
-    for (_, p) in procs.drain() {
+    for (_, mut p) in procs.drain() {
+        if let Some(sp) = p.log_stdout.take() {
+            // SAFETY: stream pointer valid until mark_eof.
+            unsafe { (*sp).mark_eof() };
+            log_writer.wake_writer();
+        }
+        if let Some(sp) = p.log_stderr.take() {
+            // SAFETY: stream pointer valid until mark_eof.
+            unsafe { (*sp).mark_eof() };
+            log_writer.wake_writer();
+        }
+        if let Some(slot) = p.log_slot.take() {
+            log_writer.retire_container(slot);
+        }
         if p.run.container.is_none()
             && let Some(pdir) = procs_dir
         {
@@ -1373,16 +1481,29 @@ pub fn serve_ctl_loop_with(
     paths: Option<&Paths>,
 ) -> io::Result<()> {
     let sigchld = child_signals_fd()?;
+    let mut log_writer = super::logwriter::LogWriter::spawn()?;
     let mut procs: HashMap<libc::pid_t, KeeperProc> = HashMap::new();
     let mut pinned_netns = false;
-    let res = serve_ctl_inner(listener, rec, cfg, stop_fd, sigchld.as_raw_fd(), paths, &mut procs, &mut pinned_netns);
-    kill_and_reap_all(&mut procs, cfg.procs_dir.as_deref());
+    let res = serve_ctl_inner(
+        listener,
+        rec,
+        cfg,
+        stop_fd,
+        sigchld.as_raw_fd(),
+        paths,
+        &mut procs,
+        &mut pinned_netns,
+        &mut log_writer,
+    );
+    kill_and_reap_all(&mut procs, cfg.procs_dir.as_deref(), &mut log_writer);
+    drop(log_writer);
     if pinned_netns {
         let _ = super::netns::unpin(&cfg.netns_dir, &rec.pod_id);
     }
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_ctl_inner(
     listener: &UnixListener,
     rec: &KeeperRecord,
@@ -1392,6 +1513,7 @@ fn serve_ctl_inner(
     paths: Option<&Paths>,
     procs: &mut HashMap<libc::pid_t, KeeperProc>,
     pinned_netns: &mut bool,
+    log_writer: &mut super::logwriter::LogWriter,
 ) -> io::Result<()> {
     let lfd = listener.as_raw_fd();
     let mut controller: Option<CtlClient> = None;
@@ -1402,6 +1524,9 @@ fn serve_ctl_inner(
     let mut dns_srv = dns::Dns::default();
     let mut failed_starts: HashMap<String, String> = HashMap::new();
     let mut root_jobs: Vec<PendingRootJob> = Vec::new();
+    let mut pending_log_opens: HashMap<u64, PendingLogOpen> = HashMap::new();
+    let mut log_completions: Vec<super::logwriter::LogCompletion> = Vec::new();
+    let mut io_scratch = vec![0u8; MAX_OUTPUT_CHUNK];
 
     loop {
         // 1. Enforce deadlines before polling.
@@ -1440,9 +1565,11 @@ fn serve_ctl_inner(
         };
 
         // 3. Build pollfd table.
-        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(4 + MAX_READERS + procs.len() * 3);
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(6 + MAX_READERS + root_jobs.len() + procs.len() * 3);
         let sigchld_idx = pfds.len();
         pfds.push(libc::pollfd { fd: sigchld_fd, events: libc::POLLIN, revents: 0 });
+        let lw_idx = pfds.len();
+        pfds.push(libc::pollfd { fd: log_writer.notify_fd(), events: libc::POLLIN, revents: 0 });
         let stop_idx = stop_fd.map(|fd| {
             let idx = pfds.len();
             pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
@@ -1491,23 +1618,35 @@ fn serve_ctl_inner(
             pfds.push(libc::pollfd { fd: job.pipe_r.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
 
-        // Container stdio descriptors (only read stdout/stderr when controller
-        // outbox has room, applying back-pressure without blocking the loop).
+        // Container stdio descriptors:
+        // - For keeper-logged containers (Piece 3l-2), poll each stream whenever
+        //   its 64 KiB log-writer ring has free room (per-container back-pressure,
+        //   independent of controller state/outbox).
+        // - Otherwise (execs or unlogged containers), poll when the controller
+        //   outbox has room.
         let mut io_watches: Vec<(libc::pid_t, u8, usize)> = Vec::new();
         for (&pid, p) in procs.iter() {
             let overhead = OUTPUT_FRAME_OVERHEAD + 8 + p.run.id.len();
-            let can_out = controller.as_ref().is_some_and(|c| c.outbox.can_queue_output(overhead));
-            if can_out {
-                if let Some(ref fd) = p.run.stdout {
-                    let idx = pfds.len();
-                    pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-                    io_watches.push((pid, 1, idx));
-                }
-                if let Some(ref fd) = p.run.stderr {
-                    let idx = pfds.len();
-                    pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-                    io_watches.push((pid, 2, idx));
-                }
+            let ctrl_room = controller.as_ref().is_some_and(|c| c.outbox.can_queue_output(overhead));
+            let poll_out = match p.log_stdout {
+                // SAFETY: stream pointer valid until mark_eof.
+                Some(sp) => unsafe { (*sp).free_space() > 0 },
+                None => ctrl_room,
+            };
+            let poll_err = match p.log_stderr {
+                // SAFETY: stream pointer valid until mark_eof.
+                Some(sp) => unsafe { (*sp).free_space() > 0 },
+                None => ctrl_room,
+            };
+            if poll_out && let Some(ref fd) = p.run.stdout {
+                let idx = pfds.len();
+                pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                io_watches.push((pid, 1, idx));
+            }
+            if poll_err && let Some(ref fd) = p.run.stderr {
+                let idx = pfds.len();
+                pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                io_watches.push((pid, 2, idx));
             }
             if !p.input.is_empty()
                 && let Some(ref fd) = p.run.stdin
@@ -1580,31 +1719,54 @@ fn serve_ctl_inner(
                 }
                 1 | 2 => {
                     let stream = if which == 1 { Stream::Stdout } else { Stream::Stderr };
-                    let slot = if which == 1 { &mut p.run.stdout } else { &mut p.run.stderr };
+                    let log_ptr = if which == 1 { p.log_stdout } else { p.log_stderr };
                     let overhead = OUTPUT_FRAME_OVERHEAD + 8 + p.run.id.len();
-                    let room = controller
-                        .as_ref()
-                        .map_or(0, |c| c.outbox.output_room(overhead).min(MAX_OUTPUT_CHUNK));
+                    let room = match log_ptr {
+                        // SAFETY: stream pointer valid until mark_eof.
+                        Some(sp) => unsafe { (*sp).free_space().min(MAX_OUTPUT_CHUNK) },
+                        None => controller
+                            .as_ref()
+                            .map_or(0, |c| c.outbox.output_room(overhead).min(MAX_OUTPUT_CHUNK)),
+                    };
                     if room == 0 {
                         continue;
                     }
+                    let slot = if which == 1 { &mut p.run.stdout } else { &mut p.run.stderr };
+                    let mut eof = false;
                     if let Some(ref fd) = *slot {
-                        let mut buf = vec![0u8; room];
-                        // SAFETY: valid writable buffer and non-blocking pipe/pty fd.
-                        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                        // SAFETY: valid writable slice and non-blocking pipe/pty fd.
+                        let n = unsafe { libc::read(fd.as_raw_fd(), io_scratch.as_mut_ptr().cast(), room) };
                         if n > 0 {
-                            if let Some(ref mut c) = controller {
+                            let bytes = &io_scratch[..n as usize];
+                            if let Some(sp) = log_ptr {
+                                // SAFETY: `room` was bounded by `free_space()`.
+                                unsafe { (*sp).push(bytes) };
+                                log_writer.wake_writer();
+                            }
+                            if let Some(ref mut c) = controller
+                                && c.outbox.can_queue_output(overhead + bytes.len())
+                            {
                                 reply_buf.clear();
-                                Msg::Output { id: &p.run.id, stream, data: &buf[..n as usize] }.encode(&mut reply_buf);
+                                Msg::Output { id: &p.run.id, stream, data: bytes }.encode(&mut reply_buf);
                                 let _ = c.send_output(&reply_buf);
                             }
                         } else if n == 0 {
                             *slot = None;
+                            eof = true;
                         } else {
                             let err = io::Error::last_os_error();
                             if !matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
                                 *slot = None;
+                                eof = true;
                             }
+                        }
+                    }
+                    if eof {
+                        let ptr_slot = if which == 1 { &mut p.log_stdout } else { &mut p.log_stderr };
+                        if let Some(sp) = ptr_slot.take() {
+                            // SAFETY: stream pointer valid until mark_eof.
+                            unsafe { (*sp).mark_eof() };
+                            log_writer.wake_writer();
                         }
                     }
                 }
@@ -1638,6 +1800,81 @@ fn serve_ctl_inner(
                     p.input.clear();
                 } else if let Some(job) = root_jobs.iter_mut().find(|j| j.pid == pid) {
                     job.reaped = true;
+                }
+            }
+        }
+
+        // 4c-bis. Process log-writer thread completions and resource frees (Piece 3l-2).
+        if pfds[lw_idx].revents & libc::POLLIN != 0 {
+            log_completions.clear();
+            log_writer.drain_events(&mut log_completions);
+            for comp in log_completions.drain(..) {
+                match comp {
+                    super::logwriter::LogCompletion::Opened { slot, call_id, errno } => {
+                        if let Some(pending) = pending_log_opens.remove(&call_id) {
+                            if errno != 0 {
+                                let err = io::Error::from_raw_os_error(errno);
+                                encode_error(&format!("open cri log: {err}"), &mut reply_buf);
+                                if let Some(ref mut c) = controller
+                                    && c.send_reply(call_id, &reply_buf).is_err()
+                                {
+                                    controller = None;
+                                    if cfg.exit_on_controller_eof {
+                                        return Ok(());
+                                    }
+                                }
+                            } else if let Some(p) = paths {
+                                if let Err(err) = start_mount_for_run(
+                                    pending.raw_frame,
+                                    call_id,
+                                    pending.received_ns,
+                                    Some(slot),
+                                    p,
+                                    rec,
+                                    &mut root_jobs,
+                                ) {
+                                    log_writer.retire_container(slot);
+                                    encode_error(&err, &mut reply_buf);
+                                    if let Some(ref mut c) = controller
+                                        && c.send_reply(call_id, &reply_buf).is_err()
+                                    {
+                                        controller = None;
+                                        if cfg.exit_on_controller_eof {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            } else {
+                                log_writer.retire_container(pending.log_slot);
+                                encode_error("keeper has no container paths configured", &mut reply_buf);
+                                if let Some(ref mut c) = controller
+                                    && c.send_reply(call_id, &reply_buf).is_err()
+                                {
+                                    controller = None;
+                                    if cfg.exit_on_controller_eof {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    super::logwriter::LogCompletion::Reopened { slot: _, call_id, errno } => {
+                        if errno == 0 {
+                            reply_buf.clear();
+                            Msg::Ack.encode(&mut reply_buf);
+                        } else {
+                            let err = io::Error::from_raw_os_error(errno);
+                            encode_error(&format!("reopen cri log: {err}"), &mut reply_buf);
+                        }
+                        if let Some(ref mut c) = controller
+                            && c.send_reply(call_id, &reply_buf).is_err()
+                        {
+                            controller = None;
+                            if cfg.exit_on_controller_eof {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1703,9 +1940,12 @@ fn serve_ctl_inner(
                 "roots helper exited without status".to_owned()
             };
             match job.kind {
-                RootJobKind::MountForRun { call_id, raw_frame, received_ns, base, rootfs } => {
+                RootJobKind::MountForRun { call_id, raw_frame, received_ns, base, rootfs, log_slot } => {
                     if !ok {
                         super::roots::forget(&base);
+                        if let Some(slot) = log_slot {
+                            log_writer.retire_container(slot);
+                        }
                         encode_error(&format!("mount root: {err_msg}"), &mut reply_buf);
                     } else if let (Some(p), Ok(Msg::Run(spec))) = (paths, kiri_proto::decode(&raw_frame)) {
                         let join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NETNS)
@@ -1747,11 +1987,24 @@ fn serve_ctl_inner(
                                 {
                                     write_proc_cgroup(pdir, &run.id, cg);
                                 }
+                                let mut kproc = KeeperProc::new(run, received_ns, cloned_ns);
+                                if let Some(slot) = log_slot {
+                                    kproc.log_slot = Some(slot);
+                                    if kproc.run.stdout.is_some() {
+                                        kproc.log_stdout = log_writer.attach_stream(slot, Stream::Stdout).ok();
+                                    }
+                                    if kproc.run.stderr.is_some() {
+                                        kproc.log_stderr = log_writer.attach_stream(slot, Stream::Stderr).ok();
+                                    }
+                                }
                                 reply_buf.clear();
-                                Msg::Started { id: &run.id, pid: pid as u32, starting }.encode(&mut reply_buf);
-                                procs.insert(pid, KeeperProc::new(run, received_ns, cloned_ns));
+                                Msg::Started { id: &kproc.run.id, pid: pid as u32, starting }.encode(&mut reply_buf);
+                                procs.insert(pid, kproc);
                             }
                             Err(e) => {
+                                if let Some(slot) = log_slot {
+                                    log_writer.retire_container(slot);
+                                }
                                 let rm_flag = spec.flags & kiri_proto::run_flags::REMOVE != 0;
                                 if let Some(doomed) = super::roots::give_deferred(&base) {
                                     spawn_unmount_helper(&mut root_jobs, base, doomed || rm_flag);
@@ -1761,6 +2014,9 @@ fn serve_ctl_inner(
                         }
                     } else {
                         super::roots::forget(&base);
+                        if let Some(slot) = log_slot {
+                            log_writer.retire_container(slot);
+                        }
                         encode_error("keeper has no container paths configured", &mut reply_buf);
                     }
                     if let Some(ref mut c) = controller
@@ -1794,15 +2050,32 @@ fn serve_ctl_inner(
             }
         }
 
-        // Finish any exited process whose stdio streams have drained (or when no
-        // controller is attached to drain them).
+        // Finish any exited process whose stdio streams have drained (logged
+        // containers always drain to EOF even when detached; unlogged processes
+        // finish immediately if no controller is attached).
         let done_pids: Vec<libc::pid_t> = procs
             .iter()
-            .filter(|(_, p)| p.exited.is_some() && (p.run.stdout.is_none() && p.run.stderr.is_none() || controller.is_none()))
+            .filter(|(_, p)| {
+                p.exited.is_some()
+                    && ((p.run.stdout.is_none() && p.run.stderr.is_none()) || (p.log_slot.is_none() && controller.is_none()))
+            })
             .map(|(&pid, _)| pid)
             .collect();
         for pid in done_pids {
-            if let Some(p) = procs.remove(&pid) {
+            if let Some(mut p) = procs.remove(&pid) {
+                if let Some(sp) = p.log_stdout.take() {
+                    // SAFETY: stream pointer valid until mark_eof.
+                    unsafe { (*sp).mark_eof() };
+                    log_writer.wake_writer();
+                }
+                if let Some(sp) = p.log_stderr.take() {
+                    // SAFETY: stream pointer valid until mark_eof.
+                    unsafe { (*sp).mark_eof() };
+                    log_writer.wake_writer();
+                }
+                if let Some(slot) = p.log_slot.take() {
+                    log_writer.retire_container(slot);
+                }
                 emit_exited(&mut controller, &p, &mut reply_buf);
                 let shared = p.run.netns != 0 && procs.values().any(|o| o.run.netns == p.run.netns);
                 let base_opt = p.run.base().map(Path::to_path_buf);
@@ -1867,7 +2140,7 @@ fn serve_ctl_inner(
                                         break;
                                     }
                                 } else {
-                                    kill_and_reap_all(procs, cfg.procs_dir.as_deref());
+                                    kill_and_reap_all(procs, cfg.procs_dir.as_deref(), log_writer);
                                     if *pinned_netns {
                                         let _ = super::netns::unpin(&cfg.netns_dir, &rec.pod_id);
                                         *pinned_netns = false;
@@ -1968,62 +2241,37 @@ fn serve_ctl_inner(
                                             match super::hostopts::parse(spec.opts) {
                                                 Err(e) => immediate_err = Some(format!("run {}: {e}", spec.id)),
                                                 Ok(host) => {
-                                                    let base = p.containers.join(spec.id);
-                                                    let rootfs = base.join("rootfs");
-                                                    let layers_owned: Vec<String> = spec.layers.iter().map(str::to_owned).collect();
-                                                    let layer_refs: Vec<&str> = layers_owned.iter().map(String::as_str).collect();
-                                                    let writable_rootfs = spec.flags & kiri_proto::run_flags::READONLY_ROOTFS == 0;
-                                                    let volatile_rootfs = writable_rootfs && (spec.flags & kiri_proto::run_flags::STEP != 0);
-                                                    let selinux_mount = host.selinux_mount.clone();
-                                                    let need_mount = super::roots::reserve(&base, &layer_refs, selinux_mount.as_deref());
-                                                    let paths_c = p.clone();
-                                                    let pod_id_c = rec.pod_id.clone();
-                                                    let id_c = spec.id.to_owned();
-                                                    let base_c = base.clone();
-                                                    let rootfs_c = rootfs.clone();
-                                                    match spawn_roots_helper(move || {
-                                                        let pods_root = paths_c
-                                                            .containers
-                                                            .parent()
-                                                            .unwrap_or_else(|| Path::new("/var/lib/kiri/pods"));
-                                                        container::ensure_pod_roots_dir(pods_root, &pod_id_c)?;
-                                                        if paths_c.layers.is_dir() {
-                                                            let _ = std::env::set_current_dir(&paths_c.layers);
-                                                        }
-                                                        if need_mount {
-                                                            let lrefs: Vec<&str> = layers_owned.iter().map(String::as_str).collect();
-                                                            container::mount_rootfs_opts_labeled(
-                                                                &paths_c,
-                                                                &id_c,
-                                                                &lrefs,
-                                                                writable_rootfs,
-                                                                volatile_rootfs,
-                                                                selinux_mount.as_deref(),
-                                                            )?;
-                                                        } else if writable_rootfs {
-                                                            container::ensure_writable_rootfs(&base_c, &rootfs_c)?;
-                                                        }
-                                                        Ok(())
-                                                    }) {
-                                                        Ok((pid, pipe_r)) => {
-                                                            root_jobs.push(PendingRootJob {
-                                                                pid,
-                                                                pipe_r,
-                                                                buf: Vec::new(),
-                                                                reaped: false,
-                                                                kind: RootJobKind::MountForRun {
+                                                    if let Some(cri_log) = host.cri_log {
+                                                        // Piece 3l-2: open the CRI log asynchronously on the
+                                                        // log-writer thread before mounting rootfs so a frozen
+                                                        // /var/log never blocks the keeper loop.
+                                                        match log_writer.open_container_log(
+                                                            Path::new(&cri_log.root),
+                                                            cri_log.dev,
+                                                            cri_log.ino,
+                                                            &cri_log.rel,
+                                                            call_id,
+                                                        ) {
+                                                            Ok(log_slot) => {
+                                                                pending_log_opens.insert(
                                                                     call_id,
-                                                                    raw_frame: frame,
-                                                                    received_ns,
-                                                                    base,
-                                                                    rootfs,
-                                                                },
-                                                            });
+                                                                    PendingLogOpen { raw_frame: frame, received_ns, log_slot },
+                                                                );
+                                                            }
+                                                            Err(e) => {
+                                                                immediate_err = Some(format!("run {}: open cri log: {e}", spec.id));
+                                                            }
                                                         }
-                                                        Err(e) => {
-                                                            super::roots::forget(&base);
-                                                            immediate_err = Some(format!("run {}: fork roots helper: {e}", spec.id));
-                                                        }
+                                                    } else if let Err(err) = start_mount_for_run(
+                                                        frame,
+                                                        call_id,
+                                                        received_ns,
+                                                        None,
+                                                        p,
+                                                        rec,
+                                                        &mut root_jobs,
+                                                    ) {
+                                                        immediate_err = Some(err);
                                                     }
                                                 }
                                             }
@@ -2311,8 +2559,32 @@ fn serve_ctl_inner(
                                             break;
                                         }
                                     }
+                                    Ok(Msg::ReopenLog { id }) => {
+                                        let slot = procs
+                                            .values()
+                                            .find(|p| p.run.id == id && p.run.container.is_none() && p.exited.is_none())
+                                            .and_then(|p| p.log_slot);
+                                        match slot {
+                                            Some(s) => {
+                                                if let Err(e) = log_writer.reopen(s, call_id) {
+                                                    encode_error(&format!("reopen log {id}: {e}"), &mut reply_buf);
+                                                    if c.send_reply(call_id, &reply_buf).is_err() {
+                                                        drop_ctrl = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            None => {
+                                                encode_error(&format!("container {id} has no keeper log"), &mut reply_buf);
+                                                if c.send_reply(call_id, &reply_buf).is_err() {
+                                                    drop_ctrl = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                     Ok(Msg::Shutdown) => {
-                                        kill_and_reap_all(procs, cfg.procs_dir.as_deref());
+                                        kill_and_reap_all(procs, cfg.procs_dir.as_deref(), log_writer);
                                         if *pinned_netns {
                                             let _ = super::netns::unpin(&cfg.netns_dir, &rec.pod_id);
                                             *pinned_netns = false;

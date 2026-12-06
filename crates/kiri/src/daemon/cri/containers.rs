@@ -938,13 +938,128 @@ pub fn start(ctx: &Ctx, id: &str, peer: Option<Peer>) -> Result<(), Status> {
     r
 }
 
+/// Resolves the CRI log root once in Linux node mode (design.md K4, Piece 3l-1):
+/// follows symlinks on the root (the parent of `pod.log_dir`, e.g. `/var/log/pods`,
+/// or parent of `log_path` when `pod.log_dir` is empty), verifies/creates any
+/// missing intermediate directories beneath the root without traversing symlinks,
+/// and returns `(real_root, dev, ino, rel_path)` for the pod keeper to open via
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::result_large_err)]
+fn resolve_cri_log_target(pod_log_dir: &str, log_path: &str, peer: Option<&Peer>) -> Result<(String, u64, u64, String), Status> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, Path, PathBuf};
+
+    let lp = Path::new(log_path);
+    if !lp.is_absolute() {
+        return Err(invalid(format!("log_path {log_path:?} must be absolute")));
+    }
+    let root_candidate: PathBuf = if !pod_log_dir.is_empty() {
+        let pdir = Path::new(pod_log_dir);
+        if let Some(parent) = pdir.parent()
+            && !parent.as_os_str().is_empty()
+            && lp.strip_prefix(parent).is_ok()
+        {
+            parent.to_path_buf()
+        } else {
+            lp.parent().map(Path::to_path_buf).ok_or_else(|| invalid(format!("invalid log_path {log_path:?}")))?
+        }
+    } else {
+        lp.parent().map(Path::to_path_buf).ok_or_else(|| invalid(format!("invalid log_path {log_path:?}")))?
+    };
+
+    let rel_path = lp
+        .strip_prefix(&root_candidate)
+        .map_err(|_| invalid(format!("log_path {log_path:?} is not beneath log root {}", root_candidate.display())))?;
+    let mut rel_parts: Vec<String> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(s) => {
+                let Some(st) = s.to_str() else {
+                    return Err(invalid("log_path contains non-UTF-8 component"));
+                };
+                if st.is_empty() || st.contains(['\t', '\n', '\0']) {
+                    return Err(invalid("log_path contains invalid characters"));
+                }
+                rel_parts.push(st.to_owned());
+            }
+            _ => return Err(invalid(format!("log_path {log_path:?} contains invalid component"))),
+        }
+    }
+    if rel_parts.is_empty() {
+        return Err(invalid(format!("log_path {log_path:?} has no filename")));
+    }
+
+    // Ensure root exists (for crictl users whose log dir parent may not exist yet).
+    if !root_candidate.exists()
+        && let Some(p) = peer
+        && matches!(p.kind, crate::daemon::peer::Kind::HostOtherKernel | crate::daemon::peer::Kind::HostSameKernel)
+    {
+        let _ = crate::daemon::containerd::taskio::as_peer(p, || std::fs::create_dir_all(&root_candidate));
+    }
+    let real_root = std::fs::canonicalize(&root_candidate)
+        .map_err(|e| Status::failed_precondition(format!("resolve log root {}: {e}", root_candidate.display())))?;
+    let root_md = std::fs::metadata(&real_root)
+        .map_err(|e| Status::failed_precondition(format!("stat log root {}: {e}", real_root.display())))?;
+    if !root_md.is_dir() {
+        return Err(Status::failed_precondition(format!("log root {} is not a directory", real_root.display())));
+    }
+    let root_str = real_root.to_str().ok_or_else(|| invalid("log root is not UTF-8"))?.to_owned();
+    if root_str.contains(['\t', '\n', '\0']) {
+        return Err(invalid("log root contains invalid characters"));
+    }
+
+    // Ensure intermediate directories beneath `real_root` exist WITHOUT following
+    // any symlink planted under `real_root`.
+    let mut cur = real_root.clone();
+    for dir_seg in &rel_parts[..rel_parts.len() - 1] {
+        cur.push(dir_seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(Status::permission_denied(format!(
+                        "log directory component {} is not a real directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(p) = peer
+                    && matches!(p.kind, crate::daemon::peer::Kind::HostOtherKernel | crate::daemon::peer::Kind::HostSameKernel)
+                {
+                    crate::daemon::containerd::taskio::as_peer(p, || std::fs::create_dir(&cur))
+                        .map_err(|e| Status::failed_precondition(format!("mkdir {}: {e}", cur.display())))?;
+                } else {
+                    std::fs::create_dir(&cur)
+                        .map_err(|e| Status::failed_precondition(format!("mkdir {}: {e}", cur.display())))?;
+                }
+            }
+            Err(e) => return Err(Status::failed_precondition(format!("stat {}: {e}", cur.display()))),
+        }
+    }
+
+    Ok((root_str, root_md.dev(), root_md.ino(), rel_parts.join("/")))
+}
+
 #[allow(clippy::result_large_err)]
 fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Result<(), Status> {
     let opener = peer.clone().map(|peer| Opener { peer, engine: ctx.engine.clone() });
     if !c.log_path.is_empty() && opener.is_none() {
         return Err(Status::permission_denied("a log path from an unknown client"));
     }
-    let log = CriLog::open(&c.log_path, opener.clone(), c.tty)?;
+    #[cfg(target_os = "linux")]
+    let (log, keeper_cri_log) = if crate::node::node_mode() {
+        let target = if !c.log_path.is_empty() {
+            Some(resolve_cri_log_target(&pod.log_dir, &c.log_path, peer.as_ref())?)
+        } else {
+            None
+        };
+        (CriLog::attach_only(c.tty), target)
+    } else {
+        (CriLog::open(&c.log_path, opener.clone(), c.tty)?, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (log, keeper_cri_log): (Arc<CriLog>, Option<(String, u64, u64, String)>) = (CriLog::open(&c.log_path, opener.clone(), c.tty)?, None);
     ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).insert(c.id.clone(), log.clone());
     let pid_host = c.pid_ns == "node" || (c.pid_ns == "pod" && pod.ns[1] == pb::NamespaceMode::Node as i32);
     let ipc_host = c.ipc_host || (c.ipc_pod && pod.ns[2] == pb::NamespaceMode::Node as i32);
@@ -991,6 +1106,9 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
                 spec.host_opts = json!({});
             }
             spec.host_opts["CgroupParent"] = json!(cg_parent);
+            if let Some((root, dev, ino, rel)) = keeper_cri_log {
+                spec.host_opts["CriLog"] = json!({"root": root, "dev": dev, "ino": ino, "rel": rel});
+            }
             if pid_host {
                 spec.pid_mode = "host".into();
             }
@@ -1376,7 +1494,21 @@ pub fn update(ctx: &Ctx, r: pb::UpdateContainerResourcesRequest) -> Result<(), S
 /// ReopenContainerLog.
 #[allow(clippy::result_large_err)]
 pub fn reopen_log(ctx: &Ctx, id: &str) -> Result<(), Status> {
-    let (c, _) = running(ctx, id)?;
+    let (c, eid) = running(ctx, id)?;
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode() {
+        if c.log_path.is_empty() {
+            return Err(Status::failed_precondition("the container has no log"));
+        }
+        let klink = ctx
+            .keepers
+            .link(&c.pod)
+            .ok_or_else(|| Status::failed_precondition(format!("sandbox {} has no active keeper", c.pod)))?;
+        return klink
+            .reopen_log(&eid, Duration::from_secs(30))
+            .map_err(|e| Status::internal(format!("keeper reopen log: {e}")));
+    }
+    let _ = eid;
     let log = ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).get(&c.id).cloned();
     log.ok_or_else(|| Status::failed_precondition("container is not running"))?.reopen()
 }

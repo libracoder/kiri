@@ -400,6 +400,10 @@ impl KeeperLink {
         self.ack(|o| Msg::NetnsUnpin { pod_id }.encode(o), timeout)
     }
 
+    pub fn reopen_log(&self, id: &str, timeout: Duration) -> Result<(), KeeperLinkError> {
+        self.ack(|o| Msg::ReopenLog { id }.encode(o), timeout)
+    }
+
     pub fn shutdown(&self, timeout: Duration) -> Result<(), KeeperLinkError> {
         self.ack(|o| Msg::Shutdown.encode(o), timeout)
     }

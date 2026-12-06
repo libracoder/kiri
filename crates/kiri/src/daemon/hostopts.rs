@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 11] = [
+const KEYS: [&str; 12] = [
     "Ulimits",
     "Sysctls",
     "Devices",
@@ -19,6 +19,7 @@ const KEYS: [&str; 11] = [
     "IpcMode",
     "UTSMode",
     "CgroupParent",
+    "CriLog",
 ];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
@@ -320,6 +321,29 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
             out.push(format!("cgroup_parent\t{norm}"));
         }
         other => return Err(format!("invalid CgroupParent: {other}")),
+    }
+    match &opts["CriLog"] {
+        Value::Null => {}
+        Value::Object(m) => {
+            let root = m.get("root").and_then(Value::as_str).unwrap_or("");
+            let rel = m.get("rel").and_then(Value::as_str).unwrap_or("");
+            let dev = m.get("dev").and_then(Value::as_u64);
+            let ino = m.get("ino").and_then(Value::as_u64);
+            let (Some(dev), Some(ino)) = (dev, ino) else {
+                return Err("invalid CriLog: missing dev/ino".into());
+            };
+            if !root.starts_with('/')
+                || root.contains(['\t', '\n', '\0'])
+                || rel.is_empty()
+                || rel.starts_with('/')
+                || rel.contains(['\t', '\n', '\0'])
+                || rel.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+            {
+                return Err("invalid CriLog path".into());
+            }
+            out.push(format!("cri_log\t{root}\t{dev}\t{ino}\t{rel}"));
+        }
+        other => return Err(format!("invalid CriLog: {other}")),
     }
     Ok(out)
 }

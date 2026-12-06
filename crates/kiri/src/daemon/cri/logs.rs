@@ -13,7 +13,7 @@ use kiri_proto::Stream;
 use crate::daemon::containerd::taskio::{Endpoint, Opener, Sink};
 
 /// containerd's maximum log line: longer lines are split, `P` then `F`.
-pub const MAX_LINE: usize = 16 * 1024;
+pub const MAX_LINE: usize = kiri_proto::crilog::MAX_LINE;
 /// ExecSync's output cap: both streams together, so the response fits
 /// in a gRPC message (16 MiB); DESIGN.md 9.5 says 16 MiB a stream.
 pub const MAX_CAPTURE: usize = (16 << 20) - (64 << 10);
@@ -26,45 +26,15 @@ fn now_rfc3339() -> String {
     crate::daemon::time::rfc3339(std::time::SystemTime::now())
 }
 
-fn name(s: Stream) -> &'static str {
-    if s == Stream::Stderr { "stderr" } else { "stdout" }
-}
-
 /// The CRI lines for `data`, given what is pending of a line not ended
-/// yet. `end`: the stream ended, the rest is a line.
-fn encode(stream: Stream, pending: &mut Vec<u8>, data: &[u8], end: bool, ts: &str) -> Vec<u8> {
+/// yet. `end`: the stream ended, the rest is a line. Uses the shared
+/// zero-allocation encoder in [`kiri_proto::crilog`] (Piece 3l-1).
+fn encode(stream: Stream, pending: &mut kiri_proto::crilog::PendingLine, data: &[u8], end: bool, ts: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    let line = |text: &[u8], full: bool, out: &mut Vec<u8>| {
-        out.extend_from_slice(ts.as_bytes());
-        out.push(b' ');
-        out.extend_from_slice(name(stream).as_bytes());
-        out.extend_from_slice(if full { b" F " } else { b" P " });
-        out.extend_from_slice(text);
-        out.push(b'\n');
-    };
-    pending.extend_from_slice(data);
-    let mut start = 0;
-    loop {
-        let rest = &pending[start..];
-        match rest.iter().position(|&b| b == b'\n') {
-            Some(i) if i <= MAX_LINE => {
-                let t = &rest[..i];
-                let t = t.strip_suffix(b"\r").unwrap_or(t);
-                line(t, true, &mut out);
-                start += i + 1;
-            }
-            _ if rest.len() > MAX_LINE => {
-                line(&rest[..MAX_LINE], false, &mut out);
-                start += MAX_LINE;
-            }
-            _ => break,
-        }
-    }
-    pending.drain(..start);
-    if end && !pending.is_empty() {
-        let t = std::mem::take(pending);
-        line(&t, true, &mut out);
-    }
+    let mut scratch = vec![0u8; kiri_proto::crilog::MAX_FORMATTED_LINE];
+    pending.encode_chunk(stream, data, end, ts.as_bytes(), &mut scratch, |chunk| {
+        out.extend_from_slice(chunk);
+    });
     out
 }
 
@@ -79,7 +49,7 @@ struct Attacher {
 #[derive(Default)]
 struct LogState {
     file: Option<Endpoint>,
-    pending: [Vec<u8>; 2],
+    pending: [kiri_proto::crilog::PendingLine; 2],
     ended: usize,
     next: u64,
     attachers: Vec<Attacher>,
@@ -103,6 +73,19 @@ impl CriLog {
             _ => None,
         };
         Ok(Arc::new(CriLog { path: path.to_owned(), opener, streams: if tty { 1 } else { 2 }, st: Mutex::new(LogState { file, ..Default::default() }) }))
+    }
+
+    /// Creates an attach-only [`CriLog`] without opening a file on the daemon
+    /// (used in Linux node mode where the pod keeper writes CRI logs directly;
+    /// Piece 3l-1).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn attach_only(tty: bool) -> Arc<CriLog> {
+        Arc::new(CriLog {
+            path: String::new(),
+            opener: None,
+            streams: if tty { 1 } else { 2 },
+            st: Mutex::new(LogState::default()),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LogState> {
@@ -207,9 +190,8 @@ impl Sink for CriLog {
     fn end(&self, stream: Stream) {
         let mut st = self.lock();
         let i = (stream == Stream::Stderr) as usize;
-        let mut pending = std::mem::take(&mut st.pending[i]);
-        if !pending.is_empty() {
-            let lines = encode(stream, &mut pending, &[], true, &now_rfc3339());
+        if !st.pending[i].is_empty() {
+            let lines = encode(stream, &mut st.pending[i], &[], true, &now_rfc3339());
             if let Some(f) = &st.file {
                 let _ = f.write_all(&lines);
             }
@@ -269,7 +251,7 @@ mod tests {
     use super::*;
 
     fn enc(chunks: &[&[u8]]) -> String {
-        let mut p = Vec::new();
+        let mut p = kiri_proto::crilog::PendingLine::new();
         let mut out = Vec::new();
         for (i, c) in chunks.iter().enumerate() {
             out.extend(encode(Stream::Stdout, &mut p, c, i + 1 == chunks.len(), "T"));

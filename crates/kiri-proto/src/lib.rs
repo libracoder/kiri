@@ -586,6 +586,10 @@ pub enum Msg<'a> {
     /// Daemon → keeper: unmount and unlink `/run/netns/kiri-<pod_id>` (Piece 4c).
     /// Answered by `Ack` or `Error`.
     NetnsUnpin { pod_id: &'a str },
+    /// Daemon → keeper: reopen a running container's CRI log file beneath its
+    /// recorded log root after kubelet log rotation (Piece 3l-1). Answered by
+    /// `Ack` or `Error`.
+    ReopenLog { id: &'a str },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -612,6 +616,7 @@ pub const USB_PORT: u32 = 1040;
 /// `<step token, 32 hex digits>\n`, then the agent protocol both ways.
 pub const BUILD_SSH_PORT: u32 = 1041;
 
+pub mod crilog;
 pub mod layertar;
 
 pub mod copy_op {
@@ -1378,6 +1383,7 @@ pub mod kind {
     pub const NETNS_PIN: u16 = 99;
     pub const NETNS_PINNED: u16 = 100;
     pub const NETNS_UNPIN: u16 = 101;
+    pub const REOPEN_LOG: u16 = 102;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1792,6 +1798,7 @@ impl Msg<'_> {
                 put_u64(o, inode);
             }),
             Msg::NetnsUnpin { pod_id } => frame(out, kind::NETNS_UNPIN, |o| put_str(o, pod_id)),
+            Msg::ReopenLog { id } => frame(out, kind::REOPEN_LOG, |o| put_str(o, id)),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2182,6 +2189,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::NETNS_PIN => Msg::NetnsPin { pod_id: r.str()? },
         kind::NETNS_PINNED => Msg::NetnsPinned { path: r.str()?, inode: r.u64()? },
         kind::NETNS_UNPIN => Msg::NetnsUnpin { pod_id: r.str()? },
+        kind::REOPEN_LOG => Msg::ReopenLog { id: r.str()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2398,6 +2406,7 @@ mod tests {
         round(Msg::NetnsPin { pod_id: &pod });
         round(Msg::NetnsPinned { path: "/run/netns/kiri-aaaa", inode: 4026532999 });
         round(Msg::NetnsUnpin { pod_id: &pod });
+        round(Msg::ReopenLog { id: "c1" });
         round(Msg::KeeperStarted { pod_id: &pod, pid: 4321, starttime: 987_654 });
         round(Msg::Attach);
         round(Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 4321, starttime: 987_654 });

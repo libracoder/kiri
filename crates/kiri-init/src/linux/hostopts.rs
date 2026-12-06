@@ -102,6 +102,19 @@ pub struct HostOpts {
     pub selinux_shared: Option<String>,
     /// Absolute cgroupfs parent path beneath `/sys/fs/cgroup` (Piece 3f-1b).
     pub cgroup_parent: Option<String>,
+    /// Keeper-side CRI log target `(root_path, root_dev, root_ino, rel_path)`
+    /// resolved once by the daemon at container start (Pieces 3l-1, 3l-2).
+    pub cri_log: Option<CriLogSpec>,
+}
+
+/// Validated CRI log file specification passed in `RunSpec.opts` as
+/// `cri_log\t<root>\t<dev>\t<ino>\t<rel>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriLogSpec {
+    pub root: String,
+    pub dev: u64,
+    pub ino: u64,
+    pub rel: String,
 }
 
 fn bad(line: &str) -> io::Error {
@@ -187,6 +200,20 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             ["cgroup_parent", p] => {
                 let norm = validate_cgroup_parent(p).ok_or_else(|| bad(line))?;
                 o.cgroup_parent = Some(norm);
+            }
+            ["cri_log", root, dev, ino, rel] => {
+                if !root.starts_with('/')
+                    || root.contains('\0')
+                    || rel.is_empty()
+                    || rel.starts_with('/')
+                    || rel.contains('\0')
+                    || rel.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+                {
+                    return Err(bad(line));
+                }
+                let dev: u64 = dev.parse().map_err(|_| bad(line))?;
+                let ino: u64 = ino.parse().map_err(|_| bad(line))?;
+                o.cri_log = Some(CriLogSpec { root: (*root).to_owned(), dev, ino, rel: (*rel).to_owned() });
             }
             _ => return Err(bad(line)),
         }

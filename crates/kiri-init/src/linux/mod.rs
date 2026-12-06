@@ -15,6 +15,7 @@ mod inroot;
 mod keeper;
 mod layers;
 mod localtime;
+mod logwriter;
 mod net;
 mod netlink;
 mod netns;
