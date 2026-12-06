@@ -239,6 +239,19 @@ fn is_disk_file(file: &std::fs::File) -> bool {
     unsafe { GetFileType(file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE) == FILE_TYPE_DISK }
 }
 
+fn normalize_final_path(raw: &str) -> PathBuf {
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(drive) = raw.strip_prefix(r"\\?\")
+        && matches!(drive.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..])
+    {
+        drive.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    PathBuf::from(normalized)
+}
+
 fn final_path(file: &std::fs::File) -> io::Result<PathBuf> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
@@ -260,16 +273,7 @@ fn final_path(file: &std::fs::File) -> io::Result<PathBuf> {
         }
     }
     let raw = String::from_utf16_lossy(&buf[..len]);
-    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(drive) = raw.strip_prefix(r"\\?\")
-        && drive.len() < 248
-    {
-        drive.to_owned()
-    } else {
-        raw
-    };
-    Ok(PathBuf::from(normalized))
+    Ok(normalize_final_path(&raw))
 }
 
 /// A verified bundle script held open with `FILE_SHARE_READ` only (no write or
@@ -1960,6 +1964,48 @@ mod tests {
             }
             Err(e) => panic!("unexpected junction open error: {e}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn final_path_normalizes_multibyte_drive_paths_and_preserves_volume_guid() {
+        use std::os::windows::process::CommandExt;
+
+        let seg = "日本語".repeat(28); // 84 UTF-16 code units (< 248), 252 UTF-8 bytes (>= 248)
+        let raw_drive = format!(r"\\?\C:\Users\{seg}\kiri-admin.ps1");
+        let stripped = raw_drive.strip_prefix(r"\\?\").unwrap();
+        assert!(stripped.len() >= 248 && stripped.encode_utf16().count() < 248);
+        assert_eq!(super::normalize_final_path(&raw_drive), std::path::Path::new(stripped));
+        assert_eq!(super::normalize_final_path(r"\\?\UNC\server\share\kiri-admin.ps1"), std::path::Path::new(r"\\server\share\kiri-admin.ps1"));
+        let vol = r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\kiri\kiri-admin.ps1";
+        assert_eq!(super::normalize_final_path(vol), std::path::Path::new(vol));
+
+        // End-to-end on real NTFS: >= 248 UTF-8 bytes with < 248 UTF-16 units strips `\\?\` so PowerShell -File succeeds.
+        let root = std::env::temp_dir().join(format!("kiri-setup-multibyte-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let uni_dir = root.join(&seg);
+        std::fs::create_dir_all(&uni_dir).unwrap();
+        let script_path = uni_dir.join("kiri-admin.ps1");
+        let body = b"Write-Output 'kiri-multibyte-ok'\r\nexit 0\r\n";
+        std::fs::write(&script_path, body).unwrap();
+        let expected = super::sha256_reader(&mut &body[..]).unwrap();
+
+        let verified = super::VerifiedScript::open_path(&script_path, "kiri-admin.ps1", Some(&expected)).unwrap();
+        let verified_str = verified.path().to_string_lossy();
+        assert!(verified_str.len() >= 248 && verified_str.encode_utf16().count() < 248, "{verified_str}");
+        assert!(!verified_str.starts_with(r"\\?\"), "must strip verbatim drive prefix on non-ASCII path: {verified_str}");
+
+        let out = crate::win::tool("powershell.exe")
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .args(crate::win::PS_FILE)
+            .arg(verified.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "powershell failed on multibyte path: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("kiri-multibyte-ok"));
+
+        drop(verified);
         let _ = std::fs::remove_dir_all(&root);
     }
 
