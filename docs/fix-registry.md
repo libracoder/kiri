@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### Seccomp: deny i386 `socketcall(SYS_SOCKETPAIR)` alongside `SYS_SOCKET` with `ENOSYS` (unreleased)
+- Fixes: #1015 follow-up (#1147 follow-up; #1180 blocked `socketcall(SYS_SOCKET)` (`nr == 102`, `arg0 == 1`) with `ENOSYS`, leaving `socketcall(SYS_SOCKETPAIR)` (`arg0 == 8`) allowed even though its `args[0]` domain lives in userspace memory beyond classic BPF inspection; replaces `deny_socketcall_socket` with `deny_i386_socketcall_create` on the `AUDIT_ARCH_I386` path in both `seccomp::program()` and `seccomp::boundary()` so both `SYS_SOCKET` (1) and `SYS_SOCKETPAIR` (8) return `ENOSYS` while `SYS_CONNECT` and other non-creating subcalls stay allowed, drops `102` from the unrestricted pass list in `i386_compat_matches_every_native_rule_and_x32_stays_refused`, and extends the ELF32 `int 0x80` probe in `seccomp.rs` and `tests/e2e.sh`)
+- Caused: none known
+- Caused by: #1147, #1180
+- Check: `crates/kiri-init/src/linux/seccomp.rs::i386_compat_matches_every_native_rule_and_x32_stays_refused`, `crates/kiri-init/src/linux/seccomp.rs::kernel_seccomp_executes_i386_elf_and_blocks_int80_escapes`, `seccomp-i386-default`, `seccomp-i386-unconfined`, `seccomp-i386-privileged`
+
 ### #1267 Share: add local HTTP Basic Auth password protection across proxy, CLI, UI, and Windows (unreleased)
 - Fixes: no issue (adds password/passcode protection for Kiri Share enforced strictly in the local proxy before dialling the local service: adds `ShareAuth` with constant-time `ct_eq`, strict Base64 decoding, redacted `Debug`, `user:pass` and username-agnostic `passcode` matching, and live updates via `ShareAuthHandle`; blocks unauthenticated or malformed HTTP requests with `401 Unauthorized` + `WWW-Authenticate: Basic` and emits status-401 `Event::Request` entries without logging secrets; strips `Authorization` and forces `Connection: close` on regular HTTP streams while blocking post-body/keep-alive pipelined requests and allowing authenticated `101 Switching Protocols` WebSocket upgrades; adds `kiri share --auth` CLI parsing and banner indicator, UI `"Require password"` form/dialog/live toggle across `crates/kiri/src/ui/sharing.rs`, `crates/kiri/src/ui/mod.rs`, `crates/kiri-win/src/engine.rs`, and `crates/kiri/src/ui/index.html`, and translations across all 41 `crates/kiri/src/ui/lang/*.json` locale files)
 - Caused: none known

@@ -2963,8 +2963,9 @@ t seccomp-privileged-boundary "Seccomp:	2" $D run --rm --privileged alpine grep 
 # 32-bit compat (`AUDIT_ARCH_I386`) on x86-64 Linux and WSL: `mmap2` and normal
 # 32-bit syscalls pass in default, `seccomp=unconfined`, and `--privileged`
 # modes while dangerous 32-bit syscalls (`mount`, `umount`, `reboot`, `unshare`,
-# `io_uring_setup`, `socket(AF_VSOCK)`) stay refused (#1015). Imported under its
-# own `linux/386` tag so `alpine` is never overwritten with a 386 manifest.
+# `io_uring_setup`, `socket(AF_VSOCK)`, `socketcall(SYS_SOCKET|SYS_SOCKETPAIR)`)
+# stay refused and `socketcall(SYS_CONNECT)` passes (#1015, #1147). Imported
+# under its own `linux/386` tag so `alpine` is never overwritten with a 386 manifest.
 if [ "$SYS" != mac ] && [ "$ARCH" = amd64 ]; then
   python3 -c '
 import io, struct, sys, tarfile
@@ -2991,11 +2992,18 @@ def probe(check_default):
     code.extend(b"\xc7\x06\x28\x00\x00\x00\xc7\x46\x04\x01\x00\x00\x00\xc7\x46\x08\x00\x00\x00\x00"
                 b"\xb8\x66\x00\x00\x00\xbb\x01\x00\x00\x00\x89\xf1\xcd\x80\x83\xf8\xda\x74\x0c")
     fail(4)
-    # direct socket(AF_INET=2, SOCK_STREAM=1, 0) >= 0, then close(fd)
+    # socketcall(SYS_SOCKETPAIR=8, &[AF_VSOCK=40, SOCK_STREAM=1, 0, sv]) -> -ENOSYS (-38)
+    code.extend(b"\x8d\x46\x20\x89\x46\x0c"
+                b"\xb8\x66\x00\x00\x00\xbb\x08\x00\x00\x00\x89\xf1\xcd\x80\x83\xf8\xda\x74\x0c")
+    fail(5)
+    # direct socket(AF_INET=2, SOCK_STREAM=1, 0) >= 0, socketcall(SYS_CONNECT=3, &[fd, 0, 0]) -> -EINVAL (-22), close(fd)
     code.extend(b"\xb8\x67\x01\x00\x00\xbb\x02\x00\x00\x00\xb9\x01\x00\x00\x00\x31\xd2\xcd\x80"
                 b"\x85\xc0\x7d\x0c")
-    fail(5)
-    code.extend(b"\x89\xc3\xb8\x06\x00\x00\x00\xcd\x80")
+    fail(6)
+    code.extend(b"\x89\xc7\x89\x7e\x10\xc7\x46\x14\x00\x00\x00\x00\xc7\x46\x18\x00\x00\x00\x00"
+                b"\xb8\x66\x00\x00\x00\xbb\x03\x00\x00\x00\x8d\x4e\x10\xcd\x80\x83\xf8\xea\x74\x0c")
+    fail(7)
+    code.extend(b"\x89\xfb\xb8\x06\x00\x00\x00\xcd\x80")
     if check_default:
         for i, (nr, a0) in enumerate([(21, 0), (22, 0), (52, 0), (88, 0), (310, 0x10000000), (288, 0), (357, 0)]):
             code.extend(b"\xb8" + struct.pack("<I", nr) + b"\xbb" + struct.pack("<I", a0)
