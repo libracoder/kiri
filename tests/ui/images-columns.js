@@ -10,7 +10,7 @@ const nowS = Date.now() / 1000;
 const LONG_REPO = "registry.internal.company.com/platform/backend/api-gateway";
 const MED_TAG = "1.0.5-php8.3-fpm";
 const LONG_TAG = "v2.14.0-ubuntu-jammy-amd64-extra-build-12345";
-const EVIL_REPO = 'evil.example.com/team/svc"<img>';
+const EVIL_REPO = 'untrusted-repo/team/svc"<img>';
 const EVIL_TAG = '1.0-tag"<b>';
 
 kiri.on({
@@ -75,7 +75,7 @@ t("full repository and tag appear in title tooltips and HTML characters stay esc
   eq(r1.querySelector(".tag").title, MED_TAG, "medium tag title");
   const r2 = document.querySelector(`#content tr[data-key="ghcr.io/org/service:${LONG_TAG}"]`);
   eq(r2.querySelector(".tag").title, LONG_TAG, "long tag title");
-  const evilRow = [...document.querySelectorAll("#content tbody tr")].find((r) => r.dataset.key.includes("evil.example.com"));
+  const evilRow = [...document.querySelectorAll("#content tbody tr")].find((r) => r.dataset.key === `${EVIL_REPO}:${EVIL_TAG}`);
   ok(evilRow, "evil row rendered");
   eq(evilRow.querySelector(".name").title, EVIL_REPO, "escaped repository title");
   eq(evilRow.querySelector(".tag").title, EVIL_TAG, "escaped tag title");
