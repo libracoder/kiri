@@ -899,8 +899,12 @@ fn remembered_scheme(key: &str) -> Option<&'static str> {
     SCHEMES.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied().filter(|(_, until)| Instant::now() < *until).map(|(s, _)| s)
 }
 
-fn remember_scheme(key: String, scheme: &'static str, ttl: Duration) {
-    let mut schemes = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
+fn remember_scheme_in(
+    schemes: &mut HashMap<String, (&'static str, Instant)>,
+    key: String,
+    scheme: &'static str,
+    ttl: Duration,
+) {
     if schemes.len() >= MAX_SCHEMES && !schemes.contains_key(&key) {
         let now = Instant::now();
         schemes.retain(|_, (_, until)| now < *until);
@@ -909,6 +913,11 @@ fn remember_scheme(key: String, scheme: &'static str, ttl: Duration) {
         }
     }
     schemes.insert(key, (scheme, Instant::now() + ttl));
+}
+
+fn remember_scheme(key: String, scheme: &'static str, ttl: Duration) {
+    let mut schemes = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
+    remember_scheme_in(&mut schemes, key, scheme, ttl);
 }
 
 /// The scheme an `insecure-registries` host answers on: `https` if it
@@ -4391,6 +4400,13 @@ mod tests {
                     if head.is_empty() {
                         return;
                     }
+                    if let Some(len) = head.lines().find_map(|l| {
+                        let (name, val) = l.split_once(':')?;
+                        name.trim().eq_ignore_ascii_case("content-length").then(|| val.trim().parse::<u64>().ok()).flatten()
+                    }) && len > 0
+                    {
+                        let _ = std::io::copy(&mut (&mut stream).take(len), &mut std::io::sink());
+                    }
                     log.lock().unwrap().push(head.clone());
                     let _ = stream.write_all(reply(&head).as_bytes());
                     let _ = stream.flush();
@@ -5165,10 +5181,11 @@ mod tests {
     /// bounded, and remembers a host that answered nothing for a while.
     #[test]
     fn the_scheme_cache_is_bounded_and_remembers_failures() {
+        let mut bounded = HashMap::new();
         for i in 0..(MAX_SCHEMES + 50) {
-            remember_scheme(format!("bound-{i}.test:5000"), "https", SCHEME_TTL);
+            remember_scheme_in(&mut bounded, format!("bound-{i}.test:5000"), "https", SCHEME_TTL);
         }
-        assert!(SCHEMES.lock().unwrap().len() <= MAX_SCHEMES);
+        assert!(bounded.len() <= MAX_SCHEMES);
         // A port nothing listens on: refused at once, both ways, and then
         // not asked again until the short wait is over.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -5178,6 +5195,7 @@ mod tests {
         let until = SCHEMES.lock().unwrap().get(&key).map(|(_, u)| *u);
         let until = until.expect("the failure is remembered, under the lowercase name");
         assert!(until <= Instant::now() + SCHEME_FAILED_TTL);
+        SCHEMES.lock().unwrap().remove(&key);
     }
 
     /// A registry that serves one image under any repository name: an index

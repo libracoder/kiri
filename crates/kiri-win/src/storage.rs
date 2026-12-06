@@ -1281,37 +1281,45 @@ mod imp {
             .is_ok()
     }
 
-    fn oem_encode(s: &str) -> Vec<u8> {
-        use windows_sys::Win32::Globalization::{GetOEMCP, WideCharToMultiByte};
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        if wide.is_empty() {
-            return Vec::new();
+    fn try_oem_encode_cp(cp: u32, s: &str) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Globalization::WideCharToMultiByte;
+        if s.is_empty() {
+            return Some(Vec::new());
         }
+        let wide: Vec<u16> = s.encode_utf16().collect();
         // SAFETY: `wide` is valid UTF-16; the first call queries the required byte length.
         unsafe {
-            let cp = GetOEMCP();
             let len = WideCharToMultiByte(cp, 0, wide.as_ptr(), wide.len() as i32, std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut());
             if len <= 0 {
-                return s.as_bytes().to_vec();
+                return None;
             }
             let mut out = vec![0u8; len as usize];
             let written = WideCharToMultiByte(cp, 0, wide.as_ptr(), wide.len() as i32, out.as_mut_ptr(), len, std::ptr::null(), std::ptr::null_mut());
             if written <= 0 {
-                return s.as_bytes().to_vec();
+                return None;
             }
             out.truncate(written as usize);
-            out
+            Some(out)
         }
     }
 
-    fn oem_decode(bytes: &[u8]) -> String {
-        use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
+    fn oem_encode_cp(cp: u32, s: &str) -> Vec<u8> {
+        try_oem_encode_cp(cp, s).unwrap_or_else(|| s.as_bytes().to_vec())
+    }
+
+    fn oem_encode(s: &str) -> Vec<u8> {
+        use windows_sys::Win32::Globalization::GetOEMCP;
+        // SAFETY: `GetOEMCP()` takes no pointers and returns the system OEM codepage.
+        oem_encode_cp(unsafe { GetOEMCP() }, s)
+    }
+
+    fn oem_decode_cp(cp: u32, bytes: &[u8]) -> String {
+        use windows_sys::Win32::Globalization::MultiByteToWideChar;
         if bytes.is_empty() {
             return String::new();
         }
         // SAFETY: `bytes` is a valid slice; the first call queries the UTF-16 code unit count.
         unsafe {
-            let cp = GetOEMCP();
             let len = MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0);
             if len <= 0 {
                 return String::from_utf8_lossy(bytes).into_owned();
@@ -1325,14 +1333,300 @@ mod imp {
         }
     }
 
+    fn oem_decode(bytes: &[u8]) -> String {
+        use windows_sys::Win32::Globalization::GetOEMCP;
+        // SAFETY: `GetOEMCP()` takes no pointers and returns the system OEM codepage.
+        oem_decode_cp(unsafe { GetOEMCP() }, bytes)
+    }
+
+    pub(super) fn can_oem_roundtrip_cp(cp: u32, s: &str) -> bool {
+        if s.is_ascii() {
+            return true;
+        }
+        try_oem_encode_cp(cp, s).is_some_and(|enc| oem_decode_cp(cp, &enc) == s)
+    }
+
+    fn strip_verbatim_prefix(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        let trimmed = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            s.into_owned()
+        };
+        if trimmed.len() > 3 && trimmed.ends_with(['\\', '/']) {
+            trimmed.trim_end_matches(['\\', '/']).to_owned()
+        } else {
+            trimmed
+        }
+    }
+
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let w = wide(path);
+        // SAFETY: `w` is NUL-terminated; first call queries the required UTF-16 buffer length.
+        let len = unsafe { GetShortPathNameW(w.as_ptr(), std::ptr::null_mut(), 0) };
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: `buf` has length `len` returned by `GetShortPathNameW`.
+        let written = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), len) };
+        if written == 0 || written >= len {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..written as usize])))
+    }
+
+    fn windows_temp_dir() -> Option<PathBuf> {
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0u16; 260];
+        // SAFETY: `buf` is stack-allocated with length 260.
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let sys_dir = if n > 0 && n <= buf.len() {
+            PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+        } else {
+            PathBuf::from(r"C:\Windows\System32")
+        };
+        Some(sys_dir.parent()?.join("Temp"))
+    }
+
+    pub(super) fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+        let clean = strip_verbatim_prefix(target);
+        let subst = if let Some(unc_rest) = clean.strip_prefix(r"\\") {
+            format!(r"\??\UNC\{unc_rest}")
+        } else {
+            format!(r"\??\{clean}")
+        };
+        let subst_u16: Vec<u16> = subst.encode_utf16().collect();
+        let print_u16: Vec<u16> = clean.encode_utf16().collect();
+        let subst_bytes = u16::try_from(subst_u16.len() * 2)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "junction target path too long"))?;
+        let print_bytes = u16::try_from(print_u16.len() * 2)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "junction target path too long"))?;
+        let path_bytes = usize::from(subst_bytes) + 2 + usize::from(print_bytes) + 2;
+        let data_len = u16::try_from(8 + path_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "junction reparse buffer too large"))?;
+        let print_off = u16::try_from(usize::from(subst_bytes) + 2)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "junction target path too long"))?;
+
+        let mut buf = Vec::with_capacity(8 + usize::from(data_len));
+        buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&subst_bytes.to_le_bytes());
+        buf.extend_from_slice(&print_off.to_le_bytes());
+        buf.extend_from_slice(&print_bytes.to_le_bytes());
+        for u in subst_u16 {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        for u in print_u16 {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let link_w = wide(link);
+        // SAFETY: `link_w` is NUL-terminated UTF-16; fails if `link` already exists.
+        if unsafe { CreateDirectoryW(link_w.as_ptr(), std::ptr::null()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        struct Cleanup<'a>(Option<&'a Path>);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                if let Some(p) = self.0 {
+                    let _ = fs::remove_dir(p);
+                }
+            }
+        }
+        let mut guard = Cleanup(Some(link));
+
+        // SAFETY: `link_w` is the empty directory just created by `CreateDirectoryW`.
+        let handle = unsafe {
+            CreateFileW(
+                link_w.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut returned = 0u32;
+        // SAFETY: `handle` is an open directory reparse handle and `buf` holds a valid `REPARSE_DATA_BUFFER`.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_SET_REPARSE_POINT,
+                buf.as_ptr().cast(),
+                buf.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let err = io::Error::last_os_error();
+        // SAFETY: `handle` is valid and owned by this function.
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            return Err(err);
+        }
+        guard.0 = None;
+        Ok(())
+    }
+
+    pub(super) struct DiskpartAlias {
+        pub(super) path: PathBuf,
+        temp_file: Option<PathBuf>,
+        temp_junction: Option<PathBuf>,
+    }
+
+    impl Drop for DiskpartAlias {
+        fn drop(&mut self) {
+            if let Some(file) = &self.temp_file {
+                let _ = fs::remove_file(file);
+            }
+            if let Some(junction) = &self.temp_junction {
+                let _ = fs::remove_dir(junction);
+            }
+        }
+    }
+
+    impl DiskpartAlias {
+        pub(super) fn prepare(vhdx: &Path) -> io::Result<Self> {
+            use windows_sys::Win32::Globalization::GetOEMCP;
+            // SAFETY: `GetOEMCP()` takes no pointers.
+            let cp = unsafe { GetOEMCP() };
+            let root = Self::pick_alias_root(cp).ok_or_else(|| {
+                io::Error::other(format!("diskpart cannot access non-OEM path: {}", vhdx.display()))
+            })?;
+            Self::prepare_in(vhdx, &root, cp)
+        }
+
+        fn pick_alias_root(cp: u32) -> Option<PathBuf> {
+            let candidates = [
+                windows_temp_dir(),
+                Some(crate::setup::dir()),
+                Some(std::env::temp_dir()),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                let _ = fs::create_dir_all(&cand);
+                if !cand.is_dir() {
+                    continue;
+                }
+                let usable = if can_oem_roundtrip_cp(cp, &cand.to_string_lossy()) {
+                    Some(cand)
+                } else {
+                    short_path(&cand).filter(|s| can_oem_roundtrip_cp(cp, &s.to_string_lossy()))
+                };
+                if let Some(dir) = usable
+                    && probe_writable_in(&dir, false).is_ok()
+                {
+                    return Some(dir);
+                }
+            }
+            None
+        }
+
+        pub(super) fn prepare_in(vhdx: &Path, alias_root: &Path, cp: u32) -> io::Result<Self> {
+            let abs = std::path::absolute(vhdx)?;
+            let clean = PathBuf::from(strip_verbatim_prefix(&abs));
+            let s = clean.to_string_lossy();
+            if can_oem_roundtrip_cp(cp, &s) {
+                return Ok(Self {
+                    path: clean,
+                    temp_file: None,
+                    temp_junction: None,
+                });
+            }
+            let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            // Prefer a same-volume NTFS hardlink first: it handles both non-OEM
+            // directories and filenames without creating a reparse mount point
+            // (immune to RedirectionGuard / ERROR_UNTRUSTED_MOUNT_POINT).
+            let direct_link = alias_root.join(format!("kiri-dp-{pid}-{seq}.vhdx"));
+            if can_oem_roundtrip_cp(cp, &direct_link.to_string_lossy())
+                && fs::hard_link(&clean, &direct_link).is_ok()
+            {
+                return Ok(Self {
+                    path: direct_link.clone(),
+                    temp_file: Some(direct_link),
+                    temp_junction: None,
+                });
+            }
+            // Cross-volume fallback: try an existing 8.3 short path before
+            // falling back to a temporary NTFS directory junction.
+            if let Some(short) = short_path(&clean)
+                && can_oem_roundtrip_cp(cp, &short.to_string_lossy())
+            {
+                return Ok(Self {
+                    path: short,
+                    temp_file: None,
+                    temp_junction: None,
+                });
+            }
+            let parent = clean.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VHDX path: {}", vhdx.display()))
+            })?;
+            let leaf = clean.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VHDX path: {}", vhdx.display()))
+            })?;
+            let junc = alias_root.join(format!("kiri-dp-dir-{pid}-{seq}"));
+            create_junction(&junc, parent)?;
+            let mut guard = Self {
+                path: PathBuf::new(),
+                temp_file: None,
+                temp_junction: Some(junc.clone()),
+            };
+            if can_oem_roundtrip_cp(cp, &leaf.to_string_lossy()) {
+                let target = junc.join(leaf);
+                if can_oem_roundtrip_cp(cp, &target.to_string_lossy()) {
+                    guard.path = target;
+                    return Ok(guard);
+                }
+            }
+            let junc_link = junc.join(format!("kiri-dp-{pid}-{seq}.vhdx"));
+            if !can_oem_roundtrip_cp(cp, &junc_link.to_string_lossy()) {
+                return Err(io::Error::other(format!("diskpart cannot access non-OEM path: {}", vhdx.display())));
+            }
+            fs::hard_link(&clean, &junc_link)?;
+            guard.path = junc_link.clone();
+            guard.temp_file = Some(junc_link);
+            Ok(guard)
+        }
+    }
+
+    fn write_new_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        io::Write::write_all(&mut f, bytes)
+    }
+
     fn compact_vhdx_diskpart_direct(vhdx: &Path, already_elevated: bool) -> io::Result<()> {
+        let target = DiskpartAlias::prepare(vhdx)?;
         let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = crate::setup::dir();
         let _ = fs::create_dir_all(&dir);
         let script = dir.join(format!("compact-dp-{}-{seq}.txt", std::process::id()));
-        let content = diskpart_compact_script(vhdx)?;
-        fs::write(&script, oem_encode(&content))?;
-        let res = if already_elevated {
+        let content = diskpart_compact_script(&target.path)?;
+        write_new_bytes(&script, &oem_encode(&content))?;
+        if already_elevated {
             let out = crate::win::tool("diskpart.exe")
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(std::process::Stdio::null())
@@ -1343,9 +1637,9 @@ mod imp {
             match out {
                 Ok(o) if o.status.success() => Ok(()),
                 Ok(o) => {
-                    if let Ok(detach_body) = diskpart_detach_script(vhdx) {
+                    if let Ok(detach_body) = diskpart_detach_script(&target.path) {
                         let detach_file = dir.join(format!("detach-dp-{}-{seq}.txt", std::process::id()));
-                        if fs::write(&detach_file, oem_encode(&detach_body)).is_ok() {
+                        if write_new_bytes(&detach_file, &oem_encode(&detach_body)).is_ok() {
                             let _ = crate::win::tool("diskpart.exe")
                                 .creation_flags(CREATE_NO_WINDOW)
                                 .stdin(std::process::Stdio::null())
@@ -1366,18 +1660,17 @@ mod imp {
             let code = crate::win::elevated(&crate::win::resolve("diskpart.exe"), &["/s", &script_str]);
             let _ = fs::remove_file(&script);
             if matches!(code, Ok(c) if c != 0 && c != 1223)
-                && let Ok(detach_body) = diskpart_detach_script(vhdx)
+                && let Ok(detach_body) = diskpart_detach_script(&target.path)
             {
                 let detach_file = dir.join(format!("detach-dp-{}-{seq}.txt", std::process::id()));
-                if fs::write(&detach_file, oem_encode(&detach_body)).is_ok() {
+                if write_new_bytes(&detach_file, &oem_encode(&detach_body)).is_ok() {
                     let detach_str = detach_file.to_string_lossy().into_owned();
                     let _ = crate::win::elevated(&crate::win::resolve("diskpart.exe"), &["/s", &detach_str]);
                     let _ = fs::remove_file(&detach_file);
                 }
             }
             classify_compact_result(code, "")
-        };
-        res
+        }
     }
 
     fn compact_vhdx(vhdx: &Path) -> io::Result<()> {
@@ -1773,6 +2066,76 @@ mod tests {
         assert!(opt_pos < dp_pos, "Optimize-VHD must be attempted before diskpart.exe fallback");
         assert!(admin_ps1.contains("ReparsePoint"), "kiri-admin.ps1 must guard against reparse points");
         assert!(admin_ps1.contains("UTF8Encoding $false"), "kiri-admin.ps1 must write UTF-8 without BOM to -ErrorFile");
+        assert!(admin_ps1.contains("New-Item -ItemType Junction"), "kiri-admin.ps1 must alias non-OEM Unicode parent dirs via NTFS junction");
+        assert!(admin_ps1.contains("[IO.Directory]::Delete"), "kiri-admin.ps1 must clean up temporary junctions safely");
+
+        let uni = Path::new(r"C:\Temp\日本語-café\test-dp.vhdx");
+        assert!(diskpart_compact_script(uni).unwrap().contains("日本語-café\\test-dp.vhdx"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diskpart_unicode_alias_handles_non_oem_paths_and_cleans_up() {
+        const CP850: u32 = 850;
+        assert!(imp::can_oem_roundtrip_cp(CP850, r"C:\Users\Alice\ext4.vhdx"));
+        assert!(imp::can_oem_roundtrip_cp(CP850, r"C:\Users\Müller\ext4.vhdx"));
+        assert!(!imp::can_oem_roundtrip_cp(CP850, r"C:\Temp\日本語-café\test-dp.vhdx"));
+
+        let root = scratch("dp-unicode");
+        let alias_root = root.join("ascii-root");
+        fs::create_dir_all(&alias_root).unwrap();
+
+        // 1. ASCII path keeps direct target with no temp files or junctions.
+        let ascii_vhdx = root.join("direct.vhdx");
+        fs::write(&ascii_vhdx, b"ascii").unwrap();
+        let direct = imp::DiskpartAlias::prepare_in(&ascii_vhdx, &alias_root, CP850).unwrap();
+        assert_eq!(fs::read(&direct.path).unwrap(), b"ascii");
+        drop(direct);
+        assert_eq!(fs::read_dir(&alias_root).unwrap().count(), 0);
+
+        // 2. Non-OEM parent directory (including spaces, brackets, and ampersand) uses hardlink/alias.
+        for dir_name in ["日本語-café", "日本語 [café] & (1)"] {
+            let uni_dir = root.join(dir_name);
+            fs::create_dir_all(&uni_dir).unwrap();
+            let uni_vhdx = uni_dir.join("test-dp.vhdx");
+            fs::write(&uni_vhdx, b"vhdx-payload").unwrap();
+
+            let alias = imp::DiskpartAlias::prepare_in(&uni_vhdx, &alias_root, CP850).unwrap();
+            let alias_str = alias.path.to_string_lossy().into_owned();
+            assert!(imp::can_oem_roundtrip_cp(CP850, &alias_str), "alias path must round-trip in CP850: {alias_str}");
+            assert_eq!(fs::read(&alias.path).unwrap(), b"vhdx-payload");
+            drop(alias);
+
+            assert!(uni_vhdx.is_file(), "dropping alias must preserve original VHDX");
+            assert_eq!(fs::read_dir(&alias_root).unwrap().count(), 0, "temporary alias must be cleaned up");
+        }
+
+        // 3. Non-OEM filename uses temporary hardlink and preserves original file on drop.
+        let non_oem_leaf = root.join("日本語-café").join("テスト.vhdx");
+        fs::write(&non_oem_leaf, b"leaf-payload").unwrap();
+        let leaf_alias = imp::DiskpartAlias::prepare_in(&non_oem_leaf, &alias_root, CP850).unwrap();
+        let leaf_str = leaf_alias.path.to_string_lossy().into_owned();
+        assert!(imp::can_oem_roundtrip_cp(CP850, &leaf_str), "hardlink alias must round-trip in CP850: {leaf_str}");
+        assert_eq!(fs::read(&leaf_alias.path).unwrap(), b"leaf-payload");
+        drop(leaf_alias);
+        assert!(non_oem_leaf.is_file(), "dropping hardlink alias must preserve original VHDX");
+        assert_eq!(fs::read_dir(&alias_root).unwrap().count(), 0, "temporary hardlink must be cleaned up");
+
+        // 4. Cross-volume fallback junction creation/removal also cleans up cleanly
+        //    (traversal is checked when not restricted by RedirectionTrust / runas 0x20000).
+        let junc = alias_root.join("dp-crossvol-junc");
+        let uni_dir = root.join("日本語-café");
+        imp::create_junction(&junc, &uni_dir).unwrap();
+        match fs::read(junc.join("test-dp.vhdx")) {
+            Ok(bytes) => assert_eq!(bytes, b"vhdx-payload"),
+            Err(e) if e.raw_os_error() == Some(448) => {}
+            Err(e) => panic!("unexpected junction read error: {e}"),
+        }
+        fs::remove_dir(&junc).unwrap();
+        assert!(uni_dir.join("test-dp.vhdx").is_file(), "removing junction must preserve target VHDX");
+        assert_eq!(fs::read_dir(&alias_root).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

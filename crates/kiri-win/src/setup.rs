@@ -138,7 +138,8 @@ fn saved_from(path: &Path) -> Saved {
     let Ok(bytes) = std::fs::read(path) else {
         return Saved::default();
     };
-    let Ok(mut s) = serde_json::from_slice::<Saved>(&bytes) else {
+    let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let Ok(mut s) = serde_json::from_slice::<Saved>(json) else {
         return Saved::default();
     };
     let raw_distro = s.distro.clone();
@@ -1679,6 +1680,42 @@ mod tests {
         perms.set_readonly(false);
         std::fs::set_permissions(&tmp, perms).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_from_accepts_leading_utf8_bom() {
+        let root = std::env::temp_dir().join(format!("kiri-setup-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("downloads");
+        std::fs::create_dir_all(&dl).unwrap();
+        let wsl_msi = dl.join("wsl.msi");
+        std::fs::write(&wsl_msi, b"installer").unwrap();
+
+        let setup_path = root.join("setup.json");
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(br#"{"done":true,"linux":"kiri","distro":"kiri"}"#);
+        std::fs::write(&setup_path, &with_bom).unwrap();
+
+        let loaded = super::saved_from(&setup_path);
+        assert!(loaded.done, "BOM-prefixed setup.json must still parse done=true");
+        assert_eq!(loaded.linux.as_deref(), Some("kiri"));
+        assert_eq!(loaded.distro.as_deref(), Some("kiri"));
+        assert_eq!(std::fs::read(&setup_path).unwrap(), with_bom, "clean BOM-prefixed file is not needlessly rewritten");
+
+        super::clean_stale_downloads_in(&root);
+        assert!(!dl.exists(), "BOM-prefixed setup.json with done=true must still clean downloads");
+
+        // BOM prefix combined with legacy NUL-contaminated distro still parses and self-heals.
+        let mut bom_and_nul = vec![0xEF, 0xBB, 0xBF];
+        bom_and_nul.extend_from_slice(br#"{"done":true,"distro":"k\u0000i\u0000r\u0000i\u0000"}"#);
+        std::fs::write(&setup_path, &bom_and_nul).unwrap();
+        let healed = super::saved_from(&setup_path);
+        assert!(healed.done);
+        assert_eq!(healed.distro.as_deref(), Some("kiri"));
+        let disk = std::fs::read(&setup_path).unwrap();
+        assert!(!disk.starts_with(&[0xEF, 0xBB, 0xBF]), "self-healed setup.json must be clean UTF-8");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

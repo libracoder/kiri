@@ -130,7 +130,16 @@ if ($CompactVhdx) {
   $dpScript = Join-Path $tempRoot ('kiri-compact-' + [guid]::NewGuid().ToString('N') + '.txt')
   $dpDetach = Join-Path $tempRoot ('kiri-detach-' + [guid]::NewGuid().ToString('N') + '.txt')
   $oemCp = [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -ErrorAction SilentlyContinue).OEMCP
-  $dpEnc = if ($oemCp -gt 0) { [Text.Encoding]::GetEncoding($oemCp) } else { [Text.Encoding]::UTF8 }
+  $dpEnc = if ($oemCp -gt 0) { [Text.Encoding]::GetEncoding($oemCp) } else { [Text.Encoding]::ASCII }
+  $canOem = {
+    param([string]$Text)
+    $dpEnc.GetString($dpEnc.GetBytes($Text)) -ceq $Text
+  }
+  $writeNewBytes = {
+    param([string]$File, [byte[]]$Bytes)
+    $fs = [IO.File]::Open($File, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
+  }
   $runDiskpart = {
     param([string]$ScriptFile)
     $psi = New-Object Diagnostics.ProcessStartInfo
@@ -150,24 +159,65 @@ if ($CompactVhdx) {
     $proc.WaitForExit()
     return @($proc.ExitCode, ($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()))
   }
+  $dpTarget = [IO.Path]::GetFullPath($Vhdx)
+  $dpJunc = $null
+  $dpLink = $null
+  $dpCode = 1
+  $dpOut = ""
   try {
-    $dpBody = "select vdisk file=`"$Vhdx`"`r`nattach vdisk readonly`r`ncompact vdisk`r`ndetach vdisk`r`n"
-    [IO.File]::WriteAllText($dpScript, $dpBody, $dpEnc)
+    # diskpart /s reads script contents in the system OEM codepage (never UTF-16
+    # or UTF-8), so paths with characters outside OEMCP need a temporary ASCII
+    # alias: prefer a same-volume NTFS hardlink (immune to RedirectionGuard /
+    # untrusted mount-point errors), falling back to a directory junction for
+    # cross-volume paths.
+    if (-not (& $canOem $dpTarget)) {
+      if (-not (& $canOem $tempRoot)) { throw "diskpart cannot access non-OEM path: $Vhdx" }
+      $parentDir = Split-Path -Parent $dpTarget
+      $leafName = Split-Path -Leaf $dpTarget
+      $linked = $false
+      $candLink = Join-Path $tempRoot ('kiri-dp-' + [guid]::NewGuid().ToString('N') + '.vhdx')
+      try {
+        New-Item -ItemType HardLink -Path $candLink -Target ([WildcardPattern]::Escape($dpTarget)) -ErrorAction Stop | Out-Null
+        $dpLink = $candLink
+        $dpTarget = $candLink
+        $linked = $true
+      } catch {}
+      if (-not $linked) {
+        $candJunc = Join-Path $tempRoot ('kiri-dp-dir-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Junction -Path $candJunc -Target ([WildcardPattern]::Escape($parentDir)) -ErrorAction Stop | Out-Null
+        $dpJunc = $candJunc
+        if (& $canOem $leafName) {
+          $dpTarget = Join-Path $dpJunc $leafName
+        } else {
+          $candLink = Join-Path $dpJunc ('kiri-dp-' + [guid]::NewGuid().ToString('N') + '.vhdx')
+          New-Item -ItemType HardLink -Path $candLink -Target ([WildcardPattern]::Escape($dpTarget)) -ErrorAction Stop | Out-Null
+          $dpLink = $candLink
+          $dpTarget = $candLink
+        }
+      }
+      if (-not (& $canOem $dpTarget)) { throw "diskpart cannot access non-OEM path: $Vhdx" }
+    }
+    $dpBody = "select vdisk file=`"$dpTarget`"`r`nattach vdisk readonly`r`ncompact vdisk`r`ndetach vdisk`r`n"
+    & $writeNewBytes $dpScript ($dpEnc.GetBytes($dpBody))
     $dpRes = & $runDiskpart $dpScript
     $dpCode = [int]$dpRes[0]
     $dpOut = [string]$dpRes[1]
+    if ($dpCode -ne 0) {
+      try {
+        & $writeNewBytes $dpDetach ($dpEnc.GetBytes("select vdisk file=`"$dpTarget`"`r`ndetach vdisk`r`n"))
+        & $runDiskpart $dpDetach | Out-Null
+      } catch {}
+    }
   } catch {
+    $dpCode = 1
+    if (-not $dpOut) { $dpOut = $_.Exception.Message }
+  } finally {
     Remove-Item -LiteralPath $dpScript -Force -ErrorAction SilentlyContinue
-    & $writeErr $_.Exception.Message
-    exit 1
-  }
-  Remove-Item -LiteralPath $dpScript -Force -ErrorAction SilentlyContinue
-  if ($dpCode -ne 0) {
-    try {
-      [IO.File]::WriteAllText($dpDetach, "select vdisk file=`"$Vhdx`"`r`ndetach vdisk`r`n", $dpEnc)
-      & $runDiskpart $dpDetach | Out-Null
-    } catch {}
     Remove-Item -LiteralPath $dpDetach -Force -ErrorAction SilentlyContinue
+    if ($dpLink) { try { [IO.File]::Delete($dpLink) } catch {} }
+    if ($dpJunc) { try { [IO.Directory]::Delete($dpJunc) } catch {} }
+  }
+  if ($dpCode -ne 0) {
     $raw = $dpOut.Trim()
     if (-not $raw -and $optErr) { $raw = $optErr }
     if (-not $raw) { $raw = "diskpart compact failed ($dpCode)" }

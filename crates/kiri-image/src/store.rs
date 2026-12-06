@@ -854,7 +854,16 @@ impl Store {
     /// Makes the renames of blobs written so far durable: one fsync of the
     /// blob folder, before a record names them.
     pub fn sync_blobs(&self) -> io::Result<()> {
-        File::open(self.root.join("blobs/sha256"))?.sync_all()
+        #[cfg(unix)]
+        {
+            File::open(self.root.join("blobs/sha256"))?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows rejects opening directories without `FILE_FLAG_BACKUP_SEMANTICS`
+            // and rejects `FlushFileBuffers` on directory handles with `ERROR_ACCESS_DENIED`.
+            Ok(())
+        }
     }
 
     /// The start-up check. It deletes a file in exactly three cases:
@@ -1070,24 +1079,30 @@ impl Store {
         trusted_hash: Option<(&str, u64)>,
         sync: bool,
     ) -> io::Result<(String, u64, Pin)> {
-        let file = File::open(temp_path)?;
+        let sync = sync || cfg!(feature = "fault-inject");
+        let file = if cfg!(windows) && sync {
+            File::options().read(true).write(true).open(temp_path)?
+        } else {
+            File::open(temp_path)?
+        };
         let (digest, size) = match trusted_hash {
             Some((d, sz)) if file.metadata()?.len() == sz && digest_hex(d).is_ok() => (d.to_owned(), sz),
             _ => hash_stream(io::BufReader::with_capacity(256 << 10, &file))?,
         };
         let hex = digest_hex(&digest)?.to_owned();
         let dest = self.root.join("blobs/sha256").join(&hex);
-        let sync = sync || cfg!(feature = "fault-inject");
         let pin = {
             let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let pin = Pin::take(dest.clone());
             if blob_ready(&dest, size) {
+                drop(file);
                 let _ = fs::remove_file(temp_path);
                 return Ok((digest, size, pin));
             }
             if sync {
                 file.sync_all()?;
             }
+            drop(file);
             crate::fault::point("blob-tmp");
             fs::rename(temp_path, &dest)?;
             pin
@@ -2986,6 +3001,7 @@ mod integ_tests {
     /// A blob whose stat fails for any reason but "not there" keeps its
     /// image and its unpacked tar: a link that loops is one such error
     /// that stops root too.
+    #[cfg(unix)]
     #[test]
     fn start_up_keeps_an_image_whose_blob_cannot_be_looked_at() {
         let (root, store) = fresh("statloop");
@@ -3006,6 +3022,7 @@ mod integ_tests {
 
     /// A blob folder the engine may not read (permissions) drops nothing.
     /// Root reads through any mode, so as root this cannot be shown.
+    #[cfg(unix)]
     #[test]
     fn start_up_keeps_images_when_the_blob_folder_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
@@ -3032,6 +3049,7 @@ mod integ_tests {
 
     /// A leftover of a process that is gone is found on every host, also
     /// where there is no /proc.
+    #[cfg(unix)]
     #[test]
     fn a_leftover_of_a_live_process_is_kept() {
         let (root, _store) = fresh("liveleft");
@@ -3476,7 +3494,7 @@ mod integ_tests {
 
     /// The kill tests run the write in a child process (this test binary
     /// again, one test selected) that dies at the kill point.
-    #[cfg(feature = "fault-inject")]
+    #[cfg(all(feature = "fault-inject", unix))]
     mod kill_points {
         use super::*;
         use std::process::Command;

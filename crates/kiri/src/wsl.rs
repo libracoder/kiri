@@ -1432,7 +1432,8 @@ pub(crate) fn clean_distro_name(raw: &str) -> Option<String> {
 
 pub(crate) fn distro_from_setup_json(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
     v["distro"].as_str().and_then(clean_distro_name)
 }
 
@@ -1962,6 +1963,11 @@ mod tests {
 
         std::fs::write(&path, "{\"done\":true,\"distro\":\"\u{feff}U\\u0000b\\u0000u\\u0000n\\u0000t\\u0000u\\u0000-24.04  \"}").unwrap();
         assert_eq!(super::distro_from_setup_json(&path).as_deref(), Some("Ubuntu-24.04"));
+
+        let mut bom_prefix = vec![0xEF, 0xBB, 0xBF];
+        bom_prefix.extend_from_slice(br#"{"done":true,"distro":"kiri"}"#);
+        std::fs::write(&path, &bom_prefix).unwrap();
+        assert_eq!(super::distro_from_setup_json(&path).as_deref(), Some("kiri"));
 
         std::fs::write(&path, br#"{"done":true,"distro":"\u0000 \u0000"}"#).unwrap();
         assert_eq!(super::distro_from_setup_json(&path), None);

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1194 & #1130 follow-up Windows: support non-OEM Unicode `diskpart` paths, UTF-8 BOM `setup.json`, and Windows `kiri-image` tests (unreleased)
+- Fixes: #1194 follow-up and #1130 follow-up (`contrib/windows/kiri-admin.ps1 -CompactVhdx -NoOptimizeVhd` and `crates/kiri-win/src/storage.rs::compact_vhdx_diskpart_direct` wrote `diskpart /s` scripts in `OEMCP`, turning non-OEM Unicode characters such as Japanese directory or file names into `?` and failing compaction on Windows 11 Home, because `diskpart /s` reads script contents in `OEMCP` and rejects UTF-16/UTF-8; aliases non-OEM paths through temporary ASCII NTFS directory junctions or hardlinks with `finally`/`Drop` cleanup; `crates/kiri-win/src/setup.rs::saved_from` and `crates/kiri/src/wsl.rs::distro_from_setup_json` now strip a leading UTF-8 BOM (`EF BB BF`) before `serde_json::from_slice`; gates Unix-only `kiri-image` `store.rs` tests with `#[cfg(unix)]`, implements Win32 `proc::alive` via `OpenProcess`, opens `finish_ingest_file_opts` writable before `sync_all()` and drops the handle before rename, skips unsupported directory `FlushFileBuffers` in `sync_blobs` on non-Unix, drains `Content-Length` in `serve_recording`, and isolates `the_scheme_cache_is_bounded_and_remembers_failures` from the shared global `SCHEMES` cache)
+- Caused: none known
+- Caused by: #1194
+- Check: `crates/kiri-win/src/storage.rs::diskpart_unicode_alias_handles_non_oem_paths_and_cleans_up`, `crates/kiri-win/src/setup.rs::saved_from_accepts_leading_utf8_bom`
+
 ### #1217 Storage (Phase 3B.1-B): host-side single-copy layer store, boot reconciliation, and on-demand `PackLayer` (unreleased)
 - Fixes: #1217 (partial; eliminates duplicate host compressed layer copies after durable guest unpack while keeping macOS sleeping pulls deferred and reconstructing blobs on demand via `PackLayer`: adds optional `diff_id` and `unpacked_bytes` to `Layer`, persists `<root>/guest-store-id`, updates `Store::check()` and `diffid.rs` to retain and verify unpacked images whose host layer blobs were evicted, adds `Store::mark_layers_unpacked`, `Store::evict_unpacked_blob` respecting `BLOB_LOCK` and `PINNED`, and `Store::reconcile_guest_layers_report`; wires boot `.store-id` + `LayerInventory` reconciliation before `retain_layers` in `Engine::vm_inner`, post-unpack eviction after `LayerPin` release and without waking a sleeping macOS VM on pull, shared evicted-layer pull deduplication in `LayerTee::has_unpacked`, asleep `unpacked_bytes` reporting in `system_df_with`, `404` vs `serve_tag` repacking in `mirror.rs`, and `PackLayer` + `goflate` + coherent `config.rootfs.diff_ids` handling across `archive::save`, `registry::push`, `buildports.rs`, `scan.rs`, `scan_cli.rs`, `ui`, and `run.rs`)
 - Caused: none known
@@ -123,7 +129,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1194 Windows: elevate offline `ext4.vhdx` compaction via UAC and wait for `vmwp.exe` lock release (unreleased)
 - Fixes: #1194 (`storage::compact_vhdx` ran `Optimize-VHD` and `diskpart.exe` via un-elevated `CreateProcessW`, failing with Win32 `ERROR_ELEVATION_REQUIRED` (`os error 740`) when `kiri-win.exe` ran under a standard desktop user token or when a second "Run as administrator" launch delegated via `WM_SHOW` to the non-elevated tray instance, ran compaction before `vmwp.exe` or sibling WSL 2 distros released `ext4.vhdx`, and decoded `diskpart.exe` OEM output as WSL UTF-16LE)
-- Caused: none known
+- Caused: non-OEM Unicode paths under `diskpart /s` (`kiri-admin.ps1 -CompactVhdx -NoOptimizeVhd` and `compact_vhdx_diskpart_direct`) lost non-OEM characters in `OEMCP`, resolved by temporary NTFS junction/hardlink aliasing
 - Caused by: -
 - Check: `crates/kiri-win/src/storage.rs::compact_script_and_admin_helper_validate_paths_and_fallback_order`, `crates/kiri-win/src/storage.rs::compact_uac_cancel_and_utf8_diskpart_errors_classify_cleanly`, `crates/kiri-win/src/storage.rs::vhdx_unlock_wait_retries_before_escalating_to_wsl_shutdown`
 
