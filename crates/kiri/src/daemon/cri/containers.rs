@@ -268,10 +268,14 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         apparmor(s.apparmor.as_ref(), &s.apparmor_profile)?;
     }
     let ns = sc.and_then(|s| s.namespace_options.clone()).unwrap_or_default();
-    if ns.pid == pb::NamespaceMode::Node as i32 || ns.ipc == pb::NamespaceMode::Node as i32 {
-        return Err(invalid("the host's PID and IPC namespaces are not supported by Kiri"));
+    if ns.pid == pb::NamespaceMode::Node as i32 && pod.ns[1] != pb::NamespaceMode::Node as i32 {
+        return Err(invalid("host PID namespace requires a hostPID pod sandbox"));
+    }
+    if ns.ipc == pb::NamespaceMode::Node as i32 && pod.ns[2] != pb::NamespaceMode::Node as i32 {
+        return Err(invalid("host IPC namespace requires a hostIPC pod sandbox"));
     }
     let pid_ns = match pb::NamespaceMode::try_from(ns.pid) {
+        Ok(pb::NamespaceMode::Node) => "node".to_owned(),
         Ok(pb::NamespaceMode::Pod) => "pod".to_owned(),
         Ok(pb::NamespaceMode::Target) => {
             if ns.target_id.is_empty() {
@@ -429,6 +433,7 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         args: Vec::new(),
         pid_ns,
         ipc_pod: ns.ipc == pb::NamespaceMode::Pod as i32,
+        ipc_host: ns.ipc == pb::NamespaceMode::Node as i32,
         ..Default::default()
     };
     Ok(Made { oci, rec })
@@ -712,11 +717,13 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     }
     let log = CriLog::open(&c.log_path, opener.clone(), c.tty)?;
     ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).insert(c.id.clone(), log.clone());
-    let pid_join = pid_target(ctx, c)?;
+    let pid_host = c.pid_ns == "node" || (c.pid_ns == "pod" && pod.ns[1] == pb::NamespaceMode::Node as i32);
+    let ipc_host = c.ipc_host || (c.ipc_pod && pod.ns[2] == pb::NamespaceMode::Node as i32);
+    let pid_join = if pid_host { None } else { pid_target(ctx, c)? };
     let (image_mounts, volume_layers) = image_volumes(ctx, &c.mounts)?;
     let config_volumes = config_volumes(ctx, c);
     let engine = ctx.engine.clone();
-    let ipc_join = c.ipc_pod;
+    let ipc_join = !ipc_host && c.ipc_pod;
     let pod_id = pod.id.clone();
     let user = c.user.clone();
     let stop_signal = signal_number(c.stop_signal).filter(|s| *s != 0);
@@ -736,6 +743,15 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
             }
             spec.network_mode = format!("container:{}", engine_key(&pod_id));
             spec.hostname = String::new();
+            if pid_host {
+                spec.pid_mode = "host".into();
+            }
+            if ipc_host {
+                if !spec.host_opts.is_object() {
+                    spec.host_opts = json!({});
+                }
+                spec.host_opts["IpcMode"] = json!("host");
+            }
             spec.pod = Some(PodJoin { ipc: ipc_join.then(|| pod_id.clone()), uts: Some(pod_id.clone()), pid: pid_join });
             if stop_signal.is_some() {
                 spec.stop_signal = stop_signal;
@@ -1301,5 +1317,46 @@ mod tests {
         assert_eq!(argv(&c, &img), ["/ep", "a"]);
         c.command = vec!["/x".into()];
         assert_eq!(argv(&c, &img), ["/x", "a"]);
+    }
+
+    #[test]
+    fn host_pid_and_host_ipc_require_matching_pod_namespace() {
+        let image = kiri_image::Image {
+            name: "x".into(),
+            digest: String::new(),
+            index_digest: None,
+            config_digest: String::new(),
+            layers: Vec::new(),
+            size: 0,
+            platform: String::new(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            mirror: None,
+        };
+        let node = pb::NamespaceMode::Node as i32;
+        let pod_mode = pb::NamespaceMode::Pod as i32;
+        let ctr_cfg = |pid: i32, ipc: i32| pb::ContainerConfig {
+            metadata: Some(pb::ContainerMetadata { name: "c".into(), attempt: 0 }),
+            command: vec!["/bin/true".into()],
+            linux: Some(pb::LinuxContainerConfig {
+                security_context: Some(pb::LinuxContainerSecurityContext {
+                    namespace_options: Some(pb::NamespaceOption { pid, ipc, ..Default::default() }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let host_pod = PodRec { id: "p".into(), ns: [pod_mode, node, node], ..Default::default() };
+        let made = make("c1", &host_pod, &ctr_cfg(node, node), &image).unwrap();
+        assert_eq!(made.rec.pid_ns, "node");
+        assert!(made.rec.ipc_host);
+        assert!(!made.rec.ipc_pod);
+
+        let isolated_pod = PodRec { id: "p".into(), ns: [pod_mode, pod_mode, pod_mode], ..Default::default() };
+        assert!(make("c2", &isolated_pod, &ctr_cfg(node, pod_mode), &image).is_err());
+        assert!(make("c3", &isolated_pod, &ctr_cfg(pod_mode, node), &image).is_err());
     }
 }

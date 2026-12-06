@@ -38,7 +38,7 @@ fn engine_err(e: engine::Error) -> Status {
 }
 
 /// The holder's engine spec for a pod config.
-fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool) -> Result<Spec, Status> {
+fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool, host_pid: bool, host_ipc: bool) -> Result<Spec, Status> {
     let mut ports = Vec::new();
     if !host_network {
         for p in &c.port_mappings {
@@ -67,11 +67,16 @@ fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool) -> Result
     if c.hostname.len() > 63 {
         return Err(invalid("hostname: at most 63 characters"));
     }
+    let mut host_cfg = json!({"Sysctls": sysctls});
+    if host_ipc {
+        host_cfg["IpcMode"] = json!("host");
+    }
     let spec = Spec {
         cmd: vec!["/pause".into()],
         user: "65535:65535".into(),
         cwd: "/".into(),
         network_mode: if host_network { "host" } else { "bridge" }.into(),
+        pid_mode: if host_pid { "host" } else { "" }.into(),
         labels: json!({}),
         caps: 1u64 << 63,
         security_opt: vec!["no-new-privileges".into()],
@@ -80,7 +85,7 @@ fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool) -> Result
         dns_search: dns.searches,
         dns_options: dns.options,
         ports,
-        host_opts: crate::daemon::hostopts::from_host(&json!({"Sysctls": sysctls})),
+        host_opts: crate::daemon::hostopts::from_host(&host_cfg),
         log_config: crate::daemon::logfile::LogConfig { kind: "none".into(), ..Default::default() },
         owner: Some(Owner { namespace: NS.into(), id: id.to_owned() }),
         pause: true,
@@ -131,9 +136,6 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     let linux = c.linux.clone().unwrap_or_default();
     let sc = linux.security_context.clone().unwrap_or_default();
     let nso = sc.namespace_options.clone().unwrap_or_default();
-    if nso.pid == pb::NamespaceMode::Node as i32 || nso.ipc == pb::NamespaceMode::Node as i32 {
-        return Err(invalid("the host's PID and IPC namespaces are not supported by Kiri"));
-    }
     if nso.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32) {
         return Err(invalid("user namespaces are not supported by Kiri"));
     }
@@ -143,8 +145,10 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
         return Err(invalid("selinux options: Kiri's kernel has no SELinux"));
     }
     let host_network = nso.network == pb::NamespaceMode::Node as i32;
+    let host_pid = nso.pid == pb::NamespaceMode::Node as i32;
+    let host_ipc = nso.ipc == pb::NamespaceMode::Node as i32;
     let id = engine::random_hex(32);
-    let spec = holder_spec(&id, &c, host_network)?;
+    let spec = holder_spec(&id, &c, host_network, host_pid, host_ipc)?;
     let rec = pod_rec(id.clone(), r.runtime_handler.clone(), &c, &md, &linux, &nso);
     // The name is reserved while the record lives (containerd's rule).
     ctx.cri.store.mutate(|recs| {
@@ -539,5 +543,26 @@ mod tests {
         assert_eq!(v["overhead"]["linux"]["cpu_shares"], 32);
         assert_eq!(v["resources"]["linux"]["cpuset_cpus"], "0");
         assert_eq!(v["resources"]["linux"]["hugepage_limits"], json!([{"page_size": "2MB", "limit": 2 << 20}]));
+    }
+
+    #[test]
+    fn holder_spec_sets_host_pid_and_host_ipc_and_blocks_ipc_sysctls() {
+        let cfg = pb::PodSandboxConfig::default();
+        let spec = holder_spec("pod1", &cfg, false, true, true).unwrap();
+        assert_eq!(spec.pid_mode, "host");
+        assert_eq!(spec.host_opts["IpcMode"], json!("host"));
+
+        let mut bad = pb::PodSandboxConfig {
+            linux: Some(pb::LinuxPodSandboxConfig {
+                sysctls: [("kernel.shmmax".into(), "65536".into())].into_iter().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(holder_spec("pod2", &bad, false, false, true).is_err());
+        bad.linux.as_mut().unwrap().sysctls.clear();
+        let plain = holder_spec("pod3", &bad, false, false, false).unwrap();
+        assert!(plain.pid_mode.is_empty());
+        assert!(plain.host_opts.get("IpcMode").is_none());
     }
 }

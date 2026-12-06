@@ -137,7 +137,7 @@ pub struct Process {
     pub devsync_loop: bool,
     /// A held container (`run_flags::HOLD`): one byte here lets it exec.
     pub hold: Option<OwnedFd>,
-    /// It joined another's PID namespace (a CRI pod's, `--pid container:`):
+    /// It shares a PID namespace (a CRI pod's, `--pid container:`, or `--pid host`):
     /// when its main process ends, nothing else of it is killed by the kernel.
     pub shared_pid: bool,
 }
@@ -1263,7 +1263,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         exec_go,
         devsync_loop: (spec.flags & run_flags::PRIVILEGED != 0) && host.devsync_loop,
         hold,
-        shared_pid,
+        shared_pid: shared_pid || (spec.flags & run_flags::PID_HOST != 0),
     })
 }
 

@@ -152,12 +152,14 @@ pub struct CtrRec {
     pub stop_signal: i32,
     pub resources: Resources,
     pub args: Vec<String>,
-    /// The PID namespace: `pod` (the holder's), `target:<id>`, or empty
-    /// (its own); and whether it shares the pod's IPC namespace.
+    /// The PID namespace: `node` (host), `pod` (the holder's), `target:<id>`,
+    /// or empty (its own); and whether it shares the pod's or host's IPC namespace.
     #[serde(default)]
     pub pid_ns: String,
     #[serde(default)]
     pub ipc_pod: bool,
+    #[serde(default)]
+    pub ipc_host: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

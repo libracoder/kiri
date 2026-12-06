@@ -372,7 +372,7 @@ pf=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do curl -s "http://127.0.0.1:$port/hostname" >/dev/null 2>&1 && break; sleep 0.5; done
 t "crictl port-forward (SPDY)" "smoke5" curl -s "http://127.0.0.1:$port/hostname"
 kill $pf 2>/dev/null; wait $pf 2>/dev/null
-f "host PID namespace refused" "not supported" sh -c "sed 's/\"linux\":{}/\"linux\":{\"security_context\":{\"namespace_options\":{\"pid\":2}}}/; s/kiri-smoke-/kiri-smoke-pid-/' '$tmp5/pod.json' > '$tmp5/pod2.json'; '$CRICTL' --runtime-endpoint '$CRI_ENDPOINT' runp '$tmp5/pod2.json'"
+t "host PID namespace pod starts and stops" "" sh -c "sed 's/\"linux\":{}/\"linux\":{\"security_context\":{\"namespace_options\":{\"pid\":2}}}/; s/kiri-smoke-/kiri-smoke-pid-/' '$tmp5/pod.json' > '$tmp5/pod2.json'; hp=\$('$CRICTL' --runtime-endpoint '$CRI_ENDPOINT' runp '$tmp5/pod2.json') && '$CRICTL' --runtime-endpoint '$CRI_ENDPOINT' stopp \"\$hp\" && '$CRICTL' --runtime-endpoint '$CRI_ENDPOINT' rmp \"\$hp\""
 t "crictl stop" "" crictl stop -t 2 "$cid"
 t "  exited" "CONTAINER_EXITED" crictl inspect "$cid"
 t "crictl rm" "" crictl rm "$cid"
