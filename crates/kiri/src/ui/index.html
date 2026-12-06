@@ -11,7 +11,7 @@
   --blue: #0D6EFD; --blue-hover: #0B5ED7; --blue-active: #0A58CA; --blue-light: #6EA8FE;
   --moss: #3FB68B; --sun: #FFC23D; --red: #DC3545;
   /* The same hues as small text, at 4.5:1 or better on the panels. */
-  --sun-text: #FFC23D; --red-text: #F87171;
+  --moss-text: #3FB68B; --sun-text: #FFC23D; --red-text: #F87171;
   /* External: a share another computer on the account runs. */
   --ext: #A78BFA; --ext-text: #C4B5FD;
   --bg: #0F1419; --side: #121920; --panel: #171D24; --raised: #1E252D; --line: #2A313A;
@@ -32,14 +32,14 @@
   :root:not([data-theme="dark"]) {
     --bg: #F5F7FA; --side: #EDF0F5; --panel: #FFFFFF; --raised: #F3F5F9; --line: #DDE3EB;
     --text: #0F1419; --muted: #5E6773; --faint: #8A929C; --row-hover: rgba(15, 20, 25, .035);
-    --sun-text: #8A6100; --red-text: #B42318; --ext-text: #6941C6;
+    --moss-text: #1E7A57; --sun-text: #8A6100; --red-text: #B42318; --ext-text: #6941C6;
     color-scheme: light;
   }
 }
 :root[data-theme="light"] {
   --bg: #F5F7FA; --side: #EDF0F5; --panel: #FFFFFF; --raised: #F3F5F9; --line: #DDE3EB;
   --text: #0F1419; --muted: #5E6773; --faint: #8A929C; --row-hover: rgba(15, 20, 25, .035);
-  --sun-text: #8A6100; --red-text: #B42318; --ext-text: #6941C6;
+  --moss-text: #1E7A57; --sun-text: #8A6100; --red-text: #B42318; --ext-text: #6941C6;
   color-scheme: light;
 }
 /* Type: four sizes, and nothing else (tests/ui/type.js checks). Small print,
@@ -2371,14 +2371,14 @@ main > .sh-pane { flex: 1; min-height: 0; display: flex; flex-direction: column;
 .sh-new { display: grid; gap: 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 12px 14px; }
 .sh-new-row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .sh-new-row .field { width: 100%; min-width: 0; }
-.sh-pw { --tone: var(--sun); --ink: var(--sun-text); --tick: #0F1419; --wash: 15%;
+.sh-pw { --tone: var(--moss); --ink: var(--moss-text); --tick: #0F1419; --wash: 15%;
          width: 100%; display: grid; gap: 8px; padding: 10px 12px;
          border: 1px solid color-mix(in srgb, var(--tone) 30%, var(--line)); border-radius: 10px;
-         background: color-mix(in srgb, var(--sun) 5%, var(--raised)); text-align: var(--start);
+         background: color-mix(in srgb, var(--moss) 5%, var(--raised)); text-align: var(--start);
          transition: background-color .18s, border-color .18s, box-shadow .18s; }
-@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .sh-pw { --tone: var(--sun-text); --tick: #fff; --wash: 14%; } }
-:root[data-theme="light"] .sh-pw { --tone: var(--sun-text); --tick: #fff; --wash: 14%; }
-.sh-pw.on { background: color-mix(in srgb, var(--sun) var(--wash), var(--panel));
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .sh-pw { --tone: var(--moss-text); --tick: #fff; --wash: 14%; } }
+:root[data-theme="light"] .sh-pw { --tone: var(--moss-text); --tick: #fff; --wash: 14%; }
+.sh-pw.on { background: color-mix(in srgb, var(--moss) var(--wash), var(--panel));
             border-color: color-mix(in srgb, var(--tone) 62%, var(--line));
             box-shadow: inset calc(3px * var(--dir)) 0 0 var(--tone); }
 .sh-pw.on .field { background: color-mix(in srgb, var(--bg) 70%, transparent); border-color: color-mix(in srgb, var(--tone) 26%, var(--line)); }

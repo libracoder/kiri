@@ -205,7 +205,7 @@ t("failed publish and ended errors clear pending/starting passcode state", () =>
   eq(sh.startingPass.has("temp-svc"), false, "ended event clears startingPass when connecting never arrived");
 });
 
-t("Share password panels use 18px checkbox, inline 14px lock icon, and amber tint across dark and light themes", () => {
+t("Share password panels use 18px checkbox, inline 14px lock icon, and green tint across dark and light themes", () => {
   const ok = (c, m) => { if (!c) throw new Error(m); };
   const finishTransitions = (root) => {
     void root.offsetHeight;
@@ -215,7 +215,7 @@ t("Share password panels use 18px checkbox, inline 14px lock icon, and amber tin
   };
   const checkPanel = (panel, chk, on, theme, label) => {
     finishTransitions(panel);
-    const wantTone = theme === "dark" ? "rgb(255, 194, 61)" : "rgb(138, 97, 0)";
+    const wantTone = theme === "dark" ? "rgb(63, 182, 139)" : "rgb(30, 122, 87)";
     const cs = getComputedStyle(panel);
     const ccs = getComputedStyle(chk);
     const r = chk.getBoundingClientRect();
@@ -226,12 +226,12 @@ t("Share password panels use 18px checkbox, inline 14px lock icon, and amber tin
     const after = getComputedStyle(chk, "::after");
     if (on) {
       const wantTick = theme === "dark" ? "rgb(15, 20, 25)" : "rgb(255, 255, 255)";
-      eq(ccs.backgroundColor, wantTone, `${label}: checked box uses amber tone`);
+      eq(ccs.backgroundColor, wantTone, `${label}: checked box uses green tone`);
       ok(after.content !== "none", `${label}: checkmark ::after rendered when checked`);
       eq([after.borderLeftWidth, after.borderBottomWidth, after.borderBottomColor], ["2px", "2px", wantTick], `${label}: checkmark stroke and contrast`);
-      ok(cs.boxShadow.includes(wantTone) && cs.boxShadow.includes("3px") && cs.boxShadow.includes("inset"), `${label}: inset 3px amber bar (${cs.boxShadow})`);
+      ok(cs.boxShadow.includes(wantTone) && cs.boxShadow.includes("3px") && cs.boxShadow.includes("inset"), `${label}: inset 3px green bar (${cs.boxShadow})`);
     } else {
-      ok(ccs.backgroundColor !== wantTone, `${label}: unchecked box is not filled amber`);
+      ok(ccs.backgroundColor !== wantTone, `${label}: unchecked box is not filled green`);
       eq(after.content, "none", `${label}: checkmark ::after hidden when unchecked`);
       eq(cs.boxShadow, "none", `${label}: no inset bar when off`);
     }
@@ -244,7 +244,7 @@ t("Share password panels use 18px checkbox, inline 14px lock icon, and amber tin
     eq([Math.round(svgRect.width), Math.round(svgRect.height)], [14, 14], `${label}: 14px lock icon`);
     const midDelta = Math.abs((svgRect.top + svgRect.height / 2) - (spanRect.top + spanRect.height / 2));
     ok(midDelta <= 1.5, `${label}: lock icon aligned on text line (delta=${midDelta.toFixed(2)})`);
-    eq(getComputedStyle(svg).color, wantTone, `${label}: lock icon uses ${theme} amber ink`);
+    eq(getComputedStyle(svg).color, wantTone, `${label}: lock icon uses ${theme} green ink`);
     return { bg: cs.backgroundColor, border: cs.borderTopColor };
   };
 
