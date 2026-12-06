@@ -20,8 +20,10 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kiri_proto::{KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, is_valid_pod_id};
+use kiri_proto::{DAEMON_LOCK_FILE, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, Msg, is_valid_pod_id};
 
+use super::outbox::{CONTROLLER_BUDGET, Outbox, READER_BUDGET};
+use super::peer::{self, VerifiedPeer};
 use super::{hostopts, sys};
 
 /// How long liveness waits when `lock` is held but `keeper` is missing or empty
@@ -297,7 +299,7 @@ pub fn write_record_atomic(dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
 /// unparsable.
 pub fn read_record(dir: &Path) -> io::Result<Option<KeeperRecord>> {
     let path = dir.join(RECORD_FILE);
-    let mut f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
+    let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -851,64 +853,479 @@ fn run_keeper_inner(pod_id: &str, mut status_fd: Option<OwnedFd>) -> io::Result<
     serve_res
 }
 
-/// Basic `ctl.sock` loop with peer verification (Piece 3k-3a; replaced by the
-/// full multi-client poll loop in 3k-3b): refuses unauthenticated peers and exits
-/// cleanly on SIGTERM/SIGINT or when the controlling client disconnects (p12).
-fn serve_ctl_loop(listener: &UnixListener, _dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
+/// Maximum concurrent read-only clients on `ctl.sock` (design.md K3, R4).
+pub const MAX_READERS: usize = 8;
+
+/// Maximum time a newly accepted `ctl.sock` peer has to send `Attach` or
+/// `Hello` before being closed (design.md K3, R4).
+pub const UNCLASSIFIED_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Maximum time a reader's outbox may remain full before the keeper closes it
+/// (design.md K3, P2).
+pub const READER_FULL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configuration for [`serve_ctl_loop_with`].
+pub struct CtlConfig {
+    pub daemon_lock_path: PathBuf,
+    pub own_cg: String,
+    pub installed_bins: Vec<PathBuf>,
+    /// Until piece 3c-1, exit cleanly when the controlling link closes (p12).
+    pub exit_on_controller_eof: bool,
+    pub unclassified_timeout: Duration,
+    pub reader_full_timeout: Duration,
+}
+
+struct CtlClient {
+    stream: std::os::unix::net::UnixStream,
+    peer: VerifiedPeer,
+    read_buf: Vec<u8>,
+    outbox: Outbox,
+    accepted_at: Instant,
+}
+
+impl CtlClient {
+    fn new(stream: std::os::unix::net::UnixStream, peer: VerifiedPeer, budget: usize) -> Self {
+        Self {
+            stream,
+            peer,
+            read_buf: Vec::with_capacity(256),
+            outbox: Outbox::new(budget),
+            accepted_at: Instant::now(),
+        }
+    }
+
+    fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    fn send_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.outbox.send_urgent(self.fd(), frame)
+    }
+
+    /// Reads available bytes non-blockingly into `read_buf`. Returns `Ok(true)`
+    /// while the peer is still open, `Ok(false)` on EOF or fatal error.
+    fn read_nonblocking(&mut self) -> bool {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    if self.read_buf.len() + n > kiri_proto::MAX_FRAME * 2 {
+                        return false;
+                    }
+                    self.read_buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Pops the next complete protocol frame from `read_buf`, returning
+    /// `Ok(None)` if incomplete, or `Err(())` on an invalid/oversized length.
+    fn pop_frame(&mut self) -> Result<Option<Vec<u8>>, ()> {
+        if self.read_buf.len() < 4 {
+            return Ok(None);
+        }
+        let hdr: [u8; 4] = self.read_buf[..4].try_into().unwrap();
+        let len = kiri_proto::frame_len(&hdr).map_err(|_| ())?;
+        if self.read_buf.len() < len {
+            return Ok(None);
+        }
+        let frame: Vec<u8> = self.read_buf.drain(..len).collect();
+        Ok(Some(frame))
+    }
+}
+
+fn encode_keeper_hello(rec: &KeeperRecord, out: &mut Vec<u8>) {
+    out.clear();
+    Msg::KeeperHello {
+        protocol: rec.protocol,
+        pod_id: &rec.pod_id,
+        pid: rec.pid,
+        starttime: rec.starttime,
+    }
+    .encode(out);
+}
+
+fn encode_error(msg: &str, out: &mut Vec<u8>) {
+    out.clear();
+    Msg::Error(msg).encode(out);
+}
+
+fn encode_empty_inventory(out: &mut Vec<u8>) {
+    out.clear();
+    kiri_proto::encode_inventory::<&str>(out, &[]);
+}
+
+fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
+    let root = dir.parent().unwrap_or_else(|| Path::new(KEEPER_ROOT));
+    let cfg = CtlConfig {
+        daemon_lock_path: root.join(DAEMON_LOCK_FILE),
+        own_cg: peer::own_cgroup_path(),
+        installed_bins: peer::installed_kiri_paths(),
+        exit_on_controller_eof: true,
+        unclassified_timeout: UNCLASSIFIED_TIMEOUT,
+        reader_full_timeout: READER_FULL_TIMEOUT,
+    };
     let term = term_signals_fd()?;
-    let own_cg = super::peer::own_cgroup_path();
-    let installed_bins = super::peer::installed_kiri_paths();
+    serve_ctl_loop_with(listener, rec, &cfg, Some(term.as_raw_fd()))
+}
+
+/// Non-blocking multi-client `poll()` loop for `ctl.sock` (design.md K3,
+/// Piece 3k-3b): 1 controller slot (256 KiB outbox, claimed only via `Attach`
+/// from the `daemon.lock` holder), up to 8 reader slots (64 KiB outbox each,
+/// cut after 5 s full), and 1 unclassified slot (closed after 1 s without
+/// `Attach` or `Hello`).
+pub fn serve_ctl_loop_with(
+    listener: &UnixListener,
+    rec: &KeeperRecord,
+    cfg: &CtlConfig,
+    stop_fd: Option<RawFd>,
+) -> io::Result<()> {
     let lfd = listener.as_raw_fd();
-    let tfd = term.as_raw_fd();
-    let mut client: Option<std::os::unix::net::UnixStream> = None;
+    let mut controller: Option<CtlClient> = None;
+    let mut readers: Vec<CtlClient> = Vec::with_capacity(MAX_READERS);
+    let mut unclassified: Option<CtlClient> = None;
+    let mut reply_buf = Vec::with_capacity(256);
 
     loop {
-        let mut pfds = Vec::with_capacity(3);
-        pfds.push(libc::pollfd { fd: tfd, events: libc::POLLIN, revents: 0 });
-        if client.is_none() {
+        // 1. Enforce deadlines before polling.
+        if let Some(ref u) = unclassified
+            && u.accepted_at.elapsed() >= cfg.unclassified_timeout
+        {
+            unclassified = None;
+        }
+        readers.retain(|r| !r.outbox.full_for().is_some_and(|d| d >= cfg.reader_full_timeout));
+
+        // 2. Compute poll timeout from earliest active deadline.
+        let mut next_timeout: Option<Duration> = None;
+        let mut consider = |rem: Duration| {
+            next_timeout = Some(match next_timeout {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        };
+        if let Some(ref u) = unclassified {
+            consider(cfg.unclassified_timeout.saturating_sub(u.accepted_at.elapsed()));
+        }
+        for r in &readers {
+            if let Some(full_d) = r.outbox.full_for() {
+                consider(cfg.reader_full_timeout.saturating_sub(full_d));
+            }
+        }
+        let has_buffered_in = controller.as_ref().is_some_and(|c| !c.read_buf.is_empty())
+            || readers.iter().any(|r| !r.read_buf.is_empty());
+        let timeout_ms: libc::c_int = if has_buffered_in {
+            0
+        } else {
+            match next_timeout {
+                None => -1,
+                Some(d) => d.as_millis().clamp(1, i32::MAX as u128) as libc::c_int,
+            }
+        };
+
+        // 3. Build pollfd table: [stop_fd?], [listener?], [unclassified?], [controller?], [readers...].
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + MAX_READERS);
+        let stop_idx = stop_fd.map(|fd| {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            idx
+        });
+        let listen_idx = if unclassified.is_none() {
+            let idx = pfds.len();
             pfds.push(libc::pollfd { fd: lfd, events: libc::POLLIN, revents: 0 });
-        } else if let Some(ref c) = client {
-            pfds.push(libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            Some(idx)
+        } else {
+            None
+        };
+        let uncl_idx = unclassified.as_ref().map(|u| {
+            let idx = pfds.len();
+            let mut ev = libc::POLLIN;
+            if !u.outbox.is_empty() {
+                ev |= libc::POLLOUT;
+            }
+            pfds.push(libc::pollfd { fd: u.fd(), events: ev, revents: 0 });
+            idx
+        });
+        let ctrl_idx = controller.as_ref().map(|c| {
+            let idx = pfds.len();
+            let mut ev = libc::POLLIN;
+            if !c.outbox.is_empty() {
+                ev |= libc::POLLOUT;
+            }
+            pfds.push(libc::pollfd { fd: c.fd(), events: ev, revents: 0 });
+            idx
+        });
+        let reader_base = pfds.len();
+        for r in &readers {
+            let mut ev: libc::c_short = 0;
+            // Apply back-pressure to a reader whose outbox is already at budget.
+            if r.outbox.full_for().is_none() {
+                ev |= libc::POLLIN;
+            }
+            if !r.outbox.is_empty() {
+                ev |= libc::POLLOUT;
+            }
+            pfds.push(libc::pollfd { fd: r.fd(), events: ev, revents: 0 });
         }
 
         // SAFETY: `pfds` is a valid mutable slice of `pollfd`.
-        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-        if r < 0 {
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
             let e = io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             return Err(e);
         }
-        if pfds[0].revents & libc::POLLIN != 0 {
+
+        // 4. Stop signal (SIGTERM/SIGINT or test stop pipe).
+        if let Some(idx) = stop_idx
+            && pfds[idx].revents & (libc::POLLIN | libc::POLLHUP) != 0
+        {
             return Ok(());
         }
-        if client.is_none() {
-            if pfds[1].revents & libc::POLLIN != 0 {
-                match listener.accept() {
-                    Ok((stream, _)) => match super::peer::verify_peer(&stream, rec, &own_cg, &installed_bins) {
-                        Ok(_verified) => {
-                            let _ = stream.set_nonblocking(true);
-                            client = Some(stream);
+
+        // 5. Flush and process readers (collect indices to drop in reverse).
+        let mut drop_readers: Vec<usize> = Vec::new();
+        let mut shutdown_requested = false;
+        for (i, r) in readers.iter_mut().enumerate() {
+            let rev = pfds[reader_base + i].revents;
+            if rev == 0 && r.read_buf.is_empty() {
+                continue;
+            }
+            if rev & libc::POLLOUT != 0 && r.outbox.flush(r.fd()).is_err() {
+                drop_readers.push(i);
+                continue;
+            }
+            if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 || !r.read_buf.is_empty() {
+                let alive = if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    r.read_nonblocking()
+                } else {
+                    true
+                };
+                let mut fatal = false;
+                loop {
+                    match r.pop_frame() {
+                        Ok(Some(frame)) => match kiri_proto::decode(&frame) {
+                            Ok(Msg::Hello(_) | Msg::KeeperHello { .. }) => {
+                                encode_keeper_hello(rec, &mut reply_buf);
+                                if r.send_frame(&reply_buf).is_err() {
+                                    fatal = true;
+                                    break;
+                                }
+                            }
+                            Ok(Msg::InventoryQuery) => {
+                                encode_empty_inventory(&mut reply_buf);
+                                if r.send_frame(&reply_buf).is_err() {
+                                    fatal = true;
+                                    break;
+                                }
+                            }
+                            Ok(Msg::StatsQuery { .. }) => {
+                                encode_error("no such container", &mut reply_buf);
+                                if r.send_frame(&reply_buf).is_err() {
+                                    fatal = true;
+                                    break;
+                                }
+                            }
+                            Ok(Msg::Shutdown) => {
+                                if controller.is_some() {
+                                    encode_error("shutdown refused while controller is attached", &mut reply_buf);
+                                    if r.send_frame(&reply_buf).is_err() {
+                                        fatal = true;
+                                        break;
+                                    }
+                                } else {
+                                    reply_buf.clear();
+                                    Msg::Ack.encode(&mut reply_buf);
+                                    let _ = r.send_frame(&reply_buf);
+                                    shutdown_requested = true;
+                                    break;
+                                }
+                            }
+                            Ok(_) => {
+                                encode_error("operation refused for read-only keeper client", &mut reply_buf);
+                                if r.send_frame(&reply_buf).is_err() {
+                                    fatal = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                fatal = true;
+                                break;
+                            }
+                        },
+                        Ok(None) => break,
+                        Err(()) => {
+                            fatal = true;
+                            break;
                         }
-                        Err(reason) => {
-                            eprintln!("kiri-keeper: refused ctl.sock peer for pod {}: {reason}", rec.pod_id);
-                            drop(stream);
-                        }
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
+                    }
+                }
+                if shutdown_requested {
+                    return Ok(());
+                }
+                if fatal || !alive {
+                    drop_readers.push(i);
                 }
             }
-        } else if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            let mut buf = [0u8; 512];
-            if let Some(ref mut c) = client {
-                match c.read(&mut buf) {
-                    Ok(0) => return Ok(()), // p12: exit when controlling link closes
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => return Ok(()),
+        }
+        for i in drop_readers.into_iter().rev() {
+            readers.swap_remove(i);
+        }
+
+        // 6. Flush and process controller.
+        if let Some(idx) = ctrl_idx {
+            let rev = pfds[idx].revents;
+            let has_buf = controller.as_ref().is_some_and(|c| !c.read_buf.is_empty());
+            if rev != 0 || has_buf {
+                let mut drop_ctrl = false;
+                if let Some(ref mut c) = controller {
+                    if rev & libc::POLLOUT != 0 && c.outbox.flush(c.fd()).is_err() {
+                        drop_ctrl = true;
+                    }
+                    if !drop_ctrl && (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 || !c.read_buf.is_empty()) {
+                        let alive = if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                            c.read_nonblocking()
+                        } else {
+                            true
+                        };
+                        loop {
+                            match c.pop_frame() {
+                                Ok(Some(frame)) => match kiri_proto::decode(&frame) {
+                                    Ok(Msg::Attach | Msg::Hello(_) | Msg::KeeperHello { .. }) => {
+                                        encode_keeper_hello(rec, &mut reply_buf);
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::InventoryQuery) => {
+                                        encode_empty_inventory(&mut reply_buf);
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::StatsQuery { .. }) => {
+                                        encode_error("no such container", &mut reply_buf);
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::Shutdown) => {
+                                        reply_buf.clear();
+                                        Msg::Ack.encode(&mut reply_buf);
+                                        let _ = c.send_frame(&reply_buf);
+                                        return Ok(());
+                                    }
+                                    Ok(_) => {
+                                        encode_error("keeper command not yet implemented", &mut reply_buf);
+                                        if c.send_frame(&reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        drop_ctrl = true;
+                                        break;
+                                    }
+                                },
+                                Ok(None) => break,
+                                Err(()) => {
+                                    drop_ctrl = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !alive {
+                            drop_ctrl = true;
+                        }
+                    }
                 }
+                if drop_ctrl {
+                    controller = None;
+                    if cfg.exit_on_controller_eof {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // 7. Process unclassified slot (classify on first frame: Attach or Hello).
+        if let Some(idx) = uncl_idx {
+            let rev = pfds[idx].revents;
+            if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let mut u = unclassified.take().unwrap();
+                let alive = u.read_nonblocking();
+                match u.pop_frame() {
+                    Ok(Some(frame)) => match kiri_proto::decode(&frame) {
+                        Ok(Msg::Attach) => {
+                            if peer::peer_holds_daemon_lock(&u.peer, &cfg.daemon_lock_path) {
+                                u.outbox = Outbox::new(CONTROLLER_BUDGET);
+                                encode_keeper_hello(rec, &mut reply_buf);
+                                if u.send_frame(&reply_buf).is_ok() {
+                                    controller = Some(u);
+                                }
+                            } else if readers.len() >= MAX_READERS {
+                                encode_error("keeper busy", &mut reply_buf);
+                                let _ = u.send_frame(&reply_buf);
+                            } else {
+                                encode_error("attach refused: caller does not hold daemon.lock", &mut reply_buf);
+                                if u.send_frame(&reply_buf).is_ok() {
+                                    readers.push(u);
+                                }
+                            }
+                        }
+                        Ok(Msg::Hello(_) | Msg::KeeperHello { .. }) => {
+                            if readers.len() >= MAX_READERS {
+                                encode_error("keeper busy", &mut reply_buf);
+                                let _ = u.send_frame(&reply_buf);
+                            } else {
+                                encode_keeper_hello(rec, &mut reply_buf);
+                                if u.send_frame(&reply_buf).is_ok() {
+                                    readers.push(u);
+                                }
+                            }
+                        }
+                        _ => {
+                            encode_error("expected Attach or Hello", &mut reply_buf);
+                            let _ = u.send_frame(&reply_buf);
+                        }
+                    },
+                    Ok(None) => {
+                        if alive {
+                            unclassified = Some(u);
+                        }
+                    }
+                    Err(()) => {}
+                }
+            }
+        }
+
+        // 8. Accept a new peer if the unclassified slot is free.
+        if let Some(idx) = listen_idx
+            && pfds[idx].revents & libc::POLLIN != 0
+            && unclassified.is_none()
+        {
+            match listener.accept() {
+                Ok((stream, _)) => match peer::verify_peer(&stream, rec, &cfg.own_cg, &cfg.installed_bins) {
+                    Ok(verified) => {
+                        if stream.set_nonblocking(true).is_ok() {
+                            unclassified = Some(CtlClient::new(stream, verified, READER_BUDGET));
+                        }
+                    }
+                    Err(reason) => {
+                        eprintln!("kiri-keeper: refused ctl.sock peer for pod {}: {reason}", rec.pod_id);
+                        drop(stream);
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1334,6 +1751,146 @@ mod tests {
             wait_pidfd_exit(pfd.as_raw_fd(), Duration::from_secs(2));
         }
         drop(lock_file);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn send_msg(stream: &mut std::os::unix::net::UnixStream, msg: Msg<'_>) {
+        let mut buf = Vec::new();
+        msg.encode(&mut buf);
+        stream.write_all(&buf).unwrap();
+    }
+
+    fn recv_frame(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).unwrap();
+        let len = kiri_proto::frame_len(&hdr).unwrap();
+        let mut buf = vec![0u8; len];
+        buf[..4].copy_from_slice(&hdr);
+        stream.read_exact(&mut buf[4..]).unwrap();
+        buf
+    }
+
+    #[test]
+    fn ctl_loop_slots_readers_attach_refusals_and_nonblocking_controller() {
+        // Keep root short so `<root>/<64-hex>/ctl.sock` stays under Linux SUN_LEN (108 bytes).
+        let root = PathBuf::from(format!("/tmp/kk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_root(&root).unwrap();
+        let pod = "7".repeat(64);
+        let dir = create_pod_dir(&root, &pod).unwrap();
+        let sock_path = dir.join(CTL_SOCK_FILE);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (pid, starttime, dev, ino) = self_identity().unwrap();
+        let rec = make_record(&pod, pid, starttime, dev, ino);
+        let daemon_lock_path = root.join(DAEMON_LOCK_FILE);
+        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+
+        let cfg = CtlConfig {
+            daemon_lock_path: daemon_lock_path.clone(),
+            own_cg: peer::own_cgroup_path(),
+            installed_bins: Vec::new(),
+            exit_on_controller_eof: false,
+            unclassified_timeout: Duration::from_millis(250),
+            reader_full_timeout: Duration::from_secs(5),
+        };
+        let rec_bg = rec.clone();
+        let server = std::thread::spawn(move || {
+            serve_ctl_loop_with(&listener, &rec_bg, &cfg, Some(stop_r.as_raw_fd())).unwrap();
+            drop(stop_r);
+        });
+
+        // 1. An unclassified connection that sends nothing is closed after timeout.
+        let mut idle_uncl = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        idle_uncl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut one = [0u8; 1];
+        let t_uncl = Instant::now();
+        assert_eq!(idle_uncl.read(&mut one).unwrap(), 0, "idle unclassified peer must be closed");
+        assert!(t_uncl.elapsed() >= Duration::from_millis(200));
+
+        // 2. Peer NOT holding daemon.lock sends Attach -> refused, stays a reader!
+        let mut non_holder = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        non_holder.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_msg(&mut non_holder, Msg::Attach);
+        let f = recv_frame(&mut non_holder);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert!(e.contains("daemon.lock"), "unexpected error: {e}"),
+            other => panic!("expected Error for unauthorized Attach, got {other:?}"),
+        }
+        // Still a reader: InventoryQuery succeeds, Kill/Run refused!
+        send_msg(&mut non_holder, Msg::InventoryQuery);
+        let f = recv_frame(&mut non_holder);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Inventory(_)));
+        send_msg(&mut non_holder, Msg::Kill { id: "c1", signal: 9 });
+        let f = recv_frame(&mut non_holder);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert!(e.contains("read-only"), "unexpected error: {e}"),
+            other => panic!("expected read-only Error, got {other:?}"),
+        }
+
+        // 3. Fill all 8 reader slots (non_holder is #1; add 7 more that send Hello and NEVER read).
+        let mut stalled_readers = Vec::new();
+        for _ in 0..7 {
+            let mut s = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+            send_msg(&mut s, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid, starttime });
+            // Wait briefly so it clears the unclassified slot, WITHOUT reading the reply!
+            std::thread::sleep(Duration::from_millis(15));
+            stalled_readers.push(s);
+        }
+
+        // 4. Ninth reader gets "keeper busy" and is closed.
+        let mut ninth = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        ninth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_msg(&mut ninth, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid, starttime });
+        let f = recv_frame(&mut ninth);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert_eq!(e, "keeper busy"),
+            other => panic!("expected 'keeper busy', got {other:?}"),
+        }
+        assert_eq!(ninth.read(&mut one).unwrap(), 0, "9th reader must be closed after keeper busy");
+
+        // 5. Controller holds daemon.lock, connects while 8 readers sit idle/unread,
+        //    and gets KeeperHello well within 100 ms!
+        let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&daemon_lock_path).unwrap();
+        assert!(try_lock_ex(&daemon_lock).unwrap());
+
+        let t_ctrl = Instant::now();
+        let mut ctrl = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_msg(&mut ctrl, Msg::Attach);
+        let f = recv_frame(&mut ctrl);
+        let ctrl_elapsed = t_ctrl.elapsed();
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::KeeperHello { protocol, pod_id, pid: got_pid, starttime: got_st } => {
+                assert_eq!(protocol, KEEPER_PROTOCOL);
+                assert_eq!(pod_id, pod);
+                assert_eq!(got_pid, pid);
+                assert_eq!(got_st, starttime);
+            }
+            other => panic!("expected KeeperHello, got {other:?}"),
+        }
+        assert!(ctrl_elapsed < Duration::from_millis(100), "controller Hello took {ctrl_elapsed:?}");
+
+        // 6. Shutdown from reader is refused while controller is attached.
+        send_msg(&mut non_holder, Msg::Shutdown);
+        let f = recv_frame(&mut non_holder);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert!(e.contains("controller is attached"), "unexpected error: {e}"),
+            other => panic!("expected Shutdown refused Error, got {other:?}"),
+        }
+
+        // 7. Once controller disconnects, reader Shutdown succeeds and exits the loop cleanly.
+        drop(ctrl);
+        std::thread::sleep(Duration::from_millis(20));
+        send_msg(&mut non_holder, Msg::Shutdown);
+        let f = recv_frame(&mut non_holder);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Ack));
+
+        drop(stop_w);
+        server.join().unwrap();
+        drop(stalled_readers);
+        drop(daemon_lock);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

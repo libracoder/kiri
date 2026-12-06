@@ -562,6 +562,16 @@ pub enum Msg<'a> {
     SpawnKeeper { pod_id: &'a str, cgroup_parent: &'a str },
     /// Node agent → host: the keeper for `pod_id` is listening on `ctl.sock`.
     KeeperStarted { pod_id: &'a str, pid: u32, starttime: u64 },
+    /// Daemon → keeper: claim the controller slot (requires holding `daemon.lock`).
+    /// Answered by `KeeperHello` on success or `Error` if refused (leaving the
+    /// peer as a reader).
+    Attach,
+    /// Keeper ↔ client: keeper greeting/identity (and reader hello).
+    KeeperHello { protocol: u16, pod_id: &'a str, pid: u32, starttime: u64 },
+    /// Client → keeper: request the pod's live container/holder inventory.
+    InventoryQuery,
+    /// Keeper → client: one tab-separated record per tracked process in the pod.
+    Inventory(StrList<'a>),
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -1340,6 +1350,10 @@ pub mod kind {
     pub const GO: u16 = 92;
     pub const SPAWN_KEEPER: u16 = 93;
     pub const KEEPER_STARTED: u16 = 94;
+    pub const ATTACH: u16 = 95;
+    pub const KEEPER_HELLO: u16 = 96;
+    pub const INVENTORY_QUERY: u16 = 97;
+    pub const INVENTORY: u16 = 98;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1365,6 +1379,11 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     put_u32(out, b.len() as u32);
     out.extend_from_slice(b);
+}
+
+/// Encodes an `Inventory` frame straight from the sender's slices.
+pub fn encode_inventory<S: AsRef<str>>(out: &mut Vec<u8>, entries: &[S]) {
+    frame(out, kind::INVENTORY, |o| StrList::put(o, entries));
 }
 
 /// Encodes an `Exec` frame straight from the sender's slices.
@@ -1662,6 +1681,18 @@ impl Msg<'_> {
                 put_str(o, pod_id);
                 put_u32(o, pid);
                 put_u64(o, starttime);
+            }),
+            Msg::Attach => frame(out, kind::ATTACH, |_| {}),
+            Msg::KeeperHello { protocol, pod_id, pid, starttime } => frame(out, kind::KEEPER_HELLO, |o| {
+                o.extend_from_slice(&protocol.to_le_bytes());
+                put_str(o, pod_id);
+                put_u32(o, pid);
+                put_u64(o, starttime);
+            }),
+            Msg::InventoryQuery => frame(out, kind::INVENTORY_QUERY, |_| {}),
+            Msg::Inventory(list) => frame(out, kind::INVENTORY, |o| {
+                put_u32(o, list.count);
+                o.extend_from_slice(list.raw);
             }),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
@@ -2046,6 +2077,10 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::GO => Msg::Go { id: r.str()? },
         kind::SPAWN_KEEPER => Msg::SpawnKeeper { pod_id: r.str()?, cgroup_parent: r.str()? },
         kind::KEEPER_STARTED => Msg::KeeperStarted { pod_id: r.str()?, pid: r.u32()?, starttime: r.u64()? },
+        kind::ATTACH => Msg::Attach,
+        kind::KEEPER_HELLO => Msg::KeeperHello { protocol: r.u16()?, pod_id: r.str()?, pid: r.u32()?, starttime: r.u64()? },
+        kind::INVENTORY_QUERY => Msg::InventoryQuery,
+        kind::INVENTORY => Msg::Inventory(r.list()?),
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2260,6 +2295,12 @@ mod tests {
         let pod = "a".repeat(64);
         round(Msg::SpawnKeeper { pod_id: &pod, cgroup_parent: "/kubepods/burstable/pod1" });
         round(Msg::KeeperStarted { pod_id: &pod, pid: 4321, starttime: 987_654 });
+        round(Msg::Attach);
+        round(Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 4321, starttime: 987_654 });
+        round(Msg::InventoryQuery);
+        let mut inv_raw = Vec::new();
+        StrList::put(&mut inv_raw, &["holder\t100\t12345", "c1\t101\t12346"]);
+        round(Msg::Inventory(StrList { count: 2, raw: &inv_raw[4..] }));
         round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n" });
         round(Msg::Exited(Exited { id: "c1", code: -1, setup_ns: 3, run_ns: 4, oom_killed: false }));
         round(Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: true }));
