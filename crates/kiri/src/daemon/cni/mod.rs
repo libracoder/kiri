@@ -9,10 +9,16 @@
 //! a CNI is still copying are picked up as they land. On Linux an inotify
 //! watch on the conf dir reloads it as soon as a file changes.
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[allow(dead_code)]
+pub mod cache;
 pub mod config;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 #[allow(dead_code)]
 pub mod exec;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[allow(dead_code)]
+pub mod result;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
