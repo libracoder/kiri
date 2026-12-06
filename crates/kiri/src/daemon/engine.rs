@@ -11764,7 +11764,7 @@ mod vm_recovery_tests {
         drop(st);
         let lifecycle = engine.lifecycle(&ids[0]).unwrap();
         let held = lifecycle.lock().unwrap();
-        assert!(engine.start_on_vm(&ids[0], Start::VmRecovery, lost_vm, held).is_err(), "a start borrowing the old VM cannot claim Running after Lost");
+        assert!(engine.start_on_vm(&ids[0], Start::VmRecovery, ContainerLink::Vm(lost_vm), held).is_err(), "a start borrowing the old VM cannot claim Running after Lost");
         assert_eq!(engine.with(&ids[0], |c| (c.status, c.vm_stopped, c.exit_code)).unwrap(), (Status::Exited, true, 255));
         engine.fail_start(&ids[0], &spec, &"the VM stopped");
         assert_eq!(engine.with(&ids[0], |c| c.exit_code).unwrap(), 255, "a late start failure must preserve VM-loss accounting");

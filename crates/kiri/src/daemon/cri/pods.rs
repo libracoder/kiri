@@ -164,6 +164,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     let host_pid = nso.pid == pb::NamespaceMode::Node as i32;
     let host_ipc = nso.ipc == pb::NamespaceMode::Node as i32;
     let id = engine::random_hex(32);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut spec = holder_spec(&id, &c, host_network, host_pid, host_ipc)?;
     let rec = pod_rec(id.clone(), r.runtime_handler.clone(), &c, &md, &linux, &nso);
     // The name is reserved while the record lives (containerd's rule).
