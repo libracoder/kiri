@@ -23,22 +23,29 @@ pub fn set_proc_name(name: &CStr) {
 }
 
 /// Opens a `pidfd` for `pid` (Linux 5.3+; returned descriptor is `O_CLOEXEC`).
+/// Preserves the raw OS errno (such as `ESRCH`) for callers.
 pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     if pid == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "pidfd_open: pid 0"));
     }
     // SAFETY: `SYS_pidfd_open(pid, 0)` takes no pointers.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
-    let fd = check(fd as _, "pidfd_open")? as RawFd;
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: `fd` is a fresh open descriptor owned by us.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 /// Sends `sig` to the process referenced by `pidfd` (Linux 5.1+).
+/// Preserves the raw OS errno (such as `ESRCH`) for callers.
 pub fn pidfd_send_signal(pidfd: RawFd, sig: libc::c_int) -> io::Result<()> {
     // SAFETY: null `siginfo_t` pointer is explicitly valid for `pidfd_send_signal`.
     let r = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd, sig, std::ptr::null::<libc::siginfo_t>(), 0 as libc::c_uint) };
-    check(r as _, "pidfd_send_signal").map(drop)
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Whether the process referenced by `pidfd` has NOT yet exited (polling a
