@@ -2805,6 +2805,8 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
       <dt data-i18n="CPUs">CPUs</dt><dd id="vm-cpus">—</dd>
       <dt data-i18n="Memory">Memory</dt><dd id="vm-mem">—</dd>
       <div class="meter"><span id="vm-meter"></span></div>
+      <dt data-i18n="Storage">Storage</dt><dd id="vm-disk">—</dd>
+      <div class="meter"><span id="vm-disk-meter"></span></div>
       <dt id="vm-k8s-l" hidden>Kubernetes</dt><dd class="kside" id="vm-k8s" hidden></dd>
       <dt id="vm-sh-l" hidden data-i18n="Shares">Shares</dt><dd class="kside" id="vm-sh" hidden></dd>
     </dl>
@@ -9801,6 +9803,7 @@ function diagEvent(e) {
   }
 }
 
+let vmDiskAt = 0, vmDiskPending = false;
 window.kiri = {
   on(e) {
     switch (e.type) {
@@ -9819,7 +9822,20 @@ window.kiri = {
         if ($("vm-mem").title !== memTitle()) $("vm-mem").title = memTitle();
         const meter = `${(ui.mem.used / e.ceiling_mib * 100).toFixed(1)}%`;
         if ($("vm-meter").style.width !== meter) $("vm-meter").style.width = meter;
+        if (!vmDiskPending && Date.now() - vmDiskAt >= 15000) {
+          vmDiskAt = Date.now();
+          vmDiskPending = true;
+          send("vmdisk");
+        }
         break;
+      case "vmdisk": {
+        vmDiskPending = false;
+        const available = Number.isFinite(e.used) && e.used >= 0 && Number.isFinite(e.capacity) && e.capacity > 0;
+        const diskSize = (bytes) => size(bytes).replace(" ", "\u00a0");
+        setText($("vm-disk"), available ? `${diskSize(e.used)} /\u00a0${diskSize(e.capacity)}` : "—");
+        $("vm-disk-meter").style.width = available ? `${Math.min(100, e.used / e.capacity * 100).toFixed(1)}%` : "0";
+        break;
+      }
       case "lists":
         // Links need the routers' ports: ask once the engine answers.
         if ((!ui.rports || ui.rports.error) && Date.now() - ui.rpAt > 5000) { ui.rpAt = Date.now(); send("routerports"); }

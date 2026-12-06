@@ -320,6 +320,10 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/session") => return super::grpc::session(req, engine, w, r),
         // Settings → Storage: where the data is, and moving it (storage.rs).
         ("GET", "/kiri/storage") => return reply(w, Ok(super::storage::report(engine)), 200),
+        ("GET", "/kiri/storage/usage") => {
+            let usage = super::storage::filesystem_usage(engine);
+            return reply(w, Ok(usage.map_or_else(|| json!({}), |(used, capacity)| json!({ "used": used, "capacity": capacity }))), 200);
+        }
         ("POST", "/kiri/storage/check") => return reply(w, super::storage::check_request(req, engine), 200),
         ("POST", "/kiri/storage") => return reply(w, super::storage::start(req, engine), 202),
         ("POST", "/kiri/storage/reset") => return reply(w, super::storage::start_reset(engine), 202),

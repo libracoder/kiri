@@ -2145,6 +2145,15 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "volumesizes" => {
             spawn_volume_sizes();
         }
+        "vmdisk" => {
+            if !crate::win::spawn_logged("kiri-vm-disk", || {
+                let mut v = if crate::serve::is_stopped() { json!({}) } else { client::get_background("/kiri/storage/usage").unwrap_or_else(|_| json!({})) };
+                v["type"] = "vmdisk".into();
+                emit_coalesced("vmdisk", v.to_string());
+            }) {
+                emit_coalesced("vmdisk", json!({"type": "vmdisk"}).to_string());
+            }
+        }
         // Settings > Storage: what uses Kiri's space, without waking the VM.
         "diskusage" => {
             crate::win::spawn_logged("kiri-disk-usage", || {

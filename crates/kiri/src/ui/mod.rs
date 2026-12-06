@@ -3194,6 +3194,14 @@ fn handle_with(
             spawn_volume_sizes();
             Ok(())
         }
+        "vmdisk" => {
+            std::thread::spawn(|| {
+                let mut v = client::get_background("/kiri/storage/usage").unwrap_or_else(|_| serde_json::json!({}));
+                v["type"] = "vmdisk".into();
+                emit(v.to_string());
+            });
+            Ok(())
+        }
         // Settings > Storage: what uses Kiri's space, without waking the VM.
         "diskusage" => {
             std::thread::spawn(disk_usage);
