@@ -481,6 +481,51 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Returns `true` if any valid pod directory under `root` currently has a live
+/// or starting keeper (design.md K13, Piece 3o-2). Used by the node agent to
+/// refuse changing the `KIRI_AGENT_DATA` bind mount while keepers run.
+pub fn any_live_keeper(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else { return false };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !is_valid_pod_id(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        match probe_liveness(&dir, Duration::ZERO) {
+            Ok(Liveness::Alive(_) | Liveness::StartingTimeout { .. }) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Atomically writes `<procs_dir>/<id>` containing the process's cgroup path
+/// (design.md K6, Piece 3o-2). Runs on tmpfs (`/run/kiri-keeper/<pod-id>/procs`).
+fn write_proc_cgroup(procs_dir: &Path, id: &str, cgroup: &Path) {
+    let tmp = procs_dir.join(format!(".{id}.tmp.{}", std::process::id()));
+    let dst = procs_dir.join(id);
+    let mut line = cgroup.as_os_str().as_bytes().to_vec();
+    line.push(b'\n');
+    let ok = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&line))
+        .and_then(|()| std::fs::rename(&tmp, &dst))
+        .is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Removes `<procs_dir>/<id>` when a container or holder is reaped (Piece 3o-2).
+fn remove_proc_cgroup(procs_dir: &Path, id: &str) {
+    let _ = std::fs::remove_file(procs_dir.join(id));
+}
+
 /// Captures the node agent's parent daemon executable `(dev, ino)` via a
 /// `pidfd` on `getppid()`, falling back to this process's own exe if the parent
 /// is gone or unreadable.
@@ -879,6 +924,9 @@ pub struct CtlConfig {
     pub exit_on_controller_eof: bool,
     pub unclassified_timeout: Duration,
     pub reader_full_timeout: Duration,
+    /// Optional `<pod-dir>/procs` directory where the keeper maintains one file
+    /// per live container/holder recording its cgroup path (Piece 3o-2).
+    pub procs_dir: Option<PathBuf>,
 }
 
 struct CtlClient {
@@ -1053,22 +1101,130 @@ impl KeeperProc {
     }
 }
 
-fn keeper_paths() -> io::Result<Paths> {
+fn keeper_paths(pod_dir: &Path, pod_id: &str) -> Paths {
     let data = match std::env::var_os("KIRI_AGENT_DATA") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => PathBuf::from(super::DATA),
     };
     let cgroup_root = super::cgroup2_root().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup"));
-    let paths = Paths {
+    Paths {
         layers: data.join("layers"),
-        containers: data.join("containers"),
+        containers: data.join("pods").join(pod_id),
         cgroup: cgroup_root.join("kiri-pods"),
         cgroup_root,
-    };
-    let _ = std::fs::create_dir_all(&paths.layers);
-    let _ = std::fs::create_dir_all(&paths.containers);
-    let _ = std::env::set_current_dir(&paths.layers);
-    Ok(paths)
+        run_dir: pod_dir.join("c"),
+        record_extra_cgroups: false,
+    }
+}
+
+enum RootJobKind {
+    MountForRun {
+        call_id: u64,
+        raw_frame: Vec<u8>,
+        received_ns: u64,
+        base: PathBuf,
+        rootfs: PathBuf,
+    },
+    Unmount,
+    Remove {
+        call_id: u64,
+    },
+}
+
+struct PendingRootJob {
+    pid: libc::pid_t,
+    pipe_r: OwnedFd,
+    buf: Vec<u8>,
+    reaped: bool,
+    kind: RootJobKind,
+}
+
+/// Forks a short-lived roots helper sharing the host's mount namespace so all
+/// disk work under `/var/lib/kiri/pods/<pod-id>/` (`mkdir`, overlay mount,
+/// unmount, `remove_tree`) stays off the keeper's `poll()` loop (design.md K5,
+/// K13, R2, Piece 3o-1). The helper closes every inherited descriptor (including
+/// the keeper's `lock` file, M2.1) except its result pipe.
+fn spawn_roots_helper<F: FnOnce() -> io::Result<()>>(work: F) -> io::Result<(libc::pid_t, OwnedFd)> {
+    let (pipe_r, pipe_w) = make_cloexec_pipe()?;
+    sys::set_nonblocking(pipe_r.as_raw_fd())?;
+    let w_fd = pipe_w.as_raw_fd();
+    // SAFETY: sysconf takes no pointers.
+    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(1024, 65536) as RawFd;
+    // SAFETY: fork from the keeper's single loop thread.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: close every inherited descriptor (including keeper lock and
+        // ctl.sock) except `w_fd`, run the disk job, write status, and `_exit`.
+        unsafe {
+            libc::close(pipe_r.as_raw_fd());
+            sys::close_fds_from(3, w_fd, max_fd);
+            // Reset SIGCHLD/SIGTERM masks inherited from the keeper loop.
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+        }
+        sys::set_proc_name(c"kiri-roots");
+        match work() {
+            Ok(()) => write_all_fd(w_fd, &[0u8]),
+            Err(e) => {
+                let msg = e.to_string();
+                let mut out = Vec::with_capacity(1 + msg.len().min(1024));
+                out.push(1u8);
+                out.extend_from_slice(&msg.as_bytes()[..msg.len().min(1024)]);
+                write_all_fd(w_fd, &out);
+            }
+        }
+        // SAFETY: terminate forked helper without running parent destructors.
+        unsafe { libc::_exit(0) };
+    }
+    drop(pipe_w);
+    Ok((pid, pipe_r))
+}
+
+fn spawn_unmount_helper(root_jobs: &mut Vec<PendingRootJob>, base: PathBuf, remove: bool) {
+    let job = spawn_roots_helper(move || {
+        super::roots::unmount(&base.join("rootfs"));
+        if remove {
+            super::stepmounts::unmount_all(&base);
+            super::rmtree::remove_member_until(
+                &base,
+                Instant::now() + super::rmtree::CONTAINER_INLINE_BUDGET,
+            );
+        }
+        Ok(())
+    });
+    if let Ok((pid, pipe_r)) = job {
+        root_jobs.push(PendingRootJob {
+            pid,
+            pipe_r,
+            buf: Vec::new(),
+            reaped: false,
+            kind: RootJobKind::Unmount,
+        });
+    }
+}
+
+fn spawn_remove_helper(root_jobs: &mut Vec<PendingRootJob>, base: PathBuf, call_id: u64) -> io::Result<()> {
+    let (pid, pipe_r) = spawn_roots_helper(move || {
+        let _ = sys::umount_lazy(&base.join("rootfs"));
+        super::stepmounts::unmount_all(&base);
+        super::rmtree::remove_member_until(
+            &base,
+            Instant::now() + super::rmtree::CONTAINER_INLINE_BUDGET,
+        );
+        Ok(())
+    })?;
+    root_jobs.push(PendingRootJob {
+        pid,
+        pipe_r,
+        buf: Vec::new(),
+        reaped: false,
+        kind: RootJobKind::Remove { call_id },
+    });
+    Ok(())
 }
 
 fn live_pid(procs: &HashMap<libc::pid_t, KeeperProc>, id: &str) -> Option<libc::pid_t> {
@@ -1102,7 +1258,7 @@ fn child_signals_fd() -> io::Result<OwnedFd> {
     }
 }
 
-fn kill_and_reap_all(procs: &mut HashMap<libc::pid_t, KeeperProc>) {
+fn kill_and_reap_all(procs: &mut HashMap<libc::pid_t, KeeperProc>, procs_dir: Option<&Path>) {
     for p in procs.values_mut() {
         if p.exited.is_none() {
             let _ = p.run.signal(libc::SIGKILL);
@@ -1118,6 +1274,11 @@ fn kill_and_reap_all(procs: &mut HashMap<libc::pid_t, KeeperProc>) {
                 let code = decode_wait_status(status);
                 let oom = container::oom_killed(&p.run);
                 p.exited = Some((code, sys::boottime_ns(), oom));
+                if p.run.container.is_none()
+                    && let Some(pdir) = procs_dir
+                {
+                    remove_proc_cgroup(pdir, &p.run.id);
+                }
             }
         } else if pid == 0 {
             std::thread::sleep(Duration::from_millis(5));
@@ -1126,7 +1287,26 @@ fn kill_and_reap_all(procs: &mut HashMap<libc::pid_t, KeeperProc>) {
         }
     }
     for (_, p) in procs.drain() {
+        if p.run.container.is_none()
+            && let Some(pdir) = procs_dir
+        {
+            remove_proc_cgroup(pdir, &p.run.id);
+        }
+        let base_opt = p.run.base().map(Path::to_path_buf);
+        let rm_flag = p.run.remove_on_exit();
         container::teardown(&p.run, false);
+        if let Some(base) = base_opt
+            && let Some(doomed) = super::roots::give_deferred(&base)
+        {
+            super::roots::unmount(&base.join("rootfs"));
+            if doomed || rm_flag {
+                super::stepmounts::unmount_all(&base);
+                super::rmtree::remove_member_until(
+                    &base,
+                    Instant::now() + super::rmtree::CONTAINER_INLINE_BUDGET,
+                );
+            }
+        }
     }
 }
 
@@ -1157,7 +1337,7 @@ fn emit_exited(ctrl: &mut Option<CtlClient>, p: &KeeperProc, buf: &mut Vec<u8>) 
 
 fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
     let root = dir.parent().unwrap_or_else(|| Path::new(KEEPER_ROOT));
-    let paths = keeper_paths()?;
+    let paths = keeper_paths(dir, &rec.pod_id);
     let cfg = CtlConfig {
         daemon_lock_path: root.join(DAEMON_LOCK_FILE),
         own_cg: peer::own_cgroup_path(),
@@ -1165,6 +1345,7 @@ fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io
         exit_on_controller_eof: true,
         unclassified_timeout: UNCLASSIFIED_TIMEOUT,
         reader_full_timeout: READER_FULL_TIMEOUT,
+        procs_dir: Some(dir.join("procs")),
     };
     let term = term_signals_fd()?;
     serve_ctl_loop_with(listener, rec, &cfg, Some(term.as_raw_fd()), Some(&paths))
@@ -1189,7 +1370,7 @@ pub fn serve_ctl_loop_with(
     let sigchld = child_signals_fd()?;
     let mut procs: HashMap<libc::pid_t, KeeperProc> = HashMap::new();
     let res = serve_ctl_inner(listener, rec, cfg, stop_fd, sigchld.as_raw_fd(), paths, &mut procs);
-    kill_and_reap_all(&mut procs);
+    kill_and_reap_all(&mut procs, cfg.procs_dir.as_deref());
     res
 }
 
@@ -1210,6 +1391,7 @@ fn serve_ctl_inner(
     let mut bridges = Bridges::default();
     let mut dns_srv = dns::Dns::default();
     let mut failed_starts: HashMap<String, String> = HashMap::new();
+    let mut root_jobs: Vec<PendingRootJob> = Vec::new();
 
     loop {
         // 1. Enforce deadlines before polling.
@@ -1291,6 +1473,12 @@ fn serve_ctl_inner(
                 ev |= libc::POLLOUT;
             }
             pfds.push(libc::pollfd { fd: r.fd(), events: ev, revents: 0 });
+        }
+
+        // Roots helper result pipes (Piece 3o-1).
+        let root_job_base = pfds.len();
+        for job in &root_jobs {
+            pfds.push(libc::pollfd { fd: job.pipe_r.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
 
         // Container stdio descriptors (only read stdout/stderr when controller
@@ -1430,9 +1618,168 @@ fn serve_ctl_inner(
                     let code = decode_wait_status(status);
                     let oom = container::oom_killed(&p.run);
                     p.exited = Some((code, sys::boottime_ns(), oom));
+                    if p.run.container.is_none()
+                        && let Some(ref pdir) = cfg.procs_dir
+                    {
+                        remove_proc_cgroup(pdir, &p.run.id);
+                    }
                     // Drop stdin immediately on exit.
                     p.run.stdin = None;
                     p.input.clear();
+                } else if let Some(job) = root_jobs.iter_mut().find(|j| j.pid == pid) {
+                    job.reaped = true;
+                }
+            }
+        }
+
+        // 4d. Process completed roots helper jobs (Piece 3o-1).
+        let mut finished_jobs: Vec<usize> = Vec::new();
+        for (i, job) in root_jobs.iter_mut().enumerate() {
+            let rev = pfds[root_job_base + i].revents;
+            if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
+            }
+            let mut chunk = [0u8; 512];
+            let mut eof = false;
+            loop {
+                // SAFETY: reading from our non-blocking roots helper result pipe.
+                let n = unsafe { libc::read(job.pipe_r.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+                if n > 0 {
+                    if job.buf.len() < 4096 {
+                        job.buf.extend_from_slice(&chunk[..n as usize]);
+                    }
+                } else if n == 0 {
+                    eof = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EAGAIN) {
+                        break;
+                    }
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    eof = true;
+                    break;
+                }
+            }
+            if eof {
+                finished_jobs.push(i);
+            }
+        }
+        let mut completed_root_jobs: Vec<PendingRootJob> = Vec::with_capacity(finished_jobs.len());
+        for i in finished_jobs.into_iter().rev() {
+            completed_root_jobs.push(root_jobs.swap_remove(i));
+        }
+        for mut job in completed_root_jobs {
+            if !job.reaped {
+                let mut st: libc::c_int = 0;
+                loop {
+                    // SAFETY: reaping our own roots helper child before reusing its slot.
+                    let r = unsafe { libc::waitpid(job.pid, &mut st, 0) };
+                    if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                job.reaped = true;
+            }
+            let ok = job.buf.first() == Some(&0);
+            let err_msg = if ok {
+                String::new()
+            } else if job.buf.len() > 1 {
+                String::from_utf8_lossy(&job.buf[1..]).into_owned()
+            } else {
+                "roots helper exited without status".to_owned()
+            };
+            match job.kind {
+                RootJobKind::MountForRun { call_id, raw_frame, received_ns, base, rootfs } => {
+                    if !ok {
+                        super::roots::forget(&base);
+                        encode_error(&format!("mount root: {err_msg}"), &mut reply_buf);
+                    } else if let (Some(p), Ok(Msg::Run(spec))) = (paths, kiri_proto::decode(&raw_frame)) {
+                        let join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NETNS)
+                            .next()
+                            .and_then(|t| netns_pid(procs, t));
+                        let pid_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::PIDNS)
+                            .next()
+                            .and_then(|t| live_pid(procs, t));
+                        let ipc_join_pid = spec
+                            .opts
+                            .iter()
+                            .find_map(|l| l.strip_prefix("ipc\tcontainer\t"))
+                            .or_else(|| kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::IPCNS).next())
+                            .and_then(|t| live_pid(procs, t));
+                        let uts_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::UTSNS)
+                            .next()
+                            .and_then(|t| live_pid(procs, t));
+                        failed_starts.remove(spec.id);
+                        match container::spawn_with_rootfs(
+                            &spec,
+                            p,
+                            NetCtx {
+                                bridges: &mut bridges,
+                                dns: &mut dns_srv,
+                                upstream_dns: &[],
+                                join_pid,
+                                pid_join_pid,
+                                ipc_join_pid,
+                                uts_join_pid,
+                            },
+                            Some(rootfs),
+                        ) {
+                            Ok(run) => {
+                                let cloned_ns = sys::boottime_ns();
+                                let pid = run.pid;
+                                let starting = !run.entered();
+                                if let Some(ref pdir) = cfg.procs_dir
+                                    && let Some(cg) = run.cgroup()
+                                {
+                                    write_proc_cgroup(pdir, &run.id, cg);
+                                }
+                                reply_buf.clear();
+                                Msg::Started { id: &run.id, pid: pid as u32, starting }.encode(&mut reply_buf);
+                                procs.insert(pid, KeeperProc::new(run, received_ns, cloned_ns));
+                            }
+                            Err(e) => {
+                                let rm_flag = spec.flags & kiri_proto::run_flags::REMOVE != 0;
+                                if let Some(doomed) = super::roots::give_deferred(&base) {
+                                    spawn_unmount_helper(&mut root_jobs, base, doomed || rm_flag);
+                                }
+                                encode_error(&container::start_error(&format!("run {}", spec.id), &e), &mut reply_buf);
+                            }
+                        }
+                    } else {
+                        super::roots::forget(&base);
+                        encode_error("keeper has no container paths configured", &mut reply_buf);
+                    }
+                    if let Some(ref mut c) = controller
+                        && c.send_reply(call_id, &reply_buf).is_err()
+                    {
+                        controller = None;
+                        if cfg.exit_on_controller_eof {
+                            return Ok(());
+                        }
+                    }
+                }
+                RootJobKind::Unmount => {}
+                RootJobKind::Remove { call_id } => {
+                    if call_id != 0 {
+                        if ok {
+                            reply_buf.clear();
+                            Msg::Ack.encode(&mut reply_buf);
+                        } else {
+                            encode_error(&format!("remove: {err_msg}"), &mut reply_buf);
+                        }
+                        if let Some(ref mut c) = controller
+                            && c.send_reply(call_id, &reply_buf).is_err()
+                        {
+                            controller = None;
+                            if cfg.exit_on_controller_eof {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1448,7 +1795,14 @@ fn serve_ctl_inner(
             if let Some(p) = procs.remove(&pid) {
                 emit_exited(&mut controller, &p, &mut reply_buf);
                 let shared = p.run.netns != 0 && procs.values().any(|o| o.run.netns == p.run.netns);
+                let base_opt = p.run.base().map(Path::to_path_buf);
+                let rm_flag = p.run.remove_on_exit();
                 container::teardown(&p.run, shared);
+                if let Some(base) = base_opt
+                    && let Some(doomed) = super::roots::give_deferred(&base)
+                {
+                    spawn_unmount_helper(&mut root_jobs, base, doomed || rm_flag);
+                }
             }
         }
 
@@ -1503,7 +1857,7 @@ fn serve_ctl_inner(
                                         break;
                                     }
                                 } else {
-                                    kill_and_reap_all(procs);
+                                    kill_and_reap_all(procs, cfg.procs_dir.as_deref());
                                     reply_buf.clear();
                                     Msg::Ack.encode(&mut reply_buf);
                                     let _ = r.send_reply(call_id, &reply_buf);
@@ -1585,53 +1939,89 @@ fn serve_ctl_inner(
                                     }
                                     Ok(Msg::Run(spec)) => {
                                         let received_ns = sys::boottime_ns();
-                                        match paths {
-                                            None => encode_error("keeper has no container paths configured", &mut reply_buf),
-                                            Some(p) => {
-                                                let join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NETNS)
-                                                    .next()
-                                                    .and_then(|t| netns_pid(procs, t));
-                                                let pid_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::PIDNS)
-                                                    .next()
-                                                    .and_then(|t| live_pid(procs, t));
-                                                let ipc_join_pid = spec
-                                                    .opts
-                                                    .iter()
-                                                    .find_map(|l| l.strip_prefix("ipc\tcontainer\t"))
-                                                    .or_else(|| kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::IPCNS).next())
-                                                    .and_then(|t| live_pid(procs, t));
-                                                let uts_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::UTSNS)
-                                                    .next()
-                                                    .and_then(|t| live_pid(procs, t));
-                                                failed_starts.remove(spec.id);
-                                                match container::spawn(
-                                                    &spec,
-                                                    p,
-                                                    NetCtx {
-                                                        bridges: &mut bridges,
-                                                        dns: &mut dns_srv,
-                                                        upstream_dns: &[],
-                                                        join_pid,
-                                                        pid_join_pid,
-                                                        ipc_join_pid,
-                                                        uts_join_pid,
-                                                    },
-                                                ) {
-                                                    Ok(run) => {
-                                                        let cloned_ns = sys::boottime_ns();
-                                                        let pid = run.pid;
-                                                        let starting = !run.entered();
-                                                        reply_buf.clear();
-                                                        Msg::Started { id: &run.id, pid: pid as u32, starting }.encode(&mut reply_buf);
-                                                        procs.insert(pid, KeeperProc::new(run, received_ns, cloned_ns));
+                                        let got_pod = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::POD_ID).next();
+                                        let mut immediate_err: Option<String> = None;
+                                        if got_pod != Some(rec.pod_id.as_str()) {
+                                            immediate_err = Some(format!(
+                                                "run {}: pod_id {:?} does not match keeper pod {}",
+                                                spec.id, got_pod, rec.pod_id
+                                            ));
+                                        } else if spec.argv.is_empty() {
+                                            immediate_err = Some(format!("run {}: no command to run", spec.id));
+                                        } else if let Err(e) = container::valid_id(spec.id) {
+                                            immediate_err = Some(format!("run {}: {e}", spec.id));
+                                        } else if let Some(p) = paths {
+                                            match super::hostopts::parse(spec.opts) {
+                                                Err(e) => immediate_err = Some(format!("run {}: {e}", spec.id)),
+                                                Ok(host) => {
+                                                    let base = p.containers.join(spec.id);
+                                                    let rootfs = base.join("rootfs");
+                                                    let layers_owned: Vec<String> = spec.layers.iter().map(str::to_owned).collect();
+                                                    let layer_refs: Vec<&str> = layers_owned.iter().map(String::as_str).collect();
+                                                    let writable_rootfs = spec.flags & kiri_proto::run_flags::READONLY_ROOTFS == 0;
+                                                    let volatile_rootfs = writable_rootfs && (spec.flags & kiri_proto::run_flags::STEP != 0);
+                                                    let selinux_mount = host.selinux_mount.clone();
+                                                    let need_mount = super::roots::reserve(&base, &layer_refs, selinux_mount.as_deref());
+                                                    let paths_c = p.clone();
+                                                    let pod_id_c = rec.pod_id.clone();
+                                                    let id_c = spec.id.to_owned();
+                                                    let base_c = base.clone();
+                                                    let rootfs_c = rootfs.clone();
+                                                    match spawn_roots_helper(move || {
+                                                        let pods_root = paths_c
+                                                            .containers
+                                                            .parent()
+                                                            .unwrap_or_else(|| Path::new("/var/lib/kiri/pods"));
+                                                        container::ensure_pod_roots_dir(pods_root, &pod_id_c)?;
+                                                        if paths_c.layers.is_dir() {
+                                                            let _ = std::env::set_current_dir(&paths_c.layers);
+                                                        }
+                                                        if need_mount {
+                                                            let lrefs: Vec<&str> = layers_owned.iter().map(String::as_str).collect();
+                                                            container::mount_rootfs_opts_labeled(
+                                                                &paths_c,
+                                                                &id_c,
+                                                                &lrefs,
+                                                                writable_rootfs,
+                                                                volatile_rootfs,
+                                                                selinux_mount.as_deref(),
+                                                            )?;
+                                                        } else if writable_rootfs {
+                                                            container::ensure_writable_rootfs(&base_c, &rootfs_c)?;
+                                                        }
+                                                        Ok(())
+                                                    }) {
+                                                        Ok((pid, pipe_r)) => {
+                                                            root_jobs.push(PendingRootJob {
+                                                                pid,
+                                                                pipe_r,
+                                                                buf: Vec::new(),
+                                                                reaped: false,
+                                                                kind: RootJobKind::MountForRun {
+                                                                    call_id,
+                                                                    raw_frame: frame,
+                                                                    received_ns,
+                                                                    base,
+                                                                    rootfs,
+                                                                },
+                                                            });
+                                                        }
+                                                        Err(e) => {
+                                                            super::roots::forget(&base);
+                                                            immediate_err = Some(format!("run {}: fork roots helper: {e}", spec.id));
+                                                        }
                                                     }
-                                                    Err(e) => encode_error(&container::start_error(&format!("run {}", spec.id), &e), &mut reply_buf),
                                                 }
                                             }
+                                        } else {
+                                            immediate_err = Some("keeper has no container paths configured".to_owned());
                                         }
-                                        if c.send_reply(call_id, &reply_buf).is_err() {
-                                            drop_ctrl = true;
-                                            break;
+                                        if let Some(err) = immediate_err {
+                                            encode_error(&err, &mut reply_buf);
+                                            if c.send_reply(call_id, &reply_buf).is_err() {
+                                                drop_ctrl = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     Ok(Msg::AwaitStart { id }) => {
@@ -1835,13 +2225,37 @@ fn serve_ctl_inner(
                                     }
                                     Ok(Msg::Remove { id }) => {
                                         if let Some(p) = paths
-                                            && !procs.values().any(|pr| pr.run.id == id)
+                                            && container::valid_id(id).is_ok()
                                         {
-                                            container::remove(p, id);
+                                            let base = p.containers.join(id);
+                                            if super::roots::doom_deferred(&base) {
+                                                if let Err(e) = spawn_remove_helper(&mut root_jobs, base, call_id)
+                                                    && call_id != 0
+                                                {
+                                                    encode_error(&format!("remove {id}: {e}"), &mut reply_buf);
+                                                    if c.send_reply(call_id, &reply_buf).is_err() {
+                                                        drop_ctrl = true;
+                                                        break;
+                                                    }
+                                                }
+                                            } else if call_id != 0 {
+                                                reply_buf.clear();
+                                                Msg::Ack.encode(&mut reply_buf);
+                                                if c.send_reply(call_id, &reply_buf).is_err() {
+                                                    drop_ctrl = true;
+                                                    break;
+                                                }
+                                            }
+                                        } else if call_id != 0 {
+                                            encode_error(&format!("remove {id}: invalid id or no paths"), &mut reply_buf);
+                                            if c.send_reply(call_id, &reply_buf).is_err() {
+                                                drop_ctrl = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     Ok(Msg::Shutdown) => {
-                                        kill_and_reap_all(procs);
+                                        kill_and_reap_all(procs, cfg.procs_dir.as_deref());
                                         reply_buf.clear();
                                         Msg::Ack.encode(&mut reply_buf);
                                         let _ = c.send_reply(call_id, &reply_buf);
@@ -2447,6 +2861,7 @@ mod tests {
             exit_on_controller_eof: false,
             unclassified_timeout: Duration::from_millis(250),
             reader_full_timeout: Duration::from_secs(5),
+            procs_dir: None,
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -2592,6 +3007,7 @@ mod tests {
             exit_on_controller_eof: true,
             unclassified_timeout: Duration::from_secs(1),
             reader_full_timeout: Duration::from_secs(5),
+            procs_dir: None,
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -2639,5 +3055,198 @@ mod tests {
         assert!(!status.success());
         let err = sys::pidfd_send_signal(pfd.as_raw_fd(), 0).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "dead pidfd must return ESRCH, got {err}");
+    }
+
+    #[test]
+    fn pod_roots_isolation_pod_id_check_procs_index_and_agent_data_guard() {
+        // Requires root (mount overlay, cgroup2, bind mount). Skip gracefully if unprivileged.
+        if effective_uid() != 0 {
+            return;
+        }
+        let Some(cg_root) = super::super::cgroup2_root().ok() else { return };
+
+        let root = PathBuf::from(format!("/tmp/kk-3o-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_root(&root).unwrap();
+        let data = PathBuf::from(format!("/tmp/kk-3o-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("layers")).unwrap();
+        std::fs::create_dir_all(data.join("containers")).unwrap();
+
+        let pod = "a".repeat(64);
+        let other_pod = "b".repeat(64);
+        let holder_id = "1".repeat(64);
+        let dir = create_pod_dir(&root, &pod).unwrap();
+        let sock_path = dir.join(CTL_SOCK_FILE);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        // Take the keeper lock and write a live record so `any_live_keeper` sees it.
+        let lock = match KeeperLock::acquire(&dir, Duration::from_millis(50), Duration::from_millis(50), |_| {}).unwrap() {
+            Acquire::Acquired(l) => l,
+            Acquire::AlreadyRunning(_) => panic!("unexpected"),
+        };
+        let (pid, starttime, dev, ino) = self_identity().unwrap();
+        let rec = make_record(&pod, pid, starttime, dev, ino);
+        write_record_atomic(&dir, &rec).unwrap();
+        assert!(any_live_keeper(&root), "live keeper must be detected by any_live_keeper");
+
+        // Piece 3o-2: changing KIRI_AGENT_DATA bind in node mode while a keeper lives is refused.
+        let bind_a = PathBuf::from(format!("/tmp/kk-3o-bind-a-{}", std::process::id()));
+        let bind_b = PathBuf::from(format!("/tmp/kk-3o-bind-b-{}", std::process::id()));
+        let bind_tgt = PathBuf::from(format!("/tmp/kk-3o-bind-t-{}", std::process::id()));
+        for d in [&bind_a, &bind_b, &bind_tgt] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(bind_a.join("marker"), b"keep").unwrap();
+        // With no keeper under an empty root, initial bind succeeds.
+        let empty_root = PathBuf::from(format!("/tmp/kk-3o-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_root);
+        std::fs::create_dir_all(&empty_root).unwrap();
+        super::super::mount_agent_data_checked(&bind_a, &bind_tgt, true, &empty_root).unwrap();
+        assert_eq!(std::fs::read(bind_tgt.join("marker")).unwrap(), b"keep");
+        // Same setting with live keeper is a no-op (Ok).
+        super::super::mount_agent_data_checked(&bind_a, &bind_tgt, true, &root).unwrap();
+        // Different setting in node mode with live keeper MUST fail ResourceBusy, leaving old mount intact.
+        let err = super::super::mount_agent_data_checked(&bind_b, &bind_tgt, true, &root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy, "unexpected error: {err}");
+        assert_eq!(std::fs::read(bind_tgt.join("marker")).unwrap(), b"keep", "existing mount must stay visible");
+        let _ = sys::umount_lazy(&bind_tgt);
+
+        let daemon_lock_path = root.join(DAEMON_LOCK_FILE);
+        let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&daemon_lock_path).unwrap();
+        assert!(try_lock_ex(&daemon_lock).unwrap());
+
+        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let cfg = CtlConfig {
+            daemon_lock_path,
+            own_cg: peer::own_cgroup_path(),
+            installed_bins: Vec::new(),
+            exit_on_controller_eof: false,
+            unclassified_timeout: Duration::from_secs(1),
+            reader_full_timeout: Duration::from_secs(5),
+            procs_dir: Some(dir.join("procs")),
+        };
+        let paths = Paths {
+            layers: data.join("layers"),
+            containers: data.join("pods").join(&pod),
+            cgroup: cg_root.join("kiri-pods"),
+            cgroup_root: cg_root.clone(),
+            run_dir: dir.join("c"),
+            record_extra_cgroups: false,
+        };
+        let rec_bg = rec.clone();
+        let server = std::thread::spawn(move || {
+            serve_ctl_loop_with(&listener, &rec_bg, &cfg, Some(stop_r.as_raw_fd()), Some(&paths)).unwrap();
+            drop(stop_r);
+        });
+
+        let mut ctrl = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        send_msg(&mut ctrl, 1, Msg::Attach);
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 1);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::KeeperHello { .. }));
+
+        // Helper to encode a PAUSE holder RunSpec with optional pod_id.
+        let send_holder_run = |stream: &mut std::os::unix::net::UnixStream, call_id: u64, id: &str, run_pod: Option<&str>| {
+            let pod_kv: Vec<String> = run_pod.map(|p| format!("{}={p}", kiri_proto::net_opts::POD_ID)).into_iter().collect();
+            let pod_refs: Vec<&str> = pod_kv.iter().map(String::as_str).collect();
+            let mut plain = Vec::new();
+            kiri_proto::encode_run(
+                &mut plain,
+                id,
+                &[] as &[&str],
+                &["/pause"],
+                &[],
+                "/",
+                "",
+                "pod-test",
+                kiri_proto::run_flags::PAUSE | kiri_proto::run_flags::NET_HOST,
+                kiri_proto::Net {
+                    bridge: "",
+                    ip: [0; 4],
+                    prefix: 0,
+                    gateway: [0; 4],
+                    extra_hosts: &[],
+                    dns_names: &[],
+                    opts: &pod_refs,
+                },
+                &[],
+                &kiri_proto::Limits::default(),
+                0,
+                &[],
+                &[],
+            );
+            let mut wire = Vec::new();
+            kiri_proto::wrap_keeper_frame(call_id, &plain, &mut wire);
+            stream.write_all(&wire).unwrap();
+        };
+
+        // 1. Missing pod_id is refused.
+        send_holder_run(&mut ctrl, 2, &holder_id, None);
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 2);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert!(e.contains("pod_id"), "expected pod_id error, got {e}"),
+            other => panic!("expected Error for missing pod_id, got {other:?}"),
+        }
+
+        // 2. Wrong pod_id is refused.
+        send_holder_run(&mut ctrl, 3, &holder_id, Some(&other_pod));
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 3);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert!(e.contains("does not match keeper pod"), "expected mismatch error, got {e}"),
+            other => panic!("expected Error for mismatched pod_id, got {other:?}"),
+        }
+
+        // 3. Matching pod_id succeeds, creates root under `pods/<pod>/<id>/` and runtime files under `<dir>/c/<id>/`,
+        //    and populates `<dir>/procs/<id>`.
+        send_holder_run(&mut ctrl, 4, &holder_id, Some(&pod));
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 4);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Started { id, pid: hpid, .. } => {
+                assert_eq!(id, holder_id);
+                assert!(hpid > 0);
+            }
+            other => panic!("expected Started for holder, got {other:?}"),
+        }
+        assert!(data.join("pods").join(&pod).join(&holder_id).join("rootfs").is_dir(), "root must live under pods/<pod>/<id>/");
+        assert!(!data.join("containers").join(&holder_id).exists(), "node agent containers/ must not be touched");
+        assert!(dir.join("c").join(&holder_id).join("hosts").is_file(), "runtime files must live under <pod-dir>/c/<id>/");
+        let proc_cg = std::fs::read_to_string(dir.join("procs").join(&holder_id)).unwrap();
+        assert!(proc_cg.trim().ends_with(&holder_id), "procs/<id> must record cgroup path, got {proc_cg:?}");
+
+        // 4. Kill the holder -> Exited arrives and procs/<id> is removed on reap.
+        send_msg(&mut ctrl, 0, Msg::Kill { id: &holder_id, signal: libc::SIGKILL as u32 });
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 0);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Exited(_)));
+        assert!(!dir.join("procs").join(&holder_id).exists(), "procs/<id> must be removed on reap");
+
+        // 5. Remove via roots helper cleans up pods/<pod>/<id>.
+        send_msg(&mut ctrl, 5, Msg::Remove { id: &holder_id });
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 5);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Ack));
+        assert!(!data.join("pods").join(&pod).join(&holder_id).exists(), "Remove must delete pods/<pod>/<id>");
+
+        // Shutdown keeper.
+        send_msg(&mut ctrl, 6, Msg::Shutdown);
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 6);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Ack));
+
+        drop(ctrl);
+        drop(stop_w);
+        server.join().unwrap();
+        drop(lock);
+        drop(daemon_lock);
+        for d in [&root, &data, &bind_a, &bind_b, &bind_tgt, &empty_root] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

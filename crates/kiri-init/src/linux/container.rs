@@ -65,7 +65,7 @@ pub struct NetCtx<'a> {
 }
 
 /// Where containers live under the data directory.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Paths {
     pub layers: PathBuf,
     pub containers: PathBuf,
@@ -73,6 +73,14 @@ pub struct Paths {
     /// The mounted cgroup v2 hierarchy root (`/sys/fs/cgroup`, or
     /// `/sys/fs/cgroup/unified` on a hybrid host such as stock WSL 2).
     pub cgroup_root: PathBuf,
+    /// Tmpfs directory for per-container runtime files (`hosts`, `resolv.conf`,
+    /// `hostname`, `shm`): `/run/kiri` for the node/VM agent, or
+    /// `/run/kiri-keeper/<pod-id>/c` for a pod keeper (Piece 3o-1).
+    pub run_dir: PathBuf,
+    /// Whether custom `cgroup_parent` paths are recorded into the node agent's
+    /// `agent.cgroups` cleanup file (`true` for the node agent, `false` for pod
+    /// keepers which maintain their own `procs/` index on tmpfs).
+    pub record_extra_cgroups: bool,
 }
 
 /// A process the agent started: a container's PID 1, or an exec.
@@ -198,6 +206,16 @@ impl Process {
     /// The container's cgroup directory (if it has one).
     pub fn cgroup(&self) -> Option<&Path> {
         self.teardown.as_ref().map(|t| t.cgroup.as_path())
+    }
+
+    /// The container's root base directory (`<paths.containers>/<id>`), if any.
+    pub fn base(&self) -> Option<&Path> {
+        self.teardown.as_ref().map(|t| t.base.as_path())
+    }
+
+    /// Whether the container was started with `run_flags::REMOVE`.
+    pub fn remove_on_exit(&self) -> bool {
+        self.teardown.as_ref().is_some_and(|t| t.remove)
     }
 
     /// `CancelStart`: a container stopped or removed before its root is in
@@ -380,8 +398,13 @@ impl Process {
 #[derive(Debug)]
 struct Teardown {
     base: PathBuf,
+    run_dir: PathBuf,
     cgroup: PathBuf,
     remove: bool,
+    /// When `true` (keeper mode with forked roots helpers, Piece 3o-1),
+    /// `undo_now` skips synchronous `roots::release`/`roots::remove` so the
+    /// keeper loop can perform unmount/remove asynchronously in a roots helper.
+    defer_root_release: bool,
     loop_mounts: Vec<String>,
 }
 
@@ -714,38 +737,114 @@ fn finish_stdio_timeout(
     }
 }
 
+/// Ensures `<pods_root>` and `<pods_root>/<pod_id>` exist as real directories
+/// (never symlinks) owned by the effective UID with mode `0700` (design.md K3,
+/// K13, Piece 3o-1). Called from a forked roots helper so the keeper loop never
+/// touches disk.
+pub(super) fn ensure_pod_roots_dir(pods_root: &Path, pod_id: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if !kiri_proto::is_valid_pod_id(pod_id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pod id: {pod_id:?}")));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let ensure_real_0700 = |dir: &Path, must_create_parent: bool| -> io::Result<()> {
+        if must_create_parent
+            && let Some(parent) = dir.parent()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let md = fs::symlink_metadata(dir)?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("pod roots path {} is not a real directory", dir.display()),
+            ));
+        }
+        if md.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("pod roots path {} is owned by uid {}, expected {euid}", dir.display(), md.uid()),
+            ));
+        }
+        if md.mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    };
+    ensure_real_0700(pods_root, true)?;
+    let pod_dir = pods_root.join(pod_id);
+    ensure_real_0700(&pod_dir, false)?;
+    Ok(pod_dir)
+}
+
 pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<Process> {
+    spawn_with_rootfs(spec, paths, net, None)
+}
+
+/// Like [`spawn`], optionally accepting a `pre_mounted_rootfs` that a keeper's
+/// forked roots helper already reserved and mounted (Piece 3o-1). When
+/// `pre_mounted_rootfs` is `Some`, no disk calls are made under
+/// `paths.containers` on the calling thread and root release/removal on
+/// teardown is deferred to the caller's roots helper.
+pub fn spawn_with_rootfs(
+    spec: &RunSpec<'_>,
+    paths: &Paths,
+    net: NetCtx<'_>,
+    pre_mounted_rootfs: Option<PathBuf>,
+) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
     let mut host = super::hostopts::parse(spec.opts)?;
-    let layers: Vec<&str> = spec.layers.iter().collect();
-    let writable_rootfs = spec.flags & run_flags::READONLY_ROOTFS == 0;
-    let volatile_rootfs = writable_rootfs && (spec.flags & run_flags::STEP != 0);
-    let rootfs = super::roots::acquire_opts_labeled(
-        paths,
-        spec.id,
-        &layers,
-        writable_rootfs,
-        volatile_rootfs,
-        host.selinux_mount.as_deref(),
-    )?;
+    let defer_root_release = pre_mounted_rootfs.is_some();
+    let rootfs = match pre_mounted_rootfs {
+        Some(r) => r,
+        None => {
+            let layers: Vec<&str> = spec.layers.iter().collect();
+            let writable_rootfs = spec.flags & run_flags::READONLY_ROOTFS == 0;
+            let volatile_rootfs = writable_rootfs && (spec.flags & run_flags::STEP != 0);
+            super::roots::acquire_opts_labeled(
+                paths,
+                spec.id,
+                &layers,
+                writable_rootfs,
+                volatile_rootfs,
+                host.selinux_mount.as_deref(),
+            )?
+        }
+    };
     let base = paths.containers.join(spec.id);
 
     let cgroup = match host.cgroup_parent.as_deref() {
         Some(parent) => {
             let parent_dir = super::ensure_cgroup_parent(&paths.cgroup_root, parent)?;
             let cg = parent_dir.join(spec.id);
-            if let Some(data_root) = paths.containers.parent() {
-                super::record_extra_cgroup(data_root, &cg);
+            if paths.record_extra_cgroups {
+                if let Some(data_root) = paths.containers.parent() {
+                    super::record_extra_cgroup(data_root, &cg);
+                }
+                let _ = fs::write(base.join("cgroup"), cg.as_os_str().as_encoded_bytes());
             }
-            let _ = fs::write(base.join("cgroup"), cg.as_os_str().as_encoded_bytes());
             cg
         }
         None => paths.cgroup.join(spec.id),
     };
     let remove = spec.flags & run_flags::REMOVE != 0;
-    let undo = Teardown { base: base.clone(), cgroup: cgroup.clone(), remove, loop_mounts: Vec::new() };
+    let undo = Teardown {
+        base: base.clone(),
+        run_dir: paths.run_dir.clone(),
+        cgroup: cgroup.clone(),
+        remove,
+        defer_root_release,
+        loop_mounts: Vec::new(),
+    };
     // A restart that fails must not take the stopped container's files with it.
     let cleanup = |e: io::Error| {
         undo_now(&undo, remove);
@@ -844,7 +943,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         selinux_shared: host.selinux_shared.clone(),
     };
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
-    let etc_dir = PathBuf::from("/run/kiri").join(spec.id);
+    let etc_dir = paths.run_dir.join(spec.id);
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
     let nameserver = embedded_dns.then(|| embedded_address(spec)).or_else(|| host_network_resolver(spec, net.bridges, net.dns));
     prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver).map_err(cleanup)?;
@@ -862,7 +961,14 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     }
     .map_err(cleanup)?;
     let loop_mounts: Vec<String> = prepared.mounts.iter().filter_map(|m| m.loop_mount.clone()).collect();
-    let undo = Teardown { base: base.clone(), cgroup: cgroup.clone(), remove, loop_mounts: loop_mounts.clone() };
+    let undo = Teardown {
+        base: base.clone(),
+        run_dir: paths.run_dir.clone(),
+        cgroup: cgroup.clone(),
+        remove,
+        defer_root_release,
+        loop_mounts: loop_mounts.clone(),
+    };
     let cleanup = |e: io::Error| {
         undo_now(&undo, remove);
         e
@@ -898,7 +1004,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             valid_id(target).map_err(cleanup)?;
             let pid = net.ipc_join_pid.ok_or_else(|| cleanup(io::Error::other(format!("cannot join IPC of a non running container: {target}"))))?;
             prepared.ipc_join = Some(fs::File::open(format!("/proc/{pid}/ns/ipc")).map_err(cleanup)?);
-            let donor_shm = PathBuf::from("/run/kiri").join(target).join("shm");
+            let donor_shm = paths.run_dir.join(target).join("shm");
             if !donor_shm.is_dir() {
                 return Err(cleanup(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1301,7 +1407,14 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         netns,
         joins_netns: net_opts::values(spec.net.opts, net_opts::NETNS).next().is_some(),
         seccomp: spec.seccomp.to_vec(),
-        teardown: Some(Teardown { base, cgroup, remove, loop_mounts }),
+        teardown: Some(Teardown {
+            base,
+            run_dir: paths.run_dir.clone(),
+            cgroup,
+            remove,
+            defer_root_release,
+            loop_mounts,
+        }),
         starting: starting.get().then_some(root_ready),
         ended_before_ready: None,
         refused: false,
@@ -1933,10 +2046,13 @@ fn remove_cgroup(dir: &std::path::Path) {
 
 fn undo_now(t: &Teardown, remove_files: bool) {
     // A copy still in progress keeps the root mounted, and a removed
-    // container's files, until it ends.
-    super::roots::release(&t.base);
+    // container's files, until it ends. In keeper mode (`defer_root_release`),
+    // unmount/remove runs asynchronously in a forked roots helper instead.
+    if !t.defer_root_release {
+        super::roots::release(&t.base);
+    }
     if let Some(id) = t.base.file_name() {
-        let run_dir = PathBuf::from("/run/kiri").join(id);
+        let run_dir = t.run_dir.join(id);
         let _ = sys::umount_lazy(&run_dir.join("shm"));
         let _ = super::rmtree::remove_tree(&run_dir);
         // A step that did not start: its ssh agent relays end.
@@ -1952,7 +2068,7 @@ fn undo_now(t: &Teardown, remove_files: bool) {
     for path in &t.loop_mounts {
         super::volmount::release_loop(path);
     }
-    if remove_files {
+    if remove_files && !t.defer_root_release {
         super::roots::remove(&t.base);
     }
 }
@@ -2024,7 +2140,7 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
         }
         // systemd removes a stopped service's cgroups (#230), so this runs
         // whether or not the container's cgroup is still there.
-        let run_dir = PathBuf::from("/run/kiri").join(id);
+        let run_dir = paths.run_dir.join(id);
         let _ = sys::umount_lazy(&run_dir.join("shm"));
         let _ = super::rmtree::remove_tree(&run_dir);
         if cg.is_dir() {
@@ -2230,7 +2346,7 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
     // `--network container:<id>` shares that container's files, as Docker does.
     if let Some(target) = net_opts::values(spec.net.opts, net_opts::NETNS).next() {
         valid_id(target)?;
-        let theirs = PathBuf::from("/run/kiri").join(target);
+        let theirs = base.parent().unwrap_or_else(|| Path::new("/run/kiri")).join(target);
         let mut out = Vec::new();
         for name in ["hosts", "resolv.conf", "hostname"] {
             let src = theirs.join(name);

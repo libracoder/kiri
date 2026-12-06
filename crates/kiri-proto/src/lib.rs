@@ -1019,6 +1019,10 @@ pub mod net_opts {
     /// bridges (`kiri3`); a container's embedded DNS searches its networks
     /// in this name's order, as Docker does, not in the order it joined.
     pub const NETWORK: &str = "network";
+    /// `pod_id=<64-hex>`: CRI pod sandbox ID for keeper-scoped `Run` requests
+    /// (Piece 3o-1). A pod keeper refuses any `Run` whose `pod_id` is absent
+    /// or does not match its own pod ID.
+    pub const POD_ID: &str = "pod_id";
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {

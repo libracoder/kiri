@@ -427,7 +427,7 @@ fn host_dirs(node: bool) -> io::Result<container::Paths> {
         }
     }
     if let Some(data) = &data {
-        mount_agent_data(data, &root)?;
+        mount_agent_data_checked(data, &root, node, &keeper::keeper_root_path())?;
     } else {
         detach_deleted_bind_mount(&root);
     }
@@ -451,6 +451,8 @@ fn host_dirs(node: bool) -> io::Result<container::Paths> {
         containers: root.join("containers"),
         cgroup,
         cgroup_root,
+        run_dir: PathBuf::from("/run/kiri"),
+        record_extra_cgroups: true,
     };
     mkdir(&paths.layers, 0o700)?;
     mkdir(&paths.containers, 0o700)?;
@@ -471,10 +473,19 @@ fn host_dirs(node: bool) -> io::Result<container::Paths> {
 }
 
 /// Bind-mounts `src` (the chosen folder's `agent` directory, from
-/// `KIRI_AGENT_DATA`) onto `/var/lib/kiri` so every agent path stays under
-/// `/var/lib/kiri` while living on the chosen disk. No-op when `src` is
+/// `KIRI_AGENT_DATA`) onto `target` (`/var/lib/kiri`) so every agent path stays
+/// under `/var/lib/kiri` while living on the chosen disk. No-op when `src` is
 /// already mounted there; detaches any other mount on `target` first.
-fn mount_agent_data(src: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+///
+/// In node mode (`node == true`), refuses to change the bind mount while any
+/// pod keeper under `keeper_root` is live (design.md K13, Piece 3o-2), leaving
+/// the existing mount and every keeper's roots untouched.
+pub fn mount_agent_data_checked(
+    src: &std::path::Path,
+    target: &std::path::Path,
+    node: bool,
+    keeper_root: &std::path::Path,
+) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -483,6 +494,16 @@ fn mount_agent_data(src: &std::path::Path, target: &std::path::Path) -> io::Resu
     let (sm, tm) = (std::fs::metadata(src)?, std::fs::metadata(target)?);
     if (sm.dev(), sm.ino()) == (tm.dev(), tm.ino()) {
         return Ok(());
+    }
+    if node && keeper::any_live_keeper(keeper_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "refusing to change KIRI_AGENT_DATA bind on {} to {} while pod keepers are live; run `kiri keeper restart` after draining",
+                target.display(),
+                src.display()
+            ),
+        ));
     }
     let c_target = CString::new(target.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     if std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| is_mounted_at(&m, target)) {
@@ -559,6 +580,8 @@ fn sweep_recorded_cgroup(root: &std::path::Path) {
             containers: root.join("containers"),
             cgroup: old.clone(),
             cgroup_root: old.clone(),
+            run_dir: PathBuf::from("/run/kiri"),
+            record_extra_cgroups: true,
         };
         container::sweep(&paths, &old);
     }
@@ -1017,6 +1040,8 @@ fn data_dirs() -> io::Result<container::Paths> {
         containers: root.join("containers"),
         cgroup: PathBuf::from("/sys/fs/cgroup/kiri"),
         cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+        run_dir: PathBuf::from("/run/kiri"),
+        record_extra_cgroups: false,
     };
     std::fs::create_dir_all(&paths.layers)?;
     std::fs::create_dir_all(&paths.containers)?;

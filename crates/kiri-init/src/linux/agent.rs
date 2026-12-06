@@ -2054,6 +2054,8 @@ mod running_tests {
             containers: "/c".into(),
             cgroup: "/g".into(),
             cgroup_root: "/sys/fs/cgroup".into(),
+            run_dir: "/run/kiri".into(),
+            record_extra_cgroups: false,
         };
         procs.insert(300, new_proc(Process::starting_for_test("c1", 300, r.into(), None), 0, 0));
         assert_eq!(super::running_rootfs(&procs, &paths, "c1"), Some("/c/c1/rootfs".into()), "not /proc/300/root, which is the agent's own root");

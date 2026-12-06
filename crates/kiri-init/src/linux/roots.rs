@@ -158,6 +158,36 @@ pub fn in_use_layers() -> Vec<String> {
     TABLE.with_borrow(Table::in_use_layers)
 }
 
+/// Non-blocking table reservation for keeper-side roots helpers (Piece 3o-1).
+/// Returns `true` when the helper must mount (or remount with a new SELinux
+/// label), and `false` when the root is already mounted. Performs no disk I/O.
+pub fn reserve(base: &Path, layers: &[&str], mount_label: Option<&str>) -> bool {
+    TABLE.with_borrow_mut(|t| t.take(base, layers, mount_label))
+}
+
+/// Undoes a [`reserve`] whose helper mount failed. Performs no disk I/O.
+pub fn forget(base: &Path) {
+    TABLE.with_borrow_mut(|t| t.forget(base));
+}
+
+/// Non-blocking release for keeper-side roots helpers (Piece 3o-1).
+/// Returns `Some(remove)` when the last user released the root and a roots
+/// helper must unmount it (and delete its files if `remove` is true).
+pub fn give_deferred(base: &Path) -> Option<bool> {
+    match TABLE.with_borrow_mut(|t| t.give(base)) {
+        Some(Left::Unmount { remove }) => Some(remove),
+        None | Some(Left::InUse) => None,
+    }
+}
+
+/// Non-blocking removal mark for keeper-side roots helpers (Piece 3o-1).
+/// Returns `true` when nobody currently uses the root so a roots helper can
+/// unmount and remove it immediately; returns `false` when in use (deferred
+/// until the last user releases it).
+pub fn doom_deferred(base: &Path) -> bool {
+    TABLE.with_borrow_mut(|t| t.doom(base))
+}
+
 /// Holds a root that is mounted now (a running container's), for a copy
 /// into it; an error when it isn't mounted.
 pub fn hold(paths: &Paths, id: &str) -> io::Result<PathBuf> {
