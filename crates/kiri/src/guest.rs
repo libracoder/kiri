@@ -171,13 +171,20 @@ impl Guest {
         Self::start(cfg)
     }
 
-    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    /// The guest kernel's command line.
     #[cfg(target_os = "macos")]
-    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
-        let dir = guest_dir();
+    fn kernel_cmdline(opts: &BootOptions) -> String {
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
         // the kernel's 64 MB bounce buffer would sit there unused.
         let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce");
+        // tsc=reliable: Linux skips its clocksource watchdog for the TSC
+        // under hypervisors it knows (VMware, Hyper-V), but not under Apple's.
+        // On a busy Intel Mac a stalled vCPU then looks like TSC drift, and the
+        // guest switches to the emulated HPET and stays there, with a VM exit on
+        // every clock read. The Mac's TSC is invariant (constant_tsc, nonstop_tsc).
+        if cfg!(target_arch = "x86_64") {
+            cmdline.push_str(" tsc=reliable");
+        }
         if !opts.console && opts.console_log.is_none() {
             cmdline.push_str(" quiet loglevel=0");
         } else if !opts.console {
@@ -188,6 +195,14 @@ impl Guest {
         if let Some(mib) = opts.swap_mib.filter(|_| opts.data_disk) {
             cmdline.push_str(&format!(" kiri.swap={mib}"));
         }
+        cmdline
+    }
+
+    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    #[cfg(target_os = "macos")]
+    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
+        let dir = guest_dir();
+        let cmdline = Self::kernel_cmdline(opts);
         let shared_nat = opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
@@ -575,6 +590,16 @@ pub fn guest_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an Intel guest gets tsc=reliable: an arm64 kernel does not know
+    /// the word and would hand it to init.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_intel_guest_trusts_the_tsc() {
+        let cmdline = Guest::kernel_cmdline(&BootOptions::default());
+        assert_eq!(cmdline.split(' ').any(|word| word == "tsc=reliable"), cfg!(target_arch = "x86_64"), "{cmdline}");
+        assert!(cmdline.starts_with("console=hvc0 rdinit=/init "), "{cmdline}");
+    }
 
     /// What the guest is given is the Mac's folders, never the disk they sit
     /// on: a container that reaches the share gets only these.

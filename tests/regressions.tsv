@@ -631,3 +631,4 @@ crates/kiri-init/src/linux/trim.rs::should_trim_for_bfree_skips_unless_free_bloc
 crates/kiri-win/src/storage.rs::vhdx_usage_cache_round_trips_atomically_and_clears	#1217	Windows lacked persisted guest usage (vhdx-usage) across stopped engine restarts
 crates/kiri-win/src/storage.rs::report_uses_cached_vhdx_usage_and_overhead_when_stopped_and_omits_false_vhdx_sparse	#1217	Windows storage::report() omitted disk_in_use, disk_limit, and reclaimable when the engine was stopped and must omit vhdx_sparse when false
 crates/kiri-win/src/storage.rs::sparse_vhdx_runs_fstrim_only_and_skips_compact_vhdx	#1217	Windows storage::reclaim() issued a broken silent wsl --set-sparse command and invoked UAC offline compact_vhdx on sparse ext4.vhdx files instead of running guest fstrim only
+crates/kiri/src/guest.rs::an_intel_guest_trusts_the_tsc	#PR	an Intel guest under load marked the TSC unstable and switched to the emulated HPET, so every clock read exited to the host
