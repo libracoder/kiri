@@ -125,6 +125,11 @@ mod wsl;
 mod share;
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
 mod ui;
+// The window's ask for a GitHub star (ui/ on the Mac and Linux, kiri-win on
+// Windows), and `kiri star-prompt` on every system.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
+#[cfg_attr(windows, allow(dead_code))]
+mod star;
 #[allow(dead_code)]
 mod weburl;
 #[cfg(unix)]
@@ -148,6 +153,8 @@ const USAGE_LINES: &[&str] = &[
     "       kiri setup [--use] [--no-agent] [--no-profiles] | kiri setup --uninstall",
     #[cfg(windows)]
     "       kiri setup [--use]         ensure Kiri's docker context and CLI plugins in ~/.docker",
+    #[cfg(any(unix, windows))]
+    "       kiri star-prompt off|on    whether the window asks, once, for a star on GitHub",
     #[cfg(any(unix, windows))]
     "       kiri build-with [docker|kiri|status]   which builder docker build uses",
     #[cfg(any(unix, windows))]
@@ -200,6 +207,7 @@ const DAEMON_USAGE: &str = "usage: kiri daemon";
 const RAW_USAGE: &str = "usage: kiri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [--timings] IMAGE [COMMAND...]\n       kiri raw pull <image> | raw images | raw rmi <image>...";
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 const UI_USAGE: &str = "usage: kiri ui [--start] [--view containers|images|volumes|networks|builds]";
+const STAR_PROMPT_USAGE: &str = "usage: kiri star-prompt off|on";
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn parse_ui_args(rest: &[String]) -> std::io::Result<Option<(bool, Option<String>)>> {
@@ -301,6 +309,9 @@ enum Command<'a> {
     Docker(&'a [String]),
     #[cfg(windows)]
     Wsl(&'a [String]),
+    /// `kiri star-prompt off|on`: whether the window may ask for a star.
+    StarPrompt(bool),
+    StarPromptInvalid,
 }
 
 impl<'a> Command<'a> {
@@ -371,6 +382,11 @@ impl<'a> Command<'a> {
             Some("update") if !docker::is_container_update(&args[1..]) => Some(Command::Update(&args[1..])),
             #[cfg(unix)]
             Some("diag") => Some(Command::Diag(&args[1..])),
+            Some("star-prompt") => match (args.get(1).map(String::as_str), args.len()) {
+                (Some("off"), 2) => Some(Command::StarPrompt(false)),
+                (Some("on"), 2) => Some(Command::StarPrompt(true)),
+                _ => Some(Command::StarPromptInvalid),
+            },
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some("ui") => Some(Command::Ui(args)),
             // The native builder first, BuildKit for what it does not cover.
@@ -604,6 +620,16 @@ fn main() -> ExitCode {
             Ok(Some((start, view))) => ui::run(start, view),
             Err(e) => Err(e),
         },
+        Some(Command::StarPromptInvalid) if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) => {
+            println!("{STAR_PROMPT_USAGE}");
+            Ok(())
+        }
+        Some(Command::StarPromptInvalid) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, STAR_PROMPT_USAGE)),
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
+        Some(Command::StarPrompt(on)) => star_prompt(on),
+        // The static engine has no window, so no ask: the package's window says so, or that there is none.
+        #[cfg(all(target_os = "linux", not(feature = "window")))]
+        Some(Command::StarPrompt(_)) => window(args),
         // The static engine has no window: the package's own build of it.
         #[cfg(all(target_os = "linux", not(feature = "window")))]
         Some(Command::Ui(all)) => match parse_ui_args(&all[1..]) {
@@ -685,6 +711,21 @@ fn missing_window_libs_message(missing: &[String]) -> String {
          gtk3 and webkit2gtk4.1 (Fedora, or EPEL on RHEL/Rocky), or use Kiri from the terminal",
         missing.join(", ")
     )
+}
+
+/// `kiri star-prompt off|on`: kept in the window's settings (ui.json),
+/// as its Dismiss keeps it. Off never asks; on asks again once Kiri has been
+/// used enough (star.rs).
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
+fn star_prompt(on: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let path = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Kiri").join("ui.json"));
+    #[cfg(not(windows))]
+    let path = ui::prefs_file();
+    let path = path.ok_or_else(|| std::io::Error::other("no folder for Kiri's settings"))?;
+    star::set_asked(&path, !on).map_err(|e| std::io::Error::other(format!("could not save {}: {e}", path.display())))?;
+    println!("{}", if on { "Kiri may ask for a star on GitHub once, after some use." } else { "Kiri won't ask for a star on GitHub." });
+    Ok(())
 }
 
 /// `kiri ui` on Linux: runs the package's window, or says why there is none.
@@ -931,6 +972,21 @@ mod tests {
         );
         assert!(super::parse_ui_args(&s(&["--view"])).is_err());
         assert!(super::parse_ui_args(&s(&["--bogus"])).is_err());
+    }
+
+    /// `kiri star-prompt off|on`, on every system (Windows too, where the
+    /// window is kiri-win and `kiri ui` is not a command).
+    #[test]
+    fn star_prompt_switch_parses_on_every_system() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        assert_eq!(super::Command::parse(&s(&["star-prompt", "off"])), Some(super::Command::StarPrompt(false)));
+        assert_eq!(super::Command::parse(&s(&["star-prompt", "on"])), Some(super::Command::StarPrompt(true)));
+        for bad in [&["star-prompt"][..], &["star-prompt", "maybe"], &["star-prompt", "off", "--start"], &["star-prompt", "--help"]] {
+            assert_eq!(super::Command::parse(&s(bad)), Some(super::Command::StarPromptInvalid), "{bad:?}");
+        }
+        // Listed on every system: Windows' help names no `ui`, and this isn't one.
+        assert!(super::usage().contains("kiri star-prompt off|on"));
+        assert!(!super::usage().contains("--star-prompt"));
     }
 
     #[test]

@@ -105,6 +105,11 @@ mod wslconfig;
 #[cfg(any(windows, test))]
 #[path = "../../kiri/src/weburl.rs"]
 mod weburl;
+// The window's ask for a GitHub star, shared with the Mac and Linux window.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../kiri/src/star.rs"]
+mod star;
 // Kiri Dev's names (the window on Windows is always Kiri) and Share, the
 // Mac's own files: crates/kiri/src/flavor.rs and share.rs. Share's roots
 // come from crates/kiri-image/src/roots.rs, mounted here directly as

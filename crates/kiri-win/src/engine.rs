@@ -1452,6 +1452,45 @@ pub fn trf(en: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> String {
     crate::lang::fill(tr(en), vars)
 }
 
+/// The page's `star` command (star.rs): "use" and "start" count, and once
+/// it is due gh is asked; "star" stars with gh; "dismiss" never asks again.
+/// Its writes and set_pref's take turns (star::settings_lock). Under the
+/// test hook nothing is counted or kept, and only the hook asks.
+fn star(action: &str) {
+    use crate::star::{self, Use};
+    let path = if star::hook().is_some() { None } else { prefs_path() };
+    match action {
+        "use" | "start" => {
+            let what = if action == "start" { Use::Start } else { Use::Day };
+            let due = match path.as_deref().map(|p| star::record_in(p, what, star::today())) {
+                Some(Ok(due)) => due,
+                Some(Err(e)) => {
+                    crate::serve::log(&format!("star prompt: settings not saved, so it never asks: {e}"));
+                    false
+                }
+                None => false,
+            };
+            if due
+                && star::claim_check()
+                && let Some(ev) = star::ask_event(path.as_deref(), None, &star_unsaved)
+            {
+                emit(ev);
+            }
+        }
+        "star" => emit(star::star_event(path.as_deref(), &star_unsaved)),
+        "dismiss" => {
+            if let Some(Err(e)) = path.as_deref().map(|p| star::set_asked(p, true)) {
+                star_unsaved(&e);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn star_unsaved(e: &std::io::Error) {
+    crate::serve::log(&format!("star prompt: the answer was not saved: {e}"));
+}
+
 fn set_pref(name: &str, value: Value) {
     if name == "watchBindMounts" {
         let on = value.as_bool().unwrap_or(false);
@@ -1468,10 +1507,17 @@ fn set_pref(name: &str, value: Value) {
         return;
     }
     let Some(path) = prefs_path() else { return };
+    // Its writes, the star prompt's and `kiri star-prompt`'s take turns
+    // (star.rs). Where the OS can't lock the file it still saves, as it did
+    // before the lock, and says so in the log once.
+    let (held, unlocked) = crate::star::settings_lock_or_here(&path);
+    if let Some(e) = unlocked {
+        crate::serve::log(&format!("settings: saved without the file lock: {e}"));
+    }
     let mut p = prefs();
     p[name] = value;
-    let tmp = path.with_extension("json.tmp");
-    let saved = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, p.to_string())).and_then(|()| std::fs::rename(&tmp, &path));
+    let saved = crate::star::write(&path, &p);
+    drop(held);
     if saved.is_err() {
         emit(notice("error", &trf("Could not save the setting to {path}", &[("path", &"%LOCALAPPDATA%\\Kiri\\ui.json")])));
     }
@@ -1681,9 +1727,15 @@ fn ready_background() {
         });
         let current_prefs = prefs();
         emit_coalesced("prefs", json!({"type": "prefs", "prefs": current_prefs}).to_string());
-        // KIRI_STAR_PROMPT=1 shows the star card now, as on the Mac.
-        if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
-            emit(r#"{"type":"starprompt"}"#.to_owned());
+        // KIRI_STAR_PROMPT (star.rs) asks for a star now, as on the Mac.
+        if let Some(hook) = crate::star::hook() {
+            crate::win::spawn_logged("kiri-star", move || {
+                if crate::star::claim_check()
+                    && let Some(ev) = crate::star::ask_event(None, Some(hook), &star_unsaved)
+                {
+                    emit(ev);
+                }
+            });
         }
         let dns_installed = crate::dns::installed();
         let dns_serving = crate::dns::serving();
@@ -1922,6 +1974,12 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             if crate::weburl::allowed(&c.name) {
                 crate::app::open_url(&c.name);
             }
+        }
+        // The ask for a star (star.rs), as on the Mac: off the window's
+        // thread, since its counts are written to ui.json and gh may be asked.
+        "star" => {
+            let action = c.action;
+            crate::win::spawn_logged("kiri-star", move || star(&action));
         }
         "setpref" => {
             if c.name == "theme" {

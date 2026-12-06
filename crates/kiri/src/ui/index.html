@@ -1554,14 +1554,35 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
                 position: relative; overflow: hidden; border-color: color-mix(in srgb, var(--moss) 40%, var(--line)); animation: rise .22s cubic-bezier(.2, 1.4, .4, 1); }
 /* Room for the close at the top right, whatever the toast. */
 .toast:has(> .tclose) { padding-inline-end: 30px; }
-/* The star card, asked once: a sun star beside a short line, and two buttons. */
-.toast.star { display: grid; grid-template-columns: 26px 1fr; gap: 10px; padding: 10px 12px; width: 300px; max-width: none; animation: rise .22s cubic-bezier(.2, 1.4, .4, 1); }
-.toast.star .sic { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; color: var(--sun); background: color-mix(in srgb, var(--sun) 14%, var(--raised)); }
-.toast.star .sic svg { width: 14px; height: 14px; }
-.toast.star .txt { min-width: 0; font-size: var(--fs); line-height: 1.35; }
-.toast.star .txt b { display: block; font-weight: 600; }
-.toast.star .sub { color: var(--muted); font-weight: 400; }
-.toast.star .acts { display: flex; gap: 6px; margin-top: 8px; }
+/* The ask for a star on GitHub (starAsk): a card of its own where the toasts
+   sit, shown only when nothing else is on screen. A small gold star, two lines,
+   the window's own buttons; the thanks take its place, and the star pops. */
+.starask { position: fixed; inset-inline-end: 18px; bottom: 40px; z-index: 9; width: 340px; box-sizing: border-box; padding: 14px 14px 12px;
+           background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, .38);
+           color: var(--text); font: var(--fs) var(--ui-font); animation: starask-in .28s ease-out both; }
+.starask.leaving { animation: leave .2s ease-in forwards; }
+.starask .hd { display: flex; align-items: center; gap: 10px; padding-inline-end: 18px; }
+.starask .badge { width: 26px; height: 26px; flex: none; border-radius: 7px; display: grid; place-items: center;
+                  background: rgba(255, 200, 40, .14); color: #FFD43B; box-shadow: 0 0 0 1px rgba(255, 212, 59, .22); }
+.starask .badge svg { width: 14px; height: 14px; filter: drop-shadow(0 0 1.5px rgba(255, 212, 59, .45)); }
+.starask.done .badge { animation: starask-pop .5s ease-out; }
+.starask b { display: block; font-weight: 600; font-size: var(--fs); }
+.starask p { margin: 2px 0 0; color: var(--muted); line-height: 1.45; font-size: var(--fs-small); }
+.starask .acts { display: flex; gap: 8px; margin-top: 12px; align-items: center; }
+.starask .btn svg { width: 13px; height: 13px; }
+.starask .btn[disabled] { opacity: .75; cursor: default; }
+.starask .btn.ghost { border-color: transparent; background: none; color: var(--muted); font-weight: 400; padding: 0 10px; }
+.starask .btn.ghost:hover { color: var(--text); background: var(--row-hover); }
+.starask .spin { width: 13px; height: 13px; box-sizing: border-box; border: 2px solid rgba(255, 255, 255, .35); border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; }
+.starask .tclose { position: absolute; top: 8px; inset-inline-end: 8px; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px; background: none;
+                   color: var(--faint); display: grid; place-items: center; cursor: pointer; }
+.starask .tclose:hover { color: var(--text); background: var(--raised); }
+.starask .tclose svg { width: 10px; height: 10px; }
+/* The confetti's own canvas, over the whole window, never in the way of a click. */
+.starconf { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 11; }
+@keyframes starask-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes starask-pop { 0% { transform: scale(.5) rotate(-30deg); } 60% { transform: scale(1.2) rotate(8deg); } 100% { transform: none; } }
+@media (prefers-reduced-motion: reduce) { .starask, .starask.done .badge, .starask .spin { animation: none; } }
 .toast.engine .yard { position: relative; width: 46px; height: 40px; }
 .toast.engine .yard i { position: absolute; left: 6px; bottom: 0; width: 34px; height: 10px; border-radius: 2px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line);
                         animation: relight .5s ease-out both; }
@@ -2739,6 +2760,8 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 <script>/*ICONS*/</script>
 <!-- The built-in terminal's emulator: xterm.js and its add-ons (xterm/, spliced in by assemble.rs). -->
 <script>/*XTERM_JS*/</script>
+<!-- The confetti when someone stars Kiri: canvas-confetti (confetti/, spliced in by assemble.rs). -->
+<script>/*CONFETTI_JS*/</script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -8616,8 +8639,6 @@ function runSay(id) {
   w.said = true;
   if (ui.view === "images") render();
   if (!runTip(w.image, w.text, id)) toast("ok", w.text, null, id);
-  const c = ui.containers.find((x) => x.Id === id);
-  if (c) starMoment(w.ms ? tr("Kiri started {name} in {time}.", { name: cname(c), time: w.ms < 1000 ? `${w.ms} ms` : `${(w.ms / 1000).toFixed(1)} s` }) : tr("Kiri started {name}.", { name: cname(c) }));
 }
 function runWatchCheck() {
   for (const [id, w] of ui.runWatch) {
@@ -9122,37 +9143,162 @@ function closable(el, close) {
   el.querySelector(".tclose").addEventListener("click", (ev) => { ev.stopPropagation(); close(); });
 }
 
-/* Star Kiri, asked once ever: the first time something works (a container
-   started, a pull done, a share link live, Kubernetes up), a card a moment
-   after that toast. ui.json keeps starAsked, so it never comes back. */
+/* Star Kiri on GitHub, asked once, the way T3 Code asks. The app counts real
+   use (star.rs: the 10th container start or the 3rd day Kiri is used on),
+   skips anyone whose GitHub CLI says they starred already, and then sends
+   {type: "star", ask, gh}. The card waits for the window to be in front, for
+   the person to leave it alone for a while (STAR_IDLE), and for nothing else
+   to be on screen (starBusy), so it never covers another card; one that comes
+   while it asks sends it away unanswered, to ask again later. Star on GitHub
+   stars in the app with gh, else opens GitHub; the card thanks in place, with
+   confetti. Dismiss, the close button, Escape or a star: never asked again. */
 const STAR_URL = "https://github.com/libracoder/kiri";
-const STAR_IC = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.6l2.9 6 6.6.8-4.9 4.5 1.3 6.5L12 17.2l-5.9 3.2 1.3-6.5-4.9-4.5 6.6-.8Z"/></svg>`;
-let prefsIn = false, starTimer = 0;
-function starMoment(text) {
-  if (!prefsIn || prefs.starAsked || starTimer) return;
-  starTimer = setTimeout(() => starCard(text), 2500);
+const STAR_IC = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.6l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.5l-5.9 3.1 1.2-6.5-4.8-4.6 6.6-.9z"/></svg>`;
+const STAR_OPEN_IC = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>`;
+// How long the window is left alone before it asks; how often it looks again
+// while something else is up; how long the thanks stay. (The tests shorten them.)
+let STAR_IDLE = 30000, STAR_POLL = 1000, STAR_THANKS = 5000;
+/* Everything else that can be on screen: toasts, the update and What's new
+   cards, run tips, the needs panel, dialogs, sheets, menus, popovers, the
+   first-run checklist. A new kind of card goes here. */
+const STAR_BUSY = ["#toasts > *", "#updcard > *", "#ctxcard:not([hidden])", ".run-tip", ".need", ".scrim", ".menu", "#pp:not([hidden])", "#onb", "#rscrim:not([hidden])",
+  ".toolsbar", "#impstrip:not([hidden])", "[role=dialog]:not(.starask):not([hidden])", "[role=alertdialog]:not([hidden])"];
+function starBusy() {
+  return STAR_BUSY.some((sel) => [...document.querySelectorAll(sel)].some((el) => !el.closest("[hidden]") && el.getClientRects().length > 0));
 }
-function starCard(text) {
-  prefs.starAsked = true; send("setpref", { name: "starAsked", value: true });
+// ask: the app's say-so, waiting to be shown; el: the card; state: ask, starring, done, opened.
+const star = { ask: null, gh: false, el: null, state: "", idle: 0, watch: null, lastUse: 0, answered: false };
+let prefsIn = false;
+function starUse() {
+  if (!prefsIn || star.answered || Date.now() - star.lastUse < 3600e3) return;
+  star.lastUse = Date.now();
+  send("star", { action: "use" });
+}
+function starAsked(e) {
+  if (star.answered || star.el) return;
+  star.ask = e; star.gh = !!e.gh;
+  starWait();
+}
+/* The idle wait starts again with any input, and with focus. */
+function starWait() {
+  clearTimeout(star.idle);
+  if (!star.ask || star.el || star.answered) return;
+  star.idle = setTimeout(starTry, star.ask.now ? 0 : STAR_IDLE);
+}
+for (const type of ["pointerdown", "keydown", "wheel"]) addEventListener(type, () => { if (star.ask && !star.el) starWait(); }, { capture: true, passive: true });
+addEventListener("focus", () => { starUse(); if (star.ask && !star.el) starWait(); });
+function starTry() {
+  if (!star.ask || star.el || star.answered) return;
+  // Not in front: the next focus starts the wait again (the hook asks at once).
+  if (!star.ask.now && !document.hasFocus()) return;
+  // Something else is up: look again each second, and once it has gone, wait the idle time again.
+  if (starBusy()) { star.idle = setTimeout(function busy() { if (starBusy()) star.idle = setTimeout(busy, STAR_POLL); else starWait(); }, STAR_POLL); return; }
+  starShow();
+}
+function starShow() {
   const el = document.createElement("div");
-  el.className = "toast star"; el.setAttribute("role", "status");
-  el.innerHTML = `<span class="sic">${STAR_IC}</span><div class="txt"><b></b><span class="sub">${tr("If Kiri's useful, a star on GitHub helps others find it.")}</span>
-    <div class="acts">${btn(tr("★ Star on GitHub"), "data-star", "primary")}${btn(tr("Not now"), "data-starx", "ghost")}</div></div>`;
-  el.querySelector("b").textContent = text;
-  const go = () => { el.classList.add("leaving"); setTimeout(() => el.remove(), 200); };
-  closable(el, go);
-  el.querySelector("[data-star]").addEventListener("click", () => { send("open", { name: STAR_URL }); go(); });
-  el.querySelector("[data-starx]").addEventListener("click", go);
-  $("toasts").append(el);
+  el.className = "starask";
+  el.setAttribute("role", "dialog");
+  el.setAttribute("aria-label", tr("Star Kiri on GitHub"));
+  star.el = el; star.state = "ask";
+  starDraw();
+  document.body.append(el);
+  // Another card coming sends this one away, unanswered, whether it is added,
+  // unhidden, or shown by a class or a style.
+  star.watch = new MutationObserver(() => { if (star.el && starBusy()) starAway(); });
+  star.watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "class", "style"] });
 }
-/* A container running now that wasn't at the last list (the first list only
-   notes what runs); Run's own say that it started, with its time, comes first. */
+function starDraw() {
+  const el = star.el, st = star.state, thanks = st === "done" || st === "opened";
+  const [head, line] = st === "done" ? [tr("Thanks for the star!"), tr("It really helps Kiri grow.")]
+    : st === "opened" ? [tr("Thanks!"), tr("GitHub opened in your browser. Press Star there.")]
+    : [tr("Enjoying Kiri?"), tr("Give us a star on GitHub to let us know!")];
+  const go = st === "starring" ? `<button class="btn primary" disabled><span class="spin" aria-hidden="true"></span>${tr("Starring…")}</button>`
+    : `<button class="btn primary" data-star>${tr("Star on GitHub")}${star.gh ? "" : STAR_OPEN_IC}</button>`;
+  el.classList.toggle("done", thanks);
+  el.innerHTML = `<button class="tclose" data-starx title="${tr("Close")}" aria-label="${tr("Close")}">${CROSS}</button>
+    <div class="hd"><span class="badge">${STAR_IC}</span><div><b>${head}</b><p>${line}</p></div></div>
+    ${thanks ? "" : `<div class="acts">${go}<button class="btn ghost" data-starx>${tr("Dismiss")}</button></div>`}`;
+}
+/* Gone, however it went. */
+function starClose(quiet) {
+  const el = star.el;
+  if (!el) return;
+  star.watch?.disconnect(); star.watch = null; star.el = null;
+  if (quiet) el.remove();
+  else { el.classList.add("leaving"); setTimeout(() => el.remove(), 200); }
+}
+/* Sent away by another card while it asked: nothing was answered, so it asks
+   again once that card has gone. Once Star was pressed it stays: the star on
+   its way, then the thanks, finish as they would. */
+function starAway() {
+  if (star.state !== "ask") return;
+  starClose(true);
+  star.state = "";
+  starWait();
+}
+/* Answered: nothing sends it away any more (starring, thanks, or gone). */
+function starAnswer() {
+  star.answered = true; star.ask = null; clearTimeout(star.idle);
+  star.watch?.disconnect(); star.watch = null;
+}
+function starNo() {
+  if (star.state === "ask") send("star", { action: "dismiss" });
+  starAnswer();
+  starClose(false);
+}
+function starThanks(state) {
+  star.state = state;
+  if (!star.el) return;
+  starDraw();
+  if (state === "done") starBurst(star.el);
+  const el = star.el;
+  setTimeout(() => { if (star.el === el) starClose(false); }, STAR_THANKS);
+}
+function starGo() {
+  starAnswer();
+  if (star.el && star.gh) { star.state = "starring"; starDraw(); send("star", { action: "star" }); return; }
+  send("open", { name: STAR_URL });
+  send("star", { action: "dismiss" });
+  starThanks("opened");
+}
+/* The app's answer to Star: starred, or not (then GitHub opens instead). */
+function starStarred(ok) {
+  if (ok) return starThanks("done");
+  // Closed while it starred: the person has gone on, so no browser out of nowhere.
+  if (!star.el) return;
+  send("open", { name: STAR_URL });
+  starThanks("opened");
+}
+document.addEventListener("click", (ev) => {
+  if (!star.el?.contains(ev.target)) return;
+  if (ev.target.closest("[data-star]")) starGo();
+  else if (ev.target.closest("[data-starx]")) starNo();
+});
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && star.el) starNo(); });
+/* canvas-confetti (spliced in by assemble.rs) on a canvas of its own, without
+   a worker: the window's policy allows none. Nothing with motion reduced. */
+function starBurst(card) {
+  if (!window.confetti || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const r = card.getBoundingClientRect();
+  const cv = document.createElement("canvas");
+  cv.className = "starconf";
+  cv.setAttribute("aria-hidden", "true");
+  document.body.append(cv);
+  const fire = confetti.create(cv, { resize: true, useWorker: false, disableForReducedMotion: true });
+  const done = fire({ particleCount: 70, spread: 360, startVelocity: 22, gravity: 1.6, ticks: 110, scalar: 0.8,
+    colors: ["#d8b450", "#5b8fd6", "#86a9dc", "#5fae8a", "#c9c2b4"],
+    origin: { x: (r.left + r.width / 2) / innerWidth, y: (r.top + r.height / 2) / innerHeight }, disableForReducedMotion: true });
+  Promise.resolve(done).finally(() => cv.remove());
+}
+/* Containers running now that weren't at the last list each count as a start
+   (the first list only notes what runs). */
 let starUp = null;
 function starCheck() {
   const up = new Set(ui.containers.filter((c) => c.State === "running" && !isKiriK8s(c)).map((c) => c.Id));
-  const id = starUp && [...up].find((x) => !starUp.has(x));
+  const fresh = starUp ? [...up].filter((x) => !starUp.has(x)) : [];
   starUp = up;
-  if (id) setTimeout(() => { const c = ui.containers.find((x) => x.Id === id); if (c?.State === "running" && !ui.runWatch.has(id)) starMoment(tr("Kiri started {name}.", { name: cname(c) })); }, RUN_SAY);
+  if (prefsIn && !star.answered) for (const _ of fresh) send("star", { action: "start" });
 }
 
 /* After a remove: the box is hoisted off the stack, with the space it gave back. */
@@ -9579,7 +9725,6 @@ window.kiri = {
         // The image just pulled stays picked out in the list until the next pull.
         // The list stays where it was: the tint marks the row, without a jump to it.
         ui.picked = e.name; pulledToast(e);
-        starMoment(tr("Pulled {name} in {time}.", { name: e.name, time: e.ms < 1000 ? `${e.ms} ms` : `${(e.ms / 1000).toFixed(1)} s` }));
         if (ui.view === "images") render();
         break;
       case "removed": if (!batchHas("images", e.name)) removedToast(e); break;
@@ -9590,8 +9735,8 @@ window.kiri = {
       case "vmrestarted": if (e.ok) { ui.resSaved = false; ui.vmNetSaved = false; } if (ui.restarting?.kind === "vm") stopRestartOverlay(); if (ui.view === "settings") render(); break;
       case "enginerestarted": if (ui.restarting?.kind === "engine") stopRestartOverlay(); if (!e.error) engineToast(e); break;
       case "view": if (empty[e.view] || e.view === "settings") show(e.view); break;
-      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); prefsIn = true; if (prefs.lang !== was) relang(); applyPrefs(); render(); paintEngine(); renderStatus(); break; }
-      case "starprompt": starCard(tr("Kiri started your container.")); break;
+      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
+      case "star": if (e.ask) starAsked(e); else if ("starred" in e) starStarred(!!e.starred); break;
       case "domains": ui.suffix = e.suffix; ui.domainsOn = e.on; ui.https = !!e.https; render(); break;
       case "langpick": langPick(); break;
       case "welcome": welcome(); break;
@@ -10219,8 +10364,7 @@ function k8sOn(e) {
       if (e.want_port) k8s.wantPort = e.want_port;
       if (e.state === "error") toast("error", tr("Kubernetes: {error}", { error: e.error }));
       else if ((e.op === "start" || e.op === "set") && e.port) toast("ok", tr("Kubernetes is running · API on {addr}", { addr: `${k8sApi()}${k8sMoved()}` }));
-      if (e.state !== "error" && e.op === "start") starMoment(tr("Kubernetes is running."));
-      else toast("ok", { start: tr("Kubernetes is running: {cmd}", { cmd: `kubectl --context ${e.context}` }), stop: tr("Kubernetes stopped. Its state is kept for the next start."),
+      if (e.state === "error" || e.op !== "start") toast("ok", { start: tr("Kubernetes is running: {cmd}", { cmd: `kubectl --context ${e.context}` }), stop: tr("Kubernetes stopped. Its state is kept for the next start."),
         set: tr("Kubernetes settings saved. They apply when it next starts."), deletecluster: tr("Kubernetes deleted, with its state") }[e.op] || tr("Done"));
       k8sSide();
       k8sAsk(true);
@@ -11243,7 +11387,6 @@ function shEvent(e) {
     for (const k of ["source", "target", "name", "state", "url", "reason", "error"]) if (e[k] !== undefined && !(stopping && k === "state")) it[k] = e[k];
     if (e.state === "live" && !stopping) {
       it.reason = ""; it.error = false; it.liveAt = Date.now();
-      starMoment(tr("Your link for {name} is live.", { name: it.source }));
       for (const k of ["rate", "remaining", "warning"]) if (e[k] !== undefined) it[k] = e[k];
     }
     if (e.state === "reconnecting") it.reconnects = (it.reconnects || 0) + 1;

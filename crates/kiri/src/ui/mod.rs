@@ -553,6 +553,11 @@ fn ask_language() {
     }
 }
 
+/// The settings file, for `kiri star-prompt`.
+pub(crate) fn prefs_file() -> Option<std::path::PathBuf> {
+    prefs_path()
+}
+
 /// The window's settings, kept in ~/.kiri/ui.json: font, mono, scale.
 fn prefs_path() -> Option<std::path::PathBuf> {
     let dir = state_dir()?;
@@ -710,11 +715,61 @@ fn page_gone() {
     detail::stop_stats();
 }
 
+fn emit_opt(ev: Option<String>) {
+    if let Some(ev) = ev {
+        emit(ev);
+    }
+}
+
+/// The page's `star` command (star.rs). Counting and the answer take turns
+/// with the other settings writes (star::settings_lock). Under the test hook
+/// nothing is counted or kept, and only the hook asks.
+fn star(action: &str) {
+    use crate::star::{self, Use};
+    let path = if star::hook().is_some() { None } else { prefs_path() };
+    match action {
+        "use" | "start" => {
+            let what = if action == "start" { Use::Start } else { Use::Day };
+            let due = match path.as_deref().map(|p| star::record_in(p, what, star::today())) {
+                Some(Ok(due)) => due,
+                Some(Err(e)) => {
+                    diag::warn!("star prompt: settings not saved, so it never asks", error = e);
+                    false
+                }
+                None => false,
+            };
+            if due && star::claim_check() {
+                std::thread::spawn(move || emit_opt(star::ask_event(path.as_deref(), None, &star_unsaved)));
+            }
+        }
+        "star" => {
+            std::thread::spawn(move || emit(star::star_event(path.as_deref(), &star_unsaved)));
+        }
+        "dismiss" => {
+            if let Some(Err(e)) = path.as_deref().map(|p| star::set_asked(p, true)) {
+                star_unsaved(&e);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn star_unsaved(e: &std::io::Error) {
+    diag::warn!("star prompt: the answer was not saved", error = e);
+}
+
 fn set_pref(name: &str, value: serde_json::Value) {
     if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
+    // Its writes, the star prompt's and `kiri star-prompt`'s take turns
+    // (star.rs). Where the OS can't lock the file it still saves, as it did
+    // before the lock, and says so in the log once.
+    let (held, unlocked) = crate::star::settings_lock_or_here(&path);
+    if let Some(e) = unlocked {
+        diag::warn!("settings: saved without the file lock", error = e);
+    }
     let mut all = prefs();
     if !all.is_object() {
         all = serde_json::json!({});
@@ -731,8 +786,9 @@ fn set_pref(name: &str, value: serde_json::Value) {
         }
     }
     all[name] = value;
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, all.to_string()).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+    let saved = crate::star::write(&path, &all);
+    drop(held);
+    if saved.is_err() {
         emit(notice("error", &tr("Could not save the setting to ~/.kiri/ui.json")));
     }
     if name == "lang" {
@@ -2541,9 +2597,13 @@ fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
         fonts_event();
     });
     emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
-    // KIRI_STAR_PROMPT=1 shows the star card now, asked before or not (for testing).
-    if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
-        emit(r#"{"type":"starprompt"}"#.to_owned());
+    // KIRI_STAR_PROMPT (star.rs) asks for a star now, asked before or not (for testing).
+    if let Some(hook) = crate::star::hook() {
+        std::thread::spawn(move || {
+            if crate::star::claim_check() {
+                emit_opt(crate::star::ask_event(None, Some(hook), &star_unsaved));
+            }
+        });
     }
     ask_language();
     // The first time the app opens: ask, once, whether to use *.kiri.local (the Mac only, so far).
@@ -3339,6 +3399,14 @@ fn handle_with(
                     emit(notice("error", &e.to_string()));
                 }
             });
+            Ok(())
+        }
+        // The ask for a star (star.rs): "use" (the window opened or came
+        // to the front) and "start" (a container started) count, and once
+        // it is due gh is asked, off this thread; "star" stars with gh;
+        // "dismiss" never asks again.
+        "star" => {
+            star(&msg.action);
             Ok(())
         }
         // Only Kiri's own pages and the containers' own addresses: a page
