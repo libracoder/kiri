@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 13] = [
+const KEYS: [&str; 14] = [
     "Ulimits",
     "Sysctls",
     "Devices",
@@ -21,6 +21,7 @@ const KEYS: [&str; 13] = [
     "CgroupParent",
     "CriLog",
     "OomScoreAdj",
+    "CgroupUnified",
 ];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
@@ -359,7 +360,34 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
         }
         other => return Err(format!("invalid OomScoreAdj: {other}")),
     }
+    match &opts["CgroupUnified"] {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (k, v) in map {
+                let Some(val) = v.as_str() else {
+                    return Err(format!("invalid CgroupUnified.{k}: expected string"));
+                };
+                if !is_allowed_unified(k, val) {
+                    return Err(format!("invalid CgroupUnified.{k}: {val:?}"));
+                }
+                // Only Linux host nodes run the matching kiri-init directly;
+                // desktop VMs may boot an older prebuilt initrd.
+                #[cfg(target_os = "linux")]
+                out.push(format!("cgroup_unified\t{k}\t{val}"));
+            }
+        }
+        other => return Err(format!("invalid CgroupUnified: {other}")),
+    }
     Ok(out)
+}
+
+fn is_allowed_unified(key: &str, val: &str) -> bool {
+    match key {
+        "memory.oom.group" => matches!(val, "0" | "1"),
+        "memory.min" | "memory.low" | "memory.high" | "memory.swap.max" => val == "max" || val.parse::<u64>().is_ok(),
+        "cpu.weight" => val.parse::<u64>().is_ok_and(|w| (1..=10_000).contains(&w)),
+        _ => false,
+    }
 }
 
 /// Validates and normalizes an absolute cgroupfs parent path (Piece 3f-1b):

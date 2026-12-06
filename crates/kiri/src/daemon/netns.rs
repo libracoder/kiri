@@ -30,6 +30,19 @@ mod imp {
         Path::new(NETNS_DIR).join(format!("kiri-{pod_id}"))
     }
 
+    /// Maps `/run/netns/<name>` to `/var/run/netns/<name>` when `/var/run`
+    /// resolves to `/run`, matching containerd and CRI-O so containerized CNI
+    /// agents (e.g. Antrea, Kube-OVN, Multus) that mount `hostPath: /var/run/netns`
+    /// at `/host/var/run/netns` resolve `/host` + `CNI_NETNS` cleanly.
+    pub fn cni_netns_path(pin: &str) -> String {
+        if let Some(rest) = pin.strip_prefix("/run/netns/")
+            && std::fs::canonicalize("/var/run").ok().as_deref() == Some(Path::new("/run"))
+        {
+            return format!("/var/run/netns/{rest}");
+        }
+        pin.to_owned()
+    }
+
     /// Opens `path` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` and verifies via
     /// `fstatfs(2)` that it resides on `nsfs` (`NSFS_MAGIC`).
     pub fn open_verified_pin(path: &Path) -> io::Result<File> {
@@ -181,4 +194,4 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{NETNS_DIR, dial_tcp_host, dial_tcp_in_pin, is_verified_pin, open_verified_pin, pod_pin_path, unpin_verified};
+pub use imp::{NETNS_DIR, cni_netns_path, dial_tcp_host, dial_tcp_in_pin, is_verified_pin, pod_pin_path, unpin_verified};

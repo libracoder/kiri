@@ -31,6 +31,7 @@ mod content;
 mod diff;
 pub mod layerfs;
 mod events;
+mod h2auth;
 mod health;
 pub mod images;
 mod introspection;
@@ -66,12 +67,12 @@ use crate::diag;
 /// ways. tonic's own defaults differ (4 MiB in, unlimited out).
 pub const MAX_MESSAGE: usize = 16 << 20;
 /// HTTP/2 streams per connection, the header list, connections.
-const MAX_STREAMS: u32 = 256;
+const MAX_STREAMS: u32 = 1024;
 const MAX_HEADER_LIST: u32 = 16 << 10;
-const MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS: usize = 2048;
 /// critest opens two connections per spec and never closes them (its
 /// framework makes new clients in each BeforeEach): 128 ran out part way.
-const MAX_CONNECTIONS_PER_UID: usize = 512;
+const MAX_CONNECTIONS_PER_UID: usize = 1024;
 /// Blocking handlers at once.
 const BLOCKING_THREADS: usize = 64;
 
@@ -332,7 +333,7 @@ async fn accept(listener: tokio::net::UnixListener, rule: peer::Rule, slots: Arc
             diag::warn!("containerd socket: too many connections; client refused", uid = peer.uid);
             continue;
         };
-        if tx.send(Ok(Conn { stream, peer, _slot: slot })).await.is_err() {
+        if tx.send(Ok(Conn { stream: h2auth::H2AuthStream::new(stream), peer, _slot: slot })).await.is_err() {
             return;
         }
     }
@@ -526,7 +527,7 @@ pub fn adopt_engine_client(stream: kiri_vmm::VsockStream) {
                 return;
             }
             match tokio::net::UnixStream::from_std(ours) {
-                Ok(s) => Conn { stream: s, peer, _slot: slot },
+                Ok(s) => Conn { stream: h2auth::H2AuthStream::new(s), peer, _slot: slot },
                 Err(_) => return,
             }
         };
@@ -661,7 +662,7 @@ impl Drop for Slot {
 /// An admitted connection: the stream, who is at the other end, and its slot.
 #[derive(Debug)]
 struct Conn {
-    stream: tokio::net::UnixStream,
+    stream: h2auth::H2AuthStream<tokio::net::UnixStream>,
     peer: Peer,
     _slot: Slot,
 }
@@ -714,7 +715,7 @@ pub fn lease<T>(req: &Request<T>) -> Option<String> {
 /// waits on a process, ExecSync, Transfer streams a client feeds. They get
 /// threads of their own, at most this many, so they never hold the
 /// `BLOCKING_THREADS` every other RPC and the kubelet's CRI calls need.
-const LONG_THREADS: usize = 256;
+const LONG_THREADS: usize = 1024;
 static LONG_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Work that waits on others (see `LONG_THREADS`) on a thread of its own,

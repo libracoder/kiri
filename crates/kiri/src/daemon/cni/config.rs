@@ -58,7 +58,12 @@ impl Trust {
         if m.uid() != self.uid {
             return Err(Walk::Refused(format!("{} is owned by uid {}, not {}", path.display(), m.uid(), self.uid)));
         }
-        if m.mode() & 0o022 != 0 {
+        // Official Kubernetes packages (e.g. Debian/Ubuntu `kubernetes-cni`)
+        // install `/etc/cni` as `0775 root:root`; group-write on `root:root`
+        // grants write access only to root, whereas world-write or non-root
+        // group-write would let unprivileged users tamper with CNI plugins.
+        let group_writable_non_root = (m.mode() & 0o020 != 0) && !(self.uid == 0 && m.gid() == 0);
+        if (m.mode() & 0o002 != 0) || group_writable_non_root {
             return Err(Walk::Refused(format!("{} is writable by group or others (mode {:o})", path.display(), m.mode() & 0o7777)));
         }
         Ok(())

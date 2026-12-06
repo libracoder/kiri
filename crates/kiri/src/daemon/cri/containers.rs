@@ -338,10 +338,15 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     let sc = linux.security_context.as_ref();
     let privileged = sc.is_some_and(|s| s.privileged);
     if let Some(s) = sc {
-        if let Some(se) = &s.selinux_options
-            && !(se.user.is_empty() && se.role.is_empty() && se.r#type.is_empty() && se.level.is_empty())
-        {
-            return Err(invalid("selinux options: Kiri's kernel has no SELinux"));
+        if let Some(se) = &s.selinux_options {
+            // Validate field characters; on hosts without active SELinux,
+            // match containerd/CRI-O (`WithSelinuxLabels` no-op) so workloads
+            // such as Cilium that set `spc_t` run on Ubuntu/Debian nodes too.
+            for (field, val) in [("user", &se.user), ("role", &se.role), ("type", &se.r#type), ("level", &se.level)] {
+                if val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                    return Err(invalid(format!("selinux options: invalid {field} {val:?}")));
+                }
+            }
         }
         if let Some(n) = &s.namespace_options
             && n.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32)

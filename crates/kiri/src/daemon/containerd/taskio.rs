@@ -44,7 +44,7 @@ const TICK: Duration = Duration::from_millis(100);
 /// Streams open at once, in all (DESIGN.md 9.5).
 /// How long stdin still waits for input after CloseIO.
 const CLOSE_GRACE: Duration = Duration::from_millis(200);
-pub const MAX_STREAMS: usize = 1536;
+pub const MAX_STREAMS: usize = 16_384;
 
 /// Threads running a stream now, for the leak checks.
 static STREAMS: AtomicUsize = AtomicUsize::new(0);

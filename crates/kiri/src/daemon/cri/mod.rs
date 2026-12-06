@@ -265,10 +265,19 @@ fn peer_of<T>(req: &Request<T>) -> Option<Peer> {
     req.extensions().get::<Peer>().cloned()
 }
 
-/// Runs a blocking CRI call with the context.
+/// Runs a blocking CRI call with the context, waiting for startup keeper
+/// adoption on Linux nodes so clients never observe a half-adopted snapshot.
 async fn run<T: Send + 'static>(ctx: &Arc<Ctx>, f: impl FnOnce(&Ctx) -> Result<T, Status> + Send + 'static) -> Result<Response<T>, Status> {
     let ctx = ctx.clone();
-    blocking(move || f(&ctx)).await?.map(Response::new)
+    blocking(move || {
+        #[cfg(target_os = "linux")]
+        if crate::node::node_mode() {
+            ctx.keepers.wait_adoption_ready();
+        }
+        f(&ctx)
+    })
+    .await?
+    .map(Response::new)
 }
 
 #[derive(Debug)]

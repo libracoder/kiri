@@ -452,18 +452,26 @@ mod imp {
                 self.remove_pod_roots(&pod_id);
             }
 
-            // Attach up to MAX_PARALLEL_ATTACH (16) live known keepers in parallel.
+            // Attach up to MAX_PARALLEL_ATTACH (16) live known keepers in parallel,
+            // batching cri.json persistence into a single flush at the end of adoption.
             let live_ids: HashSet<String> = live_known.iter().map(|(id, _)| id.clone()).collect();
+            let dirty = std::sync::atomic::AtomicBool::new(false);
             for chunk in live_known.chunks(MAX_PARALLEL_ATTACH) {
                 std::thread::scope(|s| {
                     for (pod_id, rec) in chunk {
                         let this = self;
                         let ctx = ctx;
+                        let dirty = &dirty;
                         s.spawn(move || {
-                            this.attach_and_adopt(ctx, pod_id, rec, None, false);
+                            if this.attach_and_adopt(ctx, pod_id, rec, None, false, true) {
+                                dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         });
                     }
                 });
+            }
+            if dirty.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = ctx.cri.store().flush();
             }
 
             // Any pod in cri.json that was live/running (or had a dead keeper dir)
@@ -507,7 +515,7 @@ mod imp {
                         let dir = ctx.keepers.root.join(&pod_id);
                         match probe_keeper_dir(&dir, &pod_id) {
                             ProbeResult::Alive(rec) => {
-                                ctx.keepers.attach_and_adopt(&ctx, &pod_id, &rec, pend.link_id, pend.link_id.is_some());
+                                let _ = ctx.keepers.attach_and_adopt(&ctx, &pod_id, &rec, pend.link_id, pend.link_id.is_some(), false);
                             }
                             ProbeResult::Dead | ProbeResult::StrayHolder { .. } => {
                                 ctx.keepers.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&pod_id);
@@ -538,7 +546,7 @@ mod imp {
             match probe_keeper_dir(&dir, &pod_id) {
                 ProbeResult::Alive(rec) => {
                     crate::diag::info!("keeper link closed while keeper is alive; re-attaching", pod = pod_id.as_str());
-                    self.attach_and_adopt(ctx, &pod_id, &rec, Some(link_id), true);
+                    let _ = self.attach_and_adopt(ctx, &pod_id, &rec, Some(link_id), true, false);
                 }
                 ProbeResult::Starting => {
                     if let Ok(Some(rec)) = read_record(&dir) {
@@ -572,7 +580,8 @@ mod imp {
             rec: &KeeperRecord,
             reuse_link_id: Option<LinkId>,
             is_reconnect: bool,
-        ) {
+            defer_save: bool,
+        ) -> bool {
             let link_id = reuse_link_id.unwrap_or_else(|| ctx.engine.alloc_link_id());
             let weak = Arc::downgrade(&ctx.engine);
             let conn = connect_verified(
@@ -613,7 +622,7 @@ mod imp {
                             self.cleanup_dead_keeper(ctx, &pod);
                         }
                     }
-                    return;
+                    return false;
                 }
             };
 
@@ -632,7 +641,7 @@ mod imp {
                         link_id: Some(link_id),
                         first_seen: Instant::now(),
                     });
-                    return;
+                    return false;
                 }
             };
 
@@ -657,8 +666,9 @@ mod imp {
                 self.metrics.lock().unwrap_or_else(|e| e.into_inner()).reconnects += 1;
             }
 
-            self.reconcile_inventory(ctx, pod_id, link_id, &link, inv);
+            let changed = self.reconcile_inventory(ctx, pod_id, link_id, &link, inv, defer_save);
             let _ = link.resume(CONNECT_IO_TIMEOUT);
+            changed
         }
 
         /// Verifies each inventory entry against `cri.json`, `/proc/<pid>/stat`
@@ -673,25 +683,20 @@ mod imp {
             link_id: LinkId,
             link: &Arc<KeeperLink>,
             mut inv: Vec<KeeperInventoryEntry>,
-        ) {
-            let pod = match ctx.cri.store().lock().pods.get(pod_id).cloned() {
-                Some(p) => p,
-                None => return,
+            defer_save: bool,
+        ) -> bool {
+            let (pod, pod_ctrs) = {
+                let r = ctx.cri.store().lock();
+                let Some(p) = r.pods.get(pod_id).cloned() else { return false };
+                let ctrs: Vec<store::CtrRec> = r.containers.values().filter(|c| c.pod == pod_id).cloned().collect();
+                (p, ctrs)
             };
-            let pod_ctrs: Vec<store::CtrRec> = ctx
-                .cri
-                .store()
-                .lock()
-                .containers
-                .values()
-                .filter(|c| c.pod == pod_id)
-                .cloned()
-                .collect();
 
             let mut holder_live = false;
             let mut seen_ctr_ids: HashSet<String> = HashSet::new();
             let mut events_to_emit: Vec<(String, pb::ContainerEventType)> = Vec::new();
             let mut requeried = false;
+            let mut store_dirty = false;
 
             let mut i = 0;
             while i < inv.len() {
@@ -720,34 +725,31 @@ mod imp {
                 if entry.state == "exited" {
                     if let Some(ctr) = matched_ctr {
                         seen_ctr_ids.insert(ctr.id.clone());
-                        let changed = ctx
-                            .cri
-                            .store()
-                            .mutate(|recs| {
-                                if let Some(c) = recs.containers.get_mut(&ctr.id) {
-                                    if c.state != store::EXITED || (c.exit_code == 255 && c.reason == "Unknown") {
-                                        c.state = store::EXITED;
-                                        c.exit_code = entry.exit_code;
-                                        c.finished = if entry.exited_at_ns > 0 {
-                                            entry.exited_at_ns
-                                        } else {
-                                            store::now()
-                                        };
-                                        c.reason = if entry.oom_killed {
-                                            "OOMKilled"
-                                        } else if entry.exit_code == 0 {
-                                            "Completed"
-                                        } else {
-                                            "Error"
-                                        }
-                                        .into();
-                                        return Ok(true);
+                        let changed = ctx.cri.store().mutate_deferred(|recs| {
+                            if let Some(c) = recs.containers.get_mut(&ctr.id) {
+                                if c.state != store::EXITED || (c.exit_code == 255 && c.reason == "Unknown") {
+                                    c.state = store::EXITED;
+                                    c.exit_code = entry.exit_code;
+                                    c.finished = if entry.exited_at_ns > 0 {
+                                        entry.exited_at_ns
+                                    } else {
+                                        store::now()
+                                    };
+                                    c.reason = if entry.oom_killed {
+                                        "OOMKilled"
+                                    } else if entry.exit_code == 0 {
+                                        "Completed"
+                                    } else {
+                                        "Error"
                                     }
+                                    .into();
+                                    return true;
                                 }
-                                Ok(false)
-                            })
-                            .unwrap_or(false);
+                            }
+                            false
+                        });
                         if changed {
+                            store_dirty = true;
                             events_to_emit.push((ctr.id.clone(), pb::ContainerEventType::ContainerStoppedEvent));
                         }
                     }
@@ -811,27 +813,26 @@ mod imp {
                             ctx.cgroups.register(&ctr.id, &ctr.cgroup);
                         }
                         let target_state = if running { store::RUNNING } else { store::CREATED };
-                        let changed = ctx
-                            .cri
-                            .store()
-                            .mutate(|recs| {
-                                if let Some(c) = recs.containers.get_mut(&ctr.id)
-                                    && c.state != target_state
-                                {
-                                    c.state = target_state;
-                                    return Ok(true);
-                                }
-                                Ok(false)
-                            })
-                            .unwrap_or(false);
-                        if changed && target_state == store::RUNNING {
-                            events_to_emit.push((ctr.id.clone(), pb::ContainerEventType::ContainerStartedEvent));
+                        let changed = ctx.cri.store().mutate_deferred(|recs| {
+                            if let Some(c) = recs.containers.get_mut(&ctr.id)
+                                && c.state != target_state
+                            {
+                                c.state = target_state;
+                                return true;
+                            }
+                            false
+                        });
+                        if changed {
+                            store_dirty = true;
+                            if target_state == store::RUNNING {
+                                events_to_emit.push((ctr.id.clone(), pb::ContainerEventType::ContainerStartedEvent));
+                            }
                         }
                         self.metrics.lock().unwrap_or_else(|e| e.into_inner()).adopted += 1;
                     } else {
                         // Old cri.json record without saved engine Spec -> mark EXITED 255 (K13).
                         let _ = link.kill(&entry.id, libc::SIGKILL as u32);
-                        let _ = ctx.cri.store().mutate(|recs| {
+                        ctx.cri.store().mutate_deferred(|recs| {
                             if let Some(c) = recs.containers.get_mut(&ctr.id) {
                                 c.state = store::EXITED;
                                 c.exit_code = 255;
@@ -839,8 +840,8 @@ mod imp {
                                 c.reason = "Unknown".into();
                                 c.message = "missing saved engine spec for adoption".into();
                             }
-                            Ok(())
                         });
+                        store_dirty = true;
                         events_to_emit.push((ctr.id.clone(), pb::ContainerEventType::ContainerStoppedEvent));
                     }
                 }
@@ -850,7 +851,7 @@ mod imp {
             let now = store::now();
             for ctr in &pod_ctrs {
                 if !seen_ctr_ids.contains(&ctr.id) && ctr.state == store::RUNNING {
-                    let _ = ctx.cri.store().mutate(|recs| {
+                    ctx.cri.store().mutate_deferred(|recs| {
                         if let Some(c) = recs.containers.get_mut(&ctr.id) {
                             c.state = store::EXITED;
                             c.exit_code = 255;
@@ -858,21 +859,30 @@ mod imp {
                             c.reason = "Unknown".into();
                             c.message = "process not found in keeper inventory".into();
                         }
-                        Ok(())
                     });
+                    store_dirty = true;
                     tasks::mark_dead(NS, &ctr.id, 255);
                     events_to_emit.push((ctr.id.clone(), pb::ContainerEventType::ContainerStoppedEvent));
                 }
             }
-            let _ = ctx.cri.store().mutate(|recs| {
-                if let Some(p) = recs.pods.get_mut(pod_id) {
+            if ctx.cri.store().mutate_deferred(|recs| {
+                if let Some(p) = recs.pods.get_mut(pod_id)
+                    && p.ready != holder_live
+                {
                     p.ready = holder_live;
+                    return true;
                 }
-                Ok(())
-            });
+                false
+            }) {
+                store_dirty = true;
+            }
+            if store_dirty && !defer_save {
+                let _ = ctx.cri.store().flush();
+            }
             for (cid, kind) in events_to_emit {
                 cri::emit_event(ctx, &cid, kind);
             }
+            store_dirty
         }
 
         /// Dead-keeper cleanup for one pod (design.md K6, Piece 3c-2c):

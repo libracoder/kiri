@@ -120,7 +120,15 @@ fn holder_spec(
             .collect()
     };
     let dns = c.dns_config.clone().unwrap_or_default();
-    let sysctls: serde_json::Map<String, serde_json::Value> = c.linux.as_ref().map(|l| l.sysctls.iter().map(|(k, v)| (k.clone(), json!(v))).collect()).unwrap_or_default();
+    let mut sysctls: serde_json::Map<String, serde_json::Value> = c.linux.as_ref().map(|l| l.sysctls.iter().map(|(k, v)| (k.clone(), json!(v))).collect()).unwrap_or_default();
+    // Match containerd's CRI defaults (`enable_unprivileged_ports` and
+    // `enable_unprivileged_icmp`) in pod network namespaces so non-root
+    // containers with `allowPrivilegeEscalation: false` (e.g. distroless
+    // CoreDNS binding port 53) work out of the box unless explicitly overridden.
+    if !host_network {
+        sysctls.entry("net.ipv4.ip_unprivileged_port_start".to_owned()).or_insert_with(|| json!("0"));
+        sysctls.entry("net.ipv4.ping_group_range".to_owned()).or_insert_with(|| json!("0 2147483647"));
+    }
     if c.hostname.len() > 63 {
         return Err(invalid("hostname: at most 63 characters"));
     }
@@ -219,10 +227,12 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     if nso.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32) {
         return Err(invalid("user namespaces are not supported by Kiri"));
     }
-    if let Some(se) = &sc.selinux_options
-        && !(se.user.is_empty() && se.role.is_empty() && se.r#type.is_empty() && se.level.is_empty())
-    {
-        return Err(invalid("selinux options: Kiri's kernel has no SELinux"));
+    if let Some(se) = &sc.selinux_options {
+        for (field, val) in [("user", &se.user), ("role", &se.role), ("type", &se.r#type), ("level", &se.level)] {
+            if val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return Err(invalid(format!("selinux options: invalid {field} {val:?}")));
+            }
+        }
     }
     let host_network = nso.network == pb::NamespaceMode::Node as i32;
     let host_pid = nso.pid == pb::NamespaceMode::Node as i32;
@@ -314,7 +324,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
 
         let cni_ips = if let Some((cni, cni_args, runtime_config, _expected_pin)) = &cni_setup {
             // Step 3: Pin pod netns via keeper.
-            let (pin_path, _ino) = match klink.netns_pin(Duration::from_secs(10)) {
+            let (raw_pin_path, _ino) = match klink.netns_pin(Duration::from_secs(10)) {
                 Ok(v) => v,
                 Err(e) => {
                     ctx.cgroups.unregister(&id);
@@ -326,6 +336,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
                     return Err(Status::failed_precondition(format!("pod netns pin: {e}")));
                 }
             };
+            let pin_path = crate::daemon::netns::cni_netns_path(&raw_pin_path);
             let _ = ctx.cri.store.mutate(|recs| {
                 if let Some(p) = recs.pods.get_mut(&id) {
                     p.netns_path = pin_path.clone();

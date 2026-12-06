@@ -212,8 +212,10 @@ pub fn process(p: &Value) -> Result<Process, Refusal> {
 
 /// Docker HostConfig limit fields for an OCI `linux.resources`' memory,
 /// cpu, pids and unified keys; what Kiri cannot apply is refused.
-fn limit_fields(r: &Value) -> Result<Map<String, Value>, Refusal> {
+/// Returns `(host_limit_fields, validated_unified_cgroup_v2_entries)`.
+fn limit_fields(r: &Value) -> Result<(Map<String, Value>, Map<String, Value>), Refusal> {
     let mut host = Map::new();
+    let mut unified = Map::new();
     let m = &r["memory"];
     only(m, &["limit", "reservation", "swap", "kernel", "kernelTCP", "swappiness", "disableOOMKiller", "useHierarchy", "checkBeforeUpdate"], "linux.resources.memory")?;
     refuse_set(m, &["kernel", "kernelTCP"], "linux.resources.memory", "kernel memory limits are not supported")?;
@@ -239,19 +241,65 @@ fn limit_fields(r: &Value) -> Result<Map<String, Value>, Refusal> {
     }
     if let Some(u) = r["unified"].as_object() {
         for (k, v) in u {
-            match (k.as_str(), v.as_str()) {
-                ("memory.max", Some(v)) if v != "max" => {
-                    host.insert("Memory".into(), json!(v.parse::<i64>().map_err(|_| Refusal(format!("linux.resources.unified.{k}: {v:?}")))?));
+            let Some(val) = v.as_str() else {
+                return no(format!("linux.resources.unified.{k}: expected string value"));
+            };
+            match k.as_str() {
+                "memory.max" => {
+                    if val != "max" {
+                        host.insert("Memory".into(), json!(val.parse::<i64>().map_err(|_| Refusal(format!("linux.resources.unified.{k}: {val:?}")))?));
+                    }
                 }
-                ("pids.max", Some(v)) if v != "max" => {
-                    host.insert("PidsLimit".into(), json!(v.parse::<i64>().map_err(|_| Refusal(format!("linux.resources.unified.{k}: {v:?}")))?));
+                "pids.max" => {
+                    if val != "max" {
+                        host.insert("PidsLimit".into(), json!(val.parse::<i64>().map_err(|_| Refusal(format!("linux.resources.unified.{k}: {val:?}")))?));
+                    }
                 }
-                ("memory.max" | "pids.max", _) => {}
+                "cpu.max" => {
+                    let mut parts = val.split_ascii_whitespace();
+                    let Some(quota_s) = parts.next() else {
+                        return no(format!("linux.resources.unified.{k}: {val:?}"));
+                    };
+                    let period_s = parts.next();
+                    if parts.next().is_some() {
+                        return no(format!("linux.resources.unified.{k}: {val:?}"));
+                    }
+                    if quota_s != "max" {
+                        let q: i64 = quota_s.parse().map_err(|_| Refusal(format!("linux.resources.unified.{k}: {val:?}")))?;
+                        if q <= 0 {
+                            return no(format!("linux.resources.unified.{k}: {val:?}"));
+                        }
+                        host.insert("CpuQuota".into(), json!(q));
+                    }
+                    if let Some(ps) = period_s {
+                        let p: i64 = ps.parse().map_err(|_| Refusal(format!("linux.resources.unified.{k}: {val:?}")))?;
+                        host.insert("CpuPeriod".into(), json!(p));
+                    }
+                }
+                "cpu.weight" => {
+                    let w: u64 = val.parse().map_err(|_| Refusal(format!("linux.resources.unified.{k}: {val:?}")))?;
+                    if !(1..=10_000).contains(&w) {
+                        return no(format!("linux.resources.unified.{k}: {val:?}"));
+                    }
+                    unified.insert(k.clone(), json!(val));
+                }
+                "memory.oom.group" => {
+                    if !matches!(val, "0" | "1") {
+                        return no(format!("linux.resources.unified.{k}: {val:?}"));
+                    }
+                    unified.insert(k.clone(), json!(val));
+                }
+                "memory.min" | "memory.low" | "memory.high" | "memory.swap.max" => {
+                    if val != "max" && val.parse::<u64>().is_err() {
+                        return no(format!("linux.resources.unified.{k}: {val:?}"));
+                    }
+                    unified.insert(k.clone(), json!(val));
+                }
                 _ => return no(format!("linux.resources.unified.{k}: not supported by Kiri")),
             }
         }
     }
-    Ok(host)
+    Ok((host, unified))
 }
 
 /// The limits an OCI `LinuxResources` (Tasks.Update) asks for, on top of
@@ -262,7 +310,8 @@ pub fn update_limits(r: &Value, base: Limits) -> Result<Limits, Refusal> {
     if r["devices"].as_array().is_some_and(|d| d.iter().any(|d| d["allow"].as_bool() == Some(true))) {
         return no("resources.devices: device rules cannot change after create");
     }
-    super::api::limits_from(&Value::Object(limit_fields(r)?), base).map_err(|e| Refusal(super::engine::error_text(&e)))
+    let (host, _) = limit_fields(r)?;
+    super::api::limits_from(&Value::Object(host), base).map_err(|e| Refusal(super::engine::error_text(&e)))
 }
 
 /// Lowers an OCI spec (JSON). `owner` names the task's container.
@@ -403,7 +452,7 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
         let n = |v: Option<i64>| v.map_or("*".to_owned(), |v| v.to_string());
         rules.push(format!("{t} {}:{} {access}", n(major), n(minor)));
     }
-    let host = limit_fields(r)?;
+    let (host, unified) = limit_fields(r)?;
     let limits: Limits = super::api::limits_from(&Value::Object(host), Limits::default()).map_err(|e| Refusal(super::engine::error_text(&e)))?;
 
     let sysctls = l["sysctl"].clone();
@@ -484,6 +533,9 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     });
     if let Some(adj) = p["oomScoreAdj"].as_i64() {
         host_opts["OomScoreAdj"] = json!(adj);
+    }
+    if !unified.is_empty() {
+        host_opts["CgroupUnified"] = Value::Object(unified);
     }
     let spec = Spec {
         image: image.to_owned(),
@@ -741,5 +793,33 @@ mod tests {
         s["mounts"].as_array_mut().unwrap().push(json!({"destination": "/host", "type": "bind", "source": "/", "options": ["rbind", "ro"]}));
         let l = lower(&s, owner(), "x").unwrap();
         assert_eq!(mounts_body(&l.mounts)["HostConfig"]["Mounts"], json!([{"Type": "bind", "Source": "/", "Target": "/host", "ReadOnly": true}]));
+    }
+
+    #[test]
+    fn cgroup_v2_unified_resources_for_kubelet() {
+        let mut s = ctr_default();
+        s["linux"]["resources"]["unified"] = json!({
+            "memory.oom.group": "1",
+            "memory.min": "0",
+            "memory.low": "67108864",
+            "memory.high": "max",
+            "memory.swap.max": "0",
+            "memory.max": "134217728",
+            "pids.max": "256",
+            "cpu.weight": "200",
+            "cpu.max": "50000 100000",
+        });
+        let l = lower(&s, owner(), "x").unwrap();
+        assert_eq!(l.spec.limits.memory_max, 134_217_728);
+        assert_eq!(l.spec.limits.pids_max, 256);
+        assert_eq!(l.spec.limits.cpu_quota, 50_000);
+        assert_eq!(l.spec.limits.cpu_period, 100_000);
+        assert_eq!(l.spec.host_opts["CgroupUnified"]["memory.oom.group"], json!("1"));
+        assert_eq!(l.spec.host_opts["CgroupUnified"]["memory.low"], json!("67108864"));
+
+        // Invalid values and unknown unified keys are still refused.
+        assert!(refused(|s| s["linux"]["resources"]["unified"] = json!({"memory.oom.group": "2"})).contains("memory.oom.group"));
+        assert!(refused(|s| s["linux"]["resources"]["unified"] = json!({"memory.low": "-5"})).contains("memory.low"));
+        assert!(refused(|s| s["linux"]["resources"]["unified"] = json!({"io.max": "8:0 rbps=1048576"})).contains("not supported"));
     }
 }

@@ -207,8 +207,15 @@ impl ScopeGuard {
         let stdin = child.stdin.take();
         let pid = child.id();
 
-        let start_res = systemd::SystemdClient::connect()
-            .and_then(|mut client| client.start_scope(unit, slice, &[pid]));
+        let start_res = systemd::SystemdClient::connect().and_then(|mut client| {
+            match client.start_scope(unit, slice, &[pid]) {
+                Err(e) if e.bus_error_name() == Some("org.freedesktop.systemd1.UnitExists") => {
+                    let _ = client.stop_unit(unit);
+                    client.start_scope(unit, slice, &[pid])
+                }
+                other => other,
+            }
+        });
         if let Err(e) = start_res {
             drop(stdin);
             let _ = child.kill();

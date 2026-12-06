@@ -880,6 +880,9 @@ pub fn spawn_with_rootfs(
         }
         super::cgroup::apply_limits(&cgroup, &limits).map_err(cleanup)?;
     }
+    if !host.cgroup_unified.is_empty() {
+        super::cgroup::apply_unified(&cgroup, &host.cgroup_unified).map_err(cleanup)?;
+    }
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
@@ -2058,9 +2061,14 @@ fn netns_inode(f: &fs::File) -> u64 {
     f.metadata().map_or(0, |m| m.ino())
 }
 
-/// Removes a cgroup and every cgroup below it, deepest first. They are
-/// empty once the container's processes are gone; rmdir is all it takes.
-fn remove_cgroup(dir: &std::path::Path) {
+/// Whether `dir` is a systemd-managed transient scope directory (`kiri-*.scope`).
+fn is_systemd_scope_dir(dir: &std::path::Path) -> bool {
+    dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("kiri-") && n.ends_with(".scope"))
+}
+
+/// Removes every child cgroup directory below `dir`, deepest first, leaving
+/// `dir` itself intact.
+fn remove_subcgroups(dir: &std::path::Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -2068,7 +2076,21 @@ fn remove_cgroup(dir: &std::path::Path) {
             }
         }
     }
-    let _ = fs::remove_dir(dir);
+}
+
+/// Removes a cgroup and every cgroup below it, deepest first. They are
+/// empty once the container's processes are gone; rmdir is all it takes.
+///
+/// For systemd transient scopes (`kiri-*.scope`), only child sub-cgroups are
+/// removed — never the `.scope` directory itself. Removing a systemd scope's
+/// cgroup directory directly races PID 1's `cgroup.events` inotify watch for
+/// `populated 0`, stranding the transient `.scope` unit in `active (running)`
+/// permanently.
+fn remove_cgroup(dir: &std::path::Path) {
+    remove_subcgroups(dir);
+    if !is_systemd_scope_dir(dir) {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 fn undo_now(t: &Teardown, remove_files: bool) {
@@ -2087,10 +2109,18 @@ fn undo_now(t: &Teardown, remove_files: bool) {
             super::stepssh::forget(id);
         }
     }
-    remove_cgroup(&t.cgroup);
-    if t.cgroup.exists() {
+    if is_systemd_scope_dir(&t.cgroup) {
+        // Kill any surviving child processes in the delegated scope and drop
+        // child sub-cgroups, leaving the `.scope` directory itself for systemd
+        // to reap once `cgroup.events` reports `populated 0`.
         kill_cgroup(&t.cgroup);
+        remove_subcgroups(&t.cgroup);
+    } else {
         remove_cgroup(&t.cgroup);
+        if t.cgroup.exists() {
+            kill_cgroup(&t.cgroup);
+            remove_cgroup(&t.cgroup);
+        }
     }
     for path in &t.loop_mounts {
         super::volmount::release_loop(path);
@@ -5136,6 +5166,11 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         keep.extend([r.as_raw_fd(), *w]);
     }
     close_fds_except(&keep);
+    // Enter the working directory while still root (as runc does) so images
+    // whose WorkingDir is 0700 for another uid (e.g. distroless /home/nonroot
+    // overridden with runAsUser: 1000) succeed; if root itself gets EACCES
+    // (e.g. root-squashed mount), retry after switching user.
+    let cwd_res = enter_cwd(&p.cwd);
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
@@ -5143,10 +5178,15 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         }
     }
     switched_to(uid, gid, &groups).unwrap_or_else(|e| fail("switch user", e));
-    // Docker creates the whole working directory path, like mkdir -p. And
-    // whatever the route, a working directory outside the container's root
+    // Whatever the route, a working directory outside the container's root
     // fails the start, as runc 1.1.12 does.
-    enter_cwd(&p.cwd).unwrap_or_else(|e| fail("working directory", e));
+    if let Err(e) = cwd_res {
+        if e.kind() == io::ErrorKind::PermissionDenied && uid != 0 {
+            enter_cwd(&p.cwd).unwrap_or_else(|e| fail("working directory", e));
+        } else {
+            fail("working directory", e);
+        }
+    }
 
     let install_late = || {
         if late_profile {
@@ -8688,5 +8728,25 @@ mod tests {
             assert_eq!(p.profile_spec_allow, allow);
             assert_eq!(super::prepare(spec.argv, spec.env, spec.cwd, spec.user, None, flags, 0).unwrap().profile_spec_allow, allow, "an exec");
         }
+    }
+
+    #[test]
+    fn remove_cgroup_preserves_systemd_scope_dir_and_cleans_children() {
+        let base = std::env::temp_dir().join(format!("kiri-scope-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let scope = base.join("kiri-abc123.scope");
+        let scope_child = scope.join("sub").join("leaf");
+        std::fs::create_dir_all(&scope_child).unwrap();
+        let plain = base.join("abc123");
+        let plain_child = plain.join("sub");
+        std::fs::create_dir_all(&plain_child).unwrap();
+
+        super::remove_cgroup(&scope);
+        assert!(scope.is_dir(), "systemd .scope dir itself must be left for PID 1 to reap");
+        assert!(!scope.join("sub").exists(), "child sub-cgroups inside the scope must be removed");
+
+        super::remove_cgroup(&plain);
+        assert!(!plain.exists(), "plain cgroupfs directory must be removed");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

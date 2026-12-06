@@ -478,6 +478,6 @@ mod tests {
     fn node_conf_is_what_the_design_installs() {
         let conf = include_str!("../../../packaging/linux/kiri.service.d/node.conf");
         let settings: Vec<&str> = conf.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).collect();
-        assert_eq!(settings, ["[Service]", "KillMode=process", "RestartPreventExitStatus=78"]);
+        assert_eq!(settings, ["[Service]", "KillMode=process", "RestartPreventExitStatus=78", "ManagedOOMPreference=omit"]);
     }
 }

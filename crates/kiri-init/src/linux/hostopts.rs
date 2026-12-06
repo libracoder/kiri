@@ -109,6 +109,9 @@ pub struct HostOpts {
     /// (`-1000..=1000`, Piece 3f-2). Required so CRI containers do not inherit
     /// a keeper's `-999` score.
     pub oom_score_adj: Option<i32>,
+    /// Additional allowlisted cgroup v2 unified control files (`memory.oom.group`,
+    /// `memory.min`, `memory.low`, `memory.high`, `memory.swap.max`, `cpu.weight`).
+    pub cgroup_unified: Vec<(String, String)>,
 }
 
 /// Validated CRI log file specification passed in `RunSpec.opts` as
@@ -225,6 +228,18 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                     return Err(bad(line));
                 }
                 o.oom_score_adj = Some(adj);
+            }
+            ["cgroup_unified", key, val] => {
+                let ok = match *key {
+                    "memory.oom.group" => matches!(*val, "0" | "1"),
+                    "memory.min" | "memory.low" | "memory.high" | "memory.swap.max" => *val == "max" || val.parse::<u64>().is_ok(),
+                    "cpu.weight" => val.parse::<u64>().is_ok_and(|w| (1..=10_000).contains(&w)),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(bad(line));
+                }
+                o.cgroup_unified.push(((*key).to_owned(), (*val).to_owned()));
             }
             _ => return Err(bad(line)),
         }

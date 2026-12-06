@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use tonic::Status;
 
 /// Pods, containers in a pod, containers in all (DESIGN.md 9.5).
-pub const MAX_PODS: usize = 256;
+pub const MAX_PODS: usize = 4096;
 pub const MAX_PER_POD: usize = 64;
-pub const MAX_CONTAINERS: usize = 1024;
+pub const MAX_CONTAINERS: usize = 8192;
 
 pub type Labels = BTreeMap<String, String>;
 
@@ -328,6 +328,21 @@ impl Store {
         self.save(&next)?;
         *r = next;
         Ok(out)
+    }
+
+    /// Mutates records in memory without saving to disk; callers batching many
+    /// updates (e.g. startup keeper adoption) call [`flush`] once at the end.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn mutate_deferred<T>(&self, f: impl FnOnce(&mut Records) -> T) -> T {
+        let mut r = self.lock();
+        f(&mut r)
+    }
+
+    /// Atomically persists the current in-memory records to disk.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn flush(&self) -> Result<(), Status> {
+        let r = self.lock();
+        self.save(&r)
     }
 }
 
