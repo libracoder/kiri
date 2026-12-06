@@ -130,6 +130,9 @@ pub struct Own<'a> {
     /// The user the exec runs as, as the container's (`name` or `uid:gid`),
     /// in place of the process spec's numbers.
     pub user: Option<String>,
+    /// Control link that owns this task (`LinkId::AGENT` outside node mode, or
+    /// the pod's keeper link in node mode; Piece 3b-2c).
+    pub link_id: crate::daemon::vmlink::LinkId,
 }
 
 /// A process's state, as the CRI reads it.
@@ -458,12 +461,12 @@ fn create_inner(ctx: &Ctx, ns: &str, r: CreateTaskRequest, peer: Option<Peer>, o
         return Err(Status::invalid_argument("the task's terminal must match the spec's process.terminal"));
     }
     let id = snap.id.clone();
-    let (pio, adjust) = match own {
+    let (pio, adjust, link_id) = match own {
         Some(o) => {
             let pio = (o.io)(&id)?;
-            (pio, Some((o.adjust, o.stdin)))
+            (pio, Some((o.adjust, o.stdin)), o.link_id)
         }
-        None => (proc_io(ctx, peer.clone(), &id, &r.stdin, &r.stdout, &r.stderr, r.terminal)?, None),
+        None => (proc_io(ctx, peer.clone(), &id, &r.stdin, &r.stdout, &r.stderr, r.terminal)?, None, crate::daemon::vmlink::LinkId::AGENT),
     };
     let mut spec = lowered.spec;
     spec.tty = r.terminal;
@@ -508,7 +511,7 @@ fn create_inner(ctx: &Ctx, ns: &str, r: CreateTaskRequest, peer: Option<Peer>, o
     if let Some(ref cg) = custom_cg {
         ctx.cgroups.register(&id, cg);
     }
-    ctx.engine.create_owned(&id, spec, layers).map_err(|e| {
+    ctx.engine.create_owned_on_link(&id, spec, layers, link_id).map_err(|e| {
         if custom_cg.is_some() {
             ctx.cgroups.unregister(&id);
         }

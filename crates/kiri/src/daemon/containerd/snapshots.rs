@@ -485,6 +485,13 @@ pub fn remove(ctx: &Ctx, ns: &str, key: &str) -> Result<(), Error> {
 pub fn drop_files(ctx: &Ctx, ns: &str, s: &Snapshot) {
     let _ = layerfs::remove_view(&view_dir(ns, &s.id));
     if s.kind == SnapKind::Active && s.used {
+        // Piece 3o-3: in node mode, CRI pod container roots live under
+        // `/var/lib/kiri/pods/<pod-id>/` and are removed via the pod's keeper,
+        // never via the node agent's `Remove`.
+        #[cfg(target_os = "linux")]
+        if crate::node::node_mode() && ns == crate::daemon::cri::NS {
+            return;
+        }
         ctx.engine.remove_writable(&s.id);
     }
 }

@@ -4715,6 +4715,8 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         owner: None,
         pod: None,
         pause: false,
+        pod_id: None,
+        netns_path: None,
     };
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
     drop(_blob_pins);

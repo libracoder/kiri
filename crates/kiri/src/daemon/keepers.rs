@@ -26,6 +26,7 @@ mod imp {
 
     use crate::daemon::engine::Engine;
     use crate::daemon::keeperlink::{KeeperEvent, KeeperLink};
+    use crate::daemon::vmlink::LinkId;
 
     const RECORD_FILE: &str = "keeper";
     const CTL_SOCK_FILE: &str = "ctl.sock";
@@ -34,6 +35,7 @@ mod imp {
 
     #[derive(Debug)]
     struct KeeperEntry {
+        link_id: LinkId,
         link: Arc<KeeperLink>,
         record: KeeperRecord,
     }
@@ -106,39 +108,56 @@ mod imp {
 
         /// Spawns a pod keeper via the node agent, connects to its `ctl.sock`,
         /// verifies its `SO_PEERCRED` against its record, wraps it in a
-        /// [`KeeperLink`], and completes `Attach`.
-        pub fn start_for_pod(&self, engine: &Engine, pod_id: &str, cgroup_parent: &str) -> io::Result<KeeperRecord> {
+        /// [`KeeperLink`], completes `Attach`, and registers the link on
+        /// `engine` so container-scoped calls and events route to it (Piece 3b-2b).
+        pub fn start_for_pod(
+            &self,
+            engine: &Arc<Engine>,
+            pod_id: &str,
+            cgroup_parent: &str,
+        ) -> io::Result<(LinkId, Arc<KeeperLink>, KeeperRecord)> {
             self.ensure_daemon_lock()?;
             let (pid, starttime) = engine
                 .spawn_keeper(pod_id, cgroup_parent)
                 .map_err(|e| io::Error::other(format!("spawn keeper for pod {pod_id}: {e:?}")))?;
-            let (link, record) = connect_verified(&self.root, pod_id, Some(pid), Some(starttime), |_| {})?;
+            let link_id = engine.alloc_link_id();
+            let weak = Arc::downgrade(engine);
+            let (link, record) = connect_verified(&self.root, pod_id, Some(pid), Some(starttime), move |ev| {
+                if let Some(eng) = weak.upgrade() {
+                    eng.dispatch_keeper_event(link_id, ev);
+                }
+            })?;
+            engine.register_keeper_link(link_id, link.clone());
             self.entries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(pod_id.to_owned(), KeeperEntry { link, record: record.clone() });
-            Ok(record)
+                .insert(pod_id.to_owned(), KeeperEntry { link_id, link: link.clone(), record: record.clone() });
+            Ok((link_id, link, record))
         }
 
-        /// Sends `Shutdown` to a pod's keeper (removing it from the map) and
-        /// waits briefly for its pod directory to disappear.
-        pub fn stop_for_pod(&self, pod_id: &str) -> io::Result<()> {
+        /// Sends `Shutdown` to a pod's keeper (removing it from the map and
+        /// unregistering its `LinkId` from `engine`) and waits briefly for its
+        /// pod directory to disappear.
+        pub fn stop_for_pod(&self, engine: &Engine, pod_id: &str) -> io::Result<()> {
             let entry = self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(pod_id);
-            let link = match entry {
-                Some(e) => e.link,
+            let (link_id, link) = match entry {
+                Some(e) => (Some(e.link_id), e.link),
                 None => {
                     let pod_dir = self.root.join(pod_id);
                     if !pod_dir.join(CTL_SOCK_FILE).exists() {
                         return Ok(());
                     }
                     match connect_verified(&self.root, pod_id, None, None, |_| {}) {
-                        Ok((l, _)) => l,
+                        Ok((l, _)) => (None, l),
                         Err(_) => return Ok(()),
                     }
                 }
             };
             let _ = link.shutdown(Duration::from_secs(5));
             link.close();
+            if let Some(id) = link_id {
+                engine.unregister_link(id);
+            }
             drop(link);
 
             let pod_dir = self.root.join(pod_id);
@@ -149,13 +168,51 @@ mod imp {
             Ok(())
         }
 
-        #[allow(dead_code)]
+        pub fn link_id(&self, pod_id: &str) -> Option<LinkId> {
+            self.entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(pod_id)
+                .map(|e| e.link_id)
+        }
+
         pub fn link(&self, pod_id: &str) -> Option<Arc<KeeperLink>> {
             self.entries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(pod_id)
                 .map(|e| e.link.clone())
+        }
+
+        /// Removes a single pod container's root directory under
+        /// `/var/lib/kiri/pods/<pod_id>/<engine_id>` via the pod's keeper when
+        /// live, or directly on the host if the keeper has already exited —
+        /// never via the node agent (design.md K13, Piece 3o-3).
+        pub fn remove_container_root(&self, pod_id: &str, engine_id: &str) {
+            if let Some(link) = self.link(pod_id) {
+                if link.remove(engine_id).is_ok() {
+                    return;
+                }
+            }
+            if is_valid_pod_id(pod_id) && is_valid_pod_id(engine_id) {
+                let dir = pods_data_root().join(pod_id).join(engine_id);
+                unmount_and_remove_tree(&dir);
+            }
+        }
+
+        /// Removes the entire `/var/lib/kiri/pods/<pod_id>` directory when a
+        /// pod sandbox is removed (Piece 3o-3).
+        pub fn remove_pod_roots(&self, pod_id: &str) {
+            if !is_valid_pod_id(pod_id) {
+                return;
+            }
+            let pod_dir = pods_data_root().join(pod_id);
+            if let Ok(entries) = std::fs::read_dir(&pod_dir) {
+                for entry in entries.flatten() {
+                    unmount_and_remove_tree(&entry.path());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&pod_dir);
         }
 
         #[allow(dead_code)]
@@ -298,6 +355,29 @@ mod imp {
             return None;
         }
         fields.nth(18)?.parse().ok()
+    }
+
+    fn pods_data_root() -> PathBuf {
+        let base = match std::env::var_os("KIRI_AGENT_DATA") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => PathBuf::from("/var/lib/kiri"),
+        };
+        base.join("pods")
+    }
+
+    fn unmount_and_remove_tree(base: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let rootfs = base.join("rootfs");
+        if let Ok(c) = CString::new(rootfs.as_os_str().as_bytes()) {
+            for _ in 0..8 {
+                // SAFETY: valid NUL-terminated path; lazy unmount on a pod rootfs.
+                if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) } != 0 {
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     fn ensure_keeper_root(root: &Path) -> io::Result<()> {

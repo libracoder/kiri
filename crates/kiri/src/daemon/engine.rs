@@ -975,6 +975,14 @@ pub struct Spec {
     /// A CRI pod's holder: no program runs (`run_flags::PAUSE`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pause: bool,
+    /// CRI pod sandbox ID carried in `net_opts::POD_ID` for keeper-scoped `Run`
+    /// requests (Pieces 3o-1, 3b-2b, 3b-2c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_id: Option<String>,
+    /// Pinned pod network namespace path (`/run/netns/kiri-<pod-id>`) carried
+    /// in `net_opts::NETNS_PATH` for node-mode pod holders (Pieces 4c, 3b-2b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns_path: Option<String>,
     /// `--volumes-from` as given, for inspect; the mounts it brought are in
     /// `mounts` and `mount_info` with the others.
     #[serde(default)]
@@ -2610,6 +2618,230 @@ pub(super) struct GuestNetFixture {
 
 type AttachedNet = (super::network::Network, [u8; 4], Option<[u8; 16]>);
 
+/// A container-scoped control link: either the VM/node agent ([`VmLink`]) or a
+/// per-pod keeper ([`super::keeperlink::KeeperLink`], design.md K14, Piece 3b-2b).
+#[derive(Clone)]
+pub(crate) enum ContainerLink {
+    Vm(Arc<VmLink>),
+    #[cfg(unix)]
+    Keeper(Arc<super::keeperlink::KeeperLink>),
+}
+
+#[cfg(unix)]
+fn keeper_io_err(e: super::keeperlink::KeeperLinkError) -> io::Error {
+    match e {
+        super::keeperlink::KeeperLinkError::DeadlineExceeded => io::Error::new(io::ErrorKind::TimedOut, "keeper request deadline exceeded"),
+        super::keeperlink::KeeperLinkError::Unavailable => io::Error::new(io::ErrorKind::WouldBlock, "keeper busy (outbox full)"),
+        super::keeperlink::KeeperLinkError::Closed(why) => io::Error::new(io::ErrorKind::BrokenPipe, format!("keeper link closed: {why}")),
+        super::keeperlink::KeeperLinkError::Remote(msg) => io::Error::other(msg),
+    }
+}
+
+#[cfg(unix)]
+const KEEPER_LONG_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(unix)]
+const KEEPER_FAST_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl ContainerLink {
+    fn as_vm(&self) -> Option<&Arc<VmLink>> {
+        match self {
+            ContainerLink::Vm(vm) => Some(vm),
+            #[cfg(unix)]
+            ContainerLink::Keeper(_) => None,
+        }
+    }
+
+    fn require_vm(&self, what: &str) -> io::Result<&Arc<VmLink>> {
+        self.as_vm()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, format!("{what} is not supported on a pod keeper")))
+    }
+
+    fn is_disconnected(&self) -> bool {
+        match self {
+            ContainerLink::Vm(vm) => vm.is_disconnected(),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.is_closed(),
+        }
+    }
+
+    fn is_lost(&self) -> bool {
+        match self {
+            ContainerLink::Vm(vm) => vm.is_lost(),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.is_closed(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        id: &str,
+        layers: &[String],
+        argv: &[String],
+        env: &[String],
+        cwd: &str,
+        user: &str,
+        hostname: &str,
+        flags: u32,
+        net: kiri_proto::Net<'_, String>,
+        mounts: &[String],
+        limits: &kiri_proto::Limits,
+        caps: u64,
+        opts: &[String],
+        seccomp: &[u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<u32> {
+        match self {
+            ContainerLink::Vm(vm) => vm.run(id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits, caps, opts, seccomp, cancel),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => {
+                let (pid, mut starting) = k
+                    .run(
+                        id,
+                        |o| {
+                            kiri_proto::encode_run(
+                                o, id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits, caps, opts, seccomp,
+                            );
+                        },
+                        KEEPER_LONG_TIMEOUT,
+                    )
+                    .map_err(keeper_io_err)?;
+                while starting {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = k.cancel_start(id);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    let (_, still) = k.await_start(id, KEEPER_LONG_TIMEOUT).map_err(keeper_io_err)?;
+                    starting = still;
+                }
+                Ok(pid)
+            }
+        }
+    }
+
+    fn cancel_start(&self, id: &str) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.cancel_start(id),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.cancel_start(id).map_err(keeper_io_err),
+        }
+    }
+
+    fn go(&self, id: &str) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.go(id),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.go(id, KEEPER_FAST_TIMEOUT).map_err(keeper_io_err),
+        }
+    }
+
+    fn kill(&self, id: &str, signal: u32) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.kill(id, signal),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.kill(id, signal).map_err(keeper_io_err),
+        }
+    }
+
+    fn remove(&self, id: &str) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.remove(id),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.remove(id).map_err(keeper_io_err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec(
+        &self,
+        container_id: &str,
+        exec_id: &str,
+        argv: &[String],
+        env: &[String],
+        cwd: &str,
+        user: &str,
+        flags: u32,
+        caps: u64,
+        opts: &[String],
+    ) -> io::Result<u32> {
+        match self {
+            ContainerLink::Vm(vm) => vm.exec(container_id, exec_id, argv, env, cwd, user, flags, caps, opts),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k
+                .exec(
+                    exec_id,
+                    |o| kiri_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts),
+                    KEEPER_LONG_TIMEOUT,
+                )
+                .map_err(keeper_io_err),
+        }
+    }
+
+    fn start_exec(&self, id: &str) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.start_exec(id),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.start_exec(id, KEEPER_FAST_TIMEOUT).map_err(keeper_io_err),
+        }
+    }
+
+    fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.input(id, data),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.input(id, data).map_err(keeper_io_err),
+        }
+    }
+
+    fn close_stdin(&self, id: &str) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.close_stdin(id),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.close_stdin(id).map_err(keeper_io_err),
+        }
+    }
+
+    fn resize(&self, id: &str, rows: u16, cols: u16) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.resize(id, rows, cols),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.resize(id, rows, cols).map_err(keeper_io_err),
+        }
+    }
+
+    fn update(&self, id: &str, limits: kiri_proto::Limits) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.update(id, limits),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.update(id, limits, KEEPER_FAST_TIMEOUT).map_err(keeper_io_err),
+        }
+    }
+
+    fn freeze(&self, id: &str, paused: bool) -> io::Result<()> {
+        match self {
+            ContainerLink::Vm(vm) => vm.freeze(id, paused),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.freeze(id, paused, KEEPER_FAST_TIMEOUT).map_err(keeper_io_err),
+        }
+    }
+
+    fn container_stats(&self, id: &str) -> io::Result<kiri_proto::ContainerStats> {
+        match self {
+            ContainerLink::Vm(vm) => vm.container_stats(id),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.stats(id, KEEPER_FAST_TIMEOUT).map_err(keeper_io_err),
+        }
+    }
+
+    fn top(&self, id: &str) -> io::Result<Vec<String>> {
+        match self {
+            ContainerLink::Vm(vm) => vm.top(id),
+            #[cfg(unix)]
+            ContainerLink::Keeper(k) => k.top(id, KEEPER_FAST_TIMEOUT).map_err(keeper_io_err),
+        }
+    }
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     pub plugins: Arc<crate::plugins::Plugins>,
@@ -2618,7 +2850,9 @@ pub struct Engine {
     link: Mutex<Option<Arc<VmLink>>>,
     /// Non-agent links (one per pod keeper), keyed by [`LinkId`].
     /// [`LinkId::AGENT`] stays in `link` so VM sleep and recovery are unchanged.
-    links: Mutex<HashMap<LinkId, Arc<VmLink>>>,
+    links: Mutex<HashMap<LinkId, ContainerLink>>,
+    /// Monotonic allocator for non-zero pod-keeper [`LinkId`]s.
+    next_link_id: std::sync::atomic::AtomicU64,
     /// Serialises retirement and boot without blocking access to the link.
     waking: Mutex<()>,
     #[cfg(test)]
@@ -2924,6 +3158,7 @@ impl Engine {
             plugins,
             link: Mutex::new(None),
             links: Mutex::new(HashMap::new()),
+            next_link_id: std::sync::atomic::AtomicU64::new(1),
             waking: Mutex::new(()),
             #[cfg(test)]
             boot_attempts: std::sync::atomic::AtomicUsize::new(0),
@@ -3399,10 +3634,50 @@ impl Engine {
         self.link.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|vm| !vm.is_disconnected()).cloned()
     }
 
+    /// Allocates a fresh non-zero [`LinkId`] for a pod keeper.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn alloc_link_id(&self) -> LinkId {
+        LinkId(self.next_link_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Registers a pod keeper link under `id` so container-scoped calls route to it.
+    #[cfg(unix)]
+    pub fn register_keeper_link(&self, id: LinkId, link: Arc<super::keeperlink::KeeperLink>) {
+        debug_assert!(!id.is_agent());
+        self.links.lock().unwrap_or_else(|e| e.into_inner()).insert(id, ContainerLink::Keeper(link));
+    }
+
+    /// Unregisters a pod keeper link when its pod stops.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn unregister_link(&self, id: LinkId) {
+        if !id.is_agent() {
+            self.links.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+    }
+
+    /// Translates unsolicited [`super::keeperlink::KeeperEvent`]s from keeper
+    /// `link_id` into engine events (Piece 3b-2b). Until Piece 3c-2c, a closed
+    /// keeper link is treated as `Event::Lost` (matching keepers exiting on EOF).
+    #[cfg(unix)]
+    pub fn dispatch_keeper_event(&self, link_id: LinkId, ev: super::keeperlink::KeeperEvent<'_>) {
+        match ev {
+            super::keeperlink::KeeperEvent::Output { id, stream, data } => {
+                self.on_event(link_id, Event::Output { id, stream, data });
+            }
+            super::keeperlink::KeeperEvent::Exited { id, code, oom } => {
+                self.on_event(link_id, Event::Exited { id, code, oom });
+            }
+            super::keeperlink::KeeperEvent::InputConsumed { .. } => {}
+            super::keeperlink::KeeperEvent::Closed => {
+                self.on_event(link_id, Event::Lost);
+            }
+        }
+    }
+
     /// The link stored under `id`, even if already disconnected (for `is_lost`).
-    fn raw_link(&self, id: LinkId) -> Option<Arc<VmLink>> {
+    fn raw_link(&self, id: LinkId) -> Option<ContainerLink> {
         if id.is_agent() {
-            self.link.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            self.link.lock().unwrap_or_else(|e| e.into_inner()).clone().map(ContainerLink::Vm)
         } else {
             self.links.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
         }
@@ -3410,29 +3685,29 @@ impl Engine {
 
     /// The link for `id`: boots the agent VM for [`LinkId::AGENT`], or returns
     /// the registered pod-keeper link.
-    fn link_of(&self, id: LinkId) -> io::Result<Arc<VmLink>> {
+    fn link_of(&self, id: LinkId) -> io::Result<ContainerLink> {
         if id.is_agent() {
-            return self.vm();
+            return self.vm().map(ContainerLink::Vm);
         }
         self.links
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
-            .filter(|vm| !vm.is_lost())
+            .filter(|l| !l.is_lost())
             .cloned()
             .ok_or_else(|| io::Error::other("the pod keeper stopped"))
     }
 
     /// The link for `id` if it is up; never boots the agent VM.
-    fn awake_link_of(&self, id: LinkId) -> Option<Arc<VmLink>> {
+    fn awake_link_of(&self, id: LinkId) -> Option<ContainerLink> {
         if id.is_agent() {
-            return self.awake();
+            return self.awake().map(ContainerLink::Vm);
         }
         self.links
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
-            .filter(|vm| !vm.is_disconnected())
+            .filter(|l| !l.is_disconnected())
             .cloned()
     }
 
@@ -3451,15 +3726,15 @@ impl Engine {
             .map_or(LinkId::AGENT, |c| c.link)
     }
 
-    fn container_link(&self, id: &str) -> io::Result<Arc<VmLink>> {
+    fn container_link(&self, id: &str) -> io::Result<ContainerLink> {
         self.link_of(self.container_link_id(id))
     }
 
-    fn awake_container_link(&self, id: &str) -> Option<Arc<VmLink>> {
+    fn awake_container_link(&self, id: &str) -> Option<ContainerLink> {
         self.awake_link_of(self.container_link_id(id))
     }
 
-    fn proc_link(&self, id: &str) -> io::Result<Arc<VmLink>> {
+    fn proc_link(&self, id: &str) -> io::Result<ContainerLink> {
         self.link_of(self.proc_link_id(id))
     }
 
@@ -6077,10 +6352,15 @@ impl Engine {
         Ok(diff_ids)
     }
 
-    /// Records a containerd task's container, with the engine id `id` (its
-    /// active snapshot's, so the guest's writable layer is the snapshot's)
-    /// and `layers` top first. The guest must have the layers already.
+    /// Records a containerd task's container on [`LinkId::AGENT`].
     pub fn create_owned(&self, id: &str, spec: Spec, layers: Vec<String>) -> Result<(), Error> {
+        self.create_owned_on_link(id, spec, layers, LinkId::AGENT)
+    }
+
+    /// Records a containerd/CRI task's container on a specific [`LinkId`]
+    /// (`LinkId::AGENT` outside node mode, or the pod's keeper link in node
+    /// mode; Pieces 3b-2b, 3b-2c).
+    pub fn create_owned_on_link(&self, id: &str, spec: Spec, layers: Vec<String>, link: LinkId) -> Result<(), Error> {
         if spec.owner.is_none() || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::BadRequest("not a task's container".into()));
         }
@@ -6096,7 +6376,7 @@ impl Engine {
                 lifecycle: Arc::new(Mutex::new(0)),
                 names_sync: Arc::default(),
                 start_gate: Arc::default(),
-                link: LinkId::AGENT,
+                link,
                 id: id.to_owned(),
                 name: format!("{OWNED_KEY}{id}"),
                 layers,
@@ -6240,7 +6520,7 @@ impl Engine {
         // Retirement and boot own no container lock. A manual action can
         // invalidate this attempt while the previous VM is stopping.
         let prepared = if link.is_agent() {
-            self.vm_inner(reason == Start::VmRecovery)
+            self.vm_inner(reason == Start::VmRecovery).map(ContainerLink::Vm)
         } else {
             self.link_of(link)
         };
@@ -6267,7 +6547,7 @@ impl Engine {
     /// this attempt keeps it until the guest has the process, so a stop,
     /// kill or remove acts on it only then, and lets go before handing
     /// over input sent ahead of the start (see below).
-    fn start_on_vm(&self, key: &str, reason: Start, vm: Arc<VmLink>, starting: MutexGuard<'_, u64>) -> Result<(), Error> {
+    fn start_on_vm(&self, key: &str, reason: Start, vm: ContainerLink, starting: MutexGuard<'_, u64>) -> Result<(), Error> {
         let mut starting = Some(starting);
         let (id, layers, argv, mut spec, size, gate) = {
             let mut st = self.lock();
@@ -6404,8 +6684,11 @@ impl Engine {
             flags |= run_flags::PID_HOST;
         }
         // The network's subnet, checked against the host's once more before
-        // its first container (#489).
-        let net = {
+        // its first container (#489). A node-mode pod holder with a pinned
+        // netns (`spec.netns_path`) skips Kiri's bridge and IPAM entirely.
+        let net = if spec.netns_path.is_some() {
+            None
+        } else {
             let mut nets = self.lock_networks();
             match nets.settle(&spec.network_mode) {
                 Ok(()) => nets.find(&spec.network_mode).cloned(),
@@ -6520,7 +6803,7 @@ impl Engine {
                 flags |= run_flags::NET_NONE;
                 (String::new(), [0; 4], 0, [0; 4])
             }
-            None if joined.is_some() => (String::new(), [0; 4], 0, [0; 4]),
+            None if joined.is_some() || spec.netns_path.is_some() => (String::new(), [0; 4], 0, [0; 4]),
             None => {
                 let e = Error::NotFound(format!("network {} not found", spec.network_mode));
                 self.fail_start(&id, &spec, &e);
@@ -6577,6 +6860,12 @@ impl Engine {
         let mut opts = net_opts(&spec, joined.as_deref(), &domainname);
         opts.extend(net6_opts);
         opts.extend(pid_joined.map(|t| format!("{}={t}", kiri_proto::net_opts::PIDNS)));
+        if let Some(ref pod_id) = spec.pod_id {
+            opts.push(format!("{}={pod_id}", kiri_proto::net_opts::POD_ID));
+        }
+        if let Some(ref netns_path) = spec.netns_path {
+            opts.push(format!("{}={netns_path}", kiri_proto::net_opts::NETNS_PATH));
+        }
         // A CRI pod's container: its holder's namespaces (or a target's PID one).
         if let Some(pod) = &spec.pod {
             for (key, target) in [(kiri_proto::net_opts::IPCNS, &pod.ipc), (kiri_proto::net_opts::UTSNS, &pod.uts), (kiri_proto::net_opts::PIDNS, &pod.pid)] {
@@ -6608,7 +6897,9 @@ impl Engine {
         if let Some(opt) = machine_devsync_opt(&container_name, &spec) {
             host_opts.push(opt);
         }
-        if let Err(e) = self.restore_layers(&vm, &layers) {
+        if let Some(agent_vm) = vm.as_vm()
+            && let Err(e) = self.restore_layers(agent_vm, &layers)
+        {
             self.fail_start(&id, &spec, &e);
             return Err(e);
         }
@@ -6658,8 +6949,16 @@ impl Engine {
             && !cancelled()
             && is_missing_unpacked_layer_error(&e.to_string())
         {
-            vm.forget_layers(&layers);
-            if let Err(restore_err) = self.restore_layers(&vm, &layers) {
+            let restore_res = if let Some(agent_vm) = vm.as_vm() {
+                agent_vm.forget_layers(&layers);
+                self.restore_layers(agent_vm, &layers)
+            } else {
+                self.vm().map_err(Error::Io).and_then(|agent_vm| {
+                    agent_vm.forget_layers(&layers);
+                    self.restore_layers(&agent_vm, &layers)
+                })
+            };
+            if let Err(restore_err) = restore_res {
                 self.fail_start(&id, &spec, &restore_err);
                 return Err(restore_err);
             }
@@ -6714,12 +7013,12 @@ impl Engine {
             }
             return Err(Error::Io(e));
         }
-        if attach_extra_nets {
+        if attach_extra_nets && let Some(agent_vm) = vm.as_vm() {
             for (i, extra) in spec.extra_networks.iter().enumerate() {
                 let n = i as u32 + 1;
                 let sync = self.names_sync(&id);
                 let _order = sync.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                match self.attach_network(Some(&vm), &id, n, extra, false) {
+                match self.attach_network(Some(agent_vm), &id, n, extra, false) {
                     Ok((net, ip, ip6)) => {
                         if let Some(c) = self.lock().containers.get_mut(&id) {
                             c.extra_ips.push((net.name.clone(), ip));
@@ -6752,7 +7051,10 @@ impl Engine {
         // discarded at start as on Docker and the container binds them itself
         // (#764); on macOS it runs in the VM's network namespace, so the Mac
         // still forwards to 127.0.0.1 there.
-        if let Err(e) = self.publish_started_ports(Some(&vm), &id, &spec.ports) {
+        if spec.netns_path.is_none()
+            && let Some(agent_vm) = vm.as_vm()
+            && let Err(e) = self.publish_started_ports(Some(agent_vm), &id, &spec.ports)
+        {
             // Docker refuses to run a container whose ports clash:
             // no `start` for it.
             if let Some(c) = self.lock().containers.get_mut(&id) {
@@ -7301,25 +7603,25 @@ impl Engine {
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_stat(&self, id: &str, path: &str) -> io::Result<super::vmlink::FileInfo> {
-        self.container_link(id)?.fs_stat(id, path)
+        self.container_link(id)?.require_vm("fs_stat")?.fs_stat(id, path)
     }
 
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_list(&self, id: &str, path: &str) -> io::Result<Vec<super::vmlink::FileInfo>> {
-        self.container_link(id)?.fs_list(id, path)
+        self.container_link(id)?.require_vm("fs_list")?.fs_list(id, path)
     }
 
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_read(&self, id: &str, path: &str, offset: u64, len: u32) -> io::Result<Vec<u8>> {
-        self.container_link(id)?.fs_read(id, path, offset, len)
+        self.container_link(id)?.require_vm("fs_read")?.fs_read(id, path, offset, len)
     }
 
     /// For the Finder view (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fs_read_link(&self, id: &str, path: &str) -> io::Result<Vec<u8>> {
-        self.container_link(id)?.fs_read_link(id, path)
+        self.container_link(id)?.require_vm("fs_read_link")?.fs_read_link(id, path)
     }
 
     /// A stream into the guest relay towards `ip:port`.
@@ -7553,14 +7855,14 @@ impl Engine {
     /// (crates/kiri-init/src/linux/peerio.rs). The stream then carries the
     /// file's bytes. `flags`: `kiri_proto::peer_open`.
     pub fn peer_open(&self, container: &str, pid: u32, path: &str, flags: u32) -> Result<kiri_vmm::VsockStream, Error> {
-        let link = self
+        let _link = self
             .lock()
             .containers
             .get(container)
             .filter(|c| c.status == Status::Running)
             .map(|c| c.link)
             .ok_or_else(|| Error::NotFound(format!("the client's container {} is not running", &container[..container.len().min(12)])))?;
-        let vm = self.link_of(link)?;
+        let vm = self.vm()?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
         kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::PEER_OPEN, container, path, flags, &[pid.to_string()], &[]);
@@ -7982,12 +8284,13 @@ impl Engine {
         }
     }
 
-    fn container_link_or_test(&self, id: &str) -> Result<Option<Arc<VmLink>>, Error> {
+    fn container_link_or_test(&self, id: &str, what: &str) -> Result<Option<Arc<VmLink>>, Error> {
         #[cfg(test)]
         if self.guest_net_fixture.get().is_some() {
             return Ok(None);
         }
-        Ok(self.container_link(id).map(Some)?)
+        let link = self.container_link(id)?;
+        Ok(Some(link.require_vm(what)?.clone()))
     }
 
     fn awake_container_link_or_test(&self, id: &str) -> Option<Option<Arc<VmLink>>> {
@@ -7995,7 +8298,7 @@ impl Engine {
         if self.guest_net_fixture.get().is_some() {
             return Some(None);
         }
-        self.awake_container_link(id).map(Some)
+        self.awake_container_link(id).and_then(|l| l.as_vm().cloned()).map(Some)
     }
 
     fn vm_or_test(&self) -> Result<Option<Arc<VmLink>>, Error> {
@@ -8242,7 +8545,7 @@ impl Engine {
             let ports = if needs_publish { c.spec.ports.clone() } else { Vec::new() };
             (n, was_left_all, ports)
         };
-        let vm = self.container_link_or_test(&id)?;
+        let vm = self.container_link_or_test(&id, "network connect")?;
         let (attached_net, ip, ip6) = self.attach_network(vm.as_ref(), &id, n, &extra, was_left_all)?;
         let fw = if !ports.is_empty() && !attached_net.internal {
             let started = bridge_host_binding(Some(&attached_net), &ports)
@@ -8505,7 +8808,7 @@ impl Engine {
             return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
         }
         let mode = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
-        let lines = self.container_link(&id)?.listening(&id)?;
+        let lines = self.container_link(&id)?.require_vm("listening")?.listening(&id)?;
         let (reach, local) = super::ports::listening(&lines, mode == "host");
         // With no network of its own to forward into (none, another container's,
         // or host networking on Linux where the container is already in the
@@ -8552,7 +8855,7 @@ impl Engine {
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
         if let Some((target, new_default, old_default)) = forwarding {
-            let vm = self.container_link_or_test(&id)?;
+            let vm = self.container_link_or_test(&id, "set_ports")?;
             match self.start_container_ports(vm.as_ref(), &id, &ports, target, new_default) {
                 Ok(fw) => {
                     let mut st = self.lock();
@@ -8664,7 +8967,7 @@ impl Engine {
         let updates = self.dns_names_after_rename(&id);
         // No update for a stopped container, and never a VM woken for one.
         if !updates.is_empty()
-            && let Some(vm) = self.awake_container_link(&id)
+            && let Some(vm) = self.awake_container_link(&id).and_then(|l| l.as_vm().cloned())
         {
             for (bridge, ip, ip6, v4, names) in updates {
                 if let Err(e) = vm.dns_rename(&id, &bridge, ip, ip6, v4, &names) {
@@ -9180,7 +9483,7 @@ impl Engine {
     /// included, as an exec sees it: `Some("")` when it is not there, None
     /// when it could not be read (the exec's own start then looks).
     fn read_container_file(&self, container_id: &str, path: &str) -> Option<String> {
-        let vm = self.awake_container_link(container_id)?;
+        let vm = self.awake_container_link(container_id)?.as_vm()?.clone();
         let mut text = Vec::new();
         // The guest gives at most 512 KiB a read; a passwd file of 4 MiB is
         // more than any image has.
@@ -11112,7 +11415,7 @@ impl Engine {
     /// Daemon shutdown and Kiri's Stop: every running container gets its
     /// stop signal and its own stop timeout, as `docker stop` would, then
     /// SIGKILL, all at once. Returns the ones still running after SIGKILL.
-    fn stop_together(&self, vm: &VmLink, ids: &[String], how: Stopping) -> Vec<String> {
+    fn stop_together(&self, vm: &ContainerLink, ids: &[String], how: Stopping) -> Vec<String> {
         let engine = how == Stopping::Engine;
         let t0 = std::time::Instant::now();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -15624,6 +15927,8 @@ mod volume_remove_tests {
             owner: None,
             pod: None,
             pause: false,
+            pod_id: None,
+            netns_path: None,
         };
 
         let log_dir = dir.join("containers").join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");

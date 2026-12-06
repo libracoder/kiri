@@ -164,7 +164,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     let host_pid = nso.pid == pb::NamespaceMode::Node as i32;
     let host_ipc = nso.ipc == pb::NamespaceMode::Node as i32;
     let id = engine::random_hex(32);
-    let spec = holder_spec(&id, &c, host_network, host_pid, host_ipc)?;
+    let mut spec = holder_spec(&id, &c, host_network, host_pid, host_ipc)?;
     let rec = pod_rec(id.clone(), r.runtime_handler.clone(), &c, &md, &linux, &nso);
     // The name is reserved while the record lives (containerd's rule).
     ctx.cri.store.mutate(|recs| {
@@ -181,29 +181,56 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     let holder_cg = format!("{cg_parent}/{id}");
     ctx.cgroups.register(&id, &holder_cg);
     #[cfg(target_os = "linux")]
-    let keeper_started = if crate::node::node_mode() {
-        if let Err(e) = ctx.keepers.start_for_pod(&ctx.engine, &id, &cg_parent) {
-            ctx.cgroups.unregister(&id);
-            let _ = ctx.cri.store.mutate(|recs| {
-                recs.pods.remove(&id);
-                Ok(())
-            });
-            return Err(Status::failed_precondition(format!("pod keeper: {e}")));
+    let (link_id, keeper_started) = if crate::node::node_mode() {
+        let (lid, klink, _rec) = match ctx.keepers.start_for_pod(&ctx.engine, &id, &cg_parent) {
+            Ok(v) => v,
+            Err(e) => {
+                ctx.cgroups.unregister(&id);
+                let _ = ctx.cri.store.mutate(|recs| {
+                    recs.pods.remove(&id);
+                    Ok(())
+                });
+                return Err(Status::failed_precondition(format!("pod keeper: {e}")));
+            }
+        };
+        spec.pod_id = Some(id.clone());
+        if !host_network {
+            match klink.netns_pin(Duration::from_secs(10)) {
+                Ok((pin_path, _ino)) => {
+                    spec.netns_path = Some(pin_path);
+                    spec.network_mode = "none".into();
+                }
+                Err(e) => {
+                    ctx.cgroups.unregister(&id);
+                    let _ = ctx.keepers.stop_for_pod(&ctx.engine, &id);
+                    let _ = ctx.cri.store.mutate(|recs| {
+                        recs.pods.remove(&id);
+                        Ok(())
+                    });
+                    return Err(Status::failed_precondition(format!("pod netns pin: {e}")));
+                }
+            }
         }
-        true
+        (lid, true)
     } else {
-        false
+        (crate::daemon::vmlink::LinkId::AGENT, false)
     };
-    let started = ctx.engine.create_owned(&id, spec, Vec::new()).and_then(|()| ctx.engine.start_owned(&id));
+    #[cfg(not(target_os = "linux"))]
+    let link_id = crate::daemon::vmlink::LinkId::AGENT;
+    let started = ctx.engine.create_owned_on_link(&id, spec, Vec::new(), link_id).and_then(|()| ctx.engine.start_owned(&id));
     if let Err(e) = started {
         let _ = ctx.engine.kill(&key(&id), 9);
         let _ = ctx.engine.forget_owned(&id);
         ctx.cgroups.unregister(&id);
-        ctx.engine.remove_writable(&id);
         #[cfg(target_os = "linux")]
         if keeper_started {
-            let _ = ctx.keepers.stop_for_pod(&id);
+            let _ = ctx.keepers.stop_for_pod(&ctx.engine, &id);
+            ctx.keepers.remove_pod_roots(&id);
+        } else {
+            ctx.engine.remove_writable(&id);
         }
+        #[cfg(not(target_os = "linux"))]
+        ctx.engine.remove_writable(&id);
         let _ = ctx.cri.store.mutate(|recs| {
             recs.pods.remove(&id);
             Ok(())
@@ -244,7 +271,7 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
     }
     #[cfg(target_os = "linux")]
     if crate::node::node_mode() {
-        let _ = ctx.keepers.stop_for_pod(&pod.id);
+        let _ = ctx.keepers.stop_for_pod(&ctx.engine, &pod.id);
     }
     ctx.cgroups.unregister(&pod.id);
     ctx.cri.store.mutate(|recs| {
@@ -278,6 +305,15 @@ pub fn remove(ctx: &Ctx, id: &str) -> Result<(), Status> {
         std::thread::sleep(Duration::from_millis(10));
     }
     ctx.engine.forget_owned(&pod.id).map_err(engine_err)?;
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode() {
+        // Piece 3o-3: pod roots live under /var/lib/kiri/pods/<pod-id>/; never
+        // send a pod holder's Remove to the node agent.
+        ctx.keepers.remove_pod_roots(&pod.id);
+    } else {
+        ctx.engine.remove_writable(&pod.id);
+    }
+    #[cfg(not(target_os = "linux"))]
     ctx.engine.remove_writable(&pod.id);
     ctx.cri.store.mutate(|recs| {
         recs.pods.remove(&pod.id);

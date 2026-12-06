@@ -819,7 +819,7 @@ pub fn create(ctx: &Ctx, r: pb::CreateContainerRequest, peer: Option<Peer>) -> R
         Ok(())
     });
     if let Err(e) = stored {
-        drop_meta(ctx, &id);
+        drop_meta(ctx, &id, Some(&pod.id));
         return Err(e);
     }
     super::event(ctx, &id, pb::ContainerEventType::ContainerCreatedEvent);
@@ -868,12 +868,27 @@ fn host_dirs(mounts: &[MountRec], peer: Option<&Peer>) {
     }
 }
 
-fn drop_meta(ctx: &Ctx, id: &str) {
+fn drop_meta(ctx: &Ctx, id: &str, pod_id: Option<&str>) {
+    #[cfg(target_os = "linux")]
+    let snap_engine_id = if crate::node::node_mode() {
+        ctx.meta.read(NS, |s| s.snapshots.get(id).map(|snap| snap.id.clone()))
+    } else {
+        None
+    };
     let _ = ctx.meta.mutate(NS, |s| {
         s.containers.remove(id);
         Ok(())
     });
     let _ = crate::daemon::containerd::snapshots::remove(ctx, NS, id);
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode()
+        && let (Some(pid), Some(eid)) = (pod_id, snap_engine_id)
+    {
+        // Piece 3o-3: send Remove{id} to the pod's keeper (never the node agent).
+        ctx.keepers.remove_container_root(pid, &eid);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pod_id;
 }
 
 #[allow(clippy::result_large_err)]
@@ -949,6 +964,18 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let apparmor = c.apparmor.clone();
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let id = c.id.clone();
+    #[cfg(target_os = "linux")]
+    let (link_id, keeper_pod_id) = if crate::node::node_mode() {
+        let lid = ctx
+            .keepers
+            .link_id(&pod.id)
+            .ok_or_else(|| Status::failed_precondition(format!("sandbox {} has no active keeper", pod.id)))?;
+        (lid, Some(pod.id.clone()))
+    } else {
+        (crate::daemon::vmlink::LinkId::AGENT, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (link_id, keeper_pod_id): (crate::daemon::vmlink::LinkId, Option<String>) = (crate::daemon::vmlink::LinkId::AGENT, None);
     let own = tasks::Own {
         io: Box::new(move |eid: &str| {
             let Some(op) = opener else { return Ok(None) };
@@ -959,6 +986,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
         stdin: c.stdin,
         adjust: Box::new(move |spec: &mut engine::Spec| {
             apply_start_spec(spec, &oci, &user, &pod_id, ipc_join, pid_join, stop_signal);
+            spec.pod_id = keeper_pod_id;
             if !spec.host_opts.is_object() {
                 spec.host_opts = json!({});
             }
@@ -989,6 +1017,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
             }
         }),
         user: None,
+        link_id,
     };
     if tasks::info(NS, &id, "").is_some() {
         // A task left from a failed start.
@@ -1122,7 +1151,7 @@ pub fn remove(ctx: &Ctx, id: &str) -> Result<(), Status> {
         }
     }
     ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&c.id);
-    drop_meta(ctx, &c.id);
+    drop_meta(ctx, &c.id, Some(&c.pod));
     ctx.cri.store.mutate(|recs| {
         recs.containers.remove(&c.id);
         Ok(())
@@ -1396,6 +1425,7 @@ pub fn exec(ctx: &Ctx, id: &str, cmd: Vec<String>, io: ExecIo) -> Result<(String
         stdin: io.stdin,
         adjust: Box::new(|_| {}),
         user: (!c.user.is_empty()).then(|| c.user.clone()),
+        link_id: crate::daemon::vmlink::LinkId::AGENT,
     };
     tasks::exec_own(ctx, NS, &c.id, &xid, &process, io.tty, own)?;
     if let Err(e) = tasks::start_process(ctx, NS, &c.id, &xid) {

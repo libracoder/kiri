@@ -326,6 +326,21 @@ impl KeeperLink {
         }
     }
 
+    pub fn await_start(&self, id: &str, timeout: Duration) -> Result<(u32, bool), KeeperLinkError> {
+        match self.call(|o| Msg::AwaitStart { id }.encode(o), timeout)? {
+            KeeperReply::Started { pid, starting, .. } => Ok((pid, starting)),
+            other => Err(KeeperLinkError::Remote(format!("expected Started, got {other:?}"))),
+        }
+    }
+
+    pub fn cancel_start(&self, id: &str) -> Result<(), KeeperLinkError> {
+        self.notify(|o| Msg::CancelStart { id }.encode(o))
+    }
+
+    pub fn start_exec(&self, id: &str, timeout: Duration) -> Result<(), KeeperLinkError> {
+        self.ack(|o| Msg::StartExec { id }.encode(o), timeout)
+    }
+
     pub fn go(&self, id: &str, timeout: Duration) -> Result<(), KeeperLinkError> {
         self.ack(|o| Msg::Go { id }.encode(o), timeout)
     }
