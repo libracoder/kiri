@@ -206,6 +206,129 @@ impl KeeperRecord {
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
 
+/// The host's check of a pod keeper's protocol: exact match in v1 (design.md K11).
+pub fn check_keeper_protocol(keeper: u16) -> Result<(), KeeperProtocolMismatch> {
+    if keeper == KEEPER_PROTOCOL {
+        Ok(())
+    } else {
+        Err(KeeperProtocolMismatch { keeper })
+    }
+}
+
+/// A keeper of another protocol version (see [`check_keeper_protocol`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeeperProtocolMismatch {
+    pub keeper: u16,
+}
+
+impl core::fmt::Display for KeeperProtocolMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "this node's keepers speak protocol {} and this Kiri needs {KEEPER_PROTOCOL}: drain the node (`kubectl drain <node> --ignore-daemonsets`), then run `kiri keeper restart`",
+            self.keeper
+        )
+    }
+}
+
+/// One process or kept-exit entry reported inside a frozen `Msg::Inventory`
+/// `StrList` frame (design.md K5, Pieces 3c-1 & 3m).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeeperInventoryEntry {
+    pub id: alloc::string::String,
+    /// `"holder"` or `"container"`.
+    pub kind: alloc::string::String,
+    pub pid: u32,
+    pub starttime: u64,
+    pub cgroup: alloc::string::String,
+    pub netns_inode: u64,
+    /// `"running"`, `"held"`, `"frozen"`, or `"exited"`.
+    pub state: alloc::string::String,
+    pub exit_code: i32,
+    pub oom_killed: bool,
+    pub exited_at_ns: i64,
+    pub layers: alloc::vec::Vec<alloc::string::String>,
+    pub log_bytes_written: u64,
+    pub log_bytes_dropped: u64,
+    pub backpressure_ms: u64,
+    pub detached_ms: u64,
+}
+
+impl KeeperInventoryEntry {
+    /// Encodes this entry as one tab-separated line for `Msg::Inventory(StrList)`.
+    pub fn encode_line(&self) -> alloc::string::String {
+        let layers = self.layers.join(",");
+        alloc::format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.id,
+            self.kind,
+            self.pid,
+            self.starttime,
+            self.cgroup,
+            self.netns_inode,
+            self.state,
+            self.exit_code,
+            u8::from(self.oom_killed),
+            self.exited_at_ns,
+            layers,
+            self.log_bytes_written,
+            self.log_bytes_dropped,
+            self.backpressure_ms,
+            self.detached_ms,
+        )
+    }
+
+    /// Parses one line from `Msg::Inventory(StrList)` (supporting both the full
+    /// 15-field format and the minimal 4-field `id\tpid\tstarttime\tcgroup` format).
+    pub fn parse_line(line: &str) -> Option<Self> {
+        let parts: alloc::vec::Vec<&str> = line.split('\t').collect();
+        if parts.len() == 4 {
+            return Some(Self {
+                id: alloc::string::String::from(parts[0]),
+                kind: alloc::string::String::from("container"),
+                pid: parts[1].parse().ok()?,
+                starttime: parts[2].parse().ok()?,
+                cgroup: alloc::string::String::from(parts[3]),
+                netns_inode: 0,
+                state: alloc::string::String::from("running"),
+                exit_code: 0,
+                oom_killed: false,
+                exited_at_ns: 0,
+                layers: alloc::vec::Vec::new(),
+                log_bytes_written: 0,
+                log_bytes_dropped: 0,
+                backpressure_ms: 0,
+                detached_ms: 0,
+            });
+        }
+        if parts.len() < 15 {
+            return None;
+        }
+        let layers = if parts[10].is_empty() {
+            alloc::vec::Vec::new()
+        } else {
+            parts[10].split(',').map(alloc::string::String::from).collect()
+        };
+        Some(Self {
+            id: alloc::string::String::from(parts[0]),
+            kind: alloc::string::String::from(parts[1]),
+            pid: parts[2].parse().ok()?,
+            starttime: parts[3].parse().ok()?,
+            cgroup: alloc::string::String::from(parts[4]),
+            netns_inode: parts[5].parse().ok()?,
+            state: alloc::string::String::from(parts[6]),
+            exit_code: parts[7].parse().ok()?,
+            oom_killed: parts[8] == "1",
+            exited_at_ns: parts[9].parse().ok()?,
+            layers,
+            log_bytes_written: parts[11].parse().ok()?,
+            log_bytes_dropped: parts[12].parse().ok()?,
+            backpressure_ms: parts[13].parse().ok()?,
+            detached_ms: parts[14].parse().ok()?,
+        })
+    }
+}
+
 /// The host's check of the agent's `Hello`: the same version or nothing.
 /// Every older version misreads something a newer host sends (see
 /// [`PROTOCOL`]), and a newer agent's host would misread its replies, so
@@ -590,6 +713,10 @@ pub enum Msg<'a> {
     /// recorded log root after kubelet log rotation (Piece 3l-1). Answered by
     /// `Ack` or `Error`.
     ReopenLog { id: &'a str },
+    /// Daemon → keeper: flush exits kept while detached and resume live exit
+    /// reporting after `Attach` + `Inventory` adoption checks complete (Piece 3c-1).
+    /// Answered by `Ack`.
+    Resume,
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -956,6 +1083,27 @@ pub mod run_flags {
     /// the host boundary and a Docker profile keep the flag. On a `Run` and
     /// on each `Exec` of that container.
     pub const PROFILE_NO_SPEC_ALLOW: u32 = 1 << 23;
+
+    /// Bitmask of every `run_flags` bit known to this protocol version (Piece 3v-1).
+    /// A keeper refuses any `Run` carrying unknown bits rather than silently dropping them.
+    pub const ALL_KNOWN: u32 = REMOVE
+        | NET_NONE
+        | TTY
+        | STDIN
+        | DNS_GATEWAY
+        | NET_HOST
+        | PRIVILEGED
+        | NO_SECCOMP
+        | NO_NEW_PRIVS
+        | READONLY_ROOTFS
+        | INIT
+        | PID_HOST
+        | STEP
+        | HOLD_EXEC
+        | HOLD
+        | REPORT
+        | PAUSE
+        | PROFILE_NO_SPEC_ALLOW;
 }
 
 /// A container's network, as `Run` carries it.
@@ -1039,6 +1187,32 @@ pub mod net_opts {
     /// `netns_path=/run/netns/kiri-<pod_id>`: join a pinned pod network
     /// namespace directly via `O_NOFOLLOW` + `fstatfs(NSFS_MAGIC)` (Piece 4c).
     pub const NETNS_PATH: &str = "netns_path";
+
+    /// Whether `key` is a known `net_opts` key in this protocol version (Piece 3v-1).
+    pub fn is_known_key(key: &str) -> bool {
+        matches!(
+            key,
+            NETNS
+                | PIDNS
+                | MAC
+                | NAMESERVER
+                | SEARCH
+                | OPTION
+                | DOMAINNAME
+                | IP6
+                | GW6
+                | INTERNAL
+                | NO_IPV4
+                | IPCNS
+                | UTSNS
+                | NO_GATEWAY4
+                | NO_ICC
+                | DNS_BRIDGE
+                | NETWORK
+                | POD_ID
+                | NETNS_PATH
+        )
+    }
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
@@ -1384,6 +1558,7 @@ pub mod kind {
     pub const NETNS_PINNED: u16 = 100;
     pub const NETNS_UNPIN: u16 = 101;
     pub const REOPEN_LOG: u16 = 102;
+    pub const RESUME: u16 = 103;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1799,6 +1974,7 @@ impl Msg<'_> {
             }),
             Msg::NetnsUnpin { pod_id } => frame(out, kind::NETNS_UNPIN, |o| put_str(o, pod_id)),
             Msg::ReopenLog { id } => frame(out, kind::REOPEN_LOG, |o| put_str(o, id)),
+            Msg::Resume => frame(out, kind::RESUME, |_| {}),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2190,6 +2366,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::NETNS_PINNED => Msg::NetnsPinned { path: r.str()?, inode: r.u64()? },
         kind::NETNS_UNPIN => Msg::NetnsUnpin { pod_id: r.str()? },
         kind::REOPEN_LOG => Msg::ReopenLog { id: r.str()? },
+        kind::RESUME => Msg::Resume,
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -3280,5 +3457,46 @@ mod tests {
 
         // Truncated keeper frame (< KEEPER_HEADER) is rejected.
         assert_eq!(keeper_frame_len(&[2, 0, 0, 0]), Err(DecodeError::Truncated));
+
+        // Resume round-trips with call_id.
+        encode_keeper_msg(101, Msg::Resume, &mut wire);
+        assert_eq!(decode_keeper_frame(&wire, &mut scratch).unwrap(), (101, Msg::Resume));
+    }
+
+    #[test]
+    fn keeper_inventory_entry_and_protocol_validation_helpers() {
+        let entry = KeeperInventoryEntry {
+            id: "a".repeat(64),
+            kind: "container".into(),
+            pid: 1234,
+            starttime: 56789,
+            cgroup: "/kubepods/burstable/pod1/ctr1".into(),
+            netns_inode: 4026532200,
+            state: "running".into(),
+            exit_code: 0,
+            oom_killed: false,
+            exited_at_ns: 0,
+            layers: vec!["sha256:aaa".into(), "sha256:bbb".into()],
+            log_bytes_written: 4096,
+            log_bytes_dropped: 12,
+            backpressure_ms: 5,
+            detached_ms: 250,
+        };
+        let line = entry.encode_line();
+        assert_eq!(KeeperInventoryEntry::parse_line(&line), Some(entry));
+        // Backwards-compatible 4-field line still parses.
+        let legacy = KeeperInventoryEntry::parse_line("h1\t42\t99\t/kiri-pods/h1").unwrap();
+        assert_eq!((legacy.id.as_str(), legacy.pid, legacy.starttime), ("h1", 42, 99));
+
+        assert!(check_keeper_protocol(KEEPER_PROTOCOL).is_ok());
+        let mismatch = check_keeper_protocol(KEEPER_PROTOCOL + 1).unwrap_err();
+        let msg = mismatch.to_string();
+        assert!(msg.contains("drain the node") && msg.contains("kiri keeper restart"), "{msg}");
+
+        // Unknown run_flags bit is outside ALL_KNOWN; unknown net_opts key is rejected.
+        assert_eq!(run_flags::ALL_KNOWN & (1 << 31), 0);
+        assert!(net_opts::is_known_key(net_opts::POD_ID));
+        assert!(net_opts::is_known_key(net_opts::NETNS_PATH));
+        assert!(!net_opts::is_known_key("future_unknown_opt"));
     }
 }

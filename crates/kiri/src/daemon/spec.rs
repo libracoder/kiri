@@ -462,7 +462,7 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     }
 
     let caps = if privileged { 0 } else if keep == 0 { 1u64 << 63 } else { keep };
-    let host_opts = json!({
+    let mut host_opts = json!({
         "Ulimits": ulimits,
         "Sysctls": sysctls,
         "Devices": devices,
@@ -473,6 +473,9 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
         "MaskedPaths": floor_paths("MaskedPaths", &l["maskedPaths"], privileged),
         "ReadonlyPaths": floor_paths("ReadonlyPaths", &l["readonlyPaths"], privileged),
     });
+    if let Some(adj) = p["oomScoreAdj"].as_i64() {
+        host_opts["OomScoreAdj"] = json!(adj);
+    }
     let spec = Spec {
         image: image.to_owned(),
         cmd: args,

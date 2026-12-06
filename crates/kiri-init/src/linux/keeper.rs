@@ -854,6 +854,8 @@ fn run_keeper_inner(pod_id: &str, mut status_fd: Option<OwnedFd>) -> io::Result<
         Ok(id) => id,
         Err(e) => return Err(fail(&mut status_fd, e)),
     };
+    // Pod keeper OOM score: -999 (matching containerd.service, design.md K7 / 3f-2).
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-999\n");
     let (daemon_dev, daemon_ino) = if daemon_dev == 0 && daemon_ino == 0 {
         (exe_dev, exe_ino)
     } else {
@@ -1030,19 +1032,135 @@ fn encode_error(msg: &str, out: &mut Vec<u8>) {
     Msg::Error(msg).encode(out);
 }
 
-fn encode_inventory(procs: &HashMap<libc::pid_t, KeeperProc>, out: &mut Vec<u8>) {
+/// Bounded cap on exits kept while detached (one per container, at most 128).
+const MAX_KEPT_EXITS: usize = 128;
+
+#[derive(Clone, Debug)]
+struct KeptExit {
+    id: String,
+    kind: String,
+    code: i32,
+    setup_ns: u64,
+    run_ns: u64,
+    oom_killed: bool,
+    exited_at_ns: i64,
+    log_bytes_written: u64,
+    log_bytes_dropped: u64,
+}
+
+fn unix_now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
+fn current_detached_ms(detached_since: Option<Instant>, total_detached_ms: u64) -> u64 {
+    total_detached_ms.saturating_add(detached_since.map_or(0, |s| s.elapsed().as_millis() as u64))
+}
+
+fn encode_inventory(
+    procs: &HashMap<libc::pid_t, KeeperProc>,
+    kept_exits: &HashMap<String, KeptExit>,
+    log_writer: &super::logwriter::LogWriter,
+    detached_ms: u64,
+    out: &mut Vec<u8>,
+) {
     out.clear();
-    let mut lines: Vec<String> = Vec::with_capacity(procs.len());
+    let mut lines: Vec<String> = Vec::with_capacity(procs.len() + kept_exits.len());
     for p in procs.values() {
         if p.run.container.is_some() || p.exited.is_some() {
             continue;
         }
         let st = proc_starttime(p.run.pid as u32).unwrap_or(0);
         let cg = p.run.cgroup().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-        lines.push(format!("{}\t{}\t{}\t{}", p.run.id, p.run.pid, st, cg));
+        let (written, dropped) = p.log_slot.map_or((0, 0), |s| log_writer.counters(s));
+        let bp_ms = p
+            .backpressure_ms
+            .saturating_add(p.backpressure_since.map_or(0, |s| s.elapsed().as_millis() as u64));
+        let state = if p.run.hold.is_some() {
+            "held"
+        } else if p.frozen {
+            "frozen"
+        } else {
+            "running"
+        };
+        let entry = kiri_proto::KeeperInventoryEntry {
+            id: p.run.id.clone(),
+            kind: if p.is_holder { "holder".into() } else { "container".into() },
+            pid: p.run.pid as u32,
+            starttime: st,
+            cgroup: cg,
+            netns_inode: p.run.netns,
+            state: state.into(),
+            exit_code: 0,
+            oom_killed: false,
+            exited_at_ns: 0,
+            layers: p.layers.clone(),
+            log_bytes_written: written,
+            log_bytes_dropped: dropped,
+            backpressure_ms: bp_ms,
+            detached_ms,
+        };
+        lines.push(entry.encode_line());
+    }
+    for ke in kept_exits.values() {
+        let entry = kiri_proto::KeeperInventoryEntry {
+            id: ke.id.clone(),
+            kind: ke.kind.clone(),
+            pid: 0,
+            starttime: 0,
+            cgroup: String::new(),
+            netns_inode: 0,
+            state: "exited".into(),
+            exit_code: ke.code,
+            oom_killed: ke.oom_killed,
+            exited_at_ns: ke.exited_at_ns,
+            layers: Vec::new(),
+            log_bytes_written: ke.log_bytes_written,
+            log_bytes_dropped: ke.log_bytes_dropped,
+            backpressure_ms: 0,
+            detached_ms,
+        };
+        lines.push(entry.encode_line());
     }
     lines.sort();
     kiri_proto::encode_inventory(out, &lines);
+}
+
+/// Validates that a `Run` carries only known `run_flags` bits and `net_opts`
+/// keys so an old keeper never silently ignores a security/namespace request
+/// (design.md K11, Piece 3v-1).
+fn validate_run_protocol(spec: &kiri_proto::RunSpec<'_>) -> Result<(), String> {
+    let unknown_bits = spec.flags & !kiri_proto::run_flags::ALL_KNOWN;
+    if unknown_bits != 0 {
+        return Err(format!("run {}: unknown run_flags bits 0x{unknown_bits:x}", spec.id));
+    }
+    for opt in spec.net.opts.iter() {
+        let Some((k, _)) = opt.split_once('=') else {
+            return Err(format!("run {}: malformed net_opt {opt:?}", spec.id));
+        };
+        if !kiri_proto::net_opts::is_known_key(k) {
+            return Err(format!("run {}: unknown net_opts key {k:?}", spec.id));
+        }
+    }
+    Ok(())
+}
+
+/// Transitions the keeper into detached mode on controller EOF (design.md K5,
+/// Piece 3c-1): kills all active execs through their pidfds, keeps the holder
+/// and containers running and logging, and starts the detached timer.
+fn detach_controller(
+    controller: &mut Option<CtlClient>,
+    procs: &mut HashMap<libc::pid_t, KeeperProc>,
+    detached_since: &mut Option<Instant>,
+) {
+    *controller = None;
+    detached_since.get_or_insert_with(Instant::now);
+    for p in procs.values_mut() {
+        if p.run.container.is_some() && p.exited.is_none() {
+            let _ = p.run.signal(libc::SIGKILL);
+        }
+    }
 }
 
 /// Whether `msg` is permitted from the keeper's controlling daemon (design.md
@@ -1055,6 +1173,7 @@ pub fn is_keeper_controller_msg(msg: &Msg<'_>) -> bool {
             | Msg::Hello(_)
             | Msg::KeeperHello { .. }
             | Msg::InventoryQuery
+            | Msg::Resume
             | Msg::Run(_)
             | Msg::AwaitStart { .. }
             | Msg::CancelStart { .. }
@@ -1083,6 +1202,9 @@ struct KeeperProc {
     run: Process,
     received_ns: u64,
     cloned_ns: u64,
+    is_holder: bool,
+    layers: Vec<String>,
+    frozen: bool,
     /// `(exit_code, reaped_ns, oom_killed)` once reaped.
     exited: Option<(i32, u64, bool)>,
     input: VecDeque<u8>,
@@ -1093,20 +1215,28 @@ struct KeeperProc {
     log_stdout: Option<*const super::logwriter::StreamSlot>,
     /// Lock-free 64 KiB stderr ring owned by the log-writer thread until `mark_eof()`.
     log_stderr: Option<*const super::logwriter::StreamSlot>,
+    /// Log back-pressure duration tracking (design.md K4 / Piece 3m).
+    backpressure_since: Option<Instant>,
+    backpressure_ms: u64,
 }
 
 impl KeeperProc {
-    fn new(run: Process, received_ns: u64, cloned_ns: u64) -> Self {
+    fn new(run: Process, received_ns: u64, cloned_ns: u64, is_holder: bool, layers: Vec<String>) -> Self {
         Self {
             run,
             received_ns,
             cloned_ns,
+            is_holder,
+            layers,
+            frozen: false,
             exited: None,
             input: VecDeque::new(),
             close_stdin_when_drained: false,
             log_slot: None,
             log_stdout: None,
             log_stderr: None,
+            backpressure_since: None,
+            backpressure_ms: 0,
         }
     }
 
@@ -1432,8 +1562,8 @@ fn decode_wait_status(status: libc::c_int) -> i32 {
     }
 }
 
-fn emit_exited(ctrl: &mut Option<CtlClient>, p: &KeeperProc, buf: &mut Vec<u8>) {
-    let Some(c) = ctrl.as_mut() else { return };
+fn emit_exited(ctrl: &mut Option<CtlClient>, p: &KeeperProc, buf: &mut Vec<u8>) -> bool {
+    let Some(c) = ctrl.as_mut() else { return false };
     let (code, reaped_ns, oom_killed) = p.exited.unwrap_or((128 + libc::SIGKILL, sys::boottime_ns(), false));
     buf.clear();
     Msg::Exited(Exited {
@@ -1444,7 +1574,7 @@ fn emit_exited(ctrl: &mut Option<CtlClient>, p: &KeeperProc, buf: &mut Vec<u8>) 
         oom_killed,
     })
     .encode(buf);
-    let _ = c.send_event(buf);
+    c.send_event(buf).is_ok()
 }
 
 fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
@@ -1454,7 +1584,8 @@ fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io
         daemon_lock_path: root.join(DAEMON_LOCK_FILE),
         own_cg: peer::own_cgroup_path(),
         installed_bins: peer::installed_kiri_paths(),
-        exit_on_controller_eof: true,
+        // Piece 3c-1: keepers outlive the daemon in detached mode on controller EOF.
+        exit_on_controller_eof: false,
         unclassified_timeout: UNCLASSIFIED_TIMEOUT,
         reader_full_timeout: READER_FULL_TIMEOUT,
         procs_dir: Some(dir.join("procs")),
@@ -1527,6 +1658,10 @@ fn serve_ctl_inner(
     let mut pending_log_opens: HashMap<u64, PendingLogOpen> = HashMap::new();
     let mut log_completions: Vec<super::logwriter::LogCompletion> = Vec::new();
     let mut io_scratch = vec![0u8; MAX_OUTPUT_CHUNK];
+    let mut kept_exits: HashMap<String, KeptExit> = HashMap::new();
+    let mut detached_since: Option<Instant> = None;
+    let mut total_detached_ms: u64 = 0;
+    let mut resumed: bool = true;
 
     loop {
         // 1. Enforce deadlines before polling.
@@ -1625,7 +1760,7 @@ fn serve_ctl_inner(
         // - Otherwise (execs or unlogged containers), poll when the controller
         //   outbox has room.
         let mut io_watches: Vec<(libc::pid_t, u8, usize)> = Vec::new();
-        for (&pid, p) in procs.iter() {
+        for (&pid, p) in procs.iter_mut() {
             let overhead = OUTPUT_FRAME_OVERHEAD + 8 + p.run.id.len();
             let ctrl_room = controller.as_ref().is_some_and(|c| c.outbox.can_queue_output(overhead));
             let poll_out = match p.log_stdout {
@@ -1638,6 +1773,14 @@ fn serve_ctl_inner(
                 Some(sp) => unsafe { (*sp).free_space() > 0 },
                 None => ctrl_room,
             };
+            // Track per-container log back-pressure duration (design.md K4 / 3m).
+            let under_bp = (p.log_stdout.is_some() && p.run.stdout.is_some() && !poll_out)
+                || (p.log_stderr.is_some() && p.run.stderr.is_some() && !poll_err);
+            if under_bp {
+                p.backpressure_since.get_or_insert_with(Instant::now);
+            } else if let Some(since) = p.backpressure_since.take() {
+                p.backpressure_ms = p.backpressure_ms.saturating_add(since.elapsed().as_millis() as u64);
+            }
             if poll_out && let Some(ref fd) = p.run.stdout {
                 let idx = pfds.len();
                 pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -1818,7 +1961,7 @@ fn serve_ctl_inner(
                                 if let Some(ref mut c) = controller
                                     && c.send_reply(call_id, &reply_buf).is_err()
                                 {
-                                    controller = None;
+                                    detach_controller(&mut controller, procs, &mut detached_since);
                                     if cfg.exit_on_controller_eof {
                                         return Ok(());
                                     }
@@ -1838,7 +1981,7 @@ fn serve_ctl_inner(
                                     if let Some(ref mut c) = controller
                                         && c.send_reply(call_id, &reply_buf).is_err()
                                     {
-                                        controller = None;
+                                        detach_controller(&mut controller, procs, &mut detached_since);
                                         if cfg.exit_on_controller_eof {
                                             return Ok(());
                                         }
@@ -1850,7 +1993,7 @@ fn serve_ctl_inner(
                                 if let Some(ref mut c) = controller
                                     && c.send_reply(call_id, &reply_buf).is_err()
                                 {
-                                    controller = None;
+                                    detach_controller(&mut controller, procs, &mut detached_since);
                                     if cfg.exit_on_controller_eof {
                                         return Ok(());
                                     }
@@ -1869,7 +2012,7 @@ fn serve_ctl_inner(
                         if let Some(ref mut c) = controller
                             && c.send_reply(call_id, &reply_buf).is_err()
                         {
-                            controller = None;
+                            detach_controller(&mut controller, procs, &mut detached_since);
                             if cfg.exit_on_controller_eof {
                                 return Ok(());
                             }
@@ -1987,7 +2130,9 @@ fn serve_ctl_inner(
                                 {
                                     write_proc_cgroup(pdir, &run.id, cg);
                                 }
-                                let mut kproc = KeeperProc::new(run, received_ns, cloned_ns);
+                                let is_holder = spec.flags & kiri_proto::run_flags::PAUSE != 0;
+                                let layers_vec: Vec<String> = spec.layers.iter().map(str::to_owned).collect();
+                                let mut kproc = KeeperProc::new(run, received_ns, cloned_ns, is_holder, layers_vec);
                                 if let Some(slot) = log_slot {
                                     kproc.log_slot = Some(slot);
                                     if kproc.run.stdout.is_some() {
@@ -2022,7 +2167,7 @@ fn serve_ctl_inner(
                     if let Some(ref mut c) = controller
                         && c.send_reply(call_id, &reply_buf).is_err()
                     {
-                        controller = None;
+                        detach_controller(&mut controller, procs, &mut detached_since);
                         if cfg.exit_on_controller_eof {
                             return Ok(());
                         }
@@ -2040,7 +2185,7 @@ fn serve_ctl_inner(
                         if let Some(ref mut c) = controller
                             && c.send_reply(call_id, &reply_buf).is_err()
                         {
-                            controller = None;
+                            detach_controller(&mut controller, procs, &mut detached_since);
                             if cfg.exit_on_controller_eof {
                                 return Ok(());
                             }
@@ -2063,6 +2208,7 @@ fn serve_ctl_inner(
             .collect();
         for pid in done_pids {
             if let Some(mut p) = procs.remove(&pid) {
+                let (log_written, log_dropped) = p.log_slot.map_or((0, 0), |s| log_writer.counters(s));
                 if let Some(sp) = p.log_stdout.take() {
                     // SAFETY: stream pointer valid until mark_eof.
                     unsafe { (*sp).mark_eof() };
@@ -2076,7 +2222,42 @@ fn serve_ctl_inner(
                 if let Some(slot) = p.log_slot.take() {
                     log_writer.retire_container(slot);
                 }
-                emit_exited(&mut controller, &p, &mut reply_buf);
+                if p.run.container.is_some() {
+                    // Exec exit: only emit if a controller is attached.
+                    let _ = emit_exited(&mut controller, &p, &mut reply_buf);
+                } else {
+                    let sent = if controller.is_some() && resumed {
+                        emit_exited(&mut controller, &p, &mut reply_buf)
+                    } else {
+                        false
+                    };
+                    if !sent {
+                        if controller.is_some() && resumed {
+                            detach_controller(&mut controller, procs, &mut detached_since);
+                            if cfg.exit_on_controller_eof {
+                                return Ok(());
+                            }
+                        }
+                        let (code, reaped_ns, oom_killed) =
+                            p.exited.unwrap_or((128 + libc::SIGKILL, sys::boottime_ns(), false));
+                        if kept_exits.len() < MAX_KEPT_EXITS || kept_exits.contains_key(&p.run.id) {
+                            kept_exits.insert(
+                                p.run.id.clone(),
+                                KeptExit {
+                                    id: p.run.id.clone(),
+                                    kind: if p.is_holder { "holder".into() } else { "container".into() },
+                                    code,
+                                    setup_ns: p.cloned_ns.saturating_sub(p.received_ns),
+                                    run_ns: reaped_ns.saturating_sub(p.cloned_ns),
+                                    oom_killed,
+                                    exited_at_ns: unix_now_ns(),
+                                    log_bytes_written: log_written,
+                                    log_bytes_dropped: log_dropped,
+                                },
+                            );
+                        }
+                    }
+                }
                 let shared = p.run.netns != 0 && procs.values().any(|o| o.run.netns == p.run.netns);
                 let base_opt = p.run.base().map(Path::to_path_buf);
                 let rm_flag = p.run.remove_on_exit();
@@ -2119,7 +2300,8 @@ fn serve_ctl_inner(
                                 }
                             }
                             Ok(Msg::InventoryQuery) => {
-                                encode_inventory(procs, &mut reply_buf);
+                                let det_ms = current_detached_ms(detached_since, total_detached_ms);
+                                encode_inventory(procs, &kept_exits, log_writer, det_ms, &mut reply_buf);
                                 if r.send_reply(call_id, &reply_buf).is_err() {
                                     fatal = true;
                                     break;
@@ -2218,7 +2400,41 @@ fn serve_ctl_inner(
                                         }
                                     }
                                     Ok(Msg::InventoryQuery) => {
-                                        encode_inventory(procs, &mut reply_buf);
+                                        let det_ms = current_detached_ms(detached_since, total_detached_ms);
+                                        encode_inventory(procs, &kept_exits, log_writer, det_ms, &mut reply_buf);
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::Resume) => {
+                                        let drained: Vec<KeptExit> = kept_exits.drain().map(|(_, v)| v).collect();
+                                        let mut send_ok = true;
+                                        for ke in &drained {
+                                            reply_buf.clear();
+                                            Msg::Exited(Exited {
+                                                id: &ke.id,
+                                                code: ke.code,
+                                                setup_ns: ke.setup_ns,
+                                                run_ns: ke.run_ns,
+                                                oom_killed: ke.oom_killed,
+                                            })
+                                            .encode(&mut reply_buf);
+                                            if c.send_event(&reply_buf).is_err() {
+                                                send_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if !send_ok {
+                                            for ke in drained {
+                                                kept_exits.insert(ke.id.clone(), ke);
+                                            }
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                        resumed = true;
+                                        reply_buf.clear();
+                                        Msg::Ack.encode(&mut reply_buf);
                                         if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
@@ -2228,7 +2444,9 @@ fn serve_ctl_inner(
                                         let received_ns = sys::boottime_ns();
                                         let got_pod = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::POD_ID).next();
                                         let mut immediate_err: Option<String> = None;
-                                        if got_pod != Some(rec.pod_id.as_str()) {
+                                        if let Err(e) = validate_run_protocol(&spec) {
+                                            immediate_err = Some(e);
+                                        } else if got_pod != Some(rec.pod_id.as_str()) {
                                             immediate_err = Some(format!(
                                                 "run {}: pod_id {:?} does not match keeper pod {}",
                                                 spec.id, got_pod, rec.pod_id
@@ -2338,26 +2556,31 @@ fn serve_ctl_inner(
                                     }
                                     Ok(Msg::Exec(spec)) => {
                                         let received_ns = sys::boottime_ns();
-                                        match paths {
-                                            None => encode_error("keeper has no container paths configured", &mut reply_buf),
-                                            Some(p) => {
-                                                let target = procs
-                                                    .values()
-                                                    .find(|t| t.run.id == spec.container_id && t.enterable())
-                                                    .map(|t| (t.run.pid, t.run.cgroup().map(Path::to_path_buf), t.run.seccomp.clone()));
-                                                match target {
-                                                    None => encode_error(&format!("container {} is not running", spec.container_id), &mut reply_buf),
-                                                    Some((tpid, cg, profile)) => {
-                                                        let cg = cg.unwrap_or_else(|| p.cgroup.join(spec.container_id));
-                                                        match container::exec(&spec, tpid, p, &cg, &profile) {
-                                                            Ok(run) => {
-                                                                let cloned_ns = sys::boottime_ns();
-                                                                let pid = run.pid;
-                                                                reply_buf.clear();
-                                                                Msg::Started { id: &run.id, pid: pid as u32, starting: false }.encode(&mut reply_buf);
-                                                                procs.insert(pid, KeeperProc::new(run, received_ns, cloned_ns));
+                                        let unknown_bits = spec.flags & !kiri_proto::run_flags::ALL_KNOWN;
+                                        if unknown_bits != 0 {
+                                            encode_error(&format!("exec {}: unknown flags bits 0x{unknown_bits:x}", spec.exec_id), &mut reply_buf);
+                                        } else {
+                                            match paths {
+                                                None => encode_error("keeper has no container paths configured", &mut reply_buf),
+                                                Some(p) => {
+                                                    let target = procs
+                                                        .values()
+                                                        .find(|t| t.run.id == spec.container_id && t.enterable())
+                                                        .map(|t| (t.run.pid, t.run.cgroup().map(Path::to_path_buf), t.run.seccomp.clone()));
+                                                    match target {
+                                                        None => encode_error(&format!("container {} is not running", spec.container_id), &mut reply_buf),
+                                                        Some((tpid, cg, profile)) => {
+                                                            let cg = cg.unwrap_or_else(|| p.cgroup.join(spec.container_id));
+                                                            match container::exec(&spec, tpid, p, &cg, &profile) {
+                                                                Ok(run) => {
+                                                                    let cloned_ns = sys::boottime_ns();
+                                                                    let pid = run.pid;
+                                                                    reply_buf.clear();
+                                                                    Msg::Started { id: &run.id, pid: pid as u32, starting: false }.encode(&mut reply_buf);
+                                                                    procs.insert(pid, KeeperProc::new(run, received_ns, cloned_ns, false, Vec::new()));
+                                                                }
+                                                                Err(e) => encode_error(&container::start_error(&format!("exec {}", spec.exec_id), &e), &mut reply_buf),
                                                             }
-                                                            Err(e) => encode_error(&container::start_error(&format!("exec {}", spec.exec_id), &e), &mut reply_buf),
                                                         }
                                                     }
                                                 }
@@ -2433,12 +2656,13 @@ fn serve_ctl_inner(
                                         }
                                     }
                                     Ok(Msg::Freeze { id, frozen }) => {
-                                        match netns_pid(procs, id).and_then(|pid| procs.get(&pid)) {
+                                        match netns_pid(procs, id).and_then(|pid| procs.get_mut(&pid)) {
                                             Some(p) => {
                                                 let cg = p.run.cgroup().map(Path::to_path_buf).or_else(|| paths.map(|pa| pa.cgroup.join(id)));
                                                 match cg {
                                                     Some(cg) => match cgroup::freeze(&cg, frozen) {
                                                         Ok(()) => {
+                                                            p.frozen = frozen;
                                                             reply_buf.clear();
                                                             Msg::Ack.encode(&mut reply_buf);
                                                         }
@@ -2602,6 +2826,13 @@ fn serve_ctl_inner(
                                             break;
                                         }
                                     }
+                                    Err(kiri_proto::DecodeError::UnknownKind(k)) => {
+                                        encode_error(&format!("unknown message kind {k}"), &mut reply_buf);
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
                                     Err(_) => {
                                         drop_ctrl = true;
                                         break;
@@ -2623,7 +2854,7 @@ fn serve_ctl_inner(
                     return Ok(());
                 }
                 if drop_ctrl {
-                    controller = None;
+                    detach_controller(&mut controller, procs, &mut detached_since);
                     if cfg.exit_on_controller_eof {
                         return Ok(());
                     }
@@ -2644,6 +2875,13 @@ fn serve_ctl_inner(
                                 u.outbox = Outbox::new(CONTROLLER_BUDGET);
                                 encode_keeper_hello(rec, &mut reply_buf);
                                 if u.send_reply(call_id, &reply_buf).is_ok() {
+                                    if let Some(since) = detached_since.take() {
+                                        total_detached_ms = total_detached_ms.saturating_add(since.elapsed().as_millis() as u64);
+                                    }
+                                    // If processes or kept exits already exist (re-attach after
+                                    // daemon restart), hold live exits in kept_exits until the
+                                    // daemon finishes adoption checks and sends `Resume` (K5).
+                                    resumed = procs.is_empty() && kept_exits.is_empty();
                                     controller = Some(u);
                                 }
                             } else if readers.len() >= MAX_READERS {
@@ -3720,5 +3958,204 @@ mod tests {
         for d in [&root, &data, &netns_dir] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn detached_mode_kills_execs_keeps_containers_flushes_exits_on_resume_and_refuses_unknown_flags() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("kiri-kpr-3c1-{}", std::process::id()));
+        let data = std::env::temp_dir().join(format!("kiri-kpr-3c1-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(data.join("layers")).unwrap();
+        let pod = "d".repeat(64);
+        let dir = create_pod_dir(&root, &pod).unwrap();
+        let sock = dir.join(CTL_SOCK_FILE);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let daemon_lock_path = root.join(DAEMON_LOCK_FILE);
+        let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&daemon_lock_path).unwrap();
+        assert_eq!(unsafe { libc::flock(daemon_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let (pid, starttime, exe_dev, exe_ino) = self_identity().unwrap();
+        let rec = KeeperRecord {
+            pod_id: pod.clone(),
+            pid,
+            starttime,
+            cgroup_parent: "/kiri-pods".into(),
+            protocol: KEEPER_PROTOCOL,
+            exe_dev,
+            exe_ino,
+            daemon_dev: exe_dev,
+            daemon_ino: exe_ino,
+        };
+        let cfg = CtlConfig {
+            daemon_lock_path: daemon_lock_path.clone(),
+            own_cg: peer::own_cgroup_path(),
+            installed_bins: vec![std::fs::read_link("/proc/self/exe").unwrap()],
+            exit_on_controller_eof: false,
+            unclassified_timeout: Duration::from_secs(2),
+            reader_full_timeout: Duration::from_secs(2),
+            procs_dir: Some(dir.join("procs")),
+            netns_dir: root.join("netns"),
+        };
+        let paths = Paths {
+            layers: data.join("layers"),
+            containers: data.join("pods").join(&pod),
+            cgroup: super::super::cgroup2_root().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup")).join("kiri-pods"),
+            cgroup_root: super::super::cgroup2_root().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup")),
+            run_dir: dir.join("c"),
+            record_extra_cgroups: false,
+        };
+        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let rec_srv = rec.clone();
+        let server = std::thread::spawn(move || {
+            let _ = serve_ctl_loop_with(&listener, &rec_srv, &cfg, Some(stop_r.as_raw_fd()), Some(&paths));
+        });
+
+        let mut ctrl = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        send_msg(&mut ctrl, 1, Msg::Attach);
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 1);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::KeeperHello { .. }));
+
+        // Piece 3v-1: unknown run_flags bit and unknown net_opts key are refused.
+        let pod_kv = format!("{}={pod}", kiri_proto::net_opts::POD_ID);
+        let mut plain = Vec::new();
+        kiri_proto::encode_run(
+            &mut plain,
+            &pod,
+            &[] as &[&str],
+            &["/pause"],
+            &[],
+            "/",
+            "",
+            "bad-flags",
+            kiri_proto::run_flags::PAUSE | (1 << 31),
+            kiri_proto::Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &[], dns_names: &[], opts: &[pod_kv.as_str()] },
+            &[],
+            &kiri_proto::Limits::default(),
+            0,
+            &[],
+            &[],
+        );
+        let mut wire = Vec::new();
+        kiri_proto::wrap_keeper_frame(2, &plain, &mut wire);
+        ctrl.write_all(&wire).unwrap();
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 2);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert!(e.contains("unknown run_flags"), "{e}"),
+            other => panic!("expected Error for unknown run_flags, got {other:?}"),
+        }
+
+        plain.clear();
+        kiri_proto::encode_run(
+            &mut plain,
+            &pod,
+            &[] as &[&str],
+            &["/pause"],
+            &[],
+            "/",
+            "",
+            "bad-opt",
+            kiri_proto::run_flags::PAUSE,
+            kiri_proto::Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &[], dns_names: &[], opts: &[pod_kv.as_str(), "future_unknown=1"] },
+            &[],
+            &kiri_proto::Limits::default(),
+            0,
+            &[],
+            &[],
+        );
+        kiri_proto::wrap_keeper_frame(3, &plain, &mut wire);
+        ctrl.write_all(&wire).unwrap();
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 3);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Error(e) => assert!(e.contains("unknown net_opts"), "{e}"),
+            other => panic!("expected Error for unknown net_opts, got {other:?}"),
+        }
+
+        // Start a valid holder (with oom_score_adj = -998).
+        plain.clear();
+        kiri_proto::encode_run(
+            &mut plain,
+            &pod,
+            &[] as &[&str],
+            &["/pause"],
+            &[],
+            "/",
+            "",
+            "pod-3c1",
+            kiri_proto::run_flags::PAUSE,
+            kiri_proto::Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &[], dns_names: &[], opts: &[pod_kv.as_str()] },
+            &[],
+            &kiri_proto::Limits::default(),
+            0,
+            &["oom_score_adj\t-998"],
+            &[],
+        );
+        kiri_proto::wrap_keeper_frame(4, &plain, &mut wire);
+        ctrl.write_all(&wire).unwrap();
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 4);
+        let hpid = match kiri_proto::decode(&f).unwrap() {
+            Msg::Started { pid, .. } => pid,
+            other => panic!("expected Started for holder, got {other:?}"),
+        };
+        let oom_val = std::fs::read_to_string(format!("/proc/{hpid}/oom_score_adj")).unwrap_or_default();
+        assert_eq!(oom_val.trim(), "-998", "holder oom_score_adj must be -998");
+
+        // Disconnect controller (simulating daemon restart / kill -9).
+        drop(ctrl);
+        std::thread::sleep(Duration::from_millis(120));
+        // Holder must still be alive with the exact same PID!
+        assert!(Path::new(&format!("/proc/{hpid}")).exists(), "holder must survive controller EOF");
+
+        // Re-attach, query rich Inventory, then Resume.
+        let mut ctrl2 = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        ctrl2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        send_msg(&mut ctrl2, 10, Msg::Attach);
+        let (cid, f) = recv_frame(&mut ctrl2);
+        assert_eq!(cid, 10);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::KeeperHello { .. }));
+
+        send_msg(&mut ctrl2, 11, Msg::InventoryQuery);
+        let (cid, f) = recv_frame(&mut ctrl2);
+        assert_eq!(cid, 11);
+        match kiri_proto::decode(&f).unwrap() {
+            Msg::Inventory(list) => {
+                let entries: Vec<_> = list.iter().filter_map(kiri_proto::KeeperInventoryEntry::parse_line).collect();
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].id, pod);
+                assert_eq!(entries[0].kind, "holder");
+                assert_eq!(entries[0].pid, hpid);
+                assert_eq!(entries[0].state, "running");
+                assert!(entries[0].detached_ms >= 50, "detached_ms should reflect disconnect: {:?}", entries[0]);
+            }
+            other => panic!("expected Inventory, got {other:?}"),
+        }
+
+        send_msg(&mut ctrl2, 12, Msg::Resume);
+        let (cid, f) = recv_frame(&mut ctrl2);
+        assert_eq!(cid, 12);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Ack));
+
+        send_msg(&mut ctrl2, 13, Msg::Shutdown);
+        let (cid, f) = recv_frame(&mut ctrl2);
+        assert_eq!(cid, 13);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Ack));
+
+        drop(stop_w);
+        server.join().unwrap();
+        drop(ctrl2);
+        drop(daemon_lock);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

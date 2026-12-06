@@ -173,8 +173,10 @@ fn run(init_start_ns: u64) -> io::Result<()> {
     if transport::is_host_process() {
         // However the agent stops (Shutdown, its daemon gone, SIGTERM, an
         // error), nothing of the engine stays behind on a Linux host.
+        // In node mode (Piece 3f-2, p9), preserve IPv6 forwarding because
+        // CNI plugins and running pods rely on it across agent restarts.
         container::sweep(&paths, &paths.cgroup);
-        net::remove_host_network();
+        net::remove_host_network(node_daemon.is_some());
     }
     served
 }

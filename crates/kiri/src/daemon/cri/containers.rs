@@ -485,9 +485,9 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     if !groups.is_empty() {
         process["user"]["additionalGids"] = json!(groups);
     }
-    if res_rec.oom_score_adj != 0 {
-        process["oomScoreAdj"] = json!(res_rec.oom_score_adj.clamp(-999, 1000));
-    }
+    // Always write explicit oomScoreAdj (0 when kubelet gives none) so CRI
+    // containers never inherit a pod keeper's -999 score (design.md K7, 3f-2).
+    process["oomScoreAdj"] = json!(res_rec.oom_score_adj.clamp(-999, 1000));
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let mut linux_v = json!({
         "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "network"}],

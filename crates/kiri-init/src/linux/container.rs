@@ -1151,6 +1151,9 @@ pub fn spawn_with_rootfs(
     }
     drop(prepared.agent_net_ns.take());
     let cloned = cloned.map_err(cleanup)?;
+    if let Some(adj) = host.oom_score_adj {
+        let _ = fs::write(format!("/proc/{}/oom_score_adj", cloned.pid), format!("{adj}\n"));
+    }
     // The child holds its own copy of the write end: only then does closing
     // it (the child exiting early) read as EOF here.
     drop(prepared.root_ready.take());

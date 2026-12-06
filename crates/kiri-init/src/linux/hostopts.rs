@@ -105,6 +105,10 @@ pub struct HostOpts {
     /// Keeper-side CRI log target `(root_path, root_dev, root_ino, rel_path)`
     /// resolved once by the daemon at container start (Pieces 3l-1, 3l-2).
     pub cri_log: Option<CriLogSpec>,
+    /// Explicit `oom_score_adj` written to `/proc/<pid>/oom_score_adj`
+    /// (`-1000..=1000`, Piece 3f-2). Required so CRI containers do not inherit
+    /// a keeper's `-999` score.
+    pub oom_score_adj: Option<i32>,
 }
 
 /// Validated CRI log file specification passed in `RunSpec.opts` as
@@ -214,6 +218,13 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 let dev: u64 = dev.parse().map_err(|_| bad(line))?;
                 let ino: u64 = ino.parse().map_err(|_| bad(line))?;
                 o.cri_log = Some(CriLogSpec { root: (*root).to_owned(), dev, ino, rel: (*rel).to_owned() });
+            }
+            ["oom_score_adj", val] => {
+                let adj: i32 = val.parse().map_err(|_| bad(line))?;
+                if !(-1000..=1000).contains(&adj) {
+                    return Err(bad(line));
+                }
+                o.oom_score_adj = Some(adj);
             }
             _ => return Err(bad(line)),
         }

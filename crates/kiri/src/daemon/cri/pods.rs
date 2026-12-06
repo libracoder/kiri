@@ -125,6 +125,12 @@ fn holder_spec(
     if host_ipc {
         host_cfg["IpcMode"] = json!("host");
     }
+    // Pod sandbox holders get oom_score_adj = -998 (containerd's sandbox value,
+    // design.md K7 / Piece 3f-2) so the pod anchor dies after its containers.
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode() {
+        host_cfg["OomScoreAdj"] = json!(-998);
+    }
     let spec = Spec {
         cmd: vec!["/pause".into()],
         user: "65535:65535".into(),

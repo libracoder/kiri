@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "Ulimits",
     "Sysctls",
     "Devices",
@@ -20,6 +20,7 @@ const KEYS: [&str; 12] = [
     "UTSMode",
     "CgroupParent",
     "CriLog",
+    "OomScoreAdj",
 ];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
@@ -344,6 +345,19 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
             out.push(format!("cri_log\t{root}\t{dev}\t{ino}\t{rel}"));
         }
         other => return Err(format!("invalid CriLog: {other}")),
+    }
+    match &opts["OomScoreAdj"] {
+        Value::Null => {}
+        Value::Number(n) => {
+            let Some(adj) = n.as_i64() else {
+                return Err(format!("invalid OomScoreAdj: {n}"));
+            };
+            if !(-1000..=1000).contains(&adj) {
+                return Err(format!("OomScoreAdj {adj}: must be in [-1000, 1000]"));
+            }
+            out.push(format!("oom_score_adj\t{adj}"));
+        }
+        other => return Err(format!("invalid OomScoreAdj: {other}")),
     }
     Ok(out)
 }
