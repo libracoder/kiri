@@ -155,11 +155,22 @@ fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
 }
 
 
+/// A running container as the menu bar shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuContainer {
+    id: String,
+    name: String,
+    /// Compose's project and service, when the container is one of its own.
+    project: Option<String>,
+    service: Option<String>,
+    /// Its local address, when it has a web port.
+    url: Option<String>,
+}
+
 /// What the menu bar menu shows, as of the engine thread's last refresh.
 struct MenuState {
     vm: &'static str,
-    /// Running containers: id, name, local address when it has a web port.
-    running: Vec<(String, String, Option<String>)>,
+    running: Vec<MenuContainer>,
 }
 
 static MENU: std::sync::Mutex<MenuState> = std::sync::Mutex::new(MenuState { vm: "Not running", running: Vec::new() });
@@ -1845,11 +1856,14 @@ fn refresh(connected: &mut bool) {
                 .flatten()
                 .filter(|c| c["State"] == "running")
                 .map(|c| {
-                    (
-                        c["Id"].as_str().unwrap_or("").to_owned(),
-                        c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_owned(),
-                        local_url(c, rports.as_ref()),
-                    )
+                    let label = |key: &str| c["Labels"][key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                    MenuContainer {
+                        id: c["Id"].as_str().unwrap_or("").to_owned(),
+                        name: c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_owned(),
+                        project: label("com.docker.compose.project"),
+                        service: label("com.docker.compose.service"),
+                        url: local_url(c, rports.as_ref()),
+                    }
                 })
                 .collect();
             emit(v.to_string());
