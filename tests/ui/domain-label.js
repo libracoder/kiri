@@ -62,7 +62,7 @@ t("the list shows the good addresses only", () => {
 t("a hostile label's ⋯ menu has no Open", () => {
   click(row("h-query").querySelector("[data-more]"));
   const items = [...document.querySelectorAll(".menu button")].map((b) => b.textContent);
-  eq(items.some((x) => /^Open /.test(x)), false, "Open in menu: " + items.join(" | "));
+  eq([...document.querySelectorAll(".menu [data-open]")].map((b) => b.dataset.open), [], "Open in menu: " + items.join(" | "));
   document.body.click();
 });
 t("a hostile label's page has no chip and no Open", () => {

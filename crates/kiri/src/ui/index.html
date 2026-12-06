@@ -6911,18 +6911,23 @@ function openMenu(button, id, project) {
   // The project page's ⋯: there while it runs in part, for Stop all.
   if (project && ui.view === "compose" && !button.dataset.gview) return showMenu(button, [[tr("Stop all"), `data-g="stop" data-project="${esc(project)}"`]]);
   // A project's: Restart all and Remove project, as its list has them (LISTS[view].groupMenu).
-  const own = [[tr("Restart all"), `data-g="restart" data-project="${esc(project)}"`], [tr("Remove project"), `data-g="remove" data-project="${esc(project)}"`, "danger"]];
-  const items = project ? LISTS[button.dataset.gview]?.groupMenu?.(project, own) || own : [[tr("Ports…"), `data-ports="${esc(id)}"`]];
-  if (project) return showMenu(button, items);
+  if (project) {
+    const own = [[tr("Restart all"), `data-g="restart" data-project="${esc(project)}"`], [tr("Remove project"), `data-g="remove" data-project="${esc(project)}"`, "danger"]];
+    return showMenu(button, LISTS[button.dataset.gview]?.groupMenu?.(project, own) || own);
+  }
   // Open lives here now that the row's first button is Restart.
   const domain = c.State === "running" && c.Ports?.length ? localUrl(c, cname(c)) : "";
-  if (domain) items.unshift([tr("Open {addr}", { addr: esc(domain) }), `data-open="${esc(domain)}"`]);
-  if (c.State === "running") items.push([tr("Pause"), `data-c="pause" data-id="${esc(id)}"`]);
-  if (c.State === "paused") items.push([tr("Resume"), `data-c="unpause" data-id="${esc(id)}"`]);
+  const open = [];
+  if (domain) open.push([tr("Open {addr}", { addr: esc(domain) }), `data-open="${esc(domain)}"`]);
+  if (c.State === "running") open.push([tr("Open in Terminal"), `data-terminal="${esc(cname(c))}"`]);
+  const mid = [[tr("Ports…"), `data-ports="${esc(id)}"`]];
+  if (c.State === "running") mid.push([tr("Pause"), `data-c="pause" data-id="${esc(id)}"`]);
+  if (c.State === "paused") mid.push([tr("Resume"), `data-c="unpause" data-id="${esc(id)}"`]);
   // A row drawn without Remove (Compose) has none here either; one of a project's can show its service in the file.
-  if (button.dataset.mfile != null && cmpProject(button.dataset.mfile)?.error !== CMP_NO_COMPOSE_FILE) items.push([tr("Show in compose file"), `data-mfile="${esc(button.dataset.mfile)}" data-svc="${esc(button.dataset.svc || "")}"`]);
+  if (button.dataset.mfile != null && cmpProject(button.dataset.mfile)?.error !== CMP_NO_COMPOSE_FILE) mid.push([tr("Show in compose file"), `data-mfile="${esc(button.dataset.mfile)}" data-svc="${esc(button.dataset.svc || "")}"`]);
   // kiri-k8s goes with Kubernetes, in Settings, not from here.
-  if (!isKiriK8s(c) && button.dataset.noremove == null) items.push([tr("Remove"), `data-c="remove" data-id="${esc(id)}"`, "danger"]);
+  const danger = !isKiriK8s(c) && button.dataset.noremove == null ? [[tr("Remove"), `data-c="remove" data-id="${esc(id)}"`, "danger"]] : [];
+  const items = [open, mid, danger].filter((g) => g.length).flatMap((g, gi) => g.map(([label, attrs, cls], ii) => [label, attrs, [cls, gi && !ii ? "tm-sep" : ""].filter(Boolean).join(" ")]));
   showMenu(button, items);
 }
 function showMenu(button, items) {
@@ -6949,6 +6954,7 @@ document.addEventListener("click", (ev) => {
   if (item) {
     if (item.dataset.copy != null) { send("copy", { name: item.dataset.copy }); copiedBtn(item); return; }
     if (item.dataset.open) send("open", { name: item.dataset.open });
+    else if (item.dataset.terminal) send("terminal", { name: item.dataset.terminal });
     else if (item.dataset.ports) openPorts(item.dataset.ports);
     else if (item.dataset.c) containerAction(item.dataset.c, item.dataset.id);
     else if (item.dataset.g) projectAsk(item.dataset.project, item.dataset.g);
@@ -10364,7 +10370,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-dir]"))) browse(el.dataset.dir);
   else if ((el = t("[data-file]"))) { ui.detail.files.selected = el.dataset.file; ui.detail.files.preview = null; send("preview", { name: ui.detail.name, path: el.dataset.file }); render(); }
   else if ((el = t("[data-reveal]"))) send("reveal", { name: ui.detail.name, path: el.dataset.reveal });
-  else if ((el = t("[data-terminal]"))) send("terminal", { name: ui.detail.name });
+  else if ((el = t("[data-terminal]"))) send("terminal", { name: el.dataset.terminal || ui.detail.name });
   else if ((el = t("[data-logsort]"))) toggleLogSort(logEl, ui.detail, el);
   else if ((el = t("[data-logclear]"))) clearLogConsole(logEl, "log-count", ui.detail, ui.partial, () => { ui.logN = 0; });
   else if ((el = t("[data-save]"))) send("download", { name: ui.detail.name, path: el.dataset.save });

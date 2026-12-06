@@ -715,3 +715,4 @@ crates/kiri/src/daemon/engine.rs::internal_primary_with_open_extra_routes_ports_
 crates/kiri-win/src/ports.rs::detects_port_affecting_http_requests	#1013	kiri-win did not treat POST /networks/{id}/connect and /disconnect as port-affecting requests requiring /kiri/win-ports sync
 internal-port-unpublished	#1013	end-to-end --internal containers must keep -p ports unpublished until an open network connects and tear them down when it disconnects
 open-disconnect-to-internal-unpublishes	#1013	end-to-end disconnecting the open network from an open+internal container must tear down published ports instead of falling back to --internal
+tests/ui/container-menu-terminal.js	#1076	running containers overflow menu shows grouped Open in Terminal with tm-sep dividers across rows and detail header
