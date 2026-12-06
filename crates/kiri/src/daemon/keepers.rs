@@ -139,9 +139,9 @@ mod imp {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut out = Vec::new();
-            Msg::Shutdown.encode(&mut out);
+            kiri_proto::encode_keeper_msg(2, Msg::Shutdown, &mut out);
             let _ = stream.write_all(&out);
-            let _ = read_frame(&mut stream);
+            let _ = read_keeper_frame(&mut stream);
             drop(stream);
 
             let pod_dir = self.root.join(pod_id);
@@ -208,13 +208,14 @@ mod imp {
 
         verify_keeper_peer(&stream, &rec)?;
 
-        // Send Attach and confirm KeeperHello matches the verified record.
+        // Send Attach (call_id = 1) and confirm KeeperHello echoes call_id = 1.
         let mut out = Vec::new();
-        Msg::Attach.encode(&mut out);
+        kiri_proto::encode_keeper_msg(1, Msg::Attach, &mut out);
         stream.write_all(&out)?;
-        let frame = read_frame(&mut stream)?;
-        match kiri_proto::decode(&frame) {
-            Ok(Msg::KeeperHello { protocol, pod_id: got_pod, pid: got_pid, starttime: got_st }) => {
+        let frame = read_keeper_frame(&mut stream)?;
+        let mut scratch = Vec::new();
+        match kiri_proto::decode_keeper_frame(&frame, &mut scratch) {
+            Ok((1, Msg::KeeperHello { protocol, pod_id: got_pod, pid: got_pid, starttime: got_st })) => {
                 if protocol != KEEPER_PROTOCOL {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -232,8 +233,8 @@ mod imp {
                 }
                 Ok((stream, rec))
             }
-            Ok(Msg::Error(e)) => Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("keeper refused attach: {e}"))),
-            Ok(other) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected keeper reply: {other:?}"))),
+            Ok((_, Msg::Error(e))) => Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("keeper refused attach: {e}"))),
+            Ok((cid, other)) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected keeper reply (call {cid}): {other:?}"))),
             Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad keeper frame: {e:?}"))),
         }
     }
@@ -332,10 +333,10 @@ mod imp {
         Ok(())
     }
 
-    fn read_frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    fn read_keeper_frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
         let mut hdr = [0u8; 4];
         stream.read_exact(&mut hdr)?;
-        let len = kiri_proto::frame_len(&hdr).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+        let len = kiri_proto::keeper_frame_len(&hdr).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
         let mut buf = vec![0u8; len];
         buf[..4].copy_from_slice(&hdr);
         stream.read_exact(&mut buf[4..])?;

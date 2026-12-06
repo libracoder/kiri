@@ -885,6 +885,7 @@ struct CtlClient {
     stream: std::os::unix::net::UnixStream,
     peer: VerifiedPeer,
     read_buf: Vec<u8>,
+    wire_buf: Vec<u8>,
     outbox: Outbox,
     accepted_at: Instant,
 }
@@ -895,6 +896,7 @@ impl CtlClient {
             stream,
             peer,
             read_buf: Vec::with_capacity(256),
+            wire_buf: Vec::with_capacity(256),
             outbox: Outbox::new(budget),
             accepted_at: Instant::now(),
         }
@@ -904,8 +906,23 @@ impl CtlClient {
         self.stream.as_raw_fd()
     }
 
-    fn send_frame(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.outbox.send_urgent(self.fd(), frame)
+    /// Wraps a plain protocol frame with `call_id` (`len | kind | call_id | payload`)
+    /// and queues it urgently on this client's outbox (design.md K14, Piece 3i-1).
+    fn send_reply(&mut self, call_id: u64, plain_frame: &[u8]) -> io::Result<()> {
+        kiri_proto::wrap_keeper_frame(call_id, plain_frame, &mut self.wire_buf);
+        self.outbox.send_urgent(self.fd(), &self.wire_buf)
+    }
+
+    /// Sends an unsolicited event frame (`call_id = 0`).
+    fn send_event(&mut self, plain_frame: &[u8]) -> io::Result<()> {
+        self.send_reply(0, plain_frame)
+    }
+
+    /// Sends an unsolicited container `Output` frame (`call_id = 0`) subject to
+    /// the outbox output budget.
+    fn send_output(&mut self, plain_frame: &[u8]) -> io::Result<bool> {
+        kiri_proto::wrap_keeper_frame(0, plain_frame, &mut self.wire_buf);
+        self.outbox.send_output(self.fd(), &self.wire_buf)
     }
 
     /// Reads available bytes non-blockingly into `read_buf`. Returns `Ok(true)`
@@ -928,19 +945,22 @@ impl CtlClient {
         }
     }
 
-    /// Pops the next complete protocol frame from `read_buf`, returning
-    /// `Ok(None)` if incomplete, or `Err(())` on an invalid/oversized length.
-    fn pop_frame(&mut self) -> Result<Option<Vec<u8>>, ()> {
+    /// Pops the next complete keeper frame from `read_buf`, returning
+    /// `Ok(Some((call_id, plain_frame)))`, `Ok(None)` if incomplete, or
+    /// `Err(())` on an invalid/oversized length.
+    fn pop_frame(&mut self) -> Result<Option<(u64, Vec<u8>)>, ()> {
         if self.read_buf.len() < 4 {
             return Ok(None);
         }
         let hdr: [u8; 4] = self.read_buf[..4].try_into().unwrap();
-        let len = kiri_proto::frame_len(&hdr).map_err(|_| ())?;
+        let len = kiri_proto::keeper_frame_len(&hdr).map_err(|_| ())?;
         if self.read_buf.len() < len {
             return Ok(None);
         }
-        let frame: Vec<u8> = self.read_buf.drain(..len).collect();
-        Ok(Some(frame))
+        let raw: Vec<u8> = self.read_buf.drain(..len).collect();
+        let mut plain = Vec::with_capacity(len - 8);
+        let (call_id, _) = kiri_proto::unwrap_keeper_frame(&raw, &mut plain).map_err(|_| ())?;
+        Ok(Some((call_id, plain)))
     }
 }
 
@@ -1132,7 +1152,7 @@ fn emit_exited(ctrl: &mut Option<CtlClient>, p: &KeeperProc, buf: &mut Vec<u8>) 
         oom_killed,
     })
     .encode(buf);
-    let _ = c.send_frame(buf);
+    let _ = c.send_event(buf);
 }
 
 fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
@@ -1277,7 +1297,7 @@ fn serve_ctl_inner(
         // outbox has room, applying back-pressure without blocking the loop).
         let mut io_watches: Vec<(libc::pid_t, u8, usize)> = Vec::new();
         for (&pid, p) in procs.iter() {
-            let overhead = OUTPUT_FRAME_OVERHEAD + p.run.id.len();
+            let overhead = OUTPUT_FRAME_OVERHEAD + 8 + p.run.id.len();
             let can_out = controller.as_ref().is_some_and(|c| c.outbox.can_queue_output(overhead));
             if can_out {
                 if let Some(ref fd) = p.run.stdout {
@@ -1353,7 +1373,7 @@ fn serve_ctl_inner(
                         {
                             reply_buf.clear();
                             Msg::InputConsumed { id: &p.run.id, bytes: written_total as u32 }.encode(&mut reply_buf);
-                            let _ = c.send_frame(&reply_buf);
+                            let _ = c.send_event(&reply_buf);
                         }
                         if p.input.is_empty() && p.close_stdin_when_drained {
                             p.run.stdin = None;
@@ -1363,7 +1383,7 @@ fn serve_ctl_inner(
                 1 | 2 => {
                     let stream = if which == 1 { Stream::Stdout } else { Stream::Stderr };
                     let slot = if which == 1 { &mut p.run.stdout } else { &mut p.run.stderr };
-                    let overhead = OUTPUT_FRAME_OVERHEAD + p.run.id.len();
+                    let overhead = OUTPUT_FRAME_OVERHEAD + 8 + p.run.id.len();
                     let room = controller
                         .as_ref()
                         .map_or(0, |c| c.outbox.output_room(overhead).min(MAX_OUTPUT_CHUNK));
@@ -1378,7 +1398,7 @@ fn serve_ctl_inner(
                             if let Some(ref mut c) = controller {
                                 reply_buf.clear();
                                 Msg::Output { id: &p.run.id, stream, data: &buf[..n as usize] }.encode(&mut reply_buf);
-                                let _ = c.outbox.send_output(c.fd(), &reply_buf);
+                                let _ = c.send_output(&reply_buf);
                             }
                         } else if n == 0 {
                             *slot = None;
@@ -1453,24 +1473,24 @@ fn serve_ctl_inner(
                 let mut fatal = false;
                 loop {
                     match r.pop_frame() {
-                        Ok(Some(frame)) => match kiri_proto::decode(&frame) {
+                        Ok(Some((call_id, frame))) => match kiri_proto::decode(&frame) {
                             Ok(Msg::Hello(_) | Msg::KeeperHello { .. }) => {
                                 encode_keeper_hello(rec, &mut reply_buf);
-                                if r.send_frame(&reply_buf).is_err() {
+                                if r.send_reply(call_id, &reply_buf).is_err() {
                                     fatal = true;
                                     break;
                                 }
                             }
                             Ok(Msg::InventoryQuery) => {
                                 encode_inventory(procs, &mut reply_buf);
-                                if r.send_frame(&reply_buf).is_err() {
+                                if r.send_reply(call_id, &reply_buf).is_err() {
                                     fatal = true;
                                     break;
                                 }
                             }
                             Ok(Msg::StatsQuery { id }) => {
                                 handle_stats_query(procs, paths, id, &mut reply_buf);
-                                if r.send_frame(&reply_buf).is_err() {
+                                if r.send_reply(call_id, &reply_buf).is_err() {
                                     fatal = true;
                                     break;
                                 }
@@ -1478,7 +1498,7 @@ fn serve_ctl_inner(
                             Ok(Msg::Shutdown) => {
                                 if controller.is_some() {
                                     encode_error("shutdown refused while controller is attached", &mut reply_buf);
-                                    if r.send_frame(&reply_buf).is_err() {
+                                    if r.send_reply(call_id, &reply_buf).is_err() {
                                         fatal = true;
                                         break;
                                     }
@@ -1486,14 +1506,14 @@ fn serve_ctl_inner(
                                     kill_and_reap_all(procs);
                                     reply_buf.clear();
                                     Msg::Ack.encode(&mut reply_buf);
-                                    let _ = r.send_frame(&reply_buf);
+                                    let _ = r.send_reply(call_id, &reply_buf);
                                     shutdown_requested = true;
                                     break;
                                 }
                             }
                             Ok(_) => {
                                 encode_error("operation refused for read-only keeper client", &mut reply_buf);
-                                if r.send_frame(&reply_buf).is_err() {
+                                if r.send_reply(call_id, &reply_buf).is_err() {
                                     fatal = true;
                                     break;
                                 }
@@ -1541,24 +1561,24 @@ fn serve_ctl_inner(
                         };
                         loop {
                             match c.pop_frame() {
-                                Ok(Some(frame)) => match kiri_proto::decode(&frame) {
+                                Ok(Some((call_id, frame))) => match kiri_proto::decode(&frame) {
                                     Ok(msg) if !is_keeper_controller_msg(&msg) => {
                                         encode_error("node-wide message refused by keeper", &mut reply_buf);
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
                                     }
                                     Ok(Msg::Attach | Msg::Hello(_) | Msg::KeeperHello { .. }) => {
                                         encode_keeper_hello(rec, &mut reply_buf);
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
                                     }
                                     Ok(Msg::InventoryQuery) => {
                                         encode_inventory(procs, &mut reply_buf);
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1609,7 +1629,7 @@ fn serve_ctl_inner(
                                                 }
                                             }
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1632,7 +1652,7 @@ fn serve_ctl_inner(
                                         } else {
                                             encode_error(&format!("container {id} is not running"), &mut reply_buf);
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1652,7 +1672,7 @@ fn serve_ctl_inner(
                                             }
                                             None => encode_error(&format!("container {id} is not held"), &mut reply_buf),
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1691,7 +1711,7 @@ fn serve_ctl_inner(
                                                 }
                                             }
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1707,7 +1727,7 @@ fn serve_ctl_inner(
                                             },
                                             None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1755,7 +1775,7 @@ fn serve_ctl_inner(
                                             }
                                             None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1777,14 +1797,14 @@ fn serve_ctl_inner(
                                             }
                                             None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
                                     }
                                     Ok(Msg::StatsQuery { id }) => {
                                         handle_stats_query(procs, paths, id, &mut reply_buf);
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1808,7 +1828,7 @@ fn serve_ctl_inner(
                                             }
                                             None => encode_error(&format!("container {id} is not running"), &mut reply_buf),
                                         }
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1824,13 +1844,13 @@ fn serve_ctl_inner(
                                         kill_and_reap_all(procs);
                                         reply_buf.clear();
                                         Msg::Ack.encode(&mut reply_buf);
-                                        let _ = c.send_frame(&reply_buf);
+                                        let _ = c.send_reply(call_id, &reply_buf);
                                         do_shutdown = true;
                                         break;
                                     }
                                     Ok(_) => {
                                         encode_error("node-wide message refused by keeper", &mut reply_buf);
-                                        if c.send_frame(&reply_buf).is_err() {
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
                                             drop_ctrl = true;
                                             break;
                                         }
@@ -1871,20 +1891,20 @@ fn serve_ctl_inner(
                 let mut u = unclassified.take().unwrap();
                 let alive = u.read_nonblocking();
                 match u.pop_frame() {
-                    Ok(Some(frame)) => match kiri_proto::decode(&frame) {
+                    Ok(Some((call_id, frame))) => match kiri_proto::decode(&frame) {
                         Ok(Msg::Attach) => {
                             if peer::peer_holds_daemon_lock(&u.peer, &cfg.daemon_lock_path) {
                                 u.outbox = Outbox::new(CONTROLLER_BUDGET);
                                 encode_keeper_hello(rec, &mut reply_buf);
-                                if u.send_frame(&reply_buf).is_ok() {
+                                if u.send_reply(call_id, &reply_buf).is_ok() {
                                     controller = Some(u);
                                 }
                             } else if readers.len() >= MAX_READERS {
                                 encode_error("keeper busy", &mut reply_buf);
-                                let _ = u.send_frame(&reply_buf);
+                                let _ = u.send_reply(call_id, &reply_buf);
                             } else {
                                 encode_error("attach refused: caller does not hold daemon.lock", &mut reply_buf);
-                                if u.send_frame(&reply_buf).is_ok() {
+                                if u.send_reply(call_id, &reply_buf).is_ok() {
                                     readers.push(u);
                                 }
                             }
@@ -1892,17 +1912,17 @@ fn serve_ctl_inner(
                         Ok(Msg::Hello(_) | Msg::KeeperHello { .. }) => {
                             if readers.len() >= MAX_READERS {
                                 encode_error("keeper busy", &mut reply_buf);
-                                let _ = u.send_frame(&reply_buf);
+                                let _ = u.send_reply(call_id, &reply_buf);
                             } else {
                                 encode_keeper_hello(rec, &mut reply_buf);
-                                if u.send_frame(&reply_buf).is_ok() {
+                                if u.send_reply(call_id, &reply_buf).is_ok() {
                                     readers.push(u);
                                 }
                             }
                         }
                         _ => {
                             encode_error("expected Attach or Hello", &mut reply_buf);
-                            let _ = u.send_frame(&reply_buf);
+                            let _ = u.send_reply(call_id, &reply_buf);
                         }
                     },
                     Ok(None) => {
@@ -2385,20 +2405,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn send_msg(stream: &mut std::os::unix::net::UnixStream, msg: Msg<'_>) {
+    fn send_msg(stream: &mut std::os::unix::net::UnixStream, call_id: u64, msg: Msg<'_>) {
         let mut buf = Vec::new();
-        msg.encode(&mut buf);
+        kiri_proto::encode_keeper_msg(call_id, msg, &mut buf);
         stream.write_all(&buf).unwrap();
     }
 
-    fn recv_frame(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
+    fn recv_frame(stream: &mut std::os::unix::net::UnixStream) -> (u64, Vec<u8>) {
         let mut hdr = [0u8; 4];
         stream.read_exact(&mut hdr).unwrap();
-        let len = kiri_proto::frame_len(&hdr).unwrap();
-        let mut buf = vec![0u8; len];
-        buf[..4].copy_from_slice(&hdr);
-        stream.read_exact(&mut buf[4..]).unwrap();
-        buf
+        let len = kiri_proto::keeper_frame_len(&hdr).unwrap();
+        let mut raw = vec![0u8; len];
+        raw[..4].copy_from_slice(&hdr);
+        stream.read_exact(&mut raw[4..]).unwrap();
+        let mut plain = Vec::new();
+        let (call_id, _) = kiri_proto::unwrap_keeper_frame(&raw, &mut plain).unwrap();
+        (call_id, plain)
     }
 
     #[test]
@@ -2443,18 +2465,21 @@ mod tests {
         // 2. Peer NOT holding daemon.lock sends Attach -> refused, stays a reader!
         let mut non_holder = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
         non_holder.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        send_msg(&mut non_holder, Msg::Attach);
-        let f = recv_frame(&mut non_holder);
+        send_msg(&mut non_holder, 11, Msg::Attach);
+        let (cid, f) = recv_frame(&mut non_holder);
+        assert_eq!(cid, 11);
         match kiri_proto::decode(&f).unwrap() {
             Msg::Error(e) => assert!(e.contains("daemon.lock"), "unexpected error: {e}"),
             other => panic!("expected Error for unauthorized Attach, got {other:?}"),
         }
-        // Still a reader: InventoryQuery succeeds, Kill/Run refused!
-        send_msg(&mut non_holder, Msg::InventoryQuery);
-        let f = recv_frame(&mut non_holder);
+        // Still a reader: InventoryQuery succeeds, Kill/Run refused (echoing exact call_ids)!
+        send_msg(&mut non_holder, 12, Msg::InventoryQuery);
+        let (cid, f) = recv_frame(&mut non_holder);
+        assert_eq!(cid, 12);
         assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Inventory(_)));
-        send_msg(&mut non_holder, Msg::Kill { id: "c1", signal: 9 });
-        let f = recv_frame(&mut non_holder);
+        send_msg(&mut non_holder, 13, Msg::Kill { id: "c1", signal: 9 });
+        let (cid, f) = recv_frame(&mut non_holder);
+        assert_eq!(cid, 13);
         match kiri_proto::decode(&f).unwrap() {
             Msg::Error(e) => assert!(e.contains("read-only"), "unexpected error: {e}"),
             other => panic!("expected read-only Error, got {other:?}"),
@@ -2462,19 +2487,20 @@ mod tests {
 
         // 3. Fill all 8 reader slots (non_holder is #1; add 7 more that send Hello and NEVER read).
         let mut stalled_readers = Vec::new();
-        for _ in 0..7 {
+        for n in 0..7u64 {
             let mut s = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
-            send_msg(&mut s, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid, starttime });
+            send_msg(&mut s, 20 + n, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid, starttime });
             // Wait briefly so it clears the unclassified slot, WITHOUT reading the reply!
             std::thread::sleep(Duration::from_millis(15));
             stalled_readers.push(s);
         }
 
-        // 4. Ninth reader gets "keeper busy" and is closed.
+        // 4. Ninth reader gets "keeper busy" (with its call_id) and is closed.
         let mut ninth = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
         ninth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        send_msg(&mut ninth, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid, starttime });
-        let f = recv_frame(&mut ninth);
+        send_msg(&mut ninth, 99, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid, starttime });
+        let (cid, f) = recv_frame(&mut ninth);
+        assert_eq!(cid, 99);
         match kiri_proto::decode(&f).unwrap() {
             Msg::Error(e) => assert_eq!(e, "keeper busy"),
             other => panic!("expected 'keeper busy', got {other:?}"),
@@ -2489,9 +2515,10 @@ mod tests {
         let t_ctrl = Instant::now();
         let mut ctrl = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
         ctrl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        send_msg(&mut ctrl, Msg::Attach);
-        let f = recv_frame(&mut ctrl);
+        send_msg(&mut ctrl, 500, Msg::Attach);
+        let (cid, f) = recv_frame(&mut ctrl);
         let ctrl_elapsed = t_ctrl.elapsed();
+        assert_eq!(cid, 500);
         match kiri_proto::decode(&f).unwrap() {
             Msg::KeeperHello { protocol, pod_id, pid: got_pid, starttime: got_st } => {
                 assert_eq!(protocol, KEEPER_PROTOCOL);
@@ -2504,8 +2531,9 @@ mod tests {
         assert!(ctrl_elapsed < Duration::from_millis(100), "controller Hello took {ctrl_elapsed:?}");
 
         // 6. Shutdown from reader is refused while controller is attached.
-        send_msg(&mut non_holder, Msg::Shutdown);
-        let f = recv_frame(&mut non_holder);
+        send_msg(&mut non_holder, 14, Msg::Shutdown);
+        let (cid, f) = recv_frame(&mut non_holder);
+        assert_eq!(cid, 14);
         match kiri_proto::decode(&f).unwrap() {
             Msg::Error(e) => assert!(e.contains("controller is attached"), "unexpected error: {e}"),
             other => panic!("expected Shutdown refused Error, got {other:?}"),
@@ -2514,8 +2542,9 @@ mod tests {
         // 7. Once controller disconnects, reader Shutdown succeeds and exits the loop cleanly.
         drop(ctrl);
         std::thread::sleep(Duration::from_millis(20));
-        send_msg(&mut non_holder, Msg::Shutdown);
-        let f = recv_frame(&mut non_holder);
+        send_msg(&mut non_holder, 15, Msg::Shutdown);
+        let (cid, f) = recv_frame(&mut non_holder);
+        assert_eq!(cid, 15);
         assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Ack));
 
         drop(stop_w);
@@ -2538,7 +2567,8 @@ mod tests {
         assert!(!is_keeper_controller_msg(&Msg::UsageQuery));
         assert!(!is_keeper_controller_msg(&Msg::DiskUsageQuery));
 
-        // 2. Over ctl.sock, an attached controller sending node-wide messages gets refused.
+        // 2. Over ctl.sock, an attached controller sending node-wide messages gets refused
+        //    with matching call_ids.
         let root = PathBuf::from(format!("/tmp/kk-nw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         ensure_root(&root).unwrap();
@@ -2571,16 +2601,23 @@ mod tests {
 
         let mut ctrl = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
         ctrl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        send_msg(&mut ctrl, Msg::Attach);
-        assert!(matches!(kiri_proto::decode(&recv_frame(&mut ctrl)).unwrap(), Msg::KeeperHello { .. }));
+        send_msg(&mut ctrl, 5, Msg::Attach);
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 5);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::KeeperHello { .. }));
 
-        for bad in [
+        for (i, bad) in [
             Msg::LayerQuery("sha256:abcd"),
             Msg::SpawnKeeper { pod_id: &pod, cgroup_parent: "/kiri-pods" },
             Msg::UplinkQuery,
-        ] {
-            send_msg(&mut ctrl, bad);
-            let f = recv_frame(&mut ctrl);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let want_id = 6 + i as u64;
+            send_msg(&mut ctrl, want_id, bad);
+            let (got_id, f) = recv_frame(&mut ctrl);
+            assert_eq!(got_id, want_id);
             match kiri_proto::decode(&f).unwrap() {
                 Msg::Error(e) => assert!(e.contains("node-wide message refused"), "got {e}"),
                 other => panic!("expected node-wide refusal, got {other:?}"),

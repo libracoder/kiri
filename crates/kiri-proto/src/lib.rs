@@ -44,8 +44,14 @@ pub const HOST_PORT: u32 = 1024;
 /// which keeps a misbehaving peer from making us allocate without bound.
 pub const MAX_FRAME: usize = 1 << 20;
 
-/// Bytes before the payload: length plus kind.
+/// Bytes before the payload on VM / node-agent frames: length (4) + kind (2).
 pub const HEADER: usize = 6;
+
+/// Bytes before the payload on per-pod keeper frames (design.md K14, Piece
+/// 3i-1): length (4) + kind (2) + call_id (8). Call id `0` marks unsolicited
+/// events (`Output`, `Exited`, `InputConsumed`); non-zero ids match replies to
+/// requests even when answered out of order.
+pub const KEEPER_HEADER: usize = 14;
 
 /// Largest frame body a sender may emit so the whole frame stays within
 /// `MAX_FRAME`. A reply built from guest- or container-controlled content (a
@@ -1384,6 +1390,74 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 /// Encodes an `Inventory` frame straight from the sender's slices.
 pub fn encode_inventory<S: AsRef<str>>(out: &mut Vec<u8>, entries: &[S]) {
     frame(out, kind::INVENTORY, |o| StrList::put(o, entries));
+}
+
+/// Total wire byte length of a keeper frame (`len | kind | call_id | payload`)
+/// from its 4-byte length prefix.
+pub fn keeper_frame_len(len_prefix: &[u8; 4]) -> Result<usize, DecodeError> {
+    let body = u32::from_le_bytes(*len_prefix) as usize;
+    let total = body.checked_add(4).ok_or(DecodeError::TooLarge(usize::MAX))?;
+    if total < KEEPER_HEADER {
+        return Err(DecodeError::Truncated);
+    }
+    if total > MAX_FRAME {
+        return Err(DecodeError::TooLarge(total));
+    }
+    Ok(total)
+}
+
+/// Wraps an already-encoded plain protocol frame (`len | kind | payload`) into
+/// a keeper frame (`len+8 | kind | call_id: u64 LE | payload`).
+pub fn wrap_keeper_frame(call_id: u64, plain_frame: &[u8], out: &mut Vec<u8>) {
+    debug_assert!(plain_frame.len() >= HEADER);
+    let body_len = (plain_frame.len() - 4 + 8) as u32;
+    out.clear();
+    out.reserve(plain_frame.len() + 8);
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(&plain_frame[4..6]);
+    out.extend_from_slice(&call_id.to_le_bytes());
+    out.extend_from_slice(&plain_frame[6..]);
+}
+
+/// Encodes `msg` directly as a keeper frame with `call_id`.
+pub fn encode_keeper_msg(call_id: u64, msg: Msg<'_>, out: &mut Vec<u8>) {
+    let mut plain = Vec::new();
+    msg.encode(&mut plain);
+    wrap_keeper_frame(call_id, &plain, out);
+}
+
+/// Unwraps a keeper frame (`len | kind | call_id | payload`) into
+/// `(call_id, plain_frame)` stored in `scratch` (which can then be decoded via
+/// [`decode`]).
+pub fn unwrap_keeper_frame<'a>(frame: &[u8], scratch: &'a mut Vec<u8>) -> Result<(u64, &'a [u8]), DecodeError> {
+    if frame.len() < KEEPER_HEADER {
+        return Err(DecodeError::Truncated);
+    }
+    if frame.len() > MAX_FRAME {
+        return Err(DecodeError::TooLarge(frame.len()));
+    }
+    let body = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if body.checked_add(4) != Some(frame.len()) {
+        return Err(DecodeError::Truncated);
+    }
+    let call_id = u64::from_le_bytes([
+        frame[6], frame[7], frame[8], frame[9], frame[10], frame[11], frame[12], frame[13],
+    ]);
+    let plain_body = (frame.len() - 12) as u32;
+    scratch.clear();
+    scratch.reserve(frame.len() - 8);
+    scratch.extend_from_slice(&plain_body.to_le_bytes());
+    scratch.extend_from_slice(&frame[4..6]);
+    scratch.extend_from_slice(&frame[14..]);
+    Ok((call_id, scratch.as_slice()))
+}
+
+/// Decodes a keeper frame into `(call_id, Msg)` using `scratch` for the
+/// stripped plain frame backing buffer.
+pub fn decode_keeper_frame<'a>(frame: &[u8], scratch: &'a mut Vec<u8>) -> Result<(u64, Msg<'a>), DecodeError> {
+    let (call_id, plain) = unwrap_keeper_frame(frame, scratch)?;
+    let msg = decode(plain)?;
+    Ok((call_id, msg))
 }
 
 /// Encodes an `Exec` frame straight from the sender's slices.
@@ -3116,5 +3190,56 @@ mod tests {
         assert!(!is_valid_pod_id("not-hex"));
         assert!(!is_valid_pod_id(&"a".repeat(63)));
         assert!(is_valid_pod_id(&pod_id));
+    }
+
+    #[test]
+    fn keeper_frames_round_trip_with_call_ids_and_frozen_fixtures_while_agent_frames_stay_unchanged() {
+        // Frozen node-agent Shutdown frame: 4-byte len (2) | 2-byte kind (SHUTDOWN = 16).
+        let mut agent_shutdown = Vec::new();
+        Msg::Shutdown.encode(&mut agent_shutdown);
+        assert_eq!(agent_shutdown, [2, 0, 0, 0, (kind::SHUTDOWN & 0xff) as u8, (kind::SHUTDOWN >> 8) as u8]);
+
+        // Frozen keeper Shutdown frame with call_id = 7:
+        // len = 10 (2 kind + 8 call_id) | kind | call_id LE.
+        let mut keeper_shutdown = Vec::new();
+        encode_keeper_msg(7, Msg::Shutdown, &mut keeper_shutdown);
+        assert_eq!(
+            keeper_shutdown,
+            [
+                10, 0, 0, 0,
+                (kind::SHUTDOWN & 0xff) as u8, (kind::SHUTDOWN >> 8) as u8,
+                7, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        let hdr: [u8; 4] = keeper_shutdown[..4].try_into().unwrap();
+        assert_eq!(keeper_frame_len(&hdr).unwrap(), keeper_shutdown.len());
+        let mut scratch = Vec::new();
+        assert_eq!(decode_keeper_frame(&keeper_shutdown, &mut scratch).unwrap(), (7, Msg::Shutdown));
+
+        // Frozen KeeperHello with call_id = 42.
+        let pod = "b".repeat(64);
+        let mut wire = Vec::new();
+        encode_keeper_msg(
+            42,
+            Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 100, starttime: 200 },
+            &mut wire,
+        );
+        let (cid, msg) = decode_keeper_frame(&wire, &mut scratch).unwrap();
+        assert_eq!(cid, 42);
+        assert_eq!(msg, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 100, starttime: 200 });
+
+        // Inventory with call_id = 99 via wrap_keeper_frame.
+        let mut plain_inv = Vec::new();
+        encode_inventory(&mut plain_inv, &["h\t1\t2\t/kiri-pods/h"]);
+        wrap_keeper_frame(99, &plain_inv, &mut wire);
+        let (cid, msg) = decode_keeper_frame(&wire, &mut scratch).unwrap();
+        assert_eq!(cid, 99);
+        match msg {
+            Msg::Inventory(list) => assert_eq!(list.iter().collect::<Vec<_>>(), ["h\t1\t2\t/kiri-pods/h"]),
+            other => panic!("expected Inventory, got {other:?}"),
+        }
+
+        // Truncated keeper frame (< KEEPER_HEADER) is rejected.
+        assert_eq!(keeper_frame_len(&[2, 0, 0, 0]), Err(DecodeError::Truncated));
     }
 }
