@@ -1092,6 +1092,10 @@ td.clip { max-width: 0; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1080px) { .col-created { display: none; } }
 /* Images' ID goes first, so Used by and the boxes' column fit beside the buttons. */
 @media (max-width: 1160px) { .col-id { display: none; } }
+table[data-view="images"] :is(th, td).col-tag { padding-inline: 8px; }
+table[data-view="images"] :is(th, td).col-tight, table[data-view="images"] td.used { padding-inline: 7px; white-space: nowrap; }
+table[data-view="images"] td.actions { padding-inline: 8px 10px; }
+table[data-view="images"] tr.row td.actions .acts-row { padding-inline-start: 0; background: none; }
 .acts-row { display: flex; justify-content: flex-end; gap: 6px; }
 /* Buttons keep their size: the column grows to them (fitColumns), they never squeeze. */
 td.actions .acts-row > * { flex: none; }
@@ -5728,7 +5732,17 @@ function heads(head, view) {
   // it moves the line to that column.
   const flex = (i) => !head[i]?.[3]?.fixed;
   const grip = (i) => (flex(i) && head.some((_, k) => k > i && flex(k)) ? `<span class="col-resize" data-col="${i}" title="${tr("Drag to resize, double-click to reset")}"></span>` : "");
-  const size = (o) => (o?.fixed ? ` data-fixed="${esc(o.fixed)}" data-extra="${o.extra || 0}"` : o?.share ? ` data-share="${o.share}"` : "");
+  const size = (o) => {
+    if (!o) return "";
+    if (o.fixed) return ` data-fixed="${esc(o.fixed)}" data-extra="${o.extra || 0}"${o.mono ? ' data-mono="1"' : ""}`;
+    if (!o.share) return "";
+    return ` data-share="${o.share}"`
+      + (o.min != null ? ` data-min="${o.min}"` : "")
+      + (o.max != null ? ` data-max="${o.max}"` : "")
+      + (o.fit ? ` data-fit="${esc(Array.isArray(o.fit) ? o.fit.join("\n") : o.fit)}"` : "")
+      + (o.extra ? ` data-extra="${o.extra}"` : "")
+      + (o.mono ? ' data-mono="1"' : "");
+  };
   const th = ([h, c, key, o], i) => {
     if (!key) return `<th class="${c || ""}"${size(o)}>${h}${grip(i)}</th>`;
     const on = sort?.key === key;
@@ -5774,6 +5788,7 @@ function saveWidths() { send("setpref", { name: "columnWidths", value: widths() 
 const headCells = (tbl) => { const cells = [...tbl.tHead.rows[0].cells].filter((th) => !th.classList.contains("ck")); return [cells, cells.pop()]; };
 const visible = (el) => getComputedStyle(el).display !== "none";
 const COL_MIN = 110;
+const RESIZE_MIN = 48;
 function fitColumns() {
   const tbl = $("content").querySelector("table[data-view]");
   if (!tbl) return;
@@ -5794,24 +5809,47 @@ function fitColumns() {
   // Each column's own padding: the first one beside the boxes has less on its left than the rest.
   const pad = (th) => { const cs = getComputedStyle(th); return parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight); };
   // The heading's room includes its sort arrow (th .arrow: 10px wide, 3px margin) even when not sorted.
-  const fixedPx = (th) => Math.ceil(Math.max(textWidth(tbl, th.dataset.fixed) + (+th.dataset.extra || 0), textWidth(tbl, th.firstChild?.textContent || "", th) + 14) + pad(th));
+  const fitPx = (th, raw) => {
+    const cls = th.dataset.mono ? "mono" : "";
+    const sample = Math.max(0, ...raw.split("\n").map((s) => textWidth(tbl, s, undefined, cls))) + (+th.dataset.extra || 0);
+    return Math.ceil(Math.max(sample, textWidth(tbl, th.firstChild?.textContent || "", th) + 14) + pad(th));
+  };
+  const fixedPx = (th) => fitPx(th, th.dataset.fixed);
   const taken = cells.reduce((a, th) => a + (visible(th) && fixed(th) ? fixedPx(th) : 0), 0);
-  const room = tbl.parentElement.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight) - lastW - ck - taken;
+  const room = Math.max(0, tbl.parentElement.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight) - lastW - ck - taken);
   const share = (th, i) => (fixed(th) || !visible(th) ? 0 : w ? w.cols[i] : +th.dataset.share || 1);
-  const total = cells.reduce((a, th, i) => a + share(th, i), 0) || 1;
-  // No column narrower than COL_MIN: the room it needs comes off the wider ones.
-  // When there isn't room for every column at COL_MIN (wide Actions, as a failed
-  // pull's Retry and Dismiss in German), they share the floor evenly rather than
-  // the widest column giving up all of it.
-  const px = cells.map((th, i) => share(th, i) / total * room);
-  const min = Math.min(COL_MIN, Math.floor(room / (px.filter(Boolean).length || 1)));
-  const short = px.reduce((a, v) => a + (v && v < min ? min - v : 0), 0);
-  const spare = px.reduce((a, v) => a + (v > min ? v - min : 0), 0) || 1;
-  const fits = px.map((v) => Math.floor(!v ? 0 : v < min ? min : v - (v - min) / spare * short));
-  // What rounding down left goes to the widest, so the columns fill the room exactly
-  // (the table spreads any rest over every column, the boxes' too).
-  const left = Math.floor(room) - fits.reduce((a, v) => a + v, 0), widest = fits.indexOf(Math.max(...fits));
-  if (left > 0 && left < fits.length && widest >= 0 && !fixed(cells[widest])) fits[widest] += left;
+  // Respect per-column fit/min floors and optional caps (e.g. Tag's 160px pill cap)
+  // in default layout; manual column resizes use RESIZE_MIN with no upper cap.
+  const lo = cells.map((th, i) => {
+    if (!share(th, i)) return 0;
+    if (w) return RESIZE_MIN;
+    return th.dataset.fit ? fitPx(th, th.dataset.fit) : th.dataset.min ? +th.dataset.min : COL_MIN;
+  });
+  const loSum = lo.reduce((a, v) => a + v, 0);
+  if (loSum > room && loSum > 0) {
+    const scale = room / loSum;
+    for (let i = 0; i < lo.length; i++) lo[i] *= scale;
+  }
+  const hi = cells.map((th, i) => (!share(th, i) || w || !th.dataset.max ? Infinity : Math.max(lo[i], +th.dataset.max + pad(th))));
+  const locked = cells.map((th, i) => (share(th, i) ? null : 0));
+  for (let step = 0; step <= cells.length; step++) {
+    const rem = room - locked.reduce((a, v) => a + (v ?? 0), 0);
+    const remS = cells.reduce((a, th, i) => a + (locked[i] === null ? share(th, i) : 0), 0) || 1;
+    const under = cells.map((_, i) => (locked[i] === null && share(cells[i], i) / remS * rem < lo[i] ? i : -1)).filter((i) => i >= 0);
+    if (under.length) { for (const i of under) locked[i] = lo[i]; continue; }
+    const over = cells.map((_, i) => (locked[i] === null && share(cells[i], i) / remS * rem > hi[i] ? i : -1)).filter((i) => i >= 0);
+    if (over.length) { for (const i of over) locked[i] = hi[i]; continue; }
+    for (let i = 0; i < cells.length; i++) if (locked[i] === null) locked[i] = share(cells[i], i) / remS * rem;
+    break;
+  }
+  const fits = locked.map((v) => Math.max(0, Math.floor(v || 0)));
+  // What rounding down left goes to the widest uncapped column, so the columns fill the room exactly.
+  const left = Math.floor(room) - fits.reduce((a, v) => a + v, 0);
+  let widest = -1;
+  for (let i = 0; i < fits.length; i++) {
+    if (!fixed(cells[i]) && share(cells[i], i) && fits[i] < hi[i] && (widest < 0 || fits[i] > fits[widest])) widest = i;
+  }
+  if (left > 0 && left < fits.length && widest >= 0) fits[widest] += left;
   cells.forEach((th, i) => {
     const px = `${fixed(th) ? fixedPx(th) : fits[i]}px`;
     if (th.style.width !== px) th.style.width = px;
@@ -5819,9 +5857,10 @@ function fitColumns() {
   if (last.style.width !== `${lastW}px`) last.style.width = `${lastW}px`;
 }
 // How wide a text is in a row's cell (or in a heading, with its capitals and spacing).
-function textWidth(tbl, text, inside) {
+function textWidth(tbl, text, inside, cls) {
   const m = document.createElement("span");
   m.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap";
+  if (cls) m.className = cls;
   m.textContent = text;
   (inside || tbl.tBodies[0]?.rows[0]?.cells[1] || tbl).appendChild(m);
   const w = m.offsetWidth;
@@ -7246,21 +7285,29 @@ function renderImages() {
     const picked = ui.picked && (i.RepoTags || []).some((t) => t === ui.picked || t === `${ui.picked}:latest`);
     rows.push(`<tr class="row${picked ? " picked" : ""}${chosen("images", i)}" data-rowopen="img" data-key="${esc(name)}"${pickAt("images", i)}>
       ${pickCell("images", i)}<td class="clip"><div class="name" data-img="${esc(name)}" title="${esc(repo)}">${tile(i.icon)}<div><span class="link">${esc(repo)}</span></div></div></td>
-      <td class="clip">${untagged(i) ? `<span class="tag none">${tr("untagged")}</span>` : tagPill(tag)}</td>
+      <td class="clip col-tag">${untagged(i) ? `<span class="tag none">${tr("untagged")}</span>` : tagPill(tag)}</td>
       ${usedCell(i, lit)}
-      <td class="mono muted col-id"><span class="sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}</td>
-      <td class="r num">${size(i.Size)}</td>
-      <td class="muted col-created">${i.Created > 0 ? ago(i.Created) : ""}</td>
-      <td class="muted">${i.Pulled ? ago(i.Pulled) : ""}</td>
+      <td class="mono muted col-id col-tight"><span class="sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}</td>
+      <td class="r num col-tight">${size(i.Size)}</td>
+      <td class="muted col-created col-tight">${i.Created > 0 ? ago(i.Created) : ""}</td>
+      <td class="muted col-tight">${i.Pulled ? ago(i.Pulled) : ""}</td>
       <td class="actions"><div class="acts-row">
         ${runBtn(name, true)}
         ${ibtn("pull", tr("Pull"), `data-pull="${esc(name)}" ${pulling(name) || untagged(i) ? "disabled" : ""}`)}
         ${ibtn("trash", tr("Remove"), `data-rmi="${esc(name)}"`, "danger")}
       </div></td></tr>`);
   }
-  // Shares like Containers: the table is always fixed-layout so a long repo or
-  // tag ellipsises instead of pushing Actions off the window.
-  table([[tr("Repository"), "", "repo", { share: 3 }], [tr("Tag"), "", "tag", { share: 1.2 }], [tr("Used by"), "", "used", { share: 1.4 }], ["ID", "col-id", "id", { share: 1 }], [tr("Size"), "r", "size", { share: 0.8 }], [tr("Created"), "col-created", "created", { share: 1 }], [tr("Pulled"), "", "pulled", { share: 1 }]], rows, "images");
+  const agoSample = [tr("just now"), tr("yesterday"), tr("{n} min ago", { n: 59 }), tr("{n} days ago", { n: 24 })];
+  // Prioritise Repository and Tag while keeping ID, Size, Created, and Pulled compact.
+  table([
+    [tr("Repository"), "", "repo", { share: 6, min: 150 }],
+    [tr("Tag"), "col-tag", "tag", { share: 2.6, min: 124, max: 160 }],
+    [tr("Used by"), "col-tight", "used", { share: 0.9, fit: tr("not in use"), extra: 24 }],
+    ["ID", "col-id col-tight", "id", { share: 0.55, fit: "000000000000", extra: 22, mono: true }],
+    [tr("Size"), "r col-tight", "size", { share: 0.3, fit: "999.9 MB" }],
+    [tr("Created"), "col-created col-tight", "created", { share: 0.4, fit: agoSample }],
+    [tr("Pulled"), "col-tight", "pulled", { share: 0.4, fit: agoSample }],
+  ], rows, "images");
 }
 
 // An image's page: Images › name, with its layers and settings read from Kiri's store.
@@ -13163,8 +13210,8 @@ function pullRow(p) {
   const n = esc(p.name);
   const acts = pulling(p.name) ? ibtn("xcircle", tr("Cancel pull"), `data-pcancel="${n}"`)
     : !failed ? "" : (["notfound", "notag"].includes(p.kind) || (p.kind === "auth" && loginsOn()) ? "" : btn(`${svgOf("restart")}${tr("Retry")}`, `data-pretry="${n}"`)) + btn(tr("Dismiss"), `data-pdismiss="${n}"`, "quiet");
-  return `<tr class="row prow${failed ? (warn ? " warn" : " bad") : off ? " off" : ""}" data-key="pull:${n}">${CK0}<td><div class="name">${art}<div><b>${esc(repo)}</b><div class="sub-name">${what}</div></div></div></td>
-    <td>${tagPill(tag)}</td><td colspan="5" data-fill data-pcell="${n}">${pullCell(p)}</td><td class="actions"><div class="acts-row">${acts}</div></td></tr>`;
+  return `<tr class="row prow${failed ? (warn ? " warn" : " bad") : off ? " off" : ""}" data-key="pull:${n}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${art}<div><b>${esc(repo)}</b><div class="sub-name">${what}</div></div></div></td>
+    <td class="clip col-tag">${tagPill(tag)}</td><td colspan="5" data-fill data-pcell="${n}">${pullCell(p)}</td><td class="actions"><div class="acts-row">${acts}</div></td></tr>`;
 }
 /* Progress, a few times a second: the row's bar and the status bar, in place. */
 function pullTick(p) {

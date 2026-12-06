@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1259 UI: rebalance Images table column widths for Repository and Tag (unreleased)
+- Fixes: #1259 (`renderImages` and `fitColumns` in `crates/kiri/src/ui/index.html` previously applied the global `COL_MIN = 110` across all 7 Images columns, starving `Repository` and `Tag` while giving `ID`, `Size`, `Created`, `Pulled`, and `Actions`'s 24px fade gutter excess space and clipping the `ID` copy button; adds per-column `fit`/`min`/`max` bounds in `fitColumns()`, tightens `col-tight`/`col-tag`/`actions` padding in the Images table while keeping `.col-resize` handles on all data columns and preserving the 160px `.tag` cap, and adds `title`/clipping on active `pullRow` repository cells)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/images-columns.js`, `tests/ui/imagestag.js`, `tests/ui/digest.js`
+
 ### #1236 UI: keep the Compose removal spinner circular (unreleased)
 - Fixes: no issue (#1236; `.btn.more.rolling` kept `gap: 7px` from `.btn` and `font-size: var(--fs)` from `.btn.sm` with `color: transparent` while `.btn:is(.ic, .more).rolling::after` lacked `flex: none` and `box-sizing: border-box`, so the ellipsis text and flex gap compressed the `::after` ring horizontally into an off-centre oval during Compose project removal and restart; collapses `.btn.more.rolling` text and gap with `font-size: 0em; gap: 0; color: transparent;` and sets `flex: none; box-sizing: border-box;` on `.btn:is(.ic, .more).rolling::after`)
 - Caused: none known

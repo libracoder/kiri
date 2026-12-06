@@ -684,3 +684,4 @@ crates/kiri-win/src/storage.rs::diskpart_unicode_alias_handles_non_oem_paths_and
 crates/kiri-win/src/setup.rs::saved_from_accepts_leading_utf8_bom	#1130	kiri-win setup::saved_from failed serde_json::from_slice and fell back to done=false when setup.json carried a leading UTF-8 BOM (EF BB BF)
 tests/ui/ports-popmenu.js	#1204	the Containers list linked only the first published port, and "+N more" left the list for the details pane, so a container's other ports (often its web page) could not be opened or copied from the list; in a narrow Ports column "+N more" was also cut off
 tests/ui/compose-as-containers.js	#1236	Compose project removal squeezed the spinner in the more button into an oval
+tests/ui/images-columns.js	#1259	Images table starved Repository and Tag while compact ID, Size, Created, Pulled, and Actions columns held excess whitespace
