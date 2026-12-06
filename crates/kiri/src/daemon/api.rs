@@ -3479,6 +3479,24 @@ fn mounts_for_selinux(
             f.join(",")
         };
         let relabel = extra.split(',').find(|x| matches!(*x, "relabel=z" | "relabel=Z")).unwrap_or("");
+        let prop = extra
+            .split(',')
+            .find(|x| matches!(*x, "rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared"))
+            .unwrap_or("");
+        let info_prop = if prop.is_empty() { "rprivate" } else { prop };
+        let bind_extra = |create: bool| -> String {
+            let mut parts = Vec::new();
+            if create {
+                parts.push("create");
+            }
+            if !relabel.is_empty() {
+                parts.push(relabel);
+            }
+            if !prop.is_empty() && prop != "rprivate" {
+                parts.push(prop);
+            }
+            parts.join(",")
+        };
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Kiri's socket on a Linux host.
         let engine_sock = if kind == "bind" { super::binds::engine_socket_for_distro(src, wsl_distro) } else { None };
@@ -3523,13 +3541,9 @@ fn mounts_for_selinux(
                 let here = if cfg!(target_os = "macos") { mac_source(src)? } else { Some(src.to_owned()) };
                 let Some(here) = here else {
                     // The guest makes a missing source itself, as Docker does on Linux.
-                    let base_flags = if create_missing {
-                        if relabel.is_empty() { "create".to_owned() } else { format!("create,{relabel}") }
-                    } else {
-                        relabel.to_owned()
-                    };
+                    let base_flags = bind_extra(create_missing);
                     out.guest.push(format!("{src}\t{dst}\t{}", flag(&base_flags)));
-                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": info_prop}));
                     return Ok(());
                 };
                 if !relabel.is_empty() && selinux_relabels && here != src {
@@ -3537,8 +3551,9 @@ fn mounts_for_selinux(
                 }
                 prepare_bind_source(src, &here, create_missing)?;
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(relabel)));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                let base_flags = bind_extra(false);
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(&base_flags)));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": info_prop}));
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
@@ -3647,6 +3662,15 @@ fn mounts_for_selinux(
             ""
         };
         let extra = match kind {
+            "bind" => match m["BindOptions"]["Propagation"].as_str().unwrap_or("") {
+                "" => String::new(),
+                p @ ("rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared") => p.to_owned(),
+                other => {
+                    return Err(Error::BadRequest(format!(
+                        "invalid mount config for type \"bind\": invalid propagation mode {other:?}"
+                    )));
+                }
+            },
             "volume" if m["VolumeOptions"]["NoCopy"].as_bool() == Some(true) => "nocopy".to_owned(),
             "tmpfs" => {
                 let mut o = Vec::new();

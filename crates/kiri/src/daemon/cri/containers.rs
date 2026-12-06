@@ -406,6 +406,7 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     };
     let mut mounts = Vec::new();
     let mut mount_recs = Vec::new();
+    let mut rootfs_prop: Option<&'static str> = None;
     for m in &c.mounts {
         if !plain_container_path(&m.container_path) {
             return Err(invalid(format!("mount {:?}: the container path must be absolute, without tabs, newlines or NULs", m.container_path)));
@@ -427,16 +428,39 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         if !m.uid_mappings.is_empty() || !m.gid_mappings.is_empty() {
             return Err(invalid("id-mapped mounts are not supported by Kiri"));
         }
-        if m.propagation == pb::MountPropagation::PropagationBidirectional as i32 {
-            return Err(invalid(format!("mount {}: bidirectional propagation is not supported by Kiri", m.container_path)));
-        }
         // selinux_relabel: Kiri's kernel has no SELinux, so (as containerd
         // with SELinux off) there is nothing to relabel; it is ignored.
         if m.host_path.is_empty() {
             return Err(invalid(format!("mount {}: a host path is required", m.container_path)));
         }
+        let prop_opt = match m.propagation {
+            x if x == pb::MountPropagation::PropagationPrivate as i32 => "rprivate",
+            x if x == pb::MountPropagation::PropagationHostToContainer as i32 => {
+                check_host_mount_propagation(&m.host_path, false)
+                    .map_err(|e| invalid(format!("mount {}: {e}", m.container_path)))?;
+                if rootfs_prop != Some("rshared") {
+                    rootfs_prop = Some("rslave");
+                }
+                "rslave"
+            }
+            x if x == pb::MountPropagation::PropagationBidirectional as i32 => {
+                if !privileged {
+                    return Err(invalid(format!(
+                        "mount {}: bidirectional propagation requires a privileged container",
+                        m.container_path
+                    )));
+                }
+                check_host_mount_propagation(&m.host_path, true)
+                    .map_err(|e| invalid(format!("mount {}: {e}", m.container_path)))?;
+                rootfs_prop = Some("rshared");
+                "rshared"
+            }
+            other => {
+                return Err(invalid(format!("mount {}: unknown mount propagation mode {other}", m.container_path)));
+            }
+        };
         let ro = m.readonly || m.recursive_read_only;
-        mounts.push(json!({"destination": m.container_path, "type": "bind", "source": m.host_path, "options": ["rbind", if ro { "ro" } else { "rw" }]}));
+        mounts.push(json!({"destination": m.container_path, "type": "bind", "source": m.host_path, "options": ["rbind", if ro { "ro" } else { "rw" }, prop_opt]}));
         mount_recs.push(MountRec { container_path: m.container_path.clone(), host_path: m.host_path.clone(), readonly: ro, propagation: m.propagation, ..Default::default() });
     }
     let mut devices = Vec::new();
@@ -475,6 +499,9 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     }
     if !seccomp.is_null() {
         linux_v["seccomp"] = seccomp;
+    }
+    if let Some(rp) = rootfs_prop {
+        linux_v["rootfsPropagation"] = json!(rp);
     }
     // containerd's CRI annotations, which tools read from the spec.
     let annotations = json!({
@@ -523,6 +550,104 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         ..Default::default()
     };
     Ok(Made { oci, rec })
+}
+
+/// Checks that `host_path` sits on a mount with the propagation required by
+/// CRI (`ensureShared` for Bidirectional, `ensureSharedOrSlave` for
+/// HostToContainer), following containerd's `WithMounts`.
+fn check_host_mount_propagation(host_path: &str, require_shared: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("cannot read /proc/self/mountinfo: {e}"))?;
+        let resolved = resolve_existing_mount_path(host_path);
+        ensure_mount_propagation_in_mountinfo(&resolved, &mountinfo, require_shared)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = host_path;
+        if require_shared {
+            Err("bidirectional mount propagation is only supported on Linux hosts".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_existing_mount_path(host_path: &str) -> String {
+    let mut cur = std::path::Path::new(host_path);
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            return canon.to_string_lossy().into_owned();
+        }
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => return "/".to_owned(),
+        }
+    }
+}
+
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            let v = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Checks `/proc/self/mountinfo` optional fields for the deepest mount
+/// containing `resolved_path`: `shared:` for Bidirectional (`require_shared`),
+/// or `shared:`/`master:` for HostToContainer.
+fn ensure_mount_propagation_in_mountinfo(resolved_path: &str, mountinfo: &str, require_shared: bool) -> Result<(), String> {
+    let target = if resolved_path.len() > 1 {
+        resolved_path.trim_end_matches('/')
+    } else {
+        resolved_path
+    };
+    let mut best_len = 0usize;
+    let mut best_opts: Option<Vec<&str>> = None;
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let Some(sep) = fields.iter().position(|f| *f == "-") else { continue };
+        let mp = unescape_mountinfo_path(fields[4]);
+        let mp_norm = if mp.len() > 1 { mp.trim_end_matches('/') } else { mp.as_str() };
+        let matches = mp_norm == "/"
+            || target == mp_norm
+            || target.strip_prefix(mp_norm).is_some_and(|rest| rest.starts_with('/'));
+        if matches && mp_norm.len() >= best_len {
+            best_len = mp_norm.len();
+            best_opts = Some(fields[6..sep].to_vec());
+        }
+    }
+    let Some(opts) = best_opts else {
+        return Err(format!("host path {resolved_path:?} has no matching mount in mountinfo"));
+    };
+    let has_shared = opts.iter().any(|o| o.starts_with("shared:"));
+    let has_slave = opts.iter().any(|o| o.starts_with("master:"));
+    if require_shared {
+        if !has_shared {
+            return Err(format!("path {resolved_path:?} is mounted on a non-shared mount (requires shared propagation)"));
+        }
+    } else if !has_shared && !has_slave {
+        return Err(format!("path {resolved_path:?} is mounted on a private mount (requires shared or slave propagation)"));
+    }
+    Ok(())
 }
 
 /// An image volume's sub path: relative, no `..`, and nothing the guest's
@@ -1585,5 +1710,77 @@ mod tests {
         let isolated_pod = PodRec { id: "p".into(), ns: [pod_mode, pod_mode, pod_mode], ..Default::default() };
         assert!(make("c2", &isolated_pod, &ctr_cfg(node, pod_mode), &image, &no_lh).is_err());
         assert!(make("c3", &isolated_pod, &ctr_cfg(pod_mode, node), &image, &no_lh).is_err());
+    }
+
+    #[test]
+    fn mount_propagation_mountinfo_checks_and_privileged_gate() {
+        let mi = "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                  30 20 8:2 / /mnt/slave rw,relatime master:2 - ext4 /dev/sdb1 rw\n\
+                  40 20 8:3 / /mnt/priv rw,relatime - ext4 /dev/sdc1 rw\n\
+                  50 20 8:4 / /mnt/with\\040space rw,relatime shared:9 - tmpfs tmpfs rw\n";
+
+        // Shared mount satisfies both Bidirectional and HostToContainer.
+        assert!(ensure_mount_propagation_in_mountinfo("/var/lib/kubelet", mi, true).is_ok());
+        assert!(ensure_mount_propagation_in_mountinfo("/var/lib/kubelet", mi, false).is_ok());
+        assert!(ensure_mount_propagation_in_mountinfo("/mnt/with space/sub", mi, true).is_ok());
+
+        // Slave mount satisfies HostToContainer only, not Bidirectional.
+        assert!(ensure_mount_propagation_in_mountinfo("/mnt/slave/data", mi, false).is_ok());
+        assert!(ensure_mount_propagation_in_mountinfo("/mnt/slave/data", mi, true).is_err());
+
+        // Private mount satisfies neither.
+        assert!(ensure_mount_propagation_in_mountinfo("/mnt/priv/data", mi, false).is_err());
+        assert!(ensure_mount_propagation_in_mountinfo("/mnt/priv/data", mi, true).is_err());
+
+        // Non-privileged Bidirectional mount is always refused in make().
+        let image = kiri_image::Image {
+            name: "test:latest".into(),
+            digest: "sha256:00".into(),
+            index_digest: None,
+            config_digest: "sha256:11".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: String::new(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            mirror: None,
+        };
+        let pod = PodRec { id: "p".into(), ..Default::default() };
+        let no_lh = |_: &str| Err("unused".into());
+        let unpriv_bidir = pb::ContainerConfig {
+            metadata: Some(pb::ContainerMetadata { name: "c".into(), attempt: 0 }),
+            command: vec!["/bin/true".into()],
+            mounts: vec![pb::Mount {
+                container_path: "/mnt".into(),
+                host_path: "/tmp".into(),
+                propagation: pb::MountPropagation::PropagationBidirectional as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let Err(err) = make("c1", &pod, &unpriv_bidir, &image, &no_lh) else {
+            panic!("expected non-privileged bidirectional mount to fail");
+        };
+        assert!(err.message().contains("privileged"), "unexpected error: {err}");
+
+        // HostToContainer sets rslave on mount options and linux.rootfsPropagation.
+        let slave_cfg = pb::ContainerConfig {
+            metadata: Some(pb::ContainerMetadata { name: "c".into(), attempt: 0 }),
+            command: vec!["/bin/true".into()],
+            mounts: vec![pb::Mount {
+                container_path: "/mnt".into(),
+                host_path: "/tmp".into(),
+                propagation: pb::MountPropagation::PropagationHostToContainer as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        if cfg!(not(target_os = "linux")) || ensure_mount_propagation_in_mountinfo(&resolve_existing_mount_path("/tmp"), &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), false).is_ok() {
+            let made = make("c2", &pod, &slave_cfg, &image, &no_lh).unwrap();
+            assert_eq!(made.oci["linux"]["rootfsPropagation"], json!("rslave"));
+            let opts = made.oci["mounts"][0]["options"].as_array().unwrap();
+            assert!(opts.iter().any(|o| o == "rslave"), "{opts:?}");
+        }
     }
 }

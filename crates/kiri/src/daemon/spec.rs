@@ -302,8 +302,11 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     )?;
     refuse_set(l, &["uidMappings", "gidMappings"], "linux", "user namespaces are not supported (container root would be real root)")?;
     refuse_set(l, &["mountLabel", "intelRdt", "personality", "timeOffsets", "memoryPolicy", "netDevices"], "linux", "not supported by Kiri")?;
-    if matches!(l["rootfsPropagation"].as_str(), Some("shared" | "rshared")) {
-        return no("linux.rootfsPropagation: shared propagation is not supported");
+    let rootfs_prop = l["rootfsPropagation"].as_str();
+    if let Some(rp) = rootfs_prop
+        && !matches!(rp, "private" | "rprivate" | "slave" | "rslave" | "shared" | "rshared")
+    {
+        return no(format!("linux.rootfsPropagation: unknown propagation {rp:?}"));
     }
 
     // Namespaces: new pid, ipc, uts and mount always; network new or the host's.
@@ -351,6 +354,9 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     let privileged = masked_empty && keep & cap_bit("SYS_ADMIN")? != 0 && (s.is_null() || allow_all);
     if masked_empty && !privileged {
         return no("linux.maskedPaths: Kiri's hardening is a floor; an empty list is accepted only for a privileged container");
+    }
+    if matches!(rootfs_prop, Some("shared" | "rshared")) && !privileged {
+        return no("linux.rootfsPropagation: shared propagation requires a privileged container");
     }
     if allow_all && !privileged {
         security_opt.push("seccomp=unconfined".to_owned());
@@ -410,8 +416,13 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
         let opts: Vec<&str> = mt["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let bind = opts.iter().any(|o| *o == "bind" || *o == "rbind");
         let t = mt["type"].as_str().unwrap_or(if bind { "bind" } else { "" });
-        if opts.iter().any(|o| *o == "shared" || *o == "rshared") {
-            return no(format!("mounts: {dst}: shared propagation is not supported"));
+        let prop = opts
+            .iter()
+            .copied()
+            .rev()
+            .find(|o| matches!(*o, "private" | "rprivate" | "slave" | "rslave" | "shared" | "rshared"));
+        if matches!(prop, Some("shared" | "rshared")) && !privileged {
+            return no(format!("mounts: {dst}: shared propagation requires a privileged container"));
         }
         let clean = dst.trim_end_matches('/');
         // Kiri mounts these itself, hardened.
@@ -424,7 +435,11 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
         match t {
             "bind" | "rbind" | "none" if bind || t != "none" => {
                 let src = mt["source"].as_str().unwrap_or_default();
-                mounts.push(json!({"Type": "bind", "Source": src, "Target": dst, "ReadOnly": ro}));
+                let mut m = json!({"Type": "bind", "Source": src, "Target": dst, "ReadOnly": ro});
+                if let Some(p) = prop {
+                    m["BindOptions"] = json!({"Propagation": p});
+                }
+                mounts.push(m);
             }
             "tmpfs" => {
                 let keep: Vec<&str> = opts.iter().copied().filter(|o| {
@@ -621,7 +636,8 @@ mod tests {
         assert!(refused(|s| s["linux"]["resources"]["devices"] = json!([{"allow": true, "access": "rwm"}])).contains("privileged"));
         assert!(refused(|s| s["linux"]["devices"] = json!([{"path": "/dev/sda", "type": "b", "major": 8, "minor": 0}])).contains("block"));
         assert!(refused(|s| s["mounts"].as_array_mut().unwrap().push(json!({"destination": "/x", "type": "overlay", "source": "overlay", "options": ["lowerdir=/a"]}))).contains("overlay"));
-        assert!(refused(|s| s["mounts"].as_array_mut().unwrap().push(json!({"destination": "/x", "type": "bind", "source": "/tmp", "options": ["rbind", "rshared"]}))).contains("shared"));
+        assert!(refused(|s| s["mounts"].as_array_mut().unwrap().push(json!({"destination": "/x", "type": "bind", "source": "/tmp", "options": ["rbind", "rshared"]}))).contains("privileged"));
+        assert!(refused(|s| s["linux"]["rootfsPropagation"] = json!("rshared")).contains("privileged"));
         assert!(refused(|s| s["linux"]["seccomp"] = json!({"defaultAction": "SCMP_ACT_ALLOW", "listenerPath": "/run/x.sock"})).contains("listenerPath"));
         assert!(refused(|s| s["linux"]["newThing"] = json!(1)).contains("newThing"));
         assert!(refused(|s| s["process"]["user"]["umask"] = json!(0)).contains("umask"));
@@ -657,6 +673,38 @@ mod tests {
         let mut s = ctr_default();
         s["linux"]["namespaces"].as_array_mut().unwrap().retain(|n| n["type"] != "network");
         assert_eq!(lower(&s, owner(), "x").unwrap().spec.network_mode, "host");
+    }
+
+    #[test]
+    fn privileged_shared_and_slave_mount_propagation() {
+        let mut s = ctr_default();
+        s["linux"]["rootfsPropagation"] = json!("rslave");
+        s["mounts"].as_array_mut().unwrap().push(json!({
+            "destination": "/mnt/slave",
+            "type": "bind",
+            "source": "/tmp",
+            "options": ["rbind", "rw", "rslave"],
+        }));
+        let l = lower(&s, owner(), "x").unwrap();
+        assert_eq!(l.mounts[0]["BindOptions"]["Propagation"], json!("rslave"));
+
+        // Privileged container may use rshared.
+        let mut p = ctr_default();
+        p["linux"]["maskedPaths"] = json!([]);
+        p["linux"]["readonlyPaths"] = json!([]);
+        p["linux"]["rootfsPropagation"] = json!("rshared");
+        for set in ["bounding", "effective", "permitted"] {
+            p["process"]["capabilities"][set] = json!(["CAP_SYS_ADMIN"]);
+        }
+        p["mounts"].as_array_mut().unwrap().push(json!({
+            "destination": "/mnt/shared",
+            "type": "bind",
+            "source": "/tmp",
+            "options": ["rbind", "rw", "rshared"],
+        }));
+        let lp = lower(&p, owner(), "x").unwrap();
+        assert!(lp.spec.privileged);
+        assert_eq!(lp.mounts[0]["BindOptions"]["Propagation"], json!("rshared"));
     }
 
     #[test]
