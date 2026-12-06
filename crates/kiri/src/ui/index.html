@@ -549,6 +549,22 @@ a.port:hover { text-decoration: underline; }
 table.sized .name[data-detail] > div:last-child { max-width: none; }
 .port-more { margin-inline-start: 4px; padding: 1px 6px; border: 0; border-radius: 5px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); font: inherit; font-size: var(--fs); cursor: pointer; }
 .port-more:hover { color: var(--text); }
+/* A row's ports: the first and "+N", which opens the menu of every one. In a narrow column the
+   port gives way ("8080→8…"), never the button. */
+.port-wrap { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; vertical-align: middle; }
+.port-wrap a.port { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.port-wrap .port-more { flex: none; margin-inline-start: 0; }
+.port-more[aria-expanded=true] { color: var(--text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 55%, var(--line)); }
+.menu.port-pop { width: auto; min-width: 176px; max-height: 280px; overflow-y: auto; }
+.menu.port-pop .port-item { display: flex; align-items: center; gap: 4px; }
+.menu.port-pop .port-go { flex: 1; min-width: 0; justify-content: flex-start; color: var(--blue-light); }
+.menu.port-pop .port-go:hover, .menu.port-pop .port-go:focus-visible { text-decoration: underline; }
+.menu.port-pop .port-copy { flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; justify-content: center; color: var(--muted); }
+.menu.port-pop .port-copy:hover, .menu.port-pop .port-copy:focus-visible { color: var(--text); }
+.menu.port-pop .port-copy svg { width: 14px; height: 14px; fill: currentColor; }
+.menu.port-pop .hd { display: flex; justify-content: space-between; gap: 12px; }
+.menu.port-pop .hd .n { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.menu.port-pop .port-foot { display: grid; border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
 .sub-name { color: var(--faint); font-size: var(--fs); }
 .themes { display: flex; gap: 12px; margin-top: -6px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
 .tcard { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text);
@@ -5898,16 +5914,21 @@ function noMatch(before = "") {
 }
 /* i18n */ void [tr("Running"), tr("Stopped"), tr("Failed"), tr("In use"), tr("Unused"), tr("Untagged"), tr("Building"), tr("Completed"), tr("Canceled"), tr("Waiting"), tr("Done"), tr("Failing")];
 
-// Published ports, each a link. The table shows the first and "+N more" for the
-// rest, so one busy container does not stretch every row; the details pane
-// lists them all.
-function ports(c, first) {
+// Published ports, each a link. The table shows the first and "+N" for the rest,
+// a button whose menu lists every port to open or copy (#1204); the details pane
+// lists them all inline.
+function publishedPorts(c) {
   const seen = new Set();
-  const all = (c.Ports || []).filter((p) => p.PublicPort && !seen.has(p.PublicPort) && seen.add(p.PublicPort));
-  const link = (p) => `<a class="port" data-open="http://localhost:${Number(p.PublicPort)}">${Number(p.PublicPort)}→${Number(p.PrivatePort)}</a>`;
+  return (c?.Ports || []).filter((p) => p.PublicPort && !seen.has(p.PublicPort) && seen.add(p.PublicPort));
+}
+const portHref = (p) => `http://localhost:${Number(p.PublicPort)}`;
+const portLabel = (p) => `${Number(p.PublicPort)}→${Number(p.PrivatePort)}`;
+function ports(c, first) {
+  const all = publishedPorts(c);
+  const link = (p) => `<a class="port" data-open="${portHref(p)}">${portLabel(p)}</a>`;
   if (!first || all.length <= first) return all.map(link).join(" ");
   const rest = all.slice(first);
-  return `${all.slice(0, first).map(link).join(" ")} <button class="port-more" data-detail="${esc(c.Id)}" title="${esc(rest.map((p) => `${p.PublicPort}→${p.PrivatePort}`).join("\n"))}">${tr("+{n} more", { n: rest.length })}</button>`;
+  return `<span class="port-wrap" data-portmenu="${esc(c.Id)}">${all.slice(0, first).map(link).join(" ")} <button type="button" class="port-more" data-portmore="${esc(c.Id)}" aria-haspopup="menu" aria-expanded="false" title="${tr("+{n} more", { n: rest.length })}" aria-label="${tr("+{n} more", { n: rest.length })}">+${rest.length}</button></span>`;
 }
 
 const CONTAINER_SORT = {
@@ -6759,7 +6780,40 @@ function containerRow(c, member = false, o = {}) {
 const restart0 = () => ibtn("restart", tr("Start it to restart it"), "disabled", "ghost");
 
 // The ⋯ menu: the actions that don't need a button of their own.
-function closeMenu() { document.querySelector(".menu")?.remove(); }
+function closeMenu() {
+  const menu = document.querySelector(".menu");
+  if (menu?.id === "port-pop") menu.opener?.setAttribute("aria-expanded", "false");
+  menu?.remove();
+}
+// A row's "+N": every published port, each to open or copy, and Change ports at the foot.
+// Its second press closes it.
+function openPortMenu(anchor, id) {
+  if ($("port-pop")?.dataset.portid === id) return closeMenu();
+  const c = ui.containers.find((x) => x.Id === id);
+  const all = publishedPorts(c);
+  if (!all.length) return;
+  closeMenu();
+  const menu = document.createElement("div");
+  menu.className = "menu pick port-pop";
+  menu.id = "port-pop";
+  menu.dataset.portid = id;
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `<div class="hd"><span>${tr("Ports")}</span><span class="n">${all.length}</span></div>` + all.map((p) => {
+    const url = portHref(p);
+    return `<div class="port-item"><button type="button" role="menuitem" class="port-go" data-open="${url}" title="${tr("Open {url}", { url })}"><span class="p">${portLabel(p)}</span></button><button type="button" role="menuitem" class="copy port-copy" data-copy="${url}" title="${tr("Copy link")}" aria-label="${tr("Copy link")}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.copy}"/></svg></button></div>`;
+  }).join("") + `<div class="port-foot"><button type="button" role="menuitem" data-ports="${esc(id)}">${tr("Change ports")}</button></div>`;
+  menu.opener = anchor.querySelector?.(".port-more") || anchor;
+  menu.opener.setAttribute("aria-expanded", "true");
+  document.body.append(menu);
+  const r = anchor.getBoundingClientRect();
+  const k = menu.getBoundingClientRect().width / menu.offsetWidth || 1;
+  const w = menu.offsetWidth * k, h = menu.offsetHeight * k;
+  const left = rtl() ? Math.max(8, Math.min(r.right - w, innerWidth - w - 8)) : Math.max(8, Math.min(r.left, innerWidth - w - 8));
+  const top = r.bottom + 4 + h > innerHeight ? r.top - h - 4 : r.bottom + 4;
+  menu.style.left = `${left / k}px`;
+  menu.style.top = `${top / k}px`;
+  menu.querySelector("button")?.focus();
+}
 function openMenu(button, id, project) {
   closeMenu();
   const c = ui.containers.find((x) => x.Id === id);
@@ -6803,6 +6857,7 @@ function showMenu(button, items) {
 document.addEventListener("click", (ev) => {
   const item = ev.target.closest(".menu button");
   if (item) {
+    if (item.dataset.copy != null) { send("copy", { name: item.dataset.copy }); copiedBtn(item); return; }
     if (item.dataset.open) send("open", { name: item.dataset.open });
     else if (item.dataset.ports) openPorts(item.dataset.ports);
     else if (item.dataset.c) containerAction(item.dataset.c, item.dataset.id);
@@ -6811,7 +6866,7 @@ document.addEventListener("click", (ev) => {
     return closeMenu();
   }
   // The ⋯ button and a Share button with a choice open their own menu.
-  if (!ev.target.closest("[data-more], [data-gmore], [data-smore], [data-ksh]")) closeMenu();
+  if (!ev.target.closest("[data-more], [data-gmore], [data-smore], [data-ksh], [data-portmore]")) closeMenu();
 });
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
@@ -10069,6 +10124,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-rmnet]"))) { const id = el.dataset.rmnet, n = ui.networks.find((x) => x.Id === id); confirmRemove(tr("Remove network {name}?", { name: esc(n?.Name || short(id)) }), "", tr("Remove"), () => send("rmnet", { id })); }
   else if ((el = t("[data-listenpub]"))) publishListening(el.dataset.listenpub);
   else if ((el = t("[data-open]"))) send("open", { name: el.dataset.open });
+  else if ((el = t("[data-portmore]"))) openPortMenu(el.closest("[data-portmenu]") || el, el.dataset.portmore);
   else if ((el = t("[data-ports]"))) openPorts(el.dataset.ports);
   else if (t("[data-envedit]")) envOpen();
   else if (t("[data-envcancel]")) { ui.detail.env = null; render(); }
