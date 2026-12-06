@@ -18,6 +18,7 @@ mod localtime;
 mod net;
 mod netlink;
 mod outbox;
+mod peer;
 mod peerio;
 mod pid1;
 mod relay;

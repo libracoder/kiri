@@ -851,11 +851,13 @@ fn run_keeper_inner(pod_id: &str, mut status_fd: Option<OwnedFd>) -> io::Result<
     serve_res
 }
 
-/// Basic `ctl.sock` loop for Piece 3k-2 (replaced by peer checks in 3k-3a and
-/// multi-client poll loop in 3k-3b): exits cleanly on SIGTERM/SIGINT or when
-/// the controlling client disconnects (p12).
-fn serve_ctl_loop(listener: &UnixListener, _dir: &Path, _rec: &KeeperRecord) -> io::Result<()> {
+/// Basic `ctl.sock` loop with peer verification (Piece 3k-3a; replaced by the
+/// full multi-client poll loop in 3k-3b): refuses unauthenticated peers and exits
+/// cleanly on SIGTERM/SIGINT or when the controlling client disconnects (p12).
+fn serve_ctl_loop(listener: &UnixListener, _dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
     let term = term_signals_fd()?;
+    let own_cg = super::peer::own_cgroup_path();
+    let installed_bins = super::peer::installed_kiri_paths();
     let lfd = listener.as_raw_fd();
     let tfd = term.as_raw_fd();
     let mut client: Option<std::os::unix::net::UnixStream> = None;
@@ -884,10 +886,16 @@ fn serve_ctl_loop(listener: &UnixListener, _dir: &Path, _rec: &KeeperRecord) -> 
         if client.is_none() {
             if pfds[1].revents & libc::POLLIN != 0 {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(true);
-                        client = Some(stream);
-                    }
+                    Ok((stream, _)) => match super::peer::verify_peer(&stream, rec, &own_cg, &installed_bins) {
+                        Ok(_verified) => {
+                            let _ = stream.set_nonblocking(true);
+                            client = Some(stream);
+                        }
+                        Err(reason) => {
+                            eprintln!("kiri-keeper: refused ctl.sock peer for pod {}: {reason}", rec.pod_id);
+                            drop(stream);
+                        }
+                    },
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e),
                 }
