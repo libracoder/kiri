@@ -6627,6 +6627,25 @@ impl Engine {
 
     /// Forgets a task's container that is not running. Its writable layer
     /// stays: it belongs to the snapshot.
+    /// Marks an owned container as exited in the engine (used when its pod
+    /// keeper dies or is torn down without emitting an `Exited` frame) so
+    /// subsequent `forget_owned` and `RemovePodSandbox` succeed immediately.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn mark_owned_dead(&self, id: &str, exit_code: i32) {
+        let mut st = self.lock();
+        if let Some(c) = st.containers.get_mut(id)
+            && c.spec.owner.is_some()
+            && c.status == Status::Running
+        {
+            c.status = Status::Exited;
+            c.exit_code = exit_code;
+            c.finished = Some(SystemTime::now());
+            c.pid = 0;
+            drop(st);
+            self.changed.notify_all();
+        }
+    }
+
     pub fn forget_owned(&self, id: &str) -> Result<(), Error> {
         let mut st = self.lock();
         match st.containers.get(id) {
@@ -7124,6 +7143,34 @@ impl Engine {
             return Err(e);
         }
         let cancelled = || gate.0.cancel.load(std::sync::atomic::Ordering::SeqCst);
+        // Pieces 3g-2 & 3g-3: under the Linux systemd cgroup driver, create a
+        // transient delegated scope `kiri-<id>.scope` in the pod's slice (CRI)
+        // or `kiri.slice` (Docker / containerd-API) via D-Bus StartTransientUnit
+        // with a short-lived helper process, pass its exact path to kiri-init
+        // for CLONE_INTO_CGROUP, then reap the helper on success (or stop the
+        // scope on failure so a failed clone leaves no scope).
+        #[cfg(target_os = "linux")]
+        let scope_guard = if crate::daemon::cgroups::systemd_driver_active() && !cancelled() {
+            let raw_parent = spec.host_opts["CgroupParent"].as_str().unwrap_or("");
+            let is_cri_pod = spec.pod_id.is_some()
+                || spec.owner.as_ref().is_some_and(|o| o.namespace == super::cri::NS);
+            let slice = crate::daemon::cgroups::slice_for_container(raw_parent, is_cri_pod);
+            let unit = crate::daemon::cgroups::scope_unit_name(&id);
+            match crate::daemon::cgroups::ScopeGuard::create(&unit, &slice) {
+                Ok(sg) => {
+                    host_opts.retain(|l| !l.starts_with("cgroup_parent\t"));
+                    host_opts.push(format!("cgroup_parent\t{}", sg.cgroup_path()));
+                    Some(sg)
+                }
+                Err(e) => {
+                    let err = Error::Io(e);
+                    self.fail_start(&id, &spec, &err);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         let run_once = || {
             let net_args = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
             vm.run(&id, &layers, &argv, &spec.env, &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts, &seccomp, &gate.0.cancel)
@@ -7159,6 +7206,14 @@ impl Engine {
             } else {
                 run_once()
             };
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(sg) = scope_guard {
+            if started.is_ok() {
+                sg.commit(spec.limits.pids_max);
+            } else {
+                drop(sg);
+            }
         }
         if let Ok(pid) = started
             && let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running)

@@ -42,11 +42,15 @@ fn engine_err(e: engine::Error) -> Status {
 /// Keeps CRI pods out of `/sys/fs/cgroup/kiri`.
 pub const DEFAULT_CGROUP_PARENT: &str = "/kiri-pods";
 
-/// Validates `raw` as an absolute cgroupfs parent path, defaulting empty to
-/// [`DEFAULT_CGROUP_PARENT`].
+/// Validates `raw` as a cgroup parent path (or systemd `.slice` when the
+/// systemd cgroup driver is active), returning the normalized cgroupfs parent
+/// path. Defaults empty to `/kiri.slice/kiri-pods.slice` (systemd) or
+/// [`DEFAULT_CGROUP_PARENT`] (cgroupfs).
 #[allow(clippy::result_large_err)]
 pub fn effective_cgroup_parent(raw: &str) -> Result<String, Status> {
-    if raw.is_empty() {
+    if crate::daemon::cgroups::systemd_driver_active() {
+        crate::daemon::cgroups::parse_systemd_slice(raw).map(|(_, path)| path).map_err(invalid)
+    } else if raw.is_empty() {
         Ok(DEFAULT_CGROUP_PARENT.to_owned())
     } else {
         crate::daemon::hostopts::normalize_cgroup_parent(raw).map_err(invalid)
@@ -289,7 +293,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
         recs.pods.insert(id.clone(), rec);
         Ok(())
     })?;
-    let holder_cg = format!("{cg_parent}/{id}");
+    let holder_cg = crate::daemon::cgroups::container_cgroup_path(&cg_parent, &id);
     ctx.cgroups.register(&id, &holder_cg);
 
     #[cfg(target_os = "linux")]
@@ -551,6 +555,7 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
             }
         }
         let _ = ctx.keepers.stop_for_pod(&ctx.engine, &pod.id);
+        ctx.engine.mark_owned_dead(&pod.id, 137);
     }
     ctx.cgroups.unregister(&pod.id);
     ctx.cri.store.mutate(|recs| {

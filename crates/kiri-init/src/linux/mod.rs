@@ -138,6 +138,21 @@ fn run(init_start_ns: u64) -> io::Result<()> {
     let mut node_daemon = None;
     let paths = if transport::is_host_process() || std::process::id() != 1 {
         match parse_args(std::env::args_os().skip(1))? {
+            InitMode::ScopeHelper => {
+                // Minimal helper process placed inside a newly created systemd
+                // transient scope (`PIDs=[helper_pid]`) until the container/holder
+                // clones into it via CLONE_INTO_CGROUP, then exits on stdin EOF
+                // (Pieces 3g-2 & 3g-3).
+                let mut b = [0u8; 1];
+                loop {
+                    // SAFETY: reading 1 byte from STDIN_FILENO until EOF/error.
+                    let n = unsafe { libc::read(libc::STDIN_FILENO, b.as_mut_ptr().cast(), 1) };
+                    if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
             InitMode::Keeper { pod_id } => return keeper::run_keeper(&pod_id),
             InitMode::Node => {
                 if !transport::is_host_process() {
@@ -187,6 +202,7 @@ enum InitMode {
     Default,
     Node,
     Keeper { pod_id: String },
+    ScopeHelper,
 }
 
 /// A host agent's or keeper's arguments:
@@ -194,6 +210,7 @@ enum InitMode {
 /// - `--node` -> Kubernetes node agent (the only way kiri-init learns node
 ///   mode; it never reads `cri.toml`)
 /// - `--keeper <64-hex pod-id>` -> per-pod keeper process
+/// - `--scope-helper` -> short-lived systemd scope bootstrap helper (exits on stdin EOF)
 ///
 /// Anything else is refused rather than ignored. In the VM (PID 1), the kernel
 /// passes init what it does not know of its command line; none is read.
@@ -208,6 +225,12 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Init
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
             }
             Ok(InitMode::Node)
+        }
+        Some("--scope-helper") => {
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            Ok(InitMode::ScopeHelper)
         }
         Some("--keeper") => {
             let Some(id_os) = iter.next() else {
@@ -624,6 +647,27 @@ pub fn ensure_cgroup_parent(cgroup_root: &std::path::Path, parent: &str) -> io::
     }
     for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
         let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
+    }
+    Ok(cur)
+}
+
+/// Verifies that an existing systemd scope cgroup directory `cgroup_root/<scope>`
+/// exists strictly under `cgroup_root` with no symlinks along any path segment
+/// (Pieces 3g-2 & 3g-3). Never creates or modifies directories.
+pub fn verify_existing_cgroup(cgroup_root: &std::path::Path, path: &str) -> io::Result<PathBuf> {
+    let norm = hostopts::validate_cgroup_parent(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid cgroup scope path {path:?}")))?;
+    let mut cur = cgroup_root.to_path_buf();
+    for seg in norm.trim_start_matches('/').split('/') {
+        let next = cur.join(seg);
+        let md = std::fs::symlink_metadata(&next)?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cgroup scope {} is not a real directory", next.display()),
+            ));
+        }
+        cur = next;
     }
     Ok(cur)
 }

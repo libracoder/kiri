@@ -955,11 +955,13 @@ mod imp {
                 }
                 Ok(())
             });
+            ctx.engine.mark_owned_dead(&pod.id, 255);
             let _ = ctx.engine.forget_owned(&pod.id);
             ctx.cgroups.unregister(&pod.id);
             for (cid, eid, _) in &member_cgroups {
                 tasks::mark_dead(NS, cid, 255);
                 if !eid.is_empty() {
+                    ctx.engine.mark_owned_dead(eid, 255);
                     let _ = ctx.engine.forget_owned(eid);
                 }
                 ctx.cgroups.unregister(cid);

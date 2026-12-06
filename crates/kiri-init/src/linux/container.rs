@@ -822,7 +822,19 @@ pub fn spawn_with_rootfs(
     };
     let base = paths.containers.join(spec.id);
 
+    let scope_suffix = format!("/kiri-{}.scope", spec.id);
+    let is_systemd_scope = host.cgroup_parent.as_deref().is_some_and(|p| p.ends_with(&scope_suffix));
     let cgroup = match host.cgroup_parent.as_deref() {
+        Some(parent) if is_systemd_scope => {
+            let cg = super::verify_existing_cgroup(&paths.cgroup_root, parent)?;
+            if paths.record_extra_cgroups {
+                if let Some(data_root) = paths.containers.parent() {
+                    super::record_extra_cgroup(data_root, &cg);
+                }
+                let _ = fs::write(base.join("cgroup"), cg.as_os_str().as_encoded_bytes());
+            }
+            cg
+        }
         Some(parent) => {
             let parent_dir = super::ensure_cgroup_parent(&paths.cgroup_root, parent)?;
             let cg = parent_dir.join(spec.id);
@@ -850,15 +862,23 @@ pub fn spawn_with_rootfs(
         undo_now(&undo, remove);
         e
     };
-    // A previous run may have left sub-cgroups (Kubernetes, Docker in
-    // Docker make them); its cgroup would then refuse processes.
-    remove_cgroup(&cgroup);
-    if host.cgroup_parent.is_none() && !paths.cgroup.is_dir() {
-        super::containers_cgroup(&paths.cgroup);
+    if !is_systemd_scope {
+        // A previous run may have left sub-cgroups (Kubernetes, Docker in
+        // Docker make them); its cgroup would then refuse processes.
+        remove_cgroup(&cgroup);
+        if host.cgroup_parent.is_none() && !paths.cgroup.is_dir() {
+            super::containers_cgroup(&paths.cgroup);
+        }
+        let _ = fs::create_dir(&cgroup);
     }
-    let _ = fs::create_dir(&cgroup);
     if spec.limits != kiri_proto::Limits::default() {
-        super::cgroup::apply_limits(&cgroup, &spec.limits).map_err(cleanup)?;
+        let mut limits = spec.limits;
+        if is_systemd_scope && limits.pids_max > 0 {
+            // The scope bootstrap helper still occupies 1 PID slot until after
+            // clone3 returns; the daemon writes the exact pids.max once it exits.
+            limits.pids_max = limits.pids_max.saturating_add(1);
+        }
+        super::cgroup::apply_limits(&cgroup, &limits).map_err(cleanup)?;
     }
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {

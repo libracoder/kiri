@@ -354,7 +354,7 @@ impl runtime_service_server::RuntimeService for Runtime {
                 "namespace": "k8s.io",
                 "awake": engine.is_awake(),
                 "network": {"bridge": bridge.as_ref().map(|b| &b.0), "subnet": bridge.as_ref().map(|b| &b.1), "podCIDR": pod_cidr},
-                "cgroupDriver": "cgroupfs",
+                "cgroupDriver": if crate::daemon::cgroups::systemd_driver_active() { "systemd" } else { "cgroupfs" },
                 "keepers": self.0.keepers.metrics_json(),
                 "cni": cni.as_ref().map(|(c, net)| serde_json::json!({
                     "confDir": c.settings.conf_dir,
@@ -538,7 +538,12 @@ impl runtime_service_server::RuntimeService for Runtime {
     }
 
     async fn runtime_config(&self, _: Request<pb::RuntimeConfigRequest>) -> Result<Response<pb::RuntimeConfigResponse>, Status> {
-        Ok(Response::new(pb::RuntimeConfigResponse { linux: Some(pb::LinuxRuntimeConfiguration { cgroup_driver: pb::CgroupDriver::Cgroupfs as i32 }) }))
+        let driver = if crate::daemon::cgroups::systemd_driver_active() {
+            pb::CgroupDriver::Systemd as i32
+        } else {
+            pb::CgroupDriver::Cgroupfs as i32
+        };
+        Ok(Response::new(pb::RuntimeConfigResponse { linux: Some(pb::LinuxRuntimeConfiguration { cgroup_driver: driver }) }))
     }
 
     /// In Kubernetes 1.36 and 1.37 (`kuberuntime_manager.go`), the kubelet

@@ -1149,7 +1149,8 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     if let Some(eid) = tasks::engine_id(NS, &id, "") {
         let key = format!("{}{eid}", engine::OWNED_KEY);
         if let Ok((saved_spec, saved_layers)) = ctx.engine.with(&key, |ec| (ec.spec.clone(), ec.layers.clone())) {
-            let ctr_cg = format!("{cg_parent_saved}/{eid}");
+            let ctr_cg = crate::daemon::cgroups::container_cgroup_path(&cg_parent_saved, &eid);
+            ctx.cgroups.register(&id, &ctr_cg);
             let _ = ctx.cri.store.mutate(|recs| {
                 if let Some(rec) = recs.containers.get_mut(&id) {
                     rec.engine_id = eid.clone();
