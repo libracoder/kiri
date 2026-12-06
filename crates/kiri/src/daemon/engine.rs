@@ -820,7 +820,7 @@ pub struct RestartPolicy {
     pub max_retries: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spec {
     pub image: String,
     pub image_id: String,
@@ -857,6 +857,10 @@ pub struct Spec {
     /// `source` is a path inside the VM.
     #[serde(default)]
     pub mounts: Vec<String>,
+    /// Layers the mounts use besides the rootfs's (CRI image volumes):
+    /// kept unpacked and stored while the container exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_layers: Vec<String>,
     /// For `inspect`: Docker's `Mounts` entries.
     #[serde(default)]
     pub mount_info: Vec<serde_json::Value>,
@@ -952,6 +956,19 @@ pub struct Spec {
     /// GroupAdd as given; see [`super::hostopts`].
     #[serde(default)]
     pub host_opts: serde_json::Value,
+    /// A containerd task's container: which namespace and container record
+    /// it runs for. Such a container is not Docker's: `docker ps`, its
+    /// events and its lookups do not see it, and it is never saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
+    /// A CRI pod's container: the namespaces it shares with its pod's
+    /// holder (the network one through `network_mode`
+    /// `container:ctrd:<holder>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<PodJoin>,
+    /// A CRI pod's holder: no program runs (`run_flags::PAUSE`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause: bool,
     /// `--volumes-from` as given, for inspect; the mounts it brought are in
     /// `mounts` and `mount_info` with the others.
     #[serde(default)]
@@ -1008,6 +1025,41 @@ fn deserialize_exposed<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
     ports.dedup();
     Ok(ports)
 }
+
+/// What a CRI pod's container joins of other containers' namespaces, by
+/// engine id: the holder's IPC and UTS, and a PID namespace (the holder's
+/// for a pod-wide one, another container's for a target one).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodJoin {
+    pub ipc: Option<String>,
+    pub uts: Option<String>,
+    pub pid: Option<String>,
+}
+
+/// Who a containerd task's container belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    pub namespace: String,
+    pub id: String,
+}
+
+/// The containerd task service's view of its containers: their output and
+/// their exits, which Docker's logs and events do not get.
+pub trait OwnedHooks: Send + Sync {
+    /// Output of a task's init (`id` its engine id) or of an exec in it
+    /// (`id` the exec's).
+    fn output(&self, id: &str, stream: Stream, data: &[u8]);
+    fn exited(&self, engine_id: &str, owner: &Owner, code: i32, oom: bool);
+    fn exec_exited(&self, exec_id: &str, owner: &Owner, code: i32);
+}
+
+/// vsock port the guest dials for containerd's API: containers that mount
+/// its socket (crates/kiri-init/src/linux/peerio.rs).
+pub const CONTAINERD_API_PORT: u32 = 1037;
+
+/// Prefix of the lookup key for a task's container: `ctrd:<engine id>`.
+/// Docker names cannot hold a colon, so no Docker key ever matches one.
+pub const OWNED_KEY: &str = "ctrd:";
 
 /// One `--link name:alias`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1232,6 +1284,10 @@ impl Spec {
         f
     }
 }
+
+/// Every capability up to CAP_CHECKPOINT_RESTORE (40), as a privileged
+/// container has them.
+const ALL_CAPS: u64 = (1u64 << 41) - 1;
 
 /// A container on a network: (id, name, ip, IPv6 ip).
 pub type Member = (String, String, Option<[u8; 4]>, Option<[u8; 16]>);
@@ -1488,6 +1544,12 @@ pub struct ExecConfig {
     pub privileged: bool,
     /// Kiri's own (the Kubernetes service watcher): no events.
     pub internal: bool,
+    /// Capabilities to keep instead of the container's (a containerd
+    /// exec's own set, never more than the container's).
+    pub caps: Option<u64>,
+    /// A failure to start is the error of `exec_start` (`run_flags::REPORT`),
+    /// as containerd clients expect; Docker's exec reports it as output.
+    pub report: bool,
 }
 
 #[derive(Debug)]
@@ -2660,6 +2722,14 @@ pub struct Engine {
     cpu_permyriad: std::sync::atomic::AtomicU32,
     /// `docker events`: recent ones for `--since`, and who is listening.
     events: Mutex<Events>,
+    /// containerd's events (`ctr events`): Docker's activity appears there
+    /// too, in namespace `moby`.
+    pub bus: Arc<super::events::Bus>,
+    /// containerd's namespaced records (content, images, leases), the
+    /// ingests of `Content.Write`, and the collector over them and Docker.
+    pub meta: Arc<super::meta::Meta>,
+    pub ingests: Arc<super::ingest::Ingests>,
+    pub gc: super::gc::Gc,
     /// The op under which each container is being stopped (a restartvm, a
     /// recreate, `kiri k8s set`), so its exit is attributed to that
     /// operation instead of a memory kill. Cleared on exit, destroy, restart
@@ -2674,6 +2744,9 @@ pub struct Engine {
     /// Shares of Kubernetes services and pods: the Mac port → its forward
     /// to a cluster address. They go when the cluster does.
     k8s_fwd: Mutex<HashMap<u16, super::ports::Forwards>>,
+    /// Engine ids of containerd tasks' containers, and who hears about them.
+    owned: Mutex<std::collections::HashSet<String>>,
+    owned_hooks: OnceLock<Arc<dyn OwnedHooks>>,
     /// Each image's config Labels by config digest, for `docker images` and
     /// `system df`, so a listing does not read every config from disk.
     /// Configs are content-addressed, so an entry never goes stale; entries
@@ -2824,7 +2897,12 @@ impl Engine {
         let volume_sizes_cache = Mutex::new(VolumeSizesCache::load(store.root(), loaded_volumes.all()));
         let volumes = Mutex::new(loaded_volumes);
         let plugins = crate::plugins::Plugins::load(store.root().join("plugins"));
+        let meta = Arc::new(super::meta::Meta::open(store.root())?);
+        let ingests = super::ingest::Ingests::open(store.root())?;
         let engine = Arc::new(Engine {
+            meta,
+            ingests,
+            gc: super::gc::Gc::default(),
             volumes,
             plugins,
             link: Mutex::new(None),
@@ -2885,10 +2963,13 @@ impl Engine {
             oom_kills: std::sync::atomic::AtomicU64::new(0),
             cpu_permyriad: std::sync::atomic::AtomicU32::new(0),
             events: Mutex::new(Events::default()),
+            bus: Arc::default(),
             stopping_ops: Mutex::new(HashMap::new()),
             k8s_lb: Mutex::new(HashMap::new()),
             k8s_routes: Mutex::new(None),
             k8s_fwd: Mutex::new(HashMap::new()),
+            owned: Mutex::default(),
+            owned_hooks: OnceLock::new(),
             image_labels: Mutex::new(HashMap::new()),
             uplink: Mutex::new(serde_json::Value::Null),
             volume_sizes_cache,
@@ -3073,8 +3154,14 @@ impl Engine {
     /// The containers whose folders the guest keeps at boot, everything
     /// else on its disk being deleted; `None` when it must delete nothing
     /// (the list may be missing containers).
+    /// containerd's active snapshots keep theirs too: a task's writable
+    /// layer is its snapshot's.
     fn guest_keeps(&self) -> Option<Vec<String>> {
-        (!self.keeps_everything()).then(|| self.lock().containers.keys().cloned().collect())
+        (!self.keeps_everything()).then(|| {
+            let mut keep: Vec<String> = self.lock().containers.keys().cloned().collect();
+            keep.extend(self.meta.snapshot_writable_ids());
+            keep
+        })
     }
 
     /// The running VM, booting it first if it is asleep (about 0.1 s).
@@ -3177,6 +3264,8 @@ impl Engine {
         if cfg!(target_os = "macos") {
             let engine = self.me.get().cloned().unwrap_or_default();
             vm.listen(super::ports::ENGINE_API_PORT, Box::new(move |s| super::ports::serve_engine_api(s, engine.clone())))?;
+            // containerd's API, for containers that mount its socket.
+            vm.listen(CONTAINERD_API_PORT, Box::new(super::containerd::adopt_engine_client))?;
         }
         // Container lookups the VM's gateway resolver fails, asked of the
         // Mac's own (VM only: a Linux host's agent asks the host's itself).
@@ -3422,6 +3511,8 @@ impl Engine {
             stdin: false,
             privileged: false,
             internal: true,
+            caps: None,
+            report: false,
         };
         let id = self.exec_create(key, config)?;
         let (_, rx) = match self.exec_start(&id) {
@@ -3471,6 +3562,8 @@ impl Engine {
                 stdin: false,
                 privileged: false,
                 internal: true,
+                caps: None,
+                report: false,
             };
             let Ok(watch_id) = engine.exec_create(&id, watch_cfg) else { continue };
             let Ok((_, rx)) = engine.exec_start(&watch_id) else {
@@ -3886,7 +3979,7 @@ impl Engine {
             held.sort_by_key(|id| st.containers.get(id).is_some_and(joins_others));
         }
         *self.held_restarts.lock().unwrap_or_else(|e| e.into_inner()) = held;
-        let running = self.each(|c| (c.status == Status::Running).then(|| c.id.clone()));
+        let running = self.each_all(|c| (c.status == Status::Running).then(|| c.id.clone()));
         // All at once, as for a daemon shutdown, each with its own stop
         // signal and timeout: seven `sleep 1d`s take one timeout, not seven.
         if let Some(vm) = self.awake().filter(|_| !running.is_empty()) {
@@ -4327,7 +4420,7 @@ impl Engine {
             let saved: Vec<SavedRef<'_>> = st
                 .containers
                 .values()
-                .filter(|c| !c.spec.auto_remove)
+                .filter(|c| !c.spec.auto_remove && c.spec.owner.is_none())
                 .map(|c| SavedRef::from_container(c, st.health.get(&c.id).map(|h| &h.health)))
                 .collect();
             serde_json::to_vec(&saved)
@@ -4444,6 +4537,13 @@ impl Engine {
         match ev {
             Event::Output { id, stream, data } => {
                 let mut st = self.lock();
+                if st.containers.get(id).is_some_and(|c| c.spec.owner.is_some()) {
+                    drop(st);
+                    if let Some(h) = self.owned_hooks.get() {
+                        h.output(id, stream, data);
+                    }
+                    return;
+                }
                 if let Some(c) = st.containers.get_mut(id) {
                     c.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
                     // Written outside the engine's lock; holding the log's
@@ -4452,8 +4552,18 @@ impl Engine {
                     let mut log = lock_log(&log);
                     drop(st);
                     log.append(stream, ns(SystemTime::now()), data);
-                } else if let Some(e) = st.execs.get_mut(id) {
-                    e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                } else if let Some(cid) = st.execs.get(id).map(|e| e.container_id.clone()) {
+                    let owned = st.containers.get(&cid).is_some_and(|c| c.spec.owner.is_some());
+                    if owned {
+                        drop(st);
+                        if let Some(h) = self.owned_hooks.get() {
+                            h.output(id, stream, data);
+                        }
+                        return;
+                    }
+                    if let Some(e) = st.execs.get_mut(id) {
+                        e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                    }
                 } else if let Some(tx) = st.steps.get(id) {
                     let _ = tx.send(StepEvent::Output(stream, data.to_vec()));
                 }
@@ -4478,8 +4588,13 @@ impl Engine {
                         e.pid = 0;
                         e.attached.clear();
                         let (container, exec_id, internal) = (e.container_id.clone(), e.id.clone(), e.config.internal);
+                        let owner = st.containers.get(&container).and_then(|c| c.spec.owner.clone());
                         drop(st);
                         self.changed.notify_all();
+                        if let (Some(owner), Some(h)) = (owner, self.owned_hooks.get()) {
+                            h.exec_exited(&exec_id, &owner, code);
+                            return;
+                        }
                         if !internal {
                             self.emit_container("exec_die", &container, &[("execID", exec_id), ("exitCode", code.to_string())]);
                         }
@@ -4494,7 +4609,7 @@ impl Engine {
                     let mut restart_in = None;
                     let mut persist = false;
                     let mut exited_name = None;
-                    let actor = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c)));
+                    let actor = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c), c.pid, c.spec.owner.clone()));
                     // Exited before its start made it live: its `start` first.
                     let start_owed = st.containers.get_mut(id).is_some_and(|c| std::mem::take(&mut c.start_owed));
                     // Docker stops a container's healthcheck when it exits.
@@ -4574,14 +4689,21 @@ impl Engine {
                 } else {
                     self.clear_stopping_op(id);
                 }
-                if let Some((image, attrs)) = actor {
+                let owner = actor.as_ref().and_then(|a| a.3.clone());
+                if let (Some(owner), Some(h)) = (&owner, self.owned_hooks.get()) {
+                    h.exited(id, owner, code, oom);
+                }
+                if let Some((image, attrs, pid, _)) = actor.filter(|_| owner.is_none()) {
                     if start_owed {
-                        self.emit_container_with("start", id, &image, attrs.clone(), &[]);
+                        self.emit_container_with("start", id, &image, attrs.clone(), &[], pid);
                     }
-                    self.emit_container_with("die", id, &image, attrs.clone(), &[("exitCode", code.to_string())]);
+                    if oom {
+                        self.emit_container_with("oom", id, &image, attrs.clone(), &[], pid);
+                    }
+                    self.emit_container_with("die", id, &image, attrs.clone(), &[("exitCode", code.to_string())], pid);
                     if remove {
                         self.mark_disk_dirty();
-                        self.emit_container_with("destroy", id, &image, attrs, &[]);
+                        self.emit_container_with("destroy", id, &image, attrs, &[], 0);
                     }
                 }
                 if let Some(log) = removed_log {
@@ -4656,7 +4778,11 @@ impl Engine {
                 // A step waiting on the VM hears it went: its channel closes.
                 st.steps.clear();
                 let mut closed = Vec::new();
+                let mut owned_lost = Vec::new();
                 for c in st.containers.values_mut() {
+                    if let Some(o) = c.spec.owner.as_ref().filter(|_| c.status == Status::Running) {
+                        owned_lost.push((c.id.clone(), o.clone()));
+                    }
                     closed.extend(c.forwards.take());
                     if let Some(ip) = c.ip.take() {
                         self.release_ip(&c.spec.network_mode, ip);
@@ -4707,6 +4833,11 @@ impl Engine {
                 }
                 drop(st);
                 drop(closed);
+                if let Some(h) = self.owned_hooks.get() {
+                    for (id, o) in &owned_lost {
+                        h.exited(id, o, 255, false);
+                    }
+                }
                 self.stopping_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -5256,9 +5387,11 @@ impl Engine {
             .flat_map(|i| i.layers.iter().map(|l| l.digest.clone()))
             .collect();
         let st = self.lock();
-        layers.extend(st.containers.values().flat_map(|c| c.layers.iter().cloned()));
+        layers.extend(st.containers.values().flat_map(|c| c.layers.iter().chain(&c.spec.volume_layers).cloned()));
         layers.extend(st.pinned_layers.keys().cloned());
         drop(st);
+        // And containerd's snapshots'.
+        layers.extend(self.meta.snapshot_layers());
         Some(layers.into_iter().collect())
     }
 
@@ -5776,6 +5909,133 @@ impl Engine {
         Ok(id)
     }
 
+    /// Makes sure the guest has these layers (blob digests, as containerd's
+    /// snapshots name them), sending the ones it lacks. Each is checked
+    /// against the diffID Kiri computes from the stored blob, as an image's
+    /// layers are; returns those diffIDs, in the order given.
+    pub fn ensure_layers_of(&self, digests: &[String]) -> Result<Vec<String>, Error> {
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pins = Vec::with_capacity(digests.len());
+        let mut diff_ids = Vec::with_capacity(digests.len());
+        for d in digests {
+            pins.push(self.store.pin(d));
+            let diff_id = match self.store.known_diff_id(d) {
+                Some(x) => x,
+                None => self.store.diff_id(d).map_err(io::Error::from)?,
+            };
+            diff_ids.push(diff_id);
+        }
+        let vm = self.vm()?;
+        self.ensure_layers(&vm, digests.iter().zip(&diff_ids).map(|(d, w)| (d.as_str(), w.as_str(), None)), true)?;
+        Ok(diff_ids)
+    }
+
+    /// Records a containerd task's container, with the engine id `id` (its
+    /// active snapshot's, so the guest's writable layer is the snapshot's)
+    /// and `layers` top first. The guest must have the layers already.
+    pub fn create_owned(&self, id: &str, spec: Spec, layers: Vec<String>) -> Result<(), Error> {
+        if spec.owner.is_none() || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::BadRequest("not a task's container".into()));
+        }
+        let mut st = self.lock();
+        if st.containers.contains_key(id) {
+            return Err(Error::Conflict(format!("{id} is in use")));
+        }
+        let log_dir = super::logfile::dir(self.store.root(), id);
+        let log = Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() })));
+        st.containers.insert(
+            id.to_owned(),
+            Container {
+                lifecycle: Arc::new(Mutex::new(0)),
+                names_sync: Arc::default(),
+                start_gate: Arc::default(),
+                id: id.to_owned(),
+                name: format!("{OWNED_KEY}{id}"),
+                layers,
+                spec,
+                created: SystemTime::now(),
+                status: Status::Created,
+                started: None,
+                finished: None,
+                exit_code: 0,
+                oom_killed: false,
+                vm_stopped: false,
+                stopped_by_user: false,
+                restart_count: 0,
+                restart_pending: false,
+                exits: 0,
+                size: None,
+                ip: None,
+                pid: 0,
+                forwards: None,
+                live: false,
+                early_input: Vec::new(),
+                early_close: false,
+                start_owed: false,
+                paused: false,
+                extra_ips: Vec::new(),
+                first_if: None,
+                extra_ifs: Vec::new(),
+                ip6: None,
+                extra_ip6s: Vec::new(),
+                log,
+                attached: Vec::new(),
+            },
+        );
+        self.owned.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
+        Ok(())
+    }
+
+    /// Starts a task's container held: its process exists, stopped just
+    /// before exec, until [`Engine::go`]. Returns its pid.
+    pub fn start_owned(&self, id: &str) -> Result<u32, Error> {
+        let key = format!("{OWNED_KEY}{id}");
+        self.start_inner(&key, Start::User)?;
+        self.with(&key, |c| c.pid)
+    }
+
+    /// Lets a held task's process exec.
+    pub fn go(&self, id: &str) -> Result<(), Error> {
+        Ok(self.vm()?.go(id)?)
+    }
+
+    /// Forgets a task's container that is not running. Its writable layer
+    /// stays: it belongs to the snapshot.
+    pub fn forget_owned(&self, id: &str) -> Result<(), Error> {
+        let mut st = self.lock();
+        match st.containers.get(id) {
+            Some(c) if c.spec.owner.is_none() => return Err(Error::NotFound(format!("No such container: {id}"))),
+            Some(c) if c.status == Status::Running => return Err(Error::Conflict("task is running".into())),
+            Some(_) => {}
+            None => return Ok(()),
+        }
+        let anon = st.containers.remove(id).map(|c| c.spec.anon_volumes).unwrap_or_default();
+        st.execs.retain(|_, e| e.container_id != id);
+        drop(st);
+        self.owned.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.changed.notify_all();
+        // Only a CRI container's image VOLUMEs: they go with its task.
+        for v in anon {
+            self.delete_volume_data(&v);
+        }
+        Ok(())
+    }
+
+    /// Deletes a snapshot's writable layer in the guest, if the VM is
+    /// awake; a sleeping one drops it at its next boot (`retain`).
+    pub fn remove_writable(&self, id: &str) {
+        if let Some(vm) = self.awake() {
+            let _ = vm.remove(id);
+        }
+    }
+
+    /// Where the task service hears about its containers' output and exits.
+    pub fn set_owned_hooks(&self, hooks: Arc<dyn OwnedHooks>) {
+        let _ = self.owned_hooks.set(hooks);
+    }
+
     /// Resolves an id, an id prefix or a name to the full id.
     pub fn resolve(&self, key: &str) -> Result<String, Error> {
         let st = self.lock();
@@ -5931,7 +6191,7 @@ impl Engine {
         // A bind source that is a link is followed again at every start, as
         // Docker does: re-pointing it between runs (a `current` release
         // link) mounts the new target; stale pre-fix mounts are refused here.
-        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty()) {
+        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty(), spec.owner.is_some()) {
             Ok(m) => m,
             Err(e) => {
                 self.fail_start(&id, &spec, &e);
@@ -6132,6 +6392,11 @@ impl Engine {
         if spec.init == Some(true) {
             flags |= run_flags::INIT;
         }
+        if spec.pause {
+            flags |= run_flags::PAUSE;
+        } else if spec.owner.is_some() {
+            flags |= run_flags::HOLD;
+        }
         flags |= spec.security_flags();
         let attach_extra_nets = !spec.extra_networks.is_empty()
             && flags & (run_flags::NET_HOST | run_flags::NET_NONE) == 0
@@ -6155,6 +6420,16 @@ impl Engine {
         let mut opts = net_opts(&spec, joined.as_deref(), &domainname);
         opts.extend(net6_opts);
         opts.extend(pid_joined.map(|t| format!("{}={t}", kiri_proto::net_opts::PIDNS)));
+        // A CRI pod's container: its holder's namespaces (or a target's PID one).
+        if let Some(pod) = &spec.pod {
+            for (key, target) in [(kiri_proto::net_opts::IPCNS, &pod.ipc), (kiri_proto::net_opts::UTSNS, &pod.uts), (kiri_proto::net_opts::PIDNS, &pod.pid)] {
+                if let Some(t) = target
+                    && !opts.iter().any(|o| o.strip_prefix(key).is_some_and(|r| r.starts_with('=')))
+                {
+                    opts.push(format!("{key}={t}"));
+                }
+            }
+        }
         // Joining a host-network container is the host's namespace too: its
         // net.* sysctls would change the whole VM (or Linux host).
         let joined_host = joined_mode.is_some_and(|m| self.lock_networks().find(&m).is_some_and(|n| n.driver == "host"));
@@ -6393,8 +6668,8 @@ impl Engine {
         if std::mem::take(&mut c.start_owed) {
             // Under the lock, so its exit, reported under it too, sends its
             // `die` only after this.
-            let (image, attrs) = (c.spec.image.clone(), container_attrs(c));
-            self.emit_container_with("start", id, &image, attrs, &[]);
+            let (image, attrs, pid) = (c.spec.image.clone(), container_attrs(c), c.pid);
+            self.emit_container_with("start", id, &image, attrs, &[], pid);
         }
         Early::Live { close: std::mem::take(&mut c.early_close) }
     }
@@ -6446,15 +6721,31 @@ impl Engine {
 
     /// A container event, with its name, image and labels as attributes.
     pub fn emit_container(&self, action: &str, id: &str, extra: &[(&str, String)]) {
-        let Some((image, attrs)) = self.lock().containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c))) else { return };
-        self.emit_container_with(action, id, &image, attrs, extra);
+        let exec = extra.iter().find(|(k, _)| *k == "execID").map(|(_, v)| v.as_str());
+        let found = {
+            let st = self.lock();
+            // The process the event is about, for containerd's task events.
+            let pid = |c: &Container| exec.map_or(c.pid, |e| st.execs.get(e).map_or(0, |e| e.pid));
+            // A containerd task's container has its own events (tasks.rs).
+            st.containers.get(id).filter(|c| c.spec.owner.is_none()).map(|c| (c.spec.image.clone(), container_attrs(c), pid(c)))
+        };
+        let Some((image, attrs, pid)) = found else { return };
+        self.emit_container_with(action, id, &image, attrs, extra, pid);
     }
 
-    fn emit_container_with(&self, action: &str, id: &str, image: &str, mut attrs: serde_json::Map<String, serde_json::Value>, extra: &[(&str, String)]) {
+    fn emit_container_with(&self, action: &str, id: &str, image: &str, mut attrs: serde_json::Map<String, serde_json::Value>, extra: &[(&str, String)], pid: u32) {
+        // A task's container: the task service sends containerd's events.
+        if self.owned.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
+            return;
+        }
         for (k, v) in extra {
             attrs.insert((*k).to_owned(), v.clone().into());
         }
-        self.emit("container", action, id, attrs, Some((id, image)));
+        self.bus.docker_container(action, id, image, &attrs, pid);
+        // Docker has no `oom` event of its own here: its `die` says so.
+        if action != "oom" {
+            self.emit("container", action, id, attrs, Some((id, image)));
+        }
     }
 
     /// An image event, as Docker sends one: `pull`, `tag`, `untag`,
@@ -6462,6 +6753,7 @@ impl Engine {
     pub fn emit_image(&self, action: &str, id: &str, name: &str) {
         let mut attrs = serde_json::Map::new();
         attrs.insert("name".into(), name.into());
+        self.bus.docker_image(action, name);
         self.emit("image", action, id, attrs, None);
     }
 
@@ -6693,7 +6985,7 @@ impl Engine {
                 self.delete_volume_data(&v);
             }
             if let Some((image, attrs)) = actor {
-                self.emit_container_with("destroy", id, &image, attrs, &[]);
+                self.emit_container_with("destroy", id, &image, attrs, &[], 0);
             }
         }
         if !spec.auto_remove {
@@ -6886,6 +7178,10 @@ impl Engine {
     fn resolve_after_start(&self, key: &str) -> Result<String, Error> {
         let id = self.resolve(key)?;
         self.wait_for_start(&id);
+        // Again by its id; a task's container only answers to its task key.
+        if key.starts_with(OWNED_KEY) {
+            return resolve(&self.lock(), &format!("{OWNED_KEY}{id}"));
+        }
         resolve(&self.lock(), &id)
     }
 
@@ -7093,6 +7389,29 @@ impl Engine {
         kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::STEP_ADOPT_EPHEMERAL, id, &format!("{digest}\n{mount_targets}"), 0, layers, &[]);
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
         Ok(stream)
+    }
+
+    /// Opens a containerd client's FIFO or log file inside its own
+    /// container (`container` running, `pid` its process there): the guest
+    /// does the open, confined to that root, as that process's ids
+    /// (crates/kiri-init/src/linux/peerio.rs). The stream then carries the
+    /// file's bytes. `flags`: `kiri_proto::peer_open`.
+    pub fn peer_open(&self, container: &str, pid: u32, path: &str, flags: u32) -> Result<kiri_vmm::VsockStream, Error> {
+        if !self.lock().containers.get(container).is_some_and(|c| c.status == Status::Running) {
+            return Err(Error::NotFound(format!("the client's container {} is not running", &container[..container.len().min(12)])));
+        }
+        let vm = self.vm()?;
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut out = Vec::new();
+        kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::PEER_OPEN, container, path, flags, &[pid.to_string()], &[]);
+        let mut f = std::fs::File::from(stream.fd.try_clone()?);
+        std::io::Write::write_all(&mut f, &out)?;
+        let frame = super::api::guest_frame(&mut f)?;
+        match kiri_proto::decode(&frame) {
+            Ok(kiri_proto::Msg::CopyDone) => Ok(stream),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::BadRequest(m.to_owned())),
+            other => Err(Error::Io(io::Error::other(format!("unexpected reply: {other:?}")))),
+        }
     }
 
     /// Commits staged build layers (`+digest`) with one `syncfs` barrier and/or
@@ -8709,7 +9028,7 @@ impl Engine {
 
     fn exec_start_timeout(&self, exec_id: &str, pause_wait: Duration) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
         let (tx, rx) = mpsc::channel();
-        let exec_security;
+        let exec_security: (u32, u64, Vec<String>);
         let (container_id, config, env) = {
             let mut st = self.lock();
             let (already_ran, container_id) = {
@@ -8739,7 +9058,13 @@ impl Engine {
             // Subscribe before the process exists, so no output is missed.
             e.attached.push(tx);
             let config = e.config.clone();
-            let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
+            // A privileged container's set is every capability (its spec
+            // keeps none: the flag gives them all).
+            let (security, caps) = st
+                .containers
+                .get(&container_id)
+                .map(|c| (c.spec.security_flags() & !run_flags::READONLY_ROOTFS, if c.spec.privileged { ALL_CAPS } else { c.spec.caps }))
+                .unwrap_or_default();
             // Execs get the container's ulimits, groups and AppArmor profile, as with runc.
             let opts = st.containers.get(&container_id).map(|c| c.spec.exec_opts()).unwrap_or_default();
             exec_security = (security, caps, opts);
@@ -8771,6 +9096,20 @@ impl Engine {
             flags |= run_flags::PRIVILEGED;
         }
         flags |= exec_security.0;
+        if config.report {
+            flags |= run_flags::REPORT;
+        }
+        // An exec's own capabilities, only ever fewer than the container's.
+        let caps = match config.caps {
+            None => exec_security.1,
+            Some(c) => {
+                let base = if exec_security.1 == 0 { super::api::default_caps_mask() } else { exec_security.1 };
+                match c & base & !(1u64 << 63) {
+                    0 => 1u64 << 63,
+                    k => k,
+                }
+            }
+        };
         let console = config.console_size;
         self.wait_for_start(&container_id);
         if self.lock().containers.get(&container_id).is_some_and(|c| c.paused && is_builder(c))
@@ -8821,7 +9160,7 @@ impl Engine {
             }
         }
         let started = self.vm().and_then(|vm| {
-            vm.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2)
+            vm.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, caps, &exec_security.2)
         });
         if let Ok(pid) = started {
             if let Some(x) = self.lock().execs.get_mut(exec_id).filter(|x| x.exit_code.is_none()) {
@@ -8867,6 +9206,15 @@ impl Engine {
     /// while it builds, for one): the managed builder isn't idle while any are.
     pub fn running_execs(&self, container_id: &str) -> usize {
         self.lock().execs.values().filter(|e| e.container_id == container_id && e.running).count()
+    }
+
+    /// Signals a running exec.
+    pub fn kill_exec(&self, exec_id: &str, signal: u32) -> Result<(), Error> {
+        let running = self.with_exec(exec_id, |e| e.running)?;
+        if !running {
+            return Err(Error::Conflict("exec is not running".into()));
+        }
+        Ok(self.vm()?.kill(exec_id, signal)?)
     }
 
     /// Non-exited user exec instances on `container_id`, for `ExecIDs` in
@@ -8938,17 +9286,30 @@ impl Engine {
     }
 
     /// Runs `f` over every container, under the lock.
+    /// Docker's containers (not containerd tasks').
     pub fn each<T>(&self, mut f: impl FnMut(&Container) -> Option<T>) -> Vec<T> {
+        self.lock().containers.values().filter(|c| c.spec.owner.is_none()).filter_map(&mut f).collect()
+    }
+
+    /// Every container, containerd tasks' too.
+    fn each_all<T>(&self, mut f: impl FnMut(&Container) -> Option<T>) -> Vec<T> {
         self.lock().containers.values().filter_map(&mut f).collect()
     }
 
-    /// Runs `f` over every container alongside the current networks slice,
-    /// locking container state before networks.
+    /// Runs `f` on the container with exactly this id, Docker's or a
+    /// containerd task's.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn with_id<T>(&self, id: &str, f: impl FnOnce(&Container) -> T) -> Result<T, Error> {
+        self.lock().containers.get(id).map(f).ok_or_else(|| Error::NotFound(format!("No such container: {id}")))
+    }
+
+    /// Runs `f` over Docker's containers (not containerd tasks') alongside
+    /// the current networks slice, locking container state before networks.
     pub fn each_with_networks<T>(&self, mut f: impl FnMut(&Container, &[super::network::Network]) -> Option<T>) -> Vec<T> {
         let s = self.lock();
         let net = self.lock_net();
         let networks = net.all();
-        s.containers.values().filter_map(|c| f(c, networks)).collect()
+        s.containers.values().filter(|c| c.spec.owner.is_none()).filter_map(|c| f(c, networks)).collect()
     }
 
     pub fn with<T>(&self, key: &str, f: impl FnOnce(&Container) -> T) -> Result<T, Error> {
@@ -8981,7 +9342,7 @@ impl Engine {
         for log in self.each(|c| Some(c.log.clone())) {
             lock_log(&log).flush();
         }
-        let ids: Vec<String> = self.each(|c| (c.status == Status::Running).then(|| c.id.clone()));
+        let ids: Vec<String> = self.each_all(|c| (c.status == Status::Running).then(|| c.id.clone()));
         if let Some(vm) = self.awake() {
             self.stop_together(&vm, &ids, Stopping::Shutdown);
         }
@@ -9228,14 +9589,21 @@ fn gone(id: &str) -> Error {
 }
 
 fn resolve(st: &State, key: &str) -> Result<String, Error> {
+    // A task's container, by `ctrd:<engine id>` only.
+    if let Some(id) = key.strip_prefix(OWNED_KEY) {
+        return match st.containers.get(id) {
+            Some(c) if c.spec.owner.is_some() => Ok(id.to_owned()),
+            _ => Err(Error::NotFound(format!("No such task: {id}"))),
+        };
+    }
     let key = key.trim_start_matches('/');
-    if st.containers.contains_key(key) {
+    if st.containers.get(key).is_some_and(|c| c.spec.owner.is_none()) {
         return Ok(key.to_owned());
     }
-    if let Some(c) = st.containers.values().find(|c| c.name == key) {
+    if let Some(c) = st.containers.values().find(|c| c.name == key && c.spec.owner.is_none()) {
         return Ok(c.id.clone());
     }
-    let mut matches = st.containers.keys().filter(|id| !key.is_empty() && id.starts_with(key));
+    let mut matches = st.containers.values().filter(|c| c.spec.owner.is_none()).map(|c| &c.id).filter(|id| !key.is_empty() && id.starts_with(key));
     match (matches.next(), matches.next()) {
         (Some(id), None) => Ok(id.clone()),
         (Some(_), Some(_)) => Err(Error::NotFound(format!("multiple containers match {key}"))),
@@ -9245,13 +9613,16 @@ fn resolve(st: &State, key: &str) -> Result<String, Error> {
 
 pub fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| io::Read::read_exact(&mut f, &mut b)).is_err() {
-        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        for (i, x) in b.iter_mut().enumerate() {
-            *x = (t >> ((i % 16) * 8)) as u8 ^ i as u8;
-        }
-    }
+    random_fill(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Fills `b` from the system's generator (getrandom, getentropy,
+/// ProcessPrng: no descriptor needed, so a daemon out of descriptors still
+/// gets random bytes). Never a guessable fallback: these are streaming
+/// tokens and ids, so a generator that fails stops the caller.
+pub fn random_fill(b: &mut [u8]) {
+    rustls::crypto::ring::default_provider().secure_random.fill(b).expect("the system's random generator failed");
 }
 
 /// The label a container chooses its local names with.
@@ -10528,7 +10899,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
     if !matches!(op, kiri_proto::copy_op::IN | kiri_proto::copy_op::OUT | kiri_proto::copy_op::STAT) {
         return Ok((Vec::new(), flags));
     }
-    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty())?;
+    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty(), spec.owner.is_some())?;
     let flags = if op == kiri_proto::copy_op::IN && spec.readonly_rootfs {
         flags | kiri_proto::copy_flags::READONLY_ROOTFS
     } else {
@@ -10537,7 +10908,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
     Ok((mounts, flags))
 }
 
-fn error_text(e: &Error) -> String {
+pub(super) fn error_text(e: &Error) -> String {
     match e {
         Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) => m.clone(),
         Error::Io(e) => kiri_proto::fmt_err_chain(e),
@@ -10734,7 +11105,7 @@ impl Engine {
     /// the exit code (-1 when it could not run or timed out) and output.
     fn probe(&self, id: &str, argv: Vec<String>, cwd: String, user: String, timeout: Duration) -> (i64, String) {
         use super::health::{OUTPUT_LIMIT, cap_output, go_duration};
-        let config = ExecConfig { console_size: None, argv, env: Vec::new(), cwd, user, tty: false, stdin: false, privileged: false, internal: false };
+        let config = ExecConfig { console_size: None, argv, env: Vec::new(), cwd, user, tty: false, stdin: false, privileged: false, internal: false, caps: None, report: false };
         let exec_id = match self.exec_create(id, config) {
             Ok(e) => e,
             Err(e) => return (-1, error_text(&e)),
@@ -12121,6 +12492,22 @@ mod start_wait_tests {
         (engine, id, dir)
     }
 
+    /// A task's container is found again after its start by its task key
+    /// (pause, update): its bare id is Docker's, which does not show it.
+    #[test]
+    fn a_task_container_is_resolved_after_its_start_by_its_task_key() {
+        let (engine, first, dir) = engine("owned-after-start");
+        let mut spec = engine.lock().containers[&first].spec.clone();
+        spec.owner = Some(Owner { namespace: "k8s.io".into(), id: "pod".into() });
+        let id = "c".repeat(64);
+        engine.create_owned(&id, spec, Vec::new()).unwrap();
+        assert_eq!(engine.resolve_after_start(&format!("{OWNED_KEY}{id}")).unwrap(), id);
+        assert!(engine.resolve_after_start(&id).is_err(), "Docker's names do not reach it");
+        assert_eq!(engine.resolve_after_start(&first).unwrap(), first);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `--pid container:` needs a running target other than itself, as
     /// with Docker, and such a container starts after the others.
     #[test]
@@ -12278,7 +12665,7 @@ mod start_wait_tests {
     #[test]
     fn an_exec_has_its_exit_code_when_its_stream_ends() {
         let (engine, id, dir) = engine("exec-exit");
-        let exec = |argv: &str| engine.exec_create(&id, ExecConfig { console_size: None, argv: vec![argv.into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal: true }).unwrap();
+        let exec = |argv: &str| engine.exec_create(&id, ExecConfig { console_size: None, argv: vec![argv.into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal: true, caps: None, report: false }).unwrap();
         let attach = |exec_id: &str| {
             let (tx, rx) = mpsc::channel();
             let mut st = engine.lock();
@@ -14844,6 +15231,10 @@ mod volume_remove_tests {
             wsl_distro: Some("Ubuntu".into()),
             process_label: "system_u:system_r:container_t:s0:c1,c2".into(),
             mount_label: "system_u:object_r:container_file_t:s0:c1,c2".into(),
+            volume_layers: Vec::new(),
+            owner: None,
+            pod: None,
+            pause: false,
         };
 
         let log_dir = dir.join("containers").join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
@@ -15067,6 +15458,8 @@ mod exit_forwards_tests {
             stdin: false,
             privileged: false,
             internal: false,
+            caps: None,
+            report: false,
         };
 
         engine.lock().containers.get_mut(&id).unwrap().paused = true;
@@ -15111,7 +15504,9 @@ mod exit_forwards_tests {
                     tty: false,
                     stdin: false,
                     privileged: false,
+                    caps: None,
                     internal: false,
+                    report: false,
                 },
             )
             .expect("exec_create must not block on shut start_gate");
@@ -15171,7 +15566,9 @@ mod exit_forwards_tests {
                     tty: false,
                     stdin: false,
                     privileged: false,
+                    caps: None,
                     internal: false,
+                    report: false,
                 },
             )
             .unwrap();
@@ -15227,6 +15624,8 @@ mod exit_forwards_tests {
             stdin: false,
             privileged: false,
             internal: false,
+            caps: None,
+            report: false,
         };
         let internal_cfg = |cmd: &str| ExecConfig { internal: true, ..user_cfg(cmd) };
 
@@ -16119,5 +16518,44 @@ mod disk_dirty_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::random_hex;
+
+    #[test]
+    fn random_hex_needs_no_descriptor_and_is_never_the_clock() {
+        // Out of descriptors (what a port-forward flood did), the old code
+        // fell back to the nanosecond clock. Checked in a child, whose
+        // descriptor limit is 0.
+        #[cfg(unix)]
+        {
+            // SAFETY: fork; the child only calls getrlimit/setrlimit,
+            // random_hex and _exit.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                // SAFETY: on this (child) process only.
+                unsafe {
+                    libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim);
+                    lim.rlim_cur = 0;
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                }
+                // The clock fallback's second half was 08090a0b0c0d0e0f.
+                let (a, b) = (random_hex(16), random_hex(16));
+                let ok = std::fs::File::open("/dev/urandom").is_err() && a != b && !a.ends_with("08090a0b0c0d0e0f") && !b.ends_with("08090a0b0c0d0e0f");
+                // SAFETY: ends the child without running the parent's destructors.
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+            }
+            let mut st = 0;
+            // SAFETY: waits for the child above.
+            unsafe { libc::waitpid(pid, &mut st, 0) };
+            assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "random_hex with no descriptors left");
+        }
+        let a = random_hex(16);
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, random_hex(16));
     }
 }

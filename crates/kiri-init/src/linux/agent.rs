@@ -165,6 +165,12 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
     } else {
         super::relay::listen_engine().inspect_err(|e| eprintln!("kiri-init: no engine socket for containers: {e}")).ok()
     };
+    // containerd's API for containers that mount its socket (VM only).
+    let containerd_api = if host_process {
+        None
+    } else {
+        super::relay::listen_unix(super::peerio::CONTAINERD_SOCK).inspect_err(|e| eprintln!("kiri-init: no containerd socket for containers: {e}")).ok()
+    };
     let copies = super::copy::listen()?;
     // USB passthrough (VM only: on a Linux host containers see the host's devices).
     let usb = if host_process { None } else { super::usb::listen().inspect_err(|e| eprintln!("kiri-init: no USB passthrough: {e}")).ok() };
@@ -204,6 +210,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         fds.push(libc::pollfd { fd: framed.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: engine_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: containerd_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: copies.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: usb.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -368,6 +375,12 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             }
             if pfd.fd == ssh_agent.as_raw_fd() {
                 while let Some(r) = super::relay::accept_ssh_agent(&ssh_agent) {
+                    relays.push(r);
+                }
+                continue;
+            }
+            if let Some(l) = containerd_api.as_ref().filter(|l| l.as_raw_fd() == pfd.fd) {
+                while let Some(r) = super::peerio::accept(l) {
                     relays.push(r);
                 }
                 continue;
@@ -547,9 +560,16 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     // Only its network namespace is joined, which exists from
                     // clone: a container still filling a volume will do.
                     let join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NETNS).next().and_then(|t| netns_pid(procs, t));
-                    // A PID or IPC namespace exists from clone too.
+                    // A PID, IPC or UTS namespace exists from clone too. A CRI
+                    // pod's containers join its holder's (`ipcns`, `utsns`).
                     let pid_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::PIDNS).next().and_then(|t| live_pid(procs, t));
-                    let ipc_join_pid = spec.opts.iter().find_map(|l| l.strip_prefix("ipc\tcontainer\t")).and_then(|t| live_pid(procs, t));
+                    let ipc_join_pid = spec
+                        .opts
+                        .iter()
+                        .find_map(|l| l.strip_prefix("ipc\tcontainer\t"))
+                        .or_else(|| kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::IPCNS).next())
+                        .and_then(|t| live_pid(procs, t));
+                    let uts_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::UTSNS).next().and_then(|t| live_pid(procs, t));
                     if host_process {
                         host_dns.get();
                     }
@@ -557,7 +577,15 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     container::spawn(
                     &spec,
                     paths,
-                    NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns.servers[..], |l| &l.dns), join_pid, pid_join_pid, ipc_join_pid },
+                    NetCtx {
+                        bridges: &mut bridges,
+                        dns: &mut dns,
+                        upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns.servers[..], |l| &l.dns),
+                        join_pid,
+                        pid_join_pid,
+                        ipc_join_pid,
+                        uts_join_pid,
+                    },
                 )
                 } {
                     Ok(run) => {
@@ -643,6 +671,16 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         }
                     }
                     continue; // no reply: the exit, if any, is reported as Exited
+                }
+                Ok(Msg::Go { id }) => {
+                    match procs.values_mut().find(|p| p.run.id == id && p.run.container.is_none()).and_then(|p| p.run.hold.take()) {
+                        Some(go) => {
+                            // SAFETY: one byte to a pipe we own: "exec now".
+                            unsafe { libc::write(go.as_raw_fd(), b"g".as_ptr().cast(), 1) };
+                            Msg::Ack.encode(&mut out);
+                        }
+                        None => Msg::Error(&format!("container {id} is not held")).encode(&mut out),
+                    }
                 }
                 Ok(Msg::CancelStart { id }) => {
                     // Never waits: a child still making its root is killed
@@ -1535,6 +1573,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
             super::stepssh::forget(&p.run.id);
             p.exited = Some((code, sys::boottime_ns()));
             p.tty_hup = None;
+            p.run.kill_rest();
             // Nobody will read input any more.
             p.input.clear();
             p.run.stdin = None;

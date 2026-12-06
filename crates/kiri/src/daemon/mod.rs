@@ -15,13 +15,19 @@ mod buildfetch;
 mod buildports;
 mod buildssh;
 mod caller;
+mod containerd;
+mod cri;
 mod daemon_json;
 pub mod dns;
 pub mod tls;
 pub mod proxy;
 pub(crate) mod domains;
 pub(crate) mod engine;
+mod events;
+mod filter;
 mod filters;
+mod gc;
+mod ingest;
 mod grpc;
 mod health;
 mod hostetc;
@@ -30,17 +36,22 @@ mod hostetc;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod hostroots;
 mod hostopts;
+mod spec;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod localtime;
 pub(crate) mod mirror;
 pub(crate) mod http;
 mod logfile;
+mod manifests;
+mod meta;
 mod names;
+pub mod pipedial;
 mod nativebuild;
 mod network;
 #[cfg(target_os = "macos")]
 pub(crate) mod nfs;
 mod ops;
+pub mod peer;
 pub(crate) mod ports;
 mod pulls;
 pub(crate) mod rofs;
@@ -381,6 +392,24 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         hostroots::load();
         let _ = kiri_image::roots::trusted();
     });
+    // containerd's API and the CRI, on a socket beside docker.sock. The
+    // Docker API does not depend on it: if it cannot start, say so and go on.
+    let ctrd_socket = match containerd::start(engine.clone()) {
+        Ok(path) => {
+            diag::info!("containerd API", socket = format!("unix://{}", path.display()));
+            Some(path)
+        }
+        Err(e) => {
+            diag::warn!("containerd API off", error = e);
+            None
+        }
+    };
+    // One collector for Docker's images and containerd's namespaces: a
+    // blob a namespace holds outlives Docker's removal of its image.
+    engine.store.set_keeper(gc::keeper(&engine));
+    gc::start(engine.clone());
+    // Images pulled before manifests were kept get theirs in the background.
+    manifests::start(engine.clone());
     // The managed BuildKit stops itself when builds have been idle a while.
     builder::watch(engine.clone());
     // What builds of an engine that stopped mid-build left (spools, staged
@@ -470,6 +499,9 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             ws.remove_socket_files();
         }
         crate::forge_mgr::shutdown_worker();
+        if let Some(s) = &ctrd_socket {
+            let _ = std::fs::remove_file(s);
+        }
         on_signal.shutdown();
         // Give the guest a moment to power off before the VM is released.
         std::thread::sleep(std::time::Duration::from_millis(50));

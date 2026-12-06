@@ -1,0 +1,257 @@
+//! The CRI's own records: pods and containers, kept in
+//! `<data>/containerd/cri.json` (written whole, through a temp file and a
+//! rename, after every change).
+//!
+//! A pod's holder and its containers' processes do not outlive the daemon
+//! (DESIGN.md 11.10): after a restart its pods are not ready, and the
+//! containers that ran have exited (255, reason `Unknown`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use tonic::Status;
+
+/// Pods, containers in a pod, containers in all (DESIGN.md 9.5).
+pub const MAX_PODS: usize = 256;
+pub const MAX_PER_POD: usize = 64;
+pub const MAX_CONTAINERS: usize = 1024;
+
+pub type Labels = BTreeMap<String, String>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PodRec {
+    pub id: String,
+    pub name: String,
+    pub uid: String,
+    pub namespace: String,
+    pub attempt: u32,
+    pub labels: Labels,
+    pub annotations: Labels,
+    /// Unix nanoseconds.
+    pub created: i64,
+    /// Its holder was started and it has not been stopped.
+    pub ready: bool,
+    /// (network, pid, ipc) as the CRI's `NamespaceMode`, and TARGET's id.
+    pub ns: [i32; 3],
+    #[serde(default)]
+    pub target_id: String,
+    pub log_dir: String,
+    pub ip: String,
+    #[serde(default)]
+    pub runtime_handler: String,
+    #[serde(default)]
+    pub hostname: String,
+    /// The pod's resources (kubelet's pod overhead), as given.
+    #[serde(default)]
+    pub cgroup_parent: String,
+}
+
+impl PodRec {
+    pub fn host_network(&self) -> bool {
+        self.ns[0] == 2
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MountRec {
+    pub container_path: String,
+    pub host_path: String,
+    pub readonly: bool,
+    pub propagation: i32,
+    /// An image volume: the image as asked for, its layers' blob digests
+    /// (top first) and the directory inside it to mount.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_sub_path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Resources {
+    pub cpu_period: i64,
+    pub cpu_quota: i64,
+    pub cpu_shares: i64,
+    pub memory: i64,
+    pub oom_score_adj: i64,
+    #[serde(default)]
+    pub memory_swap: i64,
+    #[serde(default)]
+    pub unified: Labels,
+}
+
+/// CRI container states (`ContainerState`).
+pub const CREATED: i32 = 0;
+pub const RUNNING: i32 = 1;
+pub const EXITED: i32 = 2;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CtrRec {
+    pub id: String,
+    pub pod: String,
+    pub name: String,
+    pub attempt: u32,
+    pub labels: Labels,
+    pub annotations: Labels,
+    /// The image as the request named it, its config id, and the
+    /// reference status reports (a repo digest, else the id).
+    pub image: String,
+    pub image_id: String,
+    pub image_ref: String,
+    #[serde(default)]
+    pub user_image: String,
+    pub created: i64,
+    pub started: i64,
+    pub finished: i64,
+    pub exit_code: i32,
+    pub reason: String,
+    pub message: String,
+    pub state: i32,
+    /// The log file as the client names it (`log_directory/log_path`).
+    pub log_path: String,
+    pub mounts: Vec<MountRec>,
+    pub tty: bool,
+    pub stdin: bool,
+    pub stdin_once: bool,
+    /// As the engine runs it: `uid[:gid]` or `name[:group]`.
+    pub user: String,
+    pub uid: i64,
+    pub gid: i64,
+    pub groups: Vec<i64>,
+    pub stop_signal: i32,
+    pub resources: Resources,
+    pub args: Vec<String>,
+    /// The PID namespace: `pod` (the holder's), `target:<id>`, or empty
+    /// (its own); and whether it shares the pod's IPC namespace.
+    #[serde(default)]
+    pub pid_ns: String,
+    #[serde(default)]
+    pub ipc_pod: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Records {
+    pub pods: BTreeMap<String, PodRec>,
+    pub containers: BTreeMap<String, CtrRec>,
+}
+
+#[derive(Debug, Default)]
+pub struct Store {
+    file: Option<PathBuf>,
+    recs: Mutex<Records>,
+}
+
+impl Store {
+    /// The records in `<data>/containerd/cri.json`; nothing ran on: pods
+    /// are not ready, running containers have exited.
+    pub fn open(data: &Path) -> Store {
+        let file = data.join("containerd").join("cri.json");
+        let mut recs: Records = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let now = now();
+        for p in recs.pods.values_mut() {
+            p.ready = false;
+        }
+        for c in recs.containers.values_mut() {
+            if c.state == RUNNING {
+                c.state = EXITED;
+                c.exit_code = 255;
+                c.finished = now;
+                c.reason = "Unknown".into();
+                c.message = "the runtime restarted".into();
+            }
+        }
+        let s = Store { file: Some(file), recs: Mutex::new(recs) };
+        s.save(&s.lock());
+        s
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Records> {
+        self.recs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes the records out (the caller holds the lock).
+    pub fn save(&self, r: &Records) {
+        let Some(file) = &self.file else { return };
+        let Ok(bytes) = serde_json::to_vec(r) else { return };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, file);
+        }
+    }
+
+    /// Changes the records and writes them out.
+    pub fn mutate<T>(&self, f: impl FnOnce(&mut Records) -> Result<T, Status>) -> Result<T, Status> {
+        let mut r = self.lock();
+        let out = f(&mut r)?;
+        self.save(&r);
+        Ok(out)
+    }
+}
+
+/// Unix nanoseconds now.
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// A full id, or the one id a prefix names (as crictl's short ids).
+pub fn resolve<'a, T>(map: &'a BTreeMap<String, T>, id: &str) -> Option<&'a str> {
+    if id.is_empty() {
+        return None;
+    }
+    if let Some((k, _)) = map.get_key_value(id) {
+        return Some(k);
+    }
+    let mut hits = map.keys().filter(|k| k.starts_with(id));
+    match (hits.next(), hits.next()) {
+        (Some(k), None) => Some(k),
+        _ => None,
+    }
+}
+
+/// Whether `labels` has every pair of `selector`.
+pub fn selects(labels: &Labels, selector: &std::collections::HashMap<String, String>) -> bool {
+    selector.iter().all(|(k, v)| labels.get(k) == Some(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_name_one_id() {
+        let mut m = BTreeMap::new();
+        m.insert("abc1".to_owned(), ());
+        m.insert("abd2".to_owned(), ());
+        assert_eq!(resolve(&m, "abc"), Some("abc1"));
+        assert_eq!(resolve(&m, "ab"), None);
+        assert_eq!(resolve(&m, "abd2"), Some("abd2"));
+        assert_eq!(resolve(&m, ""), None);
+    }
+
+    #[test]
+    fn a_restart_ends_what_ran() {
+        let dir = std::env::temp_dir().join(format!("kiri-cri-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let s = Store::open(&dir);
+            s.mutate(|r| {
+                r.pods.insert("p".into(), PodRec { id: "p".into(), ready: true, ..Default::default() });
+                r.containers.insert("c".into(), CtrRec { id: "c".into(), state: RUNNING, ..Default::default() });
+                Ok(())
+            })
+            .unwrap();
+        }
+        let s = Store::open(&dir);
+        let r = s.lock();
+        assert!(!r.pods["p"].ready);
+        assert_eq!((r.containers["c"].state, r.containers["c"].exit_code), (EXITED, 255));
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

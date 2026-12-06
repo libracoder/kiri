@@ -834,6 +834,11 @@ impl VmLink {
         }
     }
 
+    /// Lets a container started with `run_flags::HOLD` exec its program.
+    pub fn go(&self, id: &str) -> io::Result<()> {
+        self.ack(|o| Msg::Go { id }.encode(o))
+    }
+
     pub fn update(&self, id: &str, limits: kiri_proto::Limits) -> io::Result<()> {
         self.ack(|o| Msg::Update { id, limits }.encode(o))
     }

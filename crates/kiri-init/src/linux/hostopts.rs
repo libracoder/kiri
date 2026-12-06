@@ -433,7 +433,7 @@ pub fn errno_text(e: &io::Error) -> String {
 /// /etc/group as runc does, every group that lists the user, unless the run
 /// named a group (`user:group`), then `--group-add`.
 pub fn supplementary_groups(user: &str, uid: u32, gid: u32, add: &[String]) -> io::Result<Vec<libc::gid_t>> {
-    let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
+    let group_file = user_db("/etc/group")?.unwrap_or_default();
     groups_from(&group_file, user, || user_name(uid), gid, add)
 }
 
@@ -460,6 +460,11 @@ fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<S
     for g in add {
         let gid = match g.parse::<u32>() {
             Ok(id) => id,
+            // All digits but not a gid: an error, never a name to look up
+            // (as `resolve_user` does for users).
+            Err(_) if !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("group {g}: out of range")));
+            }
             Err(_) => groups
                 .iter()
                 .find(|f| f[0] == g)
@@ -473,9 +478,31 @@ fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<S
     Ok(out)
 }
 
+/// The largest /etc/passwd or /etc/group read (containerd's limit): an
+/// image's user database is small, and a huge one is refused rather than
+/// read into the agent's memory.
+pub const MAX_USER_DB: u64 = 10 << 20;
+
+/// A user database file of the container (cwd is its root): None if it has
+/// none, an error if it is too large.
+pub fn user_db(path: &str) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    f.take(MAX_USER_DB + 1).read_to_string(&mut text).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+    if text.len() as u64 > MAX_USER_DB {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path} is larger than {} MiB", MAX_USER_DB >> 20)));
+    }
+    Ok(Some(text))
+}
+
 /// The name /etc/passwd gives `uid`.
 fn user_name(uid: u32) -> Option<String> {
-    let text = fs::read_to_string("/etc/passwd").ok()?;
+    let text = user_db("/etc/passwd").ok()??;
     text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
         (f.len() >= 3 && f[2].parse() == Ok(uid)).then(|| f[0].to_owned())
@@ -519,6 +546,15 @@ mod tests {
         let mut buf = Vec::new();
         kiri_proto::encode_retain(&mut buf, lines);
         buf
+    }
+
+    #[test]
+    fn an_all_digit_group_past_32_bits_is_not_a_name() {
+        // Review 1 L1: "4294967296" fell back to a lookup by name, which an
+        // image's /etc/group could map to gid 0.
+        assert!(groups_from("", "0", || None, 0, &["4294967296".into()]).is_err());
+        assert!(groups_from("", "0", || None, 0, &["99999999999999999999".into()]).is_err());
+        assert_eq!(groups_from("", "0:0", || None, 0, &["4321".into()]).unwrap(), [0, 4321]);
     }
 
     #[test]

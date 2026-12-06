@@ -191,6 +191,8 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
     };
     let result = match spec.op {
+        // Task IO for a containerd client in a container.
+        copy_op::PEER_OPEN => super::peerio::serve(&mut conn, &spec, running),
         // These read the writable layer itself, next to the image's layers.
         copy_op::DIFF | copy_op::COMMIT => layer_job(&mut conn, &spec, paths),
         // And this one writes it, before the container ever runs.

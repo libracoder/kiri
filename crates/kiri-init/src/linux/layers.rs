@@ -2147,6 +2147,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trusted_xattrs_from_a_layer_are_dropped() {
+        assert!(!xattr_from_input(b"trusted.overlay.redirect"));
+        assert!(!xattr_from_input(b"trusted.overlay.metacopy"));
+        assert!(!xattr_from_input(b"trusted.overlay.opaque"));
+        assert!(!xattr_from_input(b"trusted.anything"));
+        assert!(xattr_from_input(b"security.capability"));
+        assert!(xattr_from_input(b"user.kiri"));
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("SCHILY.xattr.trusted.overlay.redirect", &b"/etc"[..])]).unwrap();
+        let mut h = header(0, 0o755);
+        h.set_entry_type(tar::EntryType::Directory);
+        b.append_data(&mut h, "./d", &b""[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let dest = scratch("trusted");
+        untar(&bytes[..], &dest).unwrap();
+        let p = sys::cstr(&dest.join("d")).unwrap();
+        // SAFETY: valid path and name; a zero-length probe.
+        let n = unsafe { libc::lgetxattr(p.as_ptr(), c"trusted.overlay.redirect".as_ptr(), std::ptr::null_mut(), 0) };
+        assert!(n < 0, "a layer set trusted.overlay.redirect");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// A macOS tar's `com.apple.*` xattr (no such namespace on Linux) is
+    /// skipped, not a failed layer.
+    #[test]
+    fn foreign_xattrs_are_skipped() {
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("SCHILY.xattr.com.apple.provenance", &b"\x01\x02"[..]), ("SCHILY.xattr.user.kiri", &b"1"[..])]).unwrap();
+        let mut h = header(1, 0o644);
+        b.append_data(&mut h, "./icid", &b"x"[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let dest = scratch("xattrs");
+        untar(&bytes[..], &dest).expect("a foreign xattr must not fail the layer");
+        assert_eq!(fs::read_to_string(dest.join("icid")).unwrap(), "x");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
     /// A layer whose first entry makes `foo` a symlink to `/` and whose
     /// second writes `foo/x` must not write outside the layer directory.
     #[test]

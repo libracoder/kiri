@@ -684,7 +684,8 @@ pub fn cwd_inside_root() -> bool {
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
     let body = if what.is_empty() { err.to_string() } else { format!("{what}: {err}") };
     let msg = format!("kiri: cannot start container: {}\n", one_line(&body));
-    // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
+    report(&msg);
+    // SAFETY: writing a valid buffer to descriptors we hold, then exiting.
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
         libc::_exit(127)
@@ -709,6 +710,7 @@ pub const CANNOT_START_PROCESS: &str = "unable to start container process: ";
 /// child between clone and exec.
 pub fn child_refuse(fd: RawFd, code: i32, why: &str, fallback: RawFd) -> ! {
     let msg = format!("{START_REFUSED}{}\n", one_line(why));
+    report(&msg);
     // SAFETY: writing a valid buffer to descriptors we hold, then exiting.
     unsafe {
         if libc::write(fd, msg.as_ptr().cast(), msg.len()) < 0 && fallback != fd {
@@ -732,6 +734,7 @@ pub fn exec_fail(fd: RawFd, exe: &CStr, err: io::Error, init: bool) -> ! {
     // runc reports what it refuses before the start as the daemon's error,
     // and a failed exec after it on the container's stderr, as is.
     let msg = if code == 255 { format!("{why}\n") } else { format!("kiri: cannot start container: {}\n", one_line(&why)) };
+    report(&msg);
     // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
@@ -751,6 +754,21 @@ pub fn step_start_fail(fd: RawFd, why: &str) -> ! {
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
         libc::_exit(127)
+    }
+}
+
+/// In a child between clone and exec (`run_flags::REPORT`): where the
+/// agent waits to hear why the start failed, or -1. Each child has its own
+/// copy of this, set right after clone.
+pub static REPORT_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// A start failure's message, also to the agent's report pipe when it
+/// waits for one (`REPORT_FD`). Only for the child between clone and exec.
+fn report(msg: &str) {
+    let fd = REPORT_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: writing a valid buffer to a descriptor this child holds.
+        unsafe { libc::write(fd, msg.as_ptr().cast(), msg.len()) };
     }
 }
 

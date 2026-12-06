@@ -85,13 +85,17 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// older agent would take a `layers=` line for a plain bind of the path it
 /// names and mount that path of its own root into the step. 13 added
 /// `run_flags::HOLD_EXEC` and `StartExec`. 14 removed `media_type` from
-/// `layer-unpack`: 14 removed `media_type` from `LayerBegin` (both host and
-/// guest sniff format from the blob's first bytes) and added verified `diff_id`
-/// to `LayerStatus` and `LayerStored` so the host verifies unpacked guest
-/// layers. 15 added `store_id` to `Hello`, `LayerInventoryQuery` /
-/// `LayerInventory`, and `copy_op::PACK_LAYER`: an older agent's `Hello`
-/// lacks `store_id`.
-pub const PROTOCOL: u16 = 15;
+/// `LayerBegin` (both host and guest sniff format from the blob's first bytes)
+/// and added verified `diff_id` to `LayerStatus` and `LayerStored` so the host
+/// verifies unpacked guest layers. 15 added `store_id` to `Hello`,
+/// `LayerInventoryQuery` / `LayerInventory`, and `copy_op::PACK_LAYER`: an
+/// older agent's `Hello` lacks `store_id`. 16 added what the containerd API
+/// and the CRI rely on: `run_flags::HOLD` with `Go`, `run_flags::REPORT`,
+/// `run_flags::PAUSE`, `copy_op::PEER_OPEN`, and the `ipcns`/`utsns`/`pidns`
+/// joins a CRI pod's containers need: an older agent would run a held
+/// container's program at once and run a pod's containers in namespaces of
+/// their own.
+pub const PROTOCOL: u16 = 16;
 
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
@@ -450,6 +454,9 @@ pub enum Msg<'a> {
     /// Guest → host: one `<hex>\t<diff_id>\t<unpacked_bytes>` line per `.done`
     /// layer in `<paths.layers>` (omitting `.staging` leftovers).
     LayerInventory(StrList<'a>),
+    /// Host → guest: let a container started with `run_flags::HOLD` exec
+    /// its program. No reply; an unknown or already running id is ignored.
+    Go { id: &'a str },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -552,6 +559,20 @@ pub mod copy_op {
     /// answers `CopyDone`, streams deterministic OCI tar chunks + `0u32`, then
     /// `CopyDone` (or `Error`).
     pub const PACK_LAYER: u8 = 15;
+    /// containerd task IO for a client inside a container: open `path` in
+    /// the root of container `id` as its process `layers[0]` (a pid) sees
+    /// it, with `peer_open` flags; `CopyDone` (or `Error`), then the bytes
+    /// both ways until either side closes.
+    pub const PEER_OPEN: u8 = 16;
+}
+
+pub mod peer_open {
+    /// A FIFO the client writes (stdin): its bytes come to the host.
+    pub const READ: u32 = 1;
+    /// A FIFO the client reads (stdout, stderr): the host's bytes go there.
+    pub const WRITE: u32 = 2;
+    /// A log file (`file://`), created if missing, appended to.
+    pub const LOG: u32 = 4;
 }
 
 pub mod copy_flags {
@@ -780,6 +801,21 @@ pub mod run_flags {
     /// Hold the container's process right before exec until [`super::Msg::StartExec`]
     /// releases it, so `spec.extra_networks` are attached before PID 1 runs.
     pub const HOLD_EXEC: u32 = 1 << 19;
+    /// containerd's create-then-start: do everything up to exec, reply
+    /// `Started` with the pid, and exec only on `Go`. A `Kill` or the
+    /// connection's end before that ends the waiting child.
+    pub const HOLD: u32 = 1 << 20;
+    /// A failure to start the program (it is missing, the user or working
+    /// directory is wrong, ...) is the reply, `Error` with the reason,
+    /// instead of output and an exit with 127. With `HOLD`, `Started` comes
+    /// once the child is ready to exec. The containerd API sets it.
+    pub const REPORT: u32 = 1 << 21;
+    /// A CRI pod's namespace holder: no program runs. The child sets up
+    /// its namespaces, network, user, capabilities and seccomp as for any
+    /// container, then sleeps as the agent's own small `pause` (reaping
+    /// what is re-parented to it) until it is signalled. `argv` is only a
+    /// name; an empty layer list gives it an empty root.
+    pub const PAUSE: u32 = 1 << 22;
 }
 
 /// A container's network, as `Run` carries it.
@@ -832,6 +868,12 @@ pub mod net_opts {
     /// only the name the guest keeps it by: neither it nor the bridge gets
     /// one, and DNS has no A record for it.
     pub const NO_IPV4: &str = "noipv4";
+    /// `ipcns=<container id>`, `utsns=<container id>`: join that running
+    /// container's IPC or UTS namespace instead of getting one (the
+    /// containers of a CRI pod join its holder's, and its PID namespace
+    /// with [`PIDNS`]). Joining the UTS namespace keeps its hostname.
+    pub const IPCNS: &str = "ipcns";
+    pub const UTSNS: &str = "utsns";
     /// `nogw4=1`: the bridge has no IPv4 address (`gateway_mode_ipv4=isolated`
     /// on an internal network), so the host isn't on the network. The
     /// container keeps its own address; it has no default route anyway, and
@@ -1184,6 +1226,7 @@ pub mod kind {
     pub const START_EXEC: u16 = 89;
     pub const LAYER_INVENTORY_QUERY: u16 = 90;
     pub const LAYER_INVENTORY: u16 = 91;
+    pub const GO: u16 = 92;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1497,6 +1540,7 @@ impl Msg<'_> {
                 put_u32(o, signal);
             }),
             Msg::Remove { id } => frame(out, kind::REMOVE, |o| put_str(o, id)),
+            Msg::Go { id } => frame(out, kind::GO, |o| put_str(o, id)),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -1877,6 +1921,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         }),
         kind::KILL => Msg::Kill { id: r.str()?, signal: r.u32()? },
         kind::REMOVE => Msg::Remove { id: r.str()? },
+        kind::GO => Msg::Go { id: r.str()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2087,6 +2132,7 @@ mod tests {
         assert_eq!(normal, old, "a normal start's frame is unchanged");
         round(Msg::AwaitStart { id: "c1" });
         round(Msg::CancelStart { id: "c1" });
+        round(Msg::Go { id: "c1" });
         round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n" });
         round(Msg::Exited(Exited { id: "c1", code: -1, setup_ns: 3, run_ns: 4, oom_killed: false }));
         round(Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: true }));

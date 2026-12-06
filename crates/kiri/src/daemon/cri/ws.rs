@@ -1,0 +1,220 @@
+//! WebSocket (RFC 6455), server side, the part the Kubernetes streaming
+//! protocols use: binary messages, ping/pong, close. With SHA-1 and
+//! base64 for the handshake (nothing else in the daemon needs them).
+
+use std::io::{self, Read, Write};
+
+/// A message's largest size this server accepts.
+const MAX_MESSAGE: usize = 1 << 20;
+
+const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// `Sec-WebSocket-Accept` for a key.
+pub fn accept(key: &str) -> String {
+    base64(&sha1(format!("{}{GUID}", key.trim()).as_bytes()))
+}
+
+pub fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, x) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
+
+/// What a client's frames come to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Msg {
+    Binary(Vec<u8>),
+    Text(Vec<u8>),
+    Ping(Vec<u8>),
+    Close,
+}
+
+/// Reads one whole message (continuations joined). Control frames come
+/// as they are.
+pub fn read_msg(r: &mut dyn Read) -> io::Result<Msg> {
+    let mut whole: Vec<u8> = Vec::new();
+    let mut kind = None;
+    loop {
+        let mut h = [0u8; 2];
+        r.read_exact(&mut h)?;
+        let fin = h[0] & 0x80 != 0;
+        let op = h[0] & 0x0f;
+        let masked = h[1] & 0x80 != 0;
+        let mut len = u64::from(h[1] & 0x7f);
+        if len == 126 {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b)?;
+            len = u64::from(u16::from_be_bytes(b));
+        } else if len == 127 {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            len = u64::from_be_bytes(b);
+        }
+        if !masked {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket: a client frame must be masked"));
+        }
+        if len as usize > MAX_MESSAGE || whole.len() + len as usize > MAX_MESSAGE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket: message too large"));
+        }
+        let mut mask = [0u8; 4];
+        r.read_exact(&mut mask)?;
+        let mut data = vec![0u8; len as usize];
+        r.read_exact(&mut data)?;
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        match op {
+            0x8 => return Ok(Msg::Close),
+            0x9 => return Ok(Msg::Ping(data)),
+            0xA => continue,
+            0x0 if kind.is_some() => whole.extend(data),
+            0x1 | 0x2 if kind.is_none() => {
+                kind = Some(op);
+                whole = data;
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("websocket: unexpected opcode {op}"))),
+        }
+        if fin {
+            return Ok(if kind == Some(0x1) { Msg::Text(whole) } else { Msg::Binary(whole) });
+        }
+    }
+}
+
+/// A server frame (never masked).
+pub fn frame(op: u8, data: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(data.len() + 10);
+    f.push(0x80 | op);
+    match data.len() {
+        n if n < 126 => f.push(n as u8),
+        n if n <= 0xffff => {
+            f.push(126);
+            f.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            f.push(127);
+            f.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    f.extend_from_slice(data);
+    f
+}
+
+pub fn write_binary(w: &mut dyn Write, data: &[u8]) -> io::Result<()> {
+    w.write_all(&frame(0x2, data))?;
+    w.flush()
+}
+
+pub fn write_close(w: &mut dyn Write) -> io::Result<()> {
+    w.write_all(&frame(0x8, &1000u16.to_be_bytes()))?;
+    w.flush()
+}
+
+pub fn write_pong(w: &mut dyn Write, data: &[u8]) -> io::Result<()> {
+    w.write_all(&frame(0xA, data))?;
+    w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_accept_matches_rfc() {
+        // RFC 6455 section 1.3.
+        assert_eq!(accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn sha1_and_base64() {
+        assert_eq!(base64(&sha1(b"")), "2jmj7l5rSw0yVb/vlWAYkK/YBwk=");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        let long = vec![b'a'; 1000];
+        assert_eq!(sha1(&long).len(), 20);
+    }
+
+    fn masked(op: u8, fin: bool, data: &[u8]) -> Vec<u8> {
+        let mask = [1u8, 2, 3, 4];
+        let mut f = vec![if fin { 0x80 } else { 0 } | op];
+        if data.len() < 126 {
+            f.push(0x80 | data.len() as u8);
+        } else {
+            f.push(0x80 | 126);
+            f.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        }
+        f.extend_from_slice(&mask);
+        f.extend(data.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        f
+    }
+
+    #[test]
+    fn reads_fragments_and_controls() {
+        let mut b = masked(0x9, true, b"p");
+        b.extend(masked(0x2, false, b"ab"));
+        b.extend(masked(0x0, true, &vec![b'c'; 300]));
+        b.extend(masked(0x8, true, b""));
+        let mut r = &b[..];
+        assert_eq!(read_msg(&mut r).unwrap(), Msg::Ping(b"p".to_vec()));
+        let mut want = b"ab".to_vec();
+        want.extend(vec![b'c'; 300]);
+        assert_eq!(read_msg(&mut r).unwrap(), Msg::Binary(want));
+        assert_eq!(read_msg(&mut r).unwrap(), Msg::Close);
+    }
+
+    #[test]
+    fn unmasked_is_refused() {
+        let b = frame(0x2, b"x");
+        assert!(read_msg(&mut &b[..]).is_err());
+    }
+}

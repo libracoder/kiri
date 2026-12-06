@@ -1,0 +1,1297 @@
+//! CRI containers: a containerd container record and snapshot in `k8s.io`
+//! (so `ctr -n k8s.io` sees them, as with containerd), an OCI spec made
+//! from the CRI config and lowered by `spec::lower` like every other
+//! container (one policy point), and a task joined to its pod's holder.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kiri_api_proto::runtime::v1 as pb;
+use serde_json::{json, Value};
+use tonic::Status;
+
+use super::logs::{Capture, CriLog};
+use super::store::{self, CtrRec, MountRec, PodRec, Resources, CREATED, EXITED, RUNNING};
+use super::NS;
+use crate::daemon::containerd::taskio::{Opener, ProcIo, SinkRef, Target};
+use crate::daemon::containerd::{status, tasks, Ctx};
+use crate::daemon::engine::{self, PodJoin};
+use crate::daemon::meta::{self, AnyRec, ContainerRec};
+use crate::daemon::peer::Peer;
+
+/// containerd's default capabilities (Docker's 14).
+const DEFAULT_CAPS: [&str; 14] = [
+    "CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID", "SETFCAP", "SETPCAP", "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE",
+];
+
+/// containerd's default masked and read-only paths.
+const MASKED: [&str; 11] = [
+    "/proc/asound", "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/proc/scsi", "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+];
+const READONLY: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"];
+
+/// The CRI's `Signal` enum as Linux signal numbers (the engine's).
+pub fn signal_number(s: i32) -> Option<u32> {
+    const TABLE: [u32; 35] = [0, 6, 14, 7, 17, 17, 18, 8, 1, 4, 2, 29, 6, 9, 13, 29, 27, 30, 3, 11, 16, 19, 31, 15, 5, 20, 21, 22, 23, 10, 12, 26, 28, 24, 25];
+    match s {
+        0..=34 => Some(TABLE[s as usize]),
+        35..=50 => Some(34 + (s - 35) as u32),
+        51..=65 => Some(64 - (65 - s) as u32),
+        _ => None,
+    }
+}
+
+fn kv(v: &std::collections::HashMap<String, String>) -> BTreeMap<String, String> {
+    v.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+fn invalid(m: impl Into<String>) -> Status {
+    Status::invalid_argument(m.into())
+}
+
+fn cap_name(c: &str) -> Result<String, Status> {
+    let n = c.trim().to_ascii_uppercase();
+    let n = n.strip_prefix("CAP_").unwrap_or(&n).to_owned();
+    if n == "ALL" || crate::daemon::api::CAPS.contains(&n.as_str()) {
+        Ok(n)
+    } else {
+        Err(invalid(format!("unknown capability {c:?}")))
+    }
+}
+
+/// The capabilities a container keeps: containerd's defaults, then the
+/// drops, then the adds (`ALL` in either).
+fn capabilities(c: Option<&pb::Capability>, privileged: bool) -> Result<Vec<String>, Status> {
+    if privileged {
+        return Ok(crate::daemon::api::CAPS.iter().map(|c| c.to_string()).collect());
+    }
+    let mut set: Vec<String> = DEFAULT_CAPS.iter().map(|c| c.to_string()).collect();
+    if let Some(c) = c {
+        let drop: Vec<String> = c.drop_capabilities.iter().map(|x| cap_name(x)).collect::<Result<_, _>>()?;
+        let add: Vec<String> = c.add_capabilities.iter().map(|x| cap_name(x)).collect::<Result<_, _>>()?;
+        if drop.iter().any(|d| d == "ALL") {
+            set.clear();
+        }
+        set.retain(|s| !drop.contains(s));
+        if add.iter().any(|a| a == "ALL") {
+            set = crate::daemon::api::CAPS.iter().map(|c| c.to_string()).collect();
+        }
+        for a in add {
+            if a != "ALL" && !set.contains(&a) {
+                set.push(a);
+            }
+        }
+    }
+    Ok(set)
+}
+
+/// The user a container runs as, for the engine (`uid[:gid]`, or a name
+/// the guest looks up in the image), and its numbers where known.
+fn user(sc: Option<&pb::LinuxContainerSecurityContext>, image_user: &str) -> Result<(String, i64, i64), Status> {
+    let id_ok = |v: i64, what: &str| if (0..=u32::MAX as i64 - 1).contains(&v) { Ok(v) } else { Err(invalid(format!("{what} {v} is out of range"))) };
+    let group = sc.and_then(|s| s.run_as_group.as_ref()).map(|g| id_ok(g.value, "run_as_group")).transpose()?;
+    let by_name = sc.map(|s| s.run_as_username.clone()).unwrap_or_default();
+    let (name, uid) = match sc.and_then(|s| s.run_as_user.as_ref()) {
+        Some(u) => {
+            let u = id_ok(u.value, "run_as_user")?;
+            (u.to_string(), u)
+        }
+        None if !by_name.is_empty() => (by_name, 0),
+        None => {
+            if group.is_some() {
+                return Err(invalid("run_as_group is specified without run_as_user or run_as_username"));
+            }
+            let mut parts = image_user.splitn(2, ':');
+            let u = parts.next().unwrap_or_default();
+            let g = parts.next().unwrap_or_default();
+            if u.is_empty() {
+                return Ok((String::new(), 0, g.parse().unwrap_or(0)));
+            }
+            return Ok((image_user.to_owned(), u.parse().unwrap_or(0), g.parse().unwrap_or(0)));
+        }
+    };
+    Ok(match group {
+        Some(g) => (format!("{name}:{g}"), uid, g),
+        None => (name, uid, 0),
+    })
+}
+
+fn seccomp(p: Option<&pb::SecurityProfile>, path: &str, privileged: bool) -> Result<Value, Status> {
+    if privileged {
+        return Ok(Value::Null);
+    }
+    let unconfined = json!({"defaultAction": "SCMP_ACT_ALLOW"});
+    match p {
+        Some(p) => match pb::security_profile::ProfileType::try_from(p.profile_type) {
+            Ok(pb::security_profile::ProfileType::RuntimeDefault) => Ok(Value::Null),
+            Ok(pb::security_profile::ProfileType::Unconfined) => Ok(unconfined),
+            // DESIGN.md 11.4: Kiri's floor (Docker's default) stands in
+            // for a custom profile, as for a containerd client's spec.
+            Ok(pb::security_profile::ProfileType::Localhost) => Ok(Value::Null),
+            Err(_) => Err(invalid("seccomp: unknown profile type")),
+        },
+        None => match path {
+            "" | "runtime/default" | "docker/default" => Ok(Value::Null),
+            "unconfined" => Ok(unconfined),
+            p if p.starts_with("localhost/") => Ok(Value::Null),
+            p => Err(invalid(format!("seccomp profile {p:?}: unknown"))),
+        },
+    }
+}
+
+fn apparmor(p: Option<&pb::SecurityProfile>, legacy: &str) -> Result<(), Status> {
+    if let Some(p) = p
+        && p.profile_type == pb::security_profile::ProfileType::Localhost as i32
+    {
+        return Err(invalid("apparmor: Kiri's kernel has no AppArmor; a Localhost profile cannot be applied"));
+    }
+    match legacy {
+        "" | "runtime/default" | "unconfined" => Ok(()),
+        p => Err(invalid(format!("apparmor profile {p:?}: Kiri's kernel has no AppArmor"))),
+    }
+}
+
+/// The container's OCI process args: containerd's rules for command,
+/// args and the image's entrypoint and cmd.
+fn argv(c: &pb::ContainerConfig, img: &kiri_image::RunConfig) -> Vec<String> {
+    if !c.command.is_empty() {
+        return [c.command.clone(), c.args.clone()].concat();
+    }
+    if !c.args.is_empty() {
+        return [img.entrypoint.clone(), c.args.clone()].concat();
+    }
+    [img.entrypoint.clone(), img.cmd.clone()].concat()
+}
+
+fn env(c: &pb::ContainerConfig, img: &kiri_image::RunConfig, hostname: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut set = |kv: String| {
+        let k = kv.split('=').next().unwrap_or_default().to_owned();
+        out.retain(|e| e.split('=').next() != Some(k.as_str()));
+        out.push(kv);
+    };
+    for e in &img.env {
+        set(e.clone());
+    }
+    if !hostname.is_empty() {
+        set(format!("HOSTNAME={hostname}"));
+    }
+    for e in &c.envs {
+        set(format!("{}={}", e.key, String::from_utf8_lossy(&e.value)));
+    }
+    out
+}
+
+/// What the CRI config asks for, checked: the OCI spec, and the record.
+pub struct Made {
+    pub oci: Value,
+    pub rec: CtrRec,
+}
+
+fn resources(r: Option<&pb::LinuxContainerResources>) -> Result<(Value, Resources), Status> {
+    let Some(r) = r else { return Ok((json!({}), Resources::default())) };
+    if !r.cpuset_cpus.is_empty() || !r.cpuset_mems.is_empty() {
+        return Err(invalid("cpuset_cpus and cpuset_mems are not supported by Kiri"));
+    }
+    if r.hugepage_limits.iter().any(|h| h.limit > 0) {
+        return Err(invalid("hugepage limits are not supported by Kiri"));
+    }
+    let mut out = json!({});
+    if r.memory_limit_in_bytes > 0 {
+        out["memory"] = json!({"limit": r.memory_limit_in_bytes});
+    }
+    let mut cpu = serde_json::Map::new();
+    if r.cpu_shares > 0 {
+        cpu.insert("shares".into(), json!(r.cpu_shares));
+    }
+    if r.cpu_quota > 0 {
+        cpu.insert("quota".into(), json!(r.cpu_quota));
+    }
+    if r.cpu_period > 0 {
+        cpu.insert("period".into(), json!(r.cpu_period));
+    }
+    if !cpu.is_empty() {
+        out["cpu"] = Value::Object(cpu);
+    }
+    if !r.unified.is_empty() {
+        out["unified"] = json!(r.unified);
+    }
+    let rec = Resources {
+        cpu_period: r.cpu_period,
+        cpu_quota: r.cpu_quota,
+        cpu_shares: r.cpu_shares,
+        memory: r.memory_limit_in_bytes,
+        oom_score_adj: r.oom_score_adj,
+        memory_swap: r.memory_swap_limit_in_bytes,
+        unified: kv(&r.unified),
+    };
+    Ok((out, rec))
+}
+
+/// Makes a container's OCI spec from its CRI config.
+pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image::Image) -> Result<Made, Status> {
+    let md = c.metadata.as_ref().ok_or_else(|| invalid("container config must include metadata"))?;
+    if md.name.is_empty() {
+        return Err(invalid("container metadata must include a name"));
+    }
+    if c.windows.is_some() {
+        return Err(invalid("Kiri runs Linux containers: windows settings are not accepted"));
+    }
+    if !c.cdi_devices.is_empty() {
+        return Err(invalid("CDI devices are not supported by Kiri"));
+    }
+    let linux = c.linux.clone().unwrap_or_default();
+    let sc = linux.security_context.as_ref();
+    let privileged = sc.is_some_and(|s| s.privileged);
+    if let Some(s) = sc {
+        if let Some(se) = &s.selinux_options
+            && !(se.user.is_empty() && se.role.is_empty() && se.r#type.is_empty() && se.level.is_empty())
+        {
+            return Err(invalid("selinux options: Kiri's kernel has no SELinux"));
+        }
+        if let Some(n) = &s.namespace_options
+            && n.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32)
+        {
+            return Err(invalid("user namespaces are not supported by Kiri"));
+        }
+        #[allow(deprecated)]
+        apparmor(s.apparmor.as_ref(), &s.apparmor_profile)?;
+    }
+    let ns = sc.and_then(|s| s.namespace_options.clone()).unwrap_or_default();
+    if ns.pid == pb::NamespaceMode::Node as i32 || ns.ipc == pb::NamespaceMode::Node as i32 {
+        return Err(invalid("the host's PID and IPC namespaces are not supported by Kiri"));
+    }
+    let pid_ns = match pb::NamespaceMode::try_from(ns.pid) {
+        Ok(pb::NamespaceMode::Pod) => "pod".to_owned(),
+        Ok(pb::NamespaceMode::Target) => {
+            if ns.target_id.is_empty() {
+                return Err(invalid("pid namespace TARGET needs a target_id"));
+            }
+            format!("target:{}", ns.target_id)
+        }
+        _ => String::new(),
+    };
+    let args = argv(c, &image.config);
+    if args.is_empty() {
+        return Err(invalid("no command specified"));
+    }
+    let cwd = if !c.working_dir.is_empty() {
+        c.working_dir.clone()
+    } else if !image.config.working_dir.is_empty() {
+        image.config.working_dir.clone()
+    } else {
+        "/".into()
+    };
+    let (user_s, uid, gid) = user(sc, &image.config.user)?;
+    let groups: Vec<i64> = sc.map(|s| s.supplemental_groups.clone()).unwrap_or_default();
+    for g in &groups {
+        if !(0..u32::MAX as i64).contains(g) {
+            return Err(invalid(format!("supplemental group {g} is out of range")));
+        }
+    }
+    let caps = capabilities(sc.and_then(|s| s.capabilities.as_ref()), privileged)?;
+    let caps: Vec<String> = caps.iter().map(|c| format!("CAP_{c}")).collect();
+    let (res, res_rec) = resources(linux.resources.as_ref())?;
+    #[allow(deprecated)]
+    let legacy_seccomp = sc.map_or("", |s| s.seccomp_profile_path.as_str());
+    let seccomp = seccomp(sc.and_then(|s| s.seccomp.as_ref()), legacy_seccomp, privileged)?;
+    let masked: Vec<String> = match sc.map(|s| s.masked_paths.clone()) {
+        _ if privileged => Vec::new(),
+        Some(m) if !m.is_empty() => m,
+        _ => MASKED.iter().map(|s| s.to_string()).collect(),
+    };
+    let readonly: Vec<String> = match sc.map(|s| s.readonly_paths.clone()) {
+        _ if privileged => Vec::new(),
+        Some(m) if !m.is_empty() => m,
+        _ => READONLY.iter().map(|s| s.to_string()).collect(),
+    };
+    let mut mounts = Vec::new();
+    let mut mount_recs = Vec::new();
+    for m in &c.mounts {
+        if !plain_container_path(&m.container_path) {
+            return Err(invalid(format!("mount {:?}: the container path must be absolute, without tabs, newlines or NULs", m.container_path)));
+        }
+        if let Some(img) = m.image.as_ref().filter(|i| !i.image.is_empty()) {
+            // An image volume (KEP-4639): the image's files, read-only.
+            // Its layers are found in CreateContainer, mounted by the
+            // guest at start, and go with the container's mount namespace.
+            let sub = check_sub_path(&m.image_sub_path)?;
+            if !m.host_path.is_empty() {
+                return Err(invalid(format!("mount {}: an image volume takes no host path", m.container_path)));
+            }
+            mount_recs.push(MountRec { container_path: m.container_path.clone(), readonly: true, propagation: m.propagation, image: img.image.clone(), image_sub_path: sub, ..Default::default() });
+            continue;
+        }
+        if !m.image_sub_path.is_empty() {
+            return Err(invalid(format!("mount {}: image_sub_path needs an image", m.container_path)));
+        }
+        if !m.uid_mappings.is_empty() || !m.gid_mappings.is_empty() {
+            return Err(invalid("id-mapped mounts are not supported by Kiri"));
+        }
+        if m.propagation == pb::MountPropagation::PropagationBidirectional as i32 {
+            return Err(invalid(format!("mount {}: bidirectional propagation is not supported by Kiri", m.container_path)));
+        }
+        // selinux_relabel: Kiri's kernel has no SELinux, so (as containerd
+        // with SELinux off) there is nothing to relabel; it is ignored.
+        if m.host_path.is_empty() {
+            return Err(invalid(format!("mount {}: a host path is required", m.container_path)));
+        }
+        let ro = m.readonly || m.recursive_read_only;
+        mounts.push(json!({"destination": m.container_path, "type": "bind", "source": m.host_path, "options": ["rbind", if ro { "ro" } else { "rw" }]}));
+        mount_recs.push(MountRec { container_path: m.container_path.clone(), host_path: m.host_path.clone(), readonly: ro, propagation: m.propagation, ..Default::default() });
+    }
+    let mut devices = Vec::new();
+    for d in &c.devices {
+        if d.host_path != d.container_path {
+            return Err(invalid(format!("device {}: a container path other than the host path is not supported by Kiri", d.host_path)));
+        }
+        if d.host_path.is_empty() || !d.host_path.starts_with("/dev/") {
+            return Err(invalid(format!("device {:?}: must be under /dev", d.host_path)));
+        }
+        devices.push(json!({"path": d.host_path, "type": "c"}));
+    }
+    let mut process = json!({
+        "terminal": c.tty,
+        "user": {"uid": uid, "gid": gid},
+        "args": args,
+        "env": env(c, &image.config, &pod.hostname),
+        "cwd": cwd,
+        "capabilities": {"bounding": caps, "effective": caps, "permitted": caps},
+        "noNewPrivileges": sc.is_some_and(|s| s.no_new_privs),
+    });
+    if !groups.is_empty() {
+        process["user"]["additionalGids"] = json!(groups);
+    }
+    if res_rec.oom_score_adj != 0 {
+        process["oomScoreAdj"] = json!(res_rec.oom_score_adj.clamp(-999, 1000));
+    }
+    let mut linux_v = json!({
+        "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "network"}],
+        "maskedPaths": masked,
+        "readonlyPaths": readonly,
+        "resources": res,
+    });
+    if !devices.is_empty() {
+        linux_v["devices"] = json!(devices);
+    }
+    if !seccomp.is_null() {
+        linux_v["seccomp"] = seccomp;
+    }
+    // containerd's CRI annotations, which tools read from the spec.
+    let annotations = json!({
+        "io.kubernetes.cri.container-type": "container",
+        "io.kubernetes.cri.container-name": md.name,
+        "io.kubernetes.cri.sandbox-id": pod.id,
+        "io.kubernetes.cri.sandbox-name": pod.name,
+        "io.kubernetes.cri.sandbox-namespace": pod.namespace,
+        "io.kubernetes.cri.sandbox-uid": pod.uid,
+        "io.kubernetes.cri.image-name": c.image.as_ref().map(|i| i.image.clone()).unwrap_or_default(),
+    });
+    let oci = json!({
+        "ociVersion": "1.1.0",
+        "annotations": annotations,
+        "process": process,
+        "root": {"path": "rootfs", "readonly": sc.is_some_and(|s| s.readonly_rootfs)},
+        "mounts": mounts,
+        "linux": linux_v,
+    });
+    let rec = CtrRec {
+        id: id.to_owned(),
+        pod: pod.id.clone(),
+        name: md.name.clone(),
+        attempt: md.attempt,
+        labels: kv(&c.labels),
+        annotations: kv(&c.annotations),
+        image_id: image.config_digest.clone(),
+        created: store::now(),
+        state: CREATED,
+        log_path: if pod.log_dir.is_empty() || c.log_path.is_empty() { String::new() } else { format!("{}/{}", pod.log_dir.trim_end_matches('/'), c.log_path) },
+        mounts: mount_recs,
+        tty: c.tty,
+        stdin: c.stdin,
+        stdin_once: c.stdin_once,
+        user: user_s,
+        uid,
+        gid,
+        groups,
+        stop_signal: c.stop_signal,
+        resources: res_rec,
+        args: Vec::new(),
+        pid_ns,
+        ipc_pod: ns.ipc == pb::NamespaceMode::Pod as i32,
+        ..Default::default()
+    };
+    Ok(Made { oci, rec })
+}
+
+/// An image volume's sub path: relative, no `..`, and nothing the guest's
+/// mount list uses as a separator.
+#[allow(clippy::result_large_err)]
+/// A mount's destination: absolute, and nothing that re-shapes the guest's
+/// tab-separated mount lines.
+fn plain_container_path(p: &str) -> bool {
+    p.starts_with('/') && !p.contains(['\t', '\n', '\0']) && p.len() <= 4096
+}
+
+fn check_sub_path(p: &str) -> Result<String, Status> {
+    let p = p.trim_matches('/');
+    if p.split('/').any(|c| c == "..") || p.contains([',', '\t', '\n', '\0']) || p.len() > 1024 {
+        return Err(invalid(format!("image_sub_path {p:?} is not a relative path inside the image")));
+    }
+    Ok(p.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/"))
+}
+
+/// The guest's mount entries for a container's image volumes, and every
+/// layer they use. The layers are sent to the guest first.
+#[allow(clippy::result_large_err)]
+fn image_volumes(ctx: &Ctx, mounts: &[MountRec]) -> Result<(Vec<String>, Vec<String>), Status> {
+    let (mut entries, mut all) = (Vec::new(), Vec::new());
+    for m in mounts.iter().filter(|m| !m.image.is_empty()) {
+        ctx.engine.ensure_layers_of(&m.image_layers).map_err(tasks::engine_status)?;
+        let mut flags = "image,ro".to_owned();
+        if !m.image_sub_path.is_empty() {
+            flags.push_str(&format!(",sub={}", m.image_sub_path));
+        }
+        entries.push(format!("{}\t{}\t{flags}", m.image_layers.join(","), m.container_path));
+        all.extend(m.image_layers.iter().cloned());
+    }
+    Ok((entries, all))
+}
+
+/// The image config's VOLUME paths that no CRI mount covers.
+fn config_volumes(ctx: &Ctx, c: &CtrRec) -> serde_json::Map<String, Value> {
+    let Ok(bytes) = ctx.engine.store.read_config(&c.image_id) else { return Default::default() };
+    let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) else { return Default::default() };
+    let trim = |p: &str| p.trim_end_matches('/').to_owned();
+    let mut out = serde_json::Map::new();
+    for p in cfg["config"]["Volumes"].as_object().into_iter().flat_map(|m| m.keys()) {
+        if plain_container_path(p) && !c.mounts.iter().any(|m| trim(&m.container_path) == trim(p)) && out.len() < 64 {
+            out.insert(p.clone(), json!({}));
+        }
+    }
+    out
+}
+
+fn engine_key(id: &str) -> String {
+    format!("{}{id}", engine::OWNED_KEY)
+}
+
+/// CreateContainer.
+#[allow(clippy::result_large_err)]
+pub fn create(ctx: &Ctx, r: pb::CreateContainerRequest, peer: Option<Peer>) -> Result<String, Status> {
+    // Host paths go to the guest as given, the way a Docker bind source
+    // does: a symbolic link is followed in the guest (under the Mac share),
+    // never on the host, so CRI binds what Docker would and refuses what
+    // Docker refuses.
+    let config = r.config.ok_or_else(|| invalid("container config is required"))?;
+    let spec = config.image.as_ref().map(|i| i.image.clone()).filter(|i| !i.is_empty()).ok_or_else(|| invalid("image is required"))?;
+    let pod = {
+        let recs = ctx.cri.store.lock();
+        let pid = store::resolve(&recs.pods, &r.pod_sandbox_id).ok_or_else(|| Status::not_found(format!("sandbox {:?} not found", r.pod_sandbox_id)))?;
+        let pod = recs.pods[pid].clone();
+        if !pod.ready {
+            return Err(Status::failed_precondition(format!("sandbox {} is not ready", pod.id)));
+        }
+        if recs.containers.len() >= store::MAX_CONTAINERS || recs.containers.values().filter(|c| c.pod == pod.id).count() >= store::MAX_PER_POD {
+            return Err(Status::resource_exhausted("too many containers"));
+        }
+        let md = config.metadata.clone().unwrap_or_default();
+        if recs.containers.values().any(|c| c.pod == pod.id && c.name == md.name && c.attempt == md.attempt) {
+            return Err(Status::already_exists(format!("container name {:?} attempt {} is reserved in sandbox {}", md.name, md.attempt, pod.id)));
+        }
+        pod
+    };
+    let found = super::image::find(ctx, &spec).ok_or_else(|| Status::not_found(format!("image {spec:?} not found")))?;
+    let id = engine::random_hex(32);
+    let mut made = make(&id, &pod, &config, &found.image)?;
+    for m in made.rec.mounts.iter_mut().filter(|m| !m.image.is_empty()) {
+        let f = super::image::find(ctx, &m.image).ok_or_else(|| Status::not_found(format!("image volume {}: image {:?} not found", m.container_path, m.image)))?;
+        let layers = crate::daemon::containerd::snapshots::image_layers(ctx, &f.image).map_err(status)?;
+        if layers.is_empty() {
+            return Err(invalid(format!("image volume {}: image {:?} has no layers", m.container_path, m.image)));
+        }
+        m.image_layers = layers.into_iter().rev().map(|(blob, _)| blob).collect();
+    }
+    made.rec.image = spec.clone();
+    made.rec.user_image = config.image.as_ref().map(|i| i.user_specified_image.clone()).unwrap_or_default();
+    made.rec.image_ref = found.names.iter().find(|n| n.contains('@')).cloned().unwrap_or_else(|| found.id.clone());
+    made.rec.args = made.oci["process"]["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    // Lowered now, so a refused config fails here and not at start.
+    crate::daemon::spec::lower(&made.oci, engine::Owner { namespace: NS.into(), id: id.clone() }, &found.image.name).map_err(|e| invalid(format!("container config refused: {e}")))?;
+    host_dirs(&made.rec.mounts, peer.as_ref());
+
+    // The snapshot: the image's chain, and a writable one on it. Under a
+    // lease until the container record holds it, as containerd's CRI
+    // does: a collection in between (any namespace's client can start
+    // one) would take a snapshot nothing else refers to yet.
+    let lease = TempLease::new(ctx, format!("cri-create-{id}"))?;
+    let layers = crate::daemon::containerd::snapshots::image_layers(ctx, &found.image).map_err(status)?;
+    let blobs: Vec<String> = layers.iter().map(|(blob, _)| blob.clone()).collect();
+    crate::daemon::containerd::snapshots::check_user_db(ctx, &blobs).map_err(status)?;
+    let chain = crate::daemon::containerd::snapshots::unpack_chain(ctx, NS, &layers, Some(&lease.0)).map_err(status)?;
+    crate::daemon::containerd::snapshots::prepare(ctx, NS, id.clone(), chain, Default::default(), false, Some(&lease.0), peer.as_ref()).map_err(status)?;
+    let now = meta::now();
+    // The image's labels, then the CRI's own (containerd's order); none
+    // in containerd's reserved prefixes.
+    let mut labels: meta::Labels = Default::default();
+    let cfg = ctx.engine.store.read_config(&found.image.config_digest).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    for (k, v) in cfg.as_ref().and_then(|c| c["config"]["Labels"].as_object()).into_iter().flatten() {
+        if let Some(v) = v.as_str()
+            && !k.starts_with("containerd.io/")
+            && !k.starts_with("io.cri-containerd.")
+            && labels.len() < 128
+            && k.len() + v.len() <= 4096
+        {
+            labels.insert(k.clone(), v.to_owned());
+        }
+    }
+    labels.insert("io.cri-containerd.kind".into(), "container".into());
+    labels.insert("io.kubernetes.pod.uid".into(), pod.uid.clone());
+    labels.insert("io.kubernetes.container.name".into(), made.rec.name.clone());
+    // Image volumes' layers stay stored while the container exists, as
+    // containerd's gc references keep what a container names.
+    for (i, m) in made.rec.mounts.iter().filter(|m| !m.image.is_empty()).enumerate() {
+        for (j, d) in m.image_layers.iter().enumerate() {
+            labels.insert(format!("containerd.io/gc.ref.content.iv.{i}.{j}"), d.clone());
+        }
+    }
+    let crec = ContainerRec {
+        labels,
+        image: found.image.name.clone(),
+        runtime: "io.containerd.runc.v2".into(),
+        spec: Some(AnyRec { type_url: crate::daemon::containerd::containers::SPEC_TYPE.into(), value: serde_json::to_vec(&made.oci).unwrap_or_default() }),
+        snapshotter: "overlayfs".into(),
+        snapshot_key: id.clone(),
+        created: now,
+        updated: now,
+        sandbox: pod.id.clone(),
+        ..Default::default()
+    };
+    let put = ctx.meta.mutate(NS, |s| {
+        if s.containers.contains_key(&id) {
+            return Err(meta::Error::Exists(format!("container {id}: already exists")));
+        }
+        s.containers.insert(id.clone(), crec);
+        Ok(())
+    });
+    if let Err(e) = put {
+        let _ = crate::daemon::containerd::snapshots::remove(ctx, NS, &id);
+        return Err(status(e));
+    }
+    let rec = made.rec;
+    let stored = ctx.cri.store.mutate(|recs| {
+        if !recs.pods.get(&pod.id).is_some_and(|p| p.ready) {
+            return Err(Status::failed_precondition(format!("sandbox {} is not ready", pod.id)));
+        }
+        if recs.containers.values().any(|c| c.pod == rec.pod && c.name == rec.name && c.attempt == rec.attempt) {
+            return Err(Status::already_exists(format!("container name {:?} is reserved", rec.name)));
+        }
+        recs.containers.insert(id.clone(), rec.clone());
+        Ok(())
+    });
+    if let Err(e) = stored {
+        drop_meta(ctx, &id);
+        return Err(e);
+    }
+    super::event(ctx, &id, pb::ContainerEventType::ContainerCreatedEvent);
+    Ok(id)
+}
+
+/// A lease in k8s.io for one CreateContainer or PullImage, removed when
+/// it ends: what the call makes is not collected before a record holds it.
+pub(super) struct TempLease<'a>(pub(super) String, &'a Ctx);
+
+impl<'a> TempLease<'a> {
+    #[allow(clippy::result_large_err)]
+    pub(super) fn new(ctx: &'a Ctx, name: String) -> Result<Self, Status> {
+        let lease = meta::Lease { created: meta::now(), labels: Default::default(), resources: Default::default() };
+        ctx.meta
+            .mutate(NS, |s| {
+                s.leases.insert(name.clone(), lease);
+                Ok(())
+            })
+            .map_err(status)?;
+        Ok(TempLease(name, ctx))
+    }
+}
+
+impl Drop for TempLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.1.meta.mutate(NS, |s| {
+            s.leases.remove(&self.0);
+            Ok(())
+        });
+    }
+}
+
+/// Host paths of binds that do not exist are made, as directories, as
+/// the client (containerd does the same).
+fn host_dirs(mounts: &[MountRec], peer: Option<&Peer>) {
+    let Some(peer) = peer else { return };
+    if !matches!(peer.kind, crate::daemon::peer::Kind::HostOtherKernel | crate::daemon::peer::Kind::HostSameKernel) {
+        return;
+    }
+    for m in mounts {
+        let p = std::path::Path::new(&m.host_path);
+        if p.is_absolute() && std::fs::symlink_metadata(p).is_err() {
+            let _ = crate::daemon::containerd::taskio::as_peer(peer, || std::fs::create_dir_all(p));
+        }
+    }
+}
+
+fn drop_meta(ctx: &Ctx, id: &str) {
+    let _ = ctx.meta.mutate(NS, |s| {
+        s.containers.remove(id);
+        Ok(())
+    });
+    let _ = crate::daemon::containerd::snapshots::remove(ctx, NS, id);
+}
+
+#[allow(clippy::result_large_err)]
+fn get(ctx: &Ctx, id: &str) -> Result<CtrRec, Status> {
+    let recs = ctx.cri.store.lock();
+    let k = store::resolve(&recs.containers, id).ok_or_else(|| Status::not_found(format!("container {id:?} not found")))?;
+    Ok(recs.containers[k].clone())
+}
+
+/// StartContainer.
+#[allow(clippy::result_large_err)]
+pub fn start(ctx: &Ctx, id: &str, peer: Option<Peer>) -> Result<(), Status> {
+    let c = get(ctx, id)?;
+    if c.state != CREATED {
+        return Err(Status::failed_precondition(format!("container {} is not in created state", c.id)));
+    }
+    let pod = ctx.cri.store.lock().pods.get(&c.pod).cloned().ok_or_else(|| Status::not_found("sandbox not found"))?;
+    if !pod.ready || !super::pods::holder_running(ctx, &pod.id) {
+        return Err(Status::failed_precondition(format!("sandbox {} is not ready", pod.id)));
+    }
+    let r = start_inner(ctx, &c, &pod, peer);
+    let now = store::now();
+    let _ = ctx.cri.store.mutate(|recs| {
+        if let Some(rec) = recs.containers.get_mut(&c.id) {
+            match &r {
+                Ok(()) => {
+                    if rec.state == CREATED {
+                        rec.state = RUNNING;
+                    }
+                    rec.started = now;
+                }
+                Err(e) => {
+                    rec.state = EXITED;
+                    rec.started = now;
+                    rec.finished = now;
+                    rec.exit_code = 128;
+                    rec.reason = "StartError".into();
+                    rec.message = e.message().to_owned();
+                }
+            }
+        }
+        Ok(())
+    });
+    if r.is_ok() {
+        super::event(ctx, &c.id, pb::ContainerEventType::ContainerStartedEvent);
+    }
+    r
+}
+
+#[allow(clippy::result_large_err)]
+fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Result<(), Status> {
+    let opener = peer.clone().map(|peer| Opener { peer, engine: ctx.engine.clone() });
+    if !c.log_path.is_empty() && opener.is_none() {
+        return Err(Status::permission_denied("a log path from an unknown client"));
+    }
+    let log = CriLog::open(&c.log_path, opener.clone(), c.tty)?;
+    ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).insert(c.id.clone(), log.clone());
+    let pid_join = pid_target(ctx, c)?;
+    let (image_mounts, volume_layers) = image_volumes(ctx, &c.mounts)?;
+    let config_volumes = config_volumes(ctx, c);
+    let engine = ctx.engine.clone();
+    let ipc_join = c.ipc_pod;
+    let pod_id = pod.id.clone();
+    let user = c.user.clone();
+    let stop_signal = signal_number(c.stop_signal).filter(|s| *s != 0);
+    let tty = c.tty;
+    let id = c.id.clone();
+    let own = tasks::Own {
+        io: Box::new(move |eid: &str| {
+            let Some(op) = opener else { return Ok(None) };
+            let s: Arc<dyn crate::daemon::containerd::taskio::Sink> = log.clone();
+            let targets = [None, Some(Target::Sink(SinkRef(s.clone(), kiri_proto::Stream::Stdout))), Some(Target::Sink(SinkRef(s, kiri_proto::Stream::Stderr)))];
+            ProcIo::new(eid, targets, tty, op).map(Some)
+        }),
+        stdin: c.stdin,
+        adjust: Box::new(move |spec: &mut engine::Spec| {
+            if !user.is_empty() {
+                spec.user = user;
+            }
+            spec.network_mode = format!("container:{}", engine_key(&pod_id));
+            spec.hostname = String::new();
+            spec.pod = Some(PodJoin { ipc: ipc_join.then(|| pod_id.clone()), uts: Some(pod_id.clone()), pid: pid_join });
+            if stop_signal.is_some() {
+                spec.stop_signal = stop_signal;
+            }
+            spec.mounts.extend(image_mounts);
+            spec.volume_layers = volume_layers;
+            // The image's VOLUMEs: anonymous volumes filled from the
+            // image, as containerd's CRI makes them; they go with the task.
+            if !config_volumes.is_empty() {
+                match crate::daemon::api::spec_mounts(&json!({"HostConfig": {}, "Volumes": config_volumes}), &engine) {
+                    Ok(m) => {
+                        spec.mounts.extend(m.guest);
+                        spec.mount_info.extend(m.info);
+                        spec.anon_volumes.extend(m.anon);
+                    }
+                    Err(e) => crate::diag::warn!("CRI container: image volumes not mounted", error = format!("{e:?}")),
+                }
+            }
+        }),
+        user: None,
+    };
+    if tasks::info(NS, &id, "").is_some() {
+        // A task left from a failed start.
+        let _ = tasks::remove(ctx, NS, &id);
+    }
+    tasks::create_own(ctx, NS, &id, c.tty, own, peer)?;
+    if let Err(e) = tasks::start_task(ctx, NS, &id) {
+        let _ = tasks::signal(ctx, NS, &id, "", 9);
+        let _ = tasks::remove(ctx, NS, &id);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The PID namespace a container joins: the pod's holder, a target
+/// container's, or its own (None).
+#[allow(clippy::result_large_err)]
+fn pid_target(ctx: &Ctx, c: &CtrRec) -> Result<Option<String>, Status> {
+    match Some(c.pid_ns.as_str()) {
+        Some("pod") => Ok(Some(c.pod.clone())),
+        Some(t) if t.starts_with("target:") => {
+            let target = get(ctx, &t["target:".len()..])?;
+            let eid = tasks::engine_id(NS, &target.id, "").filter(|_| tasks::info(NS, &target.id, "").is_some_and(|i| i.running));
+            eid.map(Some).ok_or_else(|| Status::failed_precondition(format!("target container {} is not running", target.id)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The exit of a container's task (the exit listener).
+pub fn exited(ctx: &Arc<Ctx>, id: &str, code: u32, oom: bool) {
+    let now = store::now();
+    let known = ctx
+        .cri
+        .store
+        .mutate(|recs| {
+            let Some(rec) = recs.containers.get_mut(id) else { return Ok(false) };
+            if rec.state == EXITED {
+                return Ok(false);
+            }
+            rec.state = EXITED;
+            rec.finished = now;
+            rec.exit_code = code as i32;
+            rec.reason = if oom { "OOMKilled" } else if code == 0 { "Completed" } else { "Error" }.into();
+            Ok(true)
+        })
+        .unwrap_or(false);
+    if !known {
+        return;
+    }
+    super::event(ctx, id, pb::ContainerEventType::ContainerStoppedEvent);
+    // The task goes now, as containerd's CRI deletes it on exit; the
+    // container (its record, snapshot and log) stays until RemoveContainer.
+    let (ctx, id) = (ctx.clone(), id.to_owned());
+    let _ = std::thread::Builder::new().name("kiri-cri-exit".into()).spawn(move || {
+        // The output a moment to drain; a child holding it open is cut off.
+        if matches!(tasks::wait_until(NS, &id, "", Instant::now() + Duration::from_secs(2)), Ok(None)) {
+            tasks::cut_io(NS, &id);
+            let _ = tasks::wait_until(NS, &id, "", Instant::now() + Duration::from_secs(10));
+        }
+        let _ = tasks::remove(&ctx, NS, &id);
+        ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    });
+}
+
+/// StopContainer: the stop signal, then SIGKILL after `timeout` seconds.
+#[allow(clippy::result_large_err)]
+pub fn stop(ctx: &Ctx, id: &str, timeout: i64) -> Result<(), Status> {
+    let c = match get(ctx, id) {
+        Ok(c) => c,
+        // The CRI: a container that is not there is stopped already.
+        Err(e) if e.code() == tonic::Code::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(info) = tasks::info(NS, &c.id, "") else { return Ok(()) };
+    if !info.running && !info.created {
+        return Ok(());
+    }
+    let sig = signal_number(c.stop_signal).filter(|s| *s != 0).unwrap_or(15);
+    if timeout > 0 && info.running {
+        let _ = tasks::signal(ctx, NS, &c.id, "", sig);
+        let deadline = Instant::now() + Duration::from_secs(timeout.min(3600) as u64);
+        if matches!(tasks::wait_until(NS, &c.id, "", deadline), Ok(Some(_)) | Err(_)) {
+            settle(ctx, &c.id);
+            return Ok(());
+        }
+    }
+    let _ = tasks::signal(ctx, NS, &c.id, "", 9);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    match tasks::wait_until(NS, &c.id, "", deadline) {
+        Ok(None) => Err(Status::deadline_exceeded(format!("container {} did not stop", c.id))),
+        _ => {
+            settle(ctx, &c.id);
+            Ok(())
+        }
+    }
+}
+
+/// Waits a little for the exit listener's record of an exit seen.
+fn settle(ctx: &Ctx, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if ctx.cri.store.lock().containers.get(id).is_none_or(|c| c.state != RUNNING) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// RemoveContainer: stops it if it runs; NotFound is success.
+#[allow(clippy::result_large_err)]
+pub fn remove(ctx: &Ctx, id: &str) -> Result<(), Status> {
+    let c = match get(ctx, id) {
+        Ok(c) => c,
+        Err(e) if e.code() == tonic::Code::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if tasks::info(NS, &c.id, "").is_some() {
+        stop(ctx, &c.id, 0)?;
+        // The exit listener deletes the task; a never started one is ours.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tasks::info(NS, &c.id, "").is_some() && Instant::now() < deadline {
+            if tasks::info(NS, &c.id, "").is_some_and(|i| !i.running) {
+                let _ = tasks::remove(ctx, NS, &c.id);
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if tasks::info(NS, &c.id, "").is_some() {
+            return Err(Status::deadline_exceeded(format!("container {}: its task did not go", c.id)));
+        }
+    }
+    ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&c.id);
+    drop_meta(ctx, &c.id);
+    ctx.cri.store.mutate(|recs| {
+        recs.containers.remove(&c.id);
+        Ok(())
+    })?;
+    super::event(ctx, &c.id, pb::ContainerEventType::ContainerDeletedEvent);
+    Ok(())
+}
+
+pub fn to_pb(c: &CtrRec) -> pb::Container {
+    pb::Container {
+        id: c.id.clone(),
+        pod_sandbox_id: c.pod.clone(),
+        metadata: Some(pb::ContainerMetadata { name: c.name.clone(), attempt: c.attempt }),
+        image: Some(pb::ImageSpec { image: c.image.clone(), user_specified_image: c.user_image.clone(), ..Default::default() }),
+        image_ref: c.image_ref.clone(),
+        image_id: c.image_id.clone(),
+        state: c.state,
+        created_at: c.created,
+        labels: c.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        annotations: c.annotations.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    }
+}
+
+fn linux_resources(r: &Resources) -> pb::LinuxContainerResources {
+    pb::LinuxContainerResources {
+        cpu_period: r.cpu_period,
+        cpu_quota: r.cpu_quota,
+        cpu_shares: r.cpu_shares,
+        memory_limit_in_bytes: r.memory,
+        oom_score_adj: r.oom_score_adj,
+        memory_swap_limit_in_bytes: r.memory_swap,
+        unified: r.unified.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ..Default::default()
+    }
+}
+
+pub fn status_pb(c: &CtrRec) -> pb::ContainerStatus {
+    pb::ContainerStatus {
+        id: c.id.clone(),
+        metadata: Some(pb::ContainerMetadata { name: c.name.clone(), attempt: c.attempt }),
+        state: c.state,
+        created_at: c.created,
+        started_at: c.started,
+        finished_at: c.finished,
+        exit_code: c.exit_code,
+        image: Some(pb::ImageSpec { image: c.image.clone(), user_specified_image: c.user_image.clone(), ..Default::default() }),
+        image_ref: c.image_ref.clone(),
+        image_id: c.image_id.clone(),
+        reason: c.reason.clone(),
+        message: c.message.clone(),
+        labels: c.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        annotations: c.annotations.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        mounts: c
+            .mounts
+            .iter()
+            .map(|m| pb::Mount {
+                container_path: m.container_path.clone(),
+                host_path: m.host_path.clone(),
+                readonly: m.readonly,
+                propagation: m.propagation,
+                image: (!m.image.is_empty()).then(|| pb::ImageSpec { image: m.image.clone(), ..Default::default() }),
+                image_sub_path: m.image_sub_path.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        log_path: c.log_path.clone(),
+        resources: Some(pb::ContainerResources { linux: Some(linux_resources(&c.resources)), windows: None }),
+        user: Some(pb::ContainerUser { linux: Some(pb::LinuxContainerUser { uid: c.uid, gid: c.gid, supplemental_groups: c.groups.clone() }) }),
+        stop_signal: c.stop_signal,
+    }
+}
+
+/// ContainerStatus.
+#[allow(clippy::result_large_err)]
+pub fn status_of(ctx: &Ctx, id: &str, verbose: bool) -> Result<pb::ContainerStatusResponse, Status> {
+    let c = get(ctx, id)?;
+    let mut info = std::collections::HashMap::new();
+    if verbose {
+        let t = tasks::info(NS, &c.id, "");
+        let oci = ctx.meta.read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()));
+        let v = json!({
+            "sandboxID": c.pod,
+            "pid": t.map_or(0, |t| t.pid),
+            "removing": false,
+            "snapshotKey": c.id,
+            "snapshotter": "overlayfs",
+            "runtimeType": "io.containerd.runc.v2",
+            "config": {"metadata": {"name": c.name, "attempt": c.attempt}, "args": c.args, "tty": c.tty, "stdin": c.stdin, "log_path": c.log_path},
+            "runtimeSpec": oci,
+        });
+        info.insert("info".to_owned(), v.to_string());
+    }
+    Ok(pb::ContainerStatusResponse { status: Some(status_pb(&c)), info })
+}
+
+/// ListContainers.
+pub fn list(ctx: &Ctx, f: Option<pb::ContainerFilter>) -> Vec<pb::Container> {
+    let recs = ctx.cri.store.lock();
+    recs.containers
+        .values()
+        .filter(|c| {
+            let Some(f) = &f else { return true };
+            (f.id.is_empty() || c.id.starts_with(&f.id))
+                && (f.pod_sandbox_id.is_empty() || c.pod.starts_with(&f.pod_sandbox_id))
+                && f.state.as_ref().is_none_or(|s| s.state == c.state)
+                && store::selects(&c.labels, &f.label_selector)
+        })
+        .map(to_pb)
+        .collect()
+}
+
+/// The running task's engine key.
+#[allow(clippy::result_large_err)]
+fn running(ctx: &Ctx, id: &str) -> Result<(CtrRec, String), Status> {
+    let c = get(ctx, id)?;
+    let eid = tasks::engine_id(NS, &c.id, "").filter(|_| tasks::info(NS, &c.id, "").is_some_and(|i| i.running));
+    let eid = eid.ok_or_else(|| Status::failed_precondition(format!("container {} is not running", c.id)))?;
+    let _ = ctx;
+    Ok((c, eid))
+}
+
+fn u64v(v: u64) -> Option<pb::UInt64Value> {
+    Some(pb::UInt64Value { value: v })
+}
+
+/// One stats sample of a container; a stopped one has its attributes only.
+pub fn stats_of(ctx: &Ctx, c: &CtrRec) -> pb::ContainerStats {
+    let ts = store::now();
+    let attributes = Some(pb::ContainerAttributes {
+        id: c.id.clone(),
+        metadata: Some(pb::ContainerMetadata { name: c.name.clone(), attempt: c.attempt }),
+        labels: c.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        annotations: c.annotations.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    });
+    let writable = Some(pb::FilesystemUsage {
+        timestamp: ts,
+        fs_id: Some(pb::FilesystemIdentifier { mountpoint: "/var/lib/kiri".into() }),
+        used_bytes: u64v(0),
+        inodes_used: u64v(0),
+    });
+    let eid = tasks::engine_id(NS, &c.id, "").filter(|_| tasks::info(NS, &c.id, "").is_some_and(|i| i.running));
+    let Some(s) = eid.and_then(|e| ctx.engine.stats(&engine_key(&e)).ok()).map(|x| x.2) else {
+        return pb::ContainerStats { attributes, writable_layer: writable, ..Default::default() };
+    };
+    let working = s.mem_current.saturating_sub(s.mem_inactive_file);
+    let usage = s.cpu_usage_usec * 1000;
+    // Cores in use: the change since this container's last sample.
+    let nano_cores = {
+        let mut cpu = ctx.cri.cpu.lock().unwrap_or_else(|e| e.into_inner());
+        cpu.retain(|k, (t, _)| k == &c.id || ts - *t < 600_000_000_000);
+        let prev = cpu.insert(c.id.clone(), (ts, usage));
+        prev.filter(|(t, u)| ts > *t && usage >= *u).map(|(t, u)| ((usage - u) as u128 * 1_000_000_000 / (ts - t) as u128) as u64)
+    };
+    pb::ContainerStats {
+        attributes,
+        cpu: Some(pb::CpuUsage { timestamp: ts, usage_core_nano_seconds: u64v(usage), usage_nano_cores: nano_cores.map(|v| pb::UInt64Value { value: v }), psi: None }),
+        memory: Some(pb::MemoryUsage {
+            timestamp: ts,
+            working_set_bytes: u64v(working),
+            available_bytes: (s.mem_max > 0 && s.mem_max != u64::MAX).then(|| pb::UInt64Value { value: s.mem_max.saturating_sub(working) }),
+            usage_bytes: u64v(s.mem_current),
+            rss_bytes: u64v(working),
+            page_faults: u64v(0),
+            major_page_faults: u64v(0),
+            psi: None,
+        }),
+        writable_layer: writable,
+        swap: None,
+        io: None,
+    }
+}
+
+/// ContainerStats.
+#[allow(clippy::result_large_err)]
+pub fn stats(ctx: &Ctx, id: &str) -> Result<pb::ContainerStats, Status> {
+    let c = get(ctx, id)?;
+    Ok(stats_of(ctx, &c))
+}
+
+/// ListContainerStats.
+pub fn list_stats(ctx: &Ctx, f: Option<pb::ContainerStatsFilter>) -> Vec<pb::ContainerStats> {
+    let cs: Vec<CtrRec> = {
+        let recs = ctx.cri.store.lock();
+        recs.containers
+            .values()
+            .filter(|c| {
+                c.state == RUNNING
+                    && f.as_ref().is_none_or(|f| (f.id.is_empty() || c.id.starts_with(&f.id)) && (f.pod_sandbox_id.is_empty() || c.pod.starts_with(&f.pod_sandbox_id)) && store::selects(&c.labels, &f.label_selector))
+            })
+            .cloned()
+            .collect()
+    };
+    cs.iter().map(|c| stats_of(ctx, c)).collect()
+}
+
+/// UpdateContainerResources.
+#[allow(clippy::result_large_err)]
+pub fn update(ctx: &Ctx, r: pb::UpdateContainerResourcesRequest) -> Result<(), Status> {
+    if r.windows.is_some() {
+        return Err(invalid("Kiri runs Linux containers: windows resources are not accepted"));
+    }
+    let c = get(ctx, &r.container_id)?;
+    let Some(lr) = r.linux else { return Ok(()) };
+    let (json, rec) = resources(Some(&lr))?;
+    if let Some(eid) = tasks::engine_id(NS, &c.id, "") {
+        let key = engine_key(&eid);
+        let base = ctx.engine.with(&key, |c| c.spec.limits).map_err(|e| Status::internal(format!("{e:?}")))?;
+        let limits = crate::daemon::spec::update_limits(&json, base).map_err(|e| invalid(format!("resources refused: {e}")))?;
+        ctx.engine.update(&key, limits, None).map_err(|e| Status::failed_precondition(format!("{e:?}")))?;
+    }
+    ctx.cri.store.mutate(|recs| {
+        if let Some(x) = recs.containers.get_mut(&c.id) {
+            x.resources = rec;
+        }
+        Ok(())
+    })
+}
+
+/// ReopenContainerLog.
+#[allow(clippy::result_large_err)]
+pub fn reopen_log(ctx: &Ctx, id: &str) -> Result<(), Status> {
+    let (c, _) = running(ctx, id)?;
+    let log = ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).get(&c.id).cloned();
+    log.ok_or_else(|| Status::failed_precondition("container is not running"))?.reopen()
+}
+
+/// The container's attach output.
+#[allow(clippy::result_large_err)]
+pub fn attach(ctx: &Ctx, id: &str) -> Result<(CtrRec, String, Arc<CriLog>), Status> {
+    let (c, eid) = running(ctx, id)?;
+    let log = ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).get(&c.id).cloned();
+    let log = log.ok_or_else(|| Status::failed_precondition("container is not running"))?;
+    Ok((c, eid, log))
+}
+
+/// An exec's output sinks.
+pub struct ExecIo {
+    pub out: Option<Arc<dyn crate::daemon::containerd::taskio::Sink>>,
+    pub err: Option<Arc<dyn crate::daemon::containerd::taskio::Sink>>,
+    pub stdin: bool,
+    pub tty: bool,
+}
+
+/// Starts a process in a running container: (exec id, engine exec id).
+#[allow(clippy::result_large_err)]
+pub fn exec(ctx: &Ctx, id: &str, cmd: Vec<String>, io: ExecIo) -> Result<(String, String, String), Status> {
+    if cmd.is_empty() {
+        return Err(invalid("cmd must not be empty"));
+    }
+    let (c, _) = running(ctx, id)?;
+    let oci = ctx.meta.read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()));
+    let mut process = oci.map(|o| o["process"].clone()).unwrap_or_else(|| json!({}));
+    process["args"] = json!(cmd);
+    process["terminal"] = json!(io.tty);
+    let xid = format!("cri-{}", engine::random_hex(8));
+    let peer = Peer { uid: 0, gid: 0, pid: None, kind: crate::daemon::peer::Kind::HostSameKernel };
+    let opener = Opener { peer, engine: ctx.engine.clone() };
+    let tty = io.tty;
+    let (out, err) = (io.out, io.err);
+    let own = tasks::Own {
+        io: Box::new(move |eid: &str| {
+            if out.is_none() && err.is_none() {
+                return Ok(None);
+            }
+            let t = |s: Option<Arc<dyn crate::daemon::containerd::taskio::Sink>>, st| s.map(|s| Target::Sink(SinkRef(s, st)));
+            ProcIo::new(eid, [None, t(out, kiri_proto::Stream::Stdout), t(err, kiri_proto::Stream::Stderr)], tty, opener).map(Some)
+        }),
+        stdin: io.stdin,
+        adjust: Box::new(|_| {}),
+        user: (!c.user.is_empty()).then(|| c.user.clone()),
+    };
+    tasks::exec_own(ctx, NS, &c.id, &xid, &process, io.tty, own)?;
+    if let Err(e) = tasks::start_process(ctx, NS, &c.id, &xid) {
+        let _ = tasks::remove_process(ctx, NS, &c.id, &xid);
+        return Err(e);
+    }
+    let eid = tasks::engine_id(NS, &c.id, &xid).unwrap_or_default();
+    Ok((c.id, xid, eid))
+}
+
+/// ExecSync: output capped at 16 MiB a stream, the timeout honoured; a
+/// non-zero exit is the response's code, never an error.
+#[allow(clippy::result_large_err)]
+pub fn exec_sync(ctx: &Ctx, r: pb::ExecSyncRequest) -> Result<pb::ExecSyncResponse, Status> {
+    let cap = Arc::new(Capture::default());
+    let io = ExecIo { out: Some(cap.clone()), err: Some(cap.clone()), stdin: false, tty: false };
+    let (cid, xid, _) = exec(ctx, &r.container_id, r.cmd, io)?;
+    let deadline = Instant::now() + if r.timeout > 0 { Duration::from_secs(r.timeout.min(86_400) as u64) } else { Duration::from_secs(86_400 * 365) };
+    let res = tasks::wait_until(NS, &cid, &xid, deadline);
+    let out = match res {
+        Ok(Some((code, _))) => {
+            let o = std::mem::take(&mut *cap.out.lock().unwrap_or_else(|e| e.into_inner()));
+            Ok(pb::ExecSyncResponse { stdout: o.0, stderr: o.1, exit_code: code as i32 })
+        }
+        Ok(None) => {
+            let _ = tasks::signal(ctx, NS, &cid, &xid, 9);
+            Err(Status::deadline_exceeded(format!("command {:?} timed out after {}s", cid, r.timeout)))
+        }
+        Err(e) => Err(e),
+    };
+    tasks::drop_process(ctx, NS, &cid, &xid);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_paths_cannot_reshape_the_guest_lines() {
+        assert!(plain_container_path("/data"));
+        assert!(!plain_container_path("/data\tx\trw"), "a tab in a CRI container path was taken");
+        assert!(!plain_container_path("/a\nb"));
+        assert!(!plain_container_path("/a\0"));
+        assert!(!plain_container_path("rel"));
+    }
+
+    #[test]
+    fn signals_are_linux_numbers() {
+        assert_eq!(signal_number(pb::Signal::Sigterm as i32), Some(15));
+        assert_eq!(signal_number(pb::Signal::Sigkill as i32), Some(9));
+        assert_eq!(signal_number(pb::Signal::Sigusr1 as i32), Some(10));
+        assert_eq!(signal_number(pb::Signal::Sigwinch as i32), Some(28));
+        assert_eq!(signal_number(pb::Signal::Sigrtmin as i32), Some(34));
+        assert_eq!(signal_number(pb::Signal::Sigrtmax as i32), Some(64));
+        assert_eq!(signal_number(pb::Signal::RuntimeDefault as i32), Some(0));
+        assert_eq!(signal_number(99), None);
+    }
+
+    #[test]
+    fn caps_default_drop_add() {
+        let c = capabilities(None, false).unwrap();
+        assert_eq!(c.len(), 14);
+        let c = capabilities(Some(&pb::Capability { add_capabilities: vec!["NET_ADMIN".into()], drop_capabilities: vec!["ALL".into()], ..Default::default() }), false).unwrap();
+        assert_eq!(c, ["NET_ADMIN"]);
+        assert!(capabilities(Some(&pb::Capability { add_capabilities: vec!["BOGUS".into()], ..Default::default() }), false).is_err());
+        assert_eq!(capabilities(None, true).unwrap().len(), crate::daemon::api::CAPS.len());
+    }
+
+    #[test]
+    fn image_volume_sub_paths() {
+        assert_eq!(check_sub_path("").unwrap(), "");
+        assert_eq!(check_sub_path("/etc/").unwrap(), "etc");
+        assert_eq!(check_sub_path("./usr//share").unwrap(), "usr/share");
+        assert!(check_sub_path("../etc").is_err());
+        assert!(check_sub_path("a/../../b").is_err());
+        assert!(check_sub_path("a,b").is_err());
+        assert!(check_sub_path("a\tb").is_err());
+    }
+
+    #[test]
+    fn users() {
+        assert_eq!(user(None, "").unwrap(), (String::new(), 0, 0));
+        assert_eq!(user(None, "nginx").unwrap(), ("nginx".into(), 0, 0));
+        assert_eq!(user(None, "4321:4322").unwrap(), ("4321:4322".into(), 4321, 4322));
+        let sc = pb::LinuxContainerSecurityContext { run_as_user: Some(pb::Int64Value { value: 1000 }), run_as_group: Some(pb::Int64Value { value: 2000 }), ..Default::default() };
+        assert_eq!(user(Some(&sc), "nginx").unwrap(), ("1000:2000".into(), 1000, 2000));
+        let big = pb::LinuxContainerSecurityContext { run_as_user: Some(pb::Int64Value { value: 4294967296 }), ..Default::default() };
+        assert!(user(Some(&big), "").is_err());
+        let group_only = pb::LinuxContainerSecurityContext { run_as_group: Some(pb::Int64Value { value: 1 }), ..Default::default() };
+        assert!(user(Some(&group_only), "").is_err());
+    }
+
+    /// A symlinked host path reaches the guest as the link, as a Docker
+    /// bind source does (gate 5): never the target the link names on the host.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_host_path_is_not_resolved_on_the_host() {
+        let dir = std::env::temp_dir().join(format!("kiri-cri-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
+        let link = link.to_str().unwrap().to_owned();
+        let image = kiri_image::Image {
+            name: "x".into(),
+            digest: String::new(),
+            index_digest: None,
+            config_digest: String::new(),
+            layers: Vec::new(),
+            size: 0,
+            platform: String::new(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            mirror: None,
+        };
+        let c = pb::ContainerConfig {
+            metadata: Some(pb::ContainerMetadata { name: "c".into(), attempt: 0 }),
+            command: vec!["/bin/true".into()],
+            mounts: vec![pb::Mount { container_path: "/host".into(), host_path: link.clone(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pod = PodRec { id: "p".into(), ..Default::default() };
+        let made = make("c1", &pod, &c, &image).unwrap();
+        assert_eq!(made.rec.mounts[0].host_path, link);
+        let l = crate::daemon::spec::lower(&made.oci, engine::Owner { namespace: NS.into(), id: "c1".into() }, "x").unwrap();
+        let binds = crate::daemon::spec::mounts_body(&l.mounts)["HostConfig"]["Mounts"].clone();
+        assert!(binds.as_array().unwrap().iter().any(|m| m["Source"] == link.as_str() && m["Target"] == "/host"), "{binds}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_rules() {
+        let img = kiri_image::RunConfig { entrypoint: vec!["/ep".into()], cmd: vec!["c".into()], ..Default::default() };
+        let mut c = pb::ContainerConfig::default();
+        assert_eq!(argv(&c, &img), ["/ep", "c"]);
+        c.args = vec!["a".into()];
+        assert_eq!(argv(&c, &img), ["/ep", "a"]);
+        c.command = vec!["/x".into()];
+        assert_eq!(argv(&c, &img), ["/x", "a"]);
+    }
+}

@@ -111,6 +111,21 @@ pub fn inspect(opts: &Value, key: &str) -> Value {
     }
 }
 
+/// `MaskedPaths` or `ReadonlyPaths` for a containerd or CRI container:
+/// Docker's defaults with `given` added, never fewer (a client's list adds
+/// to them; only a privileged container goes without).
+pub fn with_floor(key: &str, given: &[String]) -> Vec<String> {
+    let floor: &[&str] = if key == "MaskedPaths" { &MASKED } else { &READONLY };
+    let mut out: Vec<String> = floor.iter().map(|p| (*p).to_owned()).collect();
+    for p in given {
+        let clean = p.trim_end_matches('/');
+        if !clean.is_empty() && !out.iter().any(|o| o == clean) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 /// `MaskedPaths` or `ReadonlyPaths` for inspect: empty for a privileged
 /// container, else as given or Docker's defaults.
 pub fn system_paths(opts: &Value, key: &str, privileged: bool) -> Value {
@@ -278,6 +293,9 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
             _ => None,
         };
         let paths = paths.ok_or_else(|| format!("invalid {key}: each entry must be an absolute path"))?;
+        if paths.len() > 256 {
+            return Err(format!("{key}: at most 256 paths"));
+        }
         out.push(std::iter::once(kind).chain(paths).collect::<Vec<_>>().join("\t"));
     }
     match &opts["CgroupnsMode"] {
@@ -474,6 +492,18 @@ mod tests {
         assert!(check_device_requests(&json!({"DeviceRequests": []})).is_ok());
         let e = check_device_requests(&json!({"DeviceRequests": [{"Driver": "", "Count": -1, "Capabilities": [["gpu"]]}]})).unwrap_err();
         assert!(e.starts_with("could not select device driver \"\" with capabilities: [[\"gpu\"]]"), "{e}");
+    }
+
+    #[test]
+    fn masked_and_readonly_paths_add_to_the_floor() {
+        let masked = with_floor("MaskedPaths", &["/bin/ls".to_owned(), "/proc/kcore".to_owned()]);
+        assert_eq!(masked[..MASKED.len()], MASKED.map(str::to_owned));
+        assert_eq!(masked[MASKED.len()..], ["/bin/ls"]);
+        let readonly = with_floor("ReadonlyPaths", &["/tmp/".to_owned(), "/proc/sys".to_owned()]);
+        assert_eq!(readonly[READONLY.len()..], ["/tmp/"]);
+        for bad in ["relative", "/a/../etc", "/a\tb"] {
+            assert!(guest_lines(&json!({"MaskedPaths": [bad]}), false).is_err(), "{bad}");
+        }
     }
 
     #[test]

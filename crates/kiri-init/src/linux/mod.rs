@@ -16,6 +16,7 @@ mod layers;
 mod localtime;
 mod net;
 mod netlink;
+mod peerio;
 mod pid1;
 mod relay;
 mod rmtree;
@@ -142,6 +143,8 @@ fn run(init_start_ns: u64) -> io::Result<()> {
         data_dirs()?
     };
 
+    // Only processes under this exact cgroup are taken as Kiri's containers.
+    peerio::set_containers_cgroup(&paths.cgroup);
     let served = serve(&paths, init_start_ns);
     if transport::is_host_process() {
         // However the agent stops (Shutdown, its daemon gone, SIGTERM, an

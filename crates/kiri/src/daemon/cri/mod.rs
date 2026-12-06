@@ -1,0 +1,398 @@
+//! The Kubernetes CRI (`runtime.v1`), served on cri.sock in
+//! namespace `k8s.io`, as containerd's CRI plugin is (DESIGN.md section 8).
+//!
+//! The RuntimeService: pods (pods.rs: a record and a namespace holder),
+//! containers (containers.rs: a containerd container and task in
+//! `k8s.io`), their logs (logs.rs), ExecSync, and the streaming server
+//! for exec, attach and port-forward (stream.rs). The ImageService
+//! (image.rs): pull, list, status, remove and ImageFsInfo, over the same
+//! blobs Docker's images use.
+
+mod containers;
+mod image;
+mod logs;
+mod metrics;
+mod pods;
+mod spdy;
+mod store;
+mod stream;
+mod ws;
+pub use image::Images;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use kiri_api_proto::runtime::v1 as pb;
+use kiri_api_proto::runtime::v1::{
+    runtime_service_server, RuntimeCondition, RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus, StatusRequest, StatusResponse, UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest,
+    VersionResponse,
+};
+use tonic::codegen::BoxStream;
+use tonic::{Request, Response, Status};
+
+use super::containerd::{blocking, Ctx};
+use super::peer::Peer;
+
+/// The containerd namespace the CRI's images, containers and tasks are in.
+pub const NS: &str = "k8s.io";
+/// GetContainerEvents subscribers, and events queued for each.
+const MAX_SUBSCRIBERS: usize = 64;
+const EVENT_QUEUE: usize = 1024;
+
+/// The CRI version Kiri speaks, and the kubelet's own `Version` field.
+const API_VERSION: &str = "v1";
+const KUBELET_API_VERSION: &str = "0.1.0";
+
+/// What the CRI keeps between calls.
+#[derive(Default)]
+pub struct State {
+    /// The pod range the kubelet last gave (`UpdateRuntimeConfig`); pods
+    /// will take their addresses from it.
+    pod_cidr: Mutex<String>,
+    store: store::Store,
+    /// Running containers' output (log and attach streams).
+    logs: Mutex<HashMap<String, Arc<logs::CriLog>>>,
+    subscribers: Mutex<Vec<tokio::sync::mpsc::Sender<pb::ContainerEventResponse>>>,
+    streams: stream::Server,
+    /// Each container's last CPU sample (time, usage), for usage_nano_cores.
+    cpu: Mutex<HashMap<String, (i64, u64)>>,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cri::State")
+    }
+}
+
+impl State {
+    /// The CRI's records in `<data>/containerd/cri.json`.
+    pub fn open(data: &std::path::Path) -> State {
+        State { store: store::Store::open(data), ..Default::default() }
+    }
+}
+
+/// Hears the CRI containers' exits.
+pub fn install(ctx: &Arc<Ctx>) {
+    let weak = Arc::downgrade(ctx);
+    super::containerd::tasks::on_exit(Box::new(move |ns, id, code, oom| {
+        if ns != NS {
+            return;
+        }
+        if let Some(ctx) = weak.upgrade() {
+            containers::exited(&ctx, id, code, oom);
+        }
+    }));
+}
+
+/// Counts for the leak checks: pods, containers, streaming sessions.
+pub fn counts(ctx: &Ctx) -> serde_json::Value {
+    let r = ctx.cri.store.lock();
+    serde_json::json!({
+        "pods": r.pods.len(),
+        "containers": r.containers.len(),
+        "logs": ctx.cri.logs.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        "event_subscribers": ctx.cri.subscribers.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        "stream": ctx.cri.streams.counts(),
+    })
+}
+
+/// Tells GetContainerEvents subscribers of a container's change.
+fn event(ctx: &Ctx, id: &str, kind: pb::ContainerEventType) {
+    let mut subs = ctx.cri.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+    subs.retain(|s| !s.is_closed());
+    if subs.is_empty() {
+        return;
+    }
+    let (c, pod) = {
+        let r = ctx.cri.store.lock();
+        let c = r.containers.get(id).cloned();
+        let pod = c.as_ref().and_then(|c| r.pods.get(&c.pod).cloned());
+        (c, pod)
+    };
+    let ev = pb::ContainerEventResponse {
+        container_id: id.to_owned(),
+        container_event_type: kind as i32,
+        created_at: store::now(),
+        pod_sandbox_status: pod.map(|p| pods::status_pb(ctx, &p)),
+        containers_statuses: c.map(|c| vec![containers::status_pb(&c)]).unwrap_or_default(),
+    };
+    // A subscriber that fell behind loses events, never the runtime's time.
+    for s in subs.iter() {
+        let _ = s.try_send(ev.clone());
+    }
+}
+
+struct Events(tokio::sync::mpsc::Receiver<pb::ContainerEventResponse>);
+
+impl tokio_stream::Stream for Events {
+    type Item = Result<pb::ContainerEventResponse, Status>;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|o| o.map(Ok))
+    }
+}
+
+fn peer_of<T>(req: &Request<T>) -> Option<Peer> {
+    req.extensions().get::<Peer>().cloned()
+}
+
+/// Runs a blocking CRI call with the context.
+async fn run<T: Send + 'static>(ctx: &Arc<Ctx>, f: impl FnOnce(&Ctx) -> Result<T, Status> + Send + 'static) -> Result<Response<T>, Status> {
+    let ctx = ctx.clone();
+    blocking(move || f(&ctx)).await?.map(Response::new)
+}
+
+#[derive(Debug)]
+pub struct Runtime(pub Arc<Ctx>);
+
+/// The two conditions the kubelet needs: the runtime can run containers
+/// (Kiri is not stopped from its window; a sleeping VM wakes on demand), and
+/// its network is up (Kiri's bridge, `kiri0`, exists).
+fn conditions(stopped: bool, bridge: bool) -> Vec<RuntimeCondition> {
+    let cond = |t: &str, ok: bool, reason: &str, message: &str| RuntimeCondition {
+        r#type: t.into(),
+        status: ok,
+        reason: if ok { String::new() } else { reason.into() },
+        message: if ok { String::new() } else { message.into() },
+    };
+    vec![
+        cond("RuntimeReady", !stopped, "KiriStopped", "Kiri is stopped: start it from its window"),
+        cond("NetworkReady", !stopped && bridge, if stopped { "KiriStopped" } else { "NoBridge" }, if stopped { "Kiri is stopped: start it from its window" } else { "Kiri's bridge network is missing" }),
+    ]
+}
+
+#[tonic::async_trait]
+impl runtime_service_server::RuntimeService for Runtime {
+    async fn version(&self, _: Request<VersionRequest>) -> Result<Response<VersionResponse>, Status> {
+        Ok(Response::new(VersionResponse {
+            version: KUBELET_API_VERSION.into(),
+            runtime_name: "kiri".into(),
+            runtime_version: env!("CARGO_PKG_VERSION").into(),
+            runtime_api_version: API_VERSION.into(),
+        }))
+    }
+
+    async fn status(&self, req: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
+        let engine = &self.0.engine;
+        let stopped = engine.is_stopped();
+        let bridge = engine.lock_net().find("bridge").map(|n| (n.bridge.clone(), format!("{}/{}", ip(n.subnet), n.prefix)));
+        let mut info = HashMap::new();
+        if req.get_ref().verbose {
+            let pod_cidr = self.0.cri.pod_cidr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let config = serde_json::json!({
+                "runtime": "kiri",
+                "runtimeVersion": env!("CARGO_PKG_VERSION"),
+                "containerdAPI": super::containerd::version::version(),
+                "namespace": "k8s.io",
+                "awake": engine.is_awake(),
+                "network": {"bridge": bridge.as_ref().map(|b| &b.0), "subnet": bridge.as_ref().map(|b| &b.1), "podCIDR": pod_cidr},
+                "cgroupDriver": "cgroupfs",
+            });
+            info.insert("config".to_owned(), config.to_string());
+        }
+        Ok(Response::new(StatusResponse {
+            status: Some(RuntimeStatus { conditions: conditions(stopped, bridge.is_some()) }),
+            info,
+            // The default handler only. No user namespaces and no recursive
+            // read-only mounts yet: said so, not implied.
+            runtime_handlers: vec![RuntimeHandler { name: String::new(), features: Some(RuntimeHandlerFeatures { recursive_read_only_mounts: false, user_namespaces: false }) }],
+            features: Some(RuntimeFeatures { supplemental_groups_policy: false, user_namespaces_host_network: false, mount_options: false }),
+        }))
+    }
+
+    async fn run_pod_sandbox(&self, req: Request<pb::RunPodSandboxRequest>) -> Result<Response<pb::RunPodSandboxResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| pods::run(ctx, r).map(|pod_sandbox_id| pb::RunPodSandboxResponse { pod_sandbox_id })).await
+    }
+
+    async fn stop_pod_sandbox(&self, req: Request<pb::StopPodSandboxRequest>) -> Result<Response<pb::StopPodSandboxResponse>, Status> {
+        let id = req.into_inner().pod_sandbox_id;
+        run(&self.0, move |ctx| match pods::stop(ctx, &id) {
+            Err(e) if e.code() == tonic::Code::NotFound => Ok(pb::StopPodSandboxResponse {}),
+            r => r.map(|()| pb::StopPodSandboxResponse {}),
+        })
+        .await
+    }
+
+    async fn remove_pod_sandbox(&self, req: Request<pb::RemovePodSandboxRequest>) -> Result<Response<pb::RemovePodSandboxResponse>, Status> {
+        let id = req.into_inner().pod_sandbox_id;
+        run(&self.0, move |ctx| pods::remove(ctx, &id).map(|()| pb::RemovePodSandboxResponse {})).await
+    }
+
+    async fn pod_sandbox_status(&self, req: Request<pb::PodSandboxStatusRequest>) -> Result<Response<pb::PodSandboxStatusResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| pods::status(ctx, &r.pod_sandbox_id, r.verbose)).await
+    }
+
+    async fn list_pod_sandbox(&self, req: Request<pb::ListPodSandboxRequest>) -> Result<Response<pb::ListPodSandboxResponse>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(pb::ListPodSandboxResponse { items: pods::list(ctx, f) })).await
+    }
+
+    async fn create_container(&self, req: Request<pb::CreateContainerRequest>) -> Result<Response<pb::CreateContainerResponse>, Status> {
+        let peer = peer_of(&req);
+        let r = req.into_inner();
+        run(&self.0, move |ctx| containers::create(ctx, r, peer).map(|container_id| pb::CreateContainerResponse { container_id })).await
+    }
+
+    async fn start_container(&self, req: Request<pb::StartContainerRequest>) -> Result<Response<pb::StartContainerResponse>, Status> {
+        let peer = peer_of(&req);
+        let id = req.into_inner().container_id;
+        run(&self.0, move |ctx| containers::start(ctx, &id, peer).map(|()| pb::StartContainerResponse {})).await
+    }
+
+    async fn stop_container(&self, req: Request<pb::StopContainerRequest>) -> Result<Response<pb::StopContainerResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| containers::stop(ctx, &r.container_id, r.timeout).map(|()| pb::StopContainerResponse {})).await
+    }
+
+    async fn remove_container(&self, req: Request<pb::RemoveContainerRequest>) -> Result<Response<pb::RemoveContainerResponse>, Status> {
+        let id = req.into_inner().container_id;
+        run(&self.0, move |ctx| containers::remove(ctx, &id).map(|()| pb::RemoveContainerResponse {})).await
+    }
+
+    async fn list_containers(&self, req: Request<pb::ListContainersRequest>) -> Result<Response<pb::ListContainersResponse>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(pb::ListContainersResponse { containers: containers::list(ctx, f) })).await
+    }
+
+    async fn container_status(&self, req: Request<pb::ContainerStatusRequest>) -> Result<Response<pb::ContainerStatusResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| containers::status_of(ctx, &r.container_id, r.verbose)).await
+    }
+
+    async fn update_container_resources(&self, req: Request<pb::UpdateContainerResourcesRequest>) -> Result<Response<pb::UpdateContainerResourcesResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| containers::update(ctx, r).map(|()| pb::UpdateContainerResourcesResponse {})).await
+    }
+
+    async fn reopen_container_log(&self, req: Request<pb::ReopenContainerLogRequest>) -> Result<Response<pb::ReopenContainerLogResponse>, Status> {
+        let id = req.into_inner().container_id;
+        run(&self.0, move |ctx| containers::reopen_log(ctx, &id).map(|()| pb::ReopenContainerLogResponse {})).await
+    }
+
+    async fn exec_sync(&self, req: Request<pb::ExecSyncRequest>) -> Result<Response<pb::ExecSyncResponse>, Status> {
+        let r = req.into_inner();
+        // It lasts as long as the command: off the pool other calls share.
+        let ctx = self.0.clone();
+        super::containerd::long_blocking(move || containers::exec_sync(&ctx, r)).await?.map(Response::new)
+    }
+
+    async fn exec(&self, req: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| stream::exec(ctx, r).map(|url| pb::ExecResponse { url })).await
+    }
+
+    async fn attach(&self, req: Request<pb::AttachRequest>) -> Result<Response<pb::AttachResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| stream::attach(ctx, r).map(|url| pb::AttachResponse { url })).await
+    }
+
+    async fn port_forward(&self, req: Request<pb::PortForwardRequest>) -> Result<Response<pb::PortForwardResponse>, Status> {
+        let r = req.into_inner();
+        run(&self.0, move |ctx| stream::port_forward(ctx, r).map(|url| pb::PortForwardResponse { url })).await
+    }
+
+    async fn container_stats(&self, req: Request<pb::ContainerStatsRequest>) -> Result<Response<pb::ContainerStatsResponse>, Status> {
+        let id = req.into_inner().container_id;
+        run(&self.0, move |ctx| containers::stats(ctx, &id).map(|s| pb::ContainerStatsResponse { stats: Some(s) })).await
+    }
+
+    async fn list_container_stats(&self, req: Request<pb::ListContainerStatsRequest>) -> Result<Response<pb::ListContainerStatsResponse>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(pb::ListContainerStatsResponse { stats: containers::list_stats(ctx, f) })).await
+    }
+
+    async fn pod_sandbox_stats(&self, req: Request<pb::PodSandboxStatsRequest>) -> Result<Response<pb::PodSandboxStatsResponse>, Status> {
+        let id = req.into_inner().pod_sandbox_id;
+        run(&self.0, move |ctx| pods::stats(ctx, &id).map(|s| pb::PodSandboxStatsResponse { stats: Some(s) })).await
+    }
+
+    async fn list_pod_sandbox_stats(&self, req: Request<pb::ListPodSandboxStatsRequest>) -> Result<Response<pb::ListPodSandboxStatsResponse>, Status> {
+        let f = req.into_inner().filter;
+        run(&self.0, move |ctx| Ok(pb::ListPodSandboxStatsResponse { stats: pods::list_stats(ctx, f) })).await
+    }
+
+    async fn list_metric_descriptors(&self, _: Request<pb::ListMetricDescriptorsRequest>) -> Result<Response<pb::ListMetricDescriptorsResponse>, Status> {
+        Ok(Response::new(pb::ListMetricDescriptorsResponse { descriptors: metrics::descriptors() }))
+    }
+
+    async fn list_pod_sandbox_metrics(&self, _: Request<pb::ListPodSandboxMetricsRequest>) -> Result<Response<pb::ListPodSandboxMetricsResponse>, Status> {
+        run(&self.0, move |ctx| Ok(pb::ListPodSandboxMetricsResponse { pod_metrics: pods::list_stats(ctx, None).iter().map(metrics::of_pod).collect() })).await
+    }
+
+    async fn get_container_events(&self, _: Request<pb::GetEventsRequest>) -> Result<Response<BoxStream<pb::ContainerEventResponse>>, Status> {
+        let (tx, rx) = tokio::sync::mpsc::channel(EVENT_QUEUE);
+        {
+            let mut subs = self.0.cri.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain(|s| !s.is_closed());
+            if subs.len() >= MAX_SUBSCRIBERS {
+                return Err(Status::resource_exhausted(format!("{MAX_SUBSCRIBERS} container event subscribers already")));
+            }
+            subs.push(tx);
+        }
+        Ok(Response::new(Box::pin(Events(rx))))
+    }
+
+    async fn runtime_config(&self, _: Request<pb::RuntimeConfigRequest>) -> Result<Response<pb::RuntimeConfigResponse>, Status> {
+        Ok(Response::new(pb::RuntimeConfigResponse { linux: Some(pb::LinuxRuntimeConfiguration { cgroup_driver: pb::CgroupDriver::Cgroupfs as i32 }) }))
+    }
+
+    async fn update_runtime_config(&self, req: Request<UpdateRuntimeConfigRequest>) -> Result<Response<UpdateRuntimeConfigResponse>, Status> {
+        let cidr = req.into_inner().runtime_config.and_then(|c| c.network_config).map(|n| n.pod_cidr).unwrap_or_default();
+        if !cidr.is_empty() {
+            valid_cidrs(&cidr).map_err(Status::invalid_argument)?;
+            *self.0.cri.pod_cidr.lock().unwrap_or_else(|e| e.into_inner()) = cidr;
+        }
+        Ok(Response::new(UpdateRuntimeConfigResponse {}))
+    }
+}
+
+fn ip(a: [u8; 4]) -> String {
+    std::net::Ipv4Addr::from(a).to_string()
+}
+
+/// The kubelet's pod CIDRs: one or two (dual stack), comma separated.
+fn valid_cidrs(s: &str) -> Result<(), String> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() > 2 {
+        return Err(format!("pod CIDR {s:?}: at most two ranges"));
+    }
+    for p in parts {
+        let (addr, bits) = p.trim().split_once('/').ok_or_else(|| format!("pod CIDR {p:?}: not address/prefix"))?;
+        let addr: std::net::IpAddr = addr.parse().map_err(|_| format!("pod CIDR {p:?}: bad address"))?;
+        let bits: u8 = bits.parse().map_err(|_| format!("pod CIDR {p:?}: bad prefix"))?;
+        if bits > if addr.is_ipv4() { 32 } else { 128 } {
+            return Err(format!("pod CIDR {p:?}: prefix too long"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_conditions_when_running() {
+        let c = conditions(false, true);
+        assert_eq!(c.iter().map(|c| (c.r#type.as_str(), c.status)).collect::<Vec<_>>(), [("RuntimeReady", true), ("NetworkReady", true)]);
+        assert!(c.iter().all(|c| c.reason.is_empty() && c.message.is_empty()));
+    }
+
+    #[test]
+    fn stopped_says_why() {
+        let c = conditions(true, true);
+        assert!(c.iter().all(|c| !c.status && c.reason == "KiriStopped"));
+        let c = conditions(false, false);
+        assert_eq!((c[0].status, c[1].status, c[1].reason.as_str()), (true, false, "NoBridge"));
+    }
+
+    #[test]
+    fn pod_cidrs() {
+        assert!(valid_cidrs("10.42.0.0/24").is_ok());
+        assert!(valid_cidrs("10.42.0.0/24,fd00::/64").is_ok());
+        for bad in ["10.42.0.0", "10.42.0.0/33", "x/8", "a/b,c/d,e/f", "fd00::/129"] {
+            assert!(valid_cidrs(bad).is_err(), "{bad}");
+        }
+    }
+}
