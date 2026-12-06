@@ -10,6 +10,9 @@
 //! watch on the conf dir reloads it as soon as a file changes.
 
 pub mod config;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[allow(dead_code)]
+pub mod exec;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
