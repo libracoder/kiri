@@ -725,7 +725,7 @@ mod imp {
                             .store()
                             .mutate(|recs| {
                                 if let Some(c) = recs.containers.get_mut(&ctr.id) {
-                                    if c.state != store::EXITED {
+                                    if c.state != store::EXITED || (c.exit_code == 255 && c.reason == "Unknown") {
                                         c.state = store::EXITED;
                                         c.exit_code = entry.exit_code;
                                         c.finished = if entry.exited_at_ns > 0 {

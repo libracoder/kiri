@@ -3362,7 +3362,7 @@ mod tests {
         // Fake keeper that writes STATUS_READY (0) to $KIRI_KEEPER_STATUS_FD and
         // sleeps briefly so we can verify it does NOT hold `agent.lock`.
         let fake = root.join("fake-ready-keeper.sh");
-        let script = "#!/bin/sh\nprintf '\\000' >&\"$KIRI_KEEPER_STATUS_FD\"\nsleep 10\n";
+        let script = "#!/bin/sh\nprintf '\\000' > \"/proc/self/fd/$KIRI_KEEPER_STATUS_FD\"\nsleep 10\n";
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 

@@ -68,9 +68,9 @@ HOLDERS_PSS=0
 HOLDERS_CNT=0
 AGENT_PSS=0
 
-for f in /run/kiri/keepers/*/keeper.json; do
+for f in /run/kiri-keeper/*/keeper; do
     [[ -f "$f" ]] || continue
-    kp=$(jq -r '.pid' "$f")
+    kp=$(awk -F= '$1 == "pid" { print $2 }' "$f")
     if [[ -d "/proc/$kp" ]]; then
         KEEPERS_PSS=$((KEEPERS_PSS + $(pss_kib "$kp")))
         KEEPERS_CNT=$((KEEPERS_CNT + 1))
@@ -105,4 +105,4 @@ echo "  holders Pss:        ${HOLDERS_PSS} KiB ($HOLDERS_CNT holders)"
 echo "  per-pod overhead:   ${PER_POD_PSS} KiB/pod"
 echo "  total runtime Pss:  ${TOTAL_PSS} KiB ($((TOTAL_PSS / 1024)) MiB)"
 echo "  crictl info keepers:"
-crictl_cmd info | jq '.info.keepers'
+crictl_cmd info | jq '.config.keepers'

@@ -3734,6 +3734,12 @@ impl Engine {
             }
             super::keeperlink::KeeperEvent::InputConsumed { .. } => {}
             super::keeperlink::KeeperEvent::Closed => {
+                // During node-mode SIGTERM detach, closing keeper links is
+                // intentional; containers stay running in their keepers and
+                // must NOT be marked exited in cri.json.
+                if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let handler = self.on_keeper_closed.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(cb) = handler {
                     // Run on a dedicated short-lived thread so the KeeperLink I/O
@@ -5923,16 +5929,27 @@ impl Engine {
         self.forge_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// True if any container or in-flight `create` references `digest`.
+    /// True if any container, in-flight `create`, or containerd/CRI namespace
+    /// (content record, image target, or snapshot layer) references `digest`.
     /// Must never acquire `Store` locks (`INDEX_LOCK` or `BLOB_LOCK`) while
     /// holding `self.lock()` so `still_needed` inside `BLOB_LOCK` stays deadlock-free.
     fn uses_blob(&self, digest: &str) -> bool {
-        let st = self.lock();
-        st.pinned_layers.contains_key(digest)
-            || st
-                .containers
-                .values()
-                .any(|c| c.spec.image_id == digest || c.layers.iter().any(|l| l == digest))
+        let used_by_engine = {
+            let st = self.lock();
+            st.pinned_layers.contains_key(digest)
+                || st
+                    .containers
+                    .values()
+                    .any(|c| c.spec.image_id == digest || c.layers.iter().any(|l| l == digest))
+        };
+        if used_by_engine {
+            return true;
+        }
+        self.meta.spaces().values().any(|s| {
+            s.content.contains_key(digest)
+                || s.images.values().any(|i| i.target.digest == digest)
+                || s.snapshots.values().any(|n| n.layer.as_deref() == Some(digest))
+        })
     }
 
     /// Deletes unreferenced host blobs (`blobs/sha256/`), orphaned `layer-tars/`,
@@ -5965,6 +5982,10 @@ impl Engine {
                 crate::diag::warn!("kept every host blob: the container list was damaged");
                 break;
             }
+            if !self.adoption_done.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let _gc_read = self.gc.read();
             let epoch0 = self.forge_epoch.load(std::sync::atomic::Ordering::SeqCst);
             let mut keep: Vec<String> = {
                 let st = self.lock();
@@ -5976,6 +5997,14 @@ impl Engine {
                 out.extend(st.pinned_layers.keys().cloned());
                 out
             };
+            // Preserve every blob referenced by any containerd / CRI namespace
+            // (`k8s.io`, `default`, etc.): content records, image targets, and
+            // snapshot layers live in `self.meta`, not Docker's `images.json`.
+            for space in self.meta.spaces().values() {
+                keep.extend(space.content.keys().cloned());
+                keep.extend(space.images.values().map(|i| i.target.digest.clone()));
+                keep.extend(space.snapshots.values().filter_map(|n| n.layer.clone()));
+            }
             if let Some(sd) = forge_state_dir {
                 // Skip spawning `kiri-forge worker` when `build/steps` exists on disk
                 // but nothing exists outside `images.json` + container/pin digests.
@@ -6020,7 +6049,15 @@ impl Engine {
                     retry_epoch.store(true, std::sync::atomic::Ordering::Relaxed);
                     return true;
                 }
-                self.uses_blob(digest)
+                if self.uses_blob(digest) {
+                    return true;
+                }
+                self.store
+                    .blob_path(digest)
+                    .ok()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|t| self.gc.too_new(t))
             };
             match self.store.prune_unreferenced_blobs_with(&keep, &still_needed) {
                 Ok((deleted, reclaimed)) => {

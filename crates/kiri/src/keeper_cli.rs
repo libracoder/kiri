@@ -208,9 +208,24 @@ fn query_reader_inventory_count(root: &std::path::Path, rec: &kiri_proto::Keeper
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     crate::daemon::keepers::verify_keeper_peer(&s, rec)?;
 
-    // Send InventoryQuery directly (classifies us as a read-only client — NEVER Attach!).
+    // Send KeeperHello first to classify as a read-only reader (NEVER Attach!),
+    // then query InventoryQuery.
     let mut wire = Vec::new();
-    kiri_proto::encode_keeper_msg(1, kiri_proto::Msg::InventoryQuery, &mut wire);
+    kiri_proto::encode_keeper_msg(
+        1,
+        kiri_proto::Msg::KeeperHello {
+            protocol: kiri_proto::KEEPER_PROTOCOL,
+            pod_id: &rec.pod_id,
+            pid: 0,
+            starttime: 0,
+        },
+        &mut wire,
+    );
+    s.write_all(&wire)?;
+    let _ = read_one_keeper_frame(&mut s)?;
+
+    wire.clear();
+    kiri_proto::encode_keeper_msg(2, kiri_proto::Msg::InventoryQuery, &mut wire);
     s.write_all(&wire)?;
     let frame = read_one_keeper_frame(&mut s)?;
     let mut scratch = Vec::new();

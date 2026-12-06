@@ -117,7 +117,11 @@ CTR_PID=$(crictl_cmd inspect "$CTR_ID" | jq -r '.info.pid')
 [[ -n "$CTR_PID" && "$CTR_PID" != "null" && "$CTR_PID" -gt 1 ]] || { echo "FAIL: bad container PID: $CTR_PID" >&2; exit 1; }
 CTR_START=$(proc_starttime "$CTR_PID")
 
-KEEPER_PID=$(jq -r '.pid' "/run/kiri/keepers/$POD_ID/keeper.json")
+keeper_pid_of() {
+    awk -F= '$1 == "pid" { print $2 }' "/run/kiri-keeper/$1/keeper"
+}
+
+KEEPER_PID=$(keeper_pid_of "$POD_ID")
 KEEPER_START=$(proc_starttime "$KEEPER_PID")
 echo "Counter PID=$CTR_PID (start=$CTR_START), Keeper PID=$KEEPER_PID (start=$KEEPER_START)"
 
@@ -129,7 +133,7 @@ echo "OOM scores: keeper=$KEEPER_OOM, container=$CTR_OOM"
 [[ "$CTR_OOM" == "42" ]] || { echo "FAIL: expected container oom_score_adj 42, got $CTR_OOM" >&2; exit 1; }
 
 HOLDER_PID=""
-for p in $(cat "/run/kiri/keepers/$POD_ID/procs"/* 2>/dev/null | xargs -r -I{} cat /sys/fs/cgroup{}/cgroup.procs 2>/dev/null); do
+for p in $(cat "/run/kiri-keeper/$POD_ID/procs"/* 2>/dev/null | xargs -r -I{} cat /sys/fs/cgroup{}/cgroup.procs 2>/dev/null); do
     if [[ "$p" != "$CTR_PID" ]] && grep -q '^kiri-init' "/proc/$p/comm" 2>/dev/null; then
         HOLDER_PID="$p"
         break
@@ -150,7 +154,7 @@ assert_same_pids() {
     local new_ctr_pid new_ctr_start new_keeper_pid new_keeper_start
     new_ctr_pid=$(crictl_cmd inspect "$CTR_ID" | jq -r '.info.pid')
     new_ctr_start=$(proc_starttime "$new_ctr_pid")
-    new_keeper_pid=$(jq -r '.pid' "/run/kiri/keepers/$POD_ID/keeper.json")
+    new_keeper_pid=$(keeper_pid_of "$POD_ID")
     new_keeper_start=$(proc_starttime "$new_keeper_pid")
     echo "After $phase: Counter PID=$new_ctr_pid (start=$new_ctr_start), Keeper PID=$new_keeper_pid (start=$new_keeper_start)"
     [[ "$new_ctr_pid" == "$CTR_PID" && "$new_ctr_start" == "$CTR_START" ]] || {
@@ -232,9 +236,9 @@ echo "=== 8. Verify crictl exec, stats, and keeper metrics in crictl info ==="
 EXEC_OUT=$(crictl_cmd exec "$CTR_ID" echo HELLO_ADOPTED)
 [[ "$EXEC_OUT" == "HELLO_ADOPTED" ]] || { echo "FAIL: crictl exec returned '$EXEC_OUT'" >&2; exit 1; }
 crictl_cmd stats "$CTR_ID" >/dev/null
-crictl_cmd info | jq -e '.info.keepers.keepersAdopted >= 1' >/dev/null || {
-    echo "FAIL: expected keepersAdopted >= 1 in crictl info" >&2
-    crictl_cmd info | jq '.info.keepers' >&2 || true
+crictl_cmd info | jq -e '.config.keepers.adopted >= 1' >/dev/null || {
+    echo "FAIL: expected config.keepers.adopted >= 1 in crictl info" >&2
+    crictl_cmd info | jq '.config.keepers' >&2 || true
     exit 1
 }
 
@@ -244,7 +248,7 @@ CTR_STATE=$(crictl_cmd inspect "$CTR_ID" | jq -r '.status.state')
 [[ "$CTR_STATE" == "CONTAINER_EXITED" ]] || { echo "FAIL: expected counter EXITED after stop, got $CTR_STATE" >&2; exit 1; }
 
 "$KIRI_BIN" keeper stop
-LIVE_LEFT=$(find /run/kiri/keepers -maxdepth 2 -name keeper.json 2>/dev/null | wc -l)
+LIVE_LEFT=$(find /run/kiri-keeper -maxdepth 2 -name keeper 2>/dev/null | wc -l)
 [[ "$LIVE_LEFT" -eq 0 ]] || { echo "FAIL: $LIVE_LEFT keeper(s) still present after kiri keeper stop" >&2; exit 1; }
 
 crictl_cmd rmp -f "$POD_ID" >/dev/null
