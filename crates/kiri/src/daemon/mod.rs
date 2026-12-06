@@ -40,6 +40,7 @@ mod hostetc;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod hostroots;
 mod hostopts;
+pub(crate) mod keeperlink;
 pub(crate) mod keepers;
 mod spec;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

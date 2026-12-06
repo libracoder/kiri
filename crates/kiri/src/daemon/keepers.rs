@@ -14,17 +14,18 @@
 mod imp {
     use std::collections::HashMap;
     use std::fs::{DirBuilder, File, OpenOptions};
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use kiri_proto::{DAEMON_LOCK_FILE, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, Msg, is_valid_pod_id};
+    use kiri_proto::{DAEMON_LOCK_FILE, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, is_valid_pod_id};
 
     use crate::daemon::engine::Engine;
+    use crate::daemon::keeperlink::{KeeperEvent, KeeperLink};
 
     const RECORD_FILE: &str = "keeper";
     const CTL_SOCK_FILE: &str = "ctl.sock";
@@ -33,7 +34,7 @@ mod imp {
 
     #[derive(Debug)]
     struct KeeperEntry {
-        stream: UnixStream,
+        link: Arc<KeeperLink>,
         record: KeeperRecord,
     }
 
@@ -104,17 +105,18 @@ mod imp {
         }
 
         /// Spawns a pod keeper via the node agent, connects to its `ctl.sock`,
-        /// verifies its `SO_PEERCRED` against its record, and completes `Attach`.
+        /// verifies its `SO_PEERCRED` against its record, wraps it in a
+        /// [`KeeperLink`], and completes `Attach`.
         pub fn start_for_pod(&self, engine: &Engine, pod_id: &str, cgroup_parent: &str) -> io::Result<KeeperRecord> {
             self.ensure_daemon_lock()?;
             let (pid, starttime) = engine
                 .spawn_keeper(pod_id, cgroup_parent)
                 .map_err(|e| io::Error::other(format!("spawn keeper for pod {pod_id}: {e:?}")))?;
-            let (stream, record) = connect_verified(&self.root, pod_id, Some(pid), Some(starttime))?;
+            let (link, record) = connect_verified(&self.root, pod_id, Some(pid), Some(starttime), |_| {})?;
             self.entries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(pod_id.to_owned(), KeeperEntry { stream, record: record.clone() });
+                .insert(pod_id.to_owned(), KeeperEntry { link, record: record.clone() });
             Ok(record)
         }
 
@@ -122,27 +124,22 @@ mod imp {
         /// waits briefly for its pod directory to disappear.
         pub fn stop_for_pod(&self, pod_id: &str) -> io::Result<()> {
             let entry = self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(pod_id);
-            let mut stream = match entry {
-                Some(e) => e.stream,
+            let link = match entry {
+                Some(e) => e.link,
                 None => {
-                    // Best-effort attach if a keeper exists on disk without an entry.
                     let pod_dir = self.root.join(pod_id);
                     if !pod_dir.join(CTL_SOCK_FILE).exists() {
                         return Ok(());
                     }
-                    match connect_verified(&self.root, pod_id, None, None) {
-                        Ok((s, _)) => s,
+                    match connect_verified(&self.root, pod_id, None, None, |_| {}) {
+                        Ok((l, _)) => l,
                         Err(_) => return Ok(()),
                     }
                 }
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut out = Vec::new();
-            kiri_proto::encode_keeper_msg(2, Msg::Shutdown, &mut out);
-            let _ = stream.write_all(&out);
-            let _ = read_keeper_frame(&mut stream);
-            drop(stream);
+            let _ = link.shutdown(Duration::from_secs(5));
+            link.close();
+            drop(link);
 
             let pod_dir = self.root.join(pod_id);
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -150,6 +147,15 @@ mod imp {
                 std::thread::sleep(Duration::from_millis(15));
             }
             Ok(())
+        }
+
+        #[allow(dead_code)]
+        pub fn link(&self, pod_id: &str) -> Option<Arc<KeeperLink>> {
+            self.entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(pod_id)
+                .map(|e| e.link.clone())
         }
 
         #[allow(dead_code)]
@@ -164,13 +170,18 @@ mod imp {
 
     /// Connects to `<root>/<pod_id>/ctl.sock`, checks the record and the peer's
     /// `SO_PEERCRED` (`pid`, `uid`, `starttime`, `pod_id == dir_name`; design.md
-    /// K3 p7), sends `Attach`, and verifies `KeeperHello`.
-    pub fn connect_verified(
+    /// K3 p7), wraps the stream in a [`KeeperLink`], sends `Attach`, and
+    /// verifies `KeeperHello`.
+    pub fn connect_verified<F>(
         root: &Path,
         pod_id: &str,
         expected_pid: Option<u32>,
         expected_starttime: Option<u64>,
-    ) -> io::Result<(UnixStream, KeeperRecord)> {
+        on_event: F,
+    ) -> io::Result<(Arc<KeeperLink>, KeeperRecord)>
+    where
+        F: Fn(KeeperEvent<'_>) + Send + 'static,
+    {
         if !is_valid_pod_id(pod_id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pod id: {pod_id:?}")));
         }
@@ -202,41 +213,21 @@ mod imp {
         }
 
         let sock_path = dir.join(CTL_SOCK_FILE);
-        let mut stream = UnixStream::connect(&sock_path)?;
-        stream.set_read_timeout(Some(CONNECT_IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(CONNECT_IO_TIMEOUT))?;
-
+        let stream = UnixStream::connect(&sock_path)?;
         verify_keeper_peer(&stream, &rec)?;
 
-        // Send Attach (call_id = 1) and confirm KeeperHello echoes call_id = 1.
-        let mut out = Vec::new();
-        kiri_proto::encode_keeper_msg(1, Msg::Attach, &mut out);
-        stream.write_all(&out)?;
-        let frame = read_keeper_frame(&mut stream)?;
-        let mut scratch = Vec::new();
-        match kiri_proto::decode_keeper_frame(&frame, &mut scratch) {
-            Ok((1, Msg::KeeperHello { protocol, pod_id: got_pod, pid: got_pid, starttime: got_st })) => {
-                if protocol != KEEPER_PROTOCOL {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("keeper protocol {protocol} != expected {KEEPER_PROTOCOL}"),
-                    ));
-                }
-                if got_pod != rec.pod_id || got_pid != rec.pid || got_st != rec.starttime {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "keeper hello mismatch: got ({got_pod}, {got_pid}, {got_st}), expected ({}, {}, {})",
-                            rec.pod_id, rec.pid, rec.starttime
-                        ),
-                    ));
-                }
-                Ok((stream, rec))
-            }
-            Ok((_, Msg::Error(e))) => Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("keeper refused attach: {e}"))),
-            Ok((cid, other)) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected keeper reply (call {cid}): {other:?}"))),
-            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad keeper frame: {e:?}"))),
+        let link = KeeperLink::new(pod_id.to_owned(), stream, on_event)?;
+        let (protocol, _, _, _) = link
+            .attach(Some(&rec), CONNECT_IO_TIMEOUT)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("keeper attach failed: {e}")))?;
+        if protocol != KEEPER_PROTOCOL {
+            link.close();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("keeper protocol {protocol} != expected {KEEPER_PROTOCOL}"),
+            ));
         }
+        Ok((link, rec))
     }
 
     /// Verifies `SO_PEERCRED` on `stream` against `rec` (design.md K3, p7).
@@ -333,16 +324,6 @@ mod imp {
         Ok(())
     }
 
-    fn read_keeper_frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr)?;
-        let len = kiri_proto::keeper_frame_len(&hdr).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-        let mut buf = vec![0u8; len];
-        buf[..4].copy_from_slice(&hdr);
-        stream.read_exact(&mut buf[4..])?;
-        Ok(buf)
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -376,7 +357,7 @@ mod imp {
             let srv = std::thread::spawn(move || {
                 let _ = listener.accept();
             });
-            let err = connect_verified(&root, &pod, None, None).unwrap_err();
+            let err = connect_verified(&root, &pod, None, None, |_| {}).unwrap_err();
             let _ = srv.join();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "stand-in keeper must be refused: {err}");
             assert!(err.to_string().contains("SO_PEERCRED pid"), "{err}");
@@ -407,7 +388,7 @@ mod imp {
             };
             std::fs::write(dir.join(RECORD_FILE), rec.encode()).unwrap();
 
-            let err = connect_verified(&root, &pod_dir_name, None, None).unwrap_err();
+            let err = connect_verified(&root, &pod_dir_name, None, None, |_| {}).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             assert!(err.to_string().contains("does not match directory"), "{err}");
 
