@@ -76,10 +76,63 @@ const NAT_CONNECT: Duration = Duration::from_millis(300);
 /// permission not given), or two in a row had no answer, connections go
 /// over vsock this long before the NAT network is tried again.
 const NAT_RETRY: Duration = Duration::from_secs(30);
-static NAT_DOWN_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
-static NAT_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
-/// Set once this run has warned that the NAT network is unreachable.
-static NAT_WARNED: AtomicBool = AtomicBool::new(false);
+
+struct NatFallbackState {
+    down_until: Mutex<Option<Instant>>,
+    timeouts: AtomicUsize,
+    /// Set once this run has warned that the NAT network is unreachable.
+    warned: AtomicBool,
+}
+
+impl NatFallbackState {
+    const fn new() -> Self {
+        Self {
+            down_until: Mutex::new(None),
+            timeouts: AtomicUsize::new(0),
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    fn usable_at(&self, now: Instant) -> bool {
+        let mut down = self.down_until.lock().unwrap_or_else(|e| e.into_inner());
+        match *down {
+            Some(t) if now < t => false,
+            Some(_) => {
+                *down = None;
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+static NAT_STATE: NatFallbackState = NatFallbackState::new();
+/// IPv4 subnets of `--internal` networks, synced from `Engine` as
+/// defence-in-depth so `ports` never binds, NAT-publishes, or vsock-relays an
+/// `--internal` network endpoint.
+static INTERNAL_SUBNETS: Mutex<Vec<([u8; 4], u8)>> = Mutex::new(Vec::new());
+
+pub fn set_internal_subnets(subnets: Vec<([u8; 4], u8)>) {
+    *INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
+fn current_internal_subnets() -> Vec<([u8; 4], u8)> {
+    INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn is_internal_ip_in(ip: [u8; 4], subnets: &[([u8; 4], u8)]) -> bool {
+    ip != [0; 4] && subnets.iter().any(|&(net, prefix)| cidr_contains(net, prefix, ip))
+}
+
+fn check_open_endpoint(ip: [u8; 4], target_internal: bool, internal_subnets: &[([u8; 4], u8)]) -> io::Result<()> {
+    if target_internal || is_internal_ip_in(ip, internal_subnets) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot forward host port to an --internal network",
+        ));
+    }
+    Ok(())
+}
 /// Running VM's shared NAT state on macOS (`0` = not booted / read config,
 /// `1` = booted without `VZNATNetworkDeviceAttachment`, `2` = booted with it).
 static SHARED_NAT_STATE: AtomicU8 = AtomicU8::new(0);
@@ -169,18 +222,6 @@ fn nat_port() -> Option<NatPort> {
     let port = NAT_PORTS.clone().find(|p| !used.contains(p))?;
     used.insert(port);
     Some(NatPort(port))
-}
-
-fn nat_usable() -> bool {
-    let mut down = NAT_DOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
-    match *down {
-        Some(t) if Instant::now() < t => false,
-        Some(_) => {
-            *down = None;
-            true
-        }
-        None => true,
-    }
 }
 
 /// Takes one new connection's place from the NAT network's budget, if one is left.
@@ -809,6 +850,8 @@ pub struct Forwards {
     host_port_53: Option<HostPort53Guard>,
     /// What was actually bound: (binding, host address, host port).
     pub bound: Vec<(Binding, String, u16)>,
+    /// Guest target IPv4 address these forwards point to (`[0; 4]` in test dummies without an IP).
+    pub(super) target_ip: [u8; 4],
     #[cfg(test)]
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -818,6 +861,15 @@ impl Forwards {
     /// Test helper: builds a `Forwards` that runs `on_drop` (after joining any
     /// listener thread and closing any bound socket) when dropped.
     pub(super) fn test_dummy(bound: Vec<(Binding, String, u16)>, listener: Option<TcpListener>, on_drop: impl FnOnce() + Send + 'static) -> Forwards {
+        Self::test_dummy_for([0; 4], bound, listener, on_drop)
+    }
+
+    pub(super) fn test_dummy_for(
+        target_ip: [u8; 4],
+        bound: Vec<(Binding, String, u16)>,
+        listener: Option<TcpListener>,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> Forwards {
         let mut wake = Vec::new();
         let mut threads = Vec::new();
         if let Some(l) = listener {
@@ -843,6 +895,7 @@ impl Forwards {
             loopback: None,
             host_port_53: None,
             bound,
+            target_ip,
             on_drop: Some(Box::new(on_drop)),
         }
     }
@@ -1306,6 +1359,19 @@ fn publish_linux_host<T, U>(
 /// one accept thread per listener. `default_ip` is the address a binding
 /// with none of its own listens on (the network's `host_binding_ipv4`).
 pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets())
+}
+
+fn start_checked(
+    vm: Arc<VmLink>,
+    id: &str,
+    bindings: &[Binding],
+    target_ip: [u8; 4],
+    default_ip: Option<IpAddr>,
+    target_internal: bool,
+    internal_subnets: &[([u8; 4], u8)],
+) -> io::Result<Forwards> {
+    check_open_endpoint(target_ip, target_internal, internal_subnets)?;
     let in_wsl = super::binds::wsl().is_some();
     // In WSL 2 NAT mode, `wsl_ipv4()` is WSL's dedicated internal `eth0` IP.
     // In mirrored/bridged mode, `wsl_ipv4()` is itself one of the Windows host
@@ -1419,6 +1485,7 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
         loopback: None,
         host_port_53: None,
         bound: Vec::new(),
+        target_ip,
         #[cfg(test)]
         on_drop: None,
     };
@@ -1528,6 +1595,7 @@ fn loopback_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<(
 /// Asks the agent to forward a guest port to each container port, from the
 /// Mac only; returns the address the Mac dials for each. All or nothing.
 fn publish_nat(vm: &VmLink, id: &str, container_ports: &[u16], target_ip: [u8; 4]) -> io::Result<(Vec<SocketAddr>, Vec<NatPort>)> {
+    check_open_endpoint(target_ip, false, &current_internal_subnets())?;
     let (guest_ip, gateway) = vm.uplink()?;
     set_vm_subnet(gateway, VM_UPLINK_PREFIX);
     let mut addrs = Vec::with_capacity(container_ports.len());
@@ -1658,6 +1726,7 @@ fn udp_loop_with(
 }
 
 fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer: SocketAddr) -> io::Result<UdpSession> {
+    check_open_endpoint(ip, false, &current_internal_subnets())?;
     let guest = vm.connect(UDP_RELAY_PORT)?;
     let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut header = [0u8; 6];
@@ -1744,6 +1813,7 @@ pub fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<kiri_vmm::V
 
 /// `open_relay` on the agent's framed port, where it has one; true if so.
 fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
+    check_open_endpoint(ip, false, &current_internal_subnets())?;
     if !NO_FRAMED_RELAY.load(Ordering::Relaxed) {
         match vm.connect(RELAY_FRAMED_PORT) {
             Ok(guest) => {
@@ -1761,40 +1831,84 @@ fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vm
     Ok((open_relay(vm, ip, port)?, false))
 }
 
-fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
-    client.set_nonblocking(false)?;
-    relayed_tcp(&client)?;
-    // A Linux host reaches the container's address itself.
-    if cfg!(target_os = "linux") {
-        return relay_direct(client, ip, port);
-    }
-    if let Some(addr) = nat.filter(|_| shared_nat_active() && nat_usable() && nat_budget()) {
-        match TcpStream::connect_timeout(&addr, NAT_CONNECT) {
+#[derive(Debug)]
+enum RelayTarget<N, V> {
+    Nat(N),
+    Vsock(V),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dial_relay_target_with<N, V>(
+    ip: [u8; 4],
+    target_internal: bool,
+    internal_subnets: &[([u8; 4], u8)],
+    nat: Option<SocketAddr>,
+    shared_nat: bool,
+    nat_state: &NatFallbackState,
+    now: Instant,
+    has_nat_budget: impl FnOnce() -> bool,
+    mut connect_nat: impl FnMut(SocketAddr) -> io::Result<N>,
+    mut open_vsock: impl FnMut([u8; 4]) -> io::Result<V>,
+    mut on_nat_unreachable: impl FnMut(bool, SocketAddr, &io::Error),
+) -> io::Result<RelayTarget<N, V>> {
+    check_open_endpoint(ip, target_internal, internal_subnets)?;
+    if let Some(addr) = nat.filter(|_| shared_nat && nat_state.usable_at(now) && has_nat_budget()) {
+        match connect_nat(addr) {
             Ok(guest) => {
-                NAT_TIMEOUTS.store(0, Ordering::Relaxed);
-                return relay_tcp(client, guest);
+                nat_state.timeouts.store(0, Ordering::Relaxed);
+                return Ok(RelayTarget::Nat(guest));
             }
             // Refused is the container (not listening yet), and vsock gets
             // the same answer; no route is the network itself, and so is no
             // answer twice running. This connection goes over vsock either way.
             Err(e) if e.kind() != io::ErrorKind::ConnectionRefused => {
                 let timed_out = e.kind() == io::ErrorKind::TimedOut;
-                if !timed_out || NAT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) >= 1 {
-                    NAT_TIMEOUTS.store(0, Ordering::Relaxed);
-                    *NAT_DOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + NAT_RETRY);
-                    // Once a run as a warning, with what usually causes it;
-                    // each retry after that only notes it.
-                    if NAT_WARNED.swap(true, Ordering::Relaxed) {
-                        crate::diag::info!("the VM's NAT network is still unreachable; published ports keep going over vsock", to = addr, error = e);
-                    } else {
-                        crate::diag::warn!("the VM's NAT network is unreachable, so published ports go over vsock (they still work); a VPN, or Kiri not allowed under Local Network in Privacy & Security, usually causes this", to = addr, error = e);
-                    }
+                if !timed_out || nat_state.timeouts.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    nat_state.timeouts.store(0, Ordering::Relaxed);
+                    *nat_state.down_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + NAT_RETRY);
+                    let already_warned = nat_state.warned.swap(true, Ordering::Relaxed);
+                    on_nat_unreachable(already_warned, addr, &e);
                 }
             }
             Err(_) => {}
         }
     }
-    let (guest, framed) = open_framed_relay(vm, ip, port)?;
+    open_vsock(ip).map(RelayTarget::Vsock)
+}
+
+fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
+    let internal_subnets = current_internal_subnets();
+    check_open_endpoint(ip, false, &internal_subnets)?;
+    client.set_nonblocking(false)?;
+    relayed_tcp(&client)?;
+    // A Linux host reaches the container's address itself.
+    if cfg!(target_os = "linux") {
+        return relay_direct(client, ip, port);
+    }
+    let (guest, framed) = match dial_relay_target_with(
+        ip,
+        false,
+        &internal_subnets,
+        nat,
+        shared_nat_active(),
+        &NAT_STATE,
+        Instant::now(),
+        nat_budget,
+        |addr| TcpStream::connect_timeout(&addr, NAT_CONNECT),
+        |target_ip| open_framed_relay(vm, target_ip, port),
+        |already_warned, addr, e| {
+            // Once a run as a warning, with what usually causes it;
+            // each retry after that only notes it.
+            if already_warned {
+                crate::diag::info!("the VM's NAT network is still unreachable; published ports keep going over vsock", to = addr, error = e);
+            } else {
+                crate::diag::warn!("the VM's NAT network is unreachable, so published ports go over vsock (they still work); a VPN, or Kiri not allowed under Local Network in Privacy & Security, usually causes this", to = addr, error = e);
+            }
+        },
+    )? {
+        RelayTarget::Nat(guest) => return relay_tcp(client, guest),
+        RelayTarget::Vsock(pair) => pair,
+    };
     vsock_stall(guest.fd.as_raw_fd())?;
     let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
@@ -6425,5 +6539,214 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             super::host_egress_routes_with_bypass(Some("10.0.0.0/12,!10.0.1.0/24"), true, false, &[], &[], true),
             vec!["10.0.0.0/12", "!10.0.1.0/24"]
         );
+    }
+
+    #[test]
+    fn internal_endpoint_never_falls_back_to_vsock_or_trips_nat_warning() {
+        use std::io;
+        use std::net::SocketAddr;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let nat_state = super::NatFallbackState::new();
+        let internal_subnets = [([172, 18, 0, 0], 16)];
+        let nat_addr: SocketAddr = "192.168.64.2:61000".parse().unwrap();
+        let t0 = Instant::now();
+
+        // 1. Endpoint on an `--internal` network (matched via explicit flag OR
+        //    subnet) is rejected immediately: no NAT dial, no vsock fallback, no
+        //    global NAT_DOWN_UNTIL flip, and no NAT-unreachable warning.
+        for (ip, flag) in [([172, 19, 0, 2], true), ([172, 18, 0, 2], false)] {
+            let mut nat_calls = 0usize;
+            let mut vsock_calls = 0usize;
+            let mut warnings = Vec::new();
+            let err = super::dial_relay_target_with(
+                ip,
+                flag,
+                &internal_subnets,
+                Some(nat_addr),
+                true,
+                &nat_state,
+                t0,
+                || true,
+                |_| {
+                    nat_calls += 1;
+                    Ok("nat")
+                },
+                |_| {
+                    vsock_calls += 1;
+                    Ok("vsock")
+                },
+                |already, addr, e| warnings.push((already, addr, e.to_string())),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(nat_calls, 0);
+            assert_eq!(vsock_calls, 0);
+            assert!(warnings.is_empty());
+            assert_eq!(nat_state.timeouts.load(Ordering::Relaxed), 0);
+            assert!(nat_state.down_until.lock().unwrap().is_none());
+            assert!(!nat_state.warned.load(Ordering::Relaxed));
+        }
+
+        // 2. Also refuses vsock when `shared_nat = false` (`nat = None`).
+        let mut vsock_calls = 0usize;
+        let err = super::dial_relay_target_with::<&str, &str>(
+            [172, 18, 0, 5],
+            false,
+            &internal_subnets,
+            None,
+            false,
+            &nat_state,
+            t0,
+            || true,
+            |_| Ok("nat"),
+            |_| {
+                vsock_calls += 1;
+                Ok("vsock")
+            },
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(vsock_calls, 0);
+
+        // 3. Open-network container immediately after still routes over NAT normally.
+        let mut vsock_calls = 0usize;
+        let mut warnings = Vec::new();
+        let res = super::dial_relay_target_with(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t0,
+            || true,
+            |_| Ok("nat-stream"),
+            |_| {
+                vsock_calls += 1;
+                Ok("vsock-stream")
+            },
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Nat("nat-stream")));
+        assert_eq!(vsock_calls, 0);
+        assert!(warnings.is_empty());
+
+        // 4. Open-network container NAT fallback stays unchanged: ConnectionRefused
+        //    uses vsock without tripping NAT_DOWN_UNTIL or warning; two consecutive
+        //    TimedOut attempts trip NAT_DOWN_UNTIL and emit the warning once, then
+        //    info on retry after NAT_RETRY.
+        let res = super::dial_relay_target_with::<&str, &str>(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t0,
+            || true,
+            |_| Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            |_| Ok("vsock-refused"),
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Vsock("vsock-refused")));
+        assert!(warnings.is_empty());
+        assert!(nat_state.down_until.lock().unwrap().is_none());
+
+        for attempt in 0..2 {
+            let res = super::dial_relay_target_with::<&str, &str>(
+                [172, 19, 0, 2],
+                false,
+                &internal_subnets,
+                Some(nat_addr),
+                true,
+                &nat_state,
+                t0,
+                || true,
+                |_| Err(io::Error::from(io::ErrorKind::TimedOut)),
+                |_| Ok("vsock-timeout"),
+                |already, addr, e| warnings.push((already, addr, e.to_string())),
+            )
+            .unwrap();
+            assert!(matches!(res, super::RelayTarget::Vsock("vsock-timeout")));
+            if attempt == 0 {
+                assert!(warnings.is_empty());
+                assert_eq!(nat_state.timeouts.load(Ordering::Relaxed), 1);
+            }
+        }
+        assert_eq!(warnings.len(), 1);
+        assert!(!warnings[0].0, "first unreachable trips NAT_WARNED");
+        assert!(nat_state.warned.load(Ordering::Relaxed));
+        assert_eq!(*nat_state.down_until.lock().unwrap(), Some(t0 + super::NAT_RETRY));
+
+        // While within NAT_RETRY, NAT is skipped directly in favour of vsock.
+        let mut nat_calls = 0usize;
+        let res = super::dial_relay_target_with(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t0 + Duration::from_secs(5),
+            || true,
+            |_| {
+                nat_calls += 1;
+                Ok("nat")
+            },
+            |_| Ok("vsock-cached-down"),
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Vsock("vsock-cached-down")));
+        assert_eq!(nat_calls, 0);
+
+        // After NAT_RETRY expires, NAT is probed again and emits info (`already = true`) if still down.
+        let res = super::dial_relay_target_with::<&str, &str>(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t0 + super::NAT_RETRY + Duration::from_secs(1),
+            || true,
+            |_| Err(io::Error::from(io::ErrorKind::HostUnreachable)),
+            |_| Ok("vsock-reprobe"),
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Vsock("vsock-reprobe")));
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[1].0, "subsequent unreachable emits info");
+    }
+
+    #[test]
+    fn check_open_endpoint_rejects_internal_subnets_and_allows_open_endpoints() {
+        let subnets = [([172, 18, 0, 0], 16), ([10, 99, 1, 0], 24)];
+        assert_eq!(
+            super::check_open_endpoint([172, 18, 0, 2], false, &subnets).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::check_open_endpoint([10, 99, 1, 42], false, &subnets).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::check_open_endpoint([172, 19, 0, 2], true, &[]).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(super::check_open_endpoint([172, 19, 0, 2], false, &subnets).is_ok());
+        assert!(super::check_open_endpoint([127, 0, 0, 1], false, &subnets).is_ok());
+        assert!(super::check_open_endpoint([0, 0, 0, 0], false, &subnets).is_ok());
+
+        super::set_internal_subnets(vec![([10, 240, 0, 0], 24)]);
+        assert!(super::is_internal_ip_in([10, 240, 0, 7], &super::current_internal_subnets()));
+        assert!(!super::is_internal_ip_in([10, 241, 0, 7], &super::current_internal_subnets()));
+        super::set_internal_subnets(Vec::new());
     }
 }

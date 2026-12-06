@@ -1468,6 +1468,10 @@ impl Container {
     pub fn short_id(&self) -> &str {
         &self.id[..12]
     }
+
+    fn has_attached_ip(&self, ip: [u8; 4]) -> bool {
+        self.ip == Some(ip) || self.extra_ips.iter().any(|(_, a)| *a == ip)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1711,14 +1715,83 @@ fn bridge_host_binding(net: Option<&super::network::Network>, ports: &[super::po
 /// On Linux (`host_shares_netns`), `--network host` is the daemon's own network
 /// namespace, so published `PortBindings` are discarded at runtime as Docker does
 /// and the container binds its ports directly without `EADDRINUSE` (#764).
+/// Endpoints on `--internal` networks (`internal == true`) never publish host ports.
+#[cfg(test)]
 fn port_forward_target(network_mode: &str, ip: Option<[u8; 4]>, host_shares_netns: bool) -> Option<[u8; 4]> {
+    port_forward_target_for(network_mode, ip, false, host_shares_netns)
+}
+
+fn port_forward_target_for(network_mode: &str, ip: Option<[u8; 4]>, internal: bool, host_shares_netns: bool) -> Option<[u8; 4]> {
     if network_mode == "none" || network_mode.starts_with("container:") {
         None
     } else if network_mode == "host" {
         (!host_shares_netns).then_some([127, 0, 0, 1])
+    } else if internal {
+        None
     } else {
         ip.filter(|&a| a != [0; 4])
     }
+}
+
+/// Resolved host-port forwarding target for a container: its guest IPv4 address
+/// and the non-internal bridge network whose `host_binding_ipv4` applies.
+#[derive(Debug)]
+struct ForwardTarget {
+    ip: [u8; 4],
+    net: Option<super::network::Network>,
+}
+
+/// Picks the endpoint to publish host ports onto: the primary network if it is
+/// non-internal (or macOS `host` mode), otherwise the first attached extra
+/// non-internal bridge network in attachment order. Returns `None` when all
+/// attached networks are `--internal` or the mode cannot publish host ports.
+fn resolve_forwarding_target(c: &Container, nets: &Networks, host_shares_netns: bool) -> Option<ForwardTarget> {
+    if c.spec.left_all_networks || c.spec.network_mode == "none" || c.spec.network_mode.starts_with("container:") {
+        return None;
+    }
+    if c.spec.network_mode == "host" {
+        return port_forward_target_for("host", None, false, host_shares_netns).map(|ip| ForwardTarget { ip, net: None });
+    }
+    if let Some(net) = nets.find(&c.spec.network_mode)
+        && net.driver == "bridge"
+        && let Some(ip) = port_forward_target_for(&c.spec.network_mode, c.ip, net.internal, host_shares_netns)
+    {
+        return Some(ForwardTarget { ip, net: Some(net.clone()) });
+    }
+    for extra in &c.spec.extra_networks {
+        let Some((_, ip)) = c.extra_ips.iter().find(|(name, ip)| name == &extra.name && *ip != [0; 4]) else {
+            continue;
+        };
+        let Some(net) = nets.find(&extra.name) else {
+            continue;
+        };
+        if net.driver == "bridge"
+            && let Some(ip) = port_forward_target_for(&extra.name, Some(*ip), net.internal, host_shares_netns)
+        {
+            return Some(ForwardTarget { ip, net: Some(net.clone()) });
+        }
+    }
+    None
+}
+
+/// The non-internal bridge network expected to carry a container's published
+/// ports at start, used to validate `host_binding_ipv4` before starting the VM.
+fn prospective_forwarding_network(
+    spec: &Spec,
+    primary: Option<&super::network::Network>,
+    nets: &Networks,
+) -> Option<super::network::Network> {
+    if spec.left_all_networks || matches!(spec.network_mode.as_str(), "host" | "none") || spec.network_mode.starts_with("container:") {
+        return None;
+    }
+    if let Some(n) = primary.filter(|n| n.driver == "bridge" && !n.internal) {
+        return Some(n.clone());
+    }
+    spec.extra_networks
+        .iter()
+        .filter_map(|x| nets.find(&x.name))
+        .find(|n| n.driver == "bridge" && !n.internal)
+        .cloned()
 }
 
 /// Length and hash of a file's bytes, enough to tell whether it is the one
@@ -2446,6 +2519,21 @@ type HasLayerFixture = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 #[cfg(test)]
 type PackLayerFixture = Box<dyn Fn(&str, &mut dyn io::Write) -> io::Result<u64> + Send + Sync>;
 
+#[cfg(test)]
+type NetAttachFn = Box<dyn Fn(&str, u32, &str, [u8; 4]) -> io::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+type NetPublishFn = Box<dyn Fn(&str, &[super::ports::Binding], [u8; 4], Option<std::net::IpAddr>) -> io::Result<super::ports::Forwards> + Send + Sync>;
+
+#[cfg(test)]
+pub(super) struct GuestNetFixture {
+    pub attach: NetAttachFn,
+    pub detach: NetAttachFn,
+    pub publish: NetPublishFn,
+}
+
+type AttachedNet = (super::network::Network, [u8; 4], Option<[u8; 16]>);
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
@@ -2467,6 +2555,8 @@ pub struct Engine {
     pub(super) has_layer_fixture: OnceLock<HasLayerFixture>,
     #[cfg(test)]
     pub(super) pack_layer_fixture: OnceLock<PackLayerFixture>,
+    #[cfg(test)]
+    pub(super) guest_net_fixture: OnceLock<GuestNetFixture>,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
     /// Operations in progress that hold the VM awake ([`Engine::hold_awake`]).
@@ -2750,6 +2840,8 @@ impl Engine {
             has_layer_fixture: OnceLock::new(),
             #[cfg(test)]
             pack_layer_fixture: OnceLock::new(),
+            #[cfg(test)]
+            guest_net_fixture: OnceLock::new(),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
@@ -3030,6 +3122,7 @@ impl Engine {
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
         super::ports::set_shared_nat_active(Some(shared_nat));
+        super::ports::set_internal_subnets(self.lock_networks().internal_subnets());
         let t0 = std::time::Instant::now();
         #[cfg(test)]
         self.boot_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5903,6 +5996,7 @@ impl Engine {
                 }
             }
         };
+        self.sync_internal_subnets();
         let links = match net.as_ref().map(|n| self.link_hosts(&id, &spec, n)).transpose() {
             Ok(l) => l.unwrap_or_default(),
             Err(e) => {
@@ -5910,14 +6004,15 @@ impl Engine {
                 return Err(e);
             }
         };
-        let host_binding = match bridge_host_binding(net.as_ref(), &spec.ports) {
-            Ok(d) => d,
-            Err(e) => {
-                let e = Error::BadRequest(e);
-                self.fail_start(&id, &spec, &e);
-                return Err(e);
-            }
+        let prospective_net = {
+            let nets = self.lock_networks();
+            prospective_forwarding_network(&spec, net.as_ref(), &nets)
         };
+        if let Err(e) = bridge_host_binding(prospective_net.as_ref(), &spec.ports) {
+            let e = Error::BadRequest(e);
+            self.fail_start(&id, &spec, &e);
+            return Err(e);
+        }
         let mut dns_names: Vec<String> = Vec::new();
         let mut net6_opts: Vec<String> = Vec::new();
         let (bridge, ip, prefix, gateway) = match net.as_ref().map(|n| n.driver.as_str()) {
@@ -6188,7 +6283,7 @@ impl Engine {
                 let n = i as u32 + 1;
                 let sync = self.names_sync(&id);
                 let _order = sync.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                match self.attach_network(&vm, &id, n, extra, false) {
+                match self.attach_network(Some(&vm), &id, n, extra, false) {
                     Ok((net, ip, ip6)) => {
                         if let Some(c) = self.lock().containers.get_mut(&id) {
                             c.extra_ips.push((net.name.clone(), ip));
@@ -6214,43 +6309,21 @@ impl Engine {
         if let (true, Some((rows, cols))) = (spec.tty, size) {
             let _ = vm.resize(&id, rows, cols);
         }
-        // A container that left all its networks keeps its `-p` bindings
-        // but has no address for them, as on Docker, where it publishes none.
-        // On a Linux host, `--network host` is the daemon's own network
-        // namespace, so published ports are discarded at start as on Docker
-        // and the container binds them itself (#764); on macOS it runs in the
-        // VM's network namespace, so the Mac still forwards to 127.0.0.1 there.
-        let forward_mode = if flags & run_flags::NET_HOST != 0 {
-            "host"
-        } else if flags & run_flags::NET_NONE != 0 || joined.is_some() {
-            "none"
-        } else {
-            spec.network_mode.as_str()
-        };
-        if !spec.ports.is_empty()
-            && let Some(target) = port_forward_target(forward_mode, Some(ip), cfg!(target_os = "linux"))
-        {
-            match super::ports::start(vm.clone(), &id, &spec.ports, target, host_binding) {
-                Ok(fw) => {
-                    let mut st = self.lock();
-                    if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running && !vm.is_disconnected()) {
-                        c.forwards = Some(fw);
-                    } else {
-                        drop(st);
-                        drop(fw);
-                    }
-                }
-                Err(e) => {
-                    crate::diag::warn!("ports not published; container stopped", id = &id[..12], error = e);
-                    // Docker refuses to run a container whose ports clash:
-                    // no `start` for it.
-                    if let Some(c) = self.lock().containers.get_mut(&id) {
-                        c.start_owed = false;
-                    }
-                    let _ = vm.kill(&id, libc::SIGKILL as u32);
-                    return Err(Error::Conflict(e.to_string()));
-                }
+        // A container that left all its networks or lives only on `--internal`
+        // networks keeps its `-p` bindings but has no open endpoint for them,
+        // as on Docker, where it publishes none. On a Linux host, `--network
+        // host` is the daemon's own network namespace, so published ports are
+        // discarded at start as on Docker and the container binds them itself
+        // (#764); on macOS it runs in the VM's network namespace, so the Mac
+        // still forwards to 127.0.0.1 there.
+        if let Err(e) = self.publish_started_ports(Some(&vm), &id, &spec.ports) {
+            // Docker refuses to run a container whose ports clash:
+            // no `start` for it.
+            if let Some(c) = self.lock().containers.get_mut(&id) {
+                c.start_owed = false;
             }
+            let _ = vm.kill(&id, libc::SIGKILL as u32);
+            return Err(e);
         }
         drop(order);
         if vm.is_disconnected() {
@@ -7261,11 +7334,25 @@ impl Engine {
         })
     }
 
+    fn sync_internal_subnets(&self) {
+        let subnets = self.lock_networks().internal_subnets();
+        if self.awake().is_some() {
+            super::ports::set_internal_subnets(subnets);
+        }
+    }
+
+    pub fn network_create(&self, name: &str, settings: super::network::Settings) -> Result<super::network::Network, String> {
+        let n = self.lock_networks().create(name, settings)?;
+        self.sync_internal_subnets();
+        Ok(n)
+    }
+
     /// `DELETE /networks/{id}`: the network goes, and with it its bridge in
     /// the guest (addresses, routes, DNS, the IPv6 NAT rule), if the VM is up.
     pub fn network_remove(&self, key: &str) -> Result<(), String> {
         let n = self.lock_networks().find(key).cloned();
         self.lock_networks().remove(key)?;
+        self.sync_internal_subnets();
         if let Some(n) = n.filter(|n| !n.bridge.is_empty()) {
             if let Some(vm) = self.awake() {
                 let _ = vm.remove_bridge(&n.bridge);
@@ -7400,16 +7487,104 @@ impl Engine {
         }
     }
 
+    fn vm_or_test(&self) -> Result<Option<Arc<VmLink>>, Error> {
+        #[cfg(test)]
+        if self.guest_net_fixture.get().is_some() {
+            return Ok(None);
+        }
+        Ok(self.vm().map(Some)?)
+    }
+
+    fn awake_or_test(&self) -> Option<Option<Arc<VmLink>>> {
+        #[cfg(test)]
+        if self.guest_net_fixture.get().is_some() {
+            return Some(None);
+        }
+        self.awake().map(Some)
+    }
+
+    fn is_vm_disconnected(&self, vm: Option<&Arc<VmLink>>) -> bool {
+        #[cfg(test)]
+        if self.guest_net_fixture.get().is_some() {
+            return false;
+        }
+        vm.is_none_or(|v| v.is_disconnected())
+    }
+
+    fn start_container_ports(
+        &self,
+        vm: Option<&Arc<VmLink>>,
+        id: &str,
+        ports: &[super::ports::Binding],
+        target_ip: [u8; 4],
+        default_ip: Option<std::net::IpAddr>,
+    ) -> io::Result<super::ports::Forwards> {
+        #[cfg(test)]
+        if let Some(fixture) = self.guest_net_fixture.get() {
+            return (fixture.publish)(id, ports, target_ip, default_ip);
+        }
+        let vm = vm.ok_or_else(|| io::Error::other("the VM stopped"))?;
+        super::ports::start(vm.clone(), id, ports, target_ip, default_ip)
+    }
+
+    fn detach_guest_net(&self, vm: Option<&Arc<VmLink>>, id: &str, n: u32, bridge: &str, ip: [u8; 4]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(fixture) = self.guest_net_fixture.get() {
+            return (fixture.detach)(id, n, bridge, ip);
+        }
+        let Some(vm) = vm else {
+            return Ok(());
+        };
+        vm.net_detach(id, n, bridge, ip)
+    }
+
+    fn publish_started_ports(&self, vm: Option<&Arc<VmLink>>, id: &str, ports: &[super::ports::Binding]) -> Result<(), Error> {
+        if ports.is_empty() {
+            return Ok(());
+        }
+        let target = {
+            let st = self.lock();
+            let nets = self.lock_networks();
+            st.containers
+                .get(id)
+                .and_then(|c| resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")))
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let host_binding = bridge_host_binding(target.net.as_ref(), ports).map_err(|e| {
+            crate::diag::warn!("ports not published; container stopped", id = &id[..12], error = &e);
+            Error::BadRequest(e)
+        })?;
+        match self.start_container_ports(vm, id, ports, target.ip, host_binding) {
+            Ok(fw) => {
+                let mut st = self.lock();
+                if let Some(c) = st.containers.get_mut(id).filter(|c| c.status == Status::Running && !self.is_vm_disconnected(vm)) {
+                    c.forwards = Some(fw);
+                } else {
+                    drop(st);
+                    drop(fw);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                crate::diag::warn!("ports not published; container stopped", id = &id[..12], error = e);
+                Err(Error::Conflict(e.to_string()))
+            }
+        }
+    }
+
     /// Allocates addresses and plugs a running container into `extra` as
     /// `eth{n}`. Caller must hold `names_sync` for `id`. Does not mutate
     /// container state; returns `(net, ip, ip6)` so the caller can commit them
     /// or roll back if the container exited or ports could not be bound.
-    fn attach_network(&self, vm: &VmLink, id: &str, n: u32, extra: &ExtraNetwork, is_first: bool) -> Result<(super::network::Network, [u8; 4], Option<[u8; 16]>), Error> {
+    fn attach_network(&self, vm: Option<&Arc<VmLink>>, id: &str, n: u32, extra: &ExtraNetwork, is_first: bool) -> Result<AttachedNet, Error> {
         let net = {
             let mut nets = self.lock_networks();
             nets.settle(&extra.name).map_err(Error::Conflict)?;
             nets.find(&extra.name).cloned().ok_or_else(|| Error::NotFound(format!("network {} not found", extra.name)))?
         };
+        self.sync_internal_subnets();
         if net.driver != "bridge" {
             return Err(Error::BadRequest(format!("only bridge networks can be connected, not {}", net.driver)));
         }
@@ -7463,7 +7638,19 @@ impl Engine {
             opts.push(format!("{}=1", kiri_proto::net_opts::NO_ICC));
         }
         opts.push(format!("{}={}", kiri_proto::net_opts::NETWORK, net.name));
-        if let Err(e) = vm.net_attach(id, n, &net.bridge, ip, net.prefix, net.gateway, &names, &opts) {
+        let attached = {
+            #[cfg(test)]
+            if let Some(fixture) = self.guest_net_fixture.get() {
+                (fixture.attach)(id, n, &net.bridge, ip)
+            } else {
+                vm.ok_or_else(|| io::Error::other("the VM stopped"))
+                    .and_then(|v| v.net_attach(id, n, &net.bridge, ip, net.prefix, net.gateway, &names, &opts))
+            }
+            #[cfg(not(test))]
+            vm.ok_or_else(|| io::Error::other("the VM stopped"))
+                .and_then(|v| v.net_attach(id, n, &net.bridge, ip, net.prefix, net.gateway, &names, &opts))
+        };
+        if let Err(e) = attached {
             self.release_attached_ips(&net.name, Some(ip), ip6);
             return Err(Error::Io(e));
         }
@@ -7531,19 +7718,29 @@ impl Engine {
             let Some(n) = free_eth(c, min) else {
                 return Err(Error::Conflict(format!("container {} has no free interface number left to attach network {}", c.name, net.name)));
             };
-            let ports = if was_left_all { c.spec.ports.clone() } else { Vec::new() };
+            // Publish onto the newly connected non-internal network if the
+            // container previously had no open endpoint (either it left all
+            // networks or all prior networks were `--internal`).
+            let needs_publish = !net.internal
+                && !c.spec.ports.is_empty()
+                && c.forwards.is_none()
+                && (was_left_all || {
+                    let nets = self.lock_networks();
+                    resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")).is_none()
+                });
+            let ports = if needs_publish { c.spec.ports.clone() } else { Vec::new() };
             (n, was_left_all, ports)
         };
-        let vm = self.vm()?;
-        let (attached_net, ip, ip6) = self.attach_network(&vm, &id, n, &extra, was_left_all)?;
-        let fw = if was_left_all && !ports.is_empty() {
+        let vm = self.vm_or_test()?;
+        let (attached_net, ip, ip6) = self.attach_network(vm.as_ref(), &id, n, &extra, was_left_all)?;
+        let fw = if !ports.is_empty() && !attached_net.internal {
             let started = bridge_host_binding(Some(&attached_net), &ports)
                 .map_err(Error::BadRequest)
-                .and_then(|d| super::ports::start(vm.clone(), &id, &ports, ip, d).map_err(|e| Error::Conflict(e.to_string())));
+                .and_then(|d| self.start_container_ports(vm.as_ref(), &id, &ports, ip, d).map_err(|e| Error::Conflict(e.to_string())));
             match started {
                 Ok(fw) => Some(fw),
                 Err(e) => {
-                    let _ = vm.net_detach(&id, n, &attached_net.bridge, ip);
+                    let _ = self.detach_guest_net(vm.as_ref(), &id, n, &attached_net.bridge, ip);
                     self.release_attached_ips(&attached_net.name, Some(ip), ip6);
                     return Err(e);
                 }
@@ -7553,7 +7750,7 @@ impl Engine {
         };
         {
             let mut st = self.lock();
-            if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running && !vm.is_disconnected()) {
+            if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running && !self.is_vm_disconnected(vm.as_ref())) {
                 if was_left_all {
                     c.spec.join_first_network(extra);
                     c.ip = Some(ip);
@@ -7567,12 +7764,15 @@ impl Engine {
                     if let Some(a) = ip6 {
                         c.extra_ip6s.push((attached_net.name.clone(), a));
                     }
+                    if fw.is_some() {
+                        c.forwards = fw;
+                    }
                 }
             } else {
                 drop(st);
                 drop(fw);
-                if !vm.is_disconnected() {
-                    let _ = vm.net_detach(&id, n, &attached_net.bridge, ip);
+                if !self.is_vm_disconnected(vm.as_ref()) {
+                    let _ = self.detach_guest_net(vm.as_ref(), &id, n, &attached_net.bridge, ip);
                 }
                 self.release_attached_ips(&attached_net.name, Some(ip), ip6);
                 return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
@@ -7592,21 +7792,15 @@ impl Engine {
         let sync = self.names_sync(&id);
         let _order = sync.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let net = self.lock_networks().find(network).cloned().ok_or_else(|| Error::NotFound(format!("network {network} not found")))?;
-        enum Detached {
-            Extra {
-                n: Option<u32>,
-                ip: Option<[u8; 4]>,
-            },
-            First {
-                n: Option<u32>,
-                ip: Option<[u8; 4]>,
-                ip6: Option<[u8; 16]>,
-                old_fw: Option<super::ports::Forwards>,
-                rebind_ports: Vec<super::ports::Binding>,
-                rebind_default: Result<Option<std::net::IpAddr>, String>,
-                new_target: Option<[u8; 4]>,
-                running: bool,
-            },
+        struct Detached {
+            n: Option<u32>,
+            ip: Option<[u8; 4]>,
+            ip6: Option<[u8; 16]>,
+            old_fw: Option<super::ports::Forwards>,
+            rebind_ports: Vec<super::ports::Binding>,
+            rebind_default: Result<Option<std::net::IpAddr>, String>,
+            new_target: Option<[u8; 4]>,
+            running: bool,
         }
         let work = {
             let mut st = self.lock();
@@ -7617,14 +7811,13 @@ impl Engine {
             if c.spec.first_network_is(&net.name) && net.name == "host" {
                 return Err(Error::BadRequest("container cannot be disconnected from host network".into()));
             }
-            if c.spec.first_network_is(&net.name) {
+            let was_first = c.spec.first_network_is(&net.name);
+            let (n, ip, ip6) = if was_first {
                 let ip = c.ip.take();
                 let ip6 = c.ip6.take();
                 let n = c.first_if.take();
                 let nets = self.lock_networks();
                 c.spec.leave_first_network(|name| nets.find(name).is_some_and(|n| n.internal));
-                // The network the ports move to, not the one left.
-                let promoted_net = (!c.spec.left_all_networks).then(|| nets.find(&c.spec.network_mode).cloned()).flatten();
                 drop(nets);
                 if !c.spec.left_all_networks {
                     let promoted = c.spec.network_mode.clone();
@@ -7638,77 +7831,67 @@ impl Engine {
                         c.first_if = Some(c.extra_ifs.remove(i).1);
                     }
                 }
-                let old_fw = c.forwards.take();
-                let new_target = c.ip;
-                let running = c.status == Status::Running;
-                let rebind_ports = match &old_fw {
-                    Some(fw) if running && new_target.is_some() && !c.spec.ports.is_empty() => rebind_bindings(&c.spec.ports, &fw.bound),
-                    _ => Vec::new(),
-                };
-                let rebind_default = bridge_host_binding(promoted_net.as_ref(), &rebind_ports);
-                Detached::First { n, ip, ip6, old_fw, rebind_ports, rebind_default, new_target, running }
+                (n, ip, ip6)
             } else {
                 let Some(pos) = c.spec.extra_networks.iter().position(|x| x.name == net.name) else {
                     return Err(Error::NotFound(format!("container {} is not connected to network {}", &id[..12], net.name)));
                 };
                 c.spec.extra_networks.remove(pos);
                 let ip = c.extra_ips.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ips.remove(i).1);
-                if let Some(i) = c.extra_ip6s.iter().position(|(x, _)| *x == net.name) {
-                    let (_, a) = c.extra_ip6s.remove(i);
-                    self.lock_networks().release6(&net.name, a);
-                }
+                let ip6 = c.extra_ip6s.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ip6s.remove(i).1);
                 let n = c.extra_ifs.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ifs.remove(i).1);
-                Detached::Extra { n, ip }
-            }
-        };
-        match work {
-            Detached::Extra { n, ip } => {
-                self.save();
-                if let Some(ip) = ip {
-                    let unplugged = match (self.awake(), n) {
-                        (Some(vm), Some(n)) => vm.net_detach(&id, n, &net.bridge, ip),
-                        _ => Ok(()),
-                    };
-                    // The network is gone from the container either way: its
-                    // address goes back too, or the network can never be removed.
-                    self.release_ip(&net.name, ip);
-                    unplugged?;
+                (n, ip, ip6)
+            };
+            let detached_fw = c.forwards.as_ref().is_some_and(|fw| {
+                ip.is_some_and(|a| fw.target_ip == a) || (was_first && fw.target_ip == [0; 4])
+            });
+            let old_fw = if detached_fw { c.forwards.take() } else { None };
+            let running = c.status == Status::Running;
+            let next_target = if old_fw.is_some() && running && !c.spec.ports.is_empty() {
+                let nets = self.lock_networks();
+                resolve_forwarding_target(c, &nets, cfg!(target_os = "linux"))
+            } else {
+                None
+            };
+            let (new_target, rebind_ports, rebind_default) = match (&old_fw, next_target) {
+                (Some(fw), Some(target)) => {
+                    let rebind_ports = rebind_bindings(&c.spec.ports, &fw.bound);
+                    let rebind_default = bridge_host_binding(target.net.as_ref(), &rebind_ports);
+                    (Some(target.ip), rebind_ports, rebind_default)
                 }
-            }
-            Detached::First { n, ip, ip6, old_fw, rebind_ports, rebind_default, new_target, running } => {
-                // Closing listeners joins their threads: never under self.lock().
-                drop(old_fw);
-                let unplugged = match (self.awake(), n, ip) {
-                    (Some(vm), Some(n), Some(ip)) => vm.net_detach(&id, n, &net.bridge, ip),
-                    _ => Ok(()),
-                };
-                self.release_attached_ips(&net.name, ip, ip6);
-                if unplugged.is_ok()
-                    && running
-                    && !rebind_ports.is_empty()
-                    && let (Some(vm), Some(target)) = (self.awake(), new_target)
-                {
-                    match rebind_default.map_err(io::Error::other).and_then(|d| super::ports::start(vm.clone(), &id, &rebind_ports, target, d)) {
-                        Ok(mut fw) => {
-                            let mut st = self.lock();
-                            if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running && c.ip == Some(target) && !vm.is_disconnected()) {
-                                restore_binding_host_ports(&c.spec.ports, &rebind_ports, &mut fw.bound);
-                                c.forwards = Some(fw);
-                            } else {
-                                drop(st);
-                                drop(fw);
-                            }
-                        }
-                        Err(e) => crate::diag::warn!("published ports could not be moved after network disconnect", id = &id[..12], error = e),
+                _ => (None, Vec::new(), Ok(None)),
+            };
+            Detached { n, ip, ip6, old_fw, rebind_ports, rebind_default, new_target, running }
+        };
+        // Closing listeners joins their threads: never under self.lock().
+        drop(work.old_fw);
+        let unplugged = match (self.awake_or_test(), work.n, work.ip) {
+            (Some(vm), Some(n), Some(ip)) => self.detach_guest_net(vm.as_ref(), &id, n, &net.bridge, ip),
+            _ => Ok(()),
+        };
+        self.release_attached_ips(&net.name, work.ip, work.ip6);
+        if unplugged.is_ok()
+            && work.running
+            && !work.rebind_ports.is_empty()
+            && let (Some(vm), Some(target)) = (self.awake_or_test(), work.new_target)
+        {
+            match work.rebind_default.map_err(io::Error::other).and_then(|d| self.start_container_ports(vm.as_ref(), &id, &work.rebind_ports, target, d)) {
+                Ok(mut fw) => {
+                    let mut st = self.lock();
+                    if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running && c.has_attached_ip(target) && !self.is_vm_disconnected(vm.as_ref())) {
+                        restore_binding_host_ports(&c.spec.ports, &work.rebind_ports, &mut fw.bound);
+                        c.forwards = Some(fw);
+                    } else {
+                        drop(st);
+                        drop(fw);
                     }
                 }
-                self.save();
-                self.emit_network("disconnect", &net, &id);
-                unplugged?;
-                return Ok(());
+                Err(e) => crate::diag::warn!("published ports could not be moved after network disconnect", id = &id[..12], error = e),
             }
         }
+        self.save();
         self.emit_network("disconnect", &net, &id);
+        unplugged?;
         Ok(())
     }
 
@@ -7838,15 +8021,15 @@ impl Engine {
             if c.spec.network_mode.starts_with("container:") && !ports.is_empty() {
                 return Err(Error::BadRequest("conflicting options: port publishing and the container type network mode".into()));
             }
-            let target = port_forward_target(&c.spec.network_mode, c.ip, cfg!(target_os = "linux"));
-            // One snapshot of the network the ports forward into, for the new
-            // ports and the old ones put back. State, then networks.
-            let forwarding = if c.status == Status::Running && !ports.is_empty() && let Some(target) = target {
+            let forwarding = if c.status == Status::Running && !ports.is_empty() {
                 let nets = self.lock_networks();
-                let net = nets.find(&c.spec.network_mode);
-                let new_default = bridge_host_binding(net, &ports).map_err(Error::BadRequest)?;
-                let old_default = bridge_host_binding(net, &c.spec.ports);
-                Some((target, new_default, old_default))
+                if let Some(target) = resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")) {
+                    let new_default = bridge_host_binding(target.net.as_ref(), &ports).map_err(Error::BadRequest)?;
+                    let old_default = bridge_host_binding(target.net.as_ref(), &c.spec.ports);
+                    Some((target.ip, new_default, old_default))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -7857,11 +8040,11 @@ impl Engine {
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
         if let Some((target, new_default, old_default)) = forwarding {
-            let vm = self.vm()?;
-            match super::ports::start(vm.clone(), &id, &ports, target, new_default) {
+            let vm = self.vm_or_test()?;
+            match self.start_container_ports(vm.as_ref(), &id, &ports, target, new_default) {
                 Ok(fw) => {
                     let mut st = self.lock();
-                    let stale = if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running && !vm.is_disconnected()) {
+                    let stale = if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running && !self.is_vm_disconnected(vm.as_ref())) {
                         c.forwards.replace(fw)
                     } else {
                         Some(fw)
@@ -7874,7 +8057,7 @@ impl Engine {
                     let back = match old_default {
                         Ok(default) if !old_ports.is_empty() => {
                             let rebind_ports = rebind_bindings(&old_ports, &old_bound);
-                            match super::ports::start(vm.clone(), &id, &rebind_ports, target, default) {
+                            match self.start_container_ports(vm.as_ref(), &id, &rebind_ports, target, default) {
                                 Ok(mut fw) => {
                                     restore_binding_host_ports(&old_ports, &rebind_ports, &mut fw.bound);
                                     Some(fw)
@@ -7894,7 +8077,7 @@ impl Engine {
                     let mut st = self.lock();
                     let stale = if let Some(c) = st.containers.get_mut(&id) {
                         c.spec.ports = old_ports;
-                        if c.status == Status::Running && !vm.is_disconnected() {
+                        if c.status == Status::Running && !self.is_vm_disconnected(vm.as_ref()) {
                             std::mem::replace(&mut c.forwards, back)
                         } else {
                             back
@@ -13053,6 +13236,516 @@ mod leave_first_network_tests {
         }))
         .unwrap();
         assert!(!s.left_all_networks);
+    }
+}
+
+#[cfg(test)]
+mod internal_port_isolation_tests {
+    use super::*;
+    use super::super::network::{parse_ipam, Settings, HOST_BINDING_OPT};
+    use super::super::ports::{Binding, Forwards};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_image() -> Image {
+        Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        }
+    }
+
+    fn setup_engine(
+        name: &str,
+        nets: &[(&str, bool, Option<&str>)],
+        primary_net: &str,
+        ports: Vec<Binding>,
+    ) -> (Arc<Engine>, String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kiri-internal-ports-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = boot_without_vm(&dir);
+        for (i, (net_name, internal, host_bind)) in nets.iter().enumerate() {
+            let ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": format!("10.97.{i}.0/24")}]})).unwrap();
+            let options = match host_bind {
+                Some(ip) => serde_json::json!({ HOST_BINDING_OPT: ip }),
+                None => serde_json::json!({}),
+            };
+            engine
+                .lock_networks()
+                .create(net_name, Settings { ipam, internal: *internal, options, ..Default::default() })
+                .unwrap();
+        }
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "30"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": primary_net, "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        spec.ports = ports;
+        let id = engine.create(Some("probe".into()), spec, &test_image()).unwrap();
+        (engine, id, dir)
+    }
+
+    fn http_binding(host_port: u16) -> Binding {
+        Binding { container_port: 80, proto: "tcp".into(), host_ip: String::new(), host_port }
+    }
+
+    #[test]
+    fn internal_only_endpoints_never_resolve_host_port_forwards() {
+        let (engine, id, dir) = setup_engine(
+            "resolve",
+            &[("int-a", true, None), ("open-b", false, Some("127.0.0.1")), ("open-c", false, None)],
+            "int-a",
+            vec![http_binding(8080)],
+        );
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            c.ip = Some([10, 97, 0, 2]);
+            c.first_if = Some(0);
+        }
+        {
+            let st = engine.lock();
+            let nets = engine.lock_networks();
+            let c = &st.containers[&id];
+            let primary = nets.find("int-a");
+            assert!(resolve_forwarding_target(c, &nets, false).is_none());
+            assert!(resolve_forwarding_target(c, &nets, true).is_none());
+            assert!(prospective_forwarding_network(&c.spec, primary, &nets).is_none());
+        }
+
+        // Attaching open-b routes host forwarding onto open-b rather than primary int-a.
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.spec.extra_networks.push(ExtraNetwork { name: "open-b".into(), ..Default::default() });
+            c.extra_ips.push(("open-b".into(), [10, 97, 1, 2]));
+            c.extra_ifs.push(("open-b".into(), 1));
+        }
+        {
+            let st = engine.lock();
+            let nets = engine.lock_networks();
+            let c = &st.containers[&id];
+            let primary = nets.find("int-a");
+            let ft = resolve_forwarding_target(c, &nets, false).expect("open extra network publishes ports");
+            assert_eq!(ft.ip, [10, 97, 1, 2]);
+            assert_eq!(ft.net.as_ref().map(|n| n.name.as_str()), Some("open-b"));
+            assert_eq!(
+                prospective_forwarding_network(&c.spec, primary, &nets).as_ref().map(|n| n.name.as_str()),
+                Some("open-b")
+            );
+        }
+
+        // Open container still resolves normally on macOS & Linux.
+        let (open_eng, open_id, open_dir) = setup_engine("resolve-open", &[("open-only", false, None)], "open-only", vec![http_binding(8081)]);
+        {
+            let mut st = open_eng.lock();
+            let c = st.containers.get_mut(&open_id).unwrap();
+            c.status = Status::Running;
+            c.ip = Some([10, 97, 0, 2]);
+            c.first_if = Some(0);
+            let nets = open_eng.lock_networks();
+            for linux in [false, true] {
+                let ft = resolve_forwarding_target(c, &nets, linux).unwrap();
+                assert_eq!(ft.ip, [10, 97, 0, 2]);
+                assert_eq!(ft.net.as_ref().map(|n| n.name.as_str()), Some("open-only"));
+            }
+            // host mode behaves identically to port_forward_target.
+            c.spec.network_mode = "host".into();
+            assert_eq!(resolve_forwarding_target(c, &nets, false).map(|t| t.ip), Some([127, 0, 0, 1]));
+            assert!(resolve_forwarding_target(c, &nets, true).is_none());
+        }
+        drop(open_eng);
+        let _ = std::fs::remove_dir_all(open_dir);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn internal_only_container_start_and_set_ports_skip_host_publishing() {
+        let (engine, id, dir) = setup_engine(
+            "start-skip",
+            &[("int-net", true, None), ("int-two", true, None)],
+            "int-net",
+            vec![http_binding(18080)],
+        );
+        let publish_calls = Arc::new(AtomicUsize::new(0));
+        let publish_calls_c = publish_calls.clone();
+        let attach_calls = Arc::new(AtomicUsize::new(0));
+        let attach_calls_c = attach_calls.clone();
+        engine
+            .guest_net_fixture
+            .set(GuestNetFixture {
+                attach: Box::new(move |_, _, _, _| {
+                    attach_calls_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, _, _, _| {
+                    publish_calls_c.fetch_add(1, Ordering::SeqCst);
+                    panic!("--internal container must never invoke host port publisher");
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let int_ip = engine.lock_networks().allocate_avoiding("int-net", &[]).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            c.ip = Some(int_ip);
+            c.first_if = Some(0);
+        }
+
+        // Start's port publisher must succeed without binding host ports or setting c.forwards.
+        engine.publish_started_ports(None, &id, &[http_binding(18080)]).unwrap();
+        assert_eq!(publish_calls.load(Ordering::SeqCst), 0);
+        assert!(engine.lock().containers[&id].forwards.is_none());
+        assert_eq!(engine.lock().containers[&id].spec.ports, vec![http_binding(18080)]);
+
+        // Connecting a second --internal network must also keep ports unpublished.
+        engine.connect("int-two", &id, Vec::new(), String::new(), String::new(), String::new()).unwrap();
+        assert_eq!(attach_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(publish_calls.load(Ordering::SeqCst), 0);
+        assert!(engine.lock().containers[&id].forwards.is_none());
+
+        // `kiri set-ports` updates stored bindings while staying unpublished while only on --internal networks.
+        engine.set_ports(&id, vec![http_binding(18081)]).unwrap();
+        assert_eq!(publish_calls.load(Ordering::SeqCst), 0);
+        assert!(engine.lock().containers[&id].forwards.is_none());
+        assert_eq!(engine.lock().containers[&id].spec.ports, vec![http_binding(18081)]);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn connect_open_to_internal_container_publishes_and_rolls_back_on_conflict() {
+        let (engine, id, dir) = setup_engine(
+            "connect-open",
+            &[("int-net", true, None), ("open-net", false, Some("127.0.0.1"))],
+            "int-net",
+            vec![http_binding(0)],
+        );
+        let fail_publish = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_publish_c = fail_publish.clone();
+        let attach_calls = Arc::new(AtomicUsize::new(0));
+        let attach_calls_c = attach_calls.clone();
+        let detach_calls = Arc::new(AtomicUsize::new(0));
+        let detach_calls_c = detach_calls.clone();
+        let dropped_count = Arc::new(AtomicUsize::new(0));
+        let dropped_count_c = dropped_count.clone();
+        let seen_targets = Arc::new(Mutex::new(Vec::<([u8; 4], Option<IpAddr>)>::new()));
+        let seen_targets_c = seen_targets.clone();
+
+        engine
+            .guest_net_fixture
+            .set(GuestNetFixture {
+                attach: Box::new(move |_, _, _, _| {
+                    attach_calls_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                detach: Box::new(move |_, _, _, _| {
+                    detach_calls_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                publish: Box::new(move |_, ports, target_ip, default_ip| {
+                    seen_targets_c.lock().unwrap().push((target_ip, default_ip));
+                    if fail_publish_c.load(Ordering::SeqCst) {
+                        return Err(io::Error::new(io::ErrorKind::AddrInUse, "port is already allocated"));
+                    }
+                    let listener = TcpListener::bind("127.0.0.1:0")?;
+                    let bound_port = listener.local_addr()?.port();
+                    let bound = ports.iter().map(|b| (b.clone(), "127.0.0.1".into(), bound_port)).collect();
+                    let drops = dropped_count_c.clone();
+                    Ok(Forwards::test_dummy_for(target_ip, bound, Some(listener), move || {
+                        drops.fetch_add(1, Ordering::SeqCst);
+                    }))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let int_ip = engine.lock_networks().allocate_avoiding("int-net", &[]).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            c.ip = Some(int_ip);
+            c.first_if = Some(0);
+        }
+
+        // 1. Port conflict rolls back guest attachment and IP allocation.
+        let err = engine.connect("open-net", &id, Vec::new(), "10.97.1.44".into(), String::new(), String::new()).unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+        assert_eq!(attach_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(detach_calls.load(Ordering::SeqCst), 1);
+        assert!(engine.lock().containers[&id].extra_ips.is_empty());
+        assert!(engine.lock().containers[&id].forwards.is_none());
+        engine.lock_networks().reserve("open-net", [10, 97, 1, 44]).expect("rolled back IP returns to pool");
+        engine.lock_networks().release("open-net", [10, 97, 1, 44]);
+
+        // 2. When the port is free, connect binds the host port routing onto open-net's IP.
+        fail_publish.store(false, Ordering::SeqCst);
+        engine.connect("open-net", &id, Vec::new(), "10.97.1.44".into(), String::new(), String::new()).unwrap();
+        let bound_port = {
+            let st = engine.lock();
+            let c = &st.containers[&id];
+            let fw = c.forwards.as_ref().expect("connect on open network published ports");
+            assert_eq!(fw.target_ip, [10, 97, 1, 44]);
+            fw.bound[0].2
+        };
+        assert_eq!(
+            *seen_targets.lock().unwrap(),
+            vec![
+                ([10, 97, 1, 44], Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+                ([10, 97, 1, 44], Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            ]
+        );
+        assert_eq!(
+            TcpListener::bind(("127.0.0.1", bound_port)).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse,
+            "published host port must stay bound while open-net is attached"
+        );
+
+        // Disconnecting open-net leaves only int-net: tears down listener rather than rebinding to int-net.
+        engine.disconnect("open-net", &id).unwrap();
+        assert!(engine.lock().containers[&id].forwards.is_none());
+        assert_eq!(dropped_count.load(Ordering::SeqCst), 1);
+        assert_eq!(seen_targets.lock().unwrap().len(), 2, "must not rebind onto internal int-net");
+        TcpListener::bind(("127.0.0.1", bound_port)).expect("host port released once last open network disconnected");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_plus_internal_disconnect_tears_down_host_ports_and_does_not_rebind() {
+        // Primary open + extra internal -> disconnect primary open tears down host listener instead of rebinding to promoted internal network.
+        let (engine, id, dir) = setup_engine(
+            "open-primary-disconnect",
+            &[("open-net", false, None), ("int-net", true, None), ("int-two", true, None)],
+            "open-net",
+            vec![http_binding(0)],
+        );
+        let publish_calls = Arc::new(AtomicUsize::new(0));
+        let publish_calls_c = publish_calls.clone();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_c = dropped.clone();
+        engine
+            .guest_net_fixture
+            .set(GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target_ip, _| {
+                    publish_calls_c.fetch_add(1, Ordering::SeqCst);
+                    let listener = TcpListener::bind("127.0.0.1:0")?;
+                    let bound_port = listener.local_addr()?.port();
+                    let bound = ports.iter().map(|b| (b.clone(), "127.0.0.1".into(), bound_port)).collect();
+                    let d = dropped_c.clone();
+                    Ok(Forwards::test_dummy_for(target_ip, bound, Some(listener), move || {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let open_ip = engine.lock_networks().allocate_avoiding("open-net", &[]).unwrap();
+        let int_ip = engine.lock_networks().allocate_avoiding("int-net", &[]).unwrap();
+        let int2_ip = engine.lock_networks().allocate_avoiding("int-two", &[]).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            c.ip = Some(open_ip);
+            c.first_if = Some(0);
+            c.spec.extra_networks.push(ExtraNetwork { name: "int-net".into(), ..Default::default() });
+            c.spec.extra_networks.push(ExtraNetwork { name: "int-two".into(), ..Default::default() });
+            c.extra_ips = vec![("int-net".into(), int_ip), ("int-two".into(), int2_ip)];
+            c.extra_ifs = vec![("int-net".into(), 1), ("int-two".into(), 2)];
+        }
+        engine.publish_started_ports(None, &id, &[http_binding(0)]).unwrap();
+        let bound_port = {
+            let st = engine.lock();
+            let fw = st.containers[&id].forwards.as_ref().unwrap();
+            assert_eq!(fw.target_ip, open_ip);
+            fw.bound[0].2
+        };
+
+        // Disconnecting an extra internal network leaves open forwarding untouched.
+        engine.disconnect("int-two", &id).unwrap();
+        assert_eq!(engine.lock().containers[&id].forwards.as_ref().unwrap().target_ip, open_ip);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        // Disconnecting the primary open network promotes int-net and tears down host port bindings cleanly.
+        engine.disconnect("open-net", &id).unwrap();
+        {
+            let st = engine.lock();
+            let c = &st.containers[&id];
+            assert_eq!(c.spec.network_mode, "int-net");
+            assert_eq!(c.ip, Some(int_ip));
+            assert!(c.forwards.is_none(), "forwards must be torn down instead of moving to int-net");
+        }
+        assert_eq!(publish_calls.load(Ordering::SeqCst), 1, "must not rebind onto internal int-net");
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        TcpListener::bind(("127.0.0.1", bound_port)).expect("listener must be unbound on host");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disconnect_open_rebinds_to_remaining_open_network_skipping_internal() {
+        let (engine, id, dir) = setup_engine(
+            "rebind-skip-internal",
+            &[("open-one", false, None), ("int-net", true, None), ("open-two", false, Some("127.0.0.1"))],
+            "open-one",
+            vec![http_binding(0)],
+        );
+        let recorded = Arc::new(Mutex::new(Vec::<([u8; 4], u16, Option<IpAddr>)>::new()));
+        let recorded_c = recorded.clone();
+        engine
+            .guest_net_fixture
+            .set(GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target_ip, default_ip| {
+                    let listener = TcpListener::bind(("127.0.0.1", ports[0].host_port))?;
+                    let bound_port = listener.local_addr()?.port();
+                    recorded_c.lock().unwrap().push((target_ip, bound_port, default_ip));
+                    let bound = ports.iter().map(|b| (b.clone(), "127.0.0.1".into(), bound_port)).collect();
+                    Ok(Forwards::test_dummy_for(target_ip, bound, Some(listener), || {}))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let ip1 = engine.lock_networks().allocate_avoiding("open-one", &[]).unwrap();
+        let int_ip = engine.lock_networks().allocate_avoiding("int-net", &[]).unwrap();
+        let ip2 = engine.lock_networks().allocate_avoiding("open-two", &[]).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            c.ip = Some(ip1);
+            c.first_if = Some(0);
+            c.spec.extra_networks.push(ExtraNetwork { name: "int-net".into(), ..Default::default() });
+            c.spec.extra_networks.push(ExtraNetwork { name: "open-two".into(), ..Default::default() });
+            c.extra_ips = vec![("int-net".into(), int_ip), ("open-two".into(), ip2)];
+            c.extra_ifs = vec![("int-net".into(), 1), ("open-two".into(), 2)];
+        }
+        engine.publish_started_ports(None, &id, &[http_binding(0)]).unwrap();
+        let port = engine.lock().containers[&id].forwards.as_ref().unwrap().bound[0].2;
+
+        // Disconnecting open-one promotes open-two (skipping int-net) and moves the listener preserving the ephemeral port.
+        engine.disconnect("open-one", &id).unwrap();
+        {
+            let st = engine.lock();
+            let c = &st.containers[&id];
+            assert_eq!(c.spec.network_mode, "open-two");
+            assert_eq!(c.ip, Some(ip2));
+            let fw = c.forwards.as_ref().unwrap();
+            assert_eq!(fw.target_ip, ip2);
+            assert_eq!(fw.bound[0].2, port);
+        }
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![(ip1, port, None), (ip2, port, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))]
+        );
+
+        // `kiri set-ports` on open-two + int-net updates ports onto open-two, then clears them.
+        engine.set_ports(&id, vec![Binding { container_port: 8080, proto: "tcp".into(), host_ip: String::new(), host_port: 0 }]).unwrap();
+        {
+            let st = engine.lock();
+            let fw = st.containers[&id].forwards.as_ref().unwrap();
+            assert_eq!(fw.target_ip, ip2);
+            assert_eq!(fw.bound[0].0.container_port, 8080);
+        }
+        engine.set_ports(&id, Vec::new()).unwrap();
+        assert!(engine.lock().containers[&id].forwards.is_none());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn internal_primary_with_open_extra_routes_ports_only_to_open_and_survives_internal_disconnect() {
+        let (engine, id, dir) = setup_engine(
+            "int-primary-open-extra",
+            &[("int-net", true, None), ("open-net", false, Some("127.0.0.1"))],
+            "int-net",
+            vec![http_binding(0)],
+        );
+        let publish_calls = Arc::new(AtomicUsize::new(0));
+        let publish_calls_c = publish_calls.clone();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_c = dropped.clone();
+        engine
+            .guest_net_fixture
+            .set(GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target_ip, default_ip| {
+                    publish_calls_c.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(default_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+                    let listener = TcpListener::bind("127.0.0.1:0")?;
+                    let bound_port = listener.local_addr()?.port();
+                    let bound = ports.iter().map(|b| (b.clone(), "127.0.0.1".into(), bound_port)).collect();
+                    let d = dropped_c.clone();
+                    Ok(Forwards::test_dummy_for(target_ip, bound, Some(listener), move || {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let int_ip = engine.lock_networks().allocate_avoiding("int-net", &[]).unwrap();
+        let open_ip = engine.lock_networks().allocate_avoiding("open-net", &[]).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            c.ip = Some(int_ip);
+            c.first_if = Some(0);
+            c.spec.extra_networks.push(ExtraNetwork { name: "open-net".into(), ..Default::default() });
+            c.extra_ips = vec![("open-net".into(), open_ip)];
+            c.extra_ifs = vec![("open-net".into(), 1)];
+        }
+        engine.publish_started_ports(None, &id, &[http_binding(0)]).unwrap();
+        let bound_port = {
+            let st = engine.lock();
+            let fw = st.containers[&id].forwards.as_ref().unwrap();
+            assert_eq!(fw.target_ip, open_ip, "must publish onto open-net even when primary is --internal");
+            fw.bound[0].2
+        };
+
+        // Leaving primary int-net promotes open-net without dropping or rebinding active host ports.
+        engine.disconnect("int-net", &id).unwrap();
+        assert_eq!(engine.lock().containers[&id].spec.network_mode, "open-net");
+        assert_eq!(engine.lock().containers[&id].forwards.as_ref().unwrap().target_ip, open_ip);
+        assert_eq!(publish_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        // Now leaving open-net tears down the host listener.
+        engine.disconnect("open-net", &id).unwrap();
+        assert!(engine.lock().containers[&id].forwards.is_none());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        TcpListener::bind(("127.0.0.1", bound_port)).expect("host port unbound after open-net disconnect");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

@@ -198,6 +198,9 @@ pub fn is_port_affecting_request(head: &[u8]) -> bool {
     }
     let path = path.split('?').next().unwrap_or(path);
     path.contains("/containers")
+        || (method == "POST"
+            && path.contains("/networks/")
+            && (path.ends_with("/connect") || path.ends_with("/disconnect")))
         || matches!(path, "/kiri/stop" | "/kiri/sleep" | "/kiri/wake")
 }
 
@@ -1250,7 +1253,10 @@ mod tests {
         assert!(is_port_affecting_request(b"POST /containers/abc123/stop?t=10 HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"DELETE /v1.47/containers/abc123?force=1 HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"POST /kiri/containers/abc123/ports HTTP/1.1\r\n"));
+        assert!(is_port_affecting_request(b"POST /v1.47/networks/open/connect HTTP/1.1\r\n"));
+        assert!(is_port_affecting_request(b"POST /networks/open/disconnect?force=1 HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"POST /kiri/stop HTTP/1.1\r\n"));
+        assert!(!is_port_affecting_request(b"POST /v1.47/networks/create HTTP/1.1\r\n"));
         assert!(!is_port_affecting_request(b"GET /containers/json?all=1 HTTP/1.1\r\n"));
         assert!(!is_port_affecting_request(b"GET /_ping HTTP/1.1\r\n"));
         assert!(!is_port_affecting_request(b"POST /kiri/win-ports HTTP/1.1\r\n"));
