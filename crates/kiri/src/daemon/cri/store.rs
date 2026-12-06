@@ -165,7 +165,7 @@ pub struct CtrRec {
     pub ipc_host: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Records {
     pub pods: BTreeMap<String, PodRec>,
     pub containers: BTreeMap<String, CtrRec>,
@@ -177,12 +177,31 @@ pub struct Store {
     recs: Mutex<Records>,
 }
 
+fn load_or_quarantine(path: &Path) -> Option<Records> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return None,
+    };
+    if let Ok(recs) = serde_json::from_slice::<Records>(&bytes) {
+        return Some(recs);
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let corrupt = path.with_file_name(format!("{name}.corrupt-{}", now()));
+        let _ = std::fs::rename(path, &corrupt);
+    }
+    None
+}
+
 impl Store {
     /// The records in `<data>/containerd/cri.json`; nothing ran on: pods
     /// are not ready, running containers have exited.
     pub fn open(data: &Path) -> Store {
         let file = data.join("containerd").join("cri.json");
-        let mut recs: Records = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let prev = file.with_extension("json.prev");
+        let mut recs = load_or_quarantine(&file)
+            .or_else(|| load_or_quarantine(&prev))
+            .unwrap_or_default();
         let now = now();
         for p in recs.pods.values_mut() {
             p.ready = false;
@@ -197,7 +216,7 @@ impl Store {
             }
         }
         let s = Store { file: Some(file), recs: Mutex::new(recs) };
-        s.save(&s.lock());
+        let _ = s.save(&s.lock());
         s
     }
 
@@ -205,24 +224,58 @@ impl Store {
         self.recs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes the records out (the caller holds the lock).
-    pub fn save(&self, r: &Records) {
-        let Some(file) = &self.file else { return };
-        let Ok(bytes) = serde_json::to_vec(r) else { return };
+    /// Writes the records out atomically (the caller holds the lock),
+    /// keeping the previous good copy at `cri.json.prev`.
+    pub fn save(&self, r: &Records) -> Result<(), Status> {
+        use std::io::Write;
+        let Some(file) = &self.file else { return Ok(()) };
+        let bytes = serde_json::to_vec(r).map_err(|e| Status::internal(format!("serialize cri store: {e}")))?;
         if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir).map_err(|e| Status::internal(format!("create cri store dir: {e}")))?;
         }
         let tmp = file.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, file);
+        let prev = file.with_extension("json.prev");
+        let write_tmp = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_tmp {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Status::internal(format!("write cri store: {e}")));
         }
+        let backed_up = match std::fs::rename(file, &prev) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Status::internal(format!("backup cri store: {e}")));
+            }
+        };
+        if let Err(e) = std::fs::rename(&tmp, file) {
+            if backed_up {
+                let _ = std::fs::rename(&prev, file);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Status::internal(format!("commit cri store: {e}")));
+        }
+        if let Some(dir) = file.parent()
+            && let Ok(d) = std::fs::File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
+        Ok(())
     }
 
-    /// Changes the records and writes them out.
+    /// Changes the records and writes them out; on save failure, in-memory
+    /// state stays unchanged.
     pub fn mutate<T>(&self, f: impl FnOnce(&mut Records) -> Result<T, Status>) -> Result<T, Status> {
         let mut r = self.lock();
-        let out = f(&mut r)?;
-        self.save(&r);
+        let mut next = r.clone();
+        let out = f(&mut next)?;
+        self.save(&next)?;
+        *r = next;
         Ok(out)
     }
 }
