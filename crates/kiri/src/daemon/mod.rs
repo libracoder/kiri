@@ -53,6 +53,8 @@ mod meta;
 mod names;
 pub mod pipedial;
 mod nativebuild;
+#[cfg(target_os = "linux")]
+pub(crate) mod netns;
 mod network;
 #[cfg(target_os = "macos")]
 pub(crate) mod nfs;

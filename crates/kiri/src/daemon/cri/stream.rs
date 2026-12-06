@@ -701,11 +701,11 @@ fn error_stream_fits(errors: &HashMap<String, u32>, rid: &str) -> bool {
 /// each data stream a TCP connection to the pod's port, through the
 /// guest's relay (`Engine::relay_to`).
 fn spdy_forward(ctx: &Arc<Ctx>, pod: &str, ports: &[i32], mut r: Box<dyn Read + Send>, w: Box<dyn Write + Send>, close: Box<dyn Fn() + Send + Sync>) -> io::Result<()> {
-    let ip: [u8; 4] = {
+    let (ip, host_network): ([u8; 4], bool) = {
         let recs = ctx.cri.store.lock();
         match recs.pods.get(pod) {
-            Some(p) if p.host_network() => [127, 0, 0, 1],
-            Some(p) => p.ip.parse::<std::net::Ipv4Addr>().map(|a| a.octets()).unwrap_or([127, 0, 0, 1]),
+            Some(p) if p.host_network() => ([127, 0, 0, 1], true),
+            Some(p) => (p.ip.parse::<std::net::Ipv4Addr>().map(|a| a.octets()).unwrap_or([127, 0, 0, 1]), false),
             None => {
                 close();
                 return Ok(());
@@ -749,16 +749,38 @@ fn spdy_forward(ctx: &Arc<Ctx>, pod: &str, ports: &[i32], mut r: Box<dyn Read + 
                                 continue;
                             }
                         };
-                        let relay = match ctx.engine.relay_to(ip, port) {
-                            Ok(s) => s,
+                        // Piece 3x: in Linux node mode, dial inside the pod's
+                        // pinned netns from a short-lived setns thread (or
+                        // 127.0.0.1 for hostNetwork). Desktop/VM keeps relay_to.
+                        #[cfg(target_os = "linux")]
+                        let dialed: io::Result<(std::fs::File, Option<kiri_vmm::VsockStream>)> = if crate::node::node_mode() {
+                            let fd_res = if host_network {
+                                crate::daemon::netns::dial_tcp_host(port, Duration::from_secs(10))
+                            } else {
+                                let pin = crate::daemon::netns::pod_pin_path(pod);
+                                crate::daemon::netns::dial_tcp_in_pin(&pin, port, Duration::from_secs(10))
+                            };
+                            fd_res.map(|fd| (std::fs::File::from(fd), None))
+                        } else {
+                            ctx.engine.relay_to(ip, port).and_then(|s| {
+                                let f = s.fd.try_clone().map(std::fs::File::from)?;
+                                Ok((f, Some(s)))
+                            })
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let dialed: io::Result<(std::fs::File, Option<kiri_vmm::VsockStream>)> = {
+                            let _ = host_network;
+                            ctx.engine.relay_to(ip, port).and_then(|s| {
+                                let f = s.fd.try_clone().map(std::fs::File::from)?;
+                                Ok((f, Some(s)))
+                            })
+                        };
+                        let (file, relay) = match dialed {
+                            Ok(v) => v,
                             Err(e) => {
                                 fail_forward(&out, err_id, stream, &format!("error forwarding port {port} to pod {pod}: {e}"));
                                 continue;
                             }
-                        };
-                        let Ok(file) = relay.fd.try_clone().map(std::fs::File::from) else {
-                            fail_forward(&out, err_id, stream, "relay failed");
-                            continue;
                         };
                         let Ok(writer) = file.try_clone() else { continue };
                         conns.lock().unwrap_or_else(|e| e.into_inner()).insert(stream, writer);
