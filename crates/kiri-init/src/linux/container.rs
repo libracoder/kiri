@@ -180,6 +180,11 @@ impl Process {
         }
     }
 
+    /// The container's cgroup directory (if it has one).
+    pub fn cgroup(&self) -> Option<&Path> {
+        self.teardown.as_ref().map(|t| t.cgroup.as_path())
+    }
+
     /// `CancelStart`: a container stopped or removed before its root is in
     /// place. A child still making its root is killed now (its start then
     /// fails, see `settle_roots`); one filling a volume is marked, and
@@ -711,7 +716,18 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     )?;
     let base = paths.containers.join(spec.id);
 
-    let cgroup = paths.cgroup.join(spec.id);
+    let cgroup = match host.cgroup_parent.as_deref() {
+        Some(parent) => {
+            let parent_dir = super::ensure_cgroup_parent(&paths.cgroup_root, parent)?;
+            let cg = parent_dir.join(spec.id);
+            if let Some(data_root) = paths.containers.parent() {
+                super::record_extra_cgroup(data_root, &cg);
+            }
+            let _ = fs::write(base.join("cgroup"), cg.as_os_str().as_encoded_bytes());
+            cg
+        }
+        None => paths.cgroup.join(spec.id),
+    };
     let remove = spec.flags & run_flags::REMOVE != 0;
     let undo = Teardown { base: base.clone(), cgroup: cgroup.clone(), remove, loop_mounts: Vec::new() };
     // A restart that fails must not take the stopped container's files with it.
@@ -722,7 +738,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     // A previous run may have left sub-cgroups (Kubernetes, Docker in
     // Docker make them); its cgroup would then refuse processes.
     remove_cgroup(&cgroup);
-    if !paths.cgroup.is_dir() {
+    if host.cgroup_parent.is_none() && !paths.cgroup.is_dir() {
         super::containers_cgroup(&paths.cgroup);
     }
     let _ = fs::create_dir(&cgroup);
@@ -1610,7 +1626,7 @@ pub(super) fn mount_rootfs_opts_labeled(
 }
 
 /// Starts a process inside a running container: same namespaces, same cgroup.
-pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile: &[u8]) -> io::Result<Process> {
+pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup: &Path, profile: &[u8]) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
@@ -1628,7 +1644,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         (ns("mnt")?, libc::CLONE_NEWNS),
     ];
     let cgroup_ns = ns("cgroup")?;
-    let cgroup_fd = fs::File::open(paths.cgroup.join(spec.container_id))?;
+    let cgroup_fd = fs::File::open(cgroup)?;
     // A container that manages its own cgroups (Docker in Docker, BuildKit)
     // moves its processes into sub-cgroups, after which its own cgroup takes
     // no processes. Join the one its init lives in, as runc does. Looked up
@@ -1724,7 +1740,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         // clone(2) cannot put the exec in the container's cgroup: do it now,
         // then let it join the container's cgroup namespace. One clone3 put
         // there already stays where it is.
-        if let Err(e) = move_child(&paths.cgroup.join(spec.container_id), &paths.cgroup_root, pid, target_pid, go_fd) {
+        if let Err(e) = move_child(cgroup, &paths.cgroup_root, pid, target_pid, go_fd) {
             reap(pid);
             return Err(e);
         }
@@ -1964,6 +1980,15 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
         if cg.is_dir() {
             kill_cgroup(&cg);
         }
+        let extra_cg = fs::read_to_string(paths.containers.join(id).join("cgroup"))
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| *p != cg && *p != paths.cgroup_root && p.starts_with(&paths.cgroup_root));
+        if let Some(ref ecg) = extra_cg
+            && ecg.is_dir()
+        {
+            kill_cgroup(ecg);
+        }
         // Every root this data directory left mounted, stopped containers'
         // too (a copy in progress when the agent went), as many times as it
         // was stacked: the next start mounts it fresh.
@@ -1981,6 +2006,12 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
         if cg.is_dir() {
             remove_cgroup(&cg);
         }
+        if let Some(ref ecg) = extra_cg
+            && ecg.is_dir()
+        {
+            remove_cgroup(ecg);
+        }
+        let _ = fs::remove_file(paths.containers.join(id).join("cgroup"));
     }
     // Host-side veths are kv<9 characters of the id><4 hex digits> or kx<9><idx>.
     let Ok(links) = fs::read_dir("/sys/class/net") else { return };
@@ -1998,6 +2029,15 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
     // Detach any loopback ext4 image mounted for `kiri-k8s` on a ZFS host so
     // the filesystem flushes cleanly and no orphan loop mount remains.
     super::volmount::release_k8s_ext4_if_mounted();
+}
+
+/// Kills and removes a single container cgroup directory (used by startup sweep
+/// for containers placed under a custom `cgroup_parent`).
+pub fn sweep_single_cgroup(dir: &std::path::Path) {
+    if dir.is_dir() {
+        kill_cgroup(dir);
+        remove_cgroup(dir);
+    }
 }
 
 /// Kills every process in a cgroup and below it, and waits (briefly) until

@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 11] = [
     "Ulimits",
     "Sysctls",
     "Devices",
@@ -18,6 +18,7 @@ const KEYS: [&str; 10] = [
     "CgroupnsMode",
     "IpcMode",
     "UTSMode",
+    "CgroupParent",
 ];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
@@ -311,7 +312,42 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     if uts_host {
         out.push("uts\thost".to_owned());
     }
+    match &opts["CgroupParent"] {
+        Value::Null => {}
+        Value::String(s) if s.is_empty() => {}
+        Value::String(s) => {
+            let norm = normalize_cgroup_parent(s)?;
+            out.push(format!("cgroup_parent\t{norm}"));
+        }
+        other => return Err(format!("invalid CgroupParent: {other}")),
+    }
     Ok(out)
+}
+
+/// Validates and normalizes an absolute cgroupfs parent path (Piece 3f-1b):
+/// must start with `/`, stay strictly beneath `/sys/fs/cgroup` (no `.`, `..`,
+/// control characters, or bare root `/`), and fit within 512 bytes.
+pub fn normalize_cgroup_parent(raw: &str) -> Result<String, String> {
+    if !raw.starts_with('/') {
+        return Err(format!("cgroup_parent {raw:?}: must be an absolute path"));
+    }
+    if raw.len() > 512 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("cgroup_parent {raw:?}: invalid characters or too long"));
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!("cgroup_parent {raw:?}: relative segment not allowed"));
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return Err(format!("cgroup_parent {raw:?}: root cgroup '/' is not allowed"));
+    }
+    Ok(format!("/{}", segs.join("/")))
 }
 
 /// A list of strings, or one string, as the API sends either.
@@ -613,5 +649,22 @@ mod tests {
         // A missing value is Docker's zero, as before.
         let opts = json!({"Ulimits": [{"Name": "core", "Hard": 0}]});
         assert_eq!(guest_lines(&opts, false).unwrap(), ["rlimit\t4\t0\t0", "rlimit\t7\t1048576\t1048576"]);
+    }
+
+    #[test]
+    fn cgroup_parent_validation_and_guest_line() {
+        assert_eq!(normalize_cgroup_parent("/kiri-pods").unwrap(), "/kiri-pods");
+        assert_eq!(normalize_cgroup_parent("/kubepods//burstable/pod1/").unwrap(), "/kubepods/burstable/pod1");
+        for bad in ["", "/", "///", "kubepods/p1", "/kubepods/../etc", "/kubepods/./p1", "/a\tb", "/a\nb"] {
+            assert!(normalize_cgroup_parent(bad).is_err(), "{bad:?}");
+        }
+        let long = format!("/{}", "a".repeat(520));
+        assert!(normalize_cgroup_parent(&long).is_err());
+
+        let kept = from_host(&json!({"CgroupParent": "/kubepods/pod1/"}));
+        assert_eq!(guest_lines(&kept, false).unwrap()[1..], ["cgroup_parent\t/kubepods/pod1"]);
+        assert_eq!(guest_lines(&from_host(&json!({"CgroupParent": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert!(guest_lines(&from_host(&json!({"CgroupParent": "../escape"})), false).is_err());
+        assert!(guest_lines(&from_host(&json!({"CgroupParent": 42})), false).is_err());
     }
 }

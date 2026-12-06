@@ -38,6 +38,21 @@ fn engine_err(e: engine::Error) -> Status {
 }
 
 /// The holder's engine spec for a pod config.
+/// Default cgroup parent for CRI pods when kubelet supplies none (Piece 3f-1b).
+/// Keeps CRI pods out of `/sys/fs/cgroup/kiri`.
+pub const DEFAULT_CGROUP_PARENT: &str = "/kiri-pods";
+
+/// Validates `raw` as an absolute cgroupfs parent path, defaulting empty to
+/// [`DEFAULT_CGROUP_PARENT`].
+#[allow(clippy::result_large_err)]
+pub fn effective_cgroup_parent(raw: &str) -> Result<String, Status> {
+    if raw.is_empty() {
+        Ok(DEFAULT_CGROUP_PARENT.to_owned())
+    } else {
+        crate::daemon::hostopts::normalize_cgroup_parent(raw).map_err(invalid)
+    }
+}
+
 fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool, host_pid: bool, host_ipc: bool) -> Result<Spec, Status> {
     let mut ports = Vec::new();
     if !host_network {
@@ -67,7 +82,8 @@ fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool, host_pid:
     if c.hostname.len() > 63 {
         return Err(invalid("hostname: at most 63 characters"));
     }
-    let mut host_cfg = json!({"Sysctls": sysctls});
+    let cg_parent = effective_cgroup_parent(c.linux.as_ref().map_or("", |l| l.cgroup_parent.as_str()))?;
+    let mut host_cfg = json!({"Sysctls": sysctls, "CgroupParent": cg_parent});
     if host_ipc {
         host_cfg["IpcMode"] = json!("host");
     }
@@ -161,10 +177,13 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
         recs.pods.insert(id.clone(), rec);
         Ok(())
     })?;
+    let holder_cg = format!("{}/{}", effective_cgroup_parent(&linux.cgroup_parent)?, id);
+    ctx.cgroups.register(&id, &holder_cg);
     let started = ctx.engine.create_owned(&id, spec, Vec::new()).and_then(|()| ctx.engine.start_owned(&id));
     if let Err(e) = started {
         let _ = ctx.engine.kill(&key(&id), 9);
         let _ = ctx.engine.forget_owned(&id);
+        ctx.cgroups.unregister(&id);
         ctx.engine.remove_writable(&id);
         let _ = ctx.cri.store.mutate(|recs| {
             recs.pods.remove(&id);
@@ -204,6 +223,7 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
     if holder_running(ctx, &pod.id) {
         ctx.engine.stop(&key(&pod.id), Duration::from_secs(2)).map_err(engine_err)?;
     }
+    ctx.cgroups.unregister(&pod.id);
     ctx.cri.store.mutate(|recs| {
         if let Some(p) = recs.pods.get_mut(&pod.id) {
             p.ready = false;
@@ -564,5 +584,33 @@ mod tests {
         let plain = holder_spec("pod3", &bad, false, false, false).unwrap();
         assert!(plain.pid_mode.is_empty());
         assert!(plain.host_opts.get("IpcMode").is_none());
+        assert_eq!(plain.host_opts["CgroupParent"], json!(DEFAULT_CGROUP_PARENT));
+    }
+
+    #[test]
+    fn holder_spec_uses_explicit_or_default_cgroup_parent_and_rejects_bad() {
+        assert_eq!(effective_cgroup_parent("").unwrap(), DEFAULT_CGROUP_PARENT);
+        assert_eq!(effective_cgroup_parent("/kubepods/burstable/pod1/").unwrap(), "/kubepods/burstable/pod1");
+        assert_eq!(effective_cgroup_parent("../escape").unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(effective_cgroup_parent("/").unwrap_err().code(), tonic::Code::InvalidArgument);
+
+        let custom = pb::PodSandboxConfig {
+            linux: Some(pb::LinuxPodSandboxConfig {
+                cgroup_parent: "/kubepods/pod-abc".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spec = holder_spec("pod-cg", &custom, false, false, false).unwrap();
+        assert_eq!(spec.host_opts["CgroupParent"], json!("/kubepods/pod-abc"));
+
+        let invalid_cg = pb::PodSandboxConfig {
+            linux: Some(pb::LinuxPodSandboxConfig {
+                cgroup_parent: "/kubepods/../escape".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(holder_spec("pod-bad", &invalid_cg, false, false, false).unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 }

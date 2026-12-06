@@ -488,8 +488,10 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     if res_rec.oom_score_adj != 0 {
         process["oomScoreAdj"] = json!(res_rec.oom_score_adj.clamp(-999, 1000));
     }
+    let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let mut linux_v = json!({
         "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "network"}],
+        "cgroupsPath": format!("{cg_parent}/{id}"),
         "maskedPaths": masked,
         "readonlyPaths": readonly,
         "resources": res,
@@ -945,6 +947,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let stop_signal = signal_number(c.stop_signal).filter(|s| *s != 0);
     let tty = c.tty;
     let apparmor = c.apparmor.clone();
+    let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let id = c.id.clone();
     let own = tasks::Own {
         io: Box::new(move |eid: &str| {
@@ -956,13 +959,14 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
         stdin: c.stdin,
         adjust: Box::new(move |spec: &mut engine::Spec| {
             apply_start_spec(spec, &oci, &user, &pod_id, ipc_join, pid_join, stop_signal);
+            if !spec.host_opts.is_object() {
+                spec.host_opts = json!({});
+            }
+            spec.host_opts["CgroupParent"] = json!(cg_parent);
             if pid_host {
                 spec.pid_mode = "host".into();
             }
             if ipc_host {
-                if !spec.host_opts.is_object() {
-                    spec.host_opts = json!({});
-                }
                 spec.host_opts["IpcMode"] = json!("host");
             }
             spec.mounts.extend(image_mounts);

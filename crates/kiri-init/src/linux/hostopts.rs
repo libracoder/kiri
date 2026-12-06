@@ -100,6 +100,8 @@ pub struct HostOpts {
     pub selinux_mount: Option<String>,
     /// SELinux shared file label (`system_u:object_r:container_file_t:s0`).
     pub selinux_shared: Option<String>,
+    /// Absolute cgroupfs parent path beneath `/sys/fs/cgroup` (Piece 3f-1b).
+    pub cgroup_parent: Option<String>,
 }
 
 fn bad(line: &str) -> io::Error {
@@ -182,10 +184,35 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
             ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
             ["selinux-shared", c] if super::selinux::valid_context(c) => o.selinux_shared = Some((*c).to_owned()),
+            ["cgroup_parent", p] => {
+                let norm = validate_cgroup_parent(p).ok_or_else(|| bad(line))?;
+                o.cgroup_parent = Some(norm);
+            }
             _ => return Err(bad(line)),
         }
     }
     Ok(o)
+}
+
+/// Validates and normalizes an absolute cgroup parent path beneath `/sys/fs/cgroup`.
+pub fn validate_cgroup_parent(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') || raw.len() > 512 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", segs.join("/")))
 }
 
 /// A profile name the kernel can be asked for: printable, no spaces (the
@@ -652,12 +679,22 @@ mod tests {
             "devsync",
             "devsync\tall",
             "devsync\tloop\textra",
+            "cgroup_parent",
+            "cgroup_parent\t",
+            "cgroup_parent\t/",
+            "cgroup_parent\trelative/path",
+            "cgroup_parent\t/kubepods/../etc",
+            "cgroup_parent\t/kubepods/./p",
             "nope",
         ] {
             let buf = list(&[bad]);
             let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
             assert!(parse(l).is_err(), "{bad}");
         }
+
+        let buf = list(&["cgroup_parent\t/kubepods/burstable/pod1/"]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        assert_eq!(parse(l).unwrap().cgroup_parent.as_deref(), Some("/kubepods/burstable/pod1"));
     }
 
     #[test]

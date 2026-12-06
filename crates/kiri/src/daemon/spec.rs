@@ -308,6 +308,11 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     {
         return no(format!("linux.rootfsPropagation: unknown propagation {rp:?}"));
     }
+    if let Some(cp) = l["cgroupsPath"].as_str().filter(|s| !s.is_empty())
+        && (cp.split('/').any(|seg| seg == "..") || cp.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        return no(format!("linux.cgroupsPath: invalid path {cp:?}"));
+    }
 
     // Namespaces: new pid, ipc, uts and mount always; network new or the host's.
     let mut seen = std::collections::BTreeSet::new();

@@ -38,10 +38,23 @@ fn reply(conn: &mut fs::File, m: Msg<'_>) -> io::Result<()> {
 /// The client's container and pid, checked; its file-system ids taken on.
 fn open(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)]) -> io::Result<fs::File> {
     let pid: libc::pid_t = spec.layers.iter().next().and_then(|p| p.parse().ok()).filter(|p| *p > 0).ok_or_else(|| io::Error::other("no client pid"))?;
-    if !running.iter().any(|(id, _)| *id == spec.id) {
+    let Some(&(_, init_pid)) = running.iter().find(|(id, _)| *id == spec.id) else {
         return Err(io::Error::other(format!("container {} is not running", spec.id)));
-    }
-    let in_container = || fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| belongs(&c, spec.id));
+    };
+    let init_cg = fs::read_to_string(format!("/proc/{init_pid}/cgroup"))
+        .ok()
+        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::")).map(|p| p.trim_end().to_owned()));
+    let in_container = || {
+        fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| {
+            belongs(&c, spec.id)
+                || init_cg.as_deref().is_some_and(|icg| {
+                    c.lines()
+                        .find_map(|l| l.strip_prefix("0::"))
+                        .map(str::trim_end)
+                        .is_some_and(|pcg| pcg == icg || pcg.strip_prefix(icg).is_some_and(|r| r.starts_with('/')))
+                })
+        })
+    };
     if !in_container() {
         return Err(io::Error::other("the client is not in its container"));
     }

@@ -412,6 +412,7 @@ fn host_dirs(node: bool) -> io::Result<container::Paths> {
         }
     }
     container::sweep(&paths, &paths.cgroup);
+    sweep_extra_cgroups(&root, &paths.cgroup_root);
     std::fs::write(&record, paths.cgroup.as_os_str().as_encoded_bytes())?;
     std::env::set_current_dir(&paths.layers)?;
     Ok(paths)
@@ -509,6 +510,84 @@ fn sweep_recorded_cgroup(root: &std::path::Path) {
         };
         container::sweep(&paths, &old);
     }
+    if let Ok(cg_root) = cgroup2_root() {
+        sweep_extra_cgroups(root, &cg_root);
+    }
+}
+
+/// Ensures `cgroup_root/<parent>` exists strictly under `cgroup_root` without
+/// traversing symlinks, and enables available cgroup v2 controllers along the
+/// chain (Piece 3f-1b).
+pub fn ensure_cgroup_parent(cgroup_root: &std::path::Path, parent: &str) -> io::Result<PathBuf> {
+    let norm = hostopts::validate_cgroup_parent(parent)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid cgroup_parent {parent:?}")))?;
+    let mut cur = cgroup_root.to_path_buf();
+    for seg in norm.trim_start_matches('/').split('/') {
+        let next = cur.join(seg);
+        match std::fs::symlink_metadata(&next) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cgroup parent {} is not a real directory", next.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&next)?;
+            }
+            Err(e) => return Err(e),
+        }
+        for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
+            let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
+        }
+        cur = next;
+    }
+    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
+        let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
+    }
+    Ok(cur)
+}
+
+/// Appends a custom container cgroup path to `<data_root>/agent.cgroups` so
+/// the next agent's startup sweep kills and removes it if this agent crashes.
+pub fn record_extra_cgroup(data_root: &std::path::Path, cgroup: &std::path::Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(text) = cgroup.to_str() else { return };
+    if text.contains('\n') {
+        return;
+    }
+    let path = data_root.join("agent.cgroups");
+    if let Ok(existing) = std::fs::read_to_string(&path)
+        && existing.lines().any(|l| l == text)
+    {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path) {
+        let _ = writeln!(f, "{text}");
+    }
+}
+
+/// Sweeps any container cgroups recorded in `<data_root>/agent.cgroups` that
+/// lie strictly beneath `cgroup_root`.
+fn sweep_extra_cgroups(data_root: &std::path::Path, cgroup_root: &std::path::Path) {
+    let path = data_root.join("agent.cgroups");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cg = PathBuf::from(line);
+        let safe = cg != cgroup_root
+            && cg.starts_with(cgroup_root)
+            && cg.components().all(|c| !matches!(c, std::path::Component::ParentDir))
+            && std::fs::symlink_metadata(&cg).is_ok_and(|m| !m.file_type().is_symlink());
+        if safe && is_cgroup2_dir(&cg) {
+            container::sweep_single_cgroup(&cg);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
 }
 
 /// One agent per data directory on a Linux host: takes `agent.lock` (an
@@ -1343,5 +1422,50 @@ mod node_arg_tests {
         for bad in [&["--nodes"][..], &["node"], &["--node", "--debug"], &["--keeper"], &[""]] {
             assert!(super::node_arg(args(bad)).is_err(), "{bad:?} taken");
         }
+    }
+}
+
+#[cfg(test)]
+mod cgroup_parent_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn ensure_cgroup_parent_creates_chain_and_rejects_symlinks_or_bad_paths() {
+        let root = std::env::temp_dir().join(format!("kiri-cg-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let created = super::ensure_cgroup_parent(&root, "/kubepods/burstable/pod-1").unwrap();
+        assert_eq!(created, root.join("kubepods/burstable/pod-1"));
+        assert!(created.is_dir());
+
+        // Idempotent when called a second time.
+        let again = super::ensure_cgroup_parent(&root, "/kubepods//burstable/pod-1/").unwrap();
+        assert_eq!(again, created);
+
+        // Rejects invalid paths.
+        for bad in ["", "/", "relative", "/kubepods/../etc", "/kubepods/./p"] {
+            assert!(super::ensure_cgroup_parent(&root, bad).is_err(), "{bad:?}");
+        }
+
+        // Rejects symlinks anywhere along the parent chain.
+        let outside = std::env::temp_dir().join(format!("kiri-cg-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sneaky")).unwrap();
+        assert!(super::ensure_cgroup_parent(&root, "/sneaky/pod").is_err());
+
+        // Records unique extra cgroups in agent.cgroups (mode 0600).
+        let cg1 = PathBuf::from("/sys/fs/cgroup/kubepods/pod-1/c1");
+        let cg2 = PathBuf::from("/sys/fs/cgroup/kiri-pods/p2");
+        super::record_extra_cgroup(&root, &cg1);
+        super::record_extra_cgroup(&root, &cg1);
+        super::record_extra_cgroup(&root, &cg2);
+        let text = std::fs::read_to_string(root.join("agent.cgroups")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["/sys/fs/cgroup/kubepods/pod-1/c1", "/sys/fs/cgroup/kiri-pods/p2"]);
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

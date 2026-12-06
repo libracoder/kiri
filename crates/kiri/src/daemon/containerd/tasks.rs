@@ -501,7 +501,19 @@ fn create_inner(ctx: &Ctx, ns: &str, r: CreateTaskRequest, peer: Option<Peer>, o
             Ok(())
         })
         .map_err(status)?;
-    ctx.engine.create_owned(&id, spec, layers).map_err(engine_status)?;
+    let custom_cg = spec.host_opts["CgroupParent"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|p| format!("{p}/{id}"));
+    if let Some(ref cg) = custom_cg {
+        ctx.cgroups.register(&id, cg);
+    }
+    ctx.engine.create_owned(&id, spec, layers).map_err(|e| {
+        if custom_cg.is_some() {
+            ctx.cgroups.unregister(&id);
+        }
+        engine_status(e)
+    })?;
     // Recorded before it starts, so its exit cannot come before its task;
     // its output has somewhere to go from its first byte.
     let init = Proc { engine_id: id.clone(), pid: 0, state: State::Created, exit: None, io: (r.stdin.clone(), r.stdout.clone(), r.stderr.clone()), terminal: r.terminal, pio: pio.clone() };
@@ -517,6 +529,7 @@ fn create_inner(ctx: &Ctx, ns: &str, r: CreateTaskRequest, peer: Option<Peer>, o
             }
             registry().changed.notify_all();
             let _ = ctx.engine.forget_owned(&id);
+            ctx.cgroups.unregister(&id);
             return Err(start_status("create", e));
         }
     };
@@ -774,6 +787,7 @@ fn delete(ctx: &Ctx, ns: &str, cid: &str) -> Result<DeleteResponse, Status> {
         State::Stopped => {}
     }
     ctx.engine.forget_owned(&id).map_err(engine_status)?;
+    ctx.cgroups.unregister(&id);
     let task = lock().remove(&k).ok_or_else(|| Status::not_found(format!("task {cid} not found")))?;
     task.init.cancel_io();
     for p in task.execs.values() {
