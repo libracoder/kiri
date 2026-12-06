@@ -226,8 +226,12 @@ t("signed in to Kiri Share: the account's initial, with who, the links and Sign 
   click("#tacct");
   sent.length = 0;
   click('.menu [data-tm="shareout"]');
+  // The fixture has links open, so it asks first (share-signout.js); its button signs out.
+  eq([!!document.querySelector(".so-ask"), sent.some((x) => x.type === "sharelogout")], [true, false], "asks before signing out with links open");
+  click(".so-ask [data-go]");
   eq(sent.some((x) => x.type === "sharelogout"), true, "signs out of Kiri Share");
   kiri.on(OUT);
+  eq(!!document.querySelector(".so-ask"), false, "and the question goes when the account says signed out");
   eq([!!$("tacct").querySelector(".tini"), $("tacct").querySelector("path")?.getAttribute("d")], [false, PH.user], "back to the person");
   show("containers");
 });

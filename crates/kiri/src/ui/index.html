@@ -2349,6 +2349,18 @@ main > .sh-pane { flex: 1; min-height: 0; display: flex; flex-direction: column;
 .sh-mmain span { font: var(--fs-small) var(--mono-font); color: var(--blue-light); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sh-mrow.bad .sh-mmain span { color: var(--red-text); font-family: var(--ui-font); }
 .sh-mnum { display: grid; justify-items: end; font-size: var(--fs-small); color: var(--muted); font-variant-numeric: tabular-nums; } .sh-mnum b { font-size: var(--fs); color: var(--text); }
+/* Signing out with links live: the links it closes, drawn as the shares card's rows, and what stays up. */
+.dialog.so-ask { width: min(480px, calc(100% - 32px)); }
+.so-list { margin-top: 6px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); overflow: hidden; }
+.so-list .sh-mrow { grid-template-columns: auto minmax(0, 1fr) auto; padding: 7px 10px; border-radius: 0; cursor: default; }
+.so-list .sh-mrow:hover { background: none; }
+.so-list .sh-mrow + .sh-mrow, .so-list .so-more { border-top: 1px solid var(--line); }
+.so-list .sh-mrow .sh-ic, .so-list .sh-mrow .sh-ic .tile { width: 28px; height: 28px; }
+.so-list .sh-mnum b { font-size: var(--fs-small); font-weight: 500; color: var(--muted); }
+.so-list .sh-mrow.busy .sh-mnum b { color: var(--moss); font-weight: 600; }
+.so-more { padding: 6px 10px; font-size: var(--fs-small); color: var(--muted); }
+.so-ask .keeps { margin-top: 6px; }
+.so-ask .btn:disabled { opacity: .7; }
 .sh-chev { color: var(--faint); font-size: 18px; }
 .sh-none { color: var(--muted); font-size: var(--fs); padding: 6px 0; }
 .sh-tot { font-size: var(--fs-small); }
@@ -11668,7 +11680,7 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t(".menu [data-tm]"))) {
     if (el.dataset.tm === "sharelinks") show("share");
-    else if (el.dataset.tm === "shareout") send("sharelogout");
+    else if (el.dataset.tm === "shareout") shSignOut();
     return;
   }
   // Outside it closes it, unless the click is one that opens it (Kiri Share's Sign in).
@@ -11693,7 +11705,7 @@ function shEvent(e) {
     sh.account = e;
     shPolling();
     acIcon();
-    if (!e.signedIn) { sh.pass.clear(); sh.startingPass.clear(); }
+    if (!e.signedIn) { sh.pass.clear(); sh.startingPass.clear(); sh.outDone?.(); }
     if (e.signedIn) acClose(true);
     if (e.signedIn) {
       sh.login = null; $("sh-signin")?.remove();
@@ -12275,6 +12287,50 @@ function shCard(view) {
 }
 const shModal = (id) => shCard(Number(id));
 
+/* Sign out. Signing out closes every link this window opened (sharing.rs's
+   sign_out), so with any open it asks first: which links, busiest first, and
+   what stays up (links `kiri share` or another computer runs, and the
+   containers). With none open nothing is lost, and it signs out at once. */
+function shSignOut() {
+  const live = shLive();
+  if (!live.length) return send("sharelogout");
+  if (document.querySelector(".so-ask")) return;
+  const n = live.length, recent = (it) => (it.wave || []).reduce((a, b) => a + b, 0), others = shOthers().length;
+  const top = live.slice().sort((a, b) => recent(b) - recent(a) || shOrder(a, b)).slice(0, 4);
+  const rows = top.map((it) => {
+    const c = ui.containers.find((x) => cname(x) === it.source);
+    return `<div class="sh-mrow ${it.state === "live" ? "live" : "wait"}${recent(it) ? " busy" : ""}">
+      <span class="sh-ic">${kShTile(it) || (c ? tile(c.icon, "cube") : `<div class="tile">${shGlobe}</div>`)}</span>
+      <span class="sh-mmain"><b>${esc(kShName(it))}</b><span>${esc(it.url ? shBare(it.url) : tr("Getting a link…"))}</span></span>
+      <span class="sh-mnum"><b>${trn(it.requests || 0, "{n} request", "{n} requests")}</b>${it.state === "live" && it.liveAt ? `<span>${tr("live {time}", { time: shFor2(Date.now() - it.liveAt) })}</span>` : ""}</span></div>`;
+  }).join("");
+  const scrim = document.createElement("div");
+  scrim.className = "scrim";
+  scrim.innerHTML = `<div class="dialog alert so-ask" role="alertdialog" aria-modal="true" aria-labelledby="so-t">${alertIco("warn")}<h3 id="so-t">${tr("Sign out of Kiri Cloud?")}</h3>
+    <p>${trn(n, "This link stops the moment you sign out. Anyone who opens it will get an error.", "These {n} links stop the moment you sign out. Anyone who opens one will get an error.")}</p>
+    <div class="so-list">${rows}${n > top.length ? `<div class="so-more">${tr("+{n} more", { n: n - top.length })}</div>` : ""}</div>
+    <div class="keeps">${others ? `<span>${trn(others, "{n} other link on your account stays up.", "{n} other links on your account stay up.")}</span>` : ""}<span>${tr("Your containers keep running.")}</span></div>
+    <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn danger" data-go>${trn(n, "Stop {n} link and sign out", "Stop {n} links and sign out")}</button></span></div></div>`;
+  document.body.append(scrim);
+  let busy = 0;
+  const close = () => { clearTimeout(busy); sh.outDone = null; scrim.remove(); document.removeEventListener("keydown", onKey); };
+  // Esc puts it away as it does every dialog, while it works too: the sign-out goes on.
+  const onKey = (ev) => { if (ev.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  scrim.addEventListener("click", (ev) => {
+    if (busy) return;
+    if (ev.target === scrim || ev.target.closest("[data-close]")) return close();
+    const go = ev.target.closest("[data-go]");
+    if (!go) return;
+    // It stays, saying so, till the account says signed out (or 10 s pass).
+    for (const b of scrim.querySelectorAll("button")) b.disabled = true;
+    go.innerHTML = `<span class="sc-spin" aria-hidden="true"></span>${tr("Signing out…")}`;
+    sh.outDone = close; busy = setTimeout(close, 10000);
+    send("sharelogout");
+  });
+  scrim.querySelector("[data-close]")?.focus();
+}
+
 function shCardList() {
   const items = [...sh.items.values()].sort(shOrder);
   const rows = items.map((it) => {
@@ -12602,7 +12658,7 @@ function shClicks(ev) {
   }
   else if (t("[data-shcontainers]")) show("containers");
   else if (t("[data-shlogin]")) acOpen();
-  else if (t("[data-shlogout]")) send("sharelogout");
+  else if (t("[data-shlogout]")) shSignOut();
 }
 $("content").addEventListener("click", shClicks);
 $("content").addEventListener("input", (ev) => {
