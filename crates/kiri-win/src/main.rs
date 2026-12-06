@@ -132,6 +132,10 @@ mod announce;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../kiri/src/version.rs"]
+mod version;
 // The engine's files put into WSL, and what a docker client is told when
 // the engine there cannot be reached: plain code, tested on any host.
 #[cfg(any(windows, test))]

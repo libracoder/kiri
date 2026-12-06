@@ -1431,9 +1431,9 @@ fn feed_check_inner(manual: bool) {
         update_state("dev", None, None);
         return;
     }
-    // A test build (0.1.8-dev.42, scripts/ci/test-version.sh) isn't updated
-    // from the feed either: it would "update" back to the release it came from.
-    if env!("CARGO_PKG_VERSION").contains("-dev") {
+    // A test or RC build (0.3.1-rc.1028, or legacy 0.1.8-dev.42, scripts/ci/test-version.sh)
+    // isn't updated from the feed either: it would update away from the build under test.
+    if update::is_test_build(env!("CARGO_PKG_VERSION")) {
         if manual {
             emit(notice("ok", &trf("Kiri {version} is a test build: it doesn't update itself", &[("version", &env!("CARGO_PKG_VERSION"))])));
         }
@@ -3620,6 +3620,23 @@ mod event_filter_tests {
         for state_action in ["create", "start", "die", "stop", "pause", "unpause", "destroy", "pull", "delete"] {
             assert!(super::event_changes_state(&serde_json::json!({"Type": "container", "Action": state_action})));
         }
+    }
+}
+
+#[cfg(test)]
+mod update_guard_tests {
+    use super::update;
+
+    #[test]
+    fn rc_and_dev_versions_are_test_builds_and_order_cleanly() {
+        assert!(update::is_test_build("0.3.1-rc.1028"));
+        assert!(update::is_test_build("0.1.8-dev.42"));
+        assert!(update::is_test_build("0.0.1-rc.0"));
+        assert!(!update::is_test_build("0.3.0"));
+        assert!(!update::is_test_build("0.3.1"));
+        assert!(!update::is_test_build("0.0.0"));
+        assert!(update::newer("0.3.1-rc.1028", "0.3.0"));
+        assert!(update::newer("0.3.1", "0.3.1-rc.1028"));
     }
 }
 

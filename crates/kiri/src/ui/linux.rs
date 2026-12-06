@@ -128,11 +128,7 @@ pub mod update {
         pub version: String,
     }
 
-    /// Whether `candidate` is a later version than `current`, as on the Mac.
-    pub fn newer(candidate: &str, current: &str) -> bool {
-        let parts = |v: &str| -> Vec<u64> { v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect() };
-        parts(candidate) > parts(current)
-    }
+    pub use crate::update::{is_test_build, newer};
 
     pub fn latest() -> io::Result<Release> {
         Err(io::Error::other(BY_APT))

@@ -91,35 +91,21 @@ fn compiled_public_key() -> Option<&'static str> {
 }
 
 /// Whether `v` reads as a version: `[v]N(.N)*`, optionally `-` and
-/// dot-separated alphanumeric identifiers (`0.1.8-dev.42`).
+/// dot-separated alphanumeric identifiers (`0.3.1-rc.42`, `0.1.8-dev.42`).
 fn is_version(v: &str) -> bool {
-    let s = v.strip_prefix('v').unwrap_or(v);
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (s, None),
-    };
-    let numeric = |seg: &str| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
-    let ident = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    core.split('.').all(numeric) && pre.is_none_or(|p| p.split('.').all(ident))
+    crate::version::is_version(v)
 }
 
-/// `1.2.10` > `1.2.9`; a missing part counts as 0, and a test build
-/// (`0.1.8-dev.42`, scripts/ci/test-version.sh) sorts above its release.
-/// A string that isn't a version is never newer, and nothing is newer
-/// than one.
+fn is_test_build(v: &str) -> bool {
+    crate::version::is_test_build(v)
+}
+
+/// `1.2.10` > `1.2.9`; a missing part counts as 0. Pre-releases (`0.3.1-rc.42`,
+/// scripts/ci/test-version.sh) sort after `0.3.0` and before `0.3.1`, while
+/// legacy `-dev` builds (`0.1.8-dev.42`) sort above their release. A string
+/// that isn't a version is never newer, and nothing is newer than one.
 pub fn newer(candidate: &str, current: &str) -> bool {
-    if !is_version(candidate) || !is_version(current) {
-        return false;
-    }
-    let parts = |v: &str| -> Vec<u64> { v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect() };
-    let (a, b) = (parts(candidate), parts(current));
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+    crate::version::newer(candidate, current)
 }
 
 fn valid_sha256_hex(s: &str) -> bool {
@@ -1139,7 +1125,7 @@ pub fn check_now(manual: bool) {
 
 #[cfg(windows)]
 fn feed_check(manual: bool) {
-    if CURRENT.contains("-dev") {
+    if is_test_build(CURRENT) {
         if manual {
             emit(notice("ok", &trf("Kiri {version} is a test build: it doesn't update itself", &[("version", &CURRENT)])));
         }
@@ -1364,10 +1350,18 @@ mod tests {
         assert!(!newer("1.0.0", "1.0"));
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1.0", "0.2.0"));
-        // A test build (scripts/ci/test-version.sh) sorts above its release.
+        // Legacy -dev test builds sort above their release; -rc builds sort between X.Y.Z-1 and X.Y.Z.
         assert!(newer("0.1.8-dev.42", "0.1.8"));
         assert!(!newer("0.1.8", "0.1.8-dev.42"));
         assert!(newer("0.1.8-dev.43", "0.1.8-dev.42"));
+        assert!(newer("0.3.1-rc.1028", "0.3.0"));
+        assert!(!newer("0.3.0", "0.3.1-rc.1028"));
+        assert!(newer("0.3.1", "0.3.1-rc.1028"));
+        assert!(!newer("0.3.1-rc.1028", "0.3.1"));
+        assert!(newer("0.3.1-rc.1029", "0.3.1-rc.1028"));
+        assert!(super::is_test_build("0.3.1-rc.1028"));
+        assert!(super::is_test_build("0.1.8-dev.42"));
+        assert!(!super::is_test_build("0.3.1"));
         for bad in ["", "vv1.0.0", "1.+2.0", "1.2.", "1.2.0-", "1.2.0-rc..1", "99.0.0/../../evil", r"99.0.0\evil", "99.0.0:ads"] {
             assert!(!newer(bad, "0.2.0"), "accepted invalid candidate {bad:?}");
             assert!(!newer("99.0.0", bad), "accepted invalid current {bad:?}");
@@ -1481,7 +1475,7 @@ mod tests {
         let name = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
         let msi = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").join(format!("Kiri-{}-{name}.msi", env!("CARGO_PKG_VERSION")));
         if msi.is_file() {
-            assert_eq!(super::msi_property(&msi, "ProductVersion").unwrap(), env!("CARGO_PKG_VERSION"));
+            assert_eq!(super::msi_property(&msi, "ProductVersion").unwrap(), env!("CARGO_PKG_VERSION").split('-').next().unwrap_or(env!("CARGO_PKG_VERSION")));
             assert!(super::msi_property(&msi, "UpgradeCode").unwrap().eq_ignore_ascii_case(super::UPGRADE_CODE));
             assert!(super::platform_matches(&super::msi_template(&msi).unwrap(), crate::win::BUILD_ARCH));
         }

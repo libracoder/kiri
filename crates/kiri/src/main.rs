@@ -137,6 +137,8 @@ mod weburl;
 mod tools;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod update;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod version;
 
 const USAGE_LINES: &[&str] = &[
     "usage: kiri COMMAND          docker's commands, on Kiri: kiri run, ps, exec,",
