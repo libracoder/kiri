@@ -1575,14 +1575,15 @@ mod tests {
             ..Default::default()
         };
 
+        let no_lh = |_: &str| Err("unused".into());
         let host_pod = PodRec { id: "p".into(), ns: [pod_mode, node, node], ..Default::default() };
-        let made = make("c1", &host_pod, &ctr_cfg(node, node), &image).unwrap();
+        let made = make("c1", &host_pod, &ctr_cfg(node, node), &image, &no_lh).unwrap();
         assert_eq!(made.rec.pid_ns, "node");
         assert!(made.rec.ipc_host);
         assert!(!made.rec.ipc_pod);
 
         let isolated_pod = PodRec { id: "p".into(), ns: [pod_mode, pod_mode, pod_mode], ..Default::default() };
-        assert!(make("c2", &isolated_pod, &ctr_cfg(node, pod_mode), &image).is_err());
-        assert!(make("c3", &isolated_pod, &ctr_cfg(pod_mode, node), &image).is_err());
+        assert!(make("c2", &isolated_pod, &ctr_cfg(node, pod_mode), &image, &no_lh).is_err());
+        assert!(make("c3", &isolated_pod, &ctr_cfg(pod_mode, node), &image, &no_lh).is_err());
     }
 }
