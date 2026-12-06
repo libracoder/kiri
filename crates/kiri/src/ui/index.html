@@ -6866,6 +6866,7 @@ function openMenu(button, id, project) {
   // Open lives here now that the row's first button is Restart.
   const domain = c.State === "running" && c.Ports?.length ? localUrl(c, cname(c)) : "";
   if (domain) items.unshift([tr("Open {addr}", { addr: esc(domain) }), `data-open="${esc(domain)}"`]);
+  if (c.State === "running") items.push([tr("Open in Terminal"), `data-terminal="${esc(cname(c))}"`]);
   if (c.State === "running") items.push([tr("Pause"), `data-c="pause" data-id="${esc(id)}"`]);
   if (c.State === "paused") items.push([tr("Resume"), `data-c="unpause" data-id="${esc(id)}"`]);
   // A row drawn without Remove (Compose) has none here either; one of a project's can show its service in the file.
@@ -6898,6 +6899,7 @@ document.addEventListener("click", (ev) => {
   if (item) {
     if (item.dataset.copy != null) { send("copy", { name: item.dataset.copy }); copiedBtn(item); return; }
     if (item.dataset.open) send("open", { name: item.dataset.open });
+    else if (item.dataset.terminal) send("terminal", { name: item.dataset.terminal });
     else if (item.dataset.ports) openPorts(item.dataset.ports);
     else if (item.dataset.c) containerAction(item.dataset.c, item.dataset.id);
     else if (item.dataset.g) projectAsk(item.dataset.project, item.dataset.g);
@@ -10313,7 +10315,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-dir]"))) browse(el.dataset.dir);
   else if ((el = t("[data-file]"))) { ui.detail.files.selected = el.dataset.file; ui.detail.files.preview = null; send("preview", { name: ui.detail.name, path: el.dataset.file }); render(); }
   else if ((el = t("[data-reveal]"))) send("reveal", { name: ui.detail.name, path: el.dataset.reveal });
-  else if ((el = t("[data-terminal]"))) send("terminal", { name: ui.detail.name });
+  else if ((el = t("[data-terminal]"))) send("terminal", { name: el.dataset.terminal || ui.detail.name });
   else if ((el = t("[data-logsort]"))) toggleLogSort(logEl, ui.detail, el);
   else if ((el = t("[data-logclear]"))) clearLogConsole(logEl, "log-count", ui.detail, ui.partial, () => { ui.logN = 0; });
   else if ((el = t("[data-save]"))) send("download", { name: ui.detail.name, path: el.dataset.save });
