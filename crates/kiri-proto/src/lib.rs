@@ -97,6 +97,101 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// their own.
 pub const PROTOCOL: u16 = 16;
 
+/// Wire/record version for per-pod keepers (`/run/kiri-keeper/<pod-id>/keeper`).
+pub const KEEPER_PROTOCOL: u16 = 1;
+
+/// Directory holding per-pod keeper state on Linux hosts (outside systemd's
+/// `RuntimeDirectory=kiri`, so restarts leave it alone).
+pub const KEEPER_ROOT: &str = "/run/kiri-keeper";
+
+/// Whether `id` is a valid 64-character hex pod identifier.
+pub fn is_valid_pod_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Identity and layout written atomically to `/run/kiri-keeper/<pod-id>/keeper`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeeperRecord {
+    pub pod_id: alloc::string::String,
+    pub pid: u32,
+    pub starttime: u64,
+    pub cgroup_parent: alloc::string::String,
+    pub protocol: u16,
+    pub exe_dev: u64,
+    pub exe_ino: u64,
+    pub daemon_dev: u64,
+    pub daemon_ino: u64,
+}
+
+impl KeeperRecord {
+    /// Encodes the record as deterministic `key=value` lines.
+    pub fn encode(&self) -> alloc::string::String {
+        alloc::format!(
+            "pod_id={}\npid={}\nstarttime={}\ncgroup_parent={}\nprotocol={}\nexe_dev={}\nexe_ino={}\ndaemon_dev={}\ndaemon_ino={}\n",
+            self.pod_id,
+            self.pid,
+            self.starttime,
+            self.cgroup_parent,
+            self.protocol,
+            self.exe_dev,
+            self.exe_ino,
+            self.daemon_dev,
+            self.daemon_ino,
+        )
+    }
+
+    /// Parses a `KeeperRecord`, rejecting empty/truncated records, invalid
+    /// pod IDs, `pid == 0`, control characters, or missing/duplicate fields.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut pod_id = None;
+        let mut pid = None;
+        let mut starttime = None;
+        let mut cgroup_parent = None;
+        let mut protocol = None;
+        let mut exe_dev = None;
+        let mut exe_ino = None;
+        let mut daemon_dev = None;
+        let mut daemon_ino = None;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line.split_once('=')?;
+            if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return None;
+            }
+            match k {
+                "pod_id" if pod_id.is_none() => pod_id = Some(alloc::string::String::from(v)),
+                "pid" if pid.is_none() => pid = Some(v.parse::<u32>().ok()?),
+                "starttime" if starttime.is_none() => starttime = Some(v.parse::<u64>().ok()?),
+                "cgroup_parent" if cgroup_parent.is_none() => cgroup_parent = Some(alloc::string::String::from(v)),
+                "protocol" if protocol.is_none() => protocol = Some(v.parse::<u16>().ok()?),
+                "exe_dev" if exe_dev.is_none() => exe_dev = Some(v.parse::<u64>().ok()?),
+                "exe_ino" if exe_ino.is_none() => exe_ino = Some(v.parse::<u64>().ok()?),
+                "daemon_dev" if daemon_dev.is_none() => daemon_dev = Some(v.parse::<u64>().ok()?),
+                "daemon_ino" if daemon_ino.is_none() => daemon_ino = Some(v.parse::<u64>().ok()?),
+                _ => return None,
+            }
+        }
+        let pod_id = pod_id?;
+        let pid = pid?;
+        if !is_valid_pod_id(&pod_id) || pid == 0 {
+            return None;
+        }
+        Some(KeeperRecord {
+            pod_id,
+            pid,
+            starttime: starttime?,
+            cgroup_parent: cgroup_parent?,
+            protocol: protocol?,
+            exe_dev: exe_dev?,
+            exe_ino: exe_ino?,
+            daemon_dev: daemon_dev?,
+            daemon_ino: daemon_ino?,
+        })
+    }
+}
+
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
 
@@ -2921,5 +3016,32 @@ mod tests {
             fmt_err_chain(&dup_outer),
             format!("context: failed to unpack `/tmp/layer/a`: {want_root}")
         );
+    }
+
+    #[test]
+    fn keeper_record_round_trips_and_rejects_malformed() {
+        let pod_id = "a".repeat(64);
+        let rec = KeeperRecord {
+            pod_id: pod_id.clone(),
+            pid: 4242,
+            starttime: 987654321,
+            cgroup_parent: "/kubepods/burstable/pod1".into(),
+            protocol: KEEPER_PROTOCOL,
+            exe_dev: 2049,
+            exe_ino: 123456,
+            daemon_dev: 2049,
+            daemon_ino: 654321,
+        };
+        let encoded = rec.encode();
+        assert_eq!(KeeperRecord::parse(&encoded), Some(rec.clone()));
+        assert_eq!(KeeperRecord::parse(""), None);
+        assert_eq!(KeeperRecord::parse(&encoded[..encoded.len() / 2]), None, "truncated record must fail");
+        assert_eq!(KeeperRecord::parse(&format!("{encoded}pid=1\n")), None, "duplicate field must fail");
+        assert_eq!(KeeperRecord::parse(&encoded.replace("pid=4242", "pid=0")), None, "pid 0 must fail");
+        assert_eq!(KeeperRecord::parse(&encoded.replace(&pod_id, "short")), None, "non-64-hex pod_id must fail");
+        assert_eq!(KeeperRecord::parse(&encoded.replace("/kubepods/burstable/pod1", "/kubepods\x00bad")), None, "control char must fail");
+        assert!(!is_valid_pod_id("not-hex"));
+        assert!(!is_valid_pod_id(&"a".repeat(63)));
+        assert!(is_valid_pod_id(&pod_id));
     }
 }
