@@ -55,7 +55,8 @@ if ($Wsl) {
   Copy-Item -LiteralPath $Msi -Destination $dst -Force
   if ((Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLower() -ne $Sha256.ToLower()) { Remove-Item -LiteralPath $dst -Force; exit 22 }
   $sig = Get-AuthenticodeSignature -LiteralPath $dst
-  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*Microsoft*') { Remove-Item -LiteralPath $dst -Force; exit 23 }
+  $subject = if ($sig.SignerCertificate) { [regex]::Replace([string]$sig.SignerCertificate.Subject, '"(?:[^"]|"")*"', '""') } else { '' }
+  if ($sig.Status -ne 'Valid' -or -not ($subject -cmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)')) { Remove-Item -LiteralPath $dst -Force; exit 23 }
   $features = (Start-Process "$env:SystemRoot\System32\dism.exe" -ArgumentList $featureArgs -Wait -PassThru -WindowStyle Hidden).ExitCode
   if ($features -ne 0 -and $features -ne 3010) { Remove-Item -LiteralPath $dst -Force; exit (DismFailed $features) }
   $msiexec = (Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList '/i', ('"' + $dst + '"'), '/qn', '/norestart' -Wait -PassThru -WindowStyle Hidden).ExitCode

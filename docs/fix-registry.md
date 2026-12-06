@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1273 Windows: lock verified helper scripts with `FILE_SHARE_READ` across UAC and tighten Microsoft signer check (unreleased)
+- Fixes: no issue (`setup::verified` previously opened `kiri-admin.ps1` with default full sharing and closed the handle before `win::elevated_script` triggered UAC and launched elevated `powershell.exe`, allowing a medium-integrity process to modify or replace the script during UAC approval; adds `VerifiedScript` and `sha256_reader` in `crates/kiri-win/src/setup.rs` holding a `FILE_SHARE_READ`-only handle via `win::open_locked_read`, resolving the canonical path from the open handle via `GetFinalPathNameByHandleW`, hashing from that handle, and keeping it alive across `win::elevated_script(&VerifiedScript, ...)` in `setup::elevated`, `setup::tools`, `dns::install`, and `storage::compact_vhdx`; tightens `contrib/windows/kiri-admin.ps1` `-Wsl` signer validation to require `$sig.Status -eq 'Valid'` and an exact unquoted `O=Microsoft Corporation` RDN in `$sig.SignerCertificate.Subject` instead of `-notlike '*Microsoft*'`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/setup.rs::verified_script_locks_against_tampering_until_dropped`, `crates/kiri-win/src/setup.rs::verified_script_rejects_mismatch_missing_and_resolves_junctions`, `crates/kiri-win/src/setup.rs::admin_script_checks_exact_microsoft_organization`
+
 ### #1272 UI: recover macOS and Linux WebViews when renderer process terminates (unreleased)
 - Fixes: no issue (#1272; when macOS or Linux terminated an idle WebKit `WebContent` renderer process overnight or under memory pressure, `WKNavigationDelegate` in `crates/kiri/src/ui/mac.rs` and WebKitGTK `WebView` in `crates/kiri/src/ui/gtk.rs` had no termination handler, leaving the window blank and frozen until quit and relaunched; implements `webViewWebContentProcessDidTerminate:` on macOS `NavigationPolicy` and connects `web-process-terminated` on Linux WebKitGTK, adds shared wall-clock `ReloadGuard` (at most 3 reloads in 60 seconds with deferred reopen recovery via `NEEDS_RELOAD`), bounded `QUEUED` buffering (`queue_or_pass`), host stream cleanup via `page_gone()` including `k8s::stop_logs()` and `STORAGE_RO_SHOWN` reset, and single-use launch `view` consumption on initial `ready`)
 - Caused: none known

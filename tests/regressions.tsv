@@ -3,6 +3,9 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri-win/src/setup.rs::verified_script_locks_against_tampering_until_dropped	#1273	kiri-admin.ps1 was unlocked after SHA-256 verification before UAC and elevated powershell.exe execution, allowing pre-UAC script replacement
+crates/kiri-win/src/setup.rs::verified_script_rejects_mismatch_missing_and_resolves_junctions	#1273	VerifiedScript must reject hash mismatches, preserve NotFound on missing scripts, and resolve junctions to the locked handle target path
+crates/kiri-win/src/setup.rs::admin_script_checks_exact_microsoft_organization	#1273	kiri-admin.ps1 -Wsl accepted any certificate subject containing the substring Microsoft rather than requiring an exact O=Microsoft Corporation RDN
 crates/kiri-init/src/linux/seccomp.rs::i386_compat_matches_every_native_rule_and_x32_stays_refused	#1147	i386 socketcall(SYS_SOCKETPAIR) (nr 102, arg0 8) stayed allowed alongside socketcall(SYS_SOCKET) (arg0 1), hiding the socket domain in userspace memory past deny_vsock until answered with ENOSYS while leaving non-creating subcalls such as SYS_CONNECT allowed
 crates/kiri/src/share.rs::auth_proxy_blocks_unauthenticated_before_dialing_local	#1267	share proxy must reject unauthenticated HTTP requests with 401 Basic Auth challenge before connecting to local service
 crates/kiri/src/share.rs::auth_proxy_forwards_valid_request_strips_header_and_blocks_keepalive	#1267	share proxy must strip Authorization header, set Connection: close, and block pipelined post-request bytes when auth is enabled

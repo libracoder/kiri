@@ -1676,8 +1676,8 @@ mod imp {
     fn compact_vhdx(vhdx: &Path) -> io::Result<()> {
         let _ = diskpart_compact_script(vhdx)?;
         let already_elevated = crate::win::is_process_elevated();
-        let script = match crate::setup::verified("kiri-admin.ps1") {
-            Ok(p) => p,
+        let script = match crate::setup::VerifiedScript::open("kiri-admin.ps1") {
+            Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return compact_vhdx_diskpart_direct(vhdx, already_elevated);
             }
@@ -1696,7 +1696,7 @@ mod imp {
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(std::process::Stdio::null())
                 .args(crate::win::PS_FILE)
-                .arg(&script)
+                .arg(script.path())
                 .args(args)
                 .output();
             match out {
@@ -1713,6 +1713,7 @@ mod imp {
         } else {
             crate::win::elevated_script(&script, &args)
         };
+        drop(script);
         let err_text = fs::read_to_string(&err_file).unwrap_or_default();
         let _ = fs::remove_file(&err_file);
         classify_compact_result(run_res, &err_text)

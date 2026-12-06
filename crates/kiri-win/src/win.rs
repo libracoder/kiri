@@ -188,17 +188,30 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-/// Runs a script file (contrib/windows/kiri-admin.ps1) in an elevated
-/// PowerShell and waits for it: ShellExecuteEx's "runas", so Windows asks
-/// for an administrator's approval first. Its exit code, or an error if it
-/// did not start: ERROR_CANCELLED (1223) when the approval was declined.
-/// Straight from here, with no PowerShell `Start-Process -Verb RunAs` in
-/// between to carry it, and its console window shows (no
-/// `-WindowStyle Hidden`): Windows' approval prompt does anyway.
+/// Opens `path` read-only with `FILE_SHARE_READ` only (no write or delete
+/// sharing) so no other process can modify, truncate, rename, or delete it
+/// while the returned handle remains open.
 #[cfg(windows)]
-pub fn elevated_script(script: &Path, args: &[&str]) -> io::Result<u32> {
-    let script = script.to_string_lossy();
-    let all: Vec<&str> = PS_FILE.iter().copied().chain(Some(&*script)).chain(args.iter().copied()).collect();
+pub(crate) fn open_locked_read(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// Runs a verified script file (`VerifiedScript`, e.g. contrib/windows/kiri-admin.ps1)
+/// in an elevated PowerShell and waits for it: ShellExecuteEx's "runas", so
+/// Windows asks for an administrator's approval first. Taking `&VerifiedScript`
+/// keeps the `FILE_SHARE_READ`-only handle open across the approval prompt and
+/// child execution until `powershell.exe` exits, preventing pre-UAC script
+/// replacement. Returns its exit code, or an error if it did not start:
+/// ERROR_CANCELLED (1223) when the approval was declined. Straight from here,
+/// with no PowerShell `Start-Process -Verb RunAs` in between to carry it, and
+/// its console window shows (no `-WindowStyle Hidden`): Windows' approval
+/// prompt does anyway.
+#[cfg(windows)]
+pub fn elevated_script(script: &crate::setup::VerifiedScript, args: &[&str]) -> io::Result<u32> {
+    let script_path = script.path().to_string_lossy();
+    let all: Vec<&str> = PS_FILE.iter().copied().chain(Some(&*script_path)).chain(args.iter().copied()).collect();
     elevated(&resolve("powershell.exe"), &all)
 }
 

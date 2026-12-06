@@ -221,27 +221,128 @@ pub fn distro() -> Option<String> {
 /// `cargo xtask windows` (`name=hash;…`). A dev build has none.
 const BUNDLE_SHA256: Option<&str> = option_env!("KIRI_BUNDLE_SHA256");
 
+fn expected_sha256(rel: &str) -> io::Result<Option<&'static str>> {
+    match BUNDLE_SHA256.and_then(|m| m.split(';').find_map(|e| e.strip_prefix(rel).and_then(|r| r.strip_prefix('=')))) {
+        Some(want) => Ok(Some(want)),
+        // A debug build (plain `cargo build`) has no manifest and uses the
+        // file as is. A release must have one: otherwise building kiri-win on
+        // its own would quietly skip every bundle check.
+        None if cfg!(debug_assertions) => Ok(None),
+        None => Err(io::Error::other(format!("this build carries no checksum for {rel}; build the bundle with `cargo xtask windows`"))),
+    }
+}
+
+fn is_disk_file(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+    // SAFETY: `file` owns a valid open Windows handle.
+    unsafe { GetFileType(file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE) == FILE_TYPE_DISK }
+}
+
+fn final_path(file: &std::fs::File) -> io::Result<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    let mut buf = vec![0u16; 260];
+    // SAFETY: `handle` is a valid open file handle and `buf` is a writable UTF-16 buffer.
+    let mut len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        // SAFETY: `buf` is resized to hold the full UTF-16 path plus NUL terminator.
+        len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) } as usize;
+        if len == 0 || len >= buf.len() {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let raw = String::from_utf16_lossy(&buf[..len]);
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(drive) = raw.strip_prefix(r"\\?\")
+        && drive.len() < 248
+    {
+        drive.to_owned()
+    } else {
+        raw
+    };
+    Ok(PathBuf::from(normalized))
+}
+
+/// A verified bundle script held open with `FILE_SHARE_READ` only (no write or
+/// delete sharing) so no process can modify, truncate, rename, or delete it (or
+/// its ancestor directories) between SHA-256 verification and execution across a
+/// UAC prompt.
+#[derive(Debug)]
+pub struct VerifiedScript {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl VerifiedScript {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn open(rel: &str) -> io::Result<Self> {
+        let want = expected_sha256(rel)?;
+        let path = bundle().join(rel);
+        match Self::open_path(&path, rel, want) {
+            Ok(s) => Ok(s),
+            Err(e) if want.is_none() && e.kind() == io::ErrorKind::NotFound => {
+                let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows").join(rel);
+                if contrib.is_file() {
+                    return Self::open_path(&contrib, rel, None);
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn open_path(path: &Path, rel: &str, expected: Option<&str>) -> io::Result<Self> {
+        let mut file = match crate::win::open_locked_read(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
+            }
+            Err(e) => return Err(e),
+        };
+        if !file.metadata()?.is_file() || !is_disk_file(&file) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
+        }
+        let resolved = final_path(&file)?;
+        if let Some(want) = expected {
+            let got = sha256_reader(&mut file)?;
+            if got != want {
+                return Err(io::Error::other(format!("{rel} in Kiri's folder does not match this build (SHA-256 {got}); download Kiri again")));
+            }
+        }
+        Ok(Self { path: resolved, _file: file })
+    }
+}
+
 /// A file from the bundle, checked against its embedded SHA-256 so a file
 /// swapped in the unzipped folder (a drive-by download, another process)
 /// is refused rather than imported into WSL or installed on PATH. With no
 /// embedded hashes (a dev build) the file is used as is.
 pub(crate) fn verified(rel: &str) -> io::Result<PathBuf> {
     let path = bundle().join(rel);
-    let Some(want) = BUNDLE_SHA256.and_then(|m| m.split(';').find_map(|e| e.strip_prefix(rel).and_then(|r| r.strip_prefix('=')))) else {
-        // A debug build (plain `cargo build`) has no manifest and uses the
-        // file as is. A release must have one: otherwise building kiri-win on
-        // its own would quietly skip every bundle check.
-        if cfg!(debug_assertions) {
-            if !path.is_file() {
-                let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows").join(rel);
-                if contrib.is_file() {
-                    return Ok(contrib);
-                }
-                return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
+    let Some(want) = expected_sha256(rel)? else {
+        if !path.is_file() {
+            let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows").join(rel);
+            if contrib.is_file() {
+                return Ok(contrib);
             }
-            return Ok(path);
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
         }
-        return Err(io::Error::other(format!("this build carries no checksum for {rel}; build the bundle with `cargo xtask windows`")));
+        return Ok(path);
     };
     if !path.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
@@ -680,12 +781,11 @@ fn download(pin: &Pin, task_index: usize) -> io::Result<PathBuf> {
     Ok(dest)
 }
 
-pub(crate) fn sha256(path: &Path) -> io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
+pub(crate) fn sha256_reader<R: Read>(reader: &mut R) -> io::Result<String> {
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -694,15 +794,20 @@ pub(crate) fn sha256(path: &Path) -> io::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub(crate) fn sha256(path: &Path) -> io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    sha256_reader(&mut f)
+}
+
 /// Runs kiri-admin.ps1 (contrib/windows, installed beside this exe) with
 /// `args` in an elevated PowerShell (Windows asks for approval) and returns
-/// its exit code; a refusal is "cancelled". A script file checked against
-/// this build's SHA-256, not script text in this binary run with
-/// -EncodedCommand: an elevated, hidden PowerShell fed an encoded script is
-/// what malware droppers do, and Defender quarantined kiri-win.exe 0.1.7 as
-/// Trojan:Win32/Bearfoos.A!ml for carrying it.
+/// its exit code; a refusal is "cancelled". A script file held open with
+/// `FILE_SHARE_READ` only and checked against this build's SHA-256, not script
+/// text in this binary run with -EncodedCommand: an elevated, hidden
+/// PowerShell fed an encoded script is what malware droppers do, and Defender
+/// quarantined kiri-win.exe 0.1.7 as Trojan:Win32/Bearfoos.A!ml for carrying it.
 fn elevated(args: &[&str]) -> io::Result<i32> {
-    let script = verified("kiri-admin.ps1")?;
+    let script = VerifiedScript::open("kiri-admin.ps1")?;
     match crate::win::elevated_script(&script, args) {
         // As before: anything that kept it from starting reads as declined.
         Err(e) => {
@@ -1012,9 +1117,9 @@ fn tools() -> io::Result<()> {
     // copy in this binary run through [scriptblock]::Create from Base64:
     // that is the textbook dropper, and Defender's heuristics flagged
     // kiri-win.exe 0.1.7 for it (Trojan:Win32/Bearfoos.A!ml).
-    let script = verified("setup-tools.ps1")?;
+    let script = VerifiedScript::open("setup-tools.ps1")?;
     let mut cmd = quiet("powershell.exe");
-    cmd.args(crate::win::PS_FILE).arg(&script).arg("-Bundle").arg(bundle());
+    cmd.args(crate::win::PS_FILE).arg(script.path()).arg("-Bundle").arg(bundle());
     if make_default {
         cmd.arg("-Default");
     }
@@ -1044,6 +1149,7 @@ fn tools() -> io::Result<()> {
         }
     }
     let status = child.wait()?;
+    drop(script);
     let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
     if !status.success() {
         let why = error
@@ -1742,5 +1848,126 @@ mod tests {
         assert!(!dl.exists(), "must remove downloads once setup done == true");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_script_locks_against_tampering_until_dropped() {
+        use std::os::windows::process::CommandExt;
+
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let root = std::env::temp_dir().join(format!("kiri-setup-script-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("bundle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("kiri-admin.ps1");
+        let body = b"Write-Output 'kiri-locked-ps-ok'\r\nexit 0\r\n";
+        std::fs::write(&script_path, body).unwrap();
+        let expected = super::sha256_reader(&mut &body[..]).unwrap();
+
+        let verified = super::VerifiedScript::open_path(&script_path, "kiri-admin.ps1", Some(&expected)).unwrap();
+        // Read-only openings (including a second VerifiedScript guard) succeed under FILE_SHARE_READ.
+        let concurrent = super::VerifiedScript::open_path(&script_path, "kiri-admin.ps1", Some(&expected)).unwrap();
+        assert!(std::fs::File::open(verified.path()).is_ok());
+        drop(concurrent);
+
+        // Modifying, truncating, renaming, or deleting the script or its parent fails while held.
+        let write_err = std::fs::write(&script_path, b"Write-Output 'tampered'\r\n").unwrap_err();
+        assert_eq!(write_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "write: {write_err}");
+
+        let open_write_err = std::fs::OpenOptions::new().write(true).open(&script_path).unwrap_err();
+        assert_eq!(open_write_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "open write: {open_write_err}");
+
+        let trunc_err = std::fs::OpenOptions::new().write(true).truncate(true).open(&script_path).unwrap_err();
+        assert_eq!(trunc_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "truncate: {trunc_err}");
+
+        let rename_err = std::fs::rename(&script_path, dir.join("renamed.ps1")).unwrap_err();
+        assert_eq!(rename_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "rename: {rename_err}");
+
+        let delete_err = std::fs::remove_file(&script_path).unwrap_err();
+        assert_eq!(delete_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "delete: {delete_err}");
+
+        let dir_rename_err = std::fs::rename(&dir, root.join("bundle-renamed")).unwrap_err();
+        assert!(dir_rename_err.kind() == std::io::ErrorKind::PermissionDenied || dir_rename_err.raw_os_error() == Some(ERROR_SHARING_VIOLATION), "dir rename: {dir_rename_err}");
+
+        // Real powershell.exe -ExecutionPolicy Bypass -File can open and run the FILE_SHARE_READ-locked script.
+        let out = crate::win::tool("powershell.exe")
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .args(crate::win::PS_FILE)
+            .arg(verified.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "powershell failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("kiri-locked-ps-ok"));
+
+        // Dropping VerifiedScript releases the lock cleanly.
+        drop(verified);
+        std::fs::write(&script_path, b"Write-Output 'unlocked'\r\n").unwrap();
+        let moved = dir.join("moved.ps1");
+        std::fs::rename(&script_path, &moved).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_script_rejects_mismatch_missing_and_resolves_junctions() {
+        let root = std::env::temp_dir().join(format!("kiri-setup-script-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        let junc = root.join("junc");
+        std::fs::create_dir_all(&real).unwrap();
+
+        // Missing file preserves ErrorKind::NotFound (required for storage::compact_vhdx fallback).
+        let missing = real.join("kiri-admin.ps1");
+        let missing_err = super::VerifiedScript::open_path(&missing, "kiri-admin.ps1", None).unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound, "{missing_err}");
+
+        // Directory at script path also fails cleanly with NotFound.
+        let dir_err = super::VerifiedScript::open_path(&real, "kiri-admin.ps1", None).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::NotFound, "{dir_err}");
+
+        // Hash mismatch refuses and releases its lock immediately.
+        let script = real.join("kiri-admin.ps1");
+        let body = b"Write-Output 'ok'\r\n";
+        std::fs::write(&script, body).unwrap();
+        let wrong = "0".repeat(64);
+        let mismatch_err = super::VerifiedScript::open_path(&script, "kiri-admin.ps1", Some(&wrong)).unwrap_err();
+        assert!(mismatch_err.to_string().contains("does not match this build"), "{mismatch_err}");
+        std::fs::write(&script, body).unwrap();
+
+        // Opening through a junction resolves verified.path() to the real locked target
+        // (or fails with ERROR_UNTRUSTED_MOUNT_POINT 448 under RedirectionGuard).
+        let expected = super::sha256_reader(&mut &body[..]).unwrap();
+        let mk = super::quiet("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&mk.stderr));
+        let via_junc = junc.join("kiri-admin.ps1");
+        match super::VerifiedScript::open_path(&via_junc, "kiri-admin.ps1", Some(&expected)) {
+            Ok(verified) => {
+                let canon_script = super::final_path(&std::fs::File::open(&script).unwrap()).unwrap();
+                assert_eq!(verified.path(), canon_script.as_path(), "resolved path must bypass junction");
+                // Even if an attacker deletes the junction after open, verified.path() stays valid and locked.
+                std::fs::remove_dir(&junc).unwrap();
+                assert_eq!(std::fs::write(&script, b"tamper").unwrap_err().raw_os_error(), Some(32));
+                drop(verified);
+            }
+            Err(e) if e.raw_os_error() == Some(448) => {
+                std::fs::remove_dir(&junc).unwrap();
+            }
+            Err(e) => panic!("unexpected junction open error: {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn admin_script_checks_exact_microsoft_organization() {
+        let wsl_block = admin_block("Wsl");
+        assert!(wsl_block.contains("$sig.Status -ne 'Valid'"), "missing Status check:\n{wsl_block}");
+        assert!(wsl_block.contains("O=Microsoft Corporation"), "missing exact O=Microsoft Corporation check:\n{wsl_block}");
+        assert!(!wsl_block.contains("*Microsoft*"), "loose *Microsoft* wildcard must be removed:\n{wsl_block}");
     }
 }
