@@ -39,6 +39,22 @@ pub struct PodRec {
     pub target_id: String,
     pub log_dir: String,
     pub ip: String,
+    /// Additional pod IPs (e.g. IPv6 in dual-stack CNI pods; Piece 4d-2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_ips: Vec<String>,
+    /// True while RunPodSandbox is mid-setup (CNI ADD / holder start; Piece 4d-1).
+    /// A restarted daemon cleans up CREATING pods (Piece 4e-1).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub creating: bool,
+    /// Pinned netns path (`/run/netns/kiri-<pod-id>`) for non-hostNetwork node pods.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub netns_path: String,
+    /// Process group ID and `/proc/<pgid>/stat` starttime of an in-flight CNI
+    /// plugin during `CREATING`, so a restarted daemon can kill it safely.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cni_pgid: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cni_pgid_starttime: u64,
     #[serde(default)]
     pub runtime_handler: String,
     #[serde(default)]
@@ -90,6 +106,14 @@ pub struct HugepageLimit {
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

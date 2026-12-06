@@ -56,6 +56,37 @@ mod imp {
         Ok(file)
     }
 
+    /// Returns `true` iff `path` exists as a verified `nsfs` pin (not a symlink).
+    pub fn is_verified_pin(path: &Path) -> bool {
+        open_verified_pin(path).is_ok()
+    }
+
+    /// Daemon-side unpin for a stale or dead-keeper `kiri-<pod-id>` pin:
+    /// verifies `nsfs`, detaches the mount with `MNT_DETACH | UMOUNT_NOFOLLOW`,
+    /// and unlinks the mountpoint (design.md Q2 N11, K6).
+    pub fn unpin_verified(path: &Path) -> io::Result<()> {
+        let verified = match open_verified_pin(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        drop(verified);
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "netns pin path contains NUL"))?;
+        // SAFETY: valid NUL-terminated path; `UMOUNT_NOFOLLOW` refuses symlinks.
+        if unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINVAL) && err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(err);
+            }
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Connects to `127.0.0.1:<port>` (falling back to `[::1]:<port>` on
     /// `ConnectionRefused`) inside the host network namespace.
     pub fn dial_tcp_host(port: u16, timeout: Duration) -> io::Result<OwnedFd> {
@@ -150,4 +181,4 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{dial_tcp_host, dial_tcp_in_pin, pod_pin_path};
+pub use imp::{NETNS_DIR, dial_tcp_host, dial_tcp_in_pin, is_verified_pin, open_verified_pin, pod_pin_path, unpin_verified};

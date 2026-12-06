@@ -53,30 +53,68 @@ pub fn effective_cgroup_parent(raw: &str) -> Result<String, Status> {
     }
 }
 
-fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool, host_pid: bool, host_ipc: bool) -> Result<Spec, Status> {
-    let mut ports = Vec::new();
-    if !host_network {
-        for p in &c.port_mappings {
-            if p.host_port == 0 {
-                continue;
-            }
-            let proto = match pb::Protocol::try_from(p.protocol) {
-                Ok(pb::Protocol::Tcp) => "tcp",
-                Ok(pb::Protocol::Udp) => "udp",
-                _ => return Err(invalid("port mappings: only TCP and UDP are supported by Kiri")),
-            };
-            let (Ok(cp), Ok(hp)) = (u16::try_from(p.container_port), u16::try_from(p.host_port)) else {
-                return Err(invalid(format!("port mapping {}:{}: out of range", p.host_port, p.container_port)));
-            };
-            if cp == 0 || hp == 0 {
-                return Err(invalid(format!("port mapping {}:{}: out of range", p.host_port, p.container_port)));
-            }
-            if !p.host_ip.is_empty() && p.host_ip.parse::<std::net::IpAddr>().is_err() {
-                return Err(invalid(format!("port mapping host IP {:?}: not an address", p.host_ip)));
-            }
-            ports.push(crate::daemon::ports::Binding { container_port: cp, proto: proto.into(), host_ip: p.host_ip.clone(), host_port: hp });
+fn validate_port_mappings(
+    mappings: &[pb::PortMapping],
+    allow_sctp: bool,
+) -> Result<Vec<crate::daemon::cni::CniPortMapping>, Status> {
+    let mut out = Vec::new();
+    for p in mappings {
+        if p.host_port == 0 {
+            continue;
         }
+        let proto = match pb::Protocol::try_from(p.protocol) {
+            Ok(pb::Protocol::Tcp) => "tcp",
+            Ok(pb::Protocol::Udp) => "udp",
+            Ok(pb::Protocol::Sctp) if allow_sctp => "sctp",
+            _ => return Err(invalid("port mappings: only TCP and UDP are supported by Kiri")),
+        };
+        let (Ok(cp), Ok(hp)) = (u16::try_from(p.container_port), u16::try_from(p.host_port)) else {
+            return Err(invalid(format!("port mapping {}:{}: out of range", p.host_port, p.container_port)));
+        };
+        if cp == 0 || hp == 0 {
+            return Err(invalid(format!("port mapping {}:{}: out of range", p.host_port, p.container_port)));
+        }
+        if !p.host_ip.is_empty() && p.host_ip.parse::<std::net::IpAddr>().is_err() {
+            return Err(invalid(format!("port mapping host IP {:?}: not an address", p.host_ip)));
+        }
+        out.push(crate::daemon::cni::CniPortMapping {
+            host_port: hp,
+            container_port: cp,
+            protocol: proto,
+            host_ip: p.host_ip.clone(),
+        });
     }
+    Ok(out)
+}
+
+fn holder_spec(
+    id: &str,
+    c: &pb::PodSandboxConfig,
+    host_network: bool,
+    host_pid: bool,
+    host_ipc: bool,
+    use_cni: bool,
+) -> Result<(Spec, Vec<crate::daemon::cni::CniPortMapping>), Status> {
+    let validated_ports = if !host_network {
+        validate_port_mappings(&c.port_mappings, use_cni)?
+    } else {
+        Vec::new()
+    };
+    // Kiri's bridge DNAT is never used for CNI pods (design.md Q2); hostPorts
+    // go exclusively through CNI runtimeConfig.portMappings.
+    let ports = if use_cni {
+        Vec::new()
+    } else {
+        validated_ports
+            .iter()
+            .map(|p| crate::daemon::ports::Binding {
+                container_port: p.container_port,
+                proto: p.protocol.into(),
+                host_ip: p.host_ip.clone(),
+                host_port: p.host_port,
+            })
+            .collect()
+    };
     let dns = c.dns_config.clone().unwrap_or_default();
     let sysctls: serde_json::Map<String, serde_json::Value> = c.linux.as_ref().map(|l| l.sysctls.iter().map(|(k, v)| (k.clone(), json!(v))).collect()).unwrap_or_default();
     if c.hostname.len() > 63 {
@@ -91,7 +129,7 @@ fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool, host_pid:
         cmd: vec!["/pause".into()],
         user: "65535:65535".into(),
         cwd: "/".into(),
-        network_mode: if host_network { "host" } else { "bridge" }.into(),
+        network_mode: if host_network { "host" } else if use_cni { "none" } else { "bridge" }.into(),
         pid_mode: if host_pid { "host" } else { "" }.into(),
         labels: json!({}),
         caps: 1u64 << 63,
@@ -109,7 +147,7 @@ fn holder_spec(id: &str, c: &pb::PodSandboxConfig, host_network: bool, host_pid:
     };
     // The same checks a Docker create gets (sysctls, above all).
     spec.guest_opts(host_network).map_err(|e| invalid(format!("pod config refused: {e:?}")))?;
-    Ok(spec)
+    Ok((spec, validated_ports))
 }
 
 fn pod_rec(id: String, runtime_handler: String, c: &pb::PodSandboxConfig, md: &pb::PodSandboxMetadata, linux: &pb::LinuxPodSandboxConfig, nso: &pb::NamespaceOption) -> PodRec {
@@ -127,11 +165,25 @@ fn pod_rec(id: String, runtime_handler: String, c: &pb::PodSandboxConfig, md: &p
         target_id: nso.target_id.clone(),
         log_dir: c.log_directory.clone(),
         ip: String::new(),
+        additional_ips: Vec::new(),
+        creating: false,
+        netns_path: String::new(),
+        cni_pgid: 0,
+        cni_pgid_starttime: 0,
         runtime_handler,
         hostname: c.hostname.clone(),
         cgroup_parent: linux.cgroup_parent.clone(),
         overhead: linux.overhead.as_ref().map(super::containers::record),
         resources: linux.resources.as_ref().map(super::containers::record),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cni_status_err(op: &str, e: crate::daemon::cni::verbs::VerbError) -> Status {
+    if e.is_try_again_later() {
+        Status::unavailable(format!("CNI {op}: {e}"))
+    } else {
+        Status::failed_precondition(format!("CNI {op}: {e}"))
     }
 }
 
@@ -163,11 +215,62 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     let host_network = nso.network == pb::NamespaceMode::Node as i32;
     let host_pid = nso.pid == pb::NamespaceMode::Node as i32;
     let host_ipc = nso.ipc == pb::NamespaceMode::Node as i32;
+    #[cfg(target_os = "linux")]
+    let is_node = crate::node::node_mode();
+    #[cfg(not(target_os = "linux"))]
+    let is_node = false;
+    let use_cni = is_node && !host_network;
+
     let id = engine::random_hex(32);
+    let cg_parent = effective_cgroup_parent(&linux.cgroup_parent)?;
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut spec = holder_spec(&id, &c, host_network, host_pid, host_ipc)?;
-    let rec = pod_rec(id.clone(), r.runtime_handler.clone(), &c, &md, &linux, &nso);
-    // The name is reserved while the record lives (containerd's rule).
+    let (mut spec, cni_ports) = holder_spec(&id, &c, host_network, host_pid, host_ipc, use_cni)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = &cni_ports;
+
+    // Validate CNI_ARGS and runtimeConfig up front before reserving or creating anything.
+    #[cfg(target_os = "linux")]
+    let cni_setup = if use_cni {
+        let cni = ctx
+            .cri
+            .cni
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("CNI is not configured on this node"))?;
+        let cni_args = crate::daemon::cni::exec::PodArgs {
+            namespace: md.namespace.clone(),
+            name: md.name.clone(),
+            container_id: id.clone(),
+            uid: md.uid.clone(),
+        }
+        .to_cni_args_checked()
+        .map_err(invalid)?;
+        let dns = c.dns_config.clone().unwrap_or_default();
+        let runtime_config = crate::daemon::cni::build_runtime_config(
+            &cni_ports,
+            &c.annotations,
+            &dns.servers,
+            &dns.searches,
+            &dns.options,
+            &cg_parent,
+        )
+        .map_err(invalid)?;
+        let pin_path = crate::daemon::netns::pod_pin_path(&id).to_string_lossy().into_owned();
+        Some((cni, cni_args, runtime_config, pin_path))
+    } else {
+        None
+    };
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut rec = pod_rec(id.clone(), r.runtime_handler.clone(), &c, &md, &linux, &nso);
+    #[cfg(target_os = "linux")]
+    if is_node {
+        rec.creating = true;
+        if let Some((_, _, _, ref pin_path)) = cni_setup {
+            rec.netns_path = pin_path.clone();
+        }
+    }
+
+    // Step 1: Reserve name & persist CREATING record (design.md Q2).
     ctx.cri.store.mutate(|recs| {
         if recs.pods.len() >= store::MAX_PODS {
             return Err(Status::resource_exhausted(format!("at most {} pods", store::MAX_PODS)));
@@ -178,11 +281,12 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
         recs.pods.insert(id.clone(), rec);
         Ok(())
     })?;
-    let cg_parent = effective_cgroup_parent(&linux.cgroup_parent)?;
     let holder_cg = format!("{cg_parent}/{id}");
     ctx.cgroups.register(&id, &holder_cg);
+
     #[cfg(target_os = "linux")]
-    let (link_id, keeper_started) = if crate::node::node_mode() {
+    let (link_id, keeper_started, cni_ips) = if is_node {
+        // Step 2: Start the pod's keeper.
         let (lid, klink, _rec) = match ctx.keepers.start_for_pod(&ctx.engine, &id, &cg_parent) {
             Ok(v) => v,
             Err(e) => {
@@ -195,12 +299,11 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
             }
         };
         spec.pod_id = Some(id.clone());
-        if !host_network {
-            match klink.netns_pin(Duration::from_secs(10)) {
-                Ok((pin_path, _ino)) => {
-                    spec.netns_path = Some(pin_path);
-                    spec.network_mode = "none".into();
-                }
+
+        let cni_ips = if let Some((cni, cni_args, runtime_config, _expected_pin)) = &cni_setup {
+            // Step 3: Pin pod netns via keeper.
+            let (pin_path, _ino) = match klink.netns_pin(Duration::from_secs(10)) {
+                Ok(v) => v,
                 Err(e) => {
                     ctx.cgroups.unregister(&id);
                     let _ = ctx.keepers.stop_for_pod(&ctx.engine, &id);
@@ -210,14 +313,109 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
                     });
                     return Err(Status::failed_precondition(format!("pod netns pin: {e}")));
                 }
+            };
+            let _ = ctx.cri.store.mutate(|recs| {
+                if let Some(p) = recs.pods.get_mut(&id) {
+                    p.netns_path = pin_path.clone();
+                }
+                Ok(())
+            });
+
+            // Step 4: Run CNI ADD, recording the plugin's pgid + starttime in CREATING.
+            let add_req = crate::daemon::cni::verbs::AddRequest {
+                container_id: id.clone(),
+                netns: pin_path.clone(),
+                ifname: crate::daemon::cni::verbs::DEFAULT_IFNAME.to_owned(),
+                cni_args: cni_args.clone(),
+                runtime_config: runtime_config.clone(),
+            };
+            let on_spawn = |pgid: u32| {
+                let st = crate::daemon::keepers::proc_starttime(pgid).unwrap_or(0);
+                let _ = ctx.cri.store.mutate(|recs| {
+                    if let Some(p) = recs.pods.get_mut(&id) {
+                        p.cni_pgid = pgid;
+                        p.cni_pgid_starttime = st;
+                    }
+                    Ok(())
+                });
+            };
+            let add_res = cni.add_pod(&add_req, Some(&on_spawn));
+            // Clear pgid once ADD finishes.
+            let _ = ctx.cri.store.mutate(|recs| {
+                if let Some(p) = recs.pods.get_mut(&id) {
+                    p.cni_pgid = 0;
+                    p.cni_pgid_starttime = 0;
+                }
+                Ok(())
+            });
+
+            let rollback_cni = |run_del: bool| {
+                if run_del {
+                    let _ = cni.del_pod(&id, &pin_path, cni_args, runtime_config);
+                }
+                let _ = klink.netns_unpin(Duration::from_secs(5));
+                let _ = crate::daemon::netns::unpin_verified(std::path::Path::new(&pin_path));
+                let _ = cni.remove_cache(&id);
+                ctx.cgroups.unregister(&id);
+                let _ = ctx.keepers.stop_for_pod(&ctx.engine, &id);
+                let _ = ctx.cri.store.mutate(|recs| {
+                    recs.pods.remove(&id);
+                    Ok(())
+                });
+            };
+
+            let (net, raw_res) = match add_res {
+                Ok(v) => v,
+                Err(e) => {
+                    // Best-effort DEL in case an earlier plugin in a chain succeeded.
+                    let run_del = !matches!(e, crate::daemon::cni::verbs::VerbError::Config(_));
+                    rollback_cni(run_del);
+                    return Err(cni_status_err("ADD", e));
+                }
+            };
+
+            if !cni_ports.is_empty() && !crate::daemon::cni::supports_port_mappings(&net) {
+                crate::diag::warn!(
+                    "CNI network does not declare portMappings capability; hostPorts ignored",
+                    pod = id.as_str(),
+                    network = net.conf.name.as_str()
+                );
             }
-        }
-        (lid, true)
+
+            // Step 5: Cache the raw CNI result before starting the holder.
+            if let Err(e) = cni.cache_pod(&id, &net, &add_req, &raw_res) {
+                rollback_cni(true);
+                return Err(Status::internal(format!("cache CNI result: {e}")));
+            }
+
+            // Pick primary and additional IPs with go-cni's rule (m6).
+            let ips = match raw_res.select_ips(crate::daemon::cni::verbs::DEFAULT_IFNAME) {
+                Ok(ips) => ips,
+                Err(e) => {
+                    rollback_cni(true);
+                    return Err(Status::failed_precondition(format!("CNI IP selection: {e}")));
+                }
+            };
+
+            spec.netns_path = Some(pin_path);
+            spec.network_mode = "none".into();
+            if !spec.hostname.is_empty() {
+                for addr in ips.all() {
+                    spec.extra_hosts.push(format!("{addr}\t{}", spec.hostname));
+                }
+            }
+            Some(ips)
+        } else {
+            None
+        };
+        (lid, true, cni_ips)
     } else {
-        (crate::daemon::vmlink::LinkId::AGENT, false)
+        (crate::daemon::vmlink::LinkId::AGENT, false, None)
     };
     #[cfg(not(target_os = "linux"))]
     let link_id = crate::daemon::vmlink::LinkId::AGENT;
+
+    // Step 6: Start the holder on its link (inside the pinned netns for CNI pods).
     let started = ctx.engine.create_owned_on_link(&id, spec, Vec::new(), link_id).and_then(|()| ctx.engine.start_owned(&id));
     if let Err(e) = started {
         let _ = ctx.engine.kill(&key(&id), 9);
@@ -225,6 +423,14 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
         ctx.cgroups.unregister(&id);
         #[cfg(target_os = "linux")]
         if keeper_started {
+            if let Some((cni, cni_args, runtime_config, pin_path)) = &cni_setup {
+                let _ = cni.del_pod(&id, pin_path, cni_args, runtime_config);
+                if let Some(klink) = ctx.keepers.link(&id) {
+                    let _ = klink.netns_unpin(Duration::from_secs(5));
+                }
+                let _ = crate::daemon::netns::unpin_verified(std::path::Path::new(pin_path));
+                let _ = cni.remove_cache(&id);
+            }
             let _ = ctx.keepers.stop_for_pod(&ctx.engine, &id);
             ctx.keepers.remove_pod_roots(&id);
         } else {
@@ -241,19 +447,42 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
             e => engine_err(e),
         });
     }
-    let ip = ctx.engine.with(&key(&id), |c| c.ip.map(|a| std::net::Ipv4Addr::from(a).to_string())).ok().flatten().unwrap_or_default();
+
+    // Step 7 & 8: Record IPs and mark ready.
+    #[cfg(target_os = "linux")]
+    let (ip, additional_ips) = if host_network {
+        (String::new(), Vec::new())
+    } else if let Some(ips) = cni_ips {
+        (ips.primary.unwrap_or_default(), ips.additional)
+    } else {
+        (
+            ctx.engine.with(&key(&id), |c| c.ip.map(|a| std::net::Ipv4Addr::from(a).to_string())).ok().flatten().unwrap_or_default(),
+            Vec::new(),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (ip, additional_ips) = (
+        ctx.engine.with(&key(&id), |c| c.ip.map(|a| std::net::Ipv4Addr::from(a).to_string())).ok().flatten().unwrap_or_default(),
+        Vec::new(),
+    );
+
     ctx.cri.store.mutate(|recs| {
         if let Some(p) = recs.pods.get_mut(&id) {
             p.ready = true;
+            p.creating = false;
+            p.cni_pgid = 0;
+            p.cni_pgid_starttime = 0;
             p.ip = ip;
+            p.additional_ips = additional_ips;
         }
         Ok(())
     })?;
     Ok(id)
 }
 
-/// StopPodSandbox: its containers are killed, then the holder; a pod that
-/// is not there is stopped already.
+/// StopPodSandbox: kills its containers and holder, then in node mode runs
+/// CNI DEL from cache (keeping cache on failure for kubelet retry), unpins
+/// netns, deletes cache, and stops the pod's keeper. Idempotent.
 #[allow(clippy::result_large_err)]
 pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
     let pod = {
@@ -272,12 +501,48 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
     }
     #[cfg(target_os = "linux")]
     if crate::node::node_mode() {
+        if !pod.host_network() {
+            if let Some(cni) = &ctx.cri.cni {
+                let pin_path = if !pod.netns_path.is_empty() {
+                    pod.netns_path.clone()
+                } else {
+                    crate::daemon::netns::pod_pin_path(&pod.id).to_string_lossy().into_owned()
+                };
+                let has_cache = cni.has_cache(&pod.id);
+                let has_pin = crate::daemon::netns::is_verified_pin(std::path::Path::new(&pin_path));
+                if pod.ready || pod.creating || has_cache || has_pin {
+                    let cni_args = crate::daemon::cni::exec::PodArgs {
+                        namespace: pod.namespace.clone(),
+                        name: pod.name.clone(),
+                        container_id: pod.id.clone(),
+                        uid: pod.uid.clone(),
+                    }
+                    .to_cni_args();
+                    if let Err(e) = cni.del_pod(&pod.id, &pin_path, &cni_args, &serde_json::Value::Null) {
+                        // Keep cache on DEL failure so kubelet can retry (design.md Q2).
+                        return Err(if e.is_try_again_later() {
+                            Status::unavailable(format!("CNI DEL: {e}"))
+                        } else {
+                            Status::internal(format!("CNI DEL: {e}"))
+                        });
+                    }
+                    if let Some(klink) = ctx.keepers.link(&pod.id) {
+                        let _ = klink.netns_unpin(Duration::from_secs(5));
+                    }
+                    let _ = crate::daemon::netns::unpin_verified(std::path::Path::new(&pin_path));
+                    let _ = cni.remove_cache(&pod.id);
+                }
+            }
+        }
         let _ = ctx.keepers.stop_for_pod(&ctx.engine, &pod.id);
     }
     ctx.cgroups.unregister(&pod.id);
     ctx.cri.store.mutate(|recs| {
         if let Some(p) = recs.pods.get_mut(&pod.id) {
             p.ready = false;
+            p.creating = false;
+            p.cni_pgid = 0;
+            p.cni_pgid_starttime = 0;
         }
         Ok(())
     })
@@ -337,7 +602,14 @@ pub fn status_pb(ctx: &Ctx, p: &PodRec) -> pb::PodSandboxStatus {
         metadata: Some(metadata(p)),
         state: ready,
         created_at: p.created,
-        network: Some(pb::PodSandboxNetworkStatus { ip: if p.host_network() { String::new() } else { p.ip.clone() }, additional_ips: Vec::new() }),
+        network: Some(pb::PodSandboxNetworkStatus {
+            ip: if p.host_network() { String::new() } else { p.ip.clone() },
+            additional_ips: if p.host_network() {
+                Vec::new()
+            } else {
+                p.additional_ips.iter().map(|ip| pb::PodIp { ip: ip.clone() }).collect()
+            },
+        }),
         linux: Some(pb::LinuxPodSandboxStatus {
             namespaces: Some(pb::Namespace { options: Some(pb::NamespaceOption { network: p.ns[0], pid: p.ns[1], ipc: p.ns[2], target_id: p.target_id.clone(), userns_options: None }) }),
         }),
@@ -628,7 +900,7 @@ mod tests {
     #[test]
     fn holder_spec_sets_host_pid_and_host_ipc_and_blocks_ipc_sysctls() {
         let cfg = pb::PodSandboxConfig::default();
-        let spec = holder_spec("pod1", &cfg, false, true, true).unwrap();
+        let (spec, _) = holder_spec("pod1", &cfg, false, true, true, false).unwrap();
         assert_eq!(spec.pid_mode, "host");
         assert_eq!(spec.host_opts["IpcMode"], json!("host"));
 
@@ -639,9 +911,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(holder_spec("pod2", &bad, false, false, true).is_err());
+        assert!(holder_spec("pod2", &bad, false, false, true, false).is_err());
         bad.linux.as_mut().unwrap().sysctls.clear();
-        let plain = holder_spec("pod3", &bad, false, false, false).unwrap();
+        let (plain, _) = holder_spec("pod3", &bad, false, false, false, false).unwrap();
         assert!(plain.pid_mode.is_empty());
         assert!(plain.host_opts.get("IpcMode").is_none());
         assert_eq!(plain.host_opts["CgroupParent"], json!(DEFAULT_CGROUP_PARENT));
@@ -661,7 +933,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let spec = holder_spec("pod-cg", &custom, false, false, false).unwrap();
+        let (spec, _) = holder_spec("pod-cg", &custom, false, false, false, false).unwrap();
         assert_eq!(spec.host_opts["CgroupParent"], json!("/kubepods/pod-abc"));
 
         let invalid_cg = pb::PodSandboxConfig {
@@ -671,6 +943,91 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(holder_spec("pod-bad", &invalid_cg, false, false, false).unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(holder_spec("pod-bad", &invalid_cg, false, false, false, false).unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn holder_spec_cni_mode_disables_kiri_bridge_and_dnat_ports() {
+        let cfg = pb::PodSandboxConfig {
+            port_mappings: vec![
+                pb::PortMapping { protocol: pb::Protocol::Tcp as i32, container_port: 80, host_port: 8080, host_ip: "127.0.0.1".into() },
+                pb::PortMapping { protocol: pb::Protocol::Tcp as i32, container_port: 443, host_port: 0, host_ip: String::new() },
+            ],
+            ..Default::default()
+        };
+        let (cni_spec, cni_ports) = holder_spec("pod-cni", &cfg, false, false, false, true).unwrap();
+        assert_eq!(cni_spec.network_mode, "none");
+        assert!(cni_spec.ports.is_empty(), "CNI pods must never use Kiri bridge DNAT");
+        assert_eq!(cni_ports.len(), 1);
+        assert_eq!(cni_ports[0].host_port, 8080);
+        assert_eq!(cni_ports[0].container_port, 80);
+        assert_eq!(cni_ports[0].protocol, "tcp");
+        assert_eq!(cni_ports[0].host_ip, "127.0.0.1");
+
+        // Desktop/VM mode keeps Kiri bridge and DNAT bindings.
+        let (desk_spec, _) = holder_spec("pod-desk", &cfg, false, false, false, false).unwrap();
+        assert_eq!(desk_spec.network_mode, "bridge");
+        assert_eq!(desk_spec.ports.len(), 1);
+    }
+
+    #[test]
+    fn cni_runtime_config_bandwidth_and_args_validation() {
+        use crate::daemon::cni::{CniPortMapping, build_runtime_config, parse_bandwidth_bps};
+
+        assert_eq!(parse_bandwidth_bps("10M").unwrap(), 10_000_000);
+        assert_eq!(parse_bandwidth_bps("1Mi").unwrap(), 1_048_576);
+        assert_eq!(parse_bandwidth_bps("500k").unwrap(), 500_000);
+        assert_eq!(parse_bandwidth_bps("1.5G").unwrap(), 1_500_000_000);
+        assert!(parse_bandwidth_bps("-1M").is_err());
+        assert!(parse_bandwidth_bps("0").is_err());
+        assert!(parse_bandwidth_bps("bogus").is_err());
+
+        let anns: std::collections::HashMap<String, String> = [
+            ("kubernetes.io/ingress-bandwidth".into(), "10M".into()),
+            ("kubernetes.io/egress-bandwidth".into(), "5M".into()),
+            ("custom/key".into(), "val".into()),
+        ]
+        .into_iter()
+        .collect();
+        let rc = build_runtime_config(
+            &[CniPortMapping { host_port: 8080, container_port: 80, protocol: "tcp", host_ip: "0.0.0.0".into() }],
+            &anns,
+            &["10.96.0.10".into()],
+            &["default.svc.cluster.local".into()],
+            &["ndots:5".into()],
+            "/kubepods/burstable/pod1",
+        )
+        .unwrap();
+        assert_eq!(rc["portMappings"][0]["hostPort"], 8080);
+        assert_eq!(rc["bandwidth"]["ingressRate"], 10_000_000u64);
+        assert_eq!(rc["bandwidth"]["ingressBurst"], u32::MAX);
+        assert_eq!(rc["bandwidth"]["egressRate"], 5_000_000u64);
+        assert_eq!(rc["bandwidth"]["egressBurst"], u32::MAX);
+        assert_eq!(rc["dns"]["servers"][0], "10.96.0.10");
+        assert_eq!(rc["cgroupPath"], "/kubepods/burstable/pod1");
+        assert_eq!(rc["io.kubernetes.cri.pod-annotations"]["custom/key"], "val");
+
+        #[cfg(any(target_os = "linux", all(unix, test)))]
+        {
+            let bad = crate::daemon::cni::exec::PodArgs {
+                namespace: "default;evil=1".into(),
+                name: "pod".into(),
+                container_id: "a".repeat(64),
+                uid: "u1".into(),
+            };
+            assert!(bad.to_cni_args_checked().is_err());
+            let good = crate::daemon::cni::exec::PodArgs {
+                namespace: "default".into(),
+                name: "pod".into(),
+                container_id: "a".repeat(64),
+                uid: "u1".into(),
+            };
+            let s = good.to_cni_args_checked().unwrap();
+            assert!(s.contains("IgnoreUnknown=1"));
+            assert!(s.contains("K8S_POD_NAMESPACE=default"));
+            assert!(s.contains("K8S_POD_NAME=pod"));
+            assert!(s.contains(&format!("K8S_POD_INFRA_CONTAINER_ID={}", "a".repeat(64))));
+            assert!(s.contains("K8S_POD_UID=u1"));
+        }
     }
 }

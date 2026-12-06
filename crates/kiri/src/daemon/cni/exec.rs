@@ -47,6 +47,26 @@ pub struct PodArgs {
 }
 
 impl PodArgs {
+    /// Encodes pod metadata into `CNI_ARGS`, rejecting `;`, `=`, or control
+    /// characters in any value (design.md Q4).
+    pub fn to_cni_args_checked(&self) -> Result<String, String> {
+        let mut parts = vec!["IgnoreUnknown=1".to_string()];
+        for (k, v) in [
+            ("K8S_POD_NAMESPACE", &self.namespace),
+            ("K8S_POD_NAME", &self.name),
+            ("K8S_POD_INFRA_CONTAINER_ID", &self.container_id),
+            ("K8S_POD_UID", &self.uid),
+        ] {
+            if v.contains([';', '=', '\0', '\r', '\n']) {
+                return Err(format!("invalid {k} for CNI_ARGS: contains forbidden character"));
+            }
+            if !v.is_empty() {
+                parts.push(format!("{k}={v}"));
+            }
+        }
+        Ok(parts.join(";"))
+    }
+
     pub fn to_cni_args(&self) -> String {
         let mut parts = vec!["IgnoreUnknown=1".to_string()];
         for (k, v) in [

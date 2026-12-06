@@ -33,7 +33,7 @@ mod logs;
 mod metrics;
 mod pods;
 mod spdy;
-mod store;
+pub(crate) mod store;
 mod stream;
 mod ws;
 pub use image::Images;
@@ -97,6 +97,16 @@ impl State {
         let cni = super::cni::node_settings().map(|s| Arc::new(super::cni::Cni::new(s, super::cni::config::Trust::root())));
         State { store: store::Store::open(data), cni, ..Default::default() }
     }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn store(&self) -> &store::Store {
+        &self.store
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn cni(&self) -> Option<&Arc<super::cni::Cni>> {
+        self.cni.as_ref()
+    }
 }
 
 /// Hears the CRI containers' exits.
@@ -104,6 +114,7 @@ pub fn install(ctx: &Arc<Ctx>) {
     #[cfg(target_os = "linux")]
     if let Some(cni) = &ctx.cri.cni {
         super::cni::watch(Arc::downgrade(cni));
+        super::cni::gc::start_background_tasks(ctx);
     }
     let weak = Arc::downgrade(ctx);
     super::containerd::tasks::on_exit(Box::new(move |ns, id, code, oom| {
@@ -237,9 +248,14 @@ fn bridge_ready(bridge: bool) -> Result<(), (&'static str, String)> {
     if bridge { Ok(()) } else { Err(("NoBridge", "Kiri's bridge network is missing".into())) }
 }
 
-/// A node's CNI network, as a `NetworkReady` reason (containerd's).
-fn cni_ready(net: &Result<Arc<super::cni::Network>, String>) -> Result<(), (&'static str, String)> {
-    net.as_ref().map(|_| ()).map_err(|why| ("NetworkPluginNotReady", why.clone()))
+/// A node's CNI network, as a `NetworkReady` reason (containerd's), factoring
+/// in both conflist/binary readiness and CNI 1.1.0 `STATUS` polling (Piece 4e-2).
+fn cni_ready(cni: &super::cni::Cni, net: &Result<Arc<super::cni::Network>, String>) -> Result<(), (&'static str, String)> {
+    net.as_ref().map_err(|why| ("NetworkPluginNotReady", why.clone()))?;
+    if let Some(why) = cni.status_error() {
+        return Err(("NetworkPluginNotReady", why));
+    }
+    Ok(())
 }
 
 #[tonic::async_trait]
@@ -265,7 +281,7 @@ impl runtime_service_server::RuntimeService for Runtime {
             None => None,
         };
         let network = match &cni {
-            Some((_, net)) => cni_ready(net),
+            Some((c, net)) => cni_ready(c, net),
             None => bridge_ready(bridge.is_some()),
         };
         let mut info = HashMap::new();
@@ -287,6 +303,7 @@ impl runtime_service_server::RuntimeService for Runtime {
                         "plugins": n.plugins.iter().map(|p| serde_json::json!({"type": p.kind, "path": p.path})).collect::<Vec<_>>(),
                     })),
                     "error": net.as_ref().err(),
+                    "statusError": c.status_error(),
                 })),
             });
             info.insert("config".to_owned(), config.to_string());
@@ -523,10 +540,36 @@ mod tests {
 
     #[test]
     fn a_node_network_comes_from_cni() {
-        let c = conditions(false, cni_ready(&Err("no network config in /etc/cni/net.d".into())));
+        use crate::daemon::cni;
+        let dummy = cni::Cni::new(
+            cni::Settings { conf_dir: "/nonexistent".into(), bin_dirs: vec![] },
+            cni::config::Trust::root(),
+        );
+        let c = conditions(false, cni_ready(&dummy, &Err("no network config in /etc/cni/net.d".into())));
         assert_eq!((c[0].status, c[1].status, c[1].reason.as_str(), c[1].message.as_str()), (true, false, "NetworkPluginNotReady", "no network config in /etc/cni/net.d"));
-        let c = conditions(true, cni_ready(&Err("x".into())));
+        let c = conditions(true, cni_ready(&dummy, &Err("x".into())));
         assert_eq!(c[1].reason, "KiriStopped");
+
+        // STATUS exit 50 error makes NetworkReady false even if network() is Ok.
+        dummy.set_status_error(Some("CNI plugin \"cilium\" STATUS not ready (exit 50): agent warming".into()));
+        let ok_net = Ok(Arc::new(cni::Network {
+            conf: cni::config::NetConfList {
+                file: "/etc/cni/net.d/10-test.conflist".into(),
+                name: "test".into(),
+                version: "1.1.0",
+                disable_check: false,
+                disable_gc: false,
+                plugins: vec![],
+                bytes: vec![],
+            },
+            plugins: vec![],
+        }));
+        let c = conditions(false, cni_ready(&dummy, &ok_net));
+        assert_eq!((c[0].status, c[1].status, c[1].reason.as_str()), (true, false, "NetworkPluginNotReady"));
+        assert!(c[1].message.contains("exit 50"), "{}", c[1].message);
+        dummy.set_status_error(None);
+        let c = conditions(false, cni_ready(&dummy, &ok_net));
+        assert_eq!((c[0].status, c[1].status), (true, true));
     }
 
     #[test]

@@ -357,7 +357,7 @@ mod imp {
         fields.nth(18)?.parse().ok()
     }
 
-    fn pods_data_root() -> PathBuf {
+    pub fn pods_data_root() -> PathBuf {
         let base = match std::env::var_os("KIRI_AGENT_DATA") {
             Some(v) if !v.is_empty() => PathBuf::from(v),
             _ => PathBuf::from("/var/lib/kiri"),
@@ -365,7 +365,7 @@ mod imp {
         base.join("pods")
     }
 
-    fn unmount_and_remove_tree(base: &Path) {
+    pub fn unmount_and_remove_tree(base: &Path) {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         let rootfs = base.join("rootfs");
@@ -520,4 +520,4 @@ mod imp {
 pub use imp::Keepers;
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use imp::{connect_verified, default_root, proc_starttime, read_record, verify_keeper_peer};
+pub use imp::{connect_verified, default_root, pods_data_root, proc_starttime, read_record, unmount_and_remove_tree, verify_keeper_peer};
