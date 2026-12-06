@@ -205,4 +205,99 @@ t("failed publish and ended errors clear pending/starting passcode state", () =>
   eq(sh.startingPass.has("temp-svc"), false, "ended event clears startingPass when connecting never arrived");
 });
 
+t("Share password panels use 18px checkbox, inline 14px lock icon, and amber tint across dark and light themes", () => {
+  const ok = (c, m) => { if (!c) throw new Error(m); };
+  const finishTransitions = (root) => {
+    void root.offsetHeight;
+    for (const a of root.getAnimations({ subtree: true })) {
+      if (typeof CSSTransition !== "undefined" && a instanceof CSSTransition) a.finish();
+    }
+  };
+  const checkPanel = (panel, chk, on, theme, label) => {
+    finishTransitions(panel);
+    const wantTone = theme === "dark" ? "rgb(255, 194, 61)" : "rgb(138, 97, 0)";
+    const cs = getComputedStyle(panel);
+    const ccs = getComputedStyle(chk);
+    const r = chk.getBoundingClientRect();
+    eq(panel.classList.contains("sh-pw"), true, `${label}: has .sh-pw`);
+    eq(panel.classList.contains("on"), on, `${label}: .on state`);
+    eq(ccs.appearance, "none", `${label}: custom checkbox appearance`);
+    eq([Math.round(r.width), Math.round(r.height), ccs.borderRadius], [18, 18, "5px"], `${label}: 18px rounded checkbox`);
+    const after = getComputedStyle(chk, "::after");
+    if (on) {
+      const wantTick = theme === "dark" ? "rgb(15, 20, 25)" : "rgb(255, 255, 255)";
+      eq(ccs.backgroundColor, wantTone, `${label}: checked box uses amber tone`);
+      ok(after.content !== "none", `${label}: checkmark ::after rendered when checked`);
+      eq([after.borderLeftWidth, after.borderBottomWidth, after.borderBottomColor], ["2px", "2px", wantTick], `${label}: checkmark stroke and contrast`);
+      ok(cs.boxShadow.includes(wantTone) && cs.boxShadow.includes("3px") && cs.boxShadow.includes("inset"), `${label}: inset 3px amber bar (${cs.boxShadow})`);
+    } else {
+      ok(ccs.backgroundColor !== wantTone, `${label}: unchecked box is not filled amber`);
+      eq(after.content, "none", `${label}: checkmark ::after hidden when unchecked`);
+      eq(cs.boxShadow, "none", `${label}: no inset bar when off`);
+    }
+    const span = panel.querySelector(".sh-pw-chk span");
+    const svg = panel.querySelector(".sh-pw-chk svg");
+    const scs = getComputedStyle(span);
+    const svgRect = svg.getBoundingClientRect();
+    const spanRect = span.getBoundingClientRect();
+    eq([scs.display, scs.alignItems], ["flex", "center"], `${label}: label span flex aligned`);
+    eq([Math.round(svgRect.width), Math.round(svgRect.height)], [14, 14], `${label}: 14px lock icon`);
+    const midDelta = Math.abs((svgRect.top + svgRect.height / 2) - (spanRect.top + spanRect.height / 2));
+    ok(midDelta <= 1.5, `${label}: lock icon aligned on text line (delta=${midDelta.toFixed(2)})`);
+    eq(getComputedStyle(svg).color, wantTone, `${label}: lock icon uses ${theme} amber ink`);
+    return { bg: cs.backgroundColor, border: cs.borderTopColor };
+  };
+
+  try {
+    for (const theme of ["dark", "light"]) {
+      document.documentElement.dataset.theme = theme;
+
+      // 1. Share page form panel
+      sh.form = { target: "", name: "", pwOn: false, pwVal: "" };
+      show("share");
+      const formPanel = document.querySelector("#sh-new .sh-new-opts");
+      const formOff = checkPanel(formPanel, $("sh-pw-on"), false, theme, `${theme} form off`);
+      $("sh-pw-on").checked = true;
+      $("sh-pw-on").dispatchEvent(new Event("change", { bubbles: true }));
+      const formOn = checkPanel(document.querySelector("#sh-new .sh-new-opts"), $("sh-pw-on"), true, theme, `${theme} form on`);
+      ok(formOn.bg !== formOff.bg && formOn.border !== formOff.border, `${theme} form: on wash/border intensifies`);
+
+      // 2. Link card #sh-modal panel
+      kiri.on({ type: "share", id: 42, source: "3000", target: "localhost:3000", state: "live", url: "https://demo-42.runkiri.cloud", protected: false });
+      shModal(42);
+      const modalOff = checkPanel(document.querySelector("#sh-modal .sh-dlg-pw"), $("sh-modal").querySelector("[data-mpw]"), false, theme, `${theme} modal off`);
+      kiri.on({ type: "share", id: 42, protected: true });
+      const modalOn = checkPanel(document.querySelector("#sh-modal .sh-dlg-pw"), $("sh-modal").querySelector("[data-mpw]"), true, theme, `${theme} modal on`);
+      ok(modalOn.bg !== modalOff.bg && modalOn.border !== modalOff.border, `${theme} modal: on wash/border intensifies`);
+      $("sh-modal")?.remove();
+
+      // 3. Kubernetes pod dialog panel
+      kConfirmPod(k8s.pods[0], [{ port: 8080 }]);
+      const podPanel = document.querySelector(".scrim .sh-dlg-pw");
+      const podOff = checkPanel(podPanel, $("k-pod-pw"), false, theme, `${theme} pod dialog off`);
+      $("k-pod-pw").checked = true;
+      $("k-pod-pw").dispatchEvent(new Event("change", { bubbles: true }));
+      const podOn = checkPanel(podPanel, $("k-pod-pw"), true, theme, `${theme} pod dialog on`);
+      ok(podOn.bg !== podOff.bg && podOn.border !== podOff.border, `${theme} pod dialog: on wash/border intensifies`);
+      document.querySelector(".scrim")?.remove();
+    }
+
+    // RTL flips the 3px inset bar to the start (right) edge.
+    document.documentElement.dataset.theme = "dark";
+    document.documentElement.setAttribute("dir", "rtl");
+    sh.form = { target: "", name: "", pwOn: true, pwVal: "abcd-efgh-ijkl" };
+    show("share");
+    const rtlPanel = document.querySelector("#sh-new .sh-new-opts");
+    finishTransitions(rtlPanel);
+    const rtlShadow = getComputedStyle(rtlPanel).boxShadow;
+    ok(rtlShadow.includes("-3px") && rtlShadow.includes("inset"), `RTL flips inset bar to start edge (${rtlShadow})`);
+  } finally {
+    document.documentElement.removeAttribute("data-theme");
+    document.documentElement.removeAttribute("dir");
+    $("sh-modal")?.remove();
+    document.querySelector(".scrim")?.remove();
+    sh.form = { target: "", name: "", pwOn: false, pwVal: "" };
+  }
+});
+
 report(R);

@@ -2359,16 +2359,36 @@ main > .sh-pane { flex: 1; min-height: 0; display: flex; flex-direction: column;
 .sh-new { display: grid; gap: 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 12px 14px; }
 .sh-new-row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .sh-new-row .field { width: 100%; min-width: 0; }
-.sh-new-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.sh-pw-chk { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs); color: var(--text); cursor: pointer; -webkit-user-select: none; user-select: none; }
-.sh-pw-chk svg { width: 13px; height: 13px; fill: var(--moss); flex: none; }
-.sh-pw-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1; min-width: 240px; }
+.sh-pw { --tone: var(--sun); --ink: var(--sun-text); --tick: #0F1419; --wash: 15%;
+         width: 100%; display: grid; gap: 8px; padding: 10px 12px;
+         border: 1px solid color-mix(in srgb, var(--tone) 30%, var(--line)); border-radius: 10px;
+         background: color-mix(in srgb, var(--sun) 5%, var(--raised)); text-align: var(--start);
+         transition: background-color .18s, border-color .18s, box-shadow .18s; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .sh-pw { --tone: var(--sun-text); --tick: #fff; --wash: 14%; } }
+:root[data-theme="light"] .sh-pw { --tone: var(--sun-text); --tick: #fff; --wash: 14%; }
+.sh-pw.on { background: color-mix(in srgb, var(--sun) var(--wash), var(--panel));
+            border-color: color-mix(in srgb, var(--tone) 62%, var(--line));
+            box-shadow: inset calc(3px * var(--dir)) 0 0 var(--tone); }
+.sh-pw.on .field { background: color-mix(in srgb, var(--bg) 70%, transparent); border-color: color-mix(in srgb, var(--tone) 26%, var(--line)); }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .sh-pw.on .field { background: color-mix(in srgb, var(--panel) 88%, transparent); } }
+:root[data-theme="light"] .sh-pw.on .field { background: color-mix(in srgb, var(--panel) 88%, transparent); }
+.sh-pw.on .field:focus { border-color: var(--blue); }
+.sh-pw-chk { display: inline-flex; align-items: center; gap: 9px; justify-self: start; font-size: var(--fs); color: var(--text); cursor: pointer; -webkit-user-select: none; user-select: none; }
+.sh-pw-chk input { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; margin: 0; flex: none; display: grid; place-items: center;
+                   border-radius: 5px; border: 1.5px solid color-mix(in srgb, var(--tone) 55%, var(--faint)); background: var(--bg);
+                   cursor: pointer; transition: background-color .12s, border-color .12s; }
+.sh-pw-chk input:hover { border-color: var(--tone); }
+.sh-pw-chk input:focus-visible { outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 30%, transparent); }
+.sh-pw-chk input:checked { background: var(--tone); border-color: var(--tone); }
+.sh-pw-chk input:checked::after { content: ""; width: 10px; height: 5.5px; margin-top: -2px; border: solid var(--tick); border-width: 0 0 2px 2px; transform: rotate(-45deg); }
+.sh-pw-chk span { display: inline-flex; align-items: center; gap: 6px; }
+.sh-pw-chk svg { width: 14px; height: 14px; color: var(--ink); fill: currentColor; flex: none; transition: color .15s; }
+.sh-pw-row, .sh-dlg-pwrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .sh-pw-input { width: 210px; max-width: 100%; height: 28px !important; font-family: var(--mono-font); font-size: var(--fs-mono); }
+.sh-dlg-pwrow .sh-pw-input { flex: 1; min-width: 140px; width: auto; }
 .sh-pw-row .btn.sm svg, .sh-dlg-pwrow .btn.sm svg { width: 13px; height: 13px; display: block; }
 .sh-pw-hint { font-size: var(--fs-small); color: var(--muted); }
-.sh-dlg-pw { width: 100%; display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); text-align: var(--start); }
-.sh-dlg-pwrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.sh-dlg-pwrow .sh-pw-input { flex: 1; min-width: 140px; width: auto; }
+@media (prefers-reduced-motion: reduce) { .sh-pw, .sh-pw-chk input, .sh-pw-chk svg { transition: none; } }
 @media (max-width: 680px) { .sh-new-row { grid-template-columns: minmax(0, 1fr); } }
 .sh-log { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; max-height: 190px; overflow: auto; }
 .sh-row.open { border-color: color-mix(in srgb, var(--moss) 40%, var(--line)); border-end-start-radius: 0; border-end-end-radius: 0; }
@@ -11080,13 +11100,13 @@ function kConfirmPod(p, web) {
   scrim.innerHTML = `<div class="dialog alert" role="dialog" aria-modal="true">${alertIco("info")}<h3>${tr("Share pod {name}?", { name: esc(p.name) })}</h3>
       <p>${tr("No service points at it, so the link goes straight to the pod.")} ${p.owner ? tr("When the pod restarts, it gets a new name and the link ends.") : tr("Nothing restarts it either: when the pod is deleted or restarts, the link ends.")}</p>
       <div class="opt-line"><span class="muted">${tr("Port")}</span>${pick}</div>
-      <div class="sh-dlg-pw"><label class="sh-pw-chk"><input type="checkbox" id="k-pod-pw"><span>${shSvg("lock")} ${tr("Require password")}</span></label>
+      <div class="sh-pw sh-dlg-pw"><label class="sh-pw-chk"><input type="checkbox" id="k-pod-pw"><span>${shSvg("lock")} ${tr("Require password")}</span></label>
         <div class="sh-dlg-pwrow" id="k-pod-pwrow" hidden><input class="field mono sh-pw-input" id="k-pod-pwval" type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(shGenPasscode())}" placeholder="${tr("Passcode or user:password")}" aria-label="${tr("Passcode or user:password")}">
           <button type="button" class="btn sm" id="k-pod-pwcopy">${tr("Copy")}</button></div></div>
       <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn primary" data-go>${tr("Share")}</button></span></div></div>`;
   document.body.append(scrim);
   const pwOn = $("k-pod-pw"), pwRow = $("k-pod-pwrow"), pwVal = $("k-pod-pwval"), pwCopy = $("k-pod-pwcopy");
-  pwOn?.addEventListener("change", () => { if (pwRow) pwRow.hidden = !pwOn.checked; if (pwOn.checked) { if (pwVal && !pwVal.value) pwVal.value = shGenPasscode(); pwVal?.focus(); } });
+  pwOn?.addEventListener("change", () => { if (pwRow) pwRow.hidden = !pwOn.checked; pwOn.closest(".sh-pw")?.classList.toggle("on", pwOn.checked); if (pwOn.checked) { if (pwVal && !pwVal.value) pwVal.value = shGenPasscode(); pwVal?.focus(); } });
   pwCopy?.addEventListener("click", () => { if (pwVal?.value) { send("copy", { name: pwVal.value }); copiedBtn(pwCopy); } });
   const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
   const onKey = (ev) => { if (ev.key === "Escape") close(); };
@@ -11955,7 +11975,7 @@ function renderShare() {
       <input class="field" id="sh-new-name" type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(sh.form.name)}" placeholder="${tr("Subdomain (optional)")}" aria-label="${tr("Subdomain (optional)")}">
       <button type="submit" class="btn primary sm" id="sh-new-go">${tr("Share")}</button>
     </div>
-    <div class="sh-new-opts">
+    <div class="sh-pw sh-new-opts${sh.form.pwOn ? " on" : ""}">
       <label class="sh-pw-chk"><input type="checkbox" id="sh-pw-on"${sh.form.pwOn ? " checked" : ""}><span>${shSvg("lock")} ${tr("Require password")}</span></label>
       ${sh.form.pwOn ? `<div class="sh-pw-row">
         <input class="field mono sh-pw-input" id="sh-pw-val" type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(sh.form.pwVal)}" placeholder="${tr("Passcode or user:password")}" aria-label="${tr("Passcode or user:password")}">
@@ -12239,6 +12259,7 @@ function shCard(view) {
     card.addEventListener("change", (ev) => {
       if (!ev.target.matches("[data-mpw]")) return;
       const numId = Number(card.dataset.view), on = ev.target.checked;
+      ev.target.closest(".sh-pw")?.classList.toggle("on", on);
       if (on) {
         const gen = sh.pass.get(numId) || shGenPasscode();
         sh.pass.set(numId, gen);
@@ -12321,7 +12342,7 @@ function shCardOne(it) {
     <p>${it.protected ? tr("Password protected · Visitors need your passcode to open this link.") : tr("Anyone with this link can open it while Kiri is running.")}</p>
     ${host ? `<div class="sh-linkbox">${shSvg("link")}<span title="${esc(it.url)}">${esc(host)}</span>
       <button class="btn sm" data-mcopy>${tr("Copy")}</button><button class="btn sm" data-mopen>${tr("Open")}</button></div>` : ""}
-    <div class="sh-dlg-pw">
+    <div class="sh-pw sh-dlg-pw${it.protected ? " on" : ""}">
       <label class="sh-pw-chk"><input type="checkbox" data-mpw${it.protected ? " checked" : ""}><span>${shSvg("lock")} ${tr("Require password")}</span></label>
       ${it.protected ? `<div class="sh-dlg-pwrow">
         <input class="field mono sh-pw-input" data-mpwval type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(knownPass)}" placeholder="${esc(knownPass ? "" : tr("Enter new passcode or user:password"))}" aria-label="${tr("Passcode or user:password")}">
