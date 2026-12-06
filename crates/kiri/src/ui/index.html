@@ -209,6 +209,34 @@ nav .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 nav button > .beta, nav .count { flex: none; }
 nav button > .beta.gone { display: none; }
 nav .count { margin-inline-start: auto; font-size: var(--fs); color: var(--faint); font-variant-numeric: tabular-nums; }
+/* "Kiri Forge is out": a small card one step under Builds, until it is closed for good (prefs.forgeOutClosed).
+   Its badge and close button are the update card's. A sidebar too short for it shows it on one line (.slim),
+   and one too short for that leaves it out (.out): fitForgeOut. */
+.forgeout { position: relative; flex: none; display: flex; align-items: center; gap: 9px; margin: 4px 0; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.forgeout[hidden], .forgeout.out { display: none; }
+.forgeout button { border: 0; background: none; padding: 0; cursor: pointer; }
+.forgeout .ic { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--sun-text); background: color-mix(in srgb, #E0B420 18%, transparent); }
+.forgeout .ic svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.forgeout .tx { flex: 1; min-width: 0; display: grid; gap: 1px; justify-items: start; }
+.forgeout .tx b { font-size: var(--fs); font-weight: 600; color: var(--text); overflow-wrap: anywhere; padding-inline-end: 18px; }
+.forgeout .tx small { font-size: var(--fs-small); color: var(--muted); overflow-wrap: anywhere; }
+.forgeout .tx code { font: var(--fs-small) var(--mono-font); color: var(--text); }
+.forgeout .more { margin-top: 4px; font: 600 var(--fs-small) var(--ui-font); color: var(--blue-light); text-align: start; }
+.forgeout .more:hover { text-decoration: underline; }
+/* The × sits in the corner beside the title, so the lines under it have the card's whole width: fewer languages wrap. */
+.forgeout .close { position: absolute; top: 6px; inset-inline-end: 5px; padding: 2px; color: var(--faint); display: inline-flex; }
+.forgeout .close:hover { color: var(--text); }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .forgeout .more { color: var(--blue); } }
+:root[data-theme="light"] .forgeout .more { color: var(--blue); }
+.forgeout.slim { padding-block: 3px; }
+.forgeout.slim .ic { width: 22px; height: 22px; } .forgeout.slim .ic svg { width: 13px; height: 13px; }
+.forgeout.slim .tx { cursor: pointer; } .forgeout.slim .tx b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.forgeout.slim .tx small, .forgeout.slim .more { display: none; }
+.forgeout.slim .tx b { padding-inline-end: 0; }
+.forgeout.slim .close { position: static; flex: none; }
+body.rail .forgeout { height: 31px; padding: 0; border: 0; background: none; justify-content: center; }
+body.rail .forgeout .tx, body.rail .forgeout .close { display: none; }
+body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic svg { width: 15px; height: 15px; }
 
 .vm { margin-top: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: grid; gap: 10px;
       grid-template-columns: minmax(0, 1fr); min-width: 0; }
@@ -2851,6 +2879,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
     <button data-view="networks"><svg class="i" viewBox="0 0 256 256" data-ph="network"></svg><span class="lbl" data-i18n="Networks">Networks</span><span class="count" id="n-networks">0</span></button>
     <button data-view="builds"><svg class="i" viewBox="0 0 256 256" data-ph="hammer"></svg><span class="lbl" data-i18n="Builds">Builds</span><span class="count" id="n-builds"></span></button>
   </nav>
+  <div class="forgeout" id="forgeout" role="note" hidden></div>
   <div class="navlabel" id="k8s-label">Kubernetes<button class="kwrench" id="k8s-settings" aria-label="Kubernetes settings" data-i18n-label="Kubernetes settings" title="Kubernetes settings" data-i18n-title="Kubernetes settings"><svg class="i" viewBox="0 0 256 256" data-ph="wrench"></svg></button><span class="kside" id="k8s-side"></span></div>
   <nav id="k8s-nav">
     <button data-view="pods"><svg class="i" viewBox="0 0 256 256" data-ph="pods"></svg><span class="lbl" data-i18n="Pods">Pods</span><span class="count" id="n-pods"></span></button>
@@ -8703,6 +8732,7 @@ function render() {
   renderStatus();
   renderImportStrip();
   navNote();
+  renderForgeOut();
   const v = ui.view;
   if ($("content").dataset.hold && ($("content").dataset.hold !== v || ui.detail || k8s.detail || k8s.svc)) dropHold();
   document.querySelectorAll("nav button").forEach((b) => (b.dataset.view === v ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
@@ -11493,6 +11523,41 @@ document.addEventListener("keydown", (ev) => {
 // Kept on ui: render runs before this part of the script does.
 const navState = () => (ui.nav ||= { list: [], at: -1, going: false });
 const hereKey = (h) => `${h.view}|${h.cmp || ""}|${h.detail || ""}|${h.image || ""}`;
+/* "Kiri Forge is out", under Builds until its × is pressed: prefs.forgeOutClosed, kept by the host like
+   the update card's skipped version. Nothing shows before the prefs arrive, so a closed card never flashes. */
+const FORGE_URL = "https://runkiri.com/forge/";
+const forgeOut = { drawn: "" };
+function renderForgeOut() {
+  const el = $("forgeout"), show = prefsIn && !prefs.forgeOutClosed, drawn = `${show}|${prefs.lang || ""}`;
+  if (drawn === forgeOut.drawn) return;
+  forgeOut.drawn = drawn;
+  el.hidden = !show;
+  el.setAttribute("aria-label", tr("Kiri Forge is out"));
+  el.innerHTML = !show ? "" : `<button class="ic" data-forgeout="more" title="${esc(tr("Kiri Forge is out"))}" aria-label="${esc(tr("Kiri Forge is out"))}">${WN_ANVIL}</button>
+    <span class="tx"><b>${tr("Kiri Forge is out")}</b><small>${tr("Now in {cmd}", { cmd: "<code>kiri build</code>" })}</small><button class="more" data-forgeout="more">${tr("Read more ↗")}</button></span>
+    <button class="close" data-forgeout="close" aria-label="${esc(tr("Close"))}" title="${esc(tr("Dismiss"))}">${UPD_ICON.x}</button>`;
+  fitForgeOut();
+}
+/* The whole card where the sidebar has room for it, one line where it has not, nothing where even that would push the VM card out. */
+function fitForgeOut() {
+  const el = $("forgeout");
+  if (!el || el.hidden) return;
+  const side = el.parentElement, over = () => side.scrollHeight > side.clientHeight + 1;
+  el.classList.remove("slim", "out");
+  if (!over()) return;
+  el.classList.add("slim");
+  if (over()) el.classList.replace("slim", "out");
+}
+$("forgeout").addEventListener("click", (ev) => {
+  const el = ev.currentTarget, a = ev.target.closest("[data-forgeout]")?.dataset.forgeout;
+  if (a === "close") { setPref("forgeOutClosed", true); toast("ok", tr("Closed. Forge stays in Settings → Builds.")); }
+  else if (a === "more" || (el.classList.contains("slim") && ev.target.closest(".tx"))) send("updatenotes", { name: FORGE_URL });
+});
+/* The sidebar grows and shrinks with the window, its lists and the VM card: fit the card again each time. */
+if (window.ResizeObserver) {
+  const ro = new ResizeObserver(() => fitForgeOut());
+  for (const n of [$("forgeout").parentElement, $("k8s-nav"), document.querySelector("aside .vm"), ...document.querySelectorAll("aside nav")].filter((n, i, all) => n && all.indexOf(n) === i)) ro.observe(n);
+}
 function navNote() {
   const nav = navState();
   if (nav.going) return;
