@@ -8161,7 +8161,7 @@ function forgeState() {
   return { n, f, fc, busy, cur, avail, notes, notesUrl, sizeBytes };
 }
 
-function forgeRow() {
+function forgeRow(kiriErr = "") {
   const { n, f, fc, busy, cur, avail, notes, notesUrl } = forgeState();
   if (!(f && !n?.error) && !fc) return "";
   const checkBtn = fc?.checking ? `<span class="faint">${tr("Checking…")}</span>` : `<button class="linkbtn" data-forgecheck>${tr("Check now")}</button>`;
@@ -8175,7 +8175,11 @@ function forgeRow() {
     const whatsNew = notes.trim() || NOTES_URL.test(notesUrl) ? `<button class="linkbtn" data-forgeupd="notes">${tr("What's new")}</button>` : "";
     status = `<span class="updpill new">${tr("{version} available", { version: esc(avail) })}</span>${btn(fc?.updateError ? tr("Try again") : tr("Update Forge"), "data-forgeupdate", "primary")}${whatsNew}`;
   } else if (fc?.error) {
-    status = `<span class="faint">${tr("Couldn't check: {error}", { error: esc(fc.error) })}</span>${checkBtn}`;
+    // In Settings -> About, avoid repeating the same long error right under the Kiri row.
+    const sameErr = !!kiriErr && toastErrorKey(fc.error) === toastErrorKey(kiriErr);
+    status = sameErr
+      ? `<span class="faint" title="${esc(fc.error)}">${tr("Failed")}</span>${checkBtn}`
+      : `<span class="faint">${tr("Couldn't check: {error}", { error: esc(fc.error) })}</span>${checkBtn}`;
   } else if (ui.forgeJustUpdated && cur && ui.forgeJustUpdated.version === cur) {
     status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("worker hot-swapped")}</span>${checkBtn}`;
   } else if (fc?.checked) {
@@ -8253,7 +8257,8 @@ function aboutUpdate(version) {
   const away = prefs.updateAway !== false;
   const awayRow = fixed || !auto || LINUX || s?.state === "package" ? "" : `<div class="pref"><span class="t">${tr("Update first after two weeks away")}</span><span class="d">${away ? tr("On: when Kiri hasn't been opened for 14 days, it downloads the newest version as it opens. It still asks before it restarts.") : tr("Off: Kiri offers the update on its card and waits for you to download it.")}</span>
       <div class="seg" role="group" aria-label="${tr("Update first after two weeks away")}"><button data-updaway="0" aria-pressed="${!away}">${tr("Off")}</button><button data-updaway="1" aria-pressed="${away}">${tr("On")}</button></div></div>`;
-  return `<div class="updrow">${row}</div>${notes}${forgeRow()}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
+  const kiriErr = s?.state === "error" && s.error ? s.error : "";
+  return `<div class="updrow">${row}</div>${notes}${forgeRow(kiriErr)}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
       <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}${awayRow}`;
 }
 
@@ -8922,9 +8927,27 @@ function oomCount(kills) {
   }
   oomKills = kills;
 }
+const recentErrToasts = new Map();
+function toastErrorKey(text) {
+  const s = String(text || "").trim();
+  for (const tpl of ["Couldn't check for updates: {error}", "Couldn't check: {error}", "Couldn't download it: {error}"]) {
+    const parts = tr(tpl, { error: "\0" }).split("\0");
+    if (parts.length === 2 && s.startsWith(parts[0]) && (!parts[1] || s.endsWith(parts[1]))) {
+      return s.slice(parts[0].length, parts[1] ? -parts[1].length : undefined).trim();
+    }
+  }
+  return s;
+}
 /* `open`: a container the toast is about; View opens its page. */
 function toast(kind, text, op, open, act, why) {
   const error = kind === "error", ms = error ? (op ? 10000 : 6000) : act ? 8000 : 3500;
+  let errKey = "";
+  if (error && !op && !open && !why) {
+    errKey = toastErrorKey(text);
+    const now = Date.now(), prev = recentErrToasts.get(errKey);
+    const live = [...$("toasts").querySelectorAll(".toast.error:not(.leaving)")].some((t) => t.dataset.errKey === errKey);
+    if (live || (prev && prev.el.isConnected && now - prev.at < ms)) return;
+  }
   const el = document.createElement("div");
   el.className = `toast ${error ? "error" : "ok"}`;
   el.setAttribute("role", error ? "alert" : "status");
@@ -8947,8 +8970,15 @@ function toast(kind, text, op, open, act, why) {
     el.querySelector(".txt").insertAdjacentHTML("beforeend", `<div class="dg-tacts"><button class="lnk" data-trestart>${tr("Restart now")}</button></div>`);
     el.querySelector("[data-trestart]").addEventListener("click", () => { el.remove(); restartVm(); });
   }
+  if (errKey) {
+    el.dataset.errKey = errKey;
+    recentErrToasts.set(errKey, { el, at: Date.now() });
+  }
   $("toasts").append(el);
-  retire(el, ms);
+  retire(el, ms, errKey ? () => {
+    const cur = recentErrToasts.get(errKey);
+    if (cur?.el === el) recentErrToasts.delete(errKey);
+  } : undefined);
 }
 
 /* Run says a container started only once it stays up: the button spins a

@@ -105,6 +105,45 @@ fn agent_for(url: &str) -> ureq::Agent {
     kiri_image::agent_from_config(cfg.build())
 }
 
+pub(crate) fn format_ureq_call_error(url: &str, err: ureq::Error) -> io::Error {
+    format_ureq_error(url, err, true)
+}
+
+pub(crate) fn format_ureq_body_error(url: &str, err: ureq::Error) -> io::Error {
+    format_ureq_error(url, err, false)
+}
+
+fn format_ureq_error(url: &str, err: ureq::Error, before_headers: bool) -> io::Error {
+    let is_tls = match &err {
+        ureq::Error::Tls(_) | ureq::Error::TlsRequired => true,
+        ureq::Error::Rustls(r) => !matches!(
+            r,
+            rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_)
+        ),
+        ureq::Error::Io(io_err) => {
+            if let Some(r) = io_err.get_ref().and_then(|src| src.downcast_ref::<rustls::Error>()) {
+                !matches!(
+                    r,
+                    rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_)
+                )
+            } else {
+                crate::update_err::is_tls_handshake_io_error(url, io_err, before_headers)
+            }
+        }
+        _ => false,
+    };
+    if is_tls {
+        #[cfg(unix)]
+        crate::diag::warn!(
+            "update TLS handshake interrupted",
+            host = crate::update_err::extract_host(url).unwrap_or("unknown"),
+            raw = err
+        );
+        return io::Error::other(crate::update_err::blocked_tls_message(url));
+    }
+    io::Error::other(err)
+}
+
 fn feed_url(env_override: Option<&str>) -> &str {
     env_override.map(str::trim).filter(|u| !u.is_empty()).unwrap_or(FEED)
 }
@@ -116,7 +155,13 @@ pub fn latest() -> io::Result<Release> {
 
 fn latest_from(url: &str) -> io::Result<Release> {
     let release = (|| -> io::Result<Release> {
-        let body = agent_for(url).get(url).call().map_err(io::Error::other)?.body_mut().with_config().limit(64 << 10).read_to_vec().map_err(io::Error::other)?;
+        let mut resp = agent_for(url).get(url).call().map_err(|e| format_ureq_call_error(url, e))?;
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(64 << 10)
+            .read_to_vec()
+            .map_err(|e| format_ureq_body_error(url, e))?;
         serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{url}: {e}")))
     })();
     #[cfg(unix)]
@@ -334,7 +379,7 @@ pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), c
 fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> io::Result<()> {
     // Download, hashing as it streams to disk.
     let tgz = dir.join("Kiri.tar.gz");
-    let mut resp = agent_for(&release.url).get(&release.url).call().map_err(io::Error::other)?;
+    let mut resp = agent_for(&release.url).get(&release.url).call().map_err(|e| format_ureq_call_error(&release.url, e))?;
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let mut body = resp.body_mut().with_config().limit(MAX_DOWNLOAD).reader();
     let mut out = std::fs::File::create(&tgz)?;
@@ -345,7 +390,7 @@ fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let n = body.read(&mut buf)?;
+        let n = body.read(&mut buf).map_err(|e| crate::update_err::format_io_error(&release.url, e, false))?;
         if n == 0 {
             break;
         }
@@ -1771,5 +1816,98 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tls_handshake_errors_name_host_while_non_tls_errors_pass_through() {
+        use crate::update_err::{blocked_tls_message, extract_host, format_io_error};
+        use super::{format_ureq_body_error, format_ureq_call_error};
+
+        let feed = "https://download.runkiri.com/latest-mac-arm64.json";
+        let expected = "Couldn't reach download.runkiri.com: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it.";
+
+        // Host extraction across standard, port, userinfo, IPv6, and non-network URLs.
+        assert_eq!(extract_host(feed), Some("download.runkiri.com"));
+        assert_eq!(extract_host("https://user@download.runkiri.com:8443/feed.json?v=1"), Some("download.runkiri.com"));
+        assert_eq!(extract_host("https://127.0.0.1:1234/latest.json"), Some("127.0.0.1"));
+        assert_eq!(extract_host("https://[::1]:8443/latest.json"), Some("::1"));
+        assert_eq!(extract_host("file:///tmp/latest.json"), None);
+        assert_eq!(extract_host(""), None);
+        assert_eq!(blocked_tls_message(feed), expected);
+        assert_eq!(
+            blocked_tls_message("file:///tmp/latest.json"),
+            "Couldn't reach the update server: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it."
+        );
+
+        // TLS handshake errors translate to the plain-language host message.
+        for raw in [
+            io::Error::new(io::ErrorKind::InvalidData, "received corrupt message of type InvalidContentType"),
+            io::Error::other("io: received corrupt message of type InvalidContentType"),
+            io::Error::other("received corrupt message"),
+            io::Error::other("tls: handshake failed"),
+            io::Error::other("io: tls handshake eof"),
+            io::Error::new(io::ErrorKind::UnexpectedEof, "UnexpectedEof"),
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+        ] {
+            let formatted = format_io_error(feed, raw, true);
+            assert_eq!(formatted.to_string(), expected);
+        }
+
+        // Direct rustls::Error::InvalidMessage(InvalidContentType) wrapped inside ureq::Error::Io.
+        let rustls_io = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+        );
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::Io(rustls_io)).to_string(), expected);
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::Tls("handshake failed")).to_string(), expected);
+
+        // Normal non-TLS errors (HTTP 404/500, DNS, refused, timeout, cert trust, plain HTTP EOF, /utils/ path) stay distinct.
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::StatusCode(404)).to_string(), "http status: 404");
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::StatusCode(500)).to_string(), "http status: 500");
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::HostNotFound).to_string(), "host not found");
+        assert_eq!(
+            format_io_error(feed, io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused"), true).to_string(),
+            "connection refused"
+        );
+        assert_eq!(
+            format_io_error("https://download.runkiri.com/utils/latest.json", io::Error::other("404 not found"), true).to_string(),
+            "404 not found"
+        );
+        assert_eq!(
+            format_io_error("http://127.0.0.1:8080/latest.json", io::Error::from(io::ErrorKind::UnexpectedEof), true).to_string(),
+            io::Error::from(io::ErrorKind::UnexpectedEof).to_string()
+        );
+        // Post-header body UnexpectedEof and InvalidCertificate stay distinct too.
+        assert_eq!(
+            format_ureq_body_error(feed, ureq::Error::Io(io::Error::from(io::ErrorKind::UnexpectedEof))).to_string(),
+            format!("io: {}", io::Error::from(io::ErrorKind::UnexpectedEof))
+        );
+        let cert_err = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        assert!(format_ureq_call_error(feed, ureq::Error::Rustls(cert_err)).to_string().contains("invalid peer certificate"));
+
+        // Live TLS socket test: injecting 0xff bytes (exact #1278 repro) and immediate EOF.
+        for reply in [&[0xffu8; 256][..], &[][..]] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = reply.to_vec();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    if !payload.is_empty() {
+                        let _ = stream.write_all(&payload);
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            let url = format!("https://{addr}/latest.json");
+            let err = latest_from(&url).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Couldn't reach 127.0.0.1: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it.",
+                "live TLS failure for payload len {} gave {err}",
+                reply.len()
+            );
+        }
     }
 }

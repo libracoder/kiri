@@ -138,6 +138,8 @@ mod tools;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod update;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod update_err;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod version;
 
 const USAGE_LINES: &[&str] = &[

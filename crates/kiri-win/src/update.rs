@@ -423,7 +423,12 @@ pub fn latest() -> io::Result<Release> {
     allowed_feed_url(url, is_custom)?;
     let out = curl().args(["-fsSL", "--max-time", "20", "--max-filesize", "65536", "--"]).arg(url).output()?;
     if !out.status.success() {
-        return Err(io::Error::other(first_line(&out.stderr, "could not fetch the update feed")));
+        return Err(io::Error::other(crate::update_err::format_curl_error(
+            url,
+            out.status.code(),
+            &out.stderr,
+            "could not fetch the update feed",
+        )));
     }
     let rel: Release = serde_json::from_slice(&out.stdout).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{url}: {e}")))?;
     if let Some(pk) = compiled_public_key() {
@@ -816,7 +821,12 @@ fn fetch_and_check(release: &Release, dir: &Path, progress: &mut dyn FnMut(u64, 
                 if let Some(mut e) = stderr.take() {
                     let _ = e.read_to_end(&mut err);
                 }
-                return Err(io::Error::other(first_line(&err, "downloading the update failed: check the internet connection")));
+                return Err(io::Error::other(crate::update_err::format_curl_error(
+                    &release.url,
+                    status.code(),
+                    &err,
+                    "downloading the update failed: check the internet connection",
+                )));
             }
             break;
         }
@@ -1637,5 +1647,48 @@ mod tests {
         assert!(!stage.join("Kiri.msi.part").exists(), "stray .part removed");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_curl_tls_errors_and_preserves_other_failures() {
+        let feed = "https://download.runkiri.com/latest-windows-x86_64.json";
+        let expected = "Couldn't reach download.runkiri.com: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it.";
+
+        // curl exit 35 (CURLE_SSL_CONNECT_ERROR), including localized/empty stderr and tlsv1/SSL messages.
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(35), b"curl: (35) schannel: failed to receive handshake, SSL/TLS connection failed", "fallback"),
+            expected
+        );
+        assert_eq!(crate::update_err::format_curl_error(feed, Some(35), b"", "fallback"), expected);
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, None, b"curl: (35) error:0A00042E:SSL routines::tlsv1 alert protocol version", "fallback"),
+            expected
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(56), b"OpenSSL SSL_connect: SSL_ERROR_SYSCALL", "fallback"),
+            expected
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error("https://updates.example.com:8443/Kiri.msi", Some(35), b"SSL connect error", "fallback"),
+            "Couldn't reach updates.example.com: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it."
+        );
+
+        // HTTP status, DNS, timeout, and certificate verification errors pass through unchanged.
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(22), b"curl: (22) The requested URL returned error: 404", "fallback"),
+            "curl: (22) The requested URL returned error: 404"
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(6), b"curl: (6) Could not resolve host: download.runkiri.com", "fallback"),
+            "curl: (6) Could not resolve host: download.runkiri.com"
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(28), b"curl: (28) Connection timed out after 20000 milliseconds", "fallback"),
+            "curl: (28) Connection timed out after 20000 milliseconds"
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(60), b"curl: (60) SSL certificate problem: unable to get local issuer certificate", "fallback"),
+            "curl: (60) SSL certificate problem: unable to get local issuer certificate"
+        );
     }
 }
