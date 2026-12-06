@@ -27,6 +27,15 @@ fi
 if command -v dpkg >/dev/null; then fmt=deb; else fmt=rpm; fi
 # The package file for kiri or kiri-lite (kiri-[0-9]* so kiri doesn't match kiri-lite).
 pkgfile() { if [ "$fmt" = deb ]; then ls "$out"/${1}_*.deb 2>/dev/null; else ls "$out"/${1}-[0-9]*.rpm 2>/dev/null; fi; }
+# Wait for /run/kiri/docker.sock to exist and kiri to accept /_ping (after socket permissions and ACLs are written).
+wait_engine() {
+  for _ in $(seq 60); do
+    [ -S /run/kiri/docker.sock ] && curl -fs --max-time 2 --unix-socket /run/kiri/docker.sock http://kiri/_ping 2>/dev/null | grep -q OK && return 0
+    sleep 0.5
+  done
+  echo "timed out waiting for /run/kiri/docker.sock to answer /_ping" >&2
+  return 1
+}
 
 host_test() { # name full(0|1)
   local name=$1 full=$2 deb cli= slot_free=1 install remove
@@ -57,12 +66,12 @@ host_test() { # name full(0|1)
   userdel kiri-acl-test >/dev/null 2>&1; useradd --system --no-create-home kiri-acl-test
   userdel kiri-acl-other >/dev/null 2>&1; useradd --system --no-create-home kiri-acl-other
   check "kiri host-access starts the engine and adds the account to the kiri group" "/usr/bin/kiri host-access kiri-acl-test && systemctl is-enabled -q kiri && systemctl is-active -q kiri && id -nG kiri-acl-test | grep -qw kiri"
-  for _ in $(seq 30); do [ -S /run/kiri/docker.sock ] && break; sleep 1; done
+  wait_engine
   check "socket /run/kiri/docker.sock, group kiri, mode 660" "test -S /run/kiri/docker.sock && stat -c '%G %a' /run/kiri/docker.sock | grep -q '^kiri 660'"
   check "an account without host-access is refused" "! setpriv --reuid=kiri-acl-other --regid=kiri-acl-other --clear-groups curl -fs --unix-socket /run/kiri/docker.sock http://kiri/_ping"
   userdel kiri-acl-other >/dev/null 2>&1
   check "and it gets in now, without signing in again" "setpriv --reuid=kiri-acl-test --regid=kiri-acl-test --clear-groups curl -fs --unix-socket /run/kiri/docker.sock http://kiri/_ping | grep -q OK"
-  check "still in after the engine restarts" "systemctl restart kiri && for i in \$(seq 30); do [ -S /run/kiri/docker.sock ] && break; sleep 1; done; setpriv --reuid=kiri-acl-test --regid=kiri-acl-test --clear-groups curl -fs --unix-socket /run/kiri/docker.sock http://kiri/_ping | grep -q OK"
+  check "still in after the engine restarts" "systemctl restart kiri && wait_engine && setpriv --reuid=kiri-acl-test --regid=kiri-acl-test --clear-groups curl -fs --unix-socket /run/kiri/docker.sock http://kiri/_ping | grep -q OK"
   userdel kiri-acl-test >/dev/null 2>&1
   check "/run/kiri is root 755 (RuntimeDirectory; the socket itself is 660 root:kiri)" "stat -c '%U %a' /run/kiri | grep -q '^root 755'"
   check "/var/lib/kiri is 710, not world-readable" "test \"\$(stat -c %a /var/lib/kiri)\" = 710"
