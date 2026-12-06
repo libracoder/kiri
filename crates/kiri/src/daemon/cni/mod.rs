@@ -19,6 +19,9 @@ pub mod exec;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 #[allow(dead_code)]
 pub mod result;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[allow(dead_code)]
+pub mod verbs;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

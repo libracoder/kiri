@@ -257,6 +257,19 @@ fn read_checked(path: &Path, trust: &Trust) -> Result<Vec<u8>, Walk> {
     Ok(bytes)
 }
 
+/// Parse and validate CNI config bytes (auto-detecting `.conflist` vs single `.conf`
+/// when `file` has no `.conflist` extension, such as a cached conflist).
+pub fn parse_bytes(file: &Path, bytes: Vec<u8>) -> Result<NetConfList, String> {
+    let eff = if !file.as_os_str().as_bytes().ends_with(b".conflist")
+        && serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.as_object().map(|o| o.contains_key("plugins"))) == Some(true)
+    {
+        PathBuf::from("cached.conflist")
+    } else {
+        file.to_owned()
+    };
+    parse(&eff, bytes).and_then(check)
+}
+
 /// A file as libcni reads it: `ConfListFromBytes`, or for a single plugin
 /// `ConfFromBytes` then `ConfListFromConf`. The version is left to `check`.
 fn parse(file: &Path, bytes: Vec<u8>) -> Result<(NetConfList, Option<String>, Vec<String>), String> {
