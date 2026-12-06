@@ -58,7 +58,7 @@ pub fn main() {
         // Nothing above us can handle this; say why on the console and stop.
         eprintln!("kiri-init: {e}");
     }
-    if transport::is_host_process() {
+    if transport::is_host_process() || std::process::id() != 1 {
         std::process::exit(i32::from(result.is_err()));
     }
     power_off();
@@ -132,9 +132,28 @@ fn write_stderr_all(mut bytes: &[u8]) {
 fn run(init_start_ns: u64) -> io::Result<()> {
     // Before anything starts: every container and step inherits them.
     engine_rlimits();
-    let paths = if transport::is_host_process() {
-        // On a Linux host: the host's kernel filesystems, network and clock.
-        host_dirs(node_arg(std::env::args_os().skip(1))?)?
+    let mut node_daemon = None;
+    let paths = if transport::is_host_process() || std::process::id() != 1 {
+        match parse_args(std::env::args_os().skip(1))? {
+            InitMode::Keeper { pod_id } => return keeper::run_keeper(&pod_id),
+            InitMode::Node => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "KIRI_AGENT_DIR must be set for host agent"));
+                }
+                sys::set_proc_name(c"kiri-agent");
+                node_daemon = Some(keeper::capture_parent_daemon_exe());
+                host_dirs(true)?
+            }
+            InitMode::Default => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "kiri-init must run as PID 1, with KIRI_AGENT_DIR, or with --keeper <pod-id>",
+                    ));
+                }
+                host_dirs(false)?
+            }
+        }
     } else {
         leave_initramfs()?;
         mount_kernel_filesystems()?;
@@ -147,7 +166,7 @@ fn run(init_start_ns: u64) -> io::Result<()> {
 
     // Only processes under this exact cgroup are taken as Kiri's containers.
     peerio::set_containers_cgroup(&paths.cgroup);
-    let served = serve(&paths, init_start_ns);
+    let served = serve(&paths, init_start_ns, node_daemon);
     if transport::is_host_process() {
         // However the agent stops (Shutdown, its daemon gone, SIGTERM, an
         // error), nothing of the engine stays behind on a Linux host.
@@ -157,19 +176,51 @@ fn run(init_start_ns: u64) -> io::Result<()> {
     served
 }
 
-/// A host agent's arguments: `--node` when its daemon runs a Kubernetes
-/// node, the only way kiri-init learns that (it never reads cri.toml).
-/// Anything else is refused rather than ignored. In the VM, the kernel
+/// Operating mode parsed from host-side arguments.
+#[derive(Debug, PartialEq, Eq)]
+enum InitMode {
+    Default,
+    Node,
+    Keeper { pod_id: String },
+}
+
+/// A host agent's or keeper's arguments:
+/// - none -> default host agent
+/// - `--node` -> Kubernetes node agent (the only way kiri-init learns node
+///   mode; it never reads `cri.toml`)
+/// - `--keeper <64-hex pod-id>` -> per-pod keeper process
+///
+/// Anything else is refused rather than ignored. In the VM (PID 1), the kernel
 /// passes init what it does not know of its command line; none is read.
-fn node_arg(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<bool> {
-    let mut node = false;
-    for a in args {
-        match a.to_str() {
-            Some("--node") => node = true,
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {a:?}"))),
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<InitMode> {
+    let mut iter = args;
+    let Some(first) = iter.next() else {
+        return Ok(InitMode::Default);
+    };
+    match first.to_str() {
+        Some("--node") => {
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            Ok(InitMode::Node)
         }
+        Some("--keeper") => {
+            let Some(id_os) = iter.next() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--keeper requires a 64-hex pod id"));
+            };
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            let Some(id) = id_os.to_str() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid non-utf8 pod id"));
+            };
+            if !kiri_proto::is_valid_pod_id(id) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pod id {id:?}")));
+            }
+            Ok(InitMode::Keeper { pod_id: id.to_owned() })
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {first:?}"))),
     }
-    Ok(node)
 }
 
 /// Sets the limits containers and build steps inherit (hostopts::agent_rlimits),
@@ -237,7 +288,7 @@ pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> 
     Ok(id)
 }
 
-fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
+fn serve(paths: &container::Paths, init_start_ns: u64, node_daemon: Option<keeper::DaemonExe>) -> io::Result<()> {
     let data_root = paths.layers.parent().unwrap_or_else(|| std::path::Path::new(DATA));
     let store_id = ensure_store_id(data_root)?;
     let mut conn = dial_host()?;
@@ -246,7 +297,7 @@ fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
     Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns, ready_ns: boottime_ns(), mem_total_kib, mem_available_kib, store_id: &store_id })
         .encode(&mut out);
     conn.write_all(&out)?;
-    agent::serve(conn, paths)
+    agent::serve(conn, paths, node_daemon)
 }
 
 /// Temporary ext4 repair and offline resize tools unpacked from `initramfs.cpio`
@@ -1416,11 +1467,25 @@ mod node_arg_tests {
     }
 
     #[test]
-    fn only_node_is_taken_and_anything_else_is_refused() {
-        assert!(!super::node_arg(args(&[])).unwrap());
-        assert!(super::node_arg(args(&["--node"])).unwrap());
-        for bad in [&["--nodes"][..], &["node"], &["--node", "--debug"], &["--keeper"], &[""]] {
-            assert!(super::node_arg(args(bad)).is_err(), "{bad:?} taken");
+    fn only_node_or_keeper_is_taken_and_anything_else_is_refused() {
+        assert_eq!(super::parse_args(args(&[])).unwrap(), super::InitMode::Default);
+        assert_eq!(super::parse_args(args(&["--node"])).unwrap(), super::InitMode::Node);
+        let valid_pod = "a".repeat(64);
+        assert_eq!(
+            super::parse_args(args(&["--keeper", &valid_pod])).unwrap(),
+            super::InitMode::Keeper { pod_id: valid_pod.clone() }
+        );
+        for bad in [
+            &["--nodes"][..],
+            &["node"],
+            &["--node", "--debug"],
+            &["--node", "--keeper", &valid_pod],
+            &["--keeper"],
+            &["--keeper", "not-64-hex"],
+            &["--keeper", &valid_pod, "extra"],
+            &[""],
+        ] {
+            assert!(super::parse_args(args(bad)).is_err(), "{bad:?} taken");
         }
     }
 }

@@ -10,14 +10,19 @@
 // Wired to `--keeper <pod-id>` in piece 3k-2.
 #![allow(dead_code)]
 
+use std::ffi::CString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kiri_proto::{KeeperRecord, is_valid_pod_id};
+use kiri_proto::{KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, is_valid_pod_id};
+
+use super::{hostopts, sys};
 
 /// How long liveness waits when `lock` is held but `keeper` is missing or empty
 /// (the keeper is still starting up).
@@ -27,10 +32,41 @@ pub const STARTING_WAIT: Duration = Duration::from_secs(10);
 /// dead keeper's lock.
 pub const STRAY_RETRY_WAIT: Duration = Duration::from_secs(5);
 
+/// How long `SpawnKeeper` waits for the newly spawned keeper to listen on
+/// `ctl.sock` before killing it through its pidfd (design.md K1, p8).
+pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 const LOCK_FILE: &str = "lock";
 const RECORD_FILE: &str = "keeper";
+pub const CTL_SOCK_FILE: &str = "ctl.sock";
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 const POLL_STEP: Duration = Duration::from_millis(20);
+
+const STATUS_READY: u8 = 0;
+const STATUS_ALREADY_RUNNING: u8 = 1;
+const STATUS_ERROR: u8 = 2;
+
+const ENV_KEEPER_ROOT: &str = "KIRI_KEEPER_ROOT";
+const ENV_CGROUP_PARENT: &str = "KIRI_KEEPER_CGROUP_PARENT";
+const ENV_DAEMON_DEV: &str = "KIRI_KEEPER_DAEMON_DEV";
+const ENV_DAEMON_INO: &str = "KIRI_KEEPER_DAEMON_INO";
+const ENV_STATUS_FD: &str = "KIRI_KEEPER_STATUS_FD";
+
+/// Executable `(dev, ino)` of the daemon that spawned the node agent, passed
+/// into every keeper record so an old daemon running after a binary upgrade can
+/// still authenticate to its keepers (design.md K3, m8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonExe {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Result of a successful `SpawnKeeper` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnResult {
+    pub pid: u32,
+    pub starttime: u64,
+}
 
 /// Result of probing a pod keeper directory's lock and record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +476,539 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Captures the node agent's parent daemon executable `(dev, ino)` via a
+/// `pidfd` on `getppid()`, falling back to this process's own exe if the parent
+/// is gone or unreadable.
+pub fn capture_parent_daemon_exe() -> DaemonExe {
+    let ppid = std::os::unix::process::parent_id();
+    if ppid > 1
+        && let Ok(pidfd) = sys::pidfd_open(ppid)
+        && let Some((dev, ino, _)) = proc_exe_id(ppid)
+        && sys::pidfd_is_alive(pidfd.as_raw_fd())
+    {
+        return DaemonExe { dev, ino };
+    }
+    if let Ok((_, _, dev, ino)) = self_identity() {
+        return DaemonExe { dev, ino };
+    }
+    DaemonExe { dev: 0, ino: 0 }
+}
+
+/// Returns the keeper root directory (`KIRI_KEEPER_ROOT` if set, else
+/// `/run/kiri-keeper`).
+pub fn keeper_root_path() -> PathBuf {
+    match std::env::var_os(ENV_KEEPER_ROOT) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from(KEEPER_ROOT),
+    }
+}
+
+/// Spawns a detached per-pod keeper by double-forking (`setsid`, closing all
+/// inherited descriptors including `agent.lock`) and exec'ing
+/// `/proc/self/exe --keeper <pod_id>`.
+///
+/// The grandchild writes its PID to the status pipe before `execve`, so this
+/// function immediately pins it with `pidfd_open`. If the keeper does not
+/// report ready within `timeout`, it is killed via `pidfd_send_signal`, its
+/// lock is waited on, and its pod directory is removed (design.md K1, p8).
+pub fn spawn_keeper(
+    root: &Path,
+    pod_id: &str,
+    cgroup_parent: &str,
+    daemon: DaemonExe,
+    timeout: Duration,
+) -> io::Result<SpawnResult> {
+    spawn_keeper_with_exe(Path::new("/proc/self/exe"), root, pod_id, cgroup_parent, daemon, timeout, &[])
+}
+
+/// Internal variant of [`spawn_keeper`] accepting an explicit executable path
+/// and extra `KEY=VALUE` env pairs (used by tests to run `kiri-init` or fake
+/// late/stalled keeper binaries).
+pub fn spawn_keeper_with_exe(
+    exe: &Path,
+    root: &Path,
+    pod_id: &str,
+    cgroup_parent: &str,
+    daemon: DaemonExe,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+) -> io::Result<SpawnResult> {
+    if !is_valid_pod_id(pod_id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pod id: {pod_id:?}")));
+    }
+    let cg_parent = if cgroup_parent.is_empty() {
+        "/kiri-pods".to_owned()
+    } else {
+        hostopts::validate_cgroup_parent(cgroup_parent)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid cgroup_parent: {cgroup_parent:?}")))?
+    };
+    ensure_root(root)?;
+
+    let (status_r, status_w) = make_cloexec_pipe()?;
+    let w_fd = status_w.as_raw_fd();
+
+    // Prepare every C string and pointer array BEFORE fork so the forked
+    // children perform zero heap allocations.
+    let exe_c = CString::new(exe.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "exe path contains NUL"))?;
+    let arg0 = CString::new("kiri-init").unwrap();
+    let arg1 = CString::new("--keeper").unwrap();
+    let arg2 = CString::new(pod_id).unwrap();
+    let argv = [arg0.as_ptr(), arg1.as_ptr(), arg2.as_ptr(), std::ptr::null()];
+
+    let mut env_c: Vec<CString> = Vec::with_capacity(6 + extra_env.len());
+    let mut push_env = |k: &str, v: &[u8]| -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
+        bytes.extend_from_slice(k.as_bytes());
+        bytes.push(b'=');
+        bytes.extend_from_slice(v);
+        env_c.push(CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "env contains NUL"))?);
+        Ok(())
+    };
+    push_env(ENV_KEEPER_ROOT, root.as_os_str().as_bytes())?;
+    push_env(ENV_CGROUP_PARENT, cg_parent.as_bytes())?;
+    push_env(ENV_DAEMON_DEV, daemon.dev.to_string().as_bytes())?;
+    push_env(ENV_DAEMON_INO, daemon.ino.to_string().as_bytes())?;
+    push_env(ENV_STATUS_FD, w_fd.to_string().as_bytes())?;
+    if let Ok(path) = std::env::var("PATH") {
+        push_env("PATH", path.as_bytes())?;
+    }
+    for (k, v) in extra_env {
+        push_env(k, v.as_bytes())?;
+    }
+    let mut envp: Vec<*const libc::c_char> = env_c.iter().map(|s| s.as_ptr()).collect();
+    envp.push(std::ptr::null());
+
+    // Bounded fallback fd ceiling if close_range(2) is unavailable.
+    // SAFETY: sysconf takes no pointers.
+    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(1024, 65536) as RawFd;
+
+    // SAFETY: the first child closes all descriptors except `w_fd`, calls
+    // `setsid`, forks the grandchild and `_exit`s; the grandchild writes its
+    // PID to `w_fd` and calls `execve` using only pre-allocated buffers.
+    let child1 = unsafe { libc::fork() };
+    if child1 < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if child1 == 0 {
+        // SAFETY: async-signal-safe syscalls only in child1.
+        unsafe {
+            libc::close(status_r.as_raw_fd());
+            sys::close_fds_from(3, w_fd, max_fd);
+            libc::setsid();
+            let grand = libc::fork();
+            if grand < 0 {
+                let err = [STATUS_ERROR];
+                let _ = libc::write(w_fd, err.as_ptr().cast(), 1);
+                libc::_exit(126);
+            }
+            if grand > 0 {
+                libc::_exit(0);
+            }
+            // Grandchild: clear FD_CLOEXEC on `w_fd`, report our PID, then exec.
+            let _ = libc::fcntl(w_fd, libc::F_SETFD, 0);
+            let pid_bytes = (libc::getpid() as u32).to_le_bytes();
+            let mut off = 0;
+            while off < pid_bytes.len() {
+                let n = libc::write(w_fd, pid_bytes[off..].as_ptr().cast(), pid_bytes.len() - off);
+                if n > 0 {
+                    off += n as usize;
+                } else if n < 0 && *libc::__errno_location() == libc::EINTR {
+                    continue;
+                } else {
+                    libc::_exit(125);
+                }
+            }
+            libc::execve(exe_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            let err = [STATUS_ERROR];
+            let _ = libc::write(w_fd, err.as_ptr().cast(), 1);
+            libc::_exit(127);
+        }
+    }
+
+    // Parent: close write end and reap intermediate child1 immediately.
+    drop(status_w);
+    let mut wstatus: libc::c_int = 0;
+    loop {
+        // SAFETY: reaping our own child1.
+        let r = unsafe { libc::waitpid(child1, &mut wstatus, 0) };
+        if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let r_fd = status_r.as_raw_fd();
+
+    // Step 1: read grandchild's 4-byte PID and immediately pin it with pidfd.
+    let mut pid_buf = [0u8; 4];
+    read_exact_deadline(r_fd, &mut pid_buf, deadline).map_err(|e| {
+        io::Error::new(e.kind(), format!("spawn keeper {pod_id}: reading keeper pid: {e}"))
+    })?;
+    let pid = u32::from_le_bytes(pid_buf);
+    if pid == 0 {
+        return Err(io::Error::other(format!("spawn keeper {pod_id}: grandchild reported pid 0")));
+    }
+    let pidfd = sys::pidfd_open(pid).ok();
+    let mut starttime = proc_starttime(pid);
+
+    // Step 2: wait for the 1-byte status code within the remaining timeout.
+    let mut status_byte = [0u8; 1];
+    match read_exact_deadline(r_fd, &mut status_byte, deadline) {
+        Ok(()) => match status_byte[0] {
+            STATUS_READY => {
+                if starttime.is_none() {
+                    starttime = proc_starttime(pid);
+                }
+                let starttime = starttime.ok_or_else(|| {
+                    io::Error::other(format!("spawn keeper {pod_id}: keeper {pid} exited right after ready"))
+                })?;
+                Ok(SpawnResult { pid, starttime })
+            }
+            STATUS_ALREADY_RUNNING => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("keeper for pod {pod_id} is already running"),
+            )),
+            _ => {
+                let mut msg = Vec::new();
+                let mut tmp = [0u8; 256];
+                let drain_dl = Instant::now() + Duration::from_millis(100);
+                while let Ok(n) = read_some_deadline(r_fd, &mut tmp, drain_dl) {
+                    if n == 0 {
+                        break;
+                    }
+                    msg.extend_from_slice(&tmp[..n]);
+                    if msg.len() >= 1024 {
+                        break;
+                    }
+                }
+                let detail = String::from_utf8_lossy(&msg).trim().to_owned();
+                let err = if detail.is_empty() {
+                    format!("keeper for pod {pod_id} failed to start")
+                } else {
+                    format!("keeper for pod {pod_id} failed to start: {detail}")
+                };
+                Err(io::Error::other(err))
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            // Late-keeper kill (p8): kill through pidfd, wait for lock free,
+            // and remove the pod directory so a slow starter never lives on.
+            if let Some(ref pfd) = pidfd {
+                let _ = sys::pidfd_send_signal(pfd.as_raw_fd(), libc::SIGKILL);
+                wait_pidfd_exit(pfd.as_raw_fd(), Duration::from_secs(2));
+            } else {
+                // SAFETY: fallback if pidfd_open failed before exec.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+            let pod_dir = root.join(pod_id);
+            let wait_lock = Instant::now() + Duration::from_secs(2);
+            while probe_lock(&pod_dir).unwrap_or(false) && Instant::now() < wait_lock {
+                std::thread::sleep(POLL_STEP);
+            }
+            if !probe_lock(&pod_dir).unwrap_or(false) {
+                let _ = std::fs::remove_dir_all(&pod_dir);
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("keeper for pod {pod_id} (pid {pid}) timed out after {timeout:?} and was killed"),
+            ))
+        }
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("spawn keeper {pod_id} (pid {pid}): status pipe closed: {e}"),
+        )),
+    }
+}
+
+/// Entry point for `kiri-init --keeper <pod-id>`.
+pub fn run_keeper(pod_id: &str) -> io::Result<()> {
+    if !is_valid_pod_id(pod_id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pod id: {pod_id:?}")));
+    }
+    sys::set_proc_name(c"kiri-keeper");
+
+    let status_fd: Option<OwnedFd> = std::env::var(ENV_STATUS_FD)
+        .ok()
+        .and_then(|s| s.parse::<RawFd>().ok())
+        .filter(|&fd| fd >= 3)
+        // SAFETY: `ENV_STATUS_FD` was inherited specifically for this keeper.
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+
+    let res = run_keeper_inner(pod_id, status_fd);
+    res
+}
+
+fn run_keeper_inner(pod_id: &str, mut status_fd: Option<OwnedFd>) -> io::Result<()> {
+    let root = keeper_root_path();
+    let cgroup_parent = match std::env::var(ENV_CGROUP_PARENT) {
+        Ok(s) if !s.is_empty() => hostopts::validate_cgroup_parent(&s)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {ENV_CGROUP_PARENT}: {s:?}")))?,
+        _ => "/kiri-pods".to_owned(),
+    };
+    let daemon_dev = std::env::var(ENV_DAEMON_DEV).ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let daemon_ino = std::env::var(ENV_DAEMON_INO).ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+
+    let fail = |status_fd: &mut Option<OwnedFd>, e: io::Error| -> io::Error {
+        if let Some(fd) = status_fd.take() {
+            let mut payload = Vec::with_capacity(1 + e.to_string().len());
+            payload.push(STATUS_ERROR);
+            payload.extend_from_slice(e.to_string().as_bytes());
+            write_all_fd(fd.as_raw_fd(), &payload);
+        }
+        e
+    };
+
+    if let Err(e) = ensure_root(&root) {
+        return Err(fail(&mut status_fd, e));
+    }
+    let dir = match create_pod_dir(&root, pod_id) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = root.join(pod_id);
+            if let Err(ce) = check_pod_dir(&existing) {
+                return Err(fail(&mut status_fd, ce));
+            }
+            existing
+        }
+        Err(e) => return Err(fail(&mut status_fd, e)),
+    };
+
+    let lock = match KeeperLock::acquire(&dir, STARTING_WAIT, STRAY_RETRY_WAIT, |_rec| {}) {
+        Ok(Acquire::Acquired(lock)) => lock,
+        Ok(Acquire::AlreadyRunning(_)) => {
+            if let Some(fd) = status_fd.take() {
+                write_all_fd(fd.as_raw_fd(), &[STATUS_ALREADY_RUNNING]);
+            }
+            eprintln!("kiri-keeper: pod {pod_id} already running");
+            return Ok(());
+        }
+        Err(e) => return Err(fail(&mut status_fd, e)),
+    };
+
+    // Ensure subdirectories exist if we took over a dead keeper's directory.
+    for sub in ["procs", "c"] {
+        let p = dir.join(sub);
+        match DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(fail(&mut status_fd, e)),
+        }
+    }
+
+    let (pid, starttime, exe_dev, exe_ino) = match self_identity() {
+        Ok(id) => id,
+        Err(e) => return Err(fail(&mut status_fd, e)),
+    };
+    let (daemon_dev, daemon_ino) = if daemon_dev == 0 && daemon_ino == 0 {
+        (exe_dev, exe_ino)
+    } else {
+        (daemon_dev, daemon_ino)
+    };
+    let rec = KeeperRecord {
+        pod_id: pod_id.to_owned(),
+        pid,
+        starttime,
+        cgroup_parent,
+        protocol: KEEPER_PROTOCOL,
+        exe_dev,
+        exe_ino,
+        daemon_dev,
+        daemon_ino,
+    };
+    if let Err(e) = write_record_atomic(&dir, &rec) {
+        return Err(fail(&mut status_fd, e));
+    }
+
+    let sock_path = dir.join(CTL_SOCK_FILE);
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(e) => return Err(fail(&mut status_fd, e)),
+    };
+    if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(&sock_path);
+        return Err(fail(&mut status_fd, e));
+    }
+    if let Err(e) = listener.set_nonblocking(true) {
+        let _ = std::fs::remove_file(&sock_path);
+        return Err(fail(&mut status_fd, e));
+    }
+
+    // Listening and ready: signal parent and drop the status pipe.
+    if let Some(fd) = status_fd.take() {
+        write_all_fd(fd.as_raw_fd(), &[STATUS_READY]);
+    }
+
+    let serve_res = serve_ctl_loop(&listener, &dir, &rec);
+
+    // Clean exit: unlink socket, remove record, drop lock, remove pod dir.
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = remove_record(&dir);
+    drop(lock);
+    let _ = std::fs::remove_dir_all(&dir);
+    serve_res
+}
+
+/// Basic `ctl.sock` loop for Piece 3k-2 (replaced by peer checks in 3k-3a and
+/// multi-client poll loop in 3k-3b): exits cleanly on SIGTERM/SIGINT or when
+/// the controlling client disconnects (p12).
+fn serve_ctl_loop(listener: &UnixListener, _dir: &Path, _rec: &KeeperRecord) -> io::Result<()> {
+    let term = term_signals_fd()?;
+    let lfd = listener.as_raw_fd();
+    let tfd = term.as_raw_fd();
+    let mut client: Option<std::os::unix::net::UnixStream> = None;
+
+    loop {
+        let mut pfds = Vec::with_capacity(3);
+        pfds.push(libc::pollfd { fd: tfd, events: libc::POLLIN, revents: 0 });
+        if client.is_none() {
+            pfds.push(libc::pollfd { fd: lfd, events: libc::POLLIN, revents: 0 });
+        } else if let Some(ref c) = client {
+            pfds.push(libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+
+        // SAFETY: `pfds` is a valid mutable slice of `pollfd`.
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(e);
+        }
+        if pfds[0].revents & libc::POLLIN != 0 {
+            return Ok(());
+        }
+        if client.is_none() {
+            if pfds[1].revents & libc::POLLIN != 0 {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        client = Some(stream);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut buf = [0u8; 512];
+            if let Some(ref mut c) = client {
+                match c.read(&mut buf) {
+                    Ok(0) => return Ok(()), // p12: exit when controlling link closes
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+fn term_signals_fd() -> io::Result<OwnedFd> {
+    // SAFETY: valid sigset initialization and signalfd creation.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::signalfd(-1, &set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `fds` is a valid 2-int array for `pipe2`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both ends are fresh open descriptors owned by us.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn write_all_fd(fd: RawFd, mut data: &[u8]) {
+    while !data.is_empty() {
+        // SAFETY: valid readable slice and open descriptor.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n > 0 {
+            data = &data[n as usize..];
+        } else if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+fn read_some_deadline(fd: RawFd, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded"));
+        }
+        let ms = (deadline - now).as_millis().min(i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: valid single `pollfd`.
+        let r = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(e);
+        }
+        if r == 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded"));
+        }
+        // SAFETY: valid writable buffer and open descriptor.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(e);
+    }
+}
+
+fn read_exact_deadline(fd: RawFd, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut off = 0;
+    while off < buf.len() {
+        let n = read_some_deadline(fd, &mut buf[off..], deadline)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF on status pipe"));
+        }
+        off += n;
+    }
+    Ok(())
+}
+
+fn wait_pidfd_exit(pidfd: RawFd, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        let ms = (deadline - Instant::now()).as_millis().min(200) as libc::c_int;
+        let mut pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: valid single `pollfd`.
+        let r = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+        if r > 0 {
+            return;
+        }
+        if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,5 +1254,78 @@ mod tests {
 5: FLOCK  ADVISORY  READ  5555 00:1a:999 0 EOF
 ";
         assert_eq!(parse_flock_holders(sample, "00:1a:999"), vec![1111, 5555]);
+    }
+
+    #[test]
+    fn late_keeper_stopped_before_ready_is_killed_and_dir_removed() {
+        let root = temp_root("late");
+        ensure_root(&root).unwrap();
+        let pod = "5".repeat(64);
+
+        // Fake keeper binary that creates the pod dir + lock, then stops itself
+        // with SIGSTOP before writing the ready byte (design.md 3k-2, p8).
+        let fake = root.join("fake-stalled-keeper.sh");
+        let script = format!(
+            "#!/bin/sh\nmkdir -p \"{root}/{pod}\"\nkill -STOP $$\n",
+            root = root.display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let t0 = Instant::now();
+        let err = spawn_keeper_with_exe(
+            &fake,
+            &root,
+            &pod,
+            "/kubepods/burstable/pod5",
+            DaemonExe { dev: 1, ino: 2 },
+            Duration::from_millis(300),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "unexpected error: {err}");
+        assert!(t0.elapsed() >= Duration::from_millis(250), "timed out too early: {:?}", t0.elapsed());
+        assert!(!root.join(&pod).exists(), "timed-out keeper directory must be removed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_keeper_closes_agent_lock_before_exec() {
+        let root = temp_root("no-agent-lock");
+        ensure_root(&root).unwrap();
+        let agent_lock = root.join("agent.lock");
+        let lock_file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&agent_lock).unwrap();
+        assert!(try_lock_ex(&lock_file).unwrap());
+
+        // Fake keeper that writes STATUS_READY (0) to $KIRI_KEEPER_STATUS_FD and
+        // sleeps briefly so we can verify it does NOT hold `agent.lock`.
+        let fake = root.join("fake-ready-keeper.sh");
+        let script = "#!/bin/sh\nprintf '\\000' >&\"$KIRI_KEEPER_STATUS_FD\"\nsleep 10\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = spawn_keeper_with_exe(
+            &fake,
+            &root,
+            &"6".repeat(64),
+            "/kubepods/pod6",
+            DaemonExe { dev: 1, ino: 2 },
+            Duration::from_secs(2),
+            &[],
+        )
+        .unwrap();
+
+        // Grandchild must be reparented to PID 1 (or subreaper) and NOT hold agent.lock.
+        let holders = lock_holders(&agent_lock);
+        assert!(!holders.contains(&res.pid), "keeper {} must not hold agent.lock (holders={holders:?})", res.pid);
+
+        // Clean up fake keeper.
+        if let Ok(pfd) = sys::pidfd_open(res.pid) {
+            let _ = sys::pidfd_send_signal(pfd.as_raw_fd(), libc::SIGKILL);
+            wait_pidfd_exit(pfd.as_raw_fd(), Duration::from_secs(2));
+        }
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

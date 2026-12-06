@@ -9,9 +9,9 @@
 # cgroup layout, restarts the unit every way it can be restarted, checks the
 # daemon's exit 78, that `kiri node disable` refuses while a container runs,
 # and turns node mode off again. Through the restarts a stand-in for what
-# will outlive the daemon (the keeper) stays in the unit's cgroup, as in the
-# design's G2 gate: with controllers handed down there, systemd cannot start
-# the unit again (219/CGROUP). Containers do not outlive a restart yet: that
+# will outlive the daemon (the daemon, the node agent and every pod keeper)
+# stays in the unit's cgroup, as in the design's G2 gate: with controllers
+# handed down there, systemd cannot start the unit again (219/CGROUP). Containers do not outlive a restart yet: that
 # is checked too, so it shows when they do.
 #
 # KIRI_NODE_MANUAL=1 does what `enable` and `disable` do by hand, for a build

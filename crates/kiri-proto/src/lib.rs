@@ -106,6 +106,10 @@ pub const KEEPER_PROTOCOL: u16 = 1;
 /// `RuntimeDirectory=kiri`, so restarts leave it alone).
 pub const KEEPER_ROOT: &str = "/run/kiri-keeper";
 
+/// Node state lock file under [`KEEPER_ROOT`] held by the active node-mode
+/// daemon (or the daemon-down CLI stop path) to authorize `Attach` (R4).
+pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
+
 /// Whether `id` is a valid 64-character hex pod identifier.
 pub fn is_valid_pod_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -553,6 +557,11 @@ pub enum Msg<'a> {
     /// Host → guest: let a container started with `run_flags::HOLD` exec
     /// its program. No reply; an unknown or already running id is ignored.
     Go { id: &'a str },
+    /// Host → node agent: double-fork and exec a per-pod keeper
+    /// (`kiri-init --keeper <pod_id>`). Answered by `KeeperStarted` or `Error`.
+    SpawnKeeper { pod_id: &'a str, cgroup_parent: &'a str },
+    /// Node agent → host: the keeper for `pod_id` is listening on `ctl.sock`.
+    KeeperStarted { pod_id: &'a str, pid: u32, starttime: u64 },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -1329,6 +1338,8 @@ pub mod kind {
     pub const LAYER_INVENTORY_QUERY: u16 = 90;
     pub const LAYER_INVENTORY: u16 = 91;
     pub const GO: u16 = 92;
+    pub const SPAWN_KEEPER: u16 = 93;
+    pub const KEEPER_STARTED: u16 = 94;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1643,6 +1654,15 @@ impl Msg<'_> {
             }),
             Msg::Remove { id } => frame(out, kind::REMOVE, |o| put_str(o, id)),
             Msg::Go { id } => frame(out, kind::GO, |o| put_str(o, id)),
+            Msg::SpawnKeeper { pod_id, cgroup_parent } => frame(out, kind::SPAWN_KEEPER, |o| {
+                put_str(o, pod_id);
+                put_str(o, cgroup_parent);
+            }),
+            Msg::KeeperStarted { pod_id, pid, starttime } => frame(out, kind::KEEPER_STARTED, |o| {
+                put_str(o, pod_id);
+                put_u32(o, pid);
+                put_u64(o, starttime);
+            }),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2024,6 +2044,8 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::KILL => Msg::Kill { id: r.str()?, signal: r.u32()? },
         kind::REMOVE => Msg::Remove { id: r.str()? },
         kind::GO => Msg::Go { id: r.str()? },
+        kind::SPAWN_KEEPER => Msg::SpawnKeeper { pod_id: r.str()?, cgroup_parent: r.str()? },
+        kind::KEEPER_STARTED => Msg::KeeperStarted { pod_id: r.str()?, pid: r.u32()?, starttime: r.u64()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2235,6 +2257,9 @@ mod tests {
         round(Msg::AwaitStart { id: "c1" });
         round(Msg::CancelStart { id: "c1" });
         round(Msg::Go { id: "c1" });
+        let pod = "a".repeat(64);
+        round(Msg::SpawnKeeper { pod_id: &pod, cgroup_parent: "/kubepods/burstable/pod1" });
+        round(Msg::KeeperStarted { pod_id: &pod, pid: 4321, starttime: 987_654 });
         round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n" });
         round(Msg::Exited(Exited { id: "c1", code: -1, setup_ns: 3, run_ns: 4, oom_killed: false }));
         round(Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: true }));

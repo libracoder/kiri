@@ -14,6 +14,71 @@ pub fn boottime_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+/// Sets the calling thread's `/proc/<pid>/comm` (truncated to 15 bytes by the kernel).
+pub fn set_proc_name(name: &CStr) {
+    // SAFETY: `name` is a valid NUL-terminated C string.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0);
+    }
+}
+
+/// Opens a `pidfd` for `pid` (Linux 5.3+; returned descriptor is `O_CLOEXEC`).
+pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    if pid == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pidfd_open: pid 0"));
+    }
+    // SAFETY: `SYS_pidfd_open(pid, 0)` takes no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+    let fd = check(fd as _, "pidfd_open")? as RawFd;
+    // SAFETY: `fd` is a fresh open descriptor owned by us.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Sends `sig` to the process referenced by `pidfd` (Linux 5.1+).
+pub fn pidfd_send_signal(pidfd: RawFd, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: null `siginfo_t` pointer is explicitly valid for `pidfd_send_signal`.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd, sig, std::ptr::null::<libc::siginfo_t>(), 0 as libc::c_uint) };
+    check(r as _, "pidfd_send_signal").map(drop)
+}
+
+/// Whether the process referenced by `pidfd` has NOT yet exited (polling a
+/// pidfd returns `POLLIN` as soon as the process exits).
+pub fn pidfd_is_alive(pidfd: RawFd) -> bool {
+    let mut pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: valid single `pollfd` with zero timeout.
+    let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+    r == 0
+}
+
+/// Async-signal-safe helper for a post-fork child: closes every descriptor
+/// `>= min_fd` except `keep` (if `keep >= 0`), using `close_range(2)` on
+/// Linux 5.9+ with a bounded loop fallback.
+pub unsafe fn close_fds_from(min_fd: RawFd, keep: RawFd, max_fd_fallback: RawFd) {
+    let min = min_fd.max(0) as libc::c_uint;
+    // SAFETY: raw `SYS_close_range` syscall (no heap allocations).
+    let close_range_ok = unsafe {
+        if keep >= min_fd {
+            let r1 = if keep > min_fd {
+                libc::syscall(libc::SYS_close_range, min, (keep - 1) as libc::c_uint, 0 as libc::c_uint)
+            } else {
+                0
+            };
+            let r2 = libc::syscall(libc::SYS_close_range, (keep + 1) as libc::c_uint, u32::MAX, 0 as libc::c_uint);
+            r1 == 0 && r2 == 0
+        } else {
+            libc::syscall(libc::SYS_close_range, min, u32::MAX, 0 as libc::c_uint) == 0
+        }
+    };
+    if !close_range_ok {
+        for fd in min_fd.max(0)..max_fd_fallback {
+            if fd != keep {
+                // SAFETY: closing descriptors in a freshly forked child.
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+}
+
 pub fn check(ret: libc::c_long, what: &str) -> io::Result<libc::c_long> {
     if ret < 0 {
         let e = io::Error::last_os_error();

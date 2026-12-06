@@ -78,9 +78,9 @@ impl HostDns {
     }
 }
 
-pub fn serve(conn: File, paths: &Paths) -> io::Result<()> {
+pub fn serve(conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>) -> io::Result<()> {
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
-    let served = serve_loop(conn, paths, &mut procs);
+    let served = serve_loop(conn, paths, node_daemon, &mut procs);
     leave(&mut procs, super::transport::is_host_process());
     served
 }
@@ -102,7 +102,7 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
     super::rmtree::stop_trash_reaper();
 }
 
-fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
+fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
     let sigfd = child_signals()?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
@@ -705,6 +705,16 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         None => Msg::Error(&format!("container {id} is not held")).encode(&mut out),
                     }
                 }
+                Ok(Msg::SpawnKeeper { pod_id, cgroup_parent }) => match node_daemon {
+                    Some(daemon_exe) => {
+                        let root = super::keeper::keeper_root_path();
+                        match super::keeper::spawn_keeper(&root, pod_id, cgroup_parent, daemon_exe, super::keeper::SPAWN_TIMEOUT) {
+                            Ok(res) => Msg::KeeperStarted { pod_id, pid: res.pid, starttime: res.starttime }.encode(&mut out),
+                            Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
+                        }
+                    }
+                    None => Msg::Error("SpawnKeeper is only supported in node mode").encode(&mut out),
+                },
                 Ok(Msg::CancelStart { id }) => {
                     // Never waits: a child still making its root is killed
                     // now, one filling a volume once the fill is done.

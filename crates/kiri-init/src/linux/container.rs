@@ -4940,6 +4940,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         // Started: a closed report pipe says so (there is no exec to close it).
         // A holder keeps no descriptor but its standard streams.
         close_fds_except(&[]);
+        super::sys::set_proc_name(c"kiri-holder");
         install_late();
         super::pid1::pause();
     }
