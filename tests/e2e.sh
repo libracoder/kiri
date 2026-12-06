@@ -1293,6 +1293,11 @@ only mac t bind-nonroot-ro "ro-ok userns-ok" bash -c "mkdir -p $BIND/ro && print
 # chmod and owner/group/other permission checks, while host edits remain
 # immediately visible across close-to-open page caching (#382, #415).
 only mac t bind-chown-chmod "chown-ok edit-ok" bash -c "mkdir -p $BIND/ch && printf 'v1\n' > $BIND/ch/c && out=\$($D run --rm -v $BIND/ch:/w alpine sh -euc 'adduser -D -u 10001 probe; adduser -D -u 10002 other; echo hi > /w/f; chown 10001:10001 /w/f; [ \"\$(stat -c %u:%g /w/f)\" = 10001:10001 ]; su probe -c \"chmod 600 /w/f\"; [ \"\$(su probe -c \"cat /w/f\")\" = hi ]; su other -c \"cat /w/f\" 2>/dev/null && exit 1 || true; echo sec > /w/g; chmod 640 /w/g; chown 10001 /w/g; [ \"\$(su other -c \"stat -c %u:%g /w/g\")\" = 10001:0 ]; su other -c \"cat /w/g\" 2>/dev/null && exit 1 || true; printf \"chown-ok \"') && cid=\$($D run -d -v $BIND/ch:/w alpine sleep 60) && [ \"\$($D exec \$cid cat /w/c)\" = v1 ] && printf 'v2\n' > $BIND/ch/c && sleep 0.3 && [ \"\$($D exec \$cid cat /w/c)\" = v2 ] && $D rm -f \$cid >/dev/null && rm -rf $BIND/ch && echo \"\${out}edit-ok\""
+# On an exFAT volume, opening an existing file with O_TRUNC overwrites it: it
+# used to empty the file and then fail with ESTALE (guest/kernel/patches/0012,
+# #1185). The volume is a RAM disk. Apple's virtiofs server keeps files on it
+# open, so it is unmounted with force.
+only mac t bind-exfat-otrunc "otrunc-ok two" bash -c "dev=\$(hdiutil attach -nomount ram://65536 2>/dev/null | awk '/^\/dev\//{print \$1}') && newfs_exfat -v KIRIE2E \$dev >/dev/null && diskutil mount -mountOptions nobrowse \$dev >/dev/null && out=\$($D run --rm -v /Volumes/KIRIE2E:/x alpine sh -c 'echo one > /x/f && echo two > /x/f && printf \"otrunc-ok \" && cat /x/f' 2>&1); diskutil unmountDisk force \$dev >/dev/null 2>&1; hdiutil detach -force \$dev >/dev/null 2>&1; echo \"\$out\""
 # Docker Desktop's SSH agent mount path (/run/host-services/ssh-auth.sock) works
 # through -v and --mount for non-root container users too, while inspect shows
 # the path asked for (#420).
