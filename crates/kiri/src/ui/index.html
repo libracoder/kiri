@@ -2677,7 +2677,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   <span class="drag"></span>
   <label class="gfind" id="gfind"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="M10.6 10.6L14 14"/></svg>
     <input id="gq" placeholder="Search containers, images…" data-i18n-ph="Search containers, images…" spellcheck="false" autocomplete="off" role="combobox" aria-controls="pal" aria-expanded="false" aria-label="Search Kiri" data-i18n-label="Search Kiri"><kbd id="gkbd">⌘K</kbd></label>
-  <button class="sb" id="strip-settings" title="Settings" data-i18n-title="Settings" aria-label="Settings" data-i18n-label="Settings"><svg viewBox="0 0 256 256" data-ph="gear"></svg></button>
+  <button class="sb" id="strip-settings" aria-pressed="false" title="Settings" data-i18n-title="Settings" aria-label="Settings" data-i18n-label="Settings"><svg viewBox="0 0 256 256" data-ph="gear"></svg></button>
 </header>
 
 <aside>
@@ -2700,7 +2700,6 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   <nav>
     <button data-view="usb"><svg class="i" viewBox="0 0 256 256" data-ph="usb"></svg><span class="lbl" data-i18n="USB">USB</span><span class="count" id="n-usb"></span></button>
     <button data-view="share" class="shareonly"><svg class="i" viewBox="0 0 256 256" data-ph="globe"></svg><span class="lbl" data-i18n="Share">Share</span></button>
-    <button data-view="settings"><svg class="i" viewBox="0 0 256 256" data-ph="gear"></svg><span class="lbl" data-i18n="Settings">Settings</span></button>
   </nav>
 
   <section class="vm">
@@ -8302,6 +8301,7 @@ function render() {
   const v = ui.view;
   if ($("content").dataset.hold && ($("content").dataset.hold !== v || ui.detail || k8s.detail || k8s.svc)) dropHold();
   document.querySelectorAll("nav button").forEach((b) => (b.dataset.view === v ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
+  $("strip-settings")?.setAttribute("aria-pressed", String(v === "settings"));
   // Always through setHTML: a title written another way leaves its cache stale at the next refresh.
   setHTML($("title"), v === "usb" ? esc(tr("USB")) : v === "compose" ? "Compose" : esc(tr(v[0].toUpperCase() + v.slice(1))));
   /* i18n */ void [tr("docker flag"), tr("Containers"), tr("Images"), tr("Volumes"), tr("Networks"), tr("Builds"), tr("Pods"), tr("Services"), tr("Settings"), tr("Share")];
@@ -10922,6 +10922,12 @@ setInterval(() => {
 }, 20000);
 $("gkbd").textContent = WIN ? "Ctrl K" : "⌘K";
 $("strip-settings").addEventListener("click", () => show("settings"));
+document.addEventListener("keydown", (ev) => {
+  if ((WIN || LINUX ? ev.ctrlKey && !ev.metaKey : ev.metaKey && !ev.ctrlKey) && !ev.altKey && !ev.shiftKey && ev.key === ",") {
+    ev.preventDefault();
+    show("settings");
+  }
+});
 
 /* Back and forward through the places opened: a view, a Compose project's page (and its tab), a
    container's page or an image's. Every render notes where the window is now. */
