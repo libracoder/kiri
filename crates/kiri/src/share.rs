@@ -1698,7 +1698,7 @@ struct Stream {
     credit: Mutex<u32>,
     cv: Condvar,
     reset: AtomicBool,
-    local: Mutex<Option<TcpStream>>,
+    local: Mutex<Option<Arc<TcpStream>>>,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     request: Mutex<Option<(String, String)>>,
@@ -2394,21 +2394,21 @@ impl Session {
             }
         };
         let _ = local.set_nodelay(true);
-        let (Ok(writer_sock), Ok(handle)) = (local.try_clone(), local.try_clone()) else {
-            self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-            let _ = self.send(Msg::Reset { stream: id });
-            return;
-        };
-        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        // Share one socket via Arc instead of TcpStream::try_clone(): on Windows,
+        // WSADuplicateSocketW immediately after connect_timeout() can return a
+        // handle whose shutdown()/getpeername() fails with WSAENOTCONN (10057).
+        let local = Arc::new(local);
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = Some(local.clone());
         if stream.reset.load(Ordering::Acquire) {
             let _ = local.shutdown(Shutdown::Both);
         }
 
         let sess = self.clone();
         let st = stream.clone();
+        let writer_sock = local.clone();
         let writer = std::thread::Builder::new().name("share-stream-in".into()).spawn(move || sess.to_local(id, st, rx, writer_sock));
 
-        let mut local = local;
+        let mut reader: &TcpStream = &local;
         let mut buf = vec![0u8; proto::MAX_CHUNK];
         let mut first = true;
         // Over lanes, bytes go as numbered chunks on whichever lane is least busy.
@@ -2424,7 +2424,7 @@ impl Session {
                 }
                 (*c as usize).min(proto::MAX_CHUNK)
             };
-            let n = match local.read(&mut buf[..allow]) {
+            let n = match reader.read(&mut buf[..allow]) {
                 Ok(0) => {
                     if !stream.reset.load(Ordering::Acquire) {
                         self.send_edge_close(id, seq);
@@ -2475,6 +2475,7 @@ impl Session {
         if let Ok(w) = writer {
             let _ = w.join();
         }
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         let request = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some((method, path)) = request {
@@ -2601,12 +2602,8 @@ impl Session {
             }
         };
         let _ = local.set_nodelay(true);
-        let (Ok(writer_sock), Ok(handle)) = (local.try_clone(), local.try_clone()) else {
-            self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-            let _ = self.send(Msg::Reset { stream: id });
-            return;
-        };
-        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        let local = Arc::new(local);
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = Some(local.clone());
         *stream.request.lock().unwrap_or_else(PoisonError::into_inner) = Some((method, path));
         if stream.reset.load(Ordering::Acquire) {
             let _ = local.shutdown(Shutdown::Both);
@@ -2615,11 +2612,12 @@ impl Session {
         let initial_consumed = req_buf.len() as u32;
         let sess = self.clone();
         let st = stream.clone();
+        let writer_sock = local.clone();
         let writer = std::thread::Builder::new()
             .name("share-stream-in".into())
             .spawn(move || sess.to_local_authed(id, st, rx, writer_sock, rewritten_head, rest, body_mode, initial_consumed));
 
-        let mut local = local;
+        let mut reader: &TcpStream = &local;
         let mut resp_buf: Vec<u8> = Vec::new();
         let mut header_done = false;
         let mut buf = vec![0u8; proto::MAX_CHUNK];
@@ -2629,7 +2627,7 @@ impl Session {
             if stream.reset.load(Ordering::Acquire) {
                 break;
             }
-            let n = match local.read(&mut buf) {
+            let n = match reader.read(&mut buf) {
                 Ok(0) => {
                     stream.set_upgrade_state(UpgradeState::Rejected);
                     if !resp_buf.is_empty() {
@@ -2647,6 +2645,7 @@ impl Session {
                     if let Ok(w) = writer {
                         let _ = w.join();
                     }
+                    *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
                     if let Some((method, path)) = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take() {
                         (self.on_event)(Event::Request(Request {
@@ -2672,6 +2671,7 @@ impl Session {
                     if let Ok(w) = writer {
                         let _ = w.join();
                     }
+                    *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     if let Some((method, path)) = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take() {
                         (self.on_event)(Event::Request(Request {
                             method,
@@ -2753,7 +2753,7 @@ impl Session {
                 }
                 (*c as usize).min(proto::MAX_CHUNK)
             };
-            let n = match local.read(&mut buf[..allow]) {
+            let n = match reader.read(&mut buf[..allow]) {
                 Ok(0) => {
                     if !stream.reset.load(Ordering::Acquire) {
                         self.send_edge_close(id, seq);
@@ -2779,6 +2779,7 @@ impl Session {
         if let Ok(w) = writer {
             let _ = w.join();
         }
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         let request = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some((method, path)) = request {
@@ -2800,17 +2801,18 @@ impl Session {
         id: u32,
         stream: Arc<Stream>,
         rx: mpsc::Receiver<Option<Vec<u8>>>,
-        mut local: TcpStream,
+        local: Arc<TcpStream>,
         rewritten_head: Vec<u8>,
         rest: Vec<u8>,
         mut body_mode: BodyMode,
         initial_consumed: u32,
     ) {
-        let write_or_reset = |local: &mut TcpStream, bytes: &[u8]| -> bool {
+        let mut writer: &TcpStream = &local;
+        let write_or_reset = |sock: &mut &TcpStream, bytes: &[u8]| -> bool {
             if bytes.is_empty() {
                 return true;
             }
-            if local.write_all(bytes).is_err() {
+            if sock.write_all(bytes).is_err() {
                 if !stream.reset.swap(true, Ordering::AcqRel) {
                     self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
                     let _ = self.send(Msg::Reset { stream: id });
@@ -2821,7 +2823,7 @@ impl Session {
             true
         };
 
-        if !write_or_reset(&mut local, &rewritten_head) {
+        if !write_or_reset(&mut writer, &rewritten_head) {
             return;
         }
 
@@ -2837,22 +2839,22 @@ impl Session {
         let mut done_writing = false;
         let mut raw_passthrough = false;
 
-        let mut handle_slice = |slice: &[u8], local: &mut TcpStream| -> bool {
+        let mut handle_slice = |slice: &[u8], sock: &mut &TcpStream| -> bool {
             if done_writing {
                 if !slice.is_empty() {
                     // Any second HTTP request arriving after Connection: close is dropped
                     // without reaching local; signal EOF on local's read side.
-                    let _ = local.shutdown(Shutdown::Write);
+                    let _ = sock.shutdown(Shutdown::Write);
                 }
                 return true;
             }
             if raw_passthrough {
-                return write_or_reset(local, slice);
+                return write_or_reset(sock, slice);
             }
             match &mut body_mode {
                 BodyMode::Fixed(rem) => {
                     let take = (*rem).min(slice.len() as u64) as usize;
-                    if !write_or_reset(local, &slice[..take]) {
+                    if !write_or_reset(sock, &slice[..take]) {
                         return false;
                     }
                     *rem -= take as u64;
@@ -2860,30 +2862,30 @@ impl Session {
                         done_writing = true;
                         if take < slice.len() {
                             // Never forward pipelined post-request bytes when auth + Connection: close are active.
-                            let _ = local.shutdown(Shutdown::Write);
+                            let _ = sock.shutdown(Shutdown::Write);
                         }
                     }
                 }
                 BodyMode::Chunked(tracker) => match tracker.scan(slice) {
                     Ok((take, finished)) => {
-                        if !write_or_reset(local, &slice[..take]) {
+                        if !write_or_reset(sock, &slice[..take]) {
                             return false;
                         }
                         if finished {
                             done_writing = true;
                             if take < slice.len() {
-                                let _ = local.shutdown(Shutdown::Write);
+                                let _ = sock.shutdown(Shutdown::Write);
                             }
                         }
                     }
                     Err(()) => {
                         done_writing = true;
-                        let _ = local.shutdown(Shutdown::Write);
+                        let _ = sock.shutdown(Shutdown::Write);
                     }
                 },
                 BodyMode::Upgrade { initial_len } => {
                     let take = (*initial_len).min(slice.len() as u64) as usize;
-                    if !write_or_reset(local, &slice[..take]) {
+                    if !write_or_reset(sock, &slice[..take]) {
                         return false;
                     }
                     *initial_len -= take as u64;
@@ -2891,14 +2893,14 @@ impl Session {
                         match stream.wait_upgrade() {
                             UpgradeState::Confirmed => {
                                 raw_passthrough = true;
-                                if !write_or_reset(local, &slice[take..]) {
+                                if !write_or_reset(sock, &slice[take..]) {
                                     return false;
                                 }
                             }
                             UpgradeState::Rejected | UpgradeState::Pending => {
                                 done_writing = true;
                                 if take < slice.len() {
-                                    let _ = local.shutdown(Shutdown::Write);
+                                    let _ = sock.shutdown(Shutdown::Write);
                                 }
                             }
                         }
@@ -2908,7 +2910,7 @@ impl Session {
             true
         };
 
-        if !handle_slice(&rest, &mut local) {
+        if !handle_slice(&rest, &mut writer) {
             return;
         }
 
@@ -2917,7 +2919,7 @@ impl Session {
                 let _ = local.shutdown(Shutdown::Write);
                 break;
             };
-            if !handle_slice(&data, &mut local) {
+            if !handle_slice(&data, &mut writer) {
                 break;
             }
             unacked = unacked.saturating_add(data.len() as u32);
@@ -2931,7 +2933,8 @@ impl Session {
     }
 
     /// Edge → local service, returning window credit as data is written.
-    fn to_local(&self, id: u32, stream: Arc<Stream>, rx: mpsc::Receiver<Option<Vec<u8>>>, mut local: TcpStream) {
+    fn to_local(&self, id: u32, stream: Arc<Stream>, rx: mpsc::Receiver<Option<Vec<u8>>>, local: Arc<TcpStream>) {
+        let mut writer: &TcpStream = &local;
         let mut unacked = 0u32;
         let mut first = true;
         while let Ok(msg) = rx.recv() {
@@ -2943,7 +2946,7 @@ impl Session {
                 first = false;
                 *stream.request.lock().unwrap_or_else(PoisonError::into_inner) = parse_request_line(&data);
             }
-            if local.write_all(&data).is_err() {
+            if writer.write_all(&data).is_err() {
                 if !stream.reset.swap(true, Ordering::AcqRel) {
                     self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
                     let _ = self.send(Msg::Reset { stream: id });
