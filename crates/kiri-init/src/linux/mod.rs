@@ -12,6 +12,7 @@ mod firewall;
 mod fsview;
 mod hostopts;
 mod inroot;
+mod keeper;
 mod layers;
 mod localtime;
 mod net;
