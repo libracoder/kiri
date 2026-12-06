@@ -1852,6 +1852,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "sharelogin" => sharing::sign_in(),
         "sharecancel" => sharing::cancel_sign_in(),
         "sharelogout" => sharing::sign_out(),
+        "ssodiscover" => sharing::discover(c.value.as_str().unwrap_or_default().to_owned(), c.id),
         // The built-in terminal: its shells, and its own clipboard and links.
         "term" => match c.name.as_str() {
             // A selection can be a whole screen of output.
@@ -2537,6 +2538,19 @@ fn notes_url_ok(url: &str) -> bool {
         || ["https://runkiri.com/", "https://github.com/libracoder/kiri/releases/", "https://github.com/libracoder/kiri-forge/"]
             .iter()
             .any(|p| url.strip_prefix(p).is_some_and(|rest| !rest.contains("..") && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/#".contains(&b))))
+}
+
+#[cfg(test)]
+mod page_cmd_tests {
+    /// The account menu's SSO lookup exactly as the page sends it. Windows
+    /// reads `id` only as text (a number drops the whole command), so the
+    /// page sends its request number as text.
+    #[test]
+    fn the_sso_lookup_reaches_its_handler() {
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"ssodiscover","value":"ada@acme.dev","id":"3"}"#).unwrap();
+        assert_eq!((c.cmd.as_str(), c.value.as_str(), c.id.as_str()), ("ssodiscover", Some("ada@acme.dev"), "3"));
+        assert!(serde_json::from_str::<super::PageCmd>(r#"{"cmd":"ssodiscover","value":"a@b.co","id":3}"#).is_err(), "why the page sends text");
+    }
 }
 
 #[cfg(test)]

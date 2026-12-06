@@ -2281,6 +2281,14 @@ mod tests {
         assert_eq!(pull_error("network error: timed out", "alpine", "latest"), "network error: timed out");
     }
 
+    /// The account menu's SSO lookup exactly as the page sends it: its
+    /// request number as text, which every system's window reads.
+    #[test]
+    fn the_sso_lookup_reaches_its_handler() {
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"ssodiscover","value":"ada@acme.dev","id":"3"}"#).unwrap();
+        assert_eq!((msg.cmd.as_str(), msg.value.as_str(), msg.id.as_str()), ("ssodiscover", Some("ada@acme.dev"), "3"));
+    }
+
     #[test]
     fn page_command_ids_may_be_numbers() {
         let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"unshare","id":7}"#).unwrap();
@@ -2904,6 +2912,11 @@ fn handle_with(
         }
         "sharelogout" => {
             sharing::sign_out();
+            Ok(())
+        }
+        // The account menu's SSO: which company a work email belongs to.
+        "ssodiscover" => {
+            sharing::discover(msg.value.as_str().unwrap_or_default().to_owned(), msg.id);
             Ok(())
         }
         // The built-in terminal: its shells, and its own clipboard and links.

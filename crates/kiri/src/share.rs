@@ -82,11 +82,71 @@ pub struct Config {
 }
 
 fn config_path() -> io::Result<PathBuf> {
-    if let Some(p) = std::env::var_os("KIRI_SHARE_CONFIG") {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    resolve_config_path(std::env::var_os("KIRI_SHARE_CONFIG"), home, crate::flavor::STATE.get(), cfg!(test))
+}
+
+/// Where the sign-in lives: `KIRI_SHARE_CONFIG` when set, else `share.json`
+/// in this Kiri's state folder under `home`. In a unit-test binary (this
+/// crate's, and kiri-win's, which builds this file as its own module, so
+/// `cfg!(test)` holds there too) it is never the person's: each test gets a
+/// file of its own in the temp folder, so a test can't sign the installed
+/// Kiri out and parallel tests don't share one. Tests that spawn the `kiri`
+/// binary give it a `KIRI_SHARE_CONFIG` of their own (tests/common).
+fn resolve_config_path(env: Option<std::ffi::OsString>, home: Option<PathBuf>, state: &str, under_test: bool) -> io::Result<PathBuf> {
+    if let Some(p) = env.filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
-    Ok(home.join(".kiri/share.json"))
+    if under_test {
+        return Ok(test_config_path());
+    }
+    let home = home.ok_or_else(|| io::Error::other("HOME is not set"))?;
+    Ok(state_file(&home, state))
+}
+
+thread_local! {
+    /// In a test build, the sign-in file this thread uses: its test's.
+    static TEST_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This test's own sign-in file, chosen once per test: libtest runs each
+/// test on a thread named after the test's path (with `--test-threads=1`
+/// too: it still spawns one per test), and threads the test starts through
+/// [`spawn`] are handed the same file. A thread with no name, or named
+/// `main` (a harness that runs tests inline), gets one by its thread id.
+fn test_config_path() -> PathBuf {
+    TEST_FILE.with(|f| {
+        f.borrow_mut()
+            .get_or_insert_with(|| {
+                let t = std::thread::current();
+                let key: String = match t.name().filter(|n| *n != "main") {
+                    Some(n) => n.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(100).collect(),
+                    None => format!("thread-{}", format!("{:?}", t.id()).chars().filter(char::is_ascii_digit).collect::<String>()),
+                };
+                std::env::temp_dir().join(format!("kiri-test-share-{}", std::process::id())).join(key).join("share.json")
+            })
+            .clone()
+    })
+}
+
+/// `std::thread::spawn` for work that reads or writes the sign-in: the
+/// same, except that in a test build the new thread keeps the test's own
+/// sign-in file.
+pub(crate) fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    let file = cfg!(test).then(test_config_path);
+    std::thread::spawn(move || {
+        if let Some(p) = file {
+            TEST_FILE.with(|t| *t.borrow_mut() = Some(p));
+        }
+        f()
+    })
+}
+
+/// `share.json` in the state folder `state` under `home`: `.kiri` for Kiri,
+/// `.kiri-builds` or `.kiri-repro` for a feature app such as Kiri Builds or Kiri
+/// Repro, so each keeps its own sign-in beside its other state.
+pub(crate) fn state_file(home: &std::path::Path, state: &str) -> PathBuf {
+    home.join(state).join("share.json")
 }
 
 // ---------------------------------------------------------------- traffic file
@@ -652,6 +712,94 @@ pub fn whoami() -> io::Result<Value> {
         return Err(api_error(&v, status));
     }
     Ok(v)
+}
+
+// ---------------------------------------------------------------- single sign-on
+
+/// What Kiri Cloud knows about a work email's company
+/// (`GET /v1/sso/discover?email=`): the team whose verified domain it is,
+/// and its single sign-on provider when Kiri Cloud names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    pub sso: bool,
+    pub team: Option<DiscoveredTeam>,
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredTeam {
+    pub slug: String,
+    pub name: String,
+}
+
+/// Whether `email` looks like an email address worth asking about.
+pub fn plausible_email(email: &str) -> bool {
+    let e = email.trim();
+    let Some((user, domain)) = e.split_once('@') else { return false };
+    (3..=254).contains(&e.len())
+        && !user.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && !e.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A team's short name as Kiri Cloud spells it: lower-case letters, digits, `-`, `_` and `.`.
+fn valid_slug(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A short, plain name from Kiri Cloud (a team's or a provider's), or none.
+fn plain_text(v: &Value, max: usize) -> Option<String> {
+    let s: String = v.as_str()?.chars().filter(|c| !c.is_control()).take(max).collect();
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn parse_discovery(v: &Value) -> Discovery {
+    let team = v["team"]["slug"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| valid_slug(s)).map(|slug| DiscoveredTeam {
+        name: plain_text(&v["team"]["name"], 80).unwrap_or_else(|| slug.clone()),
+        slug,
+    });
+    Discovery { sso: v["sso"].as_bool() == Some(true) && team.is_some(), provider: plain_text(&v["provider"], 40).filter(|_| team.is_some()), team }
+}
+
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The discover request for `email`: the server is the one this person
+/// signs in to (`server(cfg)`: Kiri Cloud's edge by default, or their own
+/// server from `KIRI_SHARE_SERVER` or the config's `server`), since that is
+/// the Kiri Cloud that knows their company. It is asked anonymously: never a
+/// token, signed in or not, so looking up an email can't tie it to an account.
+fn discover_request(cfg: &Config, email: &str) -> (Server, String, Option<String>) {
+    (server(cfg), format!("/v1/sso/discover?email={}", encode_query_component(email.trim())), None)
+}
+
+/// Finds the company a work email belongs to (Kiri Cloud's verified
+/// domains). Nothing is signed in: the window only says what it found. An
+/// email that doesn't look like one is `InvalidInput` without asking; any
+/// other error is the server's or the network's.
+pub fn sso_discover(email: &str) -> io::Result<Discovery> {
+    if !plausible_email(email) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "enter your work email address"));
+    }
+    let (srv, path, token) = discover_request(&read_config(), email);
+    let (status, v) = api(&srv, "GET", &path, None, token.as_deref())?;
+    match status {
+        200 => Ok(parse_discovery(&v)),
+        _ => Err(api_error(&v, status)),
+    }
 }
 
 // ---------------------------------------------------------------- reserved names
@@ -2283,6 +2431,82 @@ fn status_cli(json: bool) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn each_kiri_keeps_its_own_sign_in() {
+        use super::resolve_config_path as at;
+        let home = std::env::temp_dir().join(format!("kiri-home-{}", std::process::id()));
+        // Outside a test, under HOME: Kiri's stays where it always was, a feature app's beside its state.
+        assert_eq!(at(None, Some(home.clone()), ".kiri", false).unwrap(), home.join(".kiri/share.json"));
+        assert_eq!(at(None, Some(home.clone()), ".kiri-builds", false).unwrap(), home.join(".kiri-builds/share.json"));
+        assert_eq!(at(None, Some(home.clone()), ".kiri-repro", false).unwrap(), home.join(".kiri-repro/share.json"));
+        assert_eq!(super::state_file(&home, ".kiri"), home.join(".kiri/share.json"));
+        assert!(at(None, None, ".kiri", false).is_err(), "no HOME, no guess");
+        // KIRI_SHARE_CONFIG wins, test or not; an empty one is no setting.
+        assert_eq!(at(Some("/x/share.json".into()), Some(home.clone()), ".kiri", true).unwrap(), std::path::PathBuf::from("/x/share.json"));
+        assert_eq!(at(Some("".into()), Some(home.clone()), ".kiri", false).unwrap(), home.join(".kiri/share.json"));
+        // A test build never reaches the person's file, whatever HOME says.
+        let p = at(None, Some(home.clone()), ".kiri", true).unwrap();
+        assert!(p.starts_with(std::env::temp_dir()) && !p.starts_with(&home), "{}", p.display());
+        // And this test binary is one: its own sign-in file, not HOME's.
+        if std::env::var_os("KIRI_SHARE_CONFIG").is_none() {
+            assert_eq!(super::config_path().unwrap(), super::test_config_path());
+        }
+    }
+
+    #[test]
+    fn each_test_has_its_own_sign_in_file() {
+        let mine = super::test_config_path();
+        assert_eq!(mine, super::test_config_path(), "stable within a test");
+        assert!(mine.starts_with(std::env::temp_dir()) && mine.to_string_lossy().contains("each_test_has_its_own_sign_in_file"), "{}", mine.display());
+        // Another test (another libtest thread name) has another file.
+        let other = std::thread::Builder::new().name("share::tests::another_test".into()).spawn(super::test_config_path).unwrap().join().unwrap();
+        assert_ne!(mine, other);
+        // Work this test starts keeps its file, as the window's workers do.
+        assert_eq!(super::spawn(super::test_config_path).join().unwrap(), mine, "a worker keeps the test's file");
+        assert_eq!(super::spawn(|| super::spawn(super::test_config_path).join().unwrap()).join().unwrap(), mine, "and its workers too");
+        if std::env::var_os("KIRI_SHARE_CONFIG").is_none() {
+            assert_eq!(super::spawn(|| super::config_path().unwrap()).join().unwrap(), mine);
+        }
+    }
+
+    #[test]
+    fn discover_asks_the_sign_in_server_without_a_token() {
+        let cfg = super::Config { server: Some("cloud.example.com:8443".into()), token: Some("ks_secret".into()), login: Some("ada".into()), device: "d".into() };
+        let (srv, path, token) = super::discover_request(&cfg, " ada+x@acme.dev ");
+        assert_eq!(token, None, "never a token, even signed in");
+        assert_eq!(path, "/v1/sso/discover?email=ada%2Bx%40acme.dev");
+        if std::env::var_os("KIRI_SHARE_SERVER").is_none() {
+            assert_eq!((srv.host.as_str(), srv.port), ("cloud.example.com", 8443), "the person's own server");
+            let (srv, ..) = super::discover_request(&super::Config::default(), "a@b.co");
+            assert_eq!(srv.host, "edge.runkiri.com", "Kiri Cloud's by default");
+        }
+    }
+
+    #[test]
+    fn discovery_reads_only_plain_fields() {
+        use super::parse_discovery;
+        use serde_json::json;
+        let d = parse_discovery(&json!({"sso": true, "team": {"name": "Acme", "slug": "acme"}, "start_url": "https://x/v1/orgs/1/sso/start", "provider": "Okta"}));
+        assert_eq!((d.sso, d.team.as_ref().map(|t| t.slug.as_str()), d.provider.as_deref()), (true, Some("acme"), Some("Okta")));
+        assert_eq!(parse_discovery(&json!({"sso": true, "team": {"name": "Acme", "slug": "acme"}})).provider, None);
+        // No team, or a slug that isn't one: nothing found.
+        assert_eq!(parse_discovery(&json!({"sso": true, "provider": "Okta"})), super::Discovery::default());
+        assert_eq!(parse_discovery(&json!({"sso": true, "team": {"slug": "<b>x</b>"}})), super::Discovery::default());
+        // Control characters go; a missing name falls back to the slug.
+        let d = parse_discovery(&json!({"sso": true, "team": {"slug": "Acme", "name": "Ac\u{7}me"}, "provider": "\u{0}"}));
+        assert_eq!((d.team.as_ref().map(|t| (t.slug.as_str(), t.name.as_str())), d.provider), (Some(("acme", "Acme")), None));
+        assert_eq!(parse_discovery(&json!({"sso": false, "team": {"slug": "acme"}})).team.map(|t| t.name), Some("acme".into()));
+        for good in ["ada@acme.dev", " ada@acme.co.uk "] {
+            assert!(super::plausible_email(good), "{good}");
+        }
+        for bad in ["ada", "@acme.dev", "ada@acme", "ada@.acme.dev", "ada@acme.dev.", "a da@acme.dev", "ada@@acme.dev"] {
+            assert!(!super::plausible_email(bad), "{bad}");
+        }
+        assert_eq!(super::encode_query_component("ada+x@acme.dev"), "ada%2Bx%40acme.dev");
+        let e = super::sso_discover("not an email").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn a_name_waiting_for_review_is_pending() {

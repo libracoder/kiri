@@ -78,7 +78,7 @@ pub fn list() {
 
 /// The account's plan and what it has used this month, from the edge.
 pub fn usage() {
-    std::thread::spawn(|| {
+    share::spawn(|| {
         let v = match share::whoami() {
             Ok(w) => usage_event(&w),
             Err(e) => json!({"type": "shareusage", "error": e.to_string()}),
@@ -174,7 +174,7 @@ pub fn open_k8s(source: String, ip: String, port: u16, label: String, name: Stri
 /// Closes the engine's forward for a Kubernetes share.
 fn unforward(port: Option<u16>) {
     if let Some(p) = port {
-        std::thread::spawn(move || {
+        share::spawn(move || {
             let _ = crate::client::request("DELETE", &format!("/kiri/k8s/forward/{p}"), None);
         });
     }
@@ -183,7 +183,7 @@ fn unforward(port: Option<u16>) {
 fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result<(share::Target, Option<u16>)> + Send + 'static) {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
-    std::thread::spawn(move || {
+    share::spawn(move || {
         let (resolved, forward) = match resolve() {
             Ok(t) => t,
             Err(e) => return emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string()),
@@ -251,7 +251,7 @@ fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result
 pub fn close(id: u64) {
     let handle = with_links(|m| m.get_mut(&id).and_then(|l| l.handle.take()));
     if let Some(h) = handle {
-        std::thread::spawn(move || h.stop());
+        share::spawn(move || h.stop());
     }
 }
 
@@ -260,7 +260,7 @@ pub fn close(id: u64) {
 /// id), so nothing stays public while Kiri is off.
 pub fn close_all() {
     let handles: Vec<share::Handle> = with_links(|m| m.values_mut().filter_map(|l| l.handle.take()).collect());
-    std::thread::spawn(move || {
+    share::spawn(move || {
         for h in handles {
             h.stop();
         }
@@ -300,7 +300,7 @@ pub fn tunnels() {
     if POLLING.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    share::spawn(|| {
         loop {
             AGAIN.store(false, Ordering::SeqCst);
             emit(tunnels_event(share::tunnels()).to_string());
@@ -373,7 +373,7 @@ pub fn browse_tunnel(name: &str) {
 /// Closes one of the account's tunnels that this window didn't open: a
 /// `kiri share` on this computer, or one on another computer.
 pub fn stop_tunnel(name: String) {
-    std::thread::spawn(move || {
+    share::spawn(move || {
         if let Err(e) = share::close_tunnel(&name) {
             emit(super::notice("error", &super::trf("Couldn't stop {name}: {error}", &[("name", &name), ("error", &e)])));
         }
@@ -387,7 +387,7 @@ pub fn sign_in() {
     if SIGNING_IN.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    share::spawn(|| {
         let result = (|| -> std::io::Result<String> {
             let code = share::login_start()?;
             emit(json!({"type": "sharelogin", "code": code.user_code, "uri": code.verification_uri}).to_string());
@@ -420,7 +420,7 @@ pub fn cancel_sign_in() {
 /// Signs out and closes every link, since they ran on this account.
 pub fn sign_out() {
     let handles: Vec<_> = with_links(|m| m.values_mut().filter_map(|l| l.handle.take()).collect());
-    std::thread::spawn(move || {
+    share::spawn(move || {
         for h in handles {
             h.stop();
         }
@@ -431,8 +431,217 @@ pub fn sign_out() {
     });
 }
 
+/// What the account menu's SSO found for a work email: the company, or
+/// why there is no answer. Only an email that doesn't look like one is
+/// `Invalid`; every other failure (a server without single sign-on yet, a
+/// bad server address, no network) is `Unavailable`, said in plain words.
+#[derive(Debug, PartialEq)]
+enum Unanswered {
+    Invalid,
+    Unavailable,
+}
+
+fn classify(email: &str, ask: impl FnOnce(&str) -> std::io::Result<share::Discovery>) -> Result<share::Discovery, Unanswered> {
+    if !share::plausible_email(email) {
+        return Err(Unanswered::Invalid);
+    }
+    ask(email).map_err(|_| Unanswered::Unavailable)
+}
+
+/// The page's `ssodiscover` event, answering request `req` (the page
+/// matches on it, not on the email, which it may spell differently). Never
+/// the error itself. Nothing is signed in from here: single sign-on in Kiri
+/// comes later, so the page says so.
+fn discover_event(req: &str, d: Result<share::Discovery, Unanswered>) -> Value {
+    match d {
+        Ok(d) => json!({
+            "type": "ssodiscover", "req": req, "sso": d.sso,
+            "team": d.team.as_ref().map(|t| json!({"slug": t.slug, "name": t.name})),
+            "provider": d.provider,
+        }),
+        Err(Unanswered::Invalid) => json!({"type": "ssodiscover", "req": req, "sso": false, "invalid": true}),
+        Err(Unanswered::Unavailable) => json!({"type": "ssodiscover", "req": req, "sso": false, "unavailable": true}),
+    }
+}
+
+/// One worker at a time over the latest request: the queue and whether a
+/// worker runs share one lock, so handing over and stopping can't cross.
+struct Latest<T> {
+    state: Mutex<(bool, Option<T>)>,
+}
+
+impl<T: Send + 'static> Latest<T> {
+    const fn new() -> Self {
+        Latest { state: Mutex::new((false, None)) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Option<T>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues `item` in place of any still waiting; true when no worker
+    /// runs, and the caller must start one ([`Latest::work`]).
+    fn offer(&self, item: T) -> bool {
+        let mut g = self.lock();
+        g.1 = Some(item);
+        !std::mem::replace(&mut g.0, true)
+    }
+
+    /// The running worker's next item; `None` ends its run, under the same lock.
+    fn next(&self) -> Option<T> {
+        let mut g = self.lock();
+        let item = g.1.take();
+        if item.is_none() {
+            g.0 = false;
+        }
+        item
+    }
+
+    /// The worker: takes items until none is left. If `work` panics, an item
+    /// still waiting is handed, with the run, to a new worker rather than
+    /// left for nobody; with none waiting, the run ends.
+    fn work(&'static self, work: fn(T)) {
+        struct Guard<T: Send + 'static>(&'static Latest<T>, fn(T), bool);
+        impl<T: Send + 'static> Drop for Guard<T> {
+            fn drop(&mut self) {
+                if self.2 {
+                    return; // ended by next(): nothing is ours any more
+                }
+                // Under the lock: with a request waiting, the run passes to a
+                // new worker as it is; with none, it ends.
+                let mut g = self.0.lock();
+                if g.1.is_some() {
+                    let (q, work) = (self.0, self.1);
+                    share::spawn(move || q.work(work));
+                } else {
+                    g.0 = false;
+                }
+            }
+        }
+        let mut guard = Guard(self, work, false);
+        while let Some(item) = self.next() {
+            work(item);
+        }
+        guard.2 = true;
+    }
+}
+
+/// The latest discover request (email, request number) and its one worker.
+static DISCOVER: Latest<(String, String)> = Latest::new();
+
+fn discover_one((email, req): (String, String)) {
+    emit(discover_event(&req, classify(&email, share::sso_discover)).to_string());
+}
+
+/// Finds the company a work email belongs to, off the window's thread. One
+/// lookup at a time: a request made while one runs replaces any still
+/// waiting (the page only listens for its latest), so pressing Continue
+/// again and again never starts a thread each.
+pub fn discover(email: String, req: String) {
+    let email: String = email.trim().chars().take(254).collect();
+    let req: String = req.chars().filter(char::is_ascii_digit).take(12).collect();
+    if DISCOVER.offer((email, req)) {
+        share::spawn(|| DISCOVER.work(discover_one));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discover_events_never_carry_an_error() {
+        use super::{Unanswered, classify, discover_event, share};
+        let found = share::Discovery { sso: true, team: Some(share::DiscoveredTeam { slug: "acme".into(), name: "Acme".into() }), provider: Some("Okta".into()) };
+        let e = discover_event("7", Ok(found));
+        assert_eq!((e["type"].as_str(), e["req"].as_str(), e["sso"].as_bool(), e["team"]["slug"].as_str(), e["provider"].as_str()), (Some("ssodiscover"), Some("7"), Some(true), Some("acme"), Some("Okta")));
+        let e = discover_event("8", Ok(share::Discovery::default()));
+        assert_eq!((e["sso"].as_bool(), e["team"].is_null()), (Some(false), true));
+        let e = discover_event("9", Err(Unanswered::Invalid));
+        assert_eq!((e["invalid"].as_bool(), e.get("error")), (Some(true), None));
+        let e = discover_event("10", Err(Unanswered::Unavailable));
+        assert_eq!((e["unavailable"].as_bool(), e.get("error"), e["req"].as_str()), (Some(true), None, Some("10")));
+        // Only the email check is "invalid": the server's or the address's InvalidInput is "unavailable".
+        let mut asked = false;
+        assert_eq!(classify("ada", |_| { asked = true; Ok(share::Discovery::default()) }), Err(Unanswered::Invalid));
+        assert!(!asked, "an email that isn't one is never sent");
+        assert_eq!(classify("ada@acme.dev", |_| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad server address"))), Err(Unanswered::Unavailable));
+        assert_eq!(classify("ada@acme.dev", |_| Err(std::io::Error::other("the Kiri Share server answered 422"))), Err(Unanswered::Unavailable));
+        assert_eq!(classify("ada@acme.dev", |_| Ok(share::Discovery::default())), Ok(share::Discovery::default()));
+    }
+
+    /// One worker at most, however requests and the worker's end interleave.
+    #[test]
+    fn one_lookup_worker_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static Q: super::Latest<u32> = super::Latest::new();
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        static DONE: AtomicUsize = AtomicUsize::new(0);
+        fn work(_: u32) {
+            let n = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+            MOST.fetch_max(n, Ordering::SeqCst);
+            std::thread::yield_now();
+            NOW.fetch_sub(1, Ordering::SeqCst);
+            DONE.fetch_add(1, Ordering::SeqCst);
+        }
+        let offerers: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mut workers = Vec::new();
+                    for i in 0..500 {
+                        if Q.offer(t * 1000 + i) {
+                            workers.push(std::thread::spawn(|| Q.work(work)));
+                        }
+                    }
+                    workers.into_iter().for_each(|w| w.join().unwrap());
+                })
+            })
+            .collect();
+        offerers.into_iter().for_each(|o| o.join().unwrap());
+        assert_eq!(MOST.load(Ordering::SeqCst), 1, "never two workers at once");
+        assert!(DONE.load(Ordering::SeqCst) >= 1);
+        assert!(Q.offer(1), "idle again: the next request starts a worker");
+        assert_eq!(Q.next(), Some(1));
+        assert_eq!(Q.next(), None);
+    }
+
+    /// A lookup that panics ends its run, and a request waiting behind it
+    /// gets a worker at once, not the page's 20 s wait.
+    #[test]
+    fn a_panicking_lookup_hands_on_the_waiting_one() {
+        use std::time::{Duration, Instant};
+        static Q: super::Latest<u32> = super::Latest::new();
+        static HANDLED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        fn work(n: u32) {
+            if n == 1 {
+                // Wait until the next request queues behind this one, then fail.
+                while Q.lock().1.is_none() {
+                    std::thread::yield_now();
+                }
+                panic!("a lookup that panics");
+            }
+            HANDLED.lock().unwrap().push(n);
+        }
+        assert!(Q.offer(1));
+        let first = std::thread::spawn(|| Q.work(work));
+        while Q.lock().1.is_some() {
+            std::thread::yield_now(); // until the worker has taken 1
+        }
+        assert!(!Q.offer(2), "queued behind the running one");
+        assert!(first.join().is_err(), "the first lookup panicked");
+        let t = Instant::now();
+        while !HANDLED.lock().unwrap().contains(&2) {
+            assert!(t.elapsed() < Duration::from_secs(5), "the waiting request was left behind");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // And the queue is free again for the next one.
+        while Q.lock().0 {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(Q.offer(3));
+        assert_eq!((Q.next(), Q.next()), (Some(3), None));
+    }
+
     /// Whatever the edge answers, the page gets numbers where it shows
     /// sizes and counts, text for the login and a flag for the warning.
     #[test]
