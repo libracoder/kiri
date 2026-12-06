@@ -11736,6 +11736,7 @@ function shEvent(e) {
     if (e.served) sh.served = e.served;
   } else if (e.type === "share" && sh.items.get(e.id)?.gone) {
     // Its service or pod went, and the row already says so; its tunnel's end changes nothing.
+    if (e.state === "ended") sh.startingPass.delete(e.source || sh.items.get(e.id)?.source);
     if (e.state === "connecting" && sh.resuming?.source === e.source) sh.items.delete(sh.resuming.id);
   } else if (e.type === "share") {
     const it = sh.items.get(e.id) || { id: e.id, requests: 0, in: 0, out: 0, wave: new Array(SH_BARS).fill(0), last: null };
@@ -11752,6 +11753,7 @@ function shEvent(e) {
       for (const k of ["rate", "remaining", "warning"]) if (e[k] !== undefined) it[k] = e[k];
     }
     if (e.state === "reconnecting") it.reconnects = (it.reconnects || 0) + 1;
+    if (e.state === "ended") sh.startingPass.delete(it.source);
     if (e.state) sh.starting.delete(it.source);
     // The one just shared says so when its link is ready, or why it couldn't be.
     if (sh.reveal.has(it.source) && (e.state === "live" || e.state === "ended")) {
@@ -12433,7 +12435,7 @@ function shShareDialog(containerId, customConfirm = null, labelName = "") {
     <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn primary" data-go>${tr("Share")}</button></span></div></div>`;
   document.body.append(scrim);
   const inp = $("sh-dlg-pwval"), cp = $("sh-dlg-pwcopy");
-  const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
+  const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey, true); };
   const onKey = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); close(); } };
   document.addEventListener("keydown", onKey, true);
   scrim.addEventListener("click", (ev) => {
@@ -12507,6 +12509,7 @@ function shPublishThen(c, name) {
 function shPublishFail(id, text) {
   const name = shPublishing.get(id);
   shPublishing.delete(id); sh.starting.delete(name);
+  sh.pendingOpts.delete(name); sh.startingPass.delete(name);
   toast("error", text); render();
 }
 /* The ports it listens on arrived: publish them, or say there are none. */

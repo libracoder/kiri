@@ -155,4 +155,54 @@ t("Kubernetes pod prompt also supports Require password", () => {
   eq(kmsg?.value?.auth, "pod-secret", "k8sshare payload includes auth");
 });
 
+t("closing password dialog does not leak capture Escape listener", () => {
+  const c11 = { Id: "c11", Names: ["/escprobe"], Image: "nginx:alpine", State: "running", Status: "Up 2 mins", Created: Date.now() / 1000 - 120, Ports: [{ PublicPort: 9191, PrivatePort: 80, Type: "tcp" }], Labels: {} };
+  ui.containers.push(c11);
+  openDetail("c11");
+  document.querySelector('#content .dacts [data-sharepw="c11"]').click();
+  eq(!!$("sh-askdlg"), true, "password dialog opened");
+  $("sh-askdlg").querySelector("[data-close]").click();
+  eq(!!$("sh-askdlg"), false, "password dialog closed via Cancel");
+
+  // Reopen and close via Escape as well, then ensure bubble-phase Escape still works on subsequent dialogs.
+  document.querySelector('#content .dacts [data-sharepw="c11"]').click();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  eq(!!$("sh-askdlg"), false, "password dialog closed via Escape");
+
+  kConfirmPod(k8s.pods[0], [{ port: 8080 }]);
+  let bubbled = 0;
+  const probe = (ev) => { if (ev.key === "Escape") bubbled += 1; };
+  document.addEventListener("keydown", probe);
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  document.removeEventListener("keydown", probe);
+  eq([bubbled, !!document.querySelector(".scrim")], [1, false], "subsequent Escape reaches bubble listeners and closes new modal");
+});
+
+t("failed publish and ended errors clear pending/starting passcode state", () => {
+  const c10 = { Id: "c10", Names: ["/nopub"], Image: "nginx:alpine", State: "running", Status: "Up 2 mins", Created: Date.now() / 1000 - 120, Ports: [], Labels: {} };
+  ui.containers.push(c10);
+  sh.account = { signedIn: true };
+  openDetail("c10");
+  document.querySelector('#content .dacts [data-sharepw="c10"]').click();
+  $("sh-dlg-pwval").value = "aborted-pass";
+  sent.length = 0;
+  $("sh-askdlg").querySelector("[data-go]").click();
+  eq([sent.some((x) => x.type === "listening" && x.id === "c10"), sh.pendingOpts.has("nopub")], [true, true], "queues pendingOpts while listening check runs");
+
+  kiri.on({ type: "listening", id: "c10", ports: [] });
+  eq([sh.pendingOpts.has("nopub"), sh.startingPass.has("nopub")], [false, false], "failed publish clears pendingOpts and startingPass");
+
+  c10.Ports = [{ PublicPort: 7070, PrivatePort: 80, Type: "tcp" }];
+  render();
+  sent.length = 0;
+  document.querySelector('#content .dacts [data-sharec="nopub"]').click();
+  const follow = sent.find((x) => x.type === "share" && x.name === "nopub");
+  eq(follow?.value, "", "later unprotected share does not inherit aborted password");
+
+  shStart("temp-svc", { code: "stale-pw" });
+  eq(sh.startingPass.has("temp-svc"), true, "startingPass recorded before connecting");
+  kiri.on({ type: "share", id: 99, source: "temp-svc", target: "temp-svc", state: "ended", error: true, reason: "boom" });
+  eq(sh.startingPass.has("temp-svc"), false, "ended event clears startingPass when connecting never arrived");
+});
+
 report(R);

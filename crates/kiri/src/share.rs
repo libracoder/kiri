@@ -2184,7 +2184,13 @@ impl Session {
     }
 
     fn reset_all_streams(&self) {
-        for (id, s) in self.streams.lock().unwrap_or_else(PoisonError::into_inner).drain() {
+        let drained: Vec<(u32, Arc<Stream>)> = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .collect();
+        for (id, s) in drained {
             s.kill();
             let _ = s.to_local.send(None);
             let _ = self.send(Msg::Reset { stream: id });
@@ -2489,12 +2495,17 @@ impl Session {
     /// service.
     fn carry_authed(self: Arc<Self>, id: u32, stream: Arc<Stream>, rx: mpsc::Receiver<Option<Vec<u8>>>, auth: &ShareAuth, started: Instant, at: SystemTime) {
         let mut req_buf: Vec<u8> = Vec::new();
+        let deadline = Instant::now() + AUTH_HEAD_TIMEOUT;
         let split = loop {
             if stream.reset.load(Ordering::Acquire) {
                 self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
                 return;
             }
-            match rx.recv_timeout(AUTH_HEAD_TIMEOUT) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break None;
+            }
+            match rx.recv_timeout(rem) {
                 Ok(Some(chunk)) => {
                     req_buf.extend_from_slice(&chunk);
                     if let Some(pos) = find_header_end(&req_buf) {
