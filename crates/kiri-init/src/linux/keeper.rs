@@ -927,6 +927,8 @@ pub struct CtlConfig {
     /// Optional `<pod-dir>/procs` directory where the keeper maintains one file
     /// per live container/holder recording its cgroup path (Piece 3o-2).
     pub procs_dir: Option<PathBuf>,
+    /// Directory for pod network namespace pins (`/run/netns` in production, Piece 4c).
+    pub netns_dir: PathBuf,
 }
 
 struct CtlClient {
@@ -1068,6 +1070,8 @@ pub fn is_keeper_controller_msg(msg: &Msg<'_>) -> bool {
             | Msg::StatsQuery { .. }
             | Msg::TopQuery { .. }
             | Msg::Remove { .. }
+            | Msg::NetnsPin { .. }
+            | Msg::NetnsUnpin { .. }
             | Msg::Shutdown
     )
 }
@@ -1346,6 +1350,7 @@ fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io
         unclassified_timeout: UNCLASSIFIED_TIMEOUT,
         reader_full_timeout: READER_FULL_TIMEOUT,
         procs_dir: Some(dir.join("procs")),
+        netns_dir: PathBuf::from(super::netns::NETNS_DIR),
     };
     let term = term_signals_fd()?;
     serve_ctl_loop_with(listener, rec, &cfg, Some(term.as_raw_fd()), Some(&paths))
@@ -1369,8 +1374,12 @@ pub fn serve_ctl_loop_with(
 ) -> io::Result<()> {
     let sigchld = child_signals_fd()?;
     let mut procs: HashMap<libc::pid_t, KeeperProc> = HashMap::new();
-    let res = serve_ctl_inner(listener, rec, cfg, stop_fd, sigchld.as_raw_fd(), paths, &mut procs);
+    let mut pinned_netns = false;
+    let res = serve_ctl_inner(listener, rec, cfg, stop_fd, sigchld.as_raw_fd(), paths, &mut procs, &mut pinned_netns);
     kill_and_reap_all(&mut procs, cfg.procs_dir.as_deref());
+    if pinned_netns {
+        let _ = super::netns::unpin(&cfg.netns_dir, &rec.pod_id);
+    }
     res
 }
 
@@ -1382,6 +1391,7 @@ fn serve_ctl_inner(
     sigchld_fd: RawFd,
     paths: Option<&Paths>,
     procs: &mut HashMap<libc::pid_t, KeeperProc>,
+    pinned_netns: &mut bool,
 ) -> io::Result<()> {
     let lfd = listener.as_raw_fd();
     let mut controller: Option<CtlClient> = None;
@@ -1858,6 +1868,10 @@ fn serve_ctl_inner(
                                     }
                                 } else {
                                     kill_and_reap_all(procs, cfg.procs_dir.as_deref());
+                                    if *pinned_netns {
+                                        let _ = super::netns::unpin(&cfg.netns_dir, &rec.pod_id);
+                                        *pinned_netns = false;
+                                    }
                                     reply_buf.clear();
                                     Msg::Ack.encode(&mut reply_buf);
                                     let _ = r.send_reply(call_id, &reply_buf);
@@ -2254,8 +2268,55 @@ fn serve_ctl_inner(
                                             }
                                         }
                                     }
+                                    Ok(Msg::NetnsPin { pod_id }) => {
+                                        if pod_id != rec.pod_id {
+                                            encode_error(
+                                                &format!("netns pin: pod_id {pod_id:?} does not match keeper pod {}", rec.pod_id),
+                                                &mut reply_buf,
+                                            );
+                                        } else {
+                                            match super::netns::pin(&cfg.netns_dir, &rec.pod_id) {
+                                                Ok((path, inode)) => {
+                                                    *pinned_netns = true;
+                                                    let path_s = path.to_string_lossy();
+                                                    reply_buf.clear();
+                                                    Msg::NetnsPinned { path: &path_s, inode }.encode(&mut reply_buf);
+                                                }
+                                                Err(e) => encode_error(&format!("netns pin: {e}"), &mut reply_buf),
+                                            }
+                                        }
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Msg::NetnsUnpin { pod_id }) => {
+                                        if pod_id != rec.pod_id {
+                                            encode_error(
+                                                &format!("netns unpin: pod_id {pod_id:?} does not match keeper pod {}", rec.pod_id),
+                                                &mut reply_buf,
+                                            );
+                                        } else {
+                                            match super::netns::unpin(&cfg.netns_dir, &rec.pod_id) {
+                                                Ok(()) => {
+                                                    *pinned_netns = false;
+                                                    reply_buf.clear();
+                                                    Msg::Ack.encode(&mut reply_buf);
+                                                }
+                                                Err(e) => encode_error(&format!("netns unpin: {e}"), &mut reply_buf),
+                                            }
+                                        }
+                                        if c.send_reply(call_id, &reply_buf).is_err() {
+                                            drop_ctrl = true;
+                                            break;
+                                        }
+                                    }
                                     Ok(Msg::Shutdown) => {
                                         kill_and_reap_all(procs, cfg.procs_dir.as_deref());
+                                        if *pinned_netns {
+                                            let _ = super::netns::unpin(&cfg.netns_dir, &rec.pod_id);
+                                            *pinned_netns = false;
+                                        }
                                         reply_buf.clear();
                                         Msg::Ack.encode(&mut reply_buf);
                                         let _ = c.send_reply(call_id, &reply_buf);
@@ -2862,6 +2923,7 @@ mod tests {
             unclassified_timeout: Duration::from_millis(250),
             reader_full_timeout: Duration::from_secs(5),
             procs_dir: None,
+            netns_dir: root.join("netns"),
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -3008,6 +3070,7 @@ mod tests {
             unclassified_timeout: Duration::from_secs(1),
             reader_full_timeout: Duration::from_secs(5),
             procs_dir: None,
+            netns_dir: root.join("netns"),
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -3127,6 +3190,7 @@ mod tests {
             unclassified_timeout: Duration::from_secs(1),
             reader_full_timeout: Duration::from_secs(5),
             procs_dir: Some(dir.join("procs")),
+            netns_dir: root.join("netns"),
         };
         let paths = Paths {
             layers: data.join("layers"),
@@ -3246,6 +3310,142 @@ mod tests {
         drop(lock);
         drop(daemon_lock);
         for d in [&root, &data, &bind_a, &bind_b, &bind_tgt, &empty_root] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn keeper_netns_pin_holder_join_and_unpin_on_stop() {
+        if effective_uid() != 0 {
+            return;
+        }
+        let Some(cg_root) = super::super::cgroup2_root().ok() else { return };
+
+        let root = PathBuf::from(format!("/tmp/kk-4c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_root(&root).unwrap();
+        let data = PathBuf::from(format!("/tmp/kk-4c-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("layers")).unwrap();
+        let netns_dir = PathBuf::from(format!("/tmp/kk-4c-ns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&netns_dir);
+        std::fs::create_dir_all(&netns_dir).unwrap();
+
+        let pod = "c".repeat(64);
+        let other = "d".repeat(64);
+        let dir = create_pod_dir(&root, &pod).unwrap();
+        let sock_path = dir.join(CTL_SOCK_FILE);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (pid, starttime, dev, ino) = self_identity().unwrap();
+        let rec = make_record(&pod, pid, starttime, dev, ino);
+        let daemon_lock_path = root.join(DAEMON_LOCK_FILE);
+        let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&daemon_lock_path).unwrap();
+        assert!(try_lock_ex(&daemon_lock).unwrap());
+
+        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let cfg = CtlConfig {
+            daemon_lock_path,
+            own_cg: peer::own_cgroup_path(),
+            installed_bins: Vec::new(),
+            exit_on_controller_eof: false,
+            unclassified_timeout: Duration::from_secs(1),
+            reader_full_timeout: Duration::from_secs(5),
+            procs_dir: Some(dir.join("procs")),
+            netns_dir: netns_dir.clone(),
+        };
+        let paths = Paths {
+            layers: data.join("layers"),
+            containers: data.join("pods").join(&pod),
+            cgroup: cg_root.join("kiri-pods"),
+            cgroup_root: cg_root.clone(),
+            run_dir: dir.join("c"),
+            record_extra_cgroups: false,
+        };
+        let rec_bg = rec.clone();
+        let server = std::thread::spawn(move || {
+            serve_ctl_loop_with(&listener, &rec_bg, &cfg, Some(stop_r.as_raw_fd()), Some(&paths)).unwrap();
+            drop(stop_r);
+        });
+
+        let mut ctrl = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        send_msg(&mut ctrl, 1, Msg::Attach);
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 1);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::KeeperHello { .. }));
+
+        // Mismatched pod_id refused.
+        send_msg(&mut ctrl, 2, Msg::NetnsPin { pod_id: &other });
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 2);
+        assert!(matches!(kiri_proto::decode(&f).unwrap(), Msg::Error(_)));
+
+        // Pin for this pod succeeds.
+        send_msg(&mut ctrl, 3, Msg::NetnsPin { pod_id: &pod });
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 3);
+        let (pin_path, pin_ino) = match kiri_proto::decode(&f).unwrap() {
+            Msg::NetnsPinned { path, inode } => (path.to_owned(), inode),
+            other => panic!("expected NetnsPinned, got {other:?}"),
+        };
+        assert_eq!(PathBuf::from(&pin_path), super::super::netns::pin_path(&netns_dir, &pod));
+        assert!(pin_ino > 0);
+        assert!(Path::new(&pin_path).exists());
+
+        // Start holder joining the pinned netns via NETNS_PATH.
+        let pod_kv = format!("{}={pod}", kiri_proto::net_opts::POD_ID);
+        let ns_kv = format!("{}={pin_path}", kiri_proto::net_opts::NETNS_PATH);
+        let net_opts = [pod_kv.as_str(), ns_kv.as_str()];
+        let mut plain = Vec::new();
+        kiri_proto::encode_run(
+            &mut plain,
+            &pod,
+            &[] as &[&str],
+            &["/pause"],
+            &[],
+            "/",
+            "",
+            "pod-4c",
+            kiri_proto::run_flags::PAUSE,
+            kiri_proto::Net {
+                bridge: "",
+                ip: [0; 4],
+                prefix: 0,
+                gateway: [0; 4],
+                extra_hosts: &[],
+                dns_names: &[],
+                opts: &net_opts,
+            },
+            &[],
+            &kiri_proto::Limits::default(),
+            0,
+            &[],
+            &[],
+        );
+        let mut wire = Vec::new();
+        kiri_proto::wrap_keeper_frame(4, &plain, &mut wire);
+        ctrl.write_all(&wire).unwrap();
+        let (cid, f) = recv_frame(&mut ctrl);
+        assert_eq!(cid, 4);
+        let hpid = match kiri_proto::decode(&f).unwrap() {
+            Msg::Started { pid, .. } => pid,
+            other => panic!("expected Started for pinned holder, got {other:?}"),
+        };
+        // Verify holder actually joined the exact pinned netns inode!
+        let holder_ns_ino = std::fs::metadata(format!("/proc/{hpid}/ns/net")).unwrap().ino();
+        assert_eq!(holder_ns_ino, pin_ino, "holder must join pinned netns inode");
+
+        // Trigger stop signal (simulating SIGTERM): keeper kills holder AND unpins netns!
+        drop(stop_w);
+        server.join().unwrap();
+        assert!(!Path::new(&pin_path).exists(), "stop signal must unpin netns");
+
+        drop(ctrl);
+        drop(daemon_lock);
+        let _ = sys::umount_lazy(&netns_dir);
+        for d in [&root, &data, &netns_dir] {
             let _ = std::fs::remove_dir_all(d);
         }
     }

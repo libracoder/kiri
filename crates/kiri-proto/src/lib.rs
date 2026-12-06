@@ -578,6 +578,14 @@ pub enum Msg<'a> {
     InventoryQuery,
     /// Keeper → client: one tab-separated record per tracked process in the pod.
     Inventory(StrList<'a>),
+    /// Daemon → keeper: create and pin a pod network namespace at
+    /// `/run/netns/kiri-<pod_id>` (Piece 4c). Answered by `NetnsPinned` or `Error`.
+    NetnsPin { pod_id: &'a str },
+    /// Keeper → daemon: pinned netns path and its `nsfs` inode.
+    NetnsPinned { path: &'a str, inode: u64 },
+    /// Daemon → keeper: unmount and unlink `/run/netns/kiri-<pod_id>` (Piece 4c).
+    /// Answered by `Ack` or `Error`.
+    NetnsUnpin { pod_id: &'a str },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -1023,6 +1031,9 @@ pub mod net_opts {
     /// (Piece 3o-1). A pod keeper refuses any `Run` whose `pod_id` is absent
     /// or does not match its own pod ID.
     pub const POD_ID: &str = "pod_id";
+    /// `netns_path=/run/netns/kiri-<pod_id>`: join a pinned pod network
+    /// namespace directly via `O_NOFOLLOW` + `fstatfs(NSFS_MAGIC)` (Piece 4c).
+    pub const NETNS_PATH: &str = "netns_path";
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
@@ -1364,6 +1375,9 @@ pub mod kind {
     pub const KEEPER_HELLO: u16 = 96;
     pub const INVENTORY_QUERY: u16 = 97;
     pub const INVENTORY: u16 = 98;
+    pub const NETNS_PIN: u16 = 99;
+    pub const NETNS_PINNED: u16 = 100;
+    pub const NETNS_UNPIN: u16 = 101;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1772,6 +1786,12 @@ impl Msg<'_> {
                 put_u32(o, list.count);
                 o.extend_from_slice(list.raw);
             }),
+            Msg::NetnsPin { pod_id } => frame(out, kind::NETNS_PIN, |o| put_str(o, pod_id)),
+            Msg::NetnsPinned { path, inode } => frame(out, kind::NETNS_PINNED, |o| {
+                put_str(o, path);
+                put_u64(o, inode);
+            }),
+            Msg::NetnsUnpin { pod_id } => frame(out, kind::NETNS_UNPIN, |o| put_str(o, pod_id)),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2159,6 +2179,9 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::KEEPER_HELLO => Msg::KeeperHello { protocol: r.u16()?, pod_id: r.str()?, pid: r.u32()?, starttime: r.u64()? },
         kind::INVENTORY_QUERY => Msg::InventoryQuery,
         kind::INVENTORY => Msg::Inventory(r.list()?),
+        kind::NETNS_PIN => Msg::NetnsPin { pod_id: r.str()? },
+        kind::NETNS_PINNED => Msg::NetnsPinned { path: r.str()?, inode: r.u64()? },
+        kind::NETNS_UNPIN => Msg::NetnsUnpin { pod_id: r.str()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2372,6 +2395,9 @@ mod tests {
         round(Msg::Go { id: "c1" });
         let pod = "a".repeat(64);
         round(Msg::SpawnKeeper { pod_id: &pod, cgroup_parent: "/kubepods/burstable/pod1" });
+        round(Msg::NetnsPin { pod_id: &pod });
+        round(Msg::NetnsPinned { path: "/run/netns/kiri-aaaa", inode: 4026532999 });
+        round(Msg::NetnsUnpin { pod_id: &pod });
         round(Msg::KeeperStarted { pod_id: &pod, pid: 4321, starttime: 987_654 });
         round(Msg::Attach);
         round(Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 4321, starttime: 987_654 });

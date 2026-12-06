@@ -40,6 +40,7 @@ pub enum KeeperReply {
     Ack,
     ContainerStats(kiri_proto::ContainerStats),
     Top(Vec<String>),
+    NetnsPinned { path: String, inode: u64 },
     Error(String),
 }
 
@@ -371,6 +372,19 @@ impl KeeperLink {
         }
     }
 
+    pub fn netns_pin(&self, timeout: Duration) -> Result<(String, u64), KeeperLinkError> {
+        let pod_id = self.pod_id.as_str();
+        match self.call(|o| Msg::NetnsPin { pod_id }.encode(o), timeout)? {
+            KeeperReply::NetnsPinned { path, inode } => Ok((path, inode)),
+            other => Err(KeeperLinkError::Remote(format!("expected NetnsPinned, got {other:?}"))),
+        }
+    }
+
+    pub fn netns_unpin(&self, timeout: Duration) -> Result<(), KeeperLinkError> {
+        let pod_id = self.pod_id.as_str();
+        self.ack(|o| Msg::NetnsUnpin { pod_id }.encode(o), timeout)
+    }
+
     pub fn shutdown(&self, timeout: Duration) -> Result<(), KeeperLinkError> {
         self.ack(|o| Msg::Shutdown.encode(o), timeout)
     }
@@ -503,6 +517,7 @@ where
                         Msg::Ack => KeeperReply::Ack,
                         Msg::ContainerStats(s) => KeeperReply::ContainerStats(s),
                         Msg::Top(lines) => KeeperReply::Top(lines.iter().map(str::to_owned).collect()),
+                        Msg::NetnsPinned { path, inode } => KeeperReply::NetnsPinned { path: path.to_owned(), inode },
                         Msg::Error(e) => KeeperReply::Error(e.to_owned()),
                         other => KeeperReply::Error(format!("unexpected keeper reply: {other:?}")),
                     };

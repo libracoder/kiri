@@ -17,6 +17,7 @@ mod layers;
 mod localtime;
 mod net;
 mod netlink;
+mod netns;
 mod outbox;
 mod peer;
 mod peerio;

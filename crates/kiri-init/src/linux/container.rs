@@ -901,7 +901,11 @@ pub fn spawn_with_rootfs(
     }
     prepared.domainname = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty()).map(|d| d.as_bytes().to_vec());
     let mut netns = 0;
-    if let Some(target) = net_opts::values(spec.net.opts, net_opts::NETNS).next() {
+    if let Some(pin_path) = net_opts::values(spec.net.opts, net_opts::NETNS_PATH).next() {
+        let joined = super::netns::open_verified_pin(Path::new(pin_path)).map_err(cleanup)?;
+        netns = netns_inode(&joined);
+        prepared.net_join = Some(joined);
+    } else if let Some(target) = net_opts::values(spec.net.opts, net_opts::NETNS).next() {
         let pid = net.join_pid.ok_or_else(|| cleanup(io::Error::other(format!("cannot join network of a non running container: {target}"))))?;
         let joined = fs::File::open(format!("/proc/{pid}/ns/net")).map_err(cleanup)?;
         netns = netns_inode(&joined);
