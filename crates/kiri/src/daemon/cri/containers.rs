@@ -460,7 +460,11 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
             }
         };
         let ro = m.readonly || m.recursive_read_only;
-        mounts.push(json!({"destination": m.container_path, "type": "bind", "source": m.host_path, "options": ["rbind", if ro { "ro" } else { "rw" }, prop_opt]}));
+        let mut opts = vec!["rbind", if m.recursive_read_only { "rro" } else if m.readonly { "ro" } else { "rw" }, prop_opt];
+        if m.readonly && !m.recursive_read_only {
+            opts.push("nro");
+        }
+        mounts.push(json!({"destination": m.container_path, "type": "bind", "source": m.host_path, "options": opts}));
         mount_recs.push(MountRec { container_path: m.container_path.clone(), host_path: m.host_path.clone(), readonly: ro, propagation: m.propagation, ..Default::default() });
     }
     let mut devices = Vec::new();

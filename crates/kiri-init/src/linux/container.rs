@@ -2698,6 +2698,10 @@ pub(super) struct Mount {
     /// Relative to the container root (the child mounts before pivot_root).
     target: CString,
     ro: bool,
+    /// Non-recursive read-only bind mount (`nro`): remount only the mount point
+    /// itself read-only, leaving nested submounts writable (CRI `readonly=true,
+    /// recursive_read_only=false`). Cgroup submounts are still hardened read-only.
+    ro_nonrecursive: bool,
     dir: bool,
     /// Fill an empty volume from the image's files at the target, as
     /// Docker does the first time a volume is used.
@@ -3129,6 +3133,7 @@ fn parse_mount_lines_opts<'a>(
             let rel = given_target.trim_start_matches('/');
             let target = CString::new(if rel.is_empty() { "." } else { rel })?;
             let ro = flags.contains(&"ro");
+            let ro_nonrecursive = ro && flags.contains(&"nro");
             let mut relabel = None;
             for w in &flags {
                 match *w {
@@ -3160,7 +3165,7 @@ fn parse_mount_lines_opts<'a>(
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None, image: None, propagation: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, ro_nonrecursive: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None, image: None, propagation: None });
                 continue;
             }
             if flags.contains(&"image") {
@@ -3170,7 +3175,7 @@ fn parse_mount_lines_opts<'a>(
                 let Some((layer_root, etc_dir)) = images else { continue };
                 let sub = flags.iter().find_map(|f| f.strip_prefix("sub=")).unwrap_or(".");
                 let image = image_volume(src, sub, layer_root, &etc_dir.join(format!("iv{i}")))?;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro: true, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: Some(image), propagation: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro: true, ro_nonrecursive: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: Some(image), propagation: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -3241,6 +3246,7 @@ fn parse_mount_lines_opts<'a>(
                 subpath,
                 target,
                 ro,
+                ro_nonrecursive,
                 dir,
                 copy_up,
                 relabel,
@@ -3887,6 +3893,7 @@ pub(super) fn apply_mount_labeled(
         None => src_path,
     };
     let cgroup_src = !privileged && is_cgroup_source(check_src);
+    let ro_recursive = cgroup_src || !m.ro_nonrecursive;
     let placed = if let Some(prop) = m.propagation {
         // Explicit propagation (rslave/rshared/...) must inherit src's peer
         // group; open_tree(OPEN_TREE_CLONE) always creates a CL_PRIVATE clone.
@@ -3899,7 +3906,7 @@ pub(super) fn apply_mount_labeled(
             } else {
                 (sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY)
             };
-            read_only_by_path(root, t, mount_src, attrs, flags)?;
+            read_only_by_path_opts(root, t, mount_src, attrs, flags, ro_recursive)?;
         }
         None
     } else if m.ro || cgroup_src {
@@ -3908,7 +3915,7 @@ pub(super) fn apply_mount_labeled(
         } else {
             (sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY)
         };
-        bind_read_only(root, t, mount_src, &at, attrs, flags)?
+        bind_read_only_opts(root, t, mount_src, &at, attrs, flags, ro_recursive)?
     } else {
         bind_read_write(mount_src, &at)?
     };
@@ -3961,6 +3968,7 @@ fn bind_read_write(src: &CStr, target: &inroot::Found) -> io::Result<Option<Owne
 /// unavailable on a 5.2+ kernel, it is attached and remounted through the
 /// mount descriptor itself. Only when `open_tree`/`move_mount` are refused
 /// does it fall back to path lookup with source-identity verification.
+#[cfg(test)]
 fn bind_read_only(
     root: BorrowedFd<'_>,
     t: &Path,
@@ -3969,13 +3977,25 @@ fn bind_read_only(
     attr_set: u64,
     remount_flags: libc::c_ulong,
 ) -> io::Result<Option<OwnedFd>> {
+    bind_read_only_opts(root, t, src, target, attr_set, remount_flags, true)
+}
+
+fn bind_read_only_opts(
+    root: BorrowedFd<'_>,
+    t: &Path,
+    src: &CStr,
+    target: &inroot::Found,
+    attr_set: u64,
+    remount_flags: libc::c_ulong,
+    recursive: bool,
+) -> io::Result<Option<OwnedFd>> {
     match clone_mount_tree(src) {
         Ok(tree) => {
-            let pre_hardened = sys::mount_setattr_fd(tree.as_fd(), attr_set).is_ok();
+            let pre_hardened = sys::mount_setattr_fd_opts(tree.as_fd(), attr_set, recursive).is_ok();
             match attach_mount_tree(tree.as_fd(), target.fd.as_fd()) {
                 Ok(()) => {
                     if !pre_hardened {
-                        read_only_by_descriptor(tree.as_fd(), attr_set, remount_flags)?;
+                        read_only_by_descriptor_opts(tree.as_fd(), attr_set, remount_flags, recursive)?;
                     }
                     return Ok(Some(tree));
                 }
@@ -3985,7 +4005,7 @@ fn bind_read_only(
         Err(errno) => log_unexpected_mount_descriptor_fallback("open_tree", errno),
     }
     sys::mount(src, &target.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
-    read_only_by_path(root, t, src, attr_set, remount_flags)?;
+    read_only_by_path_opts(root, t, src, attr_set, remount_flags, recursive)?;
     Ok(None)
 }
 
@@ -4062,26 +4082,52 @@ fn bind_by_descriptor(src: &CStr, target: BorrowedFd<'_>) -> Option<OwnedFd> {
     attach_mount_tree(tree.as_fd(), target).ok().map(|()| tree)
 }
 
-/// Makes the mount that `mount` names (and its submounts) read-only: that
-/// mount, whatever its path leads to by now.
+/// Makes the mount that `mount` names (and its submounts when `recursive`)
+/// read-only: that mount, whatever its path leads to by now.
+#[cfg(test)]
 fn read_only_by_descriptor(mount: BorrowedFd<'_>, attr_set: u64, remount_flags: libc::c_ulong) -> io::Result<()> {
-    if sys::mount_setattr_fd(mount, attr_set).is_ok() {
+    read_only_by_descriptor_opts(mount, attr_set, remount_flags, true)
+}
+
+fn read_only_by_descriptor_opts(
+    mount: BorrowedFd<'_>,
+    attr_set: u64,
+    remount_flags: libc::c_ulong,
+    recursive: bool,
+) -> io::Result<()> {
+    if sys::mount_setattr_fd_opts(mount, attr_set, recursive).is_ok() {
         return Ok(());
     }
     let path = CString::new(format!("/proc/self/fd/{}", mount.as_raw_fd())).expect("no NUL");
-    remount_ro_recursive(&path, attr_set, remount_flags)
+    if recursive {
+        remount_ro_recursive(&path, attr_set, remount_flags)
+    } else {
+        remount_single(&path, 0, None)
+    }
 }
 
 /// Fallback when `open_tree`/`move_mount` are unavailable or refused: the
 /// mount is reached by looking its path up again, and the start fails unless
 /// that reaches a mount of `src` that can be the one just made. One that is
 /// read-only already, when `src` is not, is another mount.
+#[cfg(test)]
 fn read_only_by_path(
     root: BorrowedFd<'_>,
     t: &Path,
     src: &CStr,
     attr_set: u64,
     remount_flags: libc::c_ulong,
+) -> io::Result<()> {
+    read_only_by_path_opts(root, t, src, attr_set, remount_flags, true)
+}
+
+fn read_only_by_path_opts(
+    root: BorrowedFd<'_>,
+    t: &Path,
+    src: &CStr,
+    attr_set: u64,
+    remount_flags: libc::c_ulong,
+    recursive: bool,
 ) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let moved = || io::Error::other("its mount point changed while it was being made read-only");
@@ -4094,7 +4140,11 @@ fn read_only_by_path(
     if takes_no_writes(&at.proc_path())? && !takes_no_writes(src)? {
         return Err(moved());
     }
-    remount_ro_recursive(&at.proc_path(), attr_set, remount_flags)
+    if recursive {
+        remount_ro_recursive(&at.proc_path(), attr_set, remount_flags)
+    } else {
+        remount_single(&at.proc_path(), 0, None)
+    }
 }
 
 /// Whether `path` is on a read-only mount or a read-only file system.
@@ -7256,7 +7306,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: None, propagation: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, ro_nonrecursive: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: None, propagation: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -8271,6 +8321,7 @@ mod tests {
                 source: Some(src.to_owned()),
                 target: CString::new("app/dir").unwrap(),
                 ro: true,
+                ro_nonrecursive: false,
                 dir: true,
                 copy_up: false,
                 tmpfs_opts: None,
@@ -8289,6 +8340,7 @@ mod tests {
                 source: Some(super::sys::cstr(base.join("src/file")).unwrap()),
                 target: CString::new("app/file").unwrap(),
                 ro: true,
+                ro_nonrecursive: false,
                 dir: false,
                 copy_up: false,
                 tmpfs_opts: None,

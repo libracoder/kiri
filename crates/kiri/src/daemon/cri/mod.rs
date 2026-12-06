@@ -258,7 +258,7 @@ fn chunked<T: prost::Message, R: Send + 'static>(items: Vec<T>, wrap: impl Fn(Ve
 
 /// ListPodSandboxMetrics' list.
 fn pod_metrics(ctx: &Ctx) -> Vec<pb::PodSandboxMetrics> {
-    pods::list_stats(ctx, None).iter().map(metrics::of_pod).collect()
+    pods::list_stats(ctx, None).iter().map(|s| metrics::of_pod_ctx(ctx, s)).collect()
 }
 
 fn peer_of<T>(req: &Request<T>) -> Option<Peer> {

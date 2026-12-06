@@ -64,14 +64,23 @@ pub fn kill_verified_pgid(pgid: u32, expected_starttime: u64) -> bool {
 
 /// Cleans up pods left in `CREATING` state by an interrupted `RunPodSandbox`
 /// (e.g. daemon crash mid-CNI `ADD`, Piece 4e-1).
+///
+/// When `only_ids` is `Some(ids)`, only cleans up pods present in that startup
+/// snapshot so a brand-new `RunPodSandbox` arriving concurrently right after
+/// adoption is never torn down mid-CNI-ADD.
+#[allow(dead_code)]
 pub fn cleanup_creating_pods(ctx: &Ctx) -> usize {
+    cleanup_creating_pods_in(ctx, None)
+}
+
+pub fn cleanup_creating_pods_in(ctx: &Ctx, only_ids: Option<&HashSet<String>>) -> usize {
     let creating: Vec<_> = ctx
         .cri
         .store()
         .lock()
         .pods
         .values()
-        .filter(|p| p.creating)
+        .filter(|p| p.creating && only_ids.is_none_or(|ids| ids.contains(&p.id)))
         .cloned()
         .collect();
     let mut cleaned = 0;
@@ -140,6 +149,11 @@ pub fn cleanup_orphan_caches(cni: &Cni, store: &Store, pending_pods: &HashSet<St
         if known.contains(&pod_id) || pending_pods.contains(&pod_id) {
             continue;
         }
+        // Re-check store immediately before DEL in case a concurrent RunPodSandbox
+        // created this pod after `list_pod_ids` began.
+        if store.lock().pods.contains_key(&pod_id) {
+            continue;
+        }
         match cni.del_pod(&pod_id, "", "", &Value::Null) {
             Ok(()) => {
                 let _ = cni.remove_cache(&pod_id);
@@ -181,6 +195,9 @@ pub fn cleanup_orphan_pod_roots(
             continue;
         }
         if known.contains(pod_id) || pending_pods.contains(pod_id) || keepers.link(pod_id).is_some() {
+            continue;
+        }
+        if store.lock().pods.contains_key(pod_id) || keepers.link(pod_id).is_some() {
             continue;
         }
         let pod_dir = entry.path();
@@ -225,6 +242,13 @@ pub fn cleanup_stale_netns_pins(
             continue;
         }
         if protected.contains(pod_id) || pending_pods.contains(pod_id) {
+            continue;
+        }
+        // Double-check live store & keepers right before unpinning to avoid
+        // racing a concurrent RunPodSandbox that pinned after `read_dir` began.
+        if keepers.link(pod_id).is_some()
+            || store.lock().pods.get(pod_id).is_some_and(|p| p.ready || p.creating)
+        {
             continue;
         }
         let path = entry.path();
@@ -352,6 +376,19 @@ pub fn start_background_tasks(ctx: &Arc<Ctx>) {
             }
         });
 
+    // Snapshot any CREATING pods that existed at daemon startup (BEFORE gRPC
+    // begins accepting new RunPodSandbox calls) so startup cleanup only ever
+    // cleans up interrupted pods from a prior daemon instance.
+    let startup_creating: HashSet<String> = ctx
+        .cri
+        .store()
+        .lock()
+        .pods
+        .values()
+        .filter(|p| p.creating)
+        .map(|p| p.id.clone())
+        .collect();
+
     // 2. Startup CREATING / orphan / stale-pin cleanup + 10-min CNI GC loop.
     let weak_ctx: Weak<Ctx> = Arc::downgrade(ctx);
     let _ = std::thread::Builder::new()
@@ -361,7 +398,9 @@ pub fn start_background_tasks(ctx: &Arc<Ctx>) {
             if let Some(ctx) = weak_ctx.upgrade() {
                 ctx.keepers.wait_adoption_ready();
                 let pending = ctx.keepers.pending_pod_ids();
-                let _ = cleanup_creating_pods(&ctx);
+                if !startup_creating.is_empty() {
+                    let _ = cleanup_creating_pods_in(&ctx, Some(&startup_creating));
+                }
                 let _ = cleanup_orphan_pod_roots(
                     &crate::daemon::keepers::pods_data_root(),
                     ctx.cri.store(),

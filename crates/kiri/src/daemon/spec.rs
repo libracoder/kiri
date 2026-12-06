@@ -434,15 +434,24 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
         if STANDARD.iter().any(|(d, types)| *d == clean && (types.is_empty() || types.contains(&t))) {
             continue;
         }
-        // `rro` (recursively read-only) is read-only too: never writable
-        // because an option went unread.
-        let ro = opts.iter().any(|o| *o == "ro" || *o == "rro");
+        // `rro` (recursively read-only) makes the mount and all submounts read-only;
+        // `nro` (CRI non-recursive read-only) remounts only the mount point itself read-only.
+        let rro = opts.iter().any(|o| *o == "rro");
+        let ro = rro || opts.iter().any(|o| *o == "ro");
+        let nro = ro && !rro && opts.iter().any(|o| *o == "nro");
         match t {
             "bind" | "rbind" | "none" if bind || t != "none" => {
                 let src = mt["source"].as_str().unwrap_or_default();
                 let mut m = json!({"Type": "bind", "Source": src, "Target": dst, "ReadOnly": ro});
+                let mut bind_opts = serde_json::Map::new();
                 if let Some(p) = prop {
-                    m["BindOptions"] = json!({"Propagation": p});
+                    bind_opts.insert("Propagation".into(), json!(p));
+                }
+                if nro {
+                    bind_opts.insert("ReadOnlyNonRecursive".into(), json!(true));
+                }
+                if !bind_opts.is_empty() {
+                    m["BindOptions"] = Value::Object(bind_opts);
                 }
                 mounts.push(m);
             }

@@ -3484,6 +3484,7 @@ fn mounts_for_selinux(
             .split(',')
             .find(|x| matches!(*x, "rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared"))
             .unwrap_or("");
+        let nro = ro && extra.split(',').any(|x| x == "nro");
         let info_prop = if prop.is_empty() { "rprivate" } else { prop };
         let bind_extra = |create: bool| -> String {
             let mut parts = Vec::new();
@@ -3495,6 +3496,9 @@ fn mounts_for_selinux(
             }
             if !prop.is_empty() && prop != "rprivate" {
                 parts.push(prop);
+            }
+            if nro {
+                parts.push("nro");
             }
             parts.join(",")
         };
@@ -3663,15 +3667,22 @@ fn mounts_for_selinux(
             ""
         };
         let extra = match kind {
-            "bind" => match m["BindOptions"]["Propagation"].as_str().unwrap_or("") {
-                "" => String::new(),
-                p @ ("rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared") => p.to_owned(),
-                other => {
-                    return Err(Error::BadRequest(format!(
-                        "invalid mount config for type \"bind\": invalid propagation mode {other:?}"
-                    )));
+            "bind" => {
+                let mut parts: Vec<&str> = Vec::new();
+                match m["BindOptions"]["Propagation"].as_str().unwrap_or("") {
+                    "" => {}
+                    p @ ("rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared") => parts.push(p),
+                    other => {
+                        return Err(Error::BadRequest(format!(
+                            "invalid mount config for type \"bind\": invalid propagation mode {other:?}"
+                        )));
+                    }
                 }
-            },
+                if ro && m["BindOptions"]["ReadOnlyNonRecursive"].as_bool() == Some(true) {
+                    parts.push("nro");
+                }
+                parts.join(",")
+            }
             "volume" if m["VolumeOptions"]["NoCopy"].as_bool() == Some(true) => "nocopy".to_owned(),
             "tmpfs" => {
                 let mut o = Vec::new();
