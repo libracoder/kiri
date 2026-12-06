@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "जगह पर ही अपडेट होता है — कंटेनर या Kiri रीस्टार्ट करने की ज़रूरत नहीं।",
   "Newest first": "सबसे नए पहले",
   "Oldest first": "सबसे पुराने पहले",
-  "This distro runs the engine.": "यह डिस्ट्रो इंजन चलाता है।"
+  "This distro runs the engine.": "यह डिस्ट्रो इंजन चलाता है।",
+  "Share with password…": "पासवर्ड से शेयर करें…",
+  "Require password": "पासवर्ड मांगें",
+  "Passcode or user:password": "पासकोड या उपयोगकर्ता:पासवर्ड",
+  "Enter a passcode or user:password": "पासकोड या उपयोगकर्ता:पासवर्ड दर्ज करें",
+  "Password protected": "पासवर्ड सुरक्षित",
+  "Port, host:port or container": "पोर्ट, होस्ट:पोर्ट या कंटेनर",
+  "Subdomain (optional)": "सबडोमेन (वैकल्पिक)",
+  "Generate new passcode": "नया पासकोड बनाएँ",
+  "Visitors will need this passcode to open the link.": "लिंक खोलने के लिए आगंतुकों को इस पासकोड की ज़रूरत होगी।",
+  "Password protected · Visitors need your passcode to open this link.": "पासवर्ड सुरक्षित · इस लिंक को खोलने के लिए आगंतुकों को आपका पासकोड चाहिए होगा।",
+  "Enter new passcode or user:password": "नया पासकोड या उपयोगकर्ता:पासवर्ड दर्ज करें",
+  "Share {name} with a password": "पासवर्ड के साथ {name} शेयर करें"
 }

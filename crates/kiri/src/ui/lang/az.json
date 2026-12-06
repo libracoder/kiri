@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Yerində yenilənir — konteyneri və ya Kiri-ni yenidən başlatmaq lazım deyil.",
   "Newest first": "Ən yenisi əvvəl",
   "Oldest first": "Ən köhnəsi əvvəl",
-  "This distro runs the engine.": "Bu distributiv mühərriki işlədir."
+  "This distro runs the engine.": "Bu distributiv mühərriki işlədir.",
+  "Share with password…": "Şifrə ilə paylaş…",
+  "Require password": "Şifrə tələb et",
+  "Passcode or user:password": "Keçid kodu və ya istifadəçi:şifrə",
+  "Enter a passcode or user:password": "Keçid kodu və ya istifadəçi:şifrə daxil edin",
+  "Password protected": "Şifrə ilə qorunur",
+  "Port, host:port or container": "Port, host:port və ya konteyner",
+  "Subdomain (optional)": "Alt domen (istəyə bağlı)",
+  "Generate new passcode": "Yeni keçid kodu yarat",
+  "Visitors will need this passcode to open the link.": "Ziyarətçilər keçidi açmaq üçün bu koda ehtiyac duyacaqlar.",
+  "Password protected · Visitors need your passcode to open this link.": "Şifrə ilə qorunur · Ziyarətçilərə bu keçidi açmaq üçün kodunuz lazımdır.",
+  "Enter new passcode or user:password": "Yeni keçid kodu və ya istifadəçi:şifrə daxil edin",
+  "Share {name} with a password": "{name} konteynerini şifrə ilə paylaş"
 }

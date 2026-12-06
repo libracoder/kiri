@@ -2352,6 +2352,24 @@ main > .sh-pane { flex: 1; min-height: 0; display: flex; flex-direction: column;
 .sh-chev { color: var(--faint); font-size: 18px; }
 .sh-none { color: var(--muted); font-size: var(--fs); padding: 6px 0; }
 .sh-tot { font-size: var(--fs-small); }
+.sh-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.sh-mtitle { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.sh-lock { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font: 500 var(--fs-small) var(--ui-font); color: var(--moss); background: color-mix(in srgb, var(--moss) 12%, transparent); white-space: nowrap; flex: none; }
+.sh-lock svg { width: 11px; height: 11px; fill: currentColor; flex: none; }
+.sh-new { display: grid; gap: 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 12px 14px; }
+.sh-new-row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.sh-new-row .field { width: 100%; min-width: 0; }
+.sh-new-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sh-pw-chk { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs); color: var(--text); cursor: pointer; -webkit-user-select: none; user-select: none; }
+.sh-pw-chk svg { width: 13px; height: 13px; fill: var(--moss); flex: none; }
+.sh-pw-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1; min-width: 240px; }
+.sh-pw-input { width: 210px; max-width: 100%; height: 28px !important; font-family: var(--mono-font); font-size: var(--fs-mono); }
+.sh-pw-row .btn.sm svg, .sh-dlg-pwrow .btn.sm svg { width: 13px; height: 13px; display: block; }
+.sh-pw-hint { font-size: var(--fs-small); color: var(--muted); }
+.sh-dlg-pw { width: 100%; display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); text-align: var(--start); }
+.sh-dlg-pwrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sh-dlg-pwrow .sh-pw-input { flex: 1; min-width: 140px; width: auto; }
+@media (max-width: 680px) { .sh-new-row { grid-template-columns: minmax(0, 1fr); } }
 .sh-log { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; max-height: 190px; overflow: auto; }
 .sh-row.open { border-color: color-mix(in srgb, var(--moss) 40%, var(--line)); border-end-start-radius: 0; border-end-end-radius: 0; }
 .sh-feed.sh-rowlog { margin-top: -11px; border: 1px solid color-mix(in srgb, var(--moss) 40%, var(--line)); border-top: 0; border-radius: 0 0 14px 14px; padding: 12px 16px; }
@@ -2729,6 +2747,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 /* The caret points the way you read: forward is left, back is right. */
 [dir=rtl] :is(.sb.chev, .sh-row, .usb-caret, .need .disc, .dg-crash .car) svg { transform: scaleX(-1); }
 [dir=rtl] :is(.sb.back, .pp-head .sb) svg { transform: none; }
+[dir=rtl] .sh-lock svg, [dir=rtl] .sh-pw-chk svg { transform: none; }
 [dir=rtl] .sh-row:hover .sh-caret { transform: scaleX(-1) translateX(2px); }
 [dir=rtl] :is(.need .disc[aria-expanded=true], .dg-crash[aria-expanded=true] .car, .usb-row.open .usb-caret) svg { transform: rotate(90deg); }
 /* The folded sidebar's small globes shrink toward their own corner. */
@@ -10984,19 +11003,27 @@ function kAddr(kind, x) {
 }
 
 /* Starts a share of `key` ("service default/web :80"), signing in first if need be. */
-function kStart(key) {
+function kStart(key, opts = {}) {
   const k = kParse(key), x = k && (k.kind === "service" ? kSvcOf(k.ns, k.name) : kPodOf(k.ns, k.name));
   if (!x) return toast("error", tr("Couldn't share {name}: it's gone", { name: key }));
   const ip = k.kind === "service" ? x.clusterIP : x.ip;
   if (k.kind === "pod") kMeta.set(key, { svc: kServicesFor(x)[0]?.name || "" });
   sh.starting.add(key); sh.reveal.add(key);
   const old = sh.resuming?.source === key ? sh.items.get(sh.resuming.id) : null;
-  send("k8sshare", { name: key, value: { ip, port: k.port, label: k.name, name: (old?.url || "").replace(/^https:\/\//, "").split(".")[0] } });
+  const sub = (old?.url || "").replace(/^https:\/\//, "").split(".")[0];
+  const code = shValidCode(opts?.code);
+  if (code) sh.startingPass.set(key, code); else sh.startingPass.delete(key);
+  const payload = { ip, port: k.port, label: k.name, name: sub };
+  if (code) payload["auth"] = code;
+  send("k8sshare", { name: key, value: payload });
   if (K8S_VIEWS.has(ui.view)) render();
 }
-function kShare(key) {
-  if (sh.account?.signedIn) return kStart(key);
+function kShare(key, opts = null) {
+  const nextOpts = opts || sh.pendingOpts.get(key) || undefined;
+  sh.pendingOpts.delete(key);
+  if (sh.account?.signedIn) return kStart(key, nextOpts);
   sh.pending = key;
+  if (nextOpts) sh.pendingOpts.set(key, nextOpts);
   shSignin();
 }
 /* Share pressed: straight to the one web port; a menu when there's a choice; a
@@ -11053,8 +11080,14 @@ function kConfirmPod(p, web) {
   scrim.innerHTML = `<div class="dialog alert" role="dialog" aria-modal="true">${alertIco("info")}<h3>${tr("Share pod {name}?", { name: esc(p.name) })}</h3>
       <p>${tr("No service points at it, so the link goes straight to the pod.")} ${p.owner ? tr("When the pod restarts, it gets a new name and the link ends.") : tr("Nothing restarts it either: when the pod is deleted or restarts, the link ends.")}</p>
       <div class="opt-line"><span class="muted">${tr("Port")}</span>${pick}</div>
+      <div class="sh-dlg-pw"><label class="sh-pw-chk"><input type="checkbox" id="k-pod-pw"><span>${shSvg("lock")} ${tr("Require password")}</span></label>
+        <div class="sh-dlg-pwrow" id="k-pod-pwrow" hidden><input class="field mono sh-pw-input" id="k-pod-pwval" type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(shGenPasscode())}" placeholder="${tr("Passcode or user:password")}" aria-label="${tr("Passcode or user:password")}">
+          <button type="button" class="btn sm" id="k-pod-pwcopy">${tr("Copy")}</button></div></div>
       <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn primary" data-go>${tr("Share")}</button></span></div></div>`;
   document.body.append(scrim);
+  const pwOn = $("k-pod-pw"), pwRow = $("k-pod-pwrow"), pwVal = $("k-pod-pwval"), pwCopy = $("k-pod-pwcopy");
+  pwOn?.addEventListener("change", () => { if (pwRow) pwRow.hidden = !pwOn.checked; if (pwOn.checked) { if (pwVal && !pwVal.value) pwVal.value = shGenPasscode(); pwVal?.focus(); } });
+  pwCopy?.addEventListener("click", () => { if (pwVal?.value) { send("copy", { name: pwVal.value }); copiedBtn(pwCopy); } });
   const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
   const onKey = (ev) => { if (ev.key === "Escape") close(); };
   document.addEventListener("keydown", onKey);
@@ -11063,10 +11096,15 @@ function kConfirmPod(p, web) {
     if (ev.target.closest("[data-go]")) {
       const port = Number($("k-pod-port")?.value || web[0]?.port);
       if (!Number.isInteger(port) || port < 1 || port > 65535) { $("k-pod-port")?.focus(); return toast("error", tr("Enter the port the app in the pod listens on, 1 to 65535")); }
-      close(); kShare(kKey("pod", p.ns, p.name, port));
+      let code = "";
+      if (pwOn?.checked) {
+        code = shValidCode(pwVal?.value);
+        if (!code) { pwVal?.focus(); return toast("error", tr("Enter a passcode or user:password")); }
+      }
+      close(); kShare(kKey("pod", p.ns, p.name, port), code ? { code } : null);
     }
   });
-  scrim.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && ev.target.id === "k-pod-port") scrim.querySelector("[data-go]").click(); });
+  scrim.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && (ev.target.id === "k-pod-port" || ev.target.id === "k-pod-pwval")) scrim.querySelector("[data-go]").click(); });
   (web.length ? scrim.querySelector("[data-go]") : $("k-pod-port"))?.focus();
 }
 /* A shared service or pod that's gone ends its link, and the Share view says why. */
@@ -11327,10 +11365,30 @@ const SH_FAILED_MS = 3000;
 const SH_TICK = 4000, SH_BARS = 30;
 const sh = { traffic: new Map(), cliWave: new Map(), account: null, usage: null, login: null, pending: null, starting: new Set(), reveal: new Set(), shook: new Set(), items: new Map(), served: { requests: 0, in: 0, out: 0 }, wave: new Array(SH_BARS).fill(0), timer: 0,
   cur: { in: 0, out: 0 }, rate: { in: 0, out: 0 }, peak: 0, hot: false,
-  remote: null, remoteOff: false, poll: 0, stopping: new Set(), cap: null };
+  remote: null, remoteOff: false, poll: 0, stopping: new Set(), cap: null,
+  form: { target: "", name: "", pwOn: false, pwVal: "" }, pass: new Map(), startingPass: new Map(), pendingOpts: new Map() };
 const shLive = () => [...sh.items.values()].filter((x) => x.state !== "ended" && x.state !== "paused");
 const shFor = (name) => shLive().find((x) => x.source === name);
 const shGlobe = `<svg class="i" viewBox="0 0 256 256"><path d="${PH.globe}"/></svg>`;
+function shGenPasscode() {
+  const abc = "abcdefghjkmnpqrstuvwxyz23456789";
+  const b = new Uint8Array(12);
+  crypto.getRandomValues(b);
+  const chars = Array.from(b, (x) => abc[x % abc.length]).join("");
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+function shValidCode(raw) {
+  const v = String(raw || "");
+  if (!v || /[\r\n\0]/.test(v)) return "";
+  const i = v.indexOf(":");
+  if (i >= 0 && v.slice(i + 1) === "") return "";
+  return v;
+}
+function shLockBadge(it) {
+  if (!it?.protected) return "";
+  const label = tr("Password protected");
+  return `<span class="sh-lock" title="${label}" aria-label="${label}">${shSvg("lock")}<span>${label}</span></span>`;
+}
 
 /* --- Every computer's shares. While signed in, the window asks the edge for
    the account's live tunnels every 10 s (and right after its own change), as
@@ -11523,7 +11581,7 @@ function acClose(chose = false) {
   $("acpop").remove();
   acIdle();
   $("tacct")?.setAttribute("aria-expanded", "false");
-  if (!chose && !sh.login) sh.pending = null;
+  if (!chose && !sh.login) { sh.pending = null; sh.pendingOpts.clear(); }
 }
 function acDraw() {
   const pop = $("acpop");
@@ -11635,10 +11693,15 @@ function shEvent(e) {
     sh.account = e;
     shPolling();
     acIcon();
+    if (!e.signedIn) { sh.pass.clear(); sh.startingPass.clear(); }
     if (e.signedIn) acClose(true);
     if (e.signedIn) {
       sh.login = null; $("sh-signin")?.remove();
-      if (sh.pending) { (kParse(sh.pending) ? kStart : shStart)(sh.pending); sh.pending = null; }
+      if (sh.pending) {
+        const p = sh.pending, opts = sh.pendingOpts.get(p);
+        sh.pending = null; sh.pendingOpts.delete(p);
+        (kParse(p) ? kStart : shStart)(p, opts);
+      }
       send("shareusage");
     }
   } else if (e.type === "sharelogin") {
@@ -11678,7 +11741,12 @@ function shEvent(e) {
     const it = sh.items.get(e.id) || { id: e.id, requests: 0, in: 0, out: 0, wave: new Array(SH_BARS).fill(0), last: null };
     // Once Disconnect is pressed, only the link's end changes what it shows.
     const stopping = it.state === "stopping" && e.state !== "ended";
-    for (const k of ["source", "target", "name", "state", "url", "reason", "error"]) if (e[k] !== undefined && !(stopping && k === "state")) it[k] = e[k];
+    for (const k of ["source", "target", "name", "state", "url", "reason", "error", "protected"]) if (e[k] !== undefined && !(stopping && k === "state")) it[k] = e[k];
+    if (e.state === "connecting" && sh.startingPass.has(it.source)) {
+      sh.pass.set(e.id, sh.startingPass.get(it.source));
+      sh.startingPass.delete(it.source);
+    }
+    if (e.protected === false) sh.pass.delete(e.id);
     if (e.state === "live" && !stopping) {
       it.reason = ""; it.error = false; it.liveAt = Date.now();
       for (const k of ["rate", "remaining", "warning"]) if (e[k] !== undefined) it[k] = e[k];
@@ -11701,12 +11769,12 @@ function shEvent(e) {
     }
     // A link that ends on its own (an error) stays to say why; one stopped on purpose goes.
     if (e.state === "ended" && it.paused) { it.state = "paused"; sh.items.set(e.id, it); }
-    else if (e.state === "ended" && !e.error) sh.items.delete(e.id); else sh.items.set(e.id, it);
+    else if (e.state === "ended" && !e.error) { sh.items.delete(e.id); sh.pass.delete(e.id); } else sh.items.set(e.id, it);
     // A failure shows in the container's row for SH_FAILED_MS, then the row offers Share again.
     if (e.state === "ended" && e.error && !it.failedAt) { it.failedAt = Date.now(); setTimeout(() => { if (ui.view === "containers" || ui.view === "compose") render(); }, SH_FAILED_MS + 50); }
     // A resumed share takes the paused one's place, and its pane if open.
     // It keeps the paused one's place in the list.
-    if (e.state === "connecting" && sh.resuming?.source === it.source) { const was = sh.items.get(sh.resuming.id); it.order = was?.order ?? was?.id; sh.items.delete(sh.resuming.id); if (sh.open === sh.resuming.id) sh.open = e.id; sh.resuming = null; }
+    if (e.state === "connecting" && sh.resuming?.source === it.source) { const was = sh.items.get(sh.resuming.id); it.order = was?.order ?? was?.id; sh.items.delete(sh.resuming.id); sh.pass.delete(sh.resuming.id); if (sh.open === sh.resuming.id) sh.open = e.id; sh.resuming = null; }
     if (e.state === "ended" || e.state === "live") { send("shareusage"); shPoll(); }
   }
   shNav();
@@ -11714,7 +11782,7 @@ function shEvent(e) {
   else if ((remote || (e.type === "share" && !e.request)) && (ui.view === "containers" || ui.view === "compose" || K8S_VIEWS.has(ui.view))) render();
   // The open dialog: a request moves along its picture; anything else redraws it.
   const card = $("sh-modal")?.dataset.view;
-  if (e.type === "share" && card) e.request ? shHit(e.id) : shCard(card);
+  if (e.type === "share" && card) e.request ? shHit(e.id) : (!document.activeElement?.closest("#sh-modal [data-mpwval]") && shCard(card));
   else if (remote && card === "list") shCard("list");
   if (e.type !== "share" || !e.request) renderStatus();
 }
@@ -11772,7 +11840,7 @@ function shRow(it) {
   const up = st === "live" && it.liveAt ? ` · ${tr("live {time}", { time: shFor2(Date.now() - it.liveAt) })}` : "";
   return `<div class="sh-row ${st}" data-shrow="${it.id}" title="${tr("Show its requests")}">
     <div class="sh-ic">${kShTile(it) || (c ? tile(c.icon, "cube") : `<div class="tile">${shGlobe}</div>`)}</div>
-    <div class="sh-main"><b>${esc(kShName(it))}</b>
+    <div class="sh-main"><div class="sh-title"><b>${esc(kShName(it))}</b>${shLockBadge(it)}</div>
       <div class="sh-sub">${rlm()}${shTarget(it)} · ${line}${up}</div></div>
     <div class="sh-mid">${it.url ? `<span class="sh-urlrow"><button class="sh-url" data-shopen="${it.id}" title="${tr("Open {name}", { name: esc(it.url) })}">${shGlobe}<span>${esc(it.url.replace(/^https:\/\//, ""))}</span></button>${it.gone ? "" : shCopyIc(it.url)}</span>` : ""}</div>
     <div class="sh-traffic">${shWave(it.wave.slice(-15), 20, 'aria-hidden="true"')}<b>${size(it.out)}</b><span>${trn(it.requests, "{n} request", "{n} requests")}</span></div>
@@ -11877,6 +11945,24 @@ function renderShare() {
       shWave(sh.wave, 34, `aria-label="${tr("Traffic over the last two minutes")}"`, tr("No visitors in the last 2 minutes")))}
     ${u ? shMonth(u, capped, pct) : stat("clock", tr("This month"), "—", a?.signedIn ? tr("Checking your plan…") : tr("Sign in to see your plan"))}
   </div>`;
+  const containers = ui.containers.filter((c) => c.State === "running" && !isKiriK8s(c) && !shFor(cname(c))).map((c) => `<option value="${esc(cname(c))}">`).join("");
+  const newForm = `<form class="sh-new" id="sh-new">
+    <div class="sh-new-row">
+      <input class="field" id="sh-new-target" type="text" dir="ltr" list="sh-targets" spellcheck="false" autocomplete="off" value="${esc(sh.form.target)}" placeholder="${tr("Port, host:port or container")}" aria-label="${tr("Port, host:port or container")}">
+      <datalist id="sh-targets">${containers}</datalist>
+      <input class="field" id="sh-new-name" type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(sh.form.name)}" placeholder="${tr("Subdomain (optional)")}" aria-label="${tr("Subdomain (optional)")}">
+      <button type="submit" class="btn primary sm" id="sh-new-go">${tr("Share")}</button>
+    </div>
+    <div class="sh-new-opts">
+      <label class="sh-pw-chk"><input type="checkbox" id="sh-pw-on"${sh.form.pwOn ? " checked" : ""}><span>${shSvg("lock")} ${tr("Require password")}</span></label>
+      ${sh.form.pwOn ? `<div class="sh-pw-row">
+        <input class="field mono sh-pw-input" id="sh-pw-val" type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(sh.form.pwVal)}" placeholder="${tr("Passcode or user:password")}" aria-label="${tr("Passcode or user:password")}">
+        <button type="button" class="btn sm" id="sh-pw-regen" title="${tr("Generate new passcode")}" aria-label="${tr("Generate new passcode")}">${shSvg("regen")}</button>
+        <button type="button" class="btn sm" id="sh-pw-copy">${tr("Copy")}</button>
+        <span class="sh-pw-hint">${tr("Visitors will need this passcode to open the link.")}</span>
+      </div>` : ""}
+    </div>
+  </form>`;
   const ext = shExt();
   const rows = items.map(shRow).join("") + shCli().map(shCliRow).join("")
     + (ext.length ? `<div class="sh-group">${tr("External")} <span>${tr("running on other computers on your account")}</span></div>${ext.map(shExtRow).join("")}` : "");
@@ -11889,7 +11975,12 @@ function renderShare() {
         <span class="sep">·</span><button class="linkish" data-shlogout>${tr("Sign out")}</button></div>`
     : `<div class="sh-foot">${tr("Not signed in")}<button class="linkish" data-shlogin>${tr("Sign in")}</button></div>`;
   const intro = `<p class="sh-intro">${tr("Share gives a container or a Kubernetes service a public https link through a secure tunnel to Kiri Cloud.")} ${a?.signedIn && !sh.remoteOff ? tr("This lists every link on your account, on any computer.") : tr("It stays up while Kiri is running.")}</p>`;
-  morph($("content"), `<div class="sh">${intro}${stats}${list}${foot}</div>`);
+  morph($("content"), `<div class="sh">${intro}${stats}${newForm}${list}${foot}</div>`);
+  const active = document.activeElement?.id;
+  if ($("sh-new-target") && active !== "sh-new-target") $("sh-new-target").value = sh.form.target;
+  if ($("sh-new-name") && active !== "sh-new-name") $("sh-new-name").value = sh.form.name;
+  if ($("sh-pw-on")) $("sh-pw-on").checked = !!sh.form.pwOn;
+  if ($("sh-pw-val") && active !== "sh-pw-val") $("sh-pw-val").value = sh.form.pwVal;
 }
 /* Puts `html` in `el` changing only what differs, so a redraw doesn't restart
    animations, repaint icons or flash a hover. Rows are matched by what they
@@ -12038,7 +12129,7 @@ function shPane() {
     pane.addEventListener("click", shClicks);
   }
   const st = it.paused ? "paused" : it.state === "live" ? "live" : it.state === "ended" ? "bad" : "wait";
-  if (!hasSelectionIn($("sh-panewho"))) setHTML($("sh-panewho"), `<i class="sh-dotst ${st}"></i><b>${esc(it.source || "")}</b>
+  if (!hasSelectionIn($("sh-panewho"))) setHTML($("sh-panewho"), `<i class="sh-dotst ${st}"></i><b>${esc(it.source || "")}</b>${shLockBadge(it)}
     ${it.url ? `<button class="sh-url" data-shopen="${it.id}" title="${tr("Open {name}", { name: esc(it.url) })}"><span>${esc(it.url.replace(/^https:\/\//, ""))}</span></button>${shCopyIc(it.url)}` : ""}
     ${it.paused ? `<span class="muted">${tr("Paused")}</span>` : shTarget(it)}`);
   // The same buttons as its row: icons, and the spinner while it connects.
@@ -12075,7 +12166,7 @@ function shSignin() {
       // While GitHub is open, only Cancel cancels: the click that brings the
       // window back from the browser lands on the backdrop, and must not drop
       // the sign-in or the share waiting on it.
-      if ((ev.target === scrim && !sh.login) || ev.target.closest("[data-close]")) { send("sharecancel"); sh.login = null; sh.pending = null; scrim.remove(); }
+      if ((ev.target === scrim && !sh.login) || ev.target.closest("[data-close]")) { send("sharecancel"); sh.login = null; sh.pending = null; sh.pendingOpts.clear(); scrim.remove(); }
       // One sign-in: the account icon's choice (the share waits for it).
       else if (ev.target.closest("[data-shlogin]")) { scrim.remove(); acOpen(); }
       else if (ev.target.closest("[data-shcopy]")) { send("copy", { name: ev.target.closest("[data-shcopy]").dataset.shcopy }); copiedBtn(ev.target.closest("[data-shcopy]")); }
@@ -12110,19 +12201,62 @@ function shCard(view) {
     card.className = "sh-float"; card.id = "sh-modal";
     document.body.append(card);
     card.addEventListener("click", (ev) => {
-      const t = (sel) => ev.target.closest(sel), id = card.dataset.view;
+      const t = (sel) => ev.target.closest(sel), id = card.dataset.view, numId = Number(id), it = sh.items.get(numId);
       let el;
       if (ev.target === card || t("[data-close]")) card.remove();
       // A connection in the list opens on the Share page, where its requests are.
       else if ((el = t("[data-mrow]"))) { card.remove(); sh.open = Number(el.dataset.mrow); show("share"); }
       // One this window didn't open: the Share page lists it; it has no requests to show here.
       else if (t("[data-mremote]")) { card.remove(); sh.open = null; show("share"); }
-      else if (t("[data-mcopy]")) { send("copy", { name: sh.items.get(Number(id))?.url || "" }); copiedBtn(t("[data-mcopy]")); }
+      else if (t("[data-mcopy]")) { send("copy", { name: it?.url || "" }); copiedBtn(t("[data-mcopy]")); }
       else if (t("[data-mopen]")) send("shareopen", { id });
       else if (t("[data-mstop]")) { shStop(id); shCard("list"); }
+      else if (t("[data-mpwcopy]")) {
+        const val = card.querySelector("[data-mpwval]")?.value || sh.pass.get(numId) || "";
+        if (val) { send("copy", { name: val }); copiedBtn(t("[data-mpwcopy]")); }
+      }
+      else if (t("[data-mpwregen]")) {
+        const gen = shGenPasscode();
+        sh.pass.set(numId, gen);
+        shSendLock(numId, gen);
+        const inp = card.querySelector("[data-mpwval]"), cp = card.querySelector("[data-mpwcopy]");
+        if (inp) inp.value = gen;
+        if (cp) cp.disabled = false;
+      }
+      else if (t("[data-mpwset]")) {
+        const inp = card.querySelector("[data-mpwval]");
+        const code = shValidCode(inp?.value);
+        if (!code) { inp?.focus(); return toast("error", tr("Enter a passcode or user:password")); }
+        sh.pass.set(numId, code);
+        shSendLock(numId, code);
+      }
       // From one share's card: that share's page, with its requests. From the list: Share.
-      else if (t("[data-mall]")) { card.remove(); sh.open = sh.items.has(Number(id)) ? Number(id) : null; show("share"); }
+      else if (t("[data-mall]")) { card.remove(); sh.open = sh.items.has(numId) ? numId : null; show("share"); }
       else if (t("[data-mnotice]")) shNotice();
+    });
+    card.addEventListener("change", (ev) => {
+      if (!ev.target.matches("[data-mpw]")) return;
+      const numId = Number(card.dataset.view), on = ev.target.checked;
+      if (on) {
+        const gen = sh.pass.get(numId) || shGenPasscode();
+        sh.pass.set(numId, gen);
+        shSendLock(numId, gen);
+        card.querySelector("[data-mpwval]")?.focus();
+      } else {
+        sh.pass.delete(numId);
+        shSendLock(numId, null);
+      }
+    });
+    card.addEventListener("input", (ev) => {
+      if (!ev.target.matches("[data-mpwval]")) return;
+      const cp = card.querySelector("[data-mpwcopy]");
+      if (cp) cp.disabled = !ev.target.value;
+    });
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && ev.target.matches("[data-mpwval]")) {
+        ev.preventDefault();
+        card.querySelector("[data-mpwset]")?.click();
+      }
     });
     document.addEventListener("keydown", function esc(ev) { if (ev.key === "Escape") { $("sh-modal")?.remove(); document.removeEventListener("keydown", esc); } });
     // The list sits in the corner with nothing behind it: a click elsewhere closes it.
@@ -12146,7 +12280,7 @@ function shCardList() {
     const st = it.state === "live" ? "live" : it.state === "ended" ? "bad" : "wait";
     return `<button class="sh-mrow ${st}" data-mrow="${it.id}">
       <span class="sh-ic">${kShTile(it) || (c ? tile(c.icon, "cube") : `<div class="tile">${shGlobe}</div>`)}</span>
-      <span class="sh-mmain"><b>${esc(kShName(it))}</b><span>${esc((it.url || (st === "bad" ? it.reason || tr("Couldn't share") : tr("Getting a link…"))).replace(/^https:\/\//, ""))}</span></span>
+      <span class="sh-mmain"><span class="sh-mtitle"><b>${esc(kShName(it))}</b>${shLockBadge(it)}</span><span>${esc((it.url || (st === "bad" ? it.reason || tr("Couldn't share") : tr("Getting a link…"))).replace(/^https:\/\//, ""))}</span></span>
       <span class="sh-mnum"><b>${it.requests || 0}</b><span>${size(it.out || 0)}</span></span><span class="sh-chev">›</span></button>`;
   }).join("");
   // On this computer, not this window's: green, tagged, and where it came from.
@@ -12171,6 +12305,7 @@ function shCardList() {
 function shCardOne(it) {
   const live = it.state === "live", host = (it.url || "").replace(/^https:\/\//, "");
   const k = kParse(it.source), c = ui.containers.find((x) => cname(x) === it.source), port = k ? k.port : (it.target || "").match(/:(\d+)\)?$/)?.[1];
+  const knownPass = sh.pass.get(it.id) || "";
   const node = (ic, label, cls = "") => `<div class="sh-node ${cls}"><div class="sh-nic">${ic}</div><span>${label}</span></div>`;
   // Visitors → Kiri Cloud → the container: a dot travels along for each request.
   const flow = `<div class="sh-flow" aria-hidden="true">
@@ -12181,9 +12316,18 @@ function shCardOne(it) {
     <button class="sh-x" data-close aria-label="${tr("Hide")}">×</button>
     ${live ? flow : `<div class="sh-hero wait">${shSvg("globe")}</div>`}
     <h3 id="sh-dlg-t">${live ? tr("You're sharing {name}", { name: `<b>${esc(kShName(it))}</b>` }) : tr("Reconnecting {name}…", { name: `<b>${esc(kShName(it))}</b>` })}</h3>
-    <p>${tr("Anyone with this link can open it while Kiri is running.")}</p>
+    <p>${it.protected ? tr("Password protected · Visitors need your passcode to open this link.") : tr("Anyone with this link can open it while Kiri is running.")}</p>
     ${host ? `<div class="sh-linkbox">${shSvg("link")}<span title="${esc(it.url)}">${esc(host)}</span>
       <button class="btn sm" data-mcopy>${tr("Copy")}</button><button class="btn sm" data-mopen>${tr("Open")}</button></div>` : ""}
+    <div class="sh-dlg-pw">
+      <label class="sh-pw-chk"><input type="checkbox" data-mpw${it.protected ? " checked" : ""}><span>${shSvg("lock")} ${tr("Require password")}</span></label>
+      ${it.protected ? `<div class="sh-dlg-pwrow">
+        <input class="field mono sh-pw-input" data-mpwval type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(knownPass)}" placeholder="${esc(knownPass ? "" : tr("Enter new passcode or user:password"))}" aria-label="${tr("Passcode or user:password")}">
+        <button type="button" class="btn sm" data-mpwregen title="${tr("Generate new passcode")}" aria-label="${tr("Generate new passcode")}">${shSvg("regen")}</button>
+        <button type="button" class="btn sm" data-mpwcopy${knownPass ? "" : " disabled"}>${tr("Copy")}</button>
+        <button type="button" class="btn sm primary" data-mpwset>${tr("Save")}</button>
+      </div>` : ""}
+    </div>
     ${live && it.warning ? `<p class="sh-popnote">${shSvg("info")}${tr("Browsers see a short Kiri Cloud notice page first.")}<button class="linkish" data-mnotice title="${SH_NOTICE_URL}">${tr("See it ↗")}</button></p>` : ""}
     ${live ? `<div class="sh-feed" id="sh-feed">${shFeed(it, 4)}</div>` : ""}
     <div class="sh-dlg-foot"><button class="linkish danger" data-mstop>${tr("Stop sharing")}</button><span class="spacer"></span>
@@ -12240,16 +12384,73 @@ function shStatusItem() {
   return `<button class="item sh-sb${n ? " on" : ""}${only}${$("sh-modal") ? " open" : ""}" data-shstatus title="${n ? esc(ext ? shSplit() : tr("{n} shared", { n })) : tr("Share")}">${n ? `${shGlobes()}<span>${text}</span>` : shSvg("globe")}</button><span class="sep">·</span>`;
 }
 
-function shStart(name) {
+function shSendShare(source, name, code) {
+  let val = name || "";
+  if (code) {
+    const payload = { name: val };
+    payload["auth"] = code;
+    val = payload;
+  }
+  send("share", { name: source, value: val });
+}
+function shSendLock(id, code) {
+  const val = code || null;
+  send("sharelock", { id: String(id), value: val });
+}
+
+function shStart(name, opts = {}) {
+  const sub = opts.name || "";
+  const code = shValidCode(opts.code);
   sh.starting.add(name); sh.reveal.add(name);
-  send("share", { name, value: "" });
+  if (code) sh.startingPass.set(name, code); else sh.startingPass.delete(name);
+  shSendShare(name, sub, code);
   if (ui.view === "containers" || ui.view === "compose") render();
 }
 
-function shShare(name) {
-  if (sh.account?.signedIn) return shStart(name);
+function shShare(name, opts = null) {
+  const nextOpts = opts || sh.pendingOpts.get(name) || undefined;
+  sh.pendingOpts.delete(name);
+  if (sh.account?.signedIn) return shStart(name, nextOpts);
   sh.pending = name;
+  if (nextOpts) sh.pendingOpts.set(name, nextOpts);
   shSignin();
+}
+
+function shShareDialog(containerId, customConfirm = null, labelName = "") {
+  const c = containerId ? ui.containers.find((x) => x.Id === containerId) : null;
+  const name = c ? cname(c) : labelName;
+  if (!name) return;
+  $("sh-askdlg")?.remove();
+  const scrim = document.createElement("div");
+  scrim.className = "scrim"; scrim.id = "sh-askdlg";
+  scrim.innerHTML = `<div class="dialog alert" role="dialog" aria-modal="true" aria-labelledby="sh-ask-t">${alertIco("info")}<h3 id="sh-ask-t">${tr("Share {name} with a password", { name: esc(name) })}</h3>
+    <p>${tr("Visitors will need this passcode to open the link.")}</p>
+    <div class="sh-dlg-pwrow" style="width:100%">
+      <input class="field mono sh-pw-input" id="sh-dlg-pwval" type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${esc(shGenPasscode())}" placeholder="${tr("Passcode or user:password")}" aria-label="${tr("Passcode or user:password")}">
+      <button type="button" class="btn sm" id="sh-dlg-pwregen" title="${tr("Generate new passcode")}" aria-label="${tr("Generate new passcode")}">${shSvg("regen")}</button>
+      <button type="button" class="btn sm" id="sh-dlg-pwcopy">${tr("Copy")}</button>
+    </div>
+    <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn primary" data-go>${tr("Share")}</button></span></div></div>`;
+  document.body.append(scrim);
+  const inp = $("sh-dlg-pwval"), cp = $("sh-dlg-pwcopy");
+  const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); close(); } };
+  document.addEventListener("keydown", onKey, true);
+  scrim.addEventListener("click", (ev) => {
+    if (ev.target === scrim || ev.target.closest("[data-close]")) return close();
+    if (ev.target.closest("#sh-dlg-pwregen")) { if (inp) inp.value = shGenPasscode(); return; }
+    if (ev.target.closest("#sh-dlg-pwcopy")) { if (inp?.value) { send("copy", { name: inp.value }); copiedBtn(cp); } return; }
+    if (ev.target.closest("[data-go]")) {
+      const code = shValidCode(inp?.value);
+      if (!code) { inp?.focus(); return toast("error", tr("Enter a passcode or user:password")); }
+      close();
+      if (customConfirm) return customConfirm(code);
+      if (c && !shPub(c)) { sh.pendingOpts.set(name, { code }); shPublishThen(c, name); }
+      else shShare(name, { code });
+    }
+  });
+  scrim.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && ev.target.id === "sh-dlg-pwval") { ev.preventDefault(); scrim.querySelector("[data-go]")?.click(); } });
+  inp?.focus(); inp?.select();
 }
 
 /* The Share button on a running container with a published port (Kiri Dev only);
@@ -12263,7 +12464,7 @@ function shareBtn(c, name, label = false) {
   const say = (t) => (label ? `<span>${t}</span>` : ""), lbl = label ? " lbl" : "";
   if (sh.starting.has(name) || (it && it.state !== "live")) return `<span class="sh-ico busy${lbl}" role="status" title="${tr(shWaitWord(it))}"><i class="sh-spin"></i>${say(tr(shWaitWord(it)))}</span>`;
   return it ? `<button class="sh-ico live${lbl}" data-shmodal="${it.id}" title="${tr("Shared · {url}", { url: esc((it.url || "").replace(/^https:\/\//, "")) })}" aria-label="${tr("{name} is shared", { name: esc(name) })}">${icon}${say(tr("Shared"))}</button>`
-    : `<button class="sh-ico${lbl}" ${shAt(c, name)} aria-label="${tr("Share {name}", { name: esc(name) })}">${icon}${say(tr("Share"))}</button>`;
+    : `<button class="sh-ico${lbl}" ${shAt(c, name)} aria-label="${tr("Share {name}", { name: esc(name) })}">${icon}${say(tr("Share"))}</button>${label ? `<button class="sh-ico" data-sharepw="${esc(c.Id)}" title="${tr("Share with password…")}" aria-label="${tr("Share with password…")}">${shSvg("lock")}</button>` : ""}`;
 }
 /* Share on a container: straight away with a published port, else publish the ports it listens on first. */
 const shPub = (c) => (c.Ports || []).some((p) => p.PublicPort && p.Type === "tcp");
@@ -12335,6 +12536,7 @@ function shClicks(ev) {
   const t = (sel) => ev.target.closest(sel);
   let el;
   if ((el = t("[data-sharec]"))) shShare(el.dataset.sharec);
+  else if ((el = t("[data-sharepw]"))) shShareDialog(el.dataset.sharepw);
   else if ((el = t("[data-shpub]"))) { const c = ui.containers.find((x) => x.Id === el.dataset.shpub); if (c) shPublishThen(c, cname(c)); }
   else if ((el = t("[data-shretry]"))) {
     for (const [id, x] of sh.items) if (x.state === "ended" && x.error && x.source === el.dataset.shretry) sh.items.delete(id);
@@ -12354,7 +12556,37 @@ function shClicks(ev) {
     send("copy", { name: el.dataset.shcopy }); copiedBtn(el);
   }
   else if ((el = t("[data-shpause]"))) { const it = sh.items.get(Number(el.dataset.shpause)); if (it) { it.paused = true; send("unshare", { id: String(it.id) }); renderShare(); } }
-  else if ((el = t("[data-shresume]"))) { const it = sh.items.get(Number(el.dataset.shresume)); if (it) { sh.resuming = { id: it.id, source: it.source }; it.paused = false; it.state = "connecting"; if (kParse(it.source)) kStart(it.source); else send("share", { name: it.source, value: (it.url || "").replace(/^https:\/\//, "").split(".")[0] }); renderShare(); } }
+  else if ((el = t("[data-shresume]"))) {
+    const it = sh.items.get(Number(el.dataset.shresume));
+    if (it) {
+      const sub = (it.url || "").replace(/^https:\/\//, "").split(".")[0];
+      const saved = sh.pass.get(it.id);
+      if (it.protected && !saved) {
+        shShareDialog(null, (code) => {
+          sh.resuming = { id: it.id, source: it.source }; it.paused = false; it.state = "connecting";
+          if (kParse(it.source)) kStart(it.source, { code });
+          else { sh.startingPass.set(it.source, code); shSendShare(it.source, sub, code); }
+          renderShare();
+        }, it.source);
+        return;
+      }
+      sh.resuming = { id: it.id, source: it.source }; it.paused = false; it.state = "connecting";
+      if (kParse(it.source)) kStart(it.source, saved ? { code: saved } : {});
+      else {
+        if (saved) sh.startingPass.set(it.source, saved);
+        shSendShare(it.source, sub, saved || "");
+      }
+      renderShare();
+    }
+  }
+  else if (t("#sh-pw-regen")) {
+    sh.form.pwVal = shGenPasscode();
+    if ($("sh-pw-val")) $("sh-pw-val").value = sh.form.pwVal;
+  }
+  else if (t("#sh-pw-copy")) {
+    const val = $("sh-pw-val")?.value || sh.form.pwVal;
+    if (val) { send("copy", { name: val }); copiedBtn(t("#sh-pw-copy")); }
+  }
   else if (t("[data-shclose]")) { sh.open = null; renderShare(); }
   else if ((el = t("[data-shstop]"))) shStop(el.dataset.shstop);
   else if ((el = t(".sh-row[data-shrow]")) && !t("button")) { sh.open = Number(el.dataset.shrow); sh.q = ""; sh.st = ""; renderShare(); }
@@ -12370,6 +12602,35 @@ function shClicks(ev) {
   else if (t("[data-shlogout]")) send("sharelogout");
 }
 $("content").addEventListener("click", shClicks);
+$("content").addEventListener("input", (ev) => {
+  const id = ev.target.id;
+  if (id === "sh-new-target") sh.form.target = ev.target.value;
+  else if (id === "sh-new-name") sh.form.name = ev.target.value;
+  else if (id === "sh-pw-val") sh.form.pwVal = ev.target.value;
+});
+$("content").addEventListener("change", (ev) => {
+  if (ev.target.id === "sh-pw-on") {
+    sh.form.pwOn = ev.target.checked;
+    if (sh.form.pwOn && !sh.form.pwVal) sh.form.pwVal = shGenPasscode();
+    renderShare();
+    if (sh.form.pwOn) $("sh-pw-val")?.focus();
+  }
+});
+$("content").addEventListener("submit", (ev) => {
+  if (ev.target.id !== "sh-new") return;
+  ev.preventDefault();
+  const target = (sh.form.target || $("sh-new-target")?.value || "").trim();
+  if (!target) { $("sh-new-target")?.focus(); return; }
+  const sub = (sh.form.name || $("sh-new-name")?.value || "").trim();
+  let code = "";
+  if (sh.form.pwOn) {
+    code = shValidCode(sh.form.pwVal || $("sh-pw-val")?.value);
+    if (!code) { $("sh-pw-val")?.focus(); return toast("error", tr("Enter a passcode or user:password")); }
+  }
+  sh.form = { target: "", name: "", pwOn: false, pwVal: "" };
+  shShare(target, { name: sub, code });
+  renderShare();
+});
 
 /* --- The list's head ------------------------------------------------------------------
    Containers, Images, Volumes, Networks, Builds, Pods and Services say what

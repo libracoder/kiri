@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "즉시 업데이트 — 컨테이너나 Kiri를 재시작할 필요가 없습니다.",
   "Newest first": "최신순",
   "Oldest first": "오래된순",
-  "This distro runs the engine.": "이 배포판에서 엔진이 실행됩니다."
+  "This distro runs the engine.": "이 배포판에서 엔진이 실행됩니다.",
+  "Share with password…": "암호로 공유…",
+  "Require password": "암호 필요",
+  "Passcode or user:password": "암호 코드 또는 사용자:암호",
+  "Enter a passcode or user:password": "암호 코드 또는 사용자:암호 입력",
+  "Password protected": "암호 보호됨",
+  "Port, host:port or container": "포트, 호스트:포트 또는 컨테이너",
+  "Subdomain (optional)": "하위 도메인(선택 사항)",
+  "Generate new passcode": "새 암호 생성",
+  "Visitors will need this passcode to open the link.": "방문자가 링크를 열려면 이 암호가 필요합니다.",
+  "Password protected · Visitors need your passcode to open this link.": "암호 보호됨 · 방문자가 이 링크를 열려면 암호가 필요합니다.",
+  "Enter new passcode or user:password": "새 암호 코드 또는 사용자:암호 입력",
+  "Share {name} with a password": "암호로 {name} 공유"
 }

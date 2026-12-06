@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Aktualizuje se na místě — není třeba restartovat kontejnery ani Kiri.",
   "Newest first": "Od nejnovějších",
   "Oldest first": "Od nejstarších",
-  "This distro runs the engine.": "Tato distribuce provozuje engine."
+  "This distro runs the engine.": "Tato distribuce provozuje engine.",
+  "Share with password…": "Sdílet s heslem…",
+  "Require password": "Vyžadovat heslo",
+  "Passcode or user:password": "Přístupový kód nebo uživatel:heslo",
+  "Enter a passcode or user:password": "Zadejte kód nebo uživatel:heslo",
+  "Password protected": "Chráněno heslem",
+  "Port, host:port or container": "Port, hostitel:port nebo kontejner",
+  "Subdomain (optional)": "Subdoména (volitelné)",
+  "Generate new passcode": "Vygenerovat nový kód",
+  "Visitors will need this passcode to open the link.": "Návštěvníci budou tento kód potřebovat k otevření odkazu.",
+  "Password protected · Visitors need your passcode to open this link.": "Chráněno heslem · Návštěvníci potřebují váš kód k otevření tohoto odkazu.",
+  "Enter new passcode or user:password": "Zadejte nový kód nebo uživatel:heslo",
+  "Share {name} with a password": "Sdílet {name} s heslem"
 }

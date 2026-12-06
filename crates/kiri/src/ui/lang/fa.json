@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "در جا به‌روزرسانی می‌شود — نیازی به راه‌اندازی مجدد کانتینرها یا Kiri نیست.",
   "Newest first": "جدیدترین اول",
   "Oldest first": "قدیمی‌ترین اول",
-  "This distro runs the engine.": "این توزیع موتور را اجرا می‌کند."
+  "This distro runs the engine.": "این توزیع موتور را اجرا می‌کند.",
+  "Share with password…": "اشتراک‌گذاری با گذرواژه…",
+  "Require password": "الزام گذرواژه",
+  "Passcode or user:password": "رمز عبور یا کاربر:گذرواژه",
+  "Enter a passcode or user:password": "یک رمز عبور یا کاربر:گذرواژه وارد کنید",
+  "Password protected": "دارای گذرواژه",
+  "Port, host:port or container": "پورت، میزبان:پورت یا کانتینر",
+  "Subdomain (optional)": "زیردامنه (اختیاری)",
+  "Generate new passcode": "تولید رمز جدید",
+  "Visitors will need this passcode to open the link.": "بازدیدکنندگان برای باز کردن این پیوند به این رمز نیاز دارند.",
+  "Password protected · Visitors need your passcode to open this link.": "دارای گذرواژه · بازدیدکنندگان برای باز کردن این پیوند به رمز شما نیاز دارند.",
+  "Enter new passcode or user:password": "رمز جدید یا کاربر:گذرواژه را وارد کنید",
+  "Share {name} with a password": "اشتراک‌گذاری {name} با گذرواژه"
 }

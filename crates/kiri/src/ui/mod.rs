@@ -2353,6 +2353,12 @@ mod tests {
         assert_eq!(msg.id, "8");
         let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"refresh"}"#).unwrap();
         assert_eq!(msg.id, "");
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"share","name":"3000","value":{"name":"demo","auth":"pass123"}}"#).unwrap();
+        assert_eq!((msg.cmd.as_str(), msg.name.as_str(), msg.value["auth"].as_str()), ("share", "3000", Some("pass123")));
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"sharelock","id":"4","value":"next-pass"}"#).unwrap();
+        assert_eq!((msg.cmd.as_str(), msg.id.as_str(), msg.value.as_str()), ("sharelock", "4", Some("next-pass")));
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"sharelock","id":"4","value":null}"#).unwrap();
+        assert!(msg.value.is_null());
     }
 
     use super::brand;
@@ -2918,14 +2924,16 @@ fn handle_with(
             Ok(())
         }
         "share" => {
-            sharing::open(msg.name, msg.value.as_str().unwrap_or_default().to_owned());
+            sharing::open_cmd(msg.name, &msg.value);
             Ok(())
         }
-        // A Kubernetes service or pod: value {ip, port, label}.
+        // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
         "k8sshare" => {
-            let v = &msg.value;
-            let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
-            sharing::open_k8s(msg.name, v["ip"].as_str().unwrap_or_default().to_owned(), port, v["label"].as_str().unwrap_or_default().to_owned(), v["name"].as_str().unwrap_or_default().to_owned());
+            sharing::open_k8s_cmd(msg.name, &msg.value);
+            Ok(())
+        }
+        "sharelock" => {
+            sharing::set_auth(msg.id.parse().unwrap_or(0), msg.value.as_str().map(str::to_owned));
             Ok(())
         }
         "shareusage" => {

@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Yerinde güncellenir — konteynerleri veya Kiri'yi yeniden başlatmak gerekmez.",
   "Newest first": "En yenisi önce",
   "Oldest first": "En eskisi önce",
-  "This distro runs the engine.": "Bu dağıtım engine’i çalıştırır."
+  "This distro runs the engine.": "Bu dağıtım engine’i çalıştırır.",
+  "Share with password…": "Parola ile paylaş…",
+  "Require password": "Parola iste",
+  "Passcode or user:password": "Parola veya kullanıcı:parola",
+  "Enter a passcode or user:password": "Parola veya kullanıcı:parola girin",
+  "Password protected": "Parola korumalı",
+  "Port, host:port or container": "Port, sunucu:port veya konteyner",
+  "Subdomain (optional)": "Alt alan adı (isteğe bağlı)",
+  "Generate new passcode": "Yeni kod oluştur",
+  "Visitors will need this passcode to open the link.": "Ziyaretçilerin bağlantıyı açmak için bu koda ihtiyacı olacak.",
+  "Password protected · Visitors need your passcode to open this link.": "Parola korumalı · Ziyaretçilerin bu bağlantıyı açmak için kodunuza ihtiyacı var.",
+  "Enter new passcode or user:password": "Yeni kod veya kullanıcı:parola girin",
+  "Share {name} with a password": "{name} konteynerini parola ile paylaş"
 }

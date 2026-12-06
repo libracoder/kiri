@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Helyben frissül — sem a konténerek, sem a Kiri újraindítása nem szükséges.",
   "Newest first": "Legújabb elöl",
   "Oldest first": "Legrégebbi elöl",
-  "This distro runs the engine.": "Ez a disztribúció futtatja a motort."
+  "This distro runs the engine.": "Ez a disztribúció futtatja a motort.",
+  "Share with password…": "Megosztás jelszóval…",
+  "Require password": "Jelszó kérése",
+  "Passcode or user:password": "Belépőkód vagy felhasználó:jelszó",
+  "Enter a passcode or user:password": "Adjon meg belépőkódot vagy felhasználó:jelszót",
+  "Password protected": "Jelszóval védett",
+  "Port, host:port or container": "Port, gép:port vagy konténer",
+  "Subdomain (optional)": "Aldomain (nem kötelező)",
+  "Generate new passcode": "Új kód generálása",
+  "Visitors will need this passcode to open the link.": "A látogatóknak erre a kódra lesz szükségük a hivatkozás megnyitásához.",
+  "Password protected · Visitors need your passcode to open this link.": "Jelszóval védett · A látogatóknak szükségük van a kódra a hivatkozás megnyitásához.",
+  "Enter new passcode or user:password": "Adjon meg új kódot vagy felhasználó:jelszót",
+  "Share {name} with a password": "{name} megosztása jelszóval"
 }

@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Oppdaterer på stedet — verken containere eller Kiri må startes på nytt.",
   "Newest first": "Nyeste først",
   "Oldest first": "Eldste først",
-  "This distro runs the engine.": "Denne distribusjonen kjører motoren."
+  "This distro runs the engine.": "Denne distribusjonen kjører motoren.",
+  "Share with password…": "Del med passord…",
+  "Require password": "Krev passord",
+  "Passcode or user:password": "Adgangskode eller bruker:passord",
+  "Enter a passcode or user:password": "Skriv inn kode eller bruker:passord",
+  "Password protected": "Passordbeskyttet",
+  "Port, host:port or container": "Port, vert:port eller container",
+  "Subdomain (optional)": "Underdomene (valgfritt)",
+  "Generate new passcode": "Lag ny kode",
+  "Visitors will need this passcode to open the link.": "Besøkende må oppgi denne koden for å åpne lenken.",
+  "Password protected · Visitors need your passcode to open this link.": "Passordbeskyttet · Besøkende trenger koden din for å åpne lenken.",
+  "Enter new passcode or user:password": "Skriv inn ny kode eller bruker:passord",
+  "Share {name} with a password": "Del {name} med passord"
 }

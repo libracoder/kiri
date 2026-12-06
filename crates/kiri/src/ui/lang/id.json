@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Pembaruan langsung di tempat — tidak perlu me-restart kontainer atau Kiri.",
   "Newest first": "Terbaru dulu",
   "Oldest first": "Terlama dulu",
-  "This distro runs the engine.": "Distro ini menjalankan engine."
+  "This distro runs the engine.": "Distro ini menjalankan engine.",
+  "Share with password…": "Bagikan dengan sandi…",
+  "Require password": "Perlu kata sandi",
+  "Passcode or user:password": "Kode akses atau pengguna:sandi",
+  "Enter a passcode or user:password": "Masukkan kode akses atau pengguna:sandi",
+  "Password protected": "Dilindungi sandi",
+  "Port, host:port or container": "Port, hos:port atau kontainer",
+  "Subdomain (optional)": "Subdomain (opsional)",
+  "Generate new passcode": "Buat kode baru",
+  "Visitors will need this passcode to open the link.": "Pengunjung memerlukan kode ini untuk membuka tautan.",
+  "Password protected · Visitors need your passcode to open this link.": "Dilindungi sandi · Pengunjung memerlukan kode Anda untuk membuka tautan ini.",
+  "Enter new passcode or user:password": "Masukkan kode baru atau pengguna:sandi",
+  "Share {name} with a password": "Bagikan {name} dengan sandi"
 }

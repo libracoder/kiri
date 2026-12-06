@@ -1883,13 +1883,10 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "k8s" => crate::k8s::handle(&c.action, &c.value),
         // Share: public links for a port or container, and the Share account.
         "shares" => sharing::list(),
-        "share" => sharing::open(c.name, c.value.as_str().unwrap_or_default().to_owned()),
-        // A Kubernetes service or pod: value {ip, port, label}.
-        "k8sshare" => {
-            let v = &c.value;
-            let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
-            sharing::open_k8s(c.name, v["ip"].as_str().unwrap_or_default().to_owned(), port, v["label"].as_str().unwrap_or_default().to_owned(), v["name"].as_str().unwrap_or_default().to_owned());
-        }
+        "share" => sharing::open_cmd(c.name, &c.value),
+        // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
+        "k8sshare" => sharing::open_k8s_cmd(c.name, &c.value),
+        "sharelock" => sharing::set_auth(c.id.parse().unwrap_or(0), c.value.as_str().map(str::to_owned)),
         "shareusage" => sharing::usage(),
         // The account's live tunnels from every computer, and closing one this window didn't open.
         "sharetunnels" => sharing::tunnels(),
@@ -2608,6 +2605,17 @@ mod page_cmd_tests {
         let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"ssodiscover","value":"ada@acme.dev","id":"3"}"#).unwrap();
         assert_eq!((c.cmd.as_str(), c.value.as_str(), c.id.as_str()), ("ssodiscover", Some("ada@acme.dev"), "3"));
         assert!(serde_json::from_str::<super::PageCmd>(r#"{"cmd":"ssodiscover","value":"a@b.co","id":3}"#).is_err(), "why the page sends text");
+    }
+
+    #[test]
+    fn share_auth_commands_parse_from_page() {
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"share","name":"3000","value":{"name":"demo","auth":"pass123"}}"#).unwrap();
+        assert_eq!((c.cmd.as_str(), c.name.as_str(), c.value["auth"].as_str()), ("share", "3000", Some("pass123")));
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"k8sshare","name":"svc default/web :80","value":{"ip":"10.0.0.1","port":80,"label":"web","auth":"user:pass"}}"#).unwrap();
+        assert_eq!(c.value["auth"].as_str(), Some("user:pass"));
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"sharelock","id":"9","value":"next-pass"}"#).unwrap();
+        assert_eq!((c.cmd.as_str(), c.id.as_str(), c.value.as_str()), ("sharelock", "9", Some("next-pass")));
+        assert!(serde_json::from_str::<super::PageCmd>(r#"{"cmd":"sharelock","id":9,"value":"next-pass"}"#).is_err(), "Windows PageCmd requires string id");
     }
 }
 

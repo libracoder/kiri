@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Përditësohet në vend — nuk ka nevojë të rinisen kontejnerët apo Kiri.",
   "Newest first": "Më të rejat në krye",
   "Oldest first": "Më të vjetrat në krye",
-  "This distro runs the engine.": "Kjo shpërndarje ekzekuton motorin."
+  "This distro runs the engine.": "Kjo shpërndarje ekzekuton motorin.",
+  "Share with password…": "Ndaj me fjalëkalim…",
+  "Require password": "Kërko fjalëkalim",
+  "Passcode or user:password": "Kod hyrjeje ose përdorues:fjalëkalim",
+  "Enter a passcode or user:password": "Shkruaj kodin ose përdorues:fjalëkalim",
+  "Password protected": "Me fjalëkalim",
+  "Port, host:port or container": "Portë, pritës:portë ose kontejner",
+  "Subdomain (optional)": "Nëndomen (opsional)",
+  "Generate new passcode": "Krijo kod të ri",
+  "Visitors will need this passcode to open the link.": "Vizitorëve do t’u duhet ky kod për të hapur lidhjen.",
+  "Password protected · Visitors need your passcode to open this link.": "Me fjalëkalim · Vizitorët kanë nevojë për kodin tuaj për këtë lidhje.",
+  "Enter new passcode or user:password": "Shkruaj kod të ri ose përdorues:fjalëkalim",
+  "Share {name} with a password": "Ndaj {name} me fjalëkalim"
 }

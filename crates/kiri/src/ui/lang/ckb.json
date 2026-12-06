@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "لە شوێنی خۆی نوێ دەبێتەوە — پێویست بە دەستپێکردنەوەی کۆنتەینەر یان Kiri ناکات.",
   "Newest first": "نوێترین سەرەتا",
   "Oldest first": "کۆنترین سەرەتا",
-  "This distro runs the engine.": "ئەم دابەشکراوە بزوێنەرەکە بەڕێوەدەبات."
+  "This distro runs the engine.": "ئەم دابەشکراوە بزوێنەرەکە بەڕێوەدەبات.",
+  "Share with password…": "هاوبەشکردن بە وشەی نهێنی…",
+  "Require password": "داواکردنی وشەی نهێنی",
+  "Passcode or user:password": "کۆدی تێپەڕبوون یان بەکارهێنەر:وشەی_نهێنی",
+  "Enter a passcode or user:password": "کۆدی تێپەڕبوون یان بەکارهێنەر:وشەی_نهێنی بنووسە",
+  "Password protected": "پارێزراو بە وشەی نهێنی",
+  "Port, host:port or container": "پۆرت، خانەخوێ:پۆرت یان کۆنتەینەر",
+  "Subdomain (optional)": "ژێردۆمەین (ئارەزوومەندانە)",
+  "Generate new passcode": "دروستکردنی کۆدی نوێ",
+  "Visitors will need this passcode to open the link.": "سەردانیکەران بۆ کردنەوەی بەستەرەکە پێویستیان بەم کۆدە دەبێت.",
+  "Password protected · Visitors need your passcode to open this link.": "پارێزراو بە وشەی نهێنی · سەردانیکەران بۆ کردنەوەی ئەم بەستەرە پێویستیان بە کۆدەکەت هەیە.",
+  "Enter new passcode or user:password": "کۆدی نوێ یان بەکارهێنەر:وشەی_نهێنی بنووسە",
+  "Share {name} with a password": "هاوبەشکردنی {name} بە وشەی نهێنی"
 }

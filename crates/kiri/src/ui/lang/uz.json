@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Joyida yangilanadi — konteynerlarni yoki Kiri-ni qayta ishga tushirish shart emas.",
   "Newest first": "Eng yangilari avval",
   "Oldest first": "Eng eskilari avval",
-  "This distro runs the engine.": "Ushbu distributiv dvijokni ishga tushiradi."
+  "This distro runs the engine.": "Ushbu distributiv dvijokni ishga tushiradi.",
+  "Share with password…": "Parol bilan ulashish…",
+  "Require password": "Parol so‘rash",
+  "Passcode or user:password": "Kirish kodi yoki foydalanuvchi:parol",
+  "Enter a passcode or user:password": "Kirish kodi yoki foydalanuvchi:parol kiriting",
+  "Password protected": "Parol bilan",
+  "Port, host:port or container": "Port, xost:port yoki konteyner",
+  "Subdomain (optional)": "Subdomen (ixtiyoriy)",
+  "Generate new passcode": "Yangi kod yaratish",
+  "Visitors will need this passcode to open the link.": "Havolani ochish uchun tashrif buyuruvchilarga ushbu kod kerak bo‘ladi.",
+  "Password protected · Visitors need your passcode to open this link.": "Parol bilan himoyalangan · Havolani ochish uchun tashrif buyuruvchilarga kodingiz kerak.",
+  "Enter new passcode or user:password": "Yangi kod yoki foydalanuvchi:parol kiriting",
+  "Share {name} with a password": "{name} konteynerini parol bilan ulashish"
 }

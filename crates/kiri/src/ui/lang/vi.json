@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Cập nhật tại chỗ — không cần khởi động lại container hay Kiri.",
   "Newest first": "Mới nhất trước",
   "Oldest first": "Cũ nhất trước",
-  "This distro runs the engine.": "Bản phân phối này chạy engine."
+  "This distro runs the engine.": "Bản phân phối này chạy engine.",
+  "Share with password…": "Chia sẻ kèm mật khẩu…",
+  "Require password": "Yêu cầu mật khẩu",
+  "Passcode or user:password": "Mã khóa hoặc người_dùng:mật_khẩu",
+  "Enter a passcode or user:password": "Nhập mã khóa hoặc người_dùng:mật_khẩu",
+  "Password protected": "Có mật khẩu",
+  "Port, host:port or container": "Cổng, máy_chủ:cổng hoặc container",
+  "Subdomain (optional)": "Tên miền phụ (tùy chọn)",
+  "Generate new passcode": "Tạo mã mới",
+  "Visitors will need this passcode to open the link.": "Khách truy cập sẽ cần mã này để mở liên kết.",
+  "Password protected · Visitors need your passcode to open this link.": "Có mật khẩu · Khách truy cập cần mã của bạn để mở liên kết này.",
+  "Enter new passcode or user:password": "Nhập mã mới hoặc người_dùng:mật_khẩu",
+  "Share {name} with a password": "Chia sẻ {name} kèm mật khẩu"
 }

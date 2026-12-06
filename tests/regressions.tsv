@@ -3,6 +3,15 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri/src/share.rs::auth_proxy_blocks_unauthenticated_before_dialing_local	#1267	share proxy must reject unauthenticated HTTP requests with 401 Basic Auth challenge before connecting to local service
+crates/kiri/src/share.rs::auth_proxy_forwards_valid_request_strips_header_and_blocks_keepalive	#1267	share proxy must strip Authorization header, set Connection: close, and block pipelined post-request bytes when auth is enabled
+crates/kiri/src/share.rs::auth_proxy_forwards_chunked_body_and_blocks_post_body_smuggling	#1267	share proxy must forward complete chunked request bodies while dropping pipelined subsequent requests
+crates/kiri/src/share.rs::auth_proxy_websocket_upgrade_and_rejected_upgrade_smuggling	#1267	share proxy must allow authenticated WebSocket 101 upgrades and block smuggling when upgrade is rejected
+crates/kiri/src/share.rs::auth_proxy_live_toggle_via_handle_resets_and_enforces	#1267	ShareAuthHandle live toggle must reset active streams and toggle Basic Auth enforcement immediately
+crates/kiri/src/share.rs::cli_parse_share_args_auth	#1267	kiri share --auth CLI parser must support USER:PASS/PASSCODE and reject empty or invalid credentials
+crates/kiri/src/ui/sharing.rs::open_value_and_link_json_redact_secrets	#1267	UI share commands must pass auth without ever exposing raw secrets in state broadcasts
+crates/kiri-win/src/engine.rs::share_auth_commands_parse_from_page	#1267	Windows PageCmd must parse share, k8sshare, and sharelock password protection commands with string IDs
+tests/ui/share-auth.js	#1267	Share UI must support password toggle, generated passcode copy, lock badges, live sharelock, pause/resume, and sign-in queueing
 crates/kiri/src/daemon/daemon_json.rs::builder_gc_default_keep_storage_is_parsed_and_preserved	#1217	daemon.json builder.gc.defaultKeepStorage was ignored when determining BuildKit GC maxUsedSpace
 crates/kiri/src/daemon/builder.rs::cache_cap_and_config	#1217	disk_total() used uncapped host statvfs on macOS and config_toml omitted BuildKit minFreeSpace
 crates/kiri/src/daemon/builder.rs::paused_builder_is_not_unpaused_by_cache_poll_and_orphaned_volume_prunes_safely	#1217	passive system df unpaused paused BuildKit containers via exec_create, and orphaned builder volumes left after CLI container prune were skipped by /build/prune

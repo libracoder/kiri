@@ -25,10 +25,14 @@ struct Link {
     name: Option<String>,
     url: Option<String>,
     state: &'static str,
+    protected: bool,
     requests: u64,
     bytes_in: u64,
     bytes_out: u64,
     handle: Option<share::Handle>,
+    auth: Option<share::ShareAuthHandle>,
+    /// Auth update received while `share::start` was still initialising.
+    pending_auth: Option<Option<share::ShareAuth>>,
     /// A Kubernetes share's loopback port from the engine, closed with it.
     forward: Option<u16>,
 }
@@ -60,14 +64,15 @@ fn account() -> Value {
     }
 }
 
+fn link_json(id: u64, l: &Link) -> Value {
+    json!({"id": id, "source": l.source, "target": l.target, "name": l.name, "url": l.url, "state": l.state, "protected": l.protected, "requests": l.requests, "in": l.bytes_in, "out": l.bytes_out})
+}
+
 /// Everything the Share view shows: the account and the open links.
 pub fn list() {
     emit(account().to_string());
     let links: Vec<Value> = with_links(|m| {
-        let mut v: Vec<_> = m
-            .iter()
-            .map(|(id, l)| json!({"id": id, "source": l.source, "target": l.target, "name": l.name, "url": l.url, "state": l.state, "requests": l.requests, "in": l.bytes_in, "out": l.bytes_out}))
-            .collect();
+        let mut v: Vec<_> = m.iter().map(|(&id, l)| link_json(id, l)).collect();
         v.sort_by_key(|x| x["id"].as_u64());
         v
     });
@@ -119,11 +124,31 @@ fn event(id: u64, ev: share::Event) -> Value {
     v
 }
 
+fn parse_open_value(v: &Value) -> (String, Option<String>) {
+    match v {
+        Value::String(s) => (s.clone(), None),
+        Value::Object(m) => {
+            let name = m.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let auth = m.get("auth").and_then(Value::as_str).map(str::to_owned);
+            (name, auth)
+        }
+        _ => (String::new(), None),
+    }
+}
+
+/// Opens a link from a `"share"` page command (`value` is either a subdomain
+/// string or `{"name": ..., "auth": ...}`).
+pub fn open_cmd(target: String, value: &Value) {
+    let (name, auth) = parse_open_value(value);
+    open(target, name, auth);
+}
+
 /// Opens a link to `target` (a port, `host:port` or a container name),
-/// optionally asking for `name` as the first label of its hostname.
-pub fn open(target: String, name: String) {
+/// optionally asking for `name` as the first label of its hostname and `auth`
+/// for HTTP Basic Auth enforcement.
+pub fn open(target: String, name: String, auth: Option<String>) {
     let source = target.trim().to_owned();
-    start(source.clone(), name, move || resolve(&source).map(|t| (t, None)));
+    start(source.clone(), name, auth, move || resolve(&source).map(|t| (t, None)));
 }
 
 /// A port, `host:port` or a container name, the container looked up
@@ -152,13 +177,27 @@ fn browser(url: &str) {
     crate::app::open_url(url);
 }
 
+/// Opens a Kubernetes service or pod link from a `"k8sshare"` page command.
+pub fn open_k8s_cmd(source: String, value: &Value) {
+    let port = value["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+    let auth = value.get("auth").and_then(Value::as_str).map(str::to_owned);
+    open_k8s(
+        source,
+        value["ip"].as_str().unwrap_or_default().to_owned(),
+        port,
+        value["label"].as_str().unwrap_or_default().to_owned(),
+        value["name"].as_str().unwrap_or_default().to_owned(),
+        auth,
+    );
+}
+
 /// Opens a link to a Kubernetes service or pod at `ip:port` in the cluster,
 /// through a loopback port the engine forwards there. `source` is how the
 /// page names it ("service default/web :80"); `label` the hostname's
 /// suggested first label.
-pub fn open_k8s(source: String, ip: String, port: u16, label: String, name: String) {
+pub fn open_k8s(source: String, ip: String, port: u16, label: String, name: String, auth: Option<String>) {
     let shown = source.clone();
-    start(source, name, move || {
+    start(source, name, auth, move || {
         let r = crate::client::request("POST", "/kiri/k8s/forward", Some(&json!({"ip": ip, "port": port})))?;
         if r.status == 404 {
             return Err(std::io::Error::other("this Kiri engine can't reach Kubernetes services yet; restart Kiri"));
@@ -171,6 +210,44 @@ pub fn open_k8s(source: String, ip: String, port: u16, label: String, name: Stri
     });
 }
 
+/// Updates Basic Auth protection on a live share without storing or returning
+/// the raw secret.
+pub fn set_auth(id: u64, auth: Option<String>) {
+    if id == 0 {
+        return;
+    }
+    let parsed = match auth {
+        Some(raw) => match share::ShareAuth::parse(&raw) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                emit(super::notice("error", &e.to_string()));
+                return;
+            }
+        },
+        None => None,
+    };
+    let protected = parsed.is_some();
+    let action = with_links(|m| {
+        let Some(l) = m.get_mut(&id) else {
+            return None;
+        };
+        l.protected = protected;
+        match l.auth.clone() {
+            Some(handle) => Some(Some((handle, parsed))),
+            None => {
+                l.pending_auth = Some(parsed);
+                Some(None)
+            }
+        }
+    });
+    if let Some(maybe_apply) = action {
+        if let Some((handle, next)) = maybe_apply {
+            handle.set(next);
+        }
+        emit(json!({"type": "share", "id": id, "protected": protected}).to_string());
+    }
+}
+
 /// Closes the engine's forward for a Kubernetes share.
 fn unforward(port: Option<u16>) {
     if let Some(p) = port {
@@ -180,8 +257,19 @@ fn unforward(port: Option<u16>) {
     }
 }
 
-fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result<(share::Target, Option<u16>)> + Send + 'static) {
+fn start(source: String, name: String, auth: Option<String>, resolve: impl FnOnce() -> std::io::Result<(share::Target, Option<u16>)> + Send + 'static) {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let parsed_auth = match auth {
+        Some(raw) => match share::ShareAuth::parse(&raw) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string());
+                return;
+            }
+        },
+        None => None,
+    };
+    let protected = parsed_auth.is_some();
     let name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
     share::spawn(move || {
         let (resolved, forward) = match resolve() {
@@ -189,9 +277,9 @@ fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result
             Err(e) => return emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string()),
         };
         let shown = resolved.display.clone();
-        with_links(|m| m.insert(id, Link { source: source.clone(), target: shown.clone(), name: name.clone(), url: None, state: "connecting", requests: 0, bytes_in: 0, bytes_out: 0, handle: None, forward }));
-        emit(json!({"type": "share", "id": id, "source": source, "target": shown, "name": name, "state": "connecting"}).to_string());
-        let started = share::start(share::Options { target: resolved, name, app: true }, move |ev| {
+        with_links(|m| m.insert(id, Link { source: source.clone(), target: shown.clone(), name: name.clone(), url: None, state: "connecting", protected, requests: 0, bytes_in: 0, bytes_out: 0, handle: None, auth: None, pending_auth: None, forward }));
+        emit(json!({"type": "share", "id": id, "source": source, "target": shown, "name": name, "state": "connecting", "protected": protected}).to_string());
+        let started = share::start(share::Options { target: resolved, name, app: true, auth: parsed_auth }, move |ev| {
             if let share::Event::Request(r) = &ev {
                 for (n, add) in SERVED.iter().zip([1, r.bytes_in, r.bytes_out]) {
                     n.fetch_add(add, Ordering::Relaxed);
@@ -228,15 +316,24 @@ fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result
         match started {
             // Unless it already ended, keep the tunnel so Stop can close it.
             Ok(h) => {
-                let leftover = with_links(|m| match m.get_mut(&id) {
+                let auth_h = h.auth_handle();
+                enum PostStart {
+                    Attach(Option<(share::ShareAuthHandle, Option<share::ShareAuth>)>),
+                    Stop(share::Handle),
+                }
+                let post = with_links(|m| match m.get_mut(&id) {
                     Some(l) => {
+                        let apply = l.pending_auth.take().map(|next| (auth_h.clone(), next));
+                        l.auth = Some(auth_h);
                         l.handle = Some(h);
-                        None
+                        PostStart::Attach(apply)
                     }
-                    None => Some(h),
+                    None => PostStart::Stop(h),
                 });
-                if let Some(h) = leftover {
-                    h.stop();
+                match post {
+                    PostStart::Attach(Some((handle, next))) => handle.set(next),
+                    PostStart::Attach(None) => {}
+                    PostStart::Stop(h) => h.stop(),
                 }
             }
             Err(e) => {
@@ -696,5 +793,38 @@ mod tests {
         assert_eq!(v["unsupported"], true);
         let v = tunnels_event(Err(std::io::Error::other("offline")));
         assert_eq!(v["error"], "offline");
+    }
+
+    #[test]
+    fn open_value_and_link_json_redact_secrets() {
+        assert_eq!(parse_open_value(&json!("demo")), ("demo".into(), None));
+        assert_eq!(
+            parse_open_value(&json!({"name": "demo", "auth": "s3cr3t"})),
+            ("demo".into(), Some("s3cr3t".into()))
+        );
+        assert_eq!(
+            parse_open_value(&json!({"auth": "pass"})),
+            (String::new(), Some("pass".into()))
+        );
+
+        let link = Link {
+            source: "3000".into(),
+            target: "localhost:3000".into(),
+            name: Some("demo".into()),
+            url: Some("https://demo.runkiri.cloud".into()),
+            state: "live",
+            protected: true,
+            requests: 4,
+            bytes_in: 120,
+            bytes_out: 450,
+            handle: None,
+            auth: None,
+            pending_auth: None,
+            forward: None,
+        };
+        let encoded = link_json(9, &link);
+        assert_eq!(encoded["id"], 9);
+        assert_eq!(encoded["protected"], true);
+        assert!(encoded.get("auth").is_none());
     }
 }

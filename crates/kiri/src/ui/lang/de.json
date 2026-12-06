@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Direktes Update — weder Container noch Kiri müssen neu starten.",
   "Newest first": "Neueste zuerst",
   "Oldest first": "Älteste zuerst",
-  "This distro runs the engine.": "Diese Distribution führt die Engine aus."
+  "This distro runs the engine.": "Diese Distribution führt die Engine aus.",
+  "Share with password…": "Mit Passwort teilen…",
+  "Require password": "Passwort verlangen",
+  "Passcode or user:password": "Zugangscode oder Benutzer:Passwort",
+  "Enter a passcode or user:password": "Zugangscode oder Benutzer:Passwort eingeben",
+  "Password protected": "Passwortgeschützt",
+  "Port, host:port or container": "Port, Host:Port oder Container",
+  "Subdomain (optional)": "Subdomain (optional)",
+  "Generate new passcode": "Neuen Code erzeugen",
+  "Visitors will need this passcode to open the link.": "Besucher benötigen diesen Code, um den Link zu öffnen.",
+  "Password protected · Visitors need your passcode to open this link.": "Passwortgeschützt · Besucher benötigen deinen Code für diesen Link.",
+  "Enter new passcode or user:password": "Neuen Code oder Benutzer:Passwort eingeben",
+  "Share {name} with a password": "{name} mit Passwort teilen"
 }

@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Обновляется на месте — перезапуск контейнеров и Kiri не требуется.",
   "Newest first": "Сначала новые",
   "Oldest first": "Сначала старые",
-  "This distro runs the engine.": "Этот дистрибутив запускает движок."
+  "This distro runs the engine.": "Этот дистрибутив запускает движок.",
+  "Share with password…": "Поделиться с паролем…",
+  "Require password": "Запрашивать пароль",
+  "Passcode or user:password": "Код доступа или логин:пароль",
+  "Enter a passcode or user:password": "Введите код доступа или логин:пароль",
+  "Password protected": "С паролем",
+  "Port, host:port or container": "Порт, хост:порт или контейнер",
+  "Subdomain (optional)": "Поддомен (необязательно)",
+  "Generate new passcode": "Создать новый код",
+  "Visitors will need this passcode to open the link.": "Посетителям понадобится этот код, чтобы открыть ссылку.",
+  "Password protected · Visitors need your passcode to open this link.": "С паролем · Для открытия ссылки посетителям понадобится ваш код.",
+  "Enter new passcode or user:password": "Введите новый код или логин:пароль",
+  "Share {name} with a password": "Открыть доступ к {name} с паролем"
 }

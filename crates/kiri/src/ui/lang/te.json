@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "అక్కడికక్కడే అప్‌డేట్ అవుతుంది — కంటైనర్‌లు లేదా Kiri రీస్టార్ట్ అవసరం లేదు.",
   "Newest first": "సరికొత్తవి ముందు",
   "Oldest first": "పాతవి ముందు",
-  "This distro runs the engine.": "ఈ డిస్ట్రో ఇంజిన్‌ను రన్ చేస్తుంది."
+  "This distro runs the engine.": "ఈ డిస్ట్రో ఇంజిన్‌ను రన్ చేస్తుంది.",
+  "Share with password…": "పాస్‌వర్డ్‌తో షేర్ చేయి…",
+  "Require password": "పాస్‌వర్డ్ అవసరం",
+  "Passcode or user:password": "పాస్‌కోడ్ లేదా యూజర్:పాస్‌వర్డ్",
+  "Enter a passcode or user:password": "పాస్‌కోడ్ లేదా యూజర్:పాస్‌వర్డ్ నమోదు చేయండి",
+  "Password protected": "పాస్‌వర్డ్ రక్షణ",
+  "Port, host:port or container": "పోర్ట్, హోస్ట్:పోర్ట్ లేదా కంటైనర్",
+  "Subdomain (optional)": "సబ్‌డొమైన్ (ఐచ్ఛికం)",
+  "Generate new passcode": "కొత్త కోడ్ తయారు చేయి",
+  "Visitors will need this passcode to open the link.": "లింక్ తెరవడానికి సందర్శకులకు ఈ పాస్‌కోడ్ అవసరం అవుతుంది.",
+  "Password protected · Visitors need your passcode to open this link.": "పాస్‌వర్డ్ రక్షణ · ఈ లింక్ తెరవడానికి సందర్శకులకు మీ పాస్‌కోడ్ అవసరం.",
+  "Enter new passcode or user:password": "కొత్త పాస్‌కోడ్ లేదా యూజర్:పాస్‌వర్డ్ నమోదు చేయండి",
+  "Share {name} with a password": "{name}ను పాస్‌వర్డ్‌తో షేర్ చేయి"
 }

@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "S'actualitza al lloc — no cal reiniciar cap contenidor ni Kiri.",
   "Newest first": "Més recents primer",
   "Oldest first": "Més antics primer",
-  "This distro runs the engine.": "Aquesta distribució executa el motor."
+  "This distro runs the engine.": "Aquesta distribució executa el motor.",
+  "Share with password…": "Comparteix amb contrasenya…",
+  "Require password": "Demana contrasenya",
+  "Passcode or user:password": "Codi d'accés o usuari:contrasenya",
+  "Enter a passcode or user:password": "Introduïu un codi o usuari:contrasenya",
+  "Password protected": "Protegit amb contrasenya",
+  "Port, host:port or container": "Port, amfitrió:port o contenidor",
+  "Subdomain (optional)": "Subdomini (opcional)",
+  "Generate new passcode": "Genera un codi nou",
+  "Visitors will need this passcode to open the link.": "Els visitants necessitaran aquest codi per obrir l'enllaç.",
+  "Password protected · Visitors need your passcode to open this link.": "Protegit amb contrasenya · Els visitants necessiten el vostre codi per obrir aquest enllaç.",
+  "Enter new passcode or user:password": "Introduïu un codi nou o usuari:contrasenya",
+  "Share {name} with a password": "Comparteix {name} amb contrasenya"
 }

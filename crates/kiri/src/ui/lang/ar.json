@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "يتحدّث في مكانه — لا حاجة لإعادة تشغيل الحاويات أو Kiri.",
   "Newest first": "الأحدث أولًا",
   "Oldest first": "الأقدم أولًا",
-  "This distro runs the engine.": "تُشغِّل هذه التوزيعة المحرّك."
+  "This distro runs the engine.": "تُشغِّل هذه التوزيعة المحرّك.",
+  "Share with password…": "مشاركة بكلمة مرور…",
+  "Require password": "طلب كلمة مرور",
+  "Passcode or user:password": "رمز مرور أو مستخدم:كلمة_المرور",
+  "Enter a passcode or user:password": "أدخل رمز مرور أو مستخدم:كلمة_المرور",
+  "Password protected": "محمي بكلمة مرور",
+  "Port, host:port or container": "المنفذ أو المضيف:المنفذ أو الحاوية",
+  "Subdomain (optional)": "نطاق فرعي (اختياري)",
+  "Generate new passcode": "إنشاء رمز مرور جديد",
+  "Visitors will need this passcode to open the link.": "سيحتاج الزوار إلى رمز المرور هذا لفتح الرابط.",
+  "Password protected · Visitors need your passcode to open this link.": "محمي بكلمة مرور · يحتاج الزوار إلى رمز المرور لفتح هذا الرابط.",
+  "Enter new passcode or user:password": "أدخل رمز مرور جديدًا أو مستخدم:كلمة_المرور",
+  "Share {name} with a password": "مشاركة {name} بكلمة مرور"
 }

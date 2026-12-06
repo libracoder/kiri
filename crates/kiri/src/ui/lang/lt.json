@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Atnaujinama vietoje — nereikia iš naujo paleisti nei konteinerių, nei Kiri.",
   "Newest first": "Naujausi pirmiau",
   "Oldest first": "Seniausi pirmiau",
-  "This distro runs the engine.": "Ši distribucija vykdo variklį."
+  "This distro runs the engine.": "Ši distribucija vykdo variklį.",
+  "Share with password…": "Bendrinti su slaptažodžiu…",
+  "Require password": "Reikalauti slaptažodžio",
+  "Passcode or user:password": "Prieigos kodas arba naudotojas:slaptažodis",
+  "Enter a passcode or user:password": "Įveskite kodą arba naudotojas:slaptažodis",
+  "Password protected": "Apsaugota",
+  "Port, host:port or container": "Prievadas, serveris:prievadas ar konteineris",
+  "Subdomain (optional)": "Subdomenas (nebūtinas)",
+  "Generate new passcode": "Sukurti naują kodą",
+  "Visitors will need this passcode to open the link.": "Lankytojams reikės šio kodo norint atidaryti nuorodą.",
+  "Password protected · Visitors need your passcode to open this link.": "Apsaugota slaptažodžiu · Lankytojams šiai nuorodai reikės jūsų kodo.",
+  "Enter new passcode or user:password": "Įveskite naują kodą arba naudotojas:slaptažodis",
+  "Share {name} with a password": "Bendrinti {name} su slaptažodžiu"
 }

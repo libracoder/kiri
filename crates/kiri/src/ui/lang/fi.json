@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Päivittyy suoraan — kontteja tai Kiriä ei tarvitse käynnistää uudelleen.",
   "Newest first": "Uusin ensin",
   "Oldest first": "Vanhin ensin",
-  "This distro runs the engine.": "Tämä jakelu ajaa moottoria."
+  "This distro runs the engine.": "Tämä jakelu ajaa moottoria.",
+  "Share with password…": "Jaa salasanalla…",
+  "Require password": "Vaadi salasana",
+  "Passcode or user:password": "Pääsykoodi tai käyttäjä:salasana",
+  "Enter a passcode or user:password": "Anna pääsykoodi tai käyttäjä:salasana",
+  "Password protected": "Suojattu",
+  "Port, host:port or container": "Portti, isäntä:portti tai kontti",
+  "Subdomain (optional)": "Aliverkkotunnus (valinnainen)",
+  "Generate new passcode": "Luo uusi koodi",
+  "Visitors will need this passcode to open the link.": "Vierailijat tarvitsevat tämän koodin avatakseen linkin.",
+  "Password protected · Visitors need your passcode to open this link.": "Suojattu · Vierailijat tarvitsevat koodisi tämän linkin avaamiseen.",
+  "Enter new passcode or user:password": "Anna uusi koodi tai käyttäjä:salasana",
+  "Share {name} with a password": "Jaa {name} salasanalla"
 }

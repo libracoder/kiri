@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "原地即時更新 — 無需重新啟動容器或 Kiri。",
   "Newest first": "最新的在前",
   "Oldest first": "最舊的在前",
-  "This distro runs the engine.": "此發行版執行引擎。"
+  "This distro runs the engine.": "此發行版執行引擎。",
+  "Share with password…": "以密碼分享…",
+  "Require password": "需要密碼",
+  "Passcode or user:password": "通行碼或 使用者:密碼",
+  "Enter a passcode or user:password": "輸入通行碼或 使用者:密碼",
+  "Password protected": "已設密碼",
+  "Port, host:port or container": "連接埠、主機:連接埠 或容器",
+  "Subdomain (optional)": "子網域（選填）",
+  "Generate new passcode": "產生新通行碼",
+  "Visitors will need this passcode to open the link.": "訪客需要此通行碼才能開啟連結。",
+  "Password protected · Visitors need your passcode to open this link.": "已設密碼 · 訪客需要您的通行碼才能開啟此連結。",
+  "Enter new passcode or user:password": "輸入新通行碼或 使用者:密碼",
+  "Share {name} with a password": "以密碼分享 {name}"
 }

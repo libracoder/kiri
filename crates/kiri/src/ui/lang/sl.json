@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Posodobi se na mestu — ponovni zagon kontejnerjev ali Kiri ni potreben.",
   "Newest first": "Najnovejši najprej",
   "Oldest first": "Najstarejši najprej",
-  "This distro runs the engine.": "Ta distribucija poganja pogon."
+  "This distro runs the engine.": "Ta distribucija poganja pogon.",
+  "Share with password…": "Deli z geslom…",
+  "Require password": "Zahtevaj geslo",
+  "Passcode or user:password": "Koda ali uporabnik:geslo",
+  "Enter a passcode or user:password": "Vnesite kodo ali uporabnik:geslo",
+  "Password protected": "Zaščiteno z geslom",
+  "Port, host:port or container": "Vrata, gostitelj:vrata ali vsebnik",
+  "Subdomain (optional)": "Poddomena (izbirno)",
+  "Generate new passcode": "Ustvari novo kodo",
+  "Visitors will need this passcode to open the link.": "Obiskovalci bodo za odprtje povezave potrebovali to kodo.",
+  "Password protected · Visitors need your passcode to open this link.": "Zaščiteno z geslom · Obiskovalci za to povezavo potrebujejo vašo kodo.",
+  "Enter new passcode or user:password": "Vnesite novo kodo ali uporabnik:geslo",
+  "Share {name} with a password": "Deli {name} z geslom"
 }

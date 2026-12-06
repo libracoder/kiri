@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Ενημερώνεται επιτόπου — δεν απαιτείται επανεκκίνηση κοντέινερ ή Kiri.",
   "Newest first": "Νεότερα πρώτα",
   "Oldest first": "Παλαιότερα πρώτα",
-  "This distro runs the engine.": "Αυτή η διανομή εκτελεί τη μηχανή."
+  "This distro runs the engine.": "Αυτή η διανομή εκτελεί τη μηχανή.",
+  "Share with password…": "Κοινή χρήση με κωδικό…",
+  "Require password": "Απαίτηση κωδικού",
+  "Passcode or user:password": "Κωδικός πρόσβασης ή χρήστης:κωδικός",
+  "Enter a passcode or user:password": "Εισαγάγετε κωδικό ή χρήστης:κωδικός",
+  "Password protected": "Με κωδικό",
+  "Port, host:port or container": "Θύρα, κεντρικός_υπολογιστής:θύρα ή κοντέινερ",
+  "Subdomain (optional)": "Υποτομέας (προαιρετικό)",
+  "Generate new passcode": "Δημιουργία νέου κωδικού",
+  "Visitors will need this passcode to open the link.": "Οι επισκέπτες θα χρειαστούν αυτόν τον κωδικό για να ανοίξουν τον σύνδεσμο.",
+  "Password protected · Visitors need your passcode to open this link.": "Με κωδικό · Οι επισκέπτες χρειάζονται τον κωδικό σας για να ανοίξουν αυτόν τον σύνδεσμο.",
+  "Enter new passcode or user:password": "Εισαγάγετε νέο κωδικό ή χρήστης:κωδικός",
+  "Share {name} with a password": "Κοινή χρήση του {name} με κωδικό"
 }

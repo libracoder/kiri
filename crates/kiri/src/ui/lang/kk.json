@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "Орнында жаңартылады — контейнерлерді де, Kiri-ді де қайта іске қосу қажет емес.",
   "Newest first": "Ең жаңасы алдымен",
   "Oldest first": "Ең ескісі алдымен",
-  "This distro runs the engine.": "Бұл дистрибутив қозғалтқышты іске қосады."
+  "This distro runs the engine.": "Бұл дистрибутив қозғалтқышты іске қосады.",
+  "Share with password…": "Құпиясөзбен бөлісу…",
+  "Require password": "Құпиясөз сұрау",
+  "Passcode or user:password": "Кіру коды немесе пайдаланушы:құпиясөз",
+  "Enter a passcode or user:password": "Кіру кодын немесе пайдаланушы:құпиясөзді енгізіңіз",
+  "Password protected": "Құпиясөзбен қорғалған",
+  "Port, host:port or container": "Порт, хост:порт немесе контейнер",
+  "Subdomain (optional)": "Қосалқы домен (міндетті емес)",
+  "Generate new passcode": "Жаңа код жасау",
+  "Visitors will need this passcode to open the link.": "Келушілер сілтемені ашу үшін осы кодты енгізуі керек.",
+  "Password protected · Visitors need your passcode to open this link.": "Құпиясөзбен қорғалған · Бұл сілтемені ашу үшін келушілерге кодыңыз қажет.",
+  "Enter new passcode or user:password": "Жаңа код немесе пайдаланушы:құпиясөзді енгізіңіз",
+  "Share {name} with a password": "{name} контейнерін құпиясөзбен бөлісу"
 }

@@ -2081,5 +2081,17 @@
   "Updates in place — no container or Kiri restart needed.": "ອັບເດດຢູ່ກັບທີ່ — ບໍ່ຈຳເປັນຕ້ອງເລີ່ມຄອນເທນເນີ ຫຼື Kiri ໃໝ່.",
   "Newest first": "ໃໝ່ສຸດກ່ອນ",
   "Oldest first": "ເກົ່າສຸດກ່ອນ",
-  "This distro runs the engine.": "WSL distro ນີ້ແລ່ນເອນຈິນ."
+  "This distro runs the engine.": "WSL distro ນີ້ແລ່ນເອນຈິນ.",
+  "Share with password…": "ແບ່ງປັນດ້ວຍລະຫັດຜ່ານ…",
+  "Require password": "ຕ້ອງໃສ່ລະຫັດຜ່ານ",
+  "Passcode or user:password": "ລະຫັດຜ່ານ ຫຼື ຜູ້ໃຊ້:ລະຫັດຜ່ານ",
+  "Enter a passcode or user:password": "ໃສ່ລະຫັດຜ່ານ ຫຼື ຜູ້ໃຊ້:ລະຫັດຜ່ານ",
+  "Password protected": "ປ້ອງກັນດ້ວຍລະຫັດ",
+  "Port, host:port or container": "ພອດ, ໂຮສຕ໌:ພອດ ຫຼື ຄອນເທນເນີ",
+  "Subdomain (optional)": "ໂດເມນຍ່ອຍ (ທາງເລືອກ)",
+  "Generate new passcode": "ສ້າງລະຫັດໃໝ່",
+  "Visitors will need this passcode to open the link.": "ຜູ້ເຂົ້າຊົມຈະຕ້ອງໃຊ້ລະຫັດນີ້ເພື່ອເປີດລິ້ງ.",
+  "Password protected · Visitors need your passcode to open this link.": "ປ້ອງກັນດ້ວຍລະຫັດ · ຜູ້ເຂົ້າຊົມຕ້ອງໃຊ້ລະຫັດຂອງທ່ານເພື່ອເປີດລິ້ງນີ້.",
+  "Enter new passcode or user:password": "ໃສ່ລະຫັດໃໝ່ ຫຼື ຜູ້ໃຊ້:ລະຫັດຜ່ານ",
+  "Share {name} with a password": "ແບ່ງປັນ {name} ດ້ວຍລະຫັດຜ່ານ"
 }

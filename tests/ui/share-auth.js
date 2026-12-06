@@ -1,0 +1,158 @@
+// Password protection for Kiri Share: Share view form, generated passcode,
+// container menu dialog, lock badges, live sharelock toggle, pause/resume, and
+// sign-in queuing.
+kiri.on({ type: "status", version: "0.1.4", dev: true, share: true, app: "Kiri Dev", ours: "kiri-dev", context: "kiri-dev" });
+const R = [];
+const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
+const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m + ": got " + JSON.stringify(a) + " want " + JSON.stringify(b)); };
+
+t("Share form: Require password reveals generated passcode, Copy, and sends auth", () => {
+  show("share");
+  eq(!!$("sh-new"), true, "form exists");
+  eq(!!$("sh-pw-val"), false, "passcode input hidden until toggled");
+  $("sh-pw-on").checked = true;
+  $("sh-pw-on").dispatchEvent(new Event("change", { bubbles: true }));
+  const inp = $("sh-pw-val");
+  eq(!!inp, true, "passcode input revealed");
+  const first = inp.value;
+  eq(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(first), true, "generated passcode format: " + first);
+  $("sh-pw-regen").click();
+  const second = $("sh-pw-val").value;
+  eq(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(second) && second !== first, true, "regenerated passcode differs");
+
+  sent.length = 0;
+  $("sh-pw-copy").click();
+  eq(sent.filter((x) => x.type === "copy").map((x) => x.name), [second], "Copy sends generated passcode");
+
+  $("sh-new-target").value = "3000";
+  $("sh-new-target").dispatchEvent(new Event("input", { bubbles: true }));
+  $("sh-new-name").value = "demo";
+  $("sh-new-name").dispatchEvent(new Event("input", { bubbles: true }));
+  $("sh-pw-val").value = "alice:s3cr3t";
+  $("sh-pw-val").dispatchEvent(new Event("input", { bubbles: true }));
+
+  sent.length = 0;
+  $("sh-new").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  const msg = sent.find((x) => x.type === "share");
+  eq([msg.name, msg.value], ["3000", { name: "demo", auth: "alice:s3cr3t" }], "submits share payload with name and auth");
+  eq([$("sh-new-target").value, $("sh-pw-on").checked, !!$("sh-pw-val")], ["", false, false], "resets form after submit");
+});
+
+t("protected state renders Password protected badges without leaking passcode in rows/events", () => {
+  kiri.on({ type: "share", id: 40, source: "3000", target: "localhost:3000", name: "demo", state: "connecting", protected: true });
+  kiri.on({ type: "share", id: 40, state: "live", url: "https://demo-abcd.runkiri.cloud" });
+  const modal = $("sh-modal");
+  eq(!!modal, true, "opens live share modal");
+  eq(modal.querySelector("[data-mpw]")?.checked, true, "modal Require password checked");
+  eq(modal.querySelector("[data-mpwval]")?.value, "alice:s3cr3t", "modal shows in-session passcode for copying");
+  eq(modal.textContent.includes("Password protected"), true, "modal subtitle shows Password protected");
+
+  modal.remove();
+  show("share");
+  const row = document.querySelector('.sh-row[data-shrow="40"]');
+  eq(row.querySelector("b")?.textContent, "3000", "row title keeps bare name inside <b>");
+  eq(row.querySelector(".sh-lock")?.textContent.trim(), "Password protected", "row renders lock badge");
+  eq(row.textContent.includes("s3cr3t"), false, "row must not render secret");
+
+  row.querySelector(".sh-main").click();
+  eq($("sh-panewho")?.querySelector(".sh-lock")?.textContent.trim(), "Password protected", "detail pane renders lock badge");
+  $("sh-pane")?.querySelector("[data-shclose]")?.click();
+
+  shCard("list");
+  eq(document.querySelector('[data-mrow="40"] .sh-lock')?.textContent.trim(), "Password protected", "corner list renders lock badge");
+  $("sh-modal")?.remove();
+});
+
+t("live modal toggles and updates protection via sharelock command", () => {
+  shModal(40);
+  const modal = $("sh-modal");
+  const valInp = modal.querySelector("[data-mpwval]");
+  valInp.value = "next-pass";
+  valInp.dispatchEvent(new Event("input", { bubbles: true }));
+  sent.length = 0;
+  modal.querySelector("[data-mpwset]").click();
+  eq(sent.filter((x) => x.type === "sharelock"), [{ type: "sharelock", cmd: "sharelock", id: "40", value: "next-pass" }], "Save sends string id and new passcode");
+
+  sent.length = 0;
+  const chk = modal.querySelector("[data-mpw]");
+  chk.checked = false;
+  chk.dispatchEvent(new Event("change", { bubbles: true }));
+  eq(sent.filter((x) => x.type === "sharelock"), [{ type: "sharelock", cmd: "sharelock", id: "40", value: null }], "unchecking sends null to remove protection");
+
+  kiri.on({ type: "share", id: 40, protected: false });
+  eq($("sh-modal").querySelector("[data-mpw]")?.checked, false, "checkbox updates on event");
+  eq(!!$("sh-modal").querySelector("[data-mpwval]"), false, "input hides when unprotected");
+  eq(document.querySelector('.sh-row[data-shrow="40"] .sh-lock'), null, "badge removed when unprotected");
+
+  sent.length = 0;
+  const chk2 = $("sh-modal").querySelector("[data-mpw]");
+  chk2.checked = true;
+  chk2.dispatchEvent(new Event("change", { bubbles: true }));
+  const lockMsg = sent.find((x) => x.type === "sharelock");
+  eq([lockMsg.id, /^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(lockMsg.value)], ["40", true], "re-enabling generates and sends passcode");
+  kiri.on({ type: "share", id: 40, protected: true });
+  eq(!!$("sh-modal").querySelector("[data-mpwval]")?.value, true, "modal displays new generated passcode");
+  sent.length = 0;
+  $("sh-modal").querySelector("[data-mpwcopy]").click();
+  eq(sent.filter((x) => x.type === "copy").map((x) => x.name), [lockMsg.value], "Copy button copies live passcode");
+  $("sh-modal").remove();
+});
+
+t("pause and resume on a protected link keeps protection instead of dropping it", () => {
+  show("share");
+  const curPass = sh.pass.get(40);
+  eq(!!curPass, true, "in-memory passcode present before pause");
+  document.querySelector('[data-shpause="40"]').click();
+  kiri.on({ type: "share", id: 40, state: "ended" });
+  sent.length = 0;
+  document.querySelector('[data-shresume="40"]').click();
+  const res = sent.find((x) => x.type === "share");
+  eq([res.name, res.value], ["3000", { name: "demo-abcd", auth: curPass }], "resume preserves subdomain and passcode");
+  kiri.on({ type: "share", id: 41, source: "3000", target: "localhost:3000", state: "connecting", protected: true });
+  eq(sh.items.has(40), false, "old paused row replaced");
+  eq(sh.pass.get(41), curPass, "resumed link inherits saved passcode");
+});
+
+t("container Share with password button opens dialog and queues auth for sign-in", () => {
+  const c = { Id: "c9", Names: ["/notes"], Image: "nginx:alpine", State: "running", Status: "Up 5 mins", Created: Date.now() / 1000 - 300, Ports: [{ PublicPort: 9090, PrivatePort: 80, Type: "tcp" }], Labels: {} };
+  ui.containers.push(c);
+  show("containers");
+  openDetail("c9");
+  const pwBtn = document.querySelector('#content .dacts [data-sharepw="c9"]');
+  eq([!!pwBtn, pwBtn?.getAttribute("aria-label")], [true, "Share with password…"], "lock share button present on container detail");
+  pwBtn.click();
+  const dlg = $("sh-askdlg");
+  eq(!!dlg, true, "password dialog opened");
+  const dlgInp = $("sh-dlg-pwval");
+  eq(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(dlgInp.value), true, "dialog pre-filled with generated passcode");
+  dlgInp.value = "team-code";
+
+  // Simulate signed-out user: confirm opens sign-in and keeps pending auth until shareaccount arrives.
+  sh.account = { signedIn: false };
+  sent.length = 0;
+  dlg.querySelector("[data-go]").click();
+  eq(!!$("sh-askdlg"), false, "dialog closed");
+  eq([sh.pending, sent.filter((x) => x.type === "share").length], ["notes", 0], "queues share waiting for sign-in");
+  $("sh-signin")?.remove();
+  kiri.on({ type: "shareaccount", signedIn: true, login: "octo", session: "s1" });
+  const msg = sent.find((x) => x.type === "share" && x.name === "notes");
+  eq(msg?.value, { name: "", auth: "team-code" }, "completing sign-in starts share with queued password");
+});
+
+t("Kubernetes pod prompt also supports Require password", () => {
+  const p = { ns: "default", name: "solo", ip: "10.42.0.50", labels: {}, status: "Running", phase: "Running", ready: "1/1", allReady: true, restarts: 0, containers: [{ name: "app", image: "nginx", state: "running", ports: [{ containerPort: 8080, protocol: "TCP" }] }] };
+  k8s.pods = [p];
+  sh.account = { signedIn: true };
+  sent.length = 0;
+  kConfirmPod(p, [{ port: 8080 }]);
+  eq($("k-pod-pwrow")?.hidden, true, "pod password row hidden initially");
+  $("k-pod-pw").checked = true;
+  $("k-pod-pw").dispatchEvent(new Event("change", { bubbles: true }));
+  eq($("k-pod-pwrow")?.hidden, false, "pod password row reveals when checked");
+  $("k-pod-pwval").value = "pod-secret";
+  document.querySelector(".scrim .dialog [data-go]").click();
+  const kmsg = sent.find((x) => x.type === "k8sshare");
+  eq(kmsg?.value?.auth, "pod-secret", "k8sshare payload includes auth");
+});
+
+report(R);
