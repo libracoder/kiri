@@ -177,14 +177,33 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
         recs.pods.insert(id.clone(), rec);
         Ok(())
     })?;
-    let holder_cg = format!("{}/{}", effective_cgroup_parent(&linux.cgroup_parent)?, id);
+    let cg_parent = effective_cgroup_parent(&linux.cgroup_parent)?;
+    let holder_cg = format!("{cg_parent}/{id}");
     ctx.cgroups.register(&id, &holder_cg);
+    #[cfg(target_os = "linux")]
+    let keeper_started = if crate::node::node_mode() {
+        if let Err(e) = ctx.keepers.start_for_pod(&ctx.engine, &id, &cg_parent) {
+            ctx.cgroups.unregister(&id);
+            let _ = ctx.cri.store.mutate(|recs| {
+                recs.pods.remove(&id);
+                Ok(())
+            });
+            return Err(Status::failed_precondition(format!("pod keeper: {e}")));
+        }
+        true
+    } else {
+        false
+    };
     let started = ctx.engine.create_owned(&id, spec, Vec::new()).and_then(|()| ctx.engine.start_owned(&id));
     if let Err(e) = started {
         let _ = ctx.engine.kill(&key(&id), 9);
         let _ = ctx.engine.forget_owned(&id);
         ctx.cgroups.unregister(&id);
         ctx.engine.remove_writable(&id);
+        #[cfg(target_os = "linux")]
+        if keeper_started {
+            let _ = ctx.keepers.stop_for_pod(&id);
+        }
         let _ = ctx.cri.store.mutate(|recs| {
             recs.pods.remove(&id);
             Ok(())
@@ -222,6 +241,10 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
     }
     if holder_running(ctx, &pod.id) {
         ctx.engine.stop(&key(&pod.id), Duration::from_secs(2)).map_err(engine_err)?;
+    }
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode() {
+        let _ = ctx.keepers.stop_for_pod(&pod.id);
     }
     ctx.cgroups.unregister(&pod.id);
     ctx.cri.store.mutate(|recs| {

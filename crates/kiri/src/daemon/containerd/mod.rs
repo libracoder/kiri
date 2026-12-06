@@ -93,6 +93,9 @@ pub struct Ctx {
     /// Registered container cgroups for Linux engine-peer classification.
     #[allow(dead_code)]
     pub cgroups: Cgroups,
+    /// Per-pod keepers and `/run/kiri-keeper/daemon.lock` on Linux nodes (Piece 3k-4).
+    #[allow(dead_code)]
+    pub keepers: super::keepers::Keepers,
 }
 
 /// Registered container cgroup v2 paths (`container_id -> normalized path`
@@ -165,7 +168,14 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     let meta = engine.meta.clone();
     let uuid = server_uuid(engine.store.root())?;
     let cri = super::cri::State::open(engine.store.root());
-    let ctx = Arc::new(Ctx { engine, meta, uuid, cri, streams: streaming::Registry::default(), cgroups: Cgroups::default() });
+    let keepers = super::keepers::Keepers::default();
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode()
+        && let Err(e) = keepers.ensure_daemon_lock()
+    {
+        diag::warn!("acquiring node keeper daemon.lock", error = e);
+    }
+    let ctx = Arc::new(Ctx { engine, meta, uuid, cri, streams: streaming::Registry::default(), cgroups: Cgroups::default(), keepers });
     tasks::install(&ctx);
     super::cri::install(&ctx);
     // Views of snapshots that are gone (a crash, an older run).

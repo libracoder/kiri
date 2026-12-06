@@ -4,8 +4,9 @@
 //! `h<port>.sock`. Everything above this module is unchanged.
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
@@ -23,6 +24,10 @@ pub struct Config {
     pub memory_mib: u64,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
+    /// Optional `O_PATH` descriptor pinned to the agent binary at daemon start
+    /// (design.md K1, Piece 3k-4): executed via `/proc/self/fd/<n>` so an
+    /// upgrade replacing the on-disk file still launches the daemon's own inode.
+    pub initrd_fd: Option<OwnedFd>,
     pub cmdline: String,
     pub console: Option<OwnedFd>,
     pub agent_port: u32,
@@ -140,7 +145,24 @@ impl Vm {
                 let _ = tx.send(Event::GuestConnected(OwnedFd::from(s)));
             }
         })?;
-        let mut cmd = Command::new(&cfg.initrd);
+        let mut cmd = if let Some(ref fd) = cfg.initrd_fd {
+            let raw = fd.as_raw_fd();
+            let mut c = Command::new(format!("/proc/self/fd/{raw}"));
+            c.arg0("kiri-init");
+            // SAFETY: only async-signal-safe `fcntl(F_SETFD, 0)` in child so
+            // `/proc/self/fd/<raw>` stays open across `execve` resolution.
+            unsafe {
+                c.pre_exec(move || {
+                    if libc::fcntl(raw, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            c
+        } else {
+            Command::new(&cfg.initrd)
+        };
         cmd.args(cfg.cmdline.split_whitespace().filter(|w| !w.starts_with("kiri.mirror_port=")))
             .env("KIRI_AGENT_DIR", &dir)
             .env_remove("KIRI_SOCKET");
@@ -155,6 +177,7 @@ impl Vm {
             cmd.stdout(std::process::Stdio::null());
         }
         let child = Arc::new(Mutex::new(cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("starting {}: {e}", cfg.initrd.display())))?));
+        drop(cfg.initrd_fd);
         let stopped = Arc::new(Mutex::new(OnStop::default()));
         watch(child.clone(), sender, stopped.clone())?;
         Ok(Vm { dir, child, events, closing: Arc::new(AtomicBool::new(false)), retired: false, stopped })

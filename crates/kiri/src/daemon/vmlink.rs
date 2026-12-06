@@ -40,6 +40,7 @@ pub enum Reply {
     Uplink([u8; 4], [u8; 4]),
     DiskUsage { in_use: u64, capacity: u64 },
     DiskTrimmed { trimmed: u64, in_use: u64, capacity: u64 },
+    KeeperStarted { pod_id: String, pid: u32, starttime: u64 },
     Error(String),
 }
 
@@ -442,6 +443,7 @@ impl Channel {
                     Ok(Msg::Uplink { ip, gateway }) => Reply::Uplink(ip, gateway),
                     Ok(Msg::DiskUsage { in_use, capacity }) => Reply::DiskUsage { in_use, capacity },
                     Ok(Msg::DiskTrimmed { trimmed, in_use, capacity }) => Reply::DiskTrimmed { trimmed, in_use, capacity },
+                    Ok(Msg::KeeperStarted { pod_id, pid, starttime }) => Reply::KeeperStarted { pod_id: pod_id.to_owned(), pid, starttime },
                     Ok(Msg::Error(e)) => Reply::Error(e.to_owned()),
                     Ok(other) => Reply::Error(format!("unexpected message from guest: {other:?}")),
                     Err(e) => Reply::Error(format!("bad frame from guest: {e:?}")),
@@ -868,6 +870,17 @@ impl VmLink {
     /// Lets a container started with `run_flags::HOLD` exec its program.
     pub fn go(&self, id: &str) -> io::Result<()> {
         self.ack(|o| Msg::Go { id }.encode(o))
+    }
+
+    /// Asks the node agent to double-fork and exec a per-pod keeper for
+    /// `pod_id`, returning its `(pid, starttime)` once `ctl.sock` is listening.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn spawn_keeper(&self, pod_id: &str, cgroup_parent: &str) -> io::Result<(u32, u64)> {
+        match self.call(|o| Msg::SpawnKeeper { pod_id, cgroup_parent }.encode(o), None)? {
+            Reply::KeeperStarted { pod_id: got, pid, starttime } if got == pod_id => Ok((pid, starttime)),
+            Reply::KeeperStarted { pod_id: got, .. } => Err(io::Error::other(format!("spawn_keeper pod mismatch: got {got}, expected {pod_id}"))),
+            other => Err(io::Error::other(format!("expected KeeperStarted, got {other:?}"))),
+        }
     }
 
     pub fn update(&self, id: &str, limits: kiri_proto::Limits) -> io::Result<()> {

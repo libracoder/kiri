@@ -40,6 +40,7 @@ mod hostetc;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod hostroots;
 mod hostopts;
+pub(crate) mod keepers;
 mod spec;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod localtime;
@@ -405,6 +406,12 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     });
     // containerd's API and the CRI, on a socket beside docker.sock. The
     // Docker API does not depend on it: if it cannot start, say so and go on.
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode()
+        && let Err(e) = crate::guest::pin_agent_binary()
+    {
+        diag::warn!("pinning kiri-init descriptor", error = e);
+    }
     let ctrd_socket = match containerd::start(engine.clone()) {
         Ok(path) => {
             diag::info!("containerd API", socket = format!("unix://{}", path.display()));

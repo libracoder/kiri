@@ -6147,6 +6147,12 @@ impl Engine {
         Ok(self.container_link(id)?.go(id)?)
     }
 
+    /// Asks the node agent to spawn a per-pod keeper for `pod_id` (Piece 3k-4).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn spawn_keeper(&self, pod_id: &str, cgroup_parent: &str) -> Result<(u32, u64), Error> {
+        Ok(self.vm()?.spawn_keeper(pod_id, cgroup_parent)?)
+    }
+
     /// Forgets a task's container that is not running. Its writable layer
     /// stays: it belongs to the snapshot.
     pub fn forget_owned(&self, id: &str) -> Result<(), Error> {
