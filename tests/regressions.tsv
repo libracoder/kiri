@@ -683,3 +683,4 @@ crates/kiri/src/run.rs::ensure_layers_does_not_trust_or_evict_uncommitted_stagin
 crates/kiri-win/src/storage.rs::diskpart_unicode_alias_handles_non_oem_paths_and_cleans_up	#1194	kiri-admin.ps1 -CompactVhdx and compact_vhdx_diskpart_direct wrote diskpart /s scripts in OEMCP, mangling non-OEM Unicode paths to '?' on Windows 11 Home
 crates/kiri-win/src/setup.rs::saved_from_accepts_leading_utf8_bom	#1130	kiri-win setup::saved_from failed serde_json::from_slice and fell back to done=false when setup.json carried a leading UTF-8 BOM (EF BB BF)
 tests/ui/ports-popmenu.js	#1204	the Containers list linked only the first published port, and "+N more" left the list for the details pane, so a container's other ports (often its web page) could not be opened or copied from the list; in a narrow Ports column "+N more" was also cut off
+tests/ui/compose-as-containers.js	#1236	Compose project removal squeezed the spinner in the more button into an oval

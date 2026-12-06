@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1236 UI: keep the Compose removal spinner circular (unreleased)
+- Fixes: no issue (#1236; `.btn.more.rolling` kept `gap: 7px` from `.btn` and `font-size: var(--fs)` from `.btn.sm` with `color: transparent` while `.btn:is(.ic, .more).rolling::after` lacked `flex: none` and `box-sizing: border-box`, so the ellipsis text and flex gap compressed the `::after` ring horizontally into an off-centre oval during Compose project removal and restart; collapses `.btn.more.rolling` text and gap with `font-size: 0em; gap: 0; color: transparent;` and sets `flex: none; box-sizing: border-box;` on `.btn:is(.ic, .more).rolling::after`)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/compose-as-containers.js`
+
 ### #1194 & #1130 follow-up Windows: support non-OEM Unicode `diskpart` paths, UTF-8 BOM `setup.json`, and Windows `kiri-image` tests (unreleased)
 - Fixes: #1194 follow-up and #1130 follow-up (`contrib/windows/kiri-admin.ps1 -CompactVhdx -NoOptimizeVhd` and `crates/kiri-win/src/storage.rs::compact_vhdx_diskpart_direct` wrote `diskpart /s` scripts in `OEMCP`, turning non-OEM Unicode characters such as Japanese directory or file names into `?` and failing compaction on Windows 11 Home, because `diskpart /s` reads script contents in `OEMCP` and rejects UTF-16/UTF-8; aliases non-OEM paths through temporary ASCII NTFS directory junctions or hardlinks with `finally`/`Drop` cleanup; `crates/kiri-win/src/setup.rs::saved_from` and `crates/kiri/src/wsl.rs::distro_from_setup_json` now strip a leading UTF-8 BOM (`EF BB BF`) before `serde_json::from_slice`; gates Unix-only `kiri-image` `store.rs` tests with `#[cfg(unix)]`, implements Win32 `proc::alive` via `OpenProcess`, opens `finish_ingest_file_opts` writable before `sync_all()` and drops the handle before rename, skips unsupported directory `FlushFileBuffers` in `sync_blobs` on non-Unix, drains `Content-Length` in `serve_recording`, and isolates `the_scheme_cache_is_bounded_and_remembers_failures` from the shared global `SCHEMES` cache)
 - Caused: none known

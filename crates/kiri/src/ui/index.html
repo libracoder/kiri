@@ -1109,8 +1109,8 @@ td.actions .acts-row > * { flex: none; }
 /* A spinner is the ring alone, never in a button's box. */
 .btn:is(.ic, .more).rolling { pointer-events: none; border-color: transparent; background: none; box-shadow: none; }
 .btn.ic.rolling svg { display: none; }
-.btn.more.rolling { display: inline-flex; align-items: center; justify-content: center; color: transparent; }
-.btn:is(.ic, .more).rolling::after { content: ""; width: 13px; height: 13px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--sun) 25%, transparent); border-top-color: var(--sun-text); animation: spin .9s linear infinite; }
+.btn.more.rolling { font-size: 0em; gap: 0; color: transparent; }
+.btn:is(.ic, .more).rolling::after { content: ""; flex: none; box-sizing: border-box; width: 13px; height: 13px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--sun) 25%, transparent); border-top-color: var(--sun-text); animation: spin .9s linear infinite; }
 /* Open, held in place but unusable: the row keeps its shape and the column doesn't jump. */
 .btn.ghost:disabled { opacity: .22; }
 /* A button for something managed elsewhere: dimmed, and a click goes there. */
