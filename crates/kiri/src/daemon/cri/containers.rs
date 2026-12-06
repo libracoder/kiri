@@ -1078,6 +1078,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let tty = c.tty;
     let apparmor = c.apparmor.clone();
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
+    let cg_parent_saved = cg_parent.clone();
     let id = c.id.clone();
     #[cfg(target_os = "linux")]
     let (link_id, keeper_pod_id) = if crate::node::node_mode() {
@@ -1142,6 +1143,24 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
         let _ = tasks::remove(ctx, NS, &id);
     }
     tasks::create_own(ctx, NS, &id, c.tty, own, peer)?;
+    // Piece 3r-1: persist the engine container's id, adjusted Spec, layers, and
+    // cgroup in cri.json so a restarted daemon can rebuild Engine + tasks and
+    // retain layers without touching running containers.
+    if let Some(eid) = tasks::engine_id(NS, &id, "") {
+        let key = format!("{}{eid}", engine::OWNED_KEY);
+        if let Ok((saved_spec, saved_layers)) = ctx.engine.with(&key, |ec| (ec.spec.clone(), ec.layers.clone())) {
+            let ctr_cg = format!("{cg_parent_saved}/{eid}");
+            let _ = ctx.cri.store.mutate(|recs| {
+                if let Some(rec) = recs.containers.get_mut(&id) {
+                    rec.engine_id = eid.clone();
+                    rec.engine_spec = Some(saved_spec);
+                    rec.layers = saved_layers;
+                    rec.cgroup = ctr_cg;
+                }
+                Ok(())
+            });
+        }
+    }
     if let Err(e) = tasks::start_task(ctx, NS, &id) {
         let _ = tasks::signal(ctx, NS, &id, "", 9);
         let _ = tasks::remove(ctx, NS, &id);
@@ -1210,7 +1229,19 @@ pub fn stop(ctx: &Ctx, id: &str, timeout: i64) -> Result<(), Status> {
         Err(e) if e.code() == tonic::Code::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let Some(info) = tasks::info(NS, &c.id, "") else { return Ok(()) };
+    let Some(info) = tasks::info(NS, &c.id, "") else {
+        // Piece 3c-2d: if the container's keeper is pending/silent so no task
+        // entry is loaded yet, fall back to checked cgroup.kill on its cgroup.
+        #[cfg(target_os = "linux")]
+        if crate::node::node_mode() && c.state == RUNNING && !c.cgroup.is_empty() {
+            if let Some(pod) = ctx.cri.store.lock().pods.get(&c.pod).cloned() {
+                if let Ok(eff_parent) = super::pods::effective_cgroup_parent(&pod.cgroup_parent) {
+                    let _ = crate::daemon::keepers::cgroup_kill_checked(&c.cgroup, &eff_parent);
+                }
+            }
+        }
+        return Ok(());
+    };
     if !info.running && !info.created {
         return Ok(());
     }
@@ -1223,10 +1254,28 @@ pub fn stop(ctx: &Ctx, id: &str, timeout: i64) -> Result<(), Status> {
             return Ok(());
         }
     }
-    let _ = tasks::signal(ctx, NS, &c.id, "", 9);
+    let kill_res = tasks::signal(ctx, NS, &c.id, "", 9);
     let deadline = Instant::now() + Duration::from_secs(30);
-    match tasks::wait_until(NS, &c.id, "", deadline) {
-        Ok(None) => Err(Status::deadline_exceeded(format!("container {} did not stop", c.id))),
+    let waited = if kill_res.is_ok() {
+        tasks::wait_until(NS, &c.id, "", deadline)
+    } else {
+        Ok(None)
+    };
+    match waited {
+        Ok(None) => {
+            // Piece 3c-2d (K6): silent-keeper fallback — write 1 to checked
+            // cgroup.kill (never a bare PID); the keeper reaps when it wakes.
+            #[cfg(target_os = "linux")]
+            if crate::node::node_mode() && !c.cgroup.is_empty() {
+                if let Some(pod) = ctx.cri.store.lock().pods.get(&c.pod).cloned()
+                    && let Ok(eff_parent) = super::pods::effective_cgroup_parent(&pod.cgroup_parent)
+                    && crate::daemon::keepers::cgroup_kill_checked(&c.cgroup, &eff_parent).is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            Err(Status::deadline_exceeded(format!("container {} did not stop", c.id)))
+        }
         _ => {
             settle(ctx, &c.id);
             Ok(())

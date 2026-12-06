@@ -223,6 +223,54 @@ pub fn signal(ctx: &Ctx, ns: &str, cid: &str, xid: &str, signal: u32) -> Result<
     kill(ctx, ns, cid, xid, signal)
 }
 
+/// Rebuilds a task-table entry for an adopted CRI container on a restarted
+/// node-mode daemon with an empty exec table (design.md K13, Piece 3r-2).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn adopt_own(ns: &str, cid: &str, engine_id: &str, pid: u32, running: bool, paused: bool, terminal: bool) {
+    let state = if paused {
+        State::Paused
+    } else if running {
+        State::Running
+    } else {
+        State::Created
+    };
+    let task = Task {
+        engine_id: engine_id.to_owned(),
+        init: Proc {
+            engine_id: engine_id.to_owned(),
+            pid,
+            state,
+            exit: None,
+            io: (String::new(), String::new(), String::new()),
+            terminal,
+            pio: None,
+        },
+        execs: HashMap::new(),
+        before_pause: State::Running,
+    };
+    lock().insert((ns.to_owned(), cid.to_owned()), task);
+    registry().changed.notify_all();
+}
+
+/// Marks a task init stopped (e.g. after dead-keeper cleanup, Piece 3c-2c)
+/// and wakes any `Wait` callers.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn mark_dead(ns: &str, cid: &str, exit_code: u32) {
+    let mut t = lock();
+    if let Some(task) = t.get_mut(&(ns.to_owned(), cid.to_owned())) {
+        task.init.state = State::Stopped;
+        if task.init.exit.is_none() {
+            task.init.exit = Some((exit_code, meta::now()));
+        }
+        task.init.cancel_io();
+        for (_, x) in task.execs.iter() {
+            x.cancel_io();
+        }
+        task.execs.clear();
+    }
+    registry().changed.notify_all();
+}
+
 /// Deletes a stopped task (or never started one).
 #[allow(clippy::result_large_err)]
 pub fn remove(ctx: &Ctx, ns: &str, cid: &str) -> Result<(), Status> {

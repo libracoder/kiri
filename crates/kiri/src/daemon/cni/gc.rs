@@ -357,9 +357,10 @@ pub fn start_background_tasks(ctx: &Arc<Ctx>) {
     let _ = std::thread::Builder::new()
         .name("kiri-cni-gc".into())
         .spawn(move || {
-            // Run startup cleanup once (after adoption completes, when wired in 3c-2b).
+            // Wait strictly until initial keeper adoption finishes (design.md Q2 / K3 / 4e-1 / 4e-2).
             if let Some(ctx) = weak_ctx.upgrade() {
-                let pending: HashSet<String> = HashSet::new();
+                ctx.keepers.wait_adoption_ready();
+                let pending = ctx.keepers.pending_pod_ids();
                 let _ = cleanup_creating_pods(&ctx);
                 let _ = cleanup_orphan_pod_roots(
                     &crate::daemon::keepers::pods_data_root(),
@@ -384,7 +385,7 @@ pub fn start_background_tasks(ctx: &Arc<Ctx>) {
             loop {
                 std::thread::sleep(GC_INTERVAL);
                 let Some(ctx) = weak_ctx.upgrade() else { break };
-                let pending: HashSet<String> = HashSet::new();
+                let pending = ctx.keepers.pending_pod_ids();
                 if let Some(cni) = ctx.cri.cni() {
                     if let Err(e) = run_cni_gc_once(cni, ctx.cri.store(), &pending) {
                         crate::diag::warn!("periodic CNI GC failed", err = e.to_string());

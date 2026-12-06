@@ -296,6 +296,23 @@ impl KeeperLink {
         }
     }
 
+    pub fn inventory_entries(&self, timeout: Duration) -> Result<Vec<kiri_proto::KeeperInventoryEntry>, KeeperLinkError> {
+        let lines = self.inventory(timeout)?;
+        Ok(lines
+            .iter()
+            .filter_map(|l| kiri_proto::KeeperInventoryEntry::parse_line(l))
+            .collect())
+    }
+
+    /// Sends `Resume` after adoption checks complete so the keeper flushes kept
+    /// exits and resumes live exit reporting (design.md K5, Piece 3c-1).
+    pub fn resume(&self, timeout: Duration) -> Result<(), KeeperLinkError> {
+        match self.call(|o| Msg::Resume.encode(o), timeout)? {
+            KeeperReply::Ack => Ok(()),
+            other => Err(KeeperLinkError::Remote(format!("expected Ack for Resume, got {other:?}"))),
+        }
+    }
+
     /// Sends `Run` with deadline `timeout`. On `DeadlineExceeded`, leaves the
     /// link open and queues a best-effort undo `Remove { id }` (design.md 3i-2).
     pub fn run(&self, id: &str, encode_run: impl FnOnce(&mut Vec<u8>), timeout: Duration) -> Result<(u32, bool), KeeperLinkError> {

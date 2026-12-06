@@ -95,7 +95,7 @@ pub struct Ctx {
     pub cgroups: Cgroups,
     /// Per-pod keepers and `/run/kiri-keeper/daemon.lock` on Linux nodes (Piece 3k-4).
     #[allow(dead_code)]
-    pub keepers: super::keepers::Keepers,
+    pub keepers: Arc<super::keepers::Keepers>,
 }
 
 /// Registered container cgroup v2 paths (`container_id -> normalized path`
@@ -168,7 +168,7 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     let meta = engine.meta.clone();
     let uuid = server_uuid(engine.store.root())?;
     let cri = super::cri::State::open(engine.store.root());
-    let keepers = super::keepers::Keepers::default();
+    let keepers = Arc::new(super::keepers::Keepers::default());
     #[cfg(target_os = "linux")]
     if crate::node::node_mode()
         && let Err(e) = keepers.ensure_daemon_lock()
@@ -213,7 +213,15 @@ fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     let _ = std::fs::remove_file(path);
     let listener = std::os::unix::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    if let Some(group) = std::env::var_os("KIRI_SOCKET_GROUP") {
+    // In Kubernetes node mode, cri.sock stays strictly 0600 root with no group
+    // access (design.md Q4 / Piece 3f-2).
+    #[cfg(target_os = "linux")]
+    let skip_group = crate::node::node_mode();
+    #[cfg(not(target_os = "linux"))]
+    let skip_group = false;
+    if !skip_group
+        && let Some(group) = std::env::var_os("KIRI_SOCKET_GROUP")
+    {
         super::socket_group(path, &group)?;
         #[cfg(target_os = "linux")]
         if let Err(e) = super::access::grant(path, &group.to_string_lossy()) {

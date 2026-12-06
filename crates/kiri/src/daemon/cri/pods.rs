@@ -181,6 +181,8 @@ fn pod_rec(id: String, runtime_handler: String, c: &pb::PodSandboxConfig, md: &p
         cgroup_parent: linux.cgroup_parent.clone(),
         overhead: linux.overhead.as_ref().map(super::containers::record),
         resources: linux.resources.as_ref().map(super::containers::record),
+        holder_spec: None,
+        holder_cgroup: String::new(),
     }
 }
 
@@ -421,7 +423,15 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     #[cfg(not(target_os = "linux"))]
     let link_id = crate::daemon::vmlink::LinkId::AGENT;
 
-    // Step 6: Start the holder on its link (inside the pinned netns for CNI pods).
+    // Step 6: Persist holder Spec & cgroup for restart adoption (Piece 3r-1),
+    // then start the holder on its link (inside the pinned netns for CNI pods).
+    let _ = ctx.cri.store.mutate(|recs| {
+        if let Some(p) = recs.pods.get_mut(&id) {
+            p.holder_spec = Some(spec.clone());
+            p.holder_cgroup = holder_cg.clone();
+        }
+        Ok(())
+    });
     let started = ctx.engine.create_owned_on_link(&id, spec, Vec::new(), link_id).and_then(|()| ctx.engine.start_owned(&id));
     if let Err(e) = started {
         let _ = ctx.engine.kill(&key(&id), 9);
@@ -594,6 +604,14 @@ pub fn remove(ctx: &Ctx, id: &str) -> Result<(), Status> {
 }
 
 fn state(ctx: &Ctx, p: &PodRec) -> i32 {
+    if ctx.keepers.is_silent_for_not_ready(&p.id) {
+        return pb::PodSandboxState::SandboxNotready as i32;
+    }
+    #[cfg(target_os = "linux")]
+    if p.ready && ctx.keepers.pending_pod_ids().contains(&p.id) {
+        // Pending live keeper (< 2 min): answer from cri.json while re-attaching (K6).
+        return pb::PodSandboxState::SandboxReady as i32;
+    }
     if p.ready && holder_running(ctx, &p.id) { pb::PodSandboxState::SandboxReady as i32 } else { pb::PodSandboxState::SandboxNotready as i32 }
 }
 

@@ -31,7 +31,7 @@ mod containers;
 mod image;
 mod logs;
 mod metrics;
-mod pods;
+pub(crate) mod pods;
 mod spdy;
 pub(crate) mod store;
 mod stream;
@@ -92,10 +92,15 @@ impl std::fmt::Debug for State {
 }
 
 impl State {
-    /// The CRI's records in `<data>/containerd/cri.json`.
+    /// The CRI's records in `<data>/containerd/cri.json`. In Linux node mode,
+    /// preserves live pod/container state until keeper adoption reconciles it (3d).
     pub fn open(data: &std::path::Path) -> State {
         let cni = super::cni::node_settings().map(|s| Arc::new(super::cni::Cni::new(s, super::cni::config::Trust::root())));
-        State { store: store::Store::open(data), cni, ..Default::default() }
+        #[cfg(target_os = "linux")]
+        let adopt = crate::node::node_mode();
+        #[cfg(not(target_os = "linux"))]
+        let adopt = false;
+        State { store: store::Store::open_for(data, adopt), cni, ..Default::default() }
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -107,10 +112,51 @@ impl State {
     pub(crate) fn cni(&self) -> Option<&Arc<super::cni::Cni>> {
         self.cni.as_ref()
     }
+
+    /// Re-attaches an attach-only log sink for an adopted node-mode container.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn attach_adopted_log(&self, id: &str, tty: bool) {
+        self.logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_owned())
+            .or_insert_with(|| logs::CriLog::attach_only(tty));
+    }
 }
 
-/// Hears the CRI containers' exits.
+/// Hears the CRI containers' exits, starts node-mode keeper adoption & CNI workers.
 pub fn install(ctx: &Arc<Ctx>) {
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode() {
+        // Provide CRI pod layer digests (cri.json + keeper inventories) to Engine::retained_layers() (R1).
+        let weak_layers = Arc::downgrade(ctx);
+        ctx.engine.set_pod_layers_fn(Box::new(move || {
+            let Some(ctx) = weak_layers.upgrade() else { return Vec::new() };
+            let mut out: Vec<String> = ctx
+                .cri
+                .store
+                .lock()
+                .containers
+                .values()
+                .flat_map(|c| c.layers.iter().cloned())
+                .collect();
+            out.extend(ctx.keepers.inventory_layers());
+            out
+        }));
+        // Handle closed keeper links via liveness-check + live re-attach or dead cleanup (3c-2c, K6).
+        let weak_closed = Arc::downgrade(ctx);
+        ctx.engine.set_keeper_closed_fn(Arc::new(move |link_id| {
+            if let Some(ctx) = weak_closed.upgrade() {
+                ctx.keepers.handle_closed_link(&ctx, link_id);
+            }
+        }));
+        // Run initial keeper adoption in a dedicated startup thread; Status waits
+        // on is_adoption_ready() and CNI GC waits on wait_adoption_ready().
+        let adopt_ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("kiri-keeper-adopt".into()).spawn(move || {
+            adopt_ctx.keepers.adopt_all(&adopt_ctx);
+        });
+    }
     #[cfg(target_os = "linux")]
     if let Some(cni) = &ctx.cri.cni {
         super::cni::watch(Arc::downgrade(cni));
@@ -125,6 +171,11 @@ pub fn install(ctx: &Arc<Ctx>) {
             containers::exited(&ctx, id, code, oom);
         }
     }));
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn emit_event(ctx: &Ctx, id: &str, kind: pb::ContainerEventType) {
+    event(ctx, id, kind);
 }
 
 /// Counts for the leak checks: pods, containers, streaming sessions.
@@ -284,6 +335,15 @@ impl runtime_service_server::RuntimeService for Runtime {
             Some((c, net)) => cni_ready(c, net),
             None => bridge_ready(bridge.is_some()),
         };
+        let adopting = !self.0.keepers.is_adoption_ready();
+        let mut conds = conditions(stopped, network);
+        if adopting && !stopped {
+            if let Some(rt) = conds.iter_mut().find(|c| c.r#type == "RuntimeReady") {
+                rt.status = false;
+                rt.reason = "AdoptionInProgress".into();
+                rt.message = "adopting existing pod keepers".into();
+            }
+        }
         let mut info = HashMap::new();
         if req.get_ref().verbose {
             let pod_cidr = self.0.cri.pod_cidr.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -295,6 +355,7 @@ impl runtime_service_server::RuntimeService for Runtime {
                 "awake": engine.is_awake(),
                 "network": {"bridge": bridge.as_ref().map(|b| &b.0), "subnet": bridge.as_ref().map(|b| &b.1), "podCIDR": pod_cidr},
                 "cgroupDriver": "cgroupfs",
+                "keepers": self.0.keepers.metrics_json(),
                 "cni": cni.as_ref().map(|(c, net)| serde_json::json!({
                     "confDir": c.settings.conf_dir,
                     "binDirs": c.settings.bin_dirs,
@@ -309,7 +370,7 @@ impl runtime_service_server::RuntimeService for Runtime {
             info.insert("config".to_owned(), config.to_string());
         }
         Ok(Response::new(StatusResponse {
-            status: Some(RuntimeStatus { conditions: conditions(stopped, network) }),
+            status: Some(RuntimeStatus { conditions: conds }),
             info,
             // The default handler only. No user namespaces and no recursive
             // read-only mounts yet: said so, not implied.

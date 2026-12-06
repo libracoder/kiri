@@ -3014,6 +3014,15 @@ pub struct Engine {
     disk_dirty: std::sync::atomic::AtomicBool,
     /// Last retained layer digest set seen on boot or live `prune_layers`.
     retained_layers_known: Mutex<Option<HashSet<String>>>,
+    /// True once node-mode keeper adoption has completed (always true outside
+    /// node mode). Gates `retained_layers()` and node-agent `Retain` (R6, K13).
+    adoption_done: std::sync::atomic::AtomicBool,
+    /// Dynamic provider of CRI pod layer digests from `cri.json` + adopted
+    /// keeper inventories so `RetainLayers` always preserves pod layers (R1).
+    pod_layers_fn: Mutex<Option<Box<dyn Fn() -> Vec<String> + Send + Sync>>>,
+    /// Callback invoked when a pod keeper link closes so the daemon checks
+    /// keeper liveness and re-attaches live keepers or cleans dead ones (K6).
+    on_keeper_closed: Mutex<Option<Arc<dyn Fn(LinkId) + Send + Sync>>>,
 }
 
 struct VolumeSizesCache {
@@ -3228,6 +3237,18 @@ impl Engine {
             volume_sizes_cache,
             disk_dirty: std::sync::atomic::AtomicBool::new(false),
             retained_layers_known: Mutex::new(None),
+            adoption_done: std::sync::atomic::AtomicBool::new({
+                #[cfg(all(target_os = "linux", not(test)))]
+                {
+                    !crate::node::node_mode()
+                }
+                #[cfg(not(all(target_os = "linux", not(test))))]
+                {
+                    true
+                }
+            }),
+            pod_layers_fn: Mutex::new(None),
+            on_keeper_closed: Mutex::new(None),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
         engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::clone(&engine))));
@@ -3540,9 +3561,16 @@ impl Engine {
         // gone, unless the container list was damaged: then a container
         // missing from it may still be someone's, and so may the layers only
         // it uses (its image may have been removed since).
-        let keep = self.guest_keeps();
+        let keep = if self.adoption_done.load(std::sync::atomic::Ordering::Acquire) {
+            self.guest_keeps()
+        } else {
+            None
+        };
         match &keep {
             Some(keep) => vm.retain(keep)?,
+            None if !self.adoption_done.load(std::sync::atomic::Ordering::Acquire) => {
+                crate::diag::debug!("deferring node-agent Retain until keeper adoption finishes");
+            }
             None => crate::diag::warn!("kept every container's files and layers: the container list was damaged"),
         }
         // Reconcile host `images.json` against the guest's `.store-id` and
@@ -3655,9 +3683,46 @@ impl Engine {
         }
     }
 
+    /// Registers a provider returning every CRI pod container's layer digests
+    /// (from `cri.json` and adopted keeper inventories, design.md K2 / R1).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_pod_layers_fn(&self, f: Box<dyn Fn() -> Vec<String> + Send + Sync>) {
+        *self.pod_layers_fn.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Registers the handler invoked when a pod keeper link closes (Piece 3c-2c, K6).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_keeper_closed_fn(&self, f: Arc<dyn Fn(LinkId) + Send + Sync>) {
+        *self.on_keeper_closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Marks node-mode keeper adoption complete, opening the `Retain` /
+    /// `RetainLayers` gate (Piece 3r-2, K13 / R6) and running deferred retention
+    /// if the node agent already booted early.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub fn finish_adoption(&self) {
+        self.adoption_done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(vm) = self.awake() {
+            if let Some(keep) = self.guest_keeps() {
+                let _ = vm.retain(&keep);
+            }
+            if let Some(layers) = self.retained_layers() {
+                if vm.retain_layers(&layers).is_ok() && self.record_retained_layers(&layers) > 0 {
+                    self.mark_disk_dirty();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_adoption_done(&self, done: bool) {
+        self.adoption_done.store(done, std::sync::atomic::Ordering::Release);
+    }
+
     /// Translates unsolicited [`super::keeperlink::KeeperEvent`]s from keeper
-    /// `link_id` into engine events (Piece 3b-2b). Until Piece 3c-2c, a closed
-    /// keeper link is treated as `Event::Lost` (matching keepers exiting on EOF).
+    /// `link_id` into engine events. On `Closed`, delegates to the registered
+    /// liveness-check / re-attach handler (Piece 3c-2c, K6) rather than blindly
+    /// marking containers exited.
     #[cfg(unix)]
     pub fn dispatch_keeper_event(&self, link_id: LinkId, ev: super::keeperlink::KeeperEvent<'_>) {
         match ev {
@@ -3669,7 +3734,16 @@ impl Engine {
             }
             super::keeperlink::KeeperEvent::InputConsumed { .. } => {}
             super::keeperlink::KeeperEvent::Closed => {
-                self.on_event(link_id, Event::Lost);
+                let handler = self.on_keeper_closed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(cb) = handler {
+                    // Run on a dedicated short-lived thread so the KeeperLink I/O
+                    // thread never blocks on reconnect / cleanup.
+                    let _ = std::thread::Builder::new().name("kiri-klink-closed".into()).spawn(move || {
+                        cb(link_id);
+                    });
+                } else {
+                    self.on_event(link_id, Event::Lost);
+                }
             }
         }
     }
@@ -4081,6 +4155,11 @@ impl Engine {
     }
 
     fn start_sleeper(self: &Arc<Self>) {
+        // Idle sleep is disabled in Kubernetes node mode (design.md K12, Piece 3s-1).
+        #[cfg(target_os = "linux")]
+        if crate::node::node_mode() {
+            return;
+        }
         let idle: u64 = std::env::var("KIRI_IDLE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
         if idle == 0 {
             return;
@@ -5783,6 +5862,11 @@ impl Engine {
     /// and stopped container's, and every in-flight create's). `None` when
     /// either list is damaged or unreadable: then nothing is deleted (#440).
     pub(super) fn retained_layers(&self) -> Option<Vec<String>> {
+        // Gate every RetainLayers (boot and prune_layers) until node-mode keeper
+        // adoption finishes (design.md K13, R6, Piece 3r-2).
+        if !self.adoption_done.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         if self.keeps_everything() {
             return None;
         }
@@ -5811,6 +5895,10 @@ impl Engine {
         drop(st);
         // And containerd's snapshots'.
         layers.extend(self.meta.snapshot_layers());
+        // And CRI pods' layers from cri.json + adopted keeper inventories (K2, R1).
+        if let Some(ref provider) = *self.pod_layers_fn.lock().unwrap_or_else(|e| e.into_inner()) {
+            layers.extend(provider());
+        }
         Some(layers.into_iter().collect())
     }
 
@@ -6401,6 +6489,73 @@ impl Engine {
                 early_close: false,
                 start_owed: false,
                 paused: false,
+                extra_ips: Vec::new(),
+                first_if: None,
+                extra_ifs: Vec::new(),
+                ip6: None,
+                extra_ip6s: Vec::new(),
+                log,
+                attached: Vec::new(),
+            },
+        );
+        self.owned.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
+        Ok(())
+    }
+
+    /// Rebuilds an owned engine container entry for an adopted CRI holder or
+    /// container after a node-mode daemon restart (design.md K13, Piece 3r-2).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn adopt_owned(
+        &self,
+        id: &str,
+        spec: Spec,
+        layers: Vec<String>,
+        link: LinkId,
+        pid: u32,
+        running: bool,
+        paused: bool,
+    ) -> Result<(), Error> {
+        if spec.owner.is_none() || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::BadRequest("not a task's container".into()));
+        }
+        let mut st = self.lock();
+        let log_dir = super::logfile::dir(self.store.root(), id);
+        let log = Arc::new(Mutex::new(super::logfile::Log::new(
+            log_dir,
+            &super::logfile::LogConfig { kind: "none".into(), ..Default::default() },
+        )));
+        let now = SystemTime::now();
+        st.containers.insert(
+            id.to_owned(),
+            Container {
+                lifecycle: Arc::new(Mutex::new(0)),
+                names_sync: Arc::default(),
+                start_gate: Arc::default(),
+                link,
+                id: id.to_owned(),
+                name: format!("{OWNED_KEY}{id}"),
+                layers,
+                spec,
+                created: now,
+                status: if running { Status::Running } else { Status::Created },
+                started: running.then_some(now),
+                finished: None,
+                exit_code: 0,
+                oom_killed: false,
+                vm_stopped: false,
+                stopped_by_user: false,
+                restart_count: 0,
+                restart_pending: false,
+                exits: 0,
+                size: None,
+                ip: None,
+                pid,
+                forwards: None,
+                live: running,
+                early_input: Vec::new(),
+                early_close: false,
+                start_owed: false,
+                paused,
                 extra_ips: Vec::new(),
                 first_if: None,
                 extra_ifs: Vec::new(),
@@ -9832,6 +9987,48 @@ impl Engine {
         }
         // The syncer stops; the last saves are synced here, and any save
         // after this syncs on its own thread.
+        self.syncer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_records();
+    }
+
+    /// Node-mode clean daemon stop (`systemctl stop`/`restart`, design.md K12,
+    /// Piece 3s-1): saves state, stops only the node agent's containers (Docker
+    /// and containerd-API tasks) and shuts down the node agent, then closes all
+    /// pod keeper links WITHOUT sending `Shutdown` so keepers enter detached
+    /// mode and pods keep running undisturbed.
+    #[cfg(target_os = "linux")]
+    pub fn detach(&self) {
+        crate::diag::info!("node-mode daemon detaching from pod keepers");
+        SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(self.waking.lock().unwrap_or_else(|e| e.into_inner()));
+        // Clear closed-link handler so closing keeper links during detach never
+        // triggers reconnect or dead-keeper cleanup.
+        *self.on_keeper_closed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.save();
+        for log in self.each(|c| Some(c.log.clone())) {
+            lock_log(&log).flush();
+        }
+        // Stop ONLY node-agent containers (`LinkId::AGENT`); leave all keeper pods running.
+        let agent_ids: Vec<String> = self.each_all(|c| (c.status == Status::Running && c.link.is_agent()).then(|| c.id.clone()));
+        if !agent_ids.is_empty()
+            && let Some(vm) = self.awake()
+        {
+            let _ = self.stop_together(&ContainerLink::Vm(vm), &agent_ids, Stopping::Shutdown);
+        }
+        if let Some(vm) = self.awake() {
+            vm.shutdown();
+            if !vm.wait_stopped(Duration::from_secs(10)) {
+                crate::diag::warn!("the node agent did not exit in 10 s; stopped it");
+            }
+        }
+        // Close all keeper links cleanly so keepers transition to detached mode.
+        let keeper_links: Vec<ContainerLink> = self.links.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, l)| l).collect();
+        for link in keeper_links {
+            if let ContainerLink::Keeper(k) = link {
+                k.close();
+            }
+        }
         self.syncer.lock().unwrap_or_else(|e| e.into_inner()).take();
         let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_records();

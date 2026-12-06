@@ -72,6 +72,12 @@ pub struct PodRec {
     pub overhead: Option<Resources>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+    /// Holder engine Spec and effective cgroup saved at create for restart
+    /// adoption (Piece 3r-1, design.md K13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_spec: Option<crate::daemon::engine::Spec>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub holder_cgroup: String,
 }
 
 impl PodRec {
@@ -187,6 +193,16 @@ pub struct CtrRec {
     pub ipc_pod: bool,
     #[serde(default)]
     pub ipc_host: bool,
+    /// Engine state persisted at create for restart adoption and layer
+    /// retention (Piece 3r-1, design.md K13).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_spec: Option<crate::daemon::engine::Spec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cgroup: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -218,29 +234,40 @@ fn load_or_quarantine(path: &Path) -> Option<Records> {
 }
 
 impl Store {
-    /// The records in `<data>/containerd/cri.json`; nothing ran on: pods
-    /// are not ready, running containers have exited.
+    /// The records in `<data>/containerd/cri.json`; outside node mode nothing
+    /// ran on: pods are not ready and running containers have exited.
     pub fn open(data: &Path) -> Store {
+        Self::open_for(data, false)
+    }
+
+    /// Opens `<data>/containerd/cri.json`. When `adopt` is true (node mode,
+    /// Piece 3d), preserves live pod/container state until keeper adoption
+    /// reconciles each pod against its live keeper.
+    pub fn open_for(data: &Path, adopt: bool) -> Store {
         let file = data.join("containerd").join("cri.json");
         let prev = file.with_extension("json.prev");
         let mut recs = load_or_quarantine(&file)
             .or_else(|| load_or_quarantine(&prev))
             .unwrap_or_default();
-        let now = now();
-        for p in recs.pods.values_mut() {
-            p.ready = false;
-        }
-        for c in recs.containers.values_mut() {
-            if c.state == RUNNING {
-                c.state = EXITED;
-                c.exit_code = 255;
-                c.finished = now;
-                c.reason = "Unknown".into();
-                c.message = "the runtime restarted".into();
+        if !adopt {
+            let now = now();
+            for p in recs.pods.values_mut() {
+                p.ready = false;
+            }
+            for c in recs.containers.values_mut() {
+                if c.state == RUNNING {
+                    c.state = EXITED;
+                    c.exit_code = 255;
+                    c.finished = now;
+                    c.reason = "Unknown".into();
+                    c.message = "the runtime restarted".into();
+                }
             }
         }
         let s = Store { file: Some(file), recs: Mutex::new(recs) };
-        let _ = s.save(&s.lock());
+        if !adopt {
+            let _ = s.save(&s.lock());
+        }
         s
     }
 

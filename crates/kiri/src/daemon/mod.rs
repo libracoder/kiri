@@ -227,6 +227,18 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         diag::error!("engine did not start", error = &e);
         std::process::exit(crate::node::EX_CONFIG);
     }
+    // Piece 3v-1 (design.md K11): in node mode, refuse to start against any
+    // live keeper speaking a different KEEPER_PROTOCOL (exit 78 so systemd
+    // RestartPreventExitStatus=78 stops retry loops).
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode()
+        && let Err(mismatch) = keepers::check_all_protocols(&keepers::default_root())
+    {
+        let msg = mismatch.to_string();
+        eprintln!("kiri: {msg}");
+        diag::error!("keeper protocol mismatch", error = &msg);
+        std::process::exit(crate::node::EX_CONFIG);
+    }
     let t0 = Instant::now();
     raise_open_files();
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.
@@ -523,6 +535,13 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         if let Some(s) = &ctrd_socket {
             let _ = std::fs::remove_file(s);
         }
+        #[cfg(target_os = "linux")]
+        if crate::node::node_mode() {
+            on_signal.detach();
+        } else {
+            on_signal.shutdown();
+        }
+        #[cfg(not(target_os = "linux"))]
         on_signal.shutdown();
         // Give the guest a moment to power off before the VM is released.
         std::thread::sleep(std::time::Duration::from_millis(50));
