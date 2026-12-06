@@ -20,7 +20,7 @@ mod caller;
 pub(crate) mod cgroups;
 pub(crate) mod cni;
 mod containerd;
-mod cri;
+pub(crate) mod cri;
 mod daemon_json;
 pub mod dns;
 pub mod tls;

@@ -100,6 +100,9 @@ mod machine;
 // `kiri node enable | disable`: a Linux host as a Kubernetes node.
 #[cfg(any(unix, windows))]
 mod node;
+// `kiri keeper list | check | stop | restart`: per-pod keeper management (Pieces 3s-2, 3v-2).
+#[cfg(any(unix, windows))]
+mod keeper_cli;
 #[cfg(unix)]
 mod registry_cli;
 #[cfg(unix)]
@@ -303,6 +306,8 @@ enum Command<'a> {
     Machine(&'a [String]),
     #[cfg(any(unix, windows))]
     Node(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Keeper(&'a [String]),
     #[cfg(unix)]
     Usb(&'a [String]),
     #[cfg(any(target_os = "macos", windows))]
@@ -391,6 +396,8 @@ impl<'a> Command<'a> {
             Some("machine") => Some(Command::Machine(&args[1..])),
             #[cfg(any(unix, windows))]
             Some("node") => Some(Command::Node(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("keeper") => Some(Command::Keeper(&args[1..])),
             #[cfg(unix)]
             Some("usb") => Some(Command::Usb(&args[1..])),
             #[cfg(any(target_os = "macos", windows))]
@@ -623,6 +630,8 @@ fn main() -> ExitCode {
         Some(Command::Machine(rest)) => machine::run(rest),
         #[cfg(any(unix, windows))]
         Some(Command::Node(rest)) => node::run(rest),
+        #[cfg(any(unix, windows))]
+        Some(Command::Keeper(rest)) => keeper_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Usb(rest)) => usb::run(rest),
         #[cfg(any(target_os = "macos", windows))]

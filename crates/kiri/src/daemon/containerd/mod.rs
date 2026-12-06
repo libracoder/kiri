@@ -576,6 +576,49 @@ pub fn debug() -> serde_json::Value {
     })
 }
 
+/// Stops every Kubernetes node pod through CRI (`StopPodSandbox`), cleans up
+/// any orphaned live keepers, and stops non-CRI node-agent containers
+/// (design.md K12 / Piece 3s-2). Called by `POST /kiri/keeper/stop` from
+/// `kiri keeper stop`.
+pub fn stop_all_node_pods() -> Result<serde_json::Value, crate::daemon::engine::Error> {
+    let Some(ctx) = CTX.get() else {
+        return Ok(serde_json::json!({"stopped_pods": 0, "errors": []}));
+    };
+    let pod_ids: Vec<String> = ctx.cri.store().lock().pods.keys().cloned().collect();
+    let mut stopped_pods = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for pod_id in &pod_ids {
+        match super::cri::pods::stop(ctx, pod_id) {
+            Ok(()) => stopped_pods += 1,
+            Err(e) => errors.push(format!("stop pod {pod_id}: {}", e.message())),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let known: std::collections::HashSet<&str> = pod_ids.iter().map(String::as_str).collect();
+        for rec in crate::daemon::keepers::list_live_keepers(ctx.keepers.root()) {
+            if !known.contains(rec.pod_id.as_str()) {
+                if let Err(e) = ctx.keepers.stop_for_pod(&ctx.engine, &rec.pod_id) {
+                    errors.push(format!("stop orphan keeper {}: {e}", rec.pod_id));
+                } else {
+                    stopped_pods += 1;
+                }
+            }
+        }
+        // Clear any remaining CNI cache entries (e.g. orphans without a pod record).
+        if let Some(cni) = ctx.cri.cni() {
+            for (pod_id, why) in super::cni::gc::del_all_cached(cni) {
+                errors.push(format!("CNI DEL {pod_id}: {why}"));
+            }
+        }
+        let _ = std::fs::remove_file(ctx.keepers.root().join("upgrade-pending"));
+    }
+    if !errors.is_empty() {
+        return Err(crate::daemon::engine::Error::Io(std::io::Error::other(errors.join("; "))));
+    }
+    Ok(serde_json::json!({"stopped_pods": stopped_pods, "errors": []}))
+}
+
 /// Open connections, in all and per uid.
 #[derive(Debug, Default)]
 struct Slots {

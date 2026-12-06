@@ -259,8 +259,12 @@ fn switch(on: bool, yes: bool) -> io::Result<()> {
     }
     // Taken before the stop: an inactive unit shows none.
     let cgroup = Some(show(&systemctl, "ControlGroup")).filter(|c| c.starts_with('/')).unwrap_or_else(|| "/system.slice/kiri.service".into());
-    // Until containers outlive the daemon, its stop ends every one of them;
-    // the node's own stop path (design K4) comes with that.
+    // Piece 3s-2 (design.md K12): run the node stop path (stopping pod keepers
+    // and releasing CNI leases via DEL) before stopping kiri.service or killing
+    // leftovers — covers `kiri node disable` and repeated `kiri node enable`.
+    if !crate::daemon::keepers::list_live_keepers(&crate::daemon::keepers::default_root()).is_empty() {
+        crate::keeper_cli::stop_node_pods()?;
+    }
     sc(&["stop", "kiri"])?;
     // With node.conf already in place (enable run again), what the daemon
     // left keeps running after the stop: it gets a moment, then SIGKILL.
@@ -336,21 +340,25 @@ fn show(systemctl: &std::path::Path, property: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Containers running on this engine, pod sandboxes among them: the
-/// populated container cgroups where the agent last put them.
+/// Containers running on this engine, pod sandboxes among them: populated
+/// node-agent container cgroups plus live per-pod keepers (Piece 3s-2, K12).
 #[cfg(target_os = "linux")]
 fn running_containers() -> usize {
-    let Ok(dir) = std::fs::read_to_string("/var/lib/kiri/agent.cgroup") else { return 0 };
-    let dir = std::path::Path::new(dir.trim());
-    if !dir.starts_with("/sys/fs/cgroup/") {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-    entries
-        .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit())))
-        .filter(|e| std::fs::read_to_string(e.path().join("cgroup.events")).is_ok_and(|s| s.lines().any(|l| l == "populated 1")))
-        .count()
+    let keepers = crate::daemon::keepers::list_live_keepers(&crate::daemon::keepers::default_root()).len();
+    let agent_ctrs = (|| -> usize {
+        let Ok(dir) = std::fs::read_to_string("/var/lib/kiri/agent.cgroup") else { return 0 };
+        let dir = std::path::Path::new(dir.trim());
+        if !dir.starts_with("/sys/fs/cgroup/") {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit())))
+            .filter(|e| std::fs::read_to_string(e.path().join("cgroup.events")).is_ok_and(|s| s.lines().any(|l| l == "populated 1")))
+            .count()
+    })();
+    keepers + agent_ctrs
 }
 
 /// Waits up to `secs` for the unit's cgroup to hold no process.
