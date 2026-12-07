@@ -8216,7 +8216,7 @@ function forgeRow(kiriErr = "") {
       ? `<span class="faint" title="${esc(fc.error)}">${tr("Failed")}</span>${checkBtn}`
       : `<span class="faint">${tr("Couldn't check: {error}", { error: esc(fc.error) })}</span>${checkBtn}`;
   } else if (ui.forgeJustUpdated && cur && ui.forgeJustUpdated.version === cur) {
-    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("worker hot-swapped")}</span>${checkBtn}`;
+    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("Already in use. No restart needed.")}</span>${checkBtn}`;
   } else if (fc?.checked) {
     status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(fc.checked) })}</span>${checkBtn}`;
   } else {
@@ -8233,7 +8233,7 @@ function forgeChip() {
   }
   if (ui.forgeJustUpdated && !fs.avail) {
     const v = esc(ui.forgeJustUpdated.version || fs.cur || "");
-    return `<button class="upd ok" data-forgeupd="show" title="${esc(tr("Worker hot-swapped — no restart needed."))}">${UPD_ICON.ok}<span>${tr("Forge {version} live", { version: v })}</span></button>`;
+    return `<button class="upd ok" data-forgeupd="show" title="${esc(tr("Already in use. No restart needed."))}">${UPD_ICON.ok}<span>${tr("Forge {version} live", { version: v })}</span></button>`;
   }
   if (fs.avail && prefs.forgeSkip !== fs.avail) {
     const label = fs.cur ? `Forge ${esc(fs.cur)} → ${esc(fs.avail)}` : `Forge ${esc(fs.avail)}`;
@@ -8320,7 +8320,7 @@ function renderUpdate() {
     el.innerHTML = card("bolt", title, "", "", `<div class="stripe"></div>
       <div class="keep"><span class="kdot-live" aria-hidden="true"></span><span>${tr("Running containers stay untouched")}</span></div>`);
   } else if (ui.forgeJustUpdated && !ui.forgeJustUpdated.dismissed && !fs.avail) {
-    el.innerHTML = card("ok", tr("Kiri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Worker hot-swapped — no restart needed."), 'data-forgeupd="dismiss"', "");
+    el.innerHTML = card("ok", tr("Kiri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Already in use. No restart needed."), 'data-forgeupd="dismiss"', "");
   } else if (u && !u.hidden && u.phase === "available") {
     const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
     const sub = `${tr("You have {version}", { version: esc(u.current || "") })}${whatsNew}${u.error ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(u.error) })}</div>` : ""}`;
@@ -8340,7 +8340,7 @@ function renderUpdate() {
     const curPart = fs.cur ? tr("You have {version}", { version: esc(fs.cur) }) : tr("Not yet installed");
     const sizePart = fs.sizeBytes > 0 ? ` · ${size(fs.sizeBytes)}` : "";
     const sub = `${curPart}${sizePart}${whatsNew}${fs.fc?.updateError ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(fs.fc.updateError) })}</div>` : ""}`;
-    const keep = fs.fc?.updateError ? "" : `<div class="keep">${UPD_ICON.ok}<span>${tr("Updates in place — running containers keep running")}</span></div>`;
+    const keep = fs.fc?.updateError ? "" : `<div class="keep">${UPD_ICON.ok}<span>${tr("No restart needed. Your containers keep running.")}</span></div>`;
     el.innerHTML = card("bolt", tr("Kiri Forge {version} is available", { version: fs.avail }), sub, 'data-forgeupd="hide"', `${keep}<div class="row">
       ${btn(fs.fc?.updateError ? tr("Try again") : tr("Update Forge"), "data-forgeupdate", "primary")}
       ${ui.forgeSnoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-forgeupd="snooze1"')}${btn(tr("In a week"), 'data-forgeupd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-forgeupd="snooze" aria-haspopup="true"')}
@@ -8692,7 +8692,7 @@ function drawNotes() {
         <button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>
         <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${fs.cur ? `<span class="wn-ver old">${esc(fs.cur)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(fs.avail)}</span><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
         <h3 id="wn-title">${tr("What's new in Kiri Forge {version}", { version: esc(fs.avail) })}</h3>
-        <p>${fs.cur ? `${tr("You have {version}.", { version: esc(fs.cur) })} ` : ""}${tr("Updates in place — no container or Kiri restart needed.")}</p>
+        <p>${fs.cur ? `${tr("You have {version}.", { version: esc(fs.cur) })} ` : ""}${tr("No restart needed. Your containers keep running.")}</p>
       </div>
       <div class="wn-body">${notesHtml(fs.notes)}</div>
       <div class="wn-foot">${notesMore(fs.notesUrl)}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
