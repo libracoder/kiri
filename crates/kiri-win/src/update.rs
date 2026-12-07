@@ -20,9 +20,11 @@
 //!    is Authenticode-signed.
 //! 5. MSI database `UpgradeCode`, `Template` architecture, and `ProductVersion`
 //!    newer than `CARGO_PKG_VERSION`.
-//! 6. Unsigned builds without `KIRI_UPDATE_PUBLIC_KEY` still report available
-//!    versions via `latest()` / `--check`, but refuse silent `msiexec /qn`
-//!    auto-install and direct the user to `https://runkiri.com/releases/`.
+//! 6. A build that carries neither proof (an unsigned `kiri-win.exe` built
+//!    without `KIRI_UPDATE_PUBLIC_KEY`) has no signature to hold an update to,
+//!    so it installs on layers 1, 2 and 5. A signature that is present but
+//!    does not verify, on the MSI or on `kiri-win.exe`, is still refused.
+//!    Refusing instead left every unsigned release unable to update itself.
 
 use std::io;
 #[cfg(windows)]
@@ -55,7 +57,6 @@ const FEED: &str = "https://download.runkiri.com/latest-windows-x86_64.json";
 #[cfg(target_arch = "aarch64")]
 const FEED: &str = "https://download.runkiri.com/latest-windows-arm64.json";
 const DEFAULT_HOST: &str = "download.runkiri.com";
-const RELEASES_URL: &str = "https://runkiri.com/releases/";
 /// The biggest download accepted (the MSI is about 55 MB).
 #[cfg(windows)]
 const MAX_DOWNLOAD: u64 = 2 << 30;
@@ -712,52 +713,39 @@ fn running_exe_signer() -> io::Result<Option<SignerIdentity>> {
 /// - If `KIRI_UPDATE_PUBLIC_KEY` is compiled in, `release.signature` MUST pass Ed25519 verification.
 /// - If the running `kiri-win.exe` is Authenticode-signed, `msi_path` MUST carry a valid
 ///   Authenticode signature whose leaf certificate matches `kiri-win.exe`.
-/// - Otherwise (unsigned `kiri-win.exe`), allow install ONLY if `KIRI_UPDATE_PUBLIC_KEY`
-///   is compiled in AND `release.signature` passed Ed25519 verification (or if `msi_path`
-///   has a valid Authenticode signature when `KIRI_UPDATE_PUBLIC_KEY` is set); an unsigned
-///   build without `KIRI_UPDATE_PUBLIC_KEY` refuses silent `msiexec /qn` auto-install and
-///   directs the user to `https://runkiri.com/releases/`.
+/// - An unsigned `kiri-win.exe` built without `KIRI_UPDATE_PUBLIC_KEY` has neither
+///   proof to check, so nothing more is asked of the MSI here: the caller has already
+///   matched it to the HTTPS feed's SHA-256, and `check` reads its MSI properties.
 #[cfg(windows)]
 fn verify_msi_trust(msi_path: &Path, msi_file: &std::fs::File, release: &Release) -> io::Result<()> {
-    let ed25519_verified = match compiled_public_key() {
-        Some(pk) => {
-            verify_ed25519_with_key(pk, release)?;
-            true
-        }
-        None => false,
-    };
-
+    if let Some(pk) = compiled_public_key() {
+        verify_ed25519_with_key(pk, release)?;
+    }
+    // A broken or revoked signature on the MSI fails here, required or not.
     let msi_signed = win_verify_trust(msi_path, Some(msi_file))?;
-    if let Some(exe_signer) = running_exe_signer()? {
-        if !msi_signed {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the downloaded MSI is not Authenticode-signed",
-            ));
-        }
-        let msi_signer = extract_authenticode_signer(msi_path)?;
-        if !msi_signer.matches(&exe_signer) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "the update MSI signer ({}) does not match this Kiri installation ({})",
-                    msi_signer.display_name, exe_signer.display_name
-                ),
-            ));
-        }
+    let Some(exe_signer) = running_exe_signer()? else {
+        // An unsigned Kiri has no signer to pin the MSI to. With a feed key
+        // the signature above has vouched for it; without one the feed's
+        // SHA-256 is the check.
         return Ok(());
+    };
+    if !msi_signed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the downloaded MSI is not Authenticode-signed",
+        ));
     }
-
-    if ed25519_verified {
-        return Ok(());
+    let msi_signer = extract_authenticode_signer(msi_path)?;
+    if !msi_signer.matches(&exe_signer) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the update MSI signer ({}) does not match this Kiri installation ({})",
+                msi_signer.display_name, exe_signer.display_name
+            ),
+        ));
     }
-
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "cannot verify update authenticity on an unsigned Kiri build; download the latest release from {RELEASES_URL}"
-        ),
-    ))
+    Ok(())
 }
 
 /// Downloads `release`, checks it and stages it for `install_staged`.
@@ -773,17 +761,12 @@ pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), c
     }
     let is_custom = custom_feed_url().is_some();
     let _msi_name = allowed_msi_url(&release.url, is_custom)?;
+    // Fail fast, before the download, on a feed whose signature is wrong
+    // and on a Kiri whose own signature no longer verifies.
     if let Some(pk) = compiled_public_key() {
         verify_ed25519_with_key(pk, release)?;
-    } else if running_exe_signer()?.is_none() {
-        // Fail fast before downloading 55 MB if this unsigned build cannot auto-install updates.
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "cannot verify update authenticity on an unsigned Kiri build; download the latest release from {RELEASES_URL}"
-            ),
-        ));
     }
+    running_exe_signer()?;
     let dir = stage_dir()?;
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
@@ -1592,6 +1575,21 @@ mod tests {
             assert!(super::msi_property(&msi, "UpgradeCode").unwrap().eq_ignore_ascii_case(super::UPGRADE_CODE));
             assert!(super::platform_matches(&super::msi_template(&msi).unwrap(), crate::win::BUILD_ARCH));
         }
+    }
+
+    /// An unsigned Kiri built without a feed key has no signature to hold an
+    /// update to: it must not refuse the update for want of one. The test
+    /// binary stands in for both the running Kiri and the unsigned MSI.
+    #[cfg(windows)]
+    #[test]
+    fn unsigned_build_without_a_feed_key_does_not_demand_a_signature() {
+        if super::compiled_public_key().is_some() || super::running_exe_signer().unwrap().is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&exe).unwrap();
+        assert!(!super::win_verify_trust(&exe, Some(&file)).unwrap(), "the test binary is unsigned");
+        super::verify_msi_trust(&exe, &file, &Release::default()).unwrap();
     }
 
     #[test]
