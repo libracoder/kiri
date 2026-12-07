@@ -2049,6 +2049,13 @@ body.sway .is-art .load { animation: sway 1.2s ease-in-out; }
 .menu.pick .opt small { grid-column: 2; color: var(--muted); font-size: var(--fs-small); white-space: normal; line-height: 1.35; }
 .menu.pick .opt em { font-style: normal; color: var(--moss); font-weight: 500; margin-inline-start: 4px; }
 .menu.pick .opt.warn small { color: var(--sun-text); }
+/* Feedback's menu: each place a tile, a name and a line, and an arrow for "opens in your browser". */
+.menu.fb .opt { grid-template-columns: auto 1fr auto; align-items: center; padding: 7px 9px; }
+.menu.fb .opt .tile { width: 26px; height: 26px; border-radius: 7px; margin: 0; }
+.menu.fb .opt .tile svg { width: 15px; height: 15px; }
+.menu.fb .opt .out { grid-column: 3; grid-row: 1 / span 2; width: 12px; height: 12px; fill: var(--faint); transform: scaleX(var(--dir)); }
+.menu.fb .opt:hover .out, .menu.fb .opt:focus-visible .out { fill: var(--text); }
+.statusbar [data-feedback][aria-expanded=true] { color: var(--text); }
 .dialog .opt-line { display: flex; gap: 8px; align-items: center; }
 .dhead .sh-chip { margin-inline-start: 2px; }
 .name[data-kpod] > div:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -5720,7 +5727,7 @@ function renderSettings() {
       <dt>${tr("Memory")}</dt><dd>${a?.running ? tr("up to {size}", { size: mib(a.memory) }) : "—"}</dd>
       <dt>${tr("Website")}</dt><dd><a data-open-site="https://runkiri.com">runkiri.com</a></dd>
       <dt>${tr("Made by")}</dt><dd><a data-open-site="https://canestack.com">Canestack Labs</a></dd>
-      <dt>${tr("Community")}</dt><dd><a data-open-site="https://discord.gg/K5A8wuqcC"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.11 13.11 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.099.246.198.373.292a.077.077 0 0 1-.006.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.06.06 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg>Discord</a> <span class="muted">·</span> <a data-open-site="https://x.com/runkiri"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>@runkiri</a></dd>
+      <dt>${tr("Community")}</dt><dd><a data-open-site="${FORUM_URL}"><svg class="soc-i" viewBox="0 0 256 256" aria-hidden="true"><path fill="currentColor" d="${PH.usersthree}"/></svg>${tr("Forum")}</a> <span class="muted">·</span> <a data-open-site="https://discord.gg/K5A8wuqcC"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.11 13.11 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.099.246.198.373.292a.077.077 0 0 1-.006.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.06.06 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg>Discord</a> <span class="muted">·</span> <a data-open-site="https://x.com/runkiri"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>@runkiri</a></dd>
     </dl>
     <p class="muted">${tr("The name comes from the Igbo word ntakịrị, “small”.")}</p>
     ${canUninstall ? `<div class="pref"><span class="t">${tr("Uninstall Kiri")}</span>
@@ -6942,6 +6949,8 @@ const restart0 = () => ibtn("restart", tr("Start it to restart it"), "disabled",
 function closeMenu() {
   const menu = document.querySelector(".menu");
   if (menu?.id === "port-pop") menu.opener?.setAttribute("aria-expanded", "false");
+  // The status bar is drawn again every few seconds: its button by name, not the one that opened the menu.
+  if (menu?.id === "fb-menu") document.querySelector("[data-feedback]")?.setAttribute("aria-expanded", "false");
   menu?.remove();
 }
 // A row's "+N": every published port, each to open or copy, and Change ports at the foot.
@@ -7031,14 +7040,14 @@ document.addEventListener("click", (ev) => {
     return closeMenu();
   }
   // The ⋯ button and a Share button with a choice open their own menu.
-  if (!ev.target.closest("[data-more], [data-gmore], [data-smore], [data-ksh], [data-portmore]")) closeMenu();
+  if (!ev.target.closest("[data-more], [data-gmore], [data-smore], [data-ksh], [data-portmore], [data-feedback]")) closeMenu();
 });
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     // Back to the ⋯ that opened it (drawn again since: the same project's).
     const b = document.querySelector(".menu")?.opener, g = b?.dataset.gmore;
     closeMenu(); document.querySelector(".scrim")?.remove();
-    (b?.isConnected ? b : g != null ? document.querySelector(`[data-gmore="${CSS.escape(g)}"]`) : null)?.focus();
+    (b?.isConnected ? b : g != null ? document.querySelector(`[data-gmore="${CSS.escape(g)}"]`) : b?.dataset.feedback != null ? document.querySelector("[data-feedback]") : null)?.focus();
   }
   // Arrows, Home and End move between the ⋯ menu's items, round from the last to the first.
   const bs = [...(document.querySelector(".menu")?.querySelectorAll("button:not(:disabled)") || [])], i = bs.indexOf(document.activeElement), d = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
@@ -8088,6 +8097,33 @@ setInterval(buildsPoll, 2000);
 
 // Feedback goes to the repo's GitHub issues; the app's "open" handler allows exactly this address.
 const FEEDBACK_URL = "https://github.com/libracoder/kiri/issues/new";
+// The forum, where people report a problem, share an idea or vote; allowed by the same handler.
+// Kiri's own address, which sends the browser on to the forum, so the forum can move
+// without leaving an installed Kiri pointing at the old place.
+const FORUM_URL = "https://runkiri.com/forum";
+/* Feedback, in the status bar: a menu over the button with the two places it
+   goes, each with its mark, its name and a line saying what it is for. The
+   rows are a menu's own (data-open, arrows, Escape, a click elsewhere). */
+function fbMenu(button) {
+  const row = (url, icon, tint, name, line) => `<button role="menuitem" class="opt" data-open="${url}"><div class="tile${tint}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${icon}"/></svg></div><b>${name}</b><small>${line}</small><svg class="out" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.arrowupright}"/></svg></button>`;
+  const menu = document.createElement("div");
+  menu.className = "menu pick wide fb"; menu.id = "fb-menu";
+  menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", tr("Feedback"));
+  menu.innerHTML = `<div class="hd">${tr("Feedback")}</div>`
+    + row(FEEDBACK_URL, PH.github, "", tr("GitHub issue"), tr("Report a bug or ask for a feature."))
+    + row(FORUM_URL, PH.usersthree, " cmp", tr("Forum"), tr("Report a problem, share an idea or vote."));
+  menu.opener = button;
+  document.body.append(menu);
+  // Over the button (the bar is the window's foot), its far edge under the
+  // button's; k as in showMenu, for a zoomed page.
+  const r = button.getBoundingClientRect(), k = menu.getBoundingClientRect().width / menu.offsetWidth || 1;
+  const w = menu.offsetWidth * k, h = menu.offsetHeight * k;
+  const left = rtl() ? Math.max(8, Math.min(r.left, innerWidth - w - 8)) : Math.max(8, r.right - w);
+  menu.style.left = `${left / k}px`;
+  menu.style.top = `${Math.max(8, r.top - h - 6) / k}px`;
+  button.setAttribute("aria-expanded", "true");
+  menu.querySelector("button")?.focus();
+}
 
 /* The VM's memory: under 1 GB in MB, so an idle VM doesn't read as "0.2". */
 const memText = (mib) => (mib < 1024 ? `${Math.round(mib)} MB` : `${(mib / 1024).toFixed(1)} GB`);
@@ -8156,7 +8192,7 @@ function renderStatus() {
       : `<span class="sep">·</span><span class="num" title="${esc(memTitle())}">${mem}</span>`) : "",
     k8s ? `<span class="sep">·</span><span class="item"><svg class="k8s" viewBox="0 0 24 24" aria-hidden="true"><path d="${K8S_LOGO}"/></svg>Kubernetes ${esc(k8sVersion)}</span>` : "",
     ctxStatusItem(),
-    `<span class="sep">·</span><button class="item" data-open-site="${FEEDBACK_URL}" title="${tr("Send an idea or report a bug on GitHub")}"><svg class="i" viewBox="0 0 256 256"><path d="${PH.chatdots}"/></svg>${tr("Feedback")}</button>`,
+    `<span class="sep">·</span><button class="item" data-feedback aria-haspopup="menu" aria-expanded="${$("fb-menu") ? "true" : "false"}"><svg class="i" viewBox="0 0 256 256"><path d="${PH.chatdots}"/></svg>${tr("Feedback")}</button>`,
   ];
   setHTML(sb, parts.join(""));
 }
@@ -10597,6 +10633,9 @@ $("statusbar").addEventListener("click", (ev) => {
   if (ev.target.closest("[data-htterm]")) return htToggle();
   if (ev.target.closest("[data-shstatus]")) return $("sh-modal") ? shCard(null) : shCard("list");
   if (ev.target.closest("[data-ctxswitch]")) return ctxDialog();
+  // Feedback opens its menu; pressed again, it closes it.
+  const fb = ev.target.closest("[data-feedback]");
+  if (fb) { const open = !!$("fb-menu"); closeMenu(); if (!open) fbMenu(fb); return; }
   const el = ev.target.closest("[data-upd], [data-forgeupd], [data-status-go], [data-open-site]");
   if (el?.dataset.upd) return updateAction(el.dataset.upd);
   if (el?.dataset.forgeupd) return forgeAction(el.dataset.forgeupd);

@@ -8,12 +8,13 @@
 //! a browser could read as another host.
 
 /// Kiri's own pages, opened as they are written.
-const EXACT: [&str; 13] = [
+const EXACT: [&str; 14] = [
     "https://runkiri.com",
     "https://runkiri.com/releases/",
     "https://runkiri.com/share/notice",
     "https://canestack.com",
     "https://kiri.canestack.com",
+    "https://runkiri.com/forum",
     "https://discord.gg/K5A8wuqcC",
     "https://x.com/runkiri",
     "https://github.com/libracoder/kiri",
@@ -123,6 +124,7 @@ mod tests {
             "https://runkiri.com/share/notice",
             "https://canestack.com",
             "https://kiri.canestack.com",
+            "https://runkiri.com/forum",
             "https://discord.gg/K5A8wuqcC",
             "https://x.com/runkiri",
             "https://github.com/libracoder/kiri",
