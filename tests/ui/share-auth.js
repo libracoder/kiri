@@ -52,6 +52,7 @@ t("live modal toggles and updates protection via sharelock command", () => {
   sent.length = 0;
   modal.querySelector("[data-mpwset]").click();
   eq(sent.filter((x) => x.type === "sharelock"), [{ type: "sharelock", cmd: "sharelock", id: "40", value: "next-pass" }], "Save sends string id and new passcode");
+  kiri.on({ type: "share", id: 40, protected: true });
 
   sent.length = 0;
   const chk = modal.querySelector("[data-mpw]");
