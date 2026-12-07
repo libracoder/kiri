@@ -53,6 +53,24 @@ t("a sidebar too short for it shows one line, and its title opens the page", () 
   click(card.querySelector(".tx b"));
   eq(opened(), [URL_], "the title is the link now");
 });
+t("pressing the one-line title does not drag or zoom the window", () => {
+  side.style.alignSelf = "start"; side.style.height = "100px";
+  card.classList.remove("slim", "out");
+  const whole = side.scrollHeight;
+  side.style.height = whole - 10 + "px"; fitForgeOut();
+  try {
+    eq(card.classList.contains("slim"), true, "one line");
+    const tx = document.querySelector(".forgeout.slim .tx");
+    sent.length = 0;
+    tx.dispatchEvent(new MouseEvent("mousedown", { button: 0, detail: 1, bubbles: true, cancelable: true }));
+    tx.querySelector("b").dispatchEvent(new MouseEvent("mousedown", { button: 0, detail: 1, bubbles: true, cancelable: true }));
+    tx.dispatchEvent(new MouseEvent("dblclick", { button: 0, detail: 2, bubbles: true, cancelable: true }));
+    eq(sent.some((m) => m.cmd === "drag"), false, "no window drag");
+    eq(sent.some((m) => m.cmd === "zoom"), false, "no window zoom");
+  } finally {
+    side.style.height = ""; side.style.alignSelf = ""; fitForgeOut();
+  }
+});
 t("one too short even for that leaves it out, and it comes back with the room", () => {
   side.style.height = "100px"; card.className = "forgeout slim";
   const oneLine = side.scrollHeight;
@@ -73,6 +91,21 @@ t("the collapsed sidebar shows the badge alone, and it opens the page", () => {
   click(card.querySelector(".ic"));
   eq(opened(), [URL_], "sent");
   setRail(false); fitForgeOut();
+});
+t("an async language fetch updates the card once kiriWords arrives", () => {
+  hostHold = true;
+  try {
+    setPref("lang", "de");
+    eq(card.querySelector(".tx b").textContent, "Kiri Forge is out", "stays English while waiting for words");
+    hostHold = false;
+    hostFlush();
+    eq(card.querySelector(".tx b").textContent, "Kiri Forge ist da", "German title after kiriWords");
+    eq(card.querySelector(".more").textContent, "Mehr erfahren ↗", "German link after kiriWords");
+  } finally {
+    hostHold = false;
+    hostFlush();
+    setPref("lang", "en");
+  }
 });
 t("it speaks the window's language", () => {
   setPref("lang", "de");

@@ -10615,7 +10615,7 @@ $("vm-toggle").addEventListener("click", (ev) => {
 /* Not `chrome`: WebView2 has a window.chrome that older runtimes make
    non-configurable, and redeclaring it is a SyntaxError for this whole script. */
 const dragArea = ".strip, .toolbar, aside, .navlabel, .toolbar h2, .toolbar .sub, .toolbar .spacer, .ugdrag";
-const interactive = "button, input, a, select, textarea, nav, .vm, .gfind";
+const interactive = "button, input, a, select, textarea, nav, .vm, .gfind, .forgeout";
 document.addEventListener("mousedown", (ev) => {
   if (ev.button !== 0 || ev.detail > 1) return;
   const t = ev.target;
@@ -11528,7 +11528,7 @@ const hereKey = (h) => `${h.view}|${h.cmp || ""}|${h.detail || ""}|${h.image || 
 const FORGE_URL = "https://runkiri.com/forge/";
 const forgeOut = { drawn: "" };
 function renderForgeOut() {
-  const el = $("forgeout"), show = prefsIn && !prefs.forgeOutClosed, drawn = `${show}|${prefs.lang || ""}`;
+  const el = $("forgeout"), show = prefsIn && !prefs.forgeOutClosed, drawn = `${show}|${LANG}`;
   if (drawn === forgeOut.drawn) return;
   forgeOut.drawn = drawn;
   el.hidden = !show;
