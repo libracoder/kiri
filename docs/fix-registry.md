@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1289 Engine: a tty exec that closes its standard streams before exiting ends with its own exit code, not SIGHUP (unreleased)
+- Fixes: no issue (a `docker exec -t` whose process closed its stdin, stdout and stderr and went on running, as GNU coreutils' `close_stdout` does on the way out of `rm`, `cp` and the like, ended at once with exit code 129: `crates/kiri-init/src/linux/agent.rs` closed an exec's PTY master on the first `EIO` from it, before the process was reaped, so the kernel hung its terminal up and SIGHUP killed it. Seen as `kiri k8s start` failing with an empty message when its `rm -rf` in the node died this way (17 of 285 runs). `keep_hung_tty` now keeps any unreaped TTY process's master for `TTY_HUP_WAIT`, exec or container init alike, and the reap before deciding runs for execs too, so one that has exited still closes at once with no wait)
+- Caused: none known
+- Caused by: #1022 (closed an exec's PTY on `EIO` at once to remove the 100 ms `TTY_HUP_WAIT` stall at the end of every TTY exec)
+- Check: `exec-tty-closed-stdio-exit`, `crates/kiri-init/src/linux/agent.rs::tty_hup_pauses_only_unreaped_ttys`
+
 ### #1399 Engine: `docker start -ai` on an exited container delivers early stdin instead of hanging (unreleased)
 - Fixes: #1399 (`docker start -ai` on a previously exited container opens `/attach` and starts streaming stdin before `POST /start` transitions the container back to `Running`; `Engine::input` rejected writes while `!c.live && c.status == Status::Exited` with `BrokenPipe`, dropping all piped stdin and leaving the restarted shell hanging forever (diagnosed by alimony on #1399). `Engine::attach` now records the container's exit generation `c.exits` and threads it into `input_for` / `close_stdin_for`, buffering early stdin (bounded to 8 MiB with Condvar backpressure so large streams like `stdin-200mb` drain smoothly) and EOF when `c.exits` matches the attach generation and returning `BrokenPipe` if that run exits; `Event::Exited`, VM loss, and `fail_start_code` clear any unconsumed early input and `early_close`)
 - Caused: none known
