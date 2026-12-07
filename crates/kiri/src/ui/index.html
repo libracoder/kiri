@@ -2493,9 +2493,10 @@ button.sh-lock.off:hover, button.sh-lock.off[aria-expanded="true"] { color: var(
 .sh-cloud span { font-size: var(--fs-small); font-weight: 600; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 .sh-gh { width: 100%; height: 36px; margin-top: 6px; }
 .sh-in { animation: sh-rise .22s ease-out; }
+.sh-in:focus { outline: none; }
 .sh-in .sh-gh { width: auto; height: 32px; margin-top: 0; }
 .sh-in .sh-codebox, .sh-in .sh-waiting { margin-top: 8px; }
-.sh-gh svg { width: 17px; height: 17px; }
+.sh-gh svg { width: 17px; height: 17px; fill: currentColor; }
 .sh-later { color: var(--muted); font-size: var(--fs); padding: 4px; }
 .sh-codebox { width: 100%; display: flex; align-items: center; gap: 10px; padding-block: 8px; padding-inline: 16px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--raised); }
 .sh-codebox span { flex: 1; text-align: center; font: 600 var(--fs-title) var(--mono-font); letter-spacing: .18em; -webkit-user-select: all; user-select: all; }
@@ -12041,7 +12042,8 @@ function acClose(chose = false) {
   $("acpop").remove();
   acIdle();
   $("tacct")?.setAttribute("aria-expanded", "false");
-  if (!chose && !sh.login) { sh.pending = null; sh.pendingOpts.clear(); }
+  // The share waiting on a sign-in belongs to the sign-in box while that is on screen.
+  if (!chose && !sh.login && !$("sh-signin")) { sh.pending = null; sh.pendingOpts.clear(); }
 }
 function acDraw() {
   const pop = $("acpop");
@@ -12105,7 +12107,7 @@ function acDiscovered(e) {
 /* Kiri Share's GitHub sign-in: the code box at once, GitHub's code when it comes. */
 function acGithub() {
   acClose(true);
-  if (!sh.login) { sh.login = { code: "…", uri: "" }; send("sharelogin"); }
+  if (!sh.login) { sh.login = { code: SH_NOCODE, uri: "" }; send("sharelogin"); }
   shSignin();
 }
 /* Signed in: who, the Kiri Share links, and Sign out. */
@@ -12165,7 +12167,12 @@ function shEvent(e) {
       send("shareusage");
     }
   } else if (e.type === "sharelogin") {
-    if (e.error) { sh.login = null; $("sh-signin")?.remove(); toast("error", tr("Sign-in failed: {error}", { error: e.error })); } else { sh.login = { code: e.code, uri: e.uri }; shSignin(); }
+    // Failed: nothing waits for a later sign-in to share by itself. An error
+    // that comes after Cancel belongs to no sign-in: it closes nothing and
+    // says nothing, so a box opened since keeps its share.
+    if (e.error) { if (sh.login) { sh.login = null; sh.pending = null; sh.pendingOpts.clear(); $("sh-signin")?.remove(); toast("error", tr("Sign-in failed: {error}", { error: e.error })); } }
+    // A code that comes after Cancel belongs to no sign-in: the box stays closed.
+    else if (sh.login) { sh.login = { code: e.code, uri: e.uri }; shSignin(); }
   } else if (e.type === "shareusage") { if (!e.error) sh.usage = e; }
   /* What each `kiri share` here has served, from its traffic file: the
      bars take what's new since the last look. */
@@ -12620,33 +12627,54 @@ function shPaneRows(id) {
 }
 
 /* Signing in, when Share is pressed without an account: GitHub's device code. */
+// What the code box shows until GitHub's code comes: nothing to copy yet.
+const SH_NOCODE = "…";
+// Cancel, a click beside the box before GitHub opens, and Escape: the sign-in
+// stops, and the share that waited on it is dropped with it.
+function shSigninCancel() { send("sharecancel"); sh.login = null; sh.pending = null; sh.pendingOpts.clear(); $("sh-signin")?.remove(); }
+// Escape on the box is its Cancel. It runs before the window's own Escape,
+// which only removes the box and would leave the share waiting.
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && document.querySelector(".scrim")?.id === "sh-signin") shSigninCancel(); }, true);
 function shSignin() {
+  // One place to sign in at a time: the account menu gives way to this box.
+  acClose(true);
   let scrim = $("sh-signin");
   if (!scrim) {
     scrim = document.createElement("div");
     scrim.className = "scrim sh-scrim"; scrim.id = "sh-signin";
     document.body.append(scrim);
     scrim.addEventListener("click", (ev) => {
+      // The box changes under the pointer when its button is pressed: the second
+      // click of a double click presses nothing (not Cancel, where the button was).
+      if (ev.detail > 1) return;
       // While GitHub is open, only Cancel cancels: the click that brings the
       // window back from the browser lands on the backdrop, and must not drop
       // the sign-in or the share waiting on it.
-      if ((ev.target === scrim && !sh.login) || ev.target.closest("[data-close]")) { send("sharecancel"); sh.login = null; sh.pending = null; sh.pendingOpts.clear(); scrim.remove(); }
-      // One sign-in: the account icon's choice (the share waits for it).
-      else if (ev.target.closest("[data-shlogin]")) { scrim.remove(); acOpen(); }
+      if ((ev.target === scrim && !sh.login) || ev.target.closest("[data-close]")) shSigninCancel();
+      // Sharing signs in with GitHub, as the box says: its button starts that
+      // sign-in here, and the box turns into the code (the share waits for it).
+      else if (ev.target.closest("[data-shlogin]")) acGithub();
       else if (ev.target.closest("[data-shcopy]")) { send("copy", { name: ev.target.closest("[data-shcopy]").dataset.shcopy }); copiedBtn(ev.target.closest("[data-shcopy]")); }
     });
   }
   const what = sh.pending ? `<b>${esc(sh.pending)}</b>` : tr("a container");
-  // An alert like the others: the blue "i" on the left, Sign in the main button.
-  scrim.innerHTML = `<div class="dialog alert sh-in" role="dialog" aria-modal="true" aria-labelledby="sh-in-t">${alertIco("info")}${sh.login
+  // Redrawn with the focus in it (its button pressed, GitHub's code come): the focus stays in the box.
+  const was = scrim.contains(document.activeElement) ? document.activeElement : null;
+  const kind = was && ["shlogin", "shcopy", "close"].find((k) => k in was.dataset);
+  // An alert like the others: the blue "i" on the left, Continue with GitHub the main button.
+  scrim.innerHTML = `<div class="dialog alert sh-in" role="dialog" aria-modal="true" aria-labelledby="sh-in-t" tabindex="-1">${alertIco("info")}${sh.login
     ? `<h3 id="sh-in-t">${tr("Enter this code on GitHub")}</h3>
        <p>${sh.pending ? tr("GitHub opened in your browser. Approve there and {what} is shared straight away.", { what }) : tr("GitHub opened in your browser. Approve there and you're signed in straight away.")}</p>
-       <div class="sh-codebox"><span>${esc(sh.login.code)}</span><button class="btn sm" data-shcopy="${esc(sh.login.code)}">${tr("Copy")}</button></div>
+       <div class="sh-codebox"><span>${esc(sh.login.code)}</span><button class="btn sm" data-shcopy="${esc(sh.login.code)}"${sh.login.code === SH_NOCODE ? " disabled" : ""}>${tr("Copy")}</button></div>
        <div class="sh-waiting"><i class="sh-spin"></i>${tr("Waiting for GitHub…")}</div>
        <div class="row-end"><span></span><button class="btn" data-close>${tr("Cancel")}</button></div>`
     : `<h3 id="sh-in-t">${tr("Sign in to share {what}", { what })}</h3>
        <p>${tr("Kiri Cloud gives it a public https link through a secure tunnel from this {host}. You sign in with GitHub, so every link traces back to a person. Kiri never sees your password.", { host: tr(HOST) })}</p>
-       <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Not now")}</button> <button class="btn primary" data-shlogin>${tr("Sign in")}</button></span></div>`}</div>`;
+       <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Not now")}</button> <button class="btn primary sh-gh" data-shlogin>${AC_GH}${tr("Continue with GitHub")}</button></span></div>`}</div>`;
+  // On the same button if it is still there; else on the box itself, never on
+  // Cancel by its own doing, where a second Enter would undo the press.
+  const same = { shlogin: "[data-shlogin]", shcopy: "[data-shcopy]:not(:disabled)", close: "[data-close]" }[kind];
+  if (was) ((same && scrim.querySelector(same)) || scrim.firstElementChild).focus();
 }
 
 /* The shares card, in the corner: every link that's open, and one link's

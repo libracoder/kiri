@@ -5,7 +5,8 @@
 // which asks for a work email and asks Kiri Cloud which company it belongs
 // to; single sign-on itself comes later, so it only says what it found.
 // Signed in to Kiri Share, the account's initial, with who, the links and
-// Sign out. Kiri Share's own Sign in buttons open the same menu. Run with
+// Sign out. The Share page's Sign in opens the same menu; Share pressed
+// without an account goes straight to GitHub, in its own box. Run with
 // scripts/ui-test.py.
 const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
@@ -179,7 +180,7 @@ t("SSO: Continue pressed again and again sends one lookup each, and only the las
   acClose();
 });
 
-t("Kiri Share's own Sign in buttons open the same menu: one sign-in, not two", () => {
+t("the Share page's Sign in opens the same menu; Share pressed without an account goes straight to GitHub", () => {
   show("share");
   const foot = document.querySelector(".sh-foot");
   eq(foot.textContent.replace(/\s+/g, ""), "NotsignedinSignin", "footer");
@@ -188,22 +189,130 @@ t("Kiri Share's own Sign in buttons open the same menu: one sign-in, not two", (
   eq(!!pop()?.querySelector("[data-ac=github]") && !!pop()?.querySelector("[data-ac=sso]"), true, "the chooser");
   eq(sent.some((x) => x.type === "sharelogin"), false, "no second sign-in of its own");
   acClose();
-  // Share pressed without an account: the box's Sign in opens the menu, and the share waits for it.
+  // Share pressed without an account: the box says "You sign in with GitHub",
+  // and its button does that. One press starts GitHub's sign-in and the box
+  // turns into the code; no menu opens somewhere else, and the share waits.
   show("containers");
   sh.pending = "web"; shSignin();
-  eq($("sh-signin").querySelector("[data-shlogin]")?.textContent, "Sign in", "the box's button");
+  const go = $("sh-signin").querySelector("[data-shlogin]");
+  eq(go?.textContent, "Continue with GitHub", "the box's button says where it goes");
+  eq(go.querySelector("path")?.getAttribute("d"), PH.github, "with GitHub's mark");
   items("share asks");
+  sent.length = 0;
   click("#sh-signin [data-shlogin]");
-  eq([!!$("sh-signin"), !!pop()?.querySelector("[data-ac=github]")], [false, true], "box gone, the chooser");
-  click('#acpop [data-ac="github"]');
+  eq([seen($("sh-signin")), !!pop()], [true, false], "the box stays, no menu");
+  eq(sent.map((x) => x.type).filter((x) => x.startsWith("share")), ["sharelogin"], "one press, one sign-in");
+  eq($("sh-signin").textContent.includes("Enter this code on GitHub"), true, "the code step at once");
+  eq(!!$("sh-signin").querySelector("[data-shlogin]"), false, "nothing left to press twice");
   eq(sh.pending, "web", "the share still waits");
   kiri.on({ type: "sharelogin", code: "AAAA-BBBB", uri: "https://github.com/login/device" });
   eq($("sh-signin").textContent.includes("is shared straight away"), true, $("sh-signin").textContent);
+  // The click that brings the window back from the browser lands on the backdrop: nothing is dropped.
+  $("sh-signin").click();
+  eq([!!$("sh-signin"), sh.pending], [true, "web"], "a click beside the box keeps the sign-in");
+  sent.length = 0;
   click("#sh-signin [data-close]");
-  eq(sh.pending, null, "cancelled, nothing waits");
-  // Closing the menu without a choice drops the waiting share too.
-  sh.pending = "web"; shSignin(); click("#sh-signin [data-shlogin]"); acClose();
-  eq(sh.pending, null, "closed without a choice");
+  eq([sh.pending, sent.some((x) => x.type === "sharecancel")], [null, true], "cancelled, nothing waits");
+  // Not now, before any press: nothing starts and nothing waits.
+  sh.pending = "web"; shSignin(); sent.length = 0;
+  click("#sh-signin [data-close]");
+  eq([!!$("sh-signin"), sh.pending, sent.some((x) => x.type === "sharelogin")], [false, null, false], "Not now");
+  // Approved on GitHub: the box goes and the share starts by itself.
+  sh.pending = "web"; shSignin(); click("#sh-signin [data-shlogin]"); sent.length = 0;
+  kiri.on({ type: "shareaccount", signedIn: true, login: "ada", server: null, session: "abc" });
+  eq([!!$("sh-signin"), sh.pending, sent.some((x) => x.type === "share" && x.name === "web")], [false, null, true], "signed in, shared");
+  sh.starting.delete("web"); sh.reveal.delete("web");
+  kiri.on(OUT);
+});
+
+t("the box keeps the waiting share: its options, the account menu closing, a second press, a double click", () => {
+  const press = (sel, detail = 1) => document.querySelector(sel).dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+  // Shared with a password: the options wait with the name, and go with it once signed in.
+  shShare("web", { code: "tide-4821" });
+  eq([sh.pending, sh.pendingOpts.get("web")?.code], ["web", "tide-4821"], "name and options wait");
+  // The account menu, opened and closed over the box (the title bar is still in the tab order), drops nothing.
+  acOpen();
+  eq(!!pop(), true, "the menu, over the box");
+  acClose();
+  eq([sh.pending, sh.pendingOpts.get("web")?.code, seen($("sh-signin"))], ["web", "tide-4821", true], "the box still holds the share");
+  // The box opening closes the menu: one place to sign in at a time.
+  acOpen(); shSignin();
+  eq(!!pop(), false, "the menu gives way to the box");
+  // A double click on the button: one sign-in, and its second click presses nothing where Cancel now is.
+  sent.length = 0;
+  press("#sh-signin [data-shlogin]");
+  press("#sh-signin [data-close]", 2);
+  eq([sent.map((x) => x.type).filter((x) => x.startsWith("share")), sh.pending, seen($("sh-signin"))], [["sharelogin"], "web", true], "one sign-in, not cancelled");
+  // Until GitHub's code comes there is nothing to copy.
+  eq($("sh-signin").querySelector("[data-shcopy]")?.disabled, true, "Copy waits for the code");
+  // Pressed again from the account menu while it runs: no second sign-in.
+  acGithub();
+  eq(sent.filter((x) => x.type === "sharelogin").length, 1, "still one");
+  kiri.on({ type: "sharelogin", code: "AAAA-BBBB", uri: "https://github.com/login/device" });
+  const copy = $("sh-signin").querySelector("[data-shcopy]");
+  eq([copy.disabled, copy.dataset.shcopy], [false, "AAAA-BBBB"], "the code, to copy");
+  kiri.on({ type: "shareaccount", signedIn: true, login: "ada", server: null, session: "abc" });
+  const sharing = sent.find((x) => x.type === "share" && x.name === "web");
+  eq([!!sharing, JSON.stringify(sharing).includes("tide-4821"), sh.pendingOpts.size], [true, true, 0], "shared with its password, nothing left waiting");
+  sh.starting.delete("web"); sh.reveal.delete("web"); sh.startingPass.delete("web");
+  kiri.on(OUT);
+});
+
+t("a sign-in that fails or is cancelled leaves nothing to share later by itself", () => {
+  // Failed at GitHub: the box goes, with the share that waited on it.
+  shShare("web", { code: "tide-4821" }); click("#sh-signin [data-shlogin]");
+  kiri.on({ type: "sharelogin", error: "network down" });
+  eq([!!$("sh-signin"), sh.login, sh.pending, sh.pendingOpts.size], [false, null, null, 0], "nothing waits");
+  // Signing in afterwards from the account menu signs in, and shares nothing.
+  click("#tacct"); click('#acpop [data-ac="github"]'); sent.length = 0;
+  kiri.on({ type: "shareaccount", signedIn: true, login: "ada", server: null, session: "abc" });
+  eq(sent.some((x) => x.type === "share"), false, "no share nobody asked for");
+  kiri.on(OUT);
+  // Cancelled, and GitHub's code comes a moment late: the box stays closed.
+  shShare("web"); click("#sh-signin [data-shlogin]"); click("#sh-signin [data-close]");
+  eq([!!$("sh-signin"), sh.login], [false, null], "cancelled");
+  kiri.on({ type: "sharelogin", code: "LATE-CODE", uri: "https://github.com/login/device" });
+  eq([!!$("sh-signin"), sh.login], [false, null], "a late code opens nothing");
+  // Cancelled, then Share pressed on something else, and the cancelled
+  // sign-in's error comes late: the new box stays, with its share.
+  shShare("web"); click("#sh-signin [data-shlogin]"); click("#sh-signin [data-close]");
+  shShare("web", { code: "tide-4821" });
+  const toasts = document.querySelectorAll(".toast").length;
+  kiri.on({ type: "sharelogin", error: "cancelled" });
+  eq([!!$("sh-signin"), sh.pending, sh.pendingOpts.size, document.querySelectorAll(".toast").length - toasts], [true, "web", 1, 0], "a late error from a cancelled sign-in touches nothing");
+  click("#sh-signin [data-close]");
+  // Beside the box before any press: closed, nothing waits.
+  shShare("web", { code: "tide-4821" }); sent.length = 0;
+  $("sh-signin").click();
+  eq([!!$("sh-signin"), sh.pending, sh.pendingOpts.size, sent.some((x) => x.type === "sharelogin")], [false, null, 0, false], "a click beside it closes it");
+  // Escape before any press: closed, and a later sign-in shares nothing.
+  const esc = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  shShare("web", { code: "tide-4821" }); esc();
+  eq([!!$("sh-signin"), sh.pending, sh.pendingOpts.size], [false, null, 0], "Escape closes it, nothing waits");
+  click("#tacct"); click('#acpop [data-ac="github"]'); sent.length = 0;
+  kiri.on({ type: "shareaccount", signedIn: true, login: "ada", server: null, session: "abc" });
+  eq(sent.some((x) => x.type === "share"), false, "Escape, then a sign-in: no share nobody asked for");
+  kiri.on(OUT);
+  // Escape while GitHub is open: the sign-in is cancelled, as Cancel does.
+  shShare("web"); click("#sh-signin [data-shlogin]"); sent.length = 0; esc();
+  eq([!!$("sh-signin"), sh.login, sh.pending, sent.some((x) => x.type === "sharecancel")], [false, null, null, true], "Escape cancels the sign-in");
+  kiri.on({ type: "sharelogin", code: "LATE-CODE", uri: "https://github.com/login/device" });
+  eq([!!$("sh-signin"), sh.login], [false, null], "a late code after Escape opens nothing");
+});
+
+t("the keyboard stays in the box when it changes", () => {
+  shShare("web");
+  const go = $("sh-signin").querySelector("[data-shlogin]");
+  go.focus(); go.click();
+  eq($("sh-signin").contains(document.activeElement), true, "focus still in the box after the press");
+  eq(document.activeElement.matches("[data-close]"), false, "not on Cancel, where a second Enter would undo it");
+  kiri.on({ type: "sharelogin", code: "AAAA-BBBB", uri: "https://github.com/login/device" });
+  eq($("sh-signin").contains(document.activeElement), true, "and after GitHub's code comes");
+  // On Copy when the box is drawn again: on Copy still.
+  $("sh-signin").querySelector("[data-shcopy]").focus();
+  shSignin();
+  eq(document.activeElement.matches("[data-shcopy]"), true, "the same button keeps the focus");
+  click("#sh-signin [data-close]");
 });
 
 t("signed in to Kiri Share: the account's initial, with who, the links and Sign out", () => {
