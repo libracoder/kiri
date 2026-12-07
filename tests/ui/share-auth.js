@@ -1,4 +1,4 @@
-// Password protection for Kiri Share: Share view form, generated passcode,
+// Password protection for Kiri Share: sharing with a passcode, generated passcode,
 // container menu dialog, lock badges, live sharelock toggle, pause/resume, and
 // sign-in queuing.
 kiri.on({ type: "status", version: "0.1.4", dev: true, share: true, app: "Kiri Dev", ours: "kiri-dev", context: "kiri-dev" });
@@ -6,36 +6,15 @@ const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
 const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m + ": got " + JSON.stringify(a) + " want " + JSON.stringify(b)); };
 
-t("Share form: Require password reveals generated passcode, Copy, and sends auth", () => {
+t("the Share list has no form, and a share started with a passcode sends its name and auth", () => {
   show("share");
-  eq(!!$("sh-new"), true, "form exists");
-  eq(!!$("sh-pw-val"), false, "passcode input hidden until toggled");
-  $("sh-pw-on").checked = true;
-  $("sh-pw-on").dispatchEvent(new Event("change", { bubbles: true }));
-  const inp = $("sh-pw-val");
-  eq(!!inp, true, "passcode input revealed");
-  const first = inp.value;
-  eq(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(first), true, "generated passcode format: " + first);
-  $("sh-pw-regen").click();
-  const second = $("sh-pw-val").value;
-  eq(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(second) && second !== first, true, "regenerated passcode differs");
-
+  eq([!!$("sh-new"), !!$("sh-new-target"), !!$("sh-pw-on")], [false, false, false], "no Port / Subdomain / Share form");
+  const first = shGenPasscode(), second = shGenPasscode();
+  eq(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(first) && /^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(second) && second !== first, true, "generated passcodes have the format and differ");
   sent.length = 0;
-  $("sh-pw-copy").click();
-  eq(sent.filter((x) => x.type === "copy").map((x) => x.name), [second], "Copy sends generated passcode");
-
-  $("sh-new-target").value = "3000";
-  $("sh-new-target").dispatchEvent(new Event("input", { bubbles: true }));
-  $("sh-new-name").value = "demo";
-  $("sh-new-name").dispatchEvent(new Event("input", { bubbles: true }));
-  $("sh-pw-val").value = "alice:s3cr3t";
-  $("sh-pw-val").dispatchEvent(new Event("input", { bubbles: true }));
-
-  sent.length = 0;
-  $("sh-new").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  shShare("3000", { name: "demo", code: "alice:s3cr3t" });
   const msg = sent.find((x) => x.type === "share");
-  eq([msg.name, msg.value], ["3000", { name: "demo", auth: "alice:s3cr3t" }], "submits share payload with name and auth");
-  eq([$("sh-new-target").value, $("sh-pw-on").checked, !!$("sh-pw-val")], ["", false, false], "resets form after submit");
+  eq([msg.name, msg.value], ["3000", { name: "demo", auth: "alice:s3cr3t" }], "share payload with name and auth");
 });
 
 t("protected state renders Password protected badges without leaking passcode in rows/events", () => {
@@ -56,7 +35,8 @@ t("protected state renders Password protected badges without leaking passcode in
 
   row.querySelector(".sh-main").click();
   eq($("sh-panewho")?.querySelector(".sh-lock")?.textContent.trim(), "Password protected", "detail pane renders lock badge");
-  $("sh-pane")?.querySelector("[data-shclose]")?.click();
+  eq($("sh-pane").querySelector("[data-shclose], .sh-backbtn"), null, "the link's page has no Back button");
+  sh.open = null; renderShare();
 
   shCard("list");
   eq(document.querySelector('[data-mrow="40"] .sh-lock')?.textContent.trim(), "Password protected", "corner list renders lock badge");
@@ -82,16 +62,17 @@ t("live modal toggles and updates protection via sharelock command", () => {
   kiri.on({ type: "share", id: 40, protected: false });
   eq($("sh-modal").querySelector("[data-mpw]")?.checked, false, "checkbox updates on event");
   eq(!!$("sh-modal").querySelector("[data-mpwval]"), false, "input hides when unprotected");
-  eq(document.querySelector('.sh-row[data-shrow="40"] .sh-lock'), null, "badge removed when unprotected");
+  const offTag = document.querySelector('.sh-row[data-shrow="40"] .sh-lock');
+  eq([offTag?.textContent.trim(), offTag?.classList.contains("off")], ["No password", true], "the row's tag says No password when unprotected");
 
   sent.length = 0;
   const chk2 = $("sh-modal").querySelector("[data-mpw]");
   chk2.checked = true;
   chk2.dispatchEvent(new Event("change", { bubbles: true }));
   const lockMsg = sent.find((x) => x.type === "sharelock");
-  eq([lockMsg.id, /^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(lockMsg.value)], ["40", true], "re-enabling generates and sends passcode");
+  eq([lockMsg.id, lockMsg.value], ["40", "next-pass"], "re-enabling brings the same passcode back");
   kiri.on({ type: "share", id: 40, protected: true });
-  eq(!!$("sh-modal").querySelector("[data-mpwval]")?.value, true, "modal displays new generated passcode");
+  eq($("sh-modal").querySelector("[data-mpwval]")?.value, "next-pass", "modal displays the passcode it had");
   sent.length = 0;
   $("sh-modal").querySelector("[data-mpwcopy]").click();
   eq(sent.filter((x) => x.type === "copy").map((x) => x.name), [lockMsg.value], "Copy button copies live passcode");
@@ -252,15 +233,16 @@ t("Share password panels use 18px checkbox, inline 14px lock icon, and green tin
     for (const theme of ["dark", "light"]) {
       document.documentElement.dataset.theme = theme;
 
-      // 1. Share page form panel
-      sh.form = { target: "", name: "", pwOn: false, pwVal: "" };
+      // 1. The panel under a link's Password protected tag
+      kiri.on({ type: "share", id: 43, source: "4000", target: "localhost:4000", state: "live", url: "https://demo-43.runkiri.cloud", protected: false });
       show("share");
-      const formPanel = document.querySelector("#sh-new .sh-new-opts");
-      const formOff = checkPanel(formPanel, $("sh-pw-on"), false, theme, `${theme} form off`);
-      $("sh-pw-on").checked = true;
-      $("sh-pw-on").dispatchEvent(new Event("change", { bubbles: true }));
-      const formOn = checkPanel(document.querySelector("#sh-new .sh-new-opts"), $("sh-pw-on"), true, theme, `${theme} form on`);
-      ok(formOn.bg !== formOff.bg && formOn.border !== formOff.border, `${theme} form: on wash/border intensifies`);
+      document.querySelector('.sh-row [data-shpw="43"]').click();
+      const tagOff = checkPanel(document.querySelector("#sh-pwpop .sh-dlg-pw"), document.querySelector("#sh-pwpop [data-ppw]"), false, theme, `${theme} tag panel off`);
+      kiri.on({ type: "share", id: 43, protected: true });
+      const tagOn = checkPanel(document.querySelector("#sh-pwpop .sh-dlg-pw"), document.querySelector("#sh-pwpop [data-ppw]"), true, theme, `${theme} tag panel on`);
+      ok(tagOn.bg !== tagOff.bg && tagOn.border !== tagOff.border, `${theme} tag panel: on wash/border intensifies`);
+      shPwClose();
+      kiri.on({ type: "share", id: 43, state: "ended" });
 
       // 2. Link card #sh-modal panel
       kiri.on({ type: "share", id: 42, source: "3000", target: "localhost:3000", state: "live", url: "https://demo-42.runkiri.cloud", protected: false });
@@ -285,9 +267,10 @@ t("Share password panels use 18px checkbox, inline 14px lock icon, and green tin
     // RTL flips the 3px inset bar to the start (right) edge.
     document.documentElement.dataset.theme = "dark";
     document.documentElement.setAttribute("dir", "rtl");
-    sh.form = { target: "", name: "", pwOn: true, pwVal: "abcd-efgh-ijkl" };
+    kiri.on({ type: "share", id: 44, source: "4000", target: "localhost:4000", state: "live", url: "https://demo-44.runkiri.cloud", protected: true });
     show("share");
-    const rtlPanel = document.querySelector("#sh-new .sh-new-opts");
+    document.querySelector('.sh-row [data-shpw="44"]').click();
+    const rtlPanel = document.querySelector("#sh-pwpop .sh-dlg-pw");
     finishTransitions(rtlPanel);
     const rtlShadow = getComputedStyle(rtlPanel).boxShadow;
     ok(rtlShadow.includes("-3px") && rtlShadow.includes("inset"), `RTL flips inset bar to start edge (${rtlShadow})`);
@@ -296,7 +279,7 @@ t("Share password panels use 18px checkbox, inline 14px lock icon, and green tin
     document.documentElement.removeAttribute("dir");
     $("sh-modal")?.remove();
     document.querySelector(".scrim")?.remove();
-    sh.form = { target: "", name: "", pwOn: false, pwVal: "" };
+    shPwClose();
   }
 });
 
