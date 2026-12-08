@@ -594,7 +594,7 @@ pub fn post_lines_closable(path: &str, auth: Option<&str>, opened: impl FnOnce(&
 
 /// Like `post_lines_closable` without a read timeout, for long-running
 /// streamed operations such as `/kiri/images/scan` (first-time DB download).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn post_lines_unbounded(path: &str, on_line: impl FnMut(Value)) -> io::Result<u16> {
     post_lines_inner(path, None, None, |_| {}, on_line)
 }

@@ -981,6 +981,15 @@ impl Networks {
     pub fn in_use(&self, name: &str) -> bool {
         self.list.iter().any(|n| n.name == name && !n.used.is_empty())
     }
+
+    /// IPv4 subnets of every `--internal` bridge network.
+    pub fn internal_subnets(&self) -> Vec<([u8; 4], u8)> {
+        self.list
+            .iter()
+            .filter(|n| n.internal && !n.bridge.is_empty())
+            .map(|n| (n.subnet, n.prefix))
+            .collect()
+    }
 }
 
 /// The default bridge's subnet, or an error when the whole pool is taken:
@@ -1927,6 +1936,20 @@ mod tests {
         let e = n.create("iso6", Settings { internal: true, options: serde_json::json!({GATEWAY_MODE6_OPT: "isolated"}), ..v6(None) }).unwrap_err();
         assert!(e.starts_with("Kiri does not support com.docker.network.bridge.gateway_mode_ipv6=isolated yet"), "{e}");
         assert!(n.create("iso6-v4only", with(true, serde_json::json!({GATEWAY_MODE4_OPT: "isolated", GATEWAY_MODE6_OPT: "isolated"}))).unwrap().no_gateway4());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn internal_subnets_tracks_only_internal_bridge_networks() {
+        let (mut n, dir) = nets();
+        assert!(n.internal_subnets().is_empty());
+        let open_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.90.0.0/24"}]})).unwrap();
+        let int_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.91.0.0/24"}]})).unwrap();
+        n.create("open-net", Settings { ipam: open_ipam, internal: false, ..Default::default() }).unwrap();
+        n.create("int-net", Settings { ipam: int_ipam, internal: true, ..Default::default() }).unwrap();
+        assert_eq!(n.internal_subnets(), vec![([10, 91, 0, 0], 24)]);
+        n.remove("int-net").unwrap();
+        assert!(n.internal_subnets().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -429,6 +429,84 @@ pub fn config_rootfs_type(config: &serde_json::Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Replaces `diff_ids` (or legacy `RootFS.Layers`) in `config` while
+/// preserving every other field.
+pub fn replace_config_diff_ids(
+    config: &mut serde_json::Value,
+    diff_ids: &[String],
+) -> Result<(), String> {
+    let ids_json: Vec<serde_json::Value> = diff_ids
+        .iter()
+        .map(|d| serde_json::Value::String(d.clone()))
+        .collect();
+    if let Some(obj) = config
+        .get_mut("rootfs")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let key = if obj.contains_key("diff_ids") || !obj.contains_key("Layers") {
+            "diff_ids"
+        } else {
+            "Layers"
+        };
+        obj.insert(key.into(), serde_json::Value::Array(ids_json));
+        return Ok(());
+    }
+    if let Some(obj) = config
+        .get_mut("RootFS")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let key = if obj.contains_key("diff_ids") || !obj.contains_key("Layers") {
+            "diff_ids"
+        } else {
+            "Layers"
+        };
+        obj.insert(key.into(), serde_json::Value::Array(ids_json));
+        return Ok(());
+    }
+    Err("image config has no rootfs".into())
+}
+
+/// Rewrites `config`'s `rootfs.diff_ids` when any element of `replacements` is
+/// `Some(new_diff_id)` that differs from the existing entry, returning
+/// `Ok(Some((new_config_digest, new_config_bytes)))`. Returns `Ok(None)` when
+/// every effective `diff_id` matches the original config (preserving the exact
+/// original config bytes and digest).
+pub fn rewrite_config_if_changed(
+    orig_bytes: &[u8],
+    replacements: &[Option<String>],
+) -> io::Result<Option<(String, Vec<u8>)>> {
+    let mut cfg: serde_json::Value = serde_json::from_slice(orig_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("image config: {e}")))?;
+    let existing: Vec<String> = parse_config_diff_ids(&cfg)
+        .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if existing.len() != replacements.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "image config lists {} diff_ids, expected {}",
+                existing.len(),
+                replacements.len()
+            ),
+        ));
+    }
+    let merged: Vec<String> = existing
+        .iter()
+        .zip(replacements)
+        .map(|(old, rep)| rep.as_ref().unwrap_or(old).clone())
+        .collect();
+    if merged == existing {
+        return Ok(None);
+    }
+    replace_config_diff_ids(&mut cfg, &merged)
+        .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    let bytes = serde_json::to_vec(&cfg).map_err(io::Error::other)?;
+    let digest = crate::store::sha256_digest(&bytes);
+    Ok(Some((digest, bytes)))
+}
+
 /// Parses and validates `rootfs.type == "layers"` (or legacy `RootFS` with omitted `type`
 /// when `diff_ids` is an array) and `rootfs.diff_ids`.
 pub fn parse_config_diff_ids(config: &serde_json::Value) -> Result<Vec<&str>, String> {
@@ -554,21 +632,112 @@ impl Store {
         result
     }
 
-    /// Returns the cached `diff_id` if `digest` is on disk and unchanged since verification.
+    /// Looks up a layer record whose `Layer.diff_id` is set and cross-checked
+    /// against its owning image's `config_digest` JSON (`rootfs.diff_ids`).
+    pub fn verified_layer_entry(&self, digest: &str) -> Option<Layer> {
+        if !is_lowercase_sha256(digest) {
+            return None;
+        }
+        let images = self.images().ok()?;
+        for img in images {
+            let mut parsed_ids: Option<Vec<String>> = None;
+            for (idx, layer) in img.layers.iter().enumerate() {
+                if layer.digest != digest {
+                    continue;
+                }
+                let Some(ref did) = layer.diff_id else {
+                    continue;
+                };
+                if !is_lowercase_sha256(did) {
+                    continue;
+                }
+                let ids = match &parsed_ids {
+                    Some(ids) => ids,
+                    None => {
+                        let Ok(bytes) = self.read_config(&img.config_digest) else {
+                            break;
+                        };
+                        let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                            break;
+                        };
+                        let Ok(ids_slice) = parse_config_diff_ids(&cfg) else {
+                            break;
+                        };
+                        let list = ids_slice.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                        parsed_ids = Some(list);
+                        parsed_ids.as_ref().expect("set above")
+                    }
+                };
+                if ids.len() == img.layers.len()
+                    && ids.get(idx).map(String::as_str) == Some(did.as_str())
+                {
+                    return Some(layer.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the cached `diff_id` if `digest` is on disk and unchanged since
+    /// verification, or (when evicted from host disk) from a stored image's
+    /// verified `Layer.diff_id` cross-checked against its `config_digest` JSON.
     pub fn known_diff_id(&self, digest: &str) -> Option<String> {
         let hex_str = digest_hex(digest).ok()?;
-        let meta = fs::metadata(self.blob_path(digest).ok()?).ok()?;
-        let (len, sec, nsec) = blob_stamp(&meta)?;
-        with_records(self.root(), |r| {
-            r.seen
-                .get(hex_str)
-                .filter(|c| (c.len, c.mtime_sec, c.mtime_nsec) == (len, sec, nsec))
-                .map(|c| c.diff_id.clone())
-        })
+        let path = self.blob_path(digest).ok()?;
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                let (len, sec, nsec) = blob_stamp(&meta)?;
+                with_records(self.root(), |r| {
+                    r.seen
+                        .get(hex_str)
+                        .filter(|c| (c.len, c.mtime_sec, c.mtime_nsec) == (len, sec, nsec))
+                        .map(|c| c.diff_id.clone())
+                })
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                self.verified_layer_entry(digest).and_then(|l| l.diff_id)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Returns the cached uncompressed tar size of `digest` from `diff-ids` or
+    /// an image's `Layer.unpacked_bytes` when evicted.
+    pub fn known_unpacked_len(&self, digest: &str) -> Option<u64> {
+        let hex_str = digest_hex(digest).ok()?;
+        let path = self.blob_path(digest).ok()?;
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                let (len, sec, nsec) = blob_stamp(&meta)?;
+                with_records(self.root(), |r| {
+                    r.seen
+                        .get(hex_str)
+                        .filter(|c| (c.len, c.mtime_sec, c.mtime_nsec) == (len, sec, nsec))
+                        .map(|c| c.unpacked_len)
+                })
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                self.verified_layer_entry(digest)
+                    .and_then(|l| l.unpacked_bytes)
+            }
+            Err(_) => None,
+        }
     }
 
     /// Finds and verifies a stored layer blob whose uncompressed tar hashes to `want_diff_id`,
-    /// holding it pinned against concurrent removal (`#1064`).
+    /// holding it pinned against concurrent removal (`#1064`). Resolves evicted
+    /// layers from `Layer.diff_id` + `config_digest` JSON without requiring the
+    /// host blob on disk.
     pub fn resolve_layer_by_diff_id(&self, want_diff_id: &str) -> io::Result<Option<(Layer, Pin)>> {
         if !is_lowercase_sha256(want_diff_id) {
             return Ok(None);
@@ -601,7 +770,9 @@ impl Store {
                 }
             }
             for layer in &img.layers {
-                if stamps.get(&layer.digest).as_deref() == Some(want_diff_id) {
+                if layer.diff_id.as_deref() == Some(want_diff_id)
+                    || stamps.get(&layer.digest).as_deref() == Some(want_diff_id)
+                {
                     push(layer.digest.clone());
                 }
             }
@@ -610,38 +781,51 @@ impl Store {
 
         for digest in candidates {
             let pin = self.pin(&digest);
-            let Ok(path) = self.verified_blob_path(&digest) else {
-                continue;
+            let evicted_fallback = || -> Option<Layer> {
+                let entry = self.verified_layer_entry(&digest)?;
+                (entry.diff_id.as_deref() == Some(want_diff_id)).then_some(entry)
             };
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
+            let is_absent = |e: &io::Error| {
+                matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
             };
-            if !meta.is_file() {
-                continue;
-            }
-            let Ok(actual_diff_id) = self.diff_id(&digest) else {
-                continue;
-            };
-            if actual_diff_id != want_diff_id {
-                continue;
-            }
-            let Ok(fmt) = sniff(&path) else {
-                continue;
-            };
-            let media_type = match fmt {
-                LayerFormat::Gzip => "application/vnd.oci.image.layer.v1.tar+gzip",
-                LayerFormat::Zstd => "application/vnd.oci.image.layer.v1.tar+zstd",
-                LayerFormat::Tar => "application/vnd.oci.image.layer.v1.tar",
-            }
-            .to_owned();
-            return Ok(Some((
-                Layer {
-                    digest,
-                    size: meta.len(),
-                    media_type,
+            match self.verified_blob_path(&digest) {
+                Ok(path) => match fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        let Ok(actual_diff_id) = self.diff_id(&digest) else {
+                            continue;
+                        };
+                        if actual_diff_id != want_diff_id {
+                            continue;
+                        }
+                        let Ok(fmt) = sniff(&path) else {
+                            continue;
+                        };
+                        let media_type = match fmt {
+                            LayerFormat::Gzip => "application/vnd.oci.image.layer.v1.tar+gzip",
+                            LayerFormat::Zstd => "application/vnd.oci.image.layer.v1.tar+zstd",
+                            LayerFormat::Tar => "application/vnd.oci.image.layer.v1.tar",
+                        }
+                        .to_owned();
+                        return Ok(Some((
+                            Layer::new(digest, meta.len(), media_type),
+                            pin,
+                        )));
+                    }
+                    Ok(_) => continue,
+                    Err(e) if is_absent(&e) => {
+                        if let Some(entry) = evicted_fallback() {
+                            return Ok(Some((entry, pin)));
+                        }
+                    }
+                    Err(_) => continue,
                 },
-                pin,
-            )));
+                Err(e) if is_absent(&e) => {
+                    if let Some(entry) = evicted_fallback() {
+                        return Ok(Some((entry, pin)));
+                    }
+                }
+                Err(_) => continue,
+            }
         }
         Ok(None)
     }
@@ -686,12 +870,35 @@ impl Store {
         }
 
         // Deduplicate unique layer digests before dispatching to bounded worker pool.
+        // Evicted layers (`diff_id` recorded and host blob absent) resolve directly
+        // without requiring `blobs/sha256/<layer>` on disk.
         let mut unique: Vec<&str> = Vec::new();
         let mut seen = HashSet::new();
+        let mut evicted_outcomes: HashMap<String, (String, u64)> = HashMap::new();
         for l in layers {
+            let host_absent = self.blob_path(&l.digest).is_ok_and(|p| {
+                matches!(
+                    fs::metadata(&p).err().map(|e| e.kind()),
+                    Some(io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+                )
+            });
+            if host_absent
+                && let Some(ref did) = l.diff_id
+                && is_lowercase_sha256(did)
+            {
+                evicted_outcomes.insert(
+                    l.digest.clone(),
+                    (did.clone(), l.unpacked_bytes.unwrap_or(l.size)),
+                );
+                continue;
+            }
             if seen.insert(l.digest.as_str()) {
                 unique.push(l.digest.as_str());
             }
+        }
+        // If another layer entry had the same digest on disk, prefer disk verification.
+        for d in &unique {
+            evicted_outcomes.remove(*d);
         }
 
         type LayerOutcome = Result<(String, u64), Error>;
@@ -699,7 +906,7 @@ impl Store {
         let stop = AtomicBool::new(false);
         let stream_total = AtomicU64::new(0);
         let results: Mutex<HashMap<String, LayerOutcome>> =
-            Mutex::new(HashMap::with_capacity(unique.len()));
+            Mutex::new(HashMap::with_capacity(unique.len() + evicted_outcomes.len()));
         let expected = |digest: &str, got: &str| {
             layers
                 .iter()
@@ -707,44 +914,49 @@ impl Store {
                 .all(|(l, want)| l.digest != digest || *want == got)
         };
 
-        let work = || {
-            let limits = Limits {
-                layer_cap,
-                image_total: Some(&stream_total),
-                image_cap,
-            };
-            loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&digest) = unique.get(idx) else {
-                    return;
-                };
-                if stop.load(Ordering::Relaxed) || cancelled() {
-                    return;
-                }
-                let res = self.diff_id_limited(digest, &limits, &|| {
-                    cancelled() || stop.load(Ordering::Relaxed)
-                });
-                if !res.as_ref().is_ok_and(|(got, _)| expected(digest, got)) {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                results
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(digest.to_owned(), res);
-            }
-        };
-
         let workers = PARALLEL_DIFF_IDS.min(unique.len());
-        std::thread::scope(|s| {
-            for _ in 1..workers {
-                let _ = std::thread::Builder::new()
-                    .name("kiri-diffid".into())
-                    .spawn_scoped(s, work);
-            }
-            work();
-        });
+        if workers > 0 {
+            let work = || {
+                let limits = Limits {
+                    layer_cap,
+                    image_total: Some(&stream_total),
+                    image_cap,
+                };
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&digest) = unique.get(idx) else {
+                        return;
+                    };
+                    if stop.load(Ordering::Relaxed) || cancelled() {
+                        return;
+                    }
+                    let res = self.diff_id_limited(digest, &limits, &|| {
+                        cancelled() || stop.load(Ordering::Relaxed)
+                    });
+                    if !res.as_ref().is_ok_and(|(got, _)| expected(digest, got)) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(digest.to_owned(), res);
+                }
+            };
+
+            std::thread::scope(|s| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new()
+                        .name("kiri-diffid".into())
+                        .spawn_scoped(s, work);
+                }
+                work();
+            });
+        }
 
         let mut got = results.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (digest, outcome) in evicted_outcomes {
+            got.insert(digest, Ok(outcome));
+        }
         let mut manifest_unpacked = 0u64;
         let mut stopped = None;
         for (l, want) in layers.iter().zip(ids) {
@@ -818,11 +1030,7 @@ impl Store {
             io::copy(&mut tar, &mut w)?;
             let (digest, size, pin) = w.finish_pinned()?;
             return Ok((
-                Layer {
-                    digest: digest.clone(),
-                    size,
-                    media_type: "application/vnd.oci.image.layer.v1.tar".into(),
-                },
+                Layer::new(digest.clone(), size, "application/vnd.oci.image.layer.v1.tar".into()),
                 digest,
                 pin,
             ));
@@ -862,11 +1070,7 @@ impl Store {
             );
         }
         Ok((
-            Layer {
-                digest,
-                size,
-                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
-            },
+            Layer::new(digest, size, "application/vnd.oci.image.layer.v1.tar+gzip".into()),
             diff_id,
             pin,
         ))
@@ -996,11 +1200,7 @@ mod tests {
 
     fn put_layer(store: &Store, bytes: &[u8], media_type: &str) -> Layer {
         let (digest, size) = put(store, bytes);
-        Layer {
-            digest,
-            size,
-            media_type: media_type.into(),
-        }
+        Layer::new(digest, size, media_type.into())
     }
 
     fn cfg(diff_ids: &[String]) -> serde_json::Value {
@@ -1203,6 +1403,50 @@ mod tests {
         )
         .unwrap();
         assert!(store.check_image(&img).is_err());
+
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn evicted_layers_resolve_and_verify_from_recorded_diff_id() {
+        let store = Store::open(scratch("evicted-diffid")).unwrap();
+        store.use_native_checks();
+        let tar = layer_tar("usr/bin/app", b"binary-content");
+        let diff_id = sha256(&tar);
+        let gz = gzip(&tar);
+        let mut l = put_layer(&store, &gz, GZIP);
+        l.diff_id = Some(diff_id.clone());
+        l.unpacked_bytes = Some(tar.len() as u64);
+
+        let broken_cfg = cfg(std::slice::from_ref(&diff_id));
+        let (broken_cfg_digest, _) = put(&store, &serde_json::to_vec(&broken_cfg).unwrap());
+        let mut broken_cfg_alt = broken_cfg.clone();
+        broken_cfg_alt["created"] = json!("2026-12-01T00:00:00Z");
+        let (valid_cfg_digest, _) = put(&store, &serde_json::to_vec(&broken_cfg_alt).unwrap());
+
+        let broken_img = crate::archive::from_config("broken-cfg:1".into(), &broken_cfg_digest, &broken_cfg, vec![l.clone()]);
+        let valid_img = crate::archive::from_config("evicted:1".into(), &valid_cfg_digest, &broken_cfg_alt, vec![l.clone()]);
+        store.put_image(broken_img).unwrap();
+        store.put_image(valid_img.clone()).unwrap();
+
+        // Make the first image's config blob unreadable/missing so verified_layer_entry
+        // must skip past it rather than aborting before inspecting `evicted:1`.
+        fs::remove_file(store.blob_path(&broken_cfg_digest).unwrap()).unwrap();
+        // Remove host compressed layer blob (simulating post-unpack eviction).
+        fs::remove_file(store.blob_path(&l.digest).unwrap()).unwrap();
+
+        assert_eq!(store.known_diff_id(&l.digest).as_deref(), Some(diff_id.as_str()));
+        assert_eq!(store.known_unpacked_len(&l.digest), Some(tar.len() as u64));
+        assert_eq!(store.checked_diff_ids(&valid_img).unwrap(), vec![diff_id.clone()]);
+        let (resolved, _pin) = store
+            .resolve_layer_by_diff_id(&diff_id)
+            .unwrap()
+            .expect("evicted layer resolves by diff_id even with native checks and a prior unreadable config");
+        assert_eq!(resolved.digest, l.digest);
+
+        // Forged diff_id in image metadata mismatching config_digest JSON must fail.
+        let bad_cfg = cfg(&[sha256(b"other-tar")]);
+        assert!(store.check_diff_ids(&bad_cfg, std::slice::from_ref(&l)).is_err());
 
         fs::remove_dir_all(store.root()).unwrap();
     }

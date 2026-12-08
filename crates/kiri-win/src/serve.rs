@@ -2013,6 +2013,50 @@ fn serve(hub: &Hub, pipe: Pipe) {
     serve_shared(hub, Arc::new(pipe));
 }
 
+/// Maximum bytes buffered while waiting for the first HTTP request line on a
+/// message-mode pipe when Kiri is stopped.
+const STOPPED_LINE_CAP: usize = 8 * 1024;
+
+/// Accumulates pipe messages until `\r\n` arrives (bounded by `REQUEST_WAIT`
+/// and `STOPPED_LINE_CAP`) and classifies the request against `gate`.
+/// Returns `None` if the pipe was aborted (handover/shutdown).
+fn inspect_stopped_pipe(
+    pipe: &Pipe,
+    gate: &crate::refuse::StoppedGate,
+    marker: Option<&std::path::Path>,
+) -> Option<(crate::refuse::GateDecision, Vec<u8>)> {
+    let mut first = Vec::new();
+    let mut chunk = vec![0u8; STOPPED_LINE_CAP];
+    let deadline = Instant::now() + REQUEST_WAIT;
+    while first.len() < STOPPED_LINE_CAP {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let max_read = (STOPPED_LINE_CAP - first.len()).min(chunk.len());
+        match pipe.read_within(&mut chunk[..max_read], Some(remaining)) {
+            Ok(0) => break,
+            Ok(n) => {
+                first.extend_from_slice(&chunk[..n]);
+                if first.windows(2).any(|w| w == b"\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+        if pipe.is_aborted() {
+            return None;
+        }
+    }
+    if pipe.is_aborted() {
+        return None;
+    }
+    let decision = gate.inspect_request(&first, marker);
+    Some((decision, first))
+}
+
 fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let flush = FlushOnDrop(pipe);
     let pipe = &flush.0;
@@ -2031,13 +2075,10 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let mut prefetched: Option<Vec<u8>> = None;
     let mut woke = false;
     if is_stopped() {
-        let mut first = vec![0u8; 64 * 1024];
-        let n = pipe.read_within(&mut first, Some(REQUEST_WAIT)).unwrap_or(0);
-        if pipe.is_aborted() {
+        let Some((decision, first)) = inspect_stopped_pipe(pipe, &STOPPED, stopped_marker().as_deref()) else {
             return;
-        }
-        first.truncate(n);
-        match STOPPED.inspect_request(&first, stopped_marker().as_deref()) {
+        };
+        match decision {
             crate::refuse::GateDecision::Wake => {
                 log("pipe: POST /kiri/wake received while stopped; waking Kiri");
                 STOP_GEN.fetch_add(1, Ordering::SeqCst);
@@ -4096,5 +4137,73 @@ mod tests {
         assert!(abort_start.elapsed() < Duration::from_millis(100));
         *gate.0.lock().unwrap() = false;
         gate.1.notify_all();
+    }
+
+    /// Regression test for #1205: message-mode named pipes deliver each client
+    /// `write` as a separate message. While Kiri is stopped, `inspect_stopped_pipe`
+    /// must accumulate messages until `\r\n` so split-message `POST /kiri/stop`
+    /// and `POST /kiri/wake` requests still succeed.
+    #[test]
+    fn stopped_pipe_accepts_split_wake_and_stop_messages() {
+        let dir = std::env::temp_dir().join(format!("kiri-test-1205-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let marker = dir.join("stopped");
+        let gate = Arc::new(crate::refuse::StoppedGate::new());
+        gate.set(true, Some(&marker));
+        assert!(gate.is_stopped() && marker.is_file());
+
+        let send_split = |suffix: &str, parts: &'static [&'static [u8]]| {
+            let name = format!(r"\\.\pipe\kiri-test-1205-{suffix}-{}", std::process::id());
+            let server = Pipe::create(&name, true).unwrap();
+            let g = gate.clone();
+            let m = marker.clone();
+            let h = thread::spawn(move || {
+                server.connect().unwrap();
+                super::inspect_stopped_pipe(&server, &g, Some(&m))
+            });
+            let client = Pipe::open(&name).unwrap();
+            for part in parts {
+                client.write(part).unwrap();
+            }
+            let result = h.join().unwrap().unwrap();
+            drop(client);
+            result
+        };
+
+        // Split `POST /kiri/stop` while stopped: recognised as AlreadyStopped.
+        let (dec_stop, raw_stop) = send_split(
+            "stop",
+            &[
+                b"POST ",
+                b"/kiri/stop",
+                b" HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            ],
+        );
+        assert_eq!(dec_stop, crate::refuse::GateDecision::AlreadyStopped);
+        assert!(raw_stop.starts_with(b"POST /kiri/stop HTTP/1.1\r\n"));
+        assert!(gate.is_stopped() && marker.is_file());
+
+        // Split non-control request while stopped: refused without clearing the gate.
+        let (dec_refuse, _) = send_split("ping", &[b"GET ", b"/_ping", b" HTTP/1.1\r\nHost: kiri\r\n\r\n"]);
+        assert_eq!(dec_refuse, crate::refuse::GateDecision::Refuse);
+        assert!(gate.is_stopped() && marker.is_file());
+
+        // Split `POST /kiri/wake` while stopped: wakes and clears the marker.
+        let (dec_wake, raw_wake) = send_split(
+            "wake",
+            &[
+                b"POST ",
+                b"/kiri/wake",
+                b" HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            ],
+        );
+        assert_eq!(dec_wake, crate::refuse::GateDecision::Wake);
+        assert_eq!(
+            raw_wake,
+            b"POST /kiri/wake HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert!(!gate.is_stopped() && !marker.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

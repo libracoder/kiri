@@ -305,7 +305,7 @@ def strip(index):
 
 
 def page(test, os_name=None):
-    # As assemble.rs builds it: the icons and xterm.js spliced in, and the words
+    # As assemble.rs builds it: the icons, xterm.js and canvas-confetti spliced in, and the words
     # for the language it opens in; the rest come through langwords (host()).
     packed, pick = strings(), lang_of(test)
     xterm = lambda f: open(os.path.join(UI, "xterm", f)).read()
@@ -313,6 +313,7 @@ def page(test, os_name=None):
              .replace("/*LANGSTEP*/", open(os.path.join(UI, "langstep.js")).read(), 1)
              .replace("/*XTERM_CSS*/", xterm("xterm.css"), 1)
              .replace("/*XTERM_JS*/", "".join(xterm(f) + "\n" for f in ["xterm.js", "addon-fit.js", "addon-search.js", "addon-web-links.js"]), 1)
+             .replace("/*CONFETTI_JS*/", open(os.path.join(UI, "confetti", "confetti.browser.js")).read(), 1)
              .replace("/*LANG*/", f"window.KIRI_LANG = {json.dumps({'os': ['en-US'], 'pick': pick})};", 1)
              .replace("/*STRINGS*/{}", json.dumps(opening(pick, packed), ensure_ascii=False), 1))
     if os_name and os_name != "macos":

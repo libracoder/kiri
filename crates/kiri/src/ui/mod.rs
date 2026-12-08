@@ -36,6 +36,10 @@ use linux::{import, setup, update};
 
 mod announce;
 mod assemble;
+// Linux's window never updates itself: only untouched (fresh) is used there.
+// update.rs's tests check the file `kiri update --when-away` makes with it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod away;
 mod lang;
 #[cfg(unix)]
 mod term;
@@ -48,6 +52,7 @@ mod detail;
 mod hub;
 mod k8s;
 mod lastlogs;
+mod storage_prune;
 mod logins;
 mod weblogin;
 mod needs;
@@ -126,6 +131,8 @@ struct PageCmd {
     cmd: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    source: String,
     /// A container's ID, or a share's number: the page sends either as text
     /// or as a number.
     #[serde(default, deserialize_with = "text_or_number")]
@@ -535,10 +542,12 @@ pub(crate) fn state_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Kiri opening for the first time on this account: no settings were saved
-/// before this run. Worked out on the first read, before anything is saved.
+/// before this run (when the window was last on screen and `kiri update
+/// --when-away` don't count: away.rs, untouched). Worked out on the first
+/// read, before anything is saved.
 fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists()))
+    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists() || std::fs::read(&p).is_ok_and(|b| away::untouched(&b))))
 }
 
 /// The language step, once: on a first start, or after an update that
@@ -550,6 +559,11 @@ fn ask_language() {
     }
 }
 
+/// The settings file, for `kiri star-prompt`.
+pub(crate) fn prefs_file() -> Option<std::path::PathBuf> {
+    prefs_path()
+}
+
 /// The window's settings, kept in ~/.kiri/ui.json: font, mono, scale.
 fn prefs_path() -> Option<std::path::PathBuf> {
     let dir = state_dir()?;
@@ -557,14 +571,20 @@ fn prefs_path() -> Option<std::path::PathBuf> {
     Some(dir.join("ui.json"))
 }
 
-/// The settings, with the defaults for what the person hasn't picked: Kiri
-/// starts dark until Settings → Appearance says otherwise.
-pub(crate) fn prefs() -> serde_json::Value {
+/// Raw settings from ~/.kiri/ui.json without spawning `launchctl`.
+fn prefs_raw() -> serde_json::Value {
     fresh();
     let mut p: serde_json::Value = prefs_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
     if !p.is_object() {
         p = serde_json::json!({});
     }
+    p
+}
+
+/// The settings, with the defaults for what the person hasn't picked: Kiri
+/// starts dark until Settings → Appearance says otherwise.
+pub(crate) fn prefs() -> serde_json::Value {
+    let mut p = prefs_raw();
     if p.get("theme").is_none() {
         p["theme"] = "dark".into();
     }
@@ -698,20 +718,163 @@ fn trf(en: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> String {
 }
 
 /// The window let go of its page (mac.rs / gtk.rs, Settings → Closing the
-/// window → Close): the terminals, the log and the live figures it followed
-/// end with it, as when the window quits. The page asks for what it needs
-/// again when it next loads.
+/// window → Close, or renderer termination): the terminals, the logs and the
+/// live figures it followed end with it, as when the window quits. The page
+/// asks for what it needs again when it next loads.
 fn page_gone() {
     term::handle("closeall", "", &serde_json::Value::Null, emit);
     detail::stop_logs();
     detail::stop_stats();
+    k8s::stop_logs();
+    *STORAGE_RO_SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Maximum scripts queued while a WebView reloads before `"ready"` arrives.
+const MAX_QUEUED: usize = 64;
+
+/// Queues `js` when the page is mid-reload (`slot` is `Some`), or returns it
+/// for immediate evaluation when the page is live (`slot` is `None`).
+pub(super) fn queue_or_pass(slot: &mut Option<std::collections::VecDeque<String>>, js: String) -> Option<String> {
+    let Some(queued) = slot.as_mut() else {
+        return Some(js);
+    };
+    if queued.len() >= MAX_QUEUED {
+        queued.pop_front();
+    }
+    queued.push_back(js);
+    None
+}
+
+/// Caps automatic WebView renderer reloads after OS process termination so an
+/// immediate crash loop stops instead of spinning endlessly.
+///
+/// Uses wall-clock timestamps (`SystemTime`) rather than monotonic `Instant`,
+/// because macOS and Linux monotonic clocks pause during system sleep while
+/// overnight wake/memory-pressure kills happen hours apart.
+#[derive(Debug)]
+pub(super) struct ReloadGuard {
+    max_reloads: usize,
+    window: Duration,
+    recent: std::collections::VecDeque<std::time::SystemTime>,
+}
+
+impl ReloadGuard {
+    pub(super) const MAX_RELOADS: usize = 3;
+    pub(super) const WINDOW: Duration = Duration::from_secs(60);
+
+    pub(super) const fn new() -> Self {
+        Self::with_limits(Self::MAX_RELOADS, Self::WINDOW)
+    }
+
+    pub(super) const fn with_limits(max_reloads: usize, window: Duration) -> Self {
+        Self { max_reloads, window, recent: std::collections::VecDeque::new() }
+    }
+
+    pub(super) fn allow(&mut self) -> bool {
+        self.allow_at(std::time::SystemTime::now())
+    }
+
+    pub(super) fn allow_at(&mut self, now: std::time::SystemTime) -> bool {
+        // Drop timestamps outside the sliding window, or ahead of `now` if
+        // the system clock moved backwards so reloads cannot wedge.
+        self.recent.retain(|&at| now.duration_since(at).is_ok_and(|elapsed| elapsed < self.window));
+        if self.recent.len() >= self.max_reloads {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.recent.clear();
+    }
+}
+
+/// Transitions host-side page state when the WebView renderer process ends:
+/// cleans up active streams/terminals first (before borrowing thread-local
+/// `RefCell` state), then checks [`ReloadGuard`] and updates `queued` /
+/// `needs_reload` via [`begin_terminated_reload`].
+pub(super) fn prepare_terminated_reload(
+    guard: &std::cell::RefCell<ReloadGuard>,
+    queued: &std::cell::RefCell<Option<std::collections::VecDeque<String>>>,
+    needs_reload: &std::cell::Cell<bool>,
+) -> bool {
+    page_gone();
+    begin_terminated_reload(&mut guard.borrow_mut(), &mut queued.borrow_mut(), needs_reload)
+}
+
+/// Updates `queued` / `needs_reload` against `guard` for a renderer process
+/// termination: allows an immediate reload (`true`) or defers to reopen (`false`).
+pub(super) fn begin_terminated_reload(
+    guard: &mut ReloadGuard,
+    queued: &mut Option<std::collections::VecDeque<String>>,
+    needs_reload: &std::cell::Cell<bool>,
+) -> bool {
+    if !guard.allow() {
+        *queued = None;
+        needs_reload.set(true);
+        return false;
+    }
+    queued.get_or_insert_with(std::collections::VecDeque::new);
+    needs_reload.set(false);
+    true
+}
+
+fn emit_opt(ev: Option<String>) {
+    if let Some(ev) = ev {
+        emit(ev);
+    }
+}
+
+/// The page's `star` command (star.rs). Counting and the answer take turns
+/// with the other settings writes (star::settings_lock). Under the test hook
+/// nothing is counted or kept, and only the hook asks.
+fn star(action: &str) {
+    use crate::star::{self, Use};
+    let path = if star::hook().is_some() { None } else { prefs_path() };
+    match action {
+        "use" | "start" => {
+            let what = if action == "start" { Use::Start } else { Use::Day };
+            let due = match path.as_deref().map(|p| star::record_in(p, what, star::today())) {
+                Some(Ok(due)) => due,
+                Some(Err(e)) => {
+                    diag::warn!("star prompt: settings not saved, so it never asks", error = e);
+                    false
+                }
+                None => false,
+            };
+            if due && star::claim_check() {
+                std::thread::spawn(move || emit_opt(star::ask_event(path.as_deref(), None, &star_unsaved)));
+            }
+        }
+        "star" => {
+            std::thread::spawn(move || emit(star::star_event(path.as_deref(), &star_unsaved)));
+        }
+        "dismiss" => {
+            if let Some(Err(e)) = path.as_deref().map(|p| star::set_asked(p, true)) {
+                star_unsaved(&e);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn star_unsaved(e: &std::io::Error) {
+    diag::warn!("star prompt: the answer was not saved", error = e);
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
+    // Its writes, the star prompt's and `kiri star-prompt`'s take turns
+    // (star.rs). Where the OS can't lock the file it still saves, as it did
+    // before the lock, and says so in the log once.
+    let (held, unlocked) = crate::star::settings_lock_or_here(&path);
+    if let Some(e) = unlocked {
+        diag::warn!("settings: saved without the file lock", error = e);
+    }
     let mut all = prefs();
     if !all.is_object() {
         all = serde_json::json!({});
@@ -728,13 +891,177 @@ fn set_pref(name: &str, value: serde_json::Value) {
         }
     }
     all[name] = value;
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, all.to_string()).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+    let saved = crate::star::write(&path, &all);
+    drop(held);
+    if saved.is_err() {
         emit(notice("error", &tr("Could not save the setting to ~/.kiri/ui.json")));
     }
     if name == "lang" {
         window::relang();
     }
+}
+
+/// The Mac's window is on screen: shown, and not closed since (mac.rs).
+/// Minimised or hidden with ⌘H still counts. What "seen" means for
+/// `lastSeen` (away.rs); Windows keeps its own (kiri-win's app.rs).
+#[cfg(target_os = "macos")]
+static ON_SCREEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// In-memory `lastSeen` seeded once at startup so the AppKit main thread never
+/// reads `ui.json`, spawns `launchctl`, or takes the file lock in [`window_shown`].
+#[cfg(target_os = "macos")]
+static LAST_SEEN: std::sync::Mutex<Option<Option<u64>>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static PENDING_LAST_SEEN: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static LAST_SEEN_SAVING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub(super) fn seed_last_seen() {
+    static SEEDED: std::sync::Once = std::sync::Once::new();
+    SEEDED.call_once(|| {
+        let val = prefs_raw()["lastSeen"].as_u64();
+        let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(val);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn current_last_seen() -> Option<u64> {
+    seed_last_seen();
+    LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flatten()
+}
+
+#[cfg(target_os = "macos")]
+fn swap_last_seen(now: u64) -> Option<u64> {
+    seed_last_seen();
+    let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = slot.flatten();
+    *slot = Some(Some(now));
+    prev
+}
+
+/// Persists `lastSeen` asynchronously through a coalescing single-flight worker
+/// so UI threads stay non-blocking and later timestamps never get overwritten by earlier ones.
+#[cfg(target_os = "macos")]
+fn enqueue_last_seen(now: u64) {
+    *PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+    if LAST_SEEN_SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("kiri-last-seen".into())
+        .spawn(|| loop {
+            let next = PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let Some(ts) = next else {
+                LAST_SEEN_SAVING.store(false, Ordering::Release);
+                if PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+                    && !LAST_SEEN_SAVING.swap(true, Ordering::AcqRel)
+                {
+                    continue;
+                }
+                return;
+            };
+            save_last_seen(ts);
+        })
+        .is_err()
+    {
+        LAST_SEEN_SAVING.store(false, Ordering::Release);
+    }
+}
+
+/// The window came on screen (mac.rs: at launch and in show_window). Keeps
+/// when it was last seen for the check that follows, then writes now
+/// (away.rs). A page that stayed loaded while the window was closed
+/// (`page_kept`) has nothing coming that would check, so after two weeks away
+/// it checks now; a new page checks when it loads.
+#[cfg(target_os = "macos")]
+pub(super) fn window_shown(page_kept: bool) {
+    if ON_SCREEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let now = now_ms();
+    let before = swap_last_seen(now);
+    let away = away::shown(before, now);
+    enqueue_last_seen(now);
+    if away && page_kept {
+        std::thread::spawn(|| feed_check(false));
+    }
+}
+
+/// The window closed (mac.rs, `windowWillClose:`).
+#[cfg(target_os = "macos")]
+pub(super) fn window_closed() {
+    ON_SCREEN.store(false, Ordering::SeqCst);
+}
+
+/// `lastSeen` in ui.json, quietly: no notice when it can't be saved, none of
+/// the defaults prefs() fills in, and not through set_pref, whose names are
+/// the page's to save.
+#[cfg(target_os = "macos")]
+fn save_last_seen(now: u64) {
+    let Some(path) = prefs_path() else { return };
+    // A first start is told apart before the file first exists.
+    fresh();
+    save_last_seen_at(&path, now);
+}
+
+/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
+/// valid JSON object; leaves corrupted, unreadable, or non-object files untouched.
+#[cfg(target_os = "macos")]
+fn save_last_seen_at(path: &std::path::Path, now: u64) {
+    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
+    if let Some(e) = unlocked {
+        diag::warn!("lastSeen: saved without the file lock", error = e);
+    }
+    let mut all = match crate::star::read(path) {
+        Ok(v) => v,
+        Err(e) => {
+            diag::warn!("lastSeen: not saved so existing settings stay untouched", path = path.display(), error = e);
+            return;
+        }
+    };
+    all["lastSeen"] = now.into();
+    if let Err(e) = crate::star::write(path, &all) {
+        diag::warn!("lastSeen: could not write settings", path = path.display(), error = e);
+    }
+}
+
+/// An automatic check's `away`: the whole days since the window was last on
+/// screen, when that is two weeks or more and the person lets Kiri update first
+/// (Settings → About; `kiri update --when-away`). Never triggers while the window
+/// is off screen. Read before this check notes the window on screen again.
+#[cfg(target_os = "macos")]
+fn away_now() -> Option<u64> {
+    if !ON_SCREEN.load(Ordering::SeqCst) {
+        return None;
+    }
+    let p = prefs_raw();
+    let now = now_ms();
+    let saved = current_last_seen().or_else(|| p["lastSeen"].as_u64());
+    let days = away::days(away::since(saved, now), now);
+    if !ON_SCREEN.load(Ordering::SeqCst) {
+        return None;
+    }
+    let _ = swap_last_seen(now);
+    enqueue_last_seen(now);
+    days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
+}
+
+/// An update event with `away` when there is one; without the field
+/// otherwise, as before.
+fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
+    if let Some(days) = away {
+        ev["away"] = days.into();
+    }
+    ev.to_string()
 }
 
 
@@ -1113,35 +1440,11 @@ fn storage_reclaim(tx: Sender<Cmd>) {
 }
 
 fn storage_prune(tx: Sender<Cmd>) {
-    let mut freed = 0u64;
-    let mut containers = 0usize;
-    let mut images = 0usize;
-    let mut err: Option<String> = None;
-    for (endpoint, kind) in [("/containers/prune", "c"), ("/images/prune", "i"), ("/build/prune?all=1", "b")] {
-        match client::request("POST", endpoint, None) {
-            Ok(r) if r.ok() => {
-                let v = r.json();
-                freed = freed.saturating_add(v["SpaceReclaimed"].as_u64().unwrap_or(0));
-                if kind == "c" {
-                    containers = v["ContainersDeleted"].as_array().map_or(0, Vec::len);
-                } else if kind == "i" {
-                    images = v["ImagesDeleted"].as_array().map_or(0, Vec::len);
-                }
-            }
-            Ok(r) => {
-                err = Some(r.error());
-                break;
-            }
-            Err(e) => {
-                err = Some(e.to_string());
-                break;
-            }
-        }
-    }
-    let ev = match err {
-        Some(e) => serde_json::json!({"type": "storagepruned", "error": e}),
-        None => serde_json::json!({"type": "storagepruned", "freed": freed, "containers": containers, "images": images}),
-    };
+    let ev = storage_prune::run_with(|endpoint| match client::request("POST", endpoint, None) {
+        Ok(r) if r.ok() => Ok(r.json()),
+        Ok(r) => Err(r.error()),
+        Err(e) => Err(e.to_string()),
+    });
     emit(ev.to_string());
     storage_status();
     let _ = tx.send(Cmd::Refresh);
@@ -1387,6 +1690,12 @@ fn feed_check(manual: bool) {
 }
 
 fn feed_check_inner(manual: bool) {
+    // Two weeks away from the window (away.rs), read before this check counts
+    // as the window being seen. The Mac only: Linux's window never updates itself.
+    #[cfg(target_os = "macos")]
+    let away = if manual { None } else { away_now() };
+    #[cfg(not(target_os = "macos"))]
+    let away: Option<u64> = None;
     // Kiri Dev is rebuilt from source, never updated from the feed, unless
     // KIRI_UPDATE_URL names a test feed (to try the update card and What's new).
     if crate::flavor::dev() && std::env::var_os("KIRI_UPDATE_URL").is_none() {
@@ -1396,9 +1705,9 @@ fn feed_check_inner(manual: bool) {
         update_state("dev", None, None);
         return;
     }
-    // A test build (0.1.8-dev.42, scripts/ci/test-version.sh) isn't updated
-    // from the feed either: it would "update" back to the release it came from.
-    if env!("CARGO_PKG_VERSION").contains("-dev") {
+    // A test or RC build (0.3.1-rc.1028, or legacy 0.1.8-dev.42, scripts/ci/test-version.sh)
+    // isn't updated from the feed either: it would update away from the build under test.
+    if update::is_test_build(env!("CARGO_PKG_VERSION")) {
         if manual {
             emit(notice("ok", &trf("Kiri {version} is a test build: it doesn't update itself", &[("version", &env!("CARGO_PKG_VERSION"))])));
         }
@@ -1406,7 +1715,7 @@ fn feed_check_inner(manual: bool) {
         return;
     }
     if let Some(v) = update::staged() {
-        emit(serde_json::json!({"type": "updateready", "version": v}).to_string());
+        emit(with_away(serde_json::json!({"type": "updateready", "version": v}), away));
         return;
     }
     if !manual && prefs()["updateAuto"] == false {
@@ -1432,7 +1741,7 @@ fn feed_check_inner(manual: bool) {
         Ok(r) if update::newer(&r.version, env!("CARGO_PKG_VERSION")) => {
             let r = with_announce(r);
             update_state("available", Some(&r.version), None);
-            emit(serde_json::json!({"type": "update", "release": r, "current": env!("CARGO_PKG_VERSION"), "manual": manual}).to_string());
+            emit(with_away(serde_json::json!({"type": "update", "release": r, "current": env!("CARGO_PKG_VERSION"), "manual": manual}), away));
         }
         Ok(r) => {
             update_state("uptodate", None, None);
@@ -1476,11 +1785,16 @@ fn announce_installed(_: Option<update::Release>) {
 /// Download on the card: fetches, checks and stages the release in the
 /// background, reporting progress a few times a second.
 fn update_download() {
+    update_download_with(emit);
+}
+
+fn update_download_with(emit_fn: fn(String)) {
     let Some(run_guard) = crate::update::try_enter_single_flight(&UPDATE_RUNNING) else {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
         return;
     };
     UPDATE_CANCEL.store(false, Ordering::Relaxed);
-    let _ = std::thread::Builder::new().name("kiri-update".into()).spawn(move || {
+    if let Err(e) = std::thread::Builder::new().name("kiri-update".into()).spawn(move || {
         let result = {
             let _guard = run_guard;
             update::latest().and_then(|r| {
@@ -1490,7 +1804,7 @@ fn update_download() {
                     &mut |got, total| {
                         if last.elapsed() >= Duration::from_millis(250) {
                             last = std::time::Instant::now();
-                            emit(serde_json::json!({"type": "updateprogress", "got": got, "total": total}).to_string());
+                            emit_fn(serde_json::json!({"type": "updateprogress", "got": got, "total": total}).to_string());
                         }
                     },
                     &UPDATE_CANCEL,
@@ -1498,21 +1812,29 @@ fn update_download() {
                 .map(|()| r.version)
             })
         };
-        emit(match result {
+        emit_fn(match result {
             Ok(v) => serde_json::json!({"type": "updateready", "version": v}).to_string(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => r#"{"type":"updatecancelled"}"#.to_owned(),
             Err(e) => serde_json::json!({"type": "updateerror", "error": e.to_string()}).to_string(),
         });
-    });
+    }) {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": format!("could not start the update download: {e}")}).to_string());
+    }
 }
 
 /// Restart now: the staged app goes in, the engine restarts on it, and the
 /// new window opens once this one has quit.
 fn update_restart() {
+    update_restart_with(emit);
+}
+
+fn update_restart_with(emit_fn: fn(String)) {
     let Some(_run_guard) = crate::update::try_enter_single_flight(&UPDATE_RUNNING) else {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
         return;
     };
     let Some(_restart_guard) = crate::update::try_enter_single_flight(&ENGINE_RESTART_RUNNING) else {
+        emit_fn(serde_json::json!({"type": "updateerror", "error": "an engine restart is already in progress"}).to_string());
         return;
     };
     match update::install_staged() {
@@ -1524,7 +1846,7 @@ fn update_restart() {
             reopen_after_exit();
             window::quit();
         }
-        Err(e) => emit(serde_json::json!({"type": "updateerror", "error": e.to_string()}).to_string()),
+        Err(e) => emit_fn(serde_json::json!({"type": "updateerror", "error": e.to_string()}).to_string()),
     }
 }
 
@@ -2302,6 +2624,14 @@ mod tests {
         assert_eq!(pull_error("network error: timed out", "alpine", "latest"), "network error: timed out");
     }
 
+    /// The account menu's SSO lookup exactly as the page sends it: its
+    /// request number as text, which every system's window reads.
+    #[test]
+    fn the_sso_lookup_reaches_its_handler() {
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"ssodiscover","value":"ada@acme.dev","id":"3"}"#).unwrap();
+        assert_eq!((msg.cmd.as_str(), msg.value.as_str(), msg.id.as_str()), ("ssodiscover", Some("ada@acme.dev"), "3"));
+    }
+
     #[test]
     fn page_command_ids_may_be_numbers() {
         let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"unshare","id":7}"#).unwrap();
@@ -2310,6 +2640,12 @@ mod tests {
         assert_eq!(msg.id, "8");
         let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"refresh"}"#).unwrap();
         assert_eq!(msg.id, "");
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"share","name":"3000","value":{"name":"demo","auth":"pass123"}}"#).unwrap();
+        assert_eq!((msg.cmd.as_str(), msg.name.as_str(), msg.value["auth"].as_str()), ("share", "3000", Some("pass123")));
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"sharelock","id":"4","value":"next-pass"}"#).unwrap();
+        assert_eq!((msg.cmd.as_str(), msg.id.as_str(), msg.value.as_str()), ("sharelock", "4", Some("next-pass")));
+        let msg: super::PageCmd = serde_json::from_str(r#"{"cmd":"sharelock","id":"4","value":null}"#).unwrap();
+        assert!(msg.value.is_null());
     }
 
     use super::brand;
@@ -2339,10 +2675,41 @@ mod tests {
         // Check for updates automatically stays off across launches.
         super::set_pref("updateAuto", false.into());
         assert_eq!(super::prefs()["updateAuto"], false);
+        // So does Update first after two weeks away; when the window was last
+        // on screen is the app's to write, never the page's.
+        super::set_pref("updateAway", false.into());
+        assert_eq!(super::prefs()["updateAway"], false);
+        super::set_pref("lastSeen", 5.into());
+        assert_eq!(super::prefs().get("lastSeen"), None);
+        #[cfg(target_os = "macos")]
+        {
+            super::save_last_seen(1_800_000_000_000);
+            let p = super::prefs();
+            assert_eq!((p["lastSeen"].as_u64(), p["updateAway"].as_bool(), p["font"].as_str()), (Some(1_800_000_000_000), Some(false), Some("Georgia")), "the other settings stay");
+
+            // Corrupted or non-object ui.json must never be wiped by save_last_seen_at.
+            let bad = dir.join("bad-ui.json");
+            std::fs::write(&bad, b"not json").unwrap();
+            super::save_last_seen_at(&bad, 1_900_000_000_000);
+            assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
+
+            let non_obj = dir.join("arr-ui.json");
+            std::fs::write(&non_obj, b"[1,2]").unwrap();
+            super::save_last_seen_at(&non_obj, 1_900_000_000_000);
+            assert_eq!(std::fs::read(&non_obj).unwrap(), b"[1,2]");
+
+            // Off-screen recheck must never emit away.
+            let was_on = super::ON_SCREEN.swap(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(super::away_now(), None);
+            super::ON_SCREEN.store(was_on, std::sync::atomic::Ordering::SeqCst);
+        }
         super::set_pref("forgeSkip", "0.1.1".into());
         super::set_pref("forgeSnoozeUntil", 1700000000000u64.into());
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
+        // The sidebar's "Kiri Forge is out" card stays closed once its × is pressed.
+        super::set_pref("forgeOutClosed", true.into());
+        assert_eq!(super::prefs()["forgeOutClosed"], true);
         // Start at sign-in and Stop engine on quit persist in ui.json.
         assert_eq!(super::prefs()["stopOnQuit"], false);
         super::set_pref("stopOnQuit", true.into());
@@ -2368,6 +2735,28 @@ mod tests {
         super::set_pref("crashReports", false.into());
         assert_eq!(super::prefs().get("crashReportsSince"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_update_guards_emit_updateerror_instead_of_dropping() {
+        static EMITTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn record(s: String) {
+            EMITTED.lock().unwrap().push(s);
+        }
+        EMITTED.lock().unwrap().clear();
+
+        let _upd = crate::update::try_enter_single_flight(&super::UPDATE_RUNNING).expect("update flag free");
+        super::update_download_with(record);
+        super::update_restart_with(record);
+        drop(_upd);
+
+        let _eng = crate::update::try_enter_single_flight(&super::ENGINE_RESTART_RUNNING).expect("engine flag free");
+        super::update_restart_with(record);
+        drop(_eng);
+
+        let events: Vec<serde_json::Value> = EMITTED.lock().unwrap().drain(..).map(|s| serde_json::from_str(&s).unwrap()).collect();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e["type"] == "updateerror"));
     }
 
     #[test]
@@ -2562,9 +2951,13 @@ fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
         fonts_event();
     });
     emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
-    // KIRI_STAR_PROMPT=1 shows the star card now, asked before or not (for testing).
-    if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
-        emit(r#"{"type":"starprompt"}"#.to_owned());
+    // KIRI_STAR_PROMPT (star.rs) asks for a star now, asked before or not (for testing).
+    if let Some(hook) = crate::star::hook() {
+        std::thread::spawn(move || {
+            if crate::star::claim_check() {
+                emit_opt(crate::star::ask_event(None, Some(hook), &star_unsaved));
+            }
+        });
     }
     ask_language();
     // The first time the app opens: ask, once, whether to use *.kiri.local (the Mac only, so far).
@@ -2720,7 +3113,9 @@ fn handle_with(
             Ok(())
         }
         "updaterestart" => {
-            std::thread::spawn(update_restart);
+            if let Err(e) = std::thread::Builder::new().name("kiri-update-restart".into()).spawn(update_restart) {
+                emit(serde_json::json!({"type": "updateerror", "error": format!("could not start the update restart: {e}")}).to_string());
+            }
             Ok(())
         }
         // What's new: the feed names the page; notes_url_ok says which open.
@@ -2802,14 +3197,14 @@ fn handle_with(
             Ok(())
         }
         "build" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                emit(match crate::builds::detail(&builder, &id) {
+                emit(match crate::builds::detail_for(&source, &builder, &id) {
                     Ok(mut b) => {
                         b["type"] = "build".into();
                         b
                     }
-                    Err(e) => serde_json::json!({"type": "build", "builder": builder, "id": id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
+                    Err(e) => serde_json::json!({"type": "build", "builder": builder, "source": source, "id": id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
                 }.to_string())
             });
             Ok(())
@@ -2819,12 +3214,13 @@ fn handle_with(
             let name = msg.name;
             std::thread::spawn(move || {
                 let mut last = (String::new(), 255u8);
-                let r = crate::scan::scan(&name, &mut |phase, pct| {
+                let mut on_progress = |phase: &str, pct: u8| {
                     if (phase, pct) != (last.0.as_str(), last.1) {
                         last = (phase.to_owned(), pct);
                         emit(serde_json::json!({"type": "scanprogress", "name": name, "phase": phase, "pct": pct}).to_string());
                     }
-                });
+                };
+                let r = crate::scan_cli::run_scan(&name, &mut on_progress);
                 emit(match r {
                     Ok(res) => serde_json::json!({"type": "scanresult", "name": name, "result": res}),
                     Err(e) => serde_json::json!({"type": "scanresult", "name": name, "error": e.to_string()}),
@@ -2870,14 +3266,16 @@ fn handle_with(
             Ok(())
         }
         "share" => {
-            sharing::open(msg.name, msg.value.as_str().unwrap_or_default().to_owned());
+            sharing::open_cmd(msg.name, &msg.value);
             Ok(())
         }
-        // A Kubernetes service or pod: value {ip, port, label}.
+        // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
         "k8sshare" => {
-            let v = &msg.value;
-            let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
-            sharing::open_k8s(msg.name, v["ip"].as_str().unwrap_or_default().to_owned(), port, v["label"].as_str().unwrap_or_default().to_owned(), v["name"].as_str().unwrap_or_default().to_owned());
+            sharing::open_k8s_cmd(msg.name, &msg.value);
+            Ok(())
+        }
+        "sharelock" => {
+            sharing::set_auth(msg.id.parse().unwrap_or(0), msg.value.as_str().map(str::to_owned));
             Ok(())
         }
         "shareusage" => {
@@ -2924,6 +3322,11 @@ fn handle_with(
         }
         "sharelogout" => {
             sharing::sign_out();
+            Ok(())
+        }
+        // The account menu's SSO: which company a work email belongs to.
+        "ssodiscover" => {
+            sharing::discover(msg.value.as_str().unwrap_or_default().to_owned(), msg.id);
             Ok(())
         }
         // The built-in terminal: its shells, and its own clipboard and links.
@@ -2976,22 +3379,22 @@ fn handle_with(
         }
         // Builds → Layers: the image a build made.
         "buildlayers" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                emit(match crate::builds::layers(&builder, &id) {
+                emit(match crate::builds::layers_for(&source, &builder, &id) {
                     Ok(mut l) => {
                         l["type"] = "buildlayers".into();
                         l
                     }
-                    Err(e) => serde_json::json!({"type": "buildlayers", "builder": builder, "id": id, "error": e.to_string()}),
+                    Err(e) => serde_json::json!({"type": "buildlayers", "builder": builder, "source": source, "id": id, "error": e.to_string()}),
                 }.to_string())
             });
             Ok(())
         }
         "rmbuild" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                if let Err(e) = crate::builds::remove(&builder, &id) {
+                if let Err(e) = crate::builds::remove_for(&source, &builder, &id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
                 spawn_builds_fn();
@@ -3361,6 +3764,14 @@ fn handle_with(
             });
             Ok(())
         }
+        // The ask for a star (star.rs): "use" (the window opened or came
+        // to the front) and "start" (a container started) count, and once
+        // it is due gh is asked, off this thread; "star" stars with gh;
+        // "dismiss" never asks again.
+        "star" => {
+            star(&msg.action);
+            Ok(())
+        }
         // Only Kiri's own pages and the containers' own addresses: a page
         // cannot open arbitrary URLs (weburl.rs, shared with Windows).
         "open" => {
@@ -3562,6 +3973,23 @@ mod event_filter_tests {
     }
 }
 
+#[cfg(test)]
+mod update_guard_tests {
+    use super::update;
+
+    #[test]
+    fn rc_and_dev_versions_are_test_builds_and_order_cleanly() {
+        assert!(update::is_test_build("0.3.1-rc.1028"));
+        assert!(update::is_test_build("0.1.8-dev.42"));
+        assert!(update::is_test_build("0.0.1-rc.0"));
+        assert!(!update::is_test_build("0.3.0"));
+        assert!(!update::is_test_build("0.3.1"));
+        assert!(!update::is_test_build("0.0.0"));
+        assert!(update::newer("0.3.1-rc.1028", "0.3.0"));
+        assert!(update::newer("0.3.1", "0.3.1-rc.1028"));
+    }
+}
+
 /// What's new's Read more: the feed names the page, so only a runkiri.com
 /// page, one of Kiri's releases on GitHub or Kiri Forge's repository there is
 /// opened.
@@ -3597,5 +4025,90 @@ mod notes_url_tests {
         ] {
             assert!(!notes_url_ok(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod webview_reload_tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::time::{Duration, SystemTime};
+
+    use super::{MAX_QUEUED, ReloadGuard, begin_terminated_reload, queue_or_pass};
+
+    #[test]
+    fn reload_guard_allows_three_reloads_per_window_and_recovers_after_expiry() {
+        let mut guard = ReloadGuard::new();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+
+        assert!(guard.allow_at(t0));
+        assert!(guard.allow_at(t0 + Duration::from_secs(10)));
+        assert!(guard.allow_at(t0 + Duration::from_secs(20)));
+        // Fourth termination within the 60 s window stops the crash loop.
+        assert!(!guard.allow_at(t0 + Duration::from_secs(59)));
+
+        // Exactly at +60 s the first entry has expired, freeing one slot.
+        assert!(guard.allow_at(t0 + ReloadGuard::WINDOW));
+        assert!(!guard.allow_at(t0 + Duration::from_secs(61)));
+
+        // Hours later (e.g. overnight wake kills), all prior entries have expired.
+        let morning = t0 + Duration::from_secs(14 * 3600);
+        assert!(guard.allow_at(morning));
+        assert!(guard.allow_at(morning + Duration::from_secs(1)));
+        assert!(guard.allow_at(morning + Duration::from_secs(2)));
+        assert!(!guard.allow_at(morning + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn reload_guard_recovers_if_clock_moves_backwards_and_resets_cleanly() {
+        let mut guard = ReloadGuard::new();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+
+        assert!(guard.allow_at(t0));
+        assert!(guard.allow_at(t0 + Duration::from_secs(1)));
+        assert!(guard.allow_at(t0 + Duration::from_secs(2)));
+        assert!(!guard.allow_at(t0 + Duration::from_secs(3)));
+
+        // Clock stepping backwards evicts ahead-of-now entries rather than wedging.
+        let earlier = t0 - Duration::from_secs(120);
+        assert!(guard.allow_at(earlier));
+
+        guard.reset();
+        assert!(guard.allow_at(earlier));
+        assert!(guard.allow_at(earlier));
+        assert!(guard.allow_at(earlier));
+        assert!(!guard.allow_at(earlier));
+    }
+
+    #[test]
+    fn begin_terminated_reload_manages_queue_and_needs_reload_across_cap() {
+        let mut guard = ReloadGuard::new();
+        let mut queued: Option<VecDeque<String>> = None;
+        let needs_reload = Cell::new(false);
+
+        for _ in 0..3 {
+            assert!(begin_terminated_reload(&mut guard, &mut queued, &needs_reload));
+            assert!(queued.is_some());
+            assert!(!needs_reload.get());
+        }
+
+        // Simulate scripts buffered before the fourth crash trips the guard.
+        assert!(queue_or_pass(&mut queued, "kiri.on({})".into()).is_none());
+        assert!(!begin_terminated_reload(&mut guard, &mut queued, &needs_reload));
+        assert!(queued.is_none());
+        assert!(needs_reload.get());
+        assert_eq!(queue_or_pass(&mut queued, "kiri.on(1)".into()).as_deref(), Some("kiri.on(1)"));
+    }
+
+    #[test]
+    fn queue_or_pass_bounds_buffered_scripts_while_reloading() {
+        let mut queued = Some(VecDeque::new());
+        for i in 0..(MAX_QUEUED + 5) {
+            assert!(queue_or_pass(&mut queued, format!("s{i}")).is_none());
+        }
+        let q = queued.unwrap();
+        assert_eq!(q.len(), MAX_QUEUED);
+        assert_eq!(q.front().map(String::as_str), Some("s5"));
+        assert_eq!(q.back().map(String::as_str), Some("s68"));
     }
 }

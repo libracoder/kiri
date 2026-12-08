@@ -131,6 +131,7 @@ mod i386 {
     pub const SOCKETCALL: u32 = 102;
     pub const SYSLOG: u32 = 103;
     pub const SYS_SOCKET: u32 = 1;
+    pub const SYS_SOCKETPAIR: u32 = 8;
     pub const IOPL: u32 = 110;
     pub const VHANGUP: u32 = 111;
     pub const SWAPOFF: u32 = 115;
@@ -357,18 +358,21 @@ fn deny_vsock(p: &mut Vec<Insn>, socket_nr: u32) {
     p.push(stmt(LD_W_ABS, OFF_NR));
 }
 
-/// On i386, `socketcall(SYS_SOCKET, args)` (`nr == 102`, `arg0 == 1`) hides
-/// the socket domain inside userspace memory `args[0]` that classic BPF cannot
-/// inspect, which would let raw `int 0x80` open an `AF_VSOCK` socket past
-/// [`deny_vsock`]. Returning `ENOSYS` blocks that bypass while leaving
-/// `SYS_BIND`, `SYS_CONNECT`, `SYS_SENDTO`, `SYS_RECVFROM`, `SYS_SOCKETPAIR`,
-/// etc. allowed; glibc (>= 2.23) and musl i386 call direct `__NR_socket` (359)
-/// first, where [`deny_vsock`] inspects `arg0` directly. Leaves `nr` loaded.
+/// On i386, `socketcall(SYS_SOCKET | SYS_SOCKETPAIR, args)` (`nr == 102`,
+/// `arg0` in `{1, 8}`) hides the socket domain inside userspace memory
+/// `args[0]` that classic BPF cannot inspect, which would let raw `int 0x80`
+/// reach socket creation with `AF_VSOCK` past [`deny_vsock`]. Returning
+/// `ENOSYS` blocks both socket-creating subcalls while leaving `SYS_BIND`,
+/// `SYS_CONNECT`, `SYS_SENDTO`, `SYS_RECVFROM`, etc. on existing descriptors
+/// allowed; glibc (>= 2.23) and musl i386 call direct `__NR_socket` (359)
+/// (where [`deny_vsock`] inspects `arg0` directly) and `__NR_socketpair` (360)
+/// first. Leaves `nr` loaded.
 #[cfg(target_arch = "x86_64")]
-fn deny_socketcall_socket(p: &mut Vec<Insn>) {
-    p.push(jump(JEQ_K, i386::SOCKETCALL, 0, 4));
+fn deny_i386_socketcall_create(p: &mut Vec<Insn>) {
+    p.push(jump(JEQ_K, i386::SOCKETCALL, 0, 5));
     p.push(stmt(LD_W_ABS, OFF_ARG0));
-    p.push(jump(JEQ_K, i386::SYS_SOCKET, 0, 1));
+    p.push(jump(JEQ_K, i386::SYS_SOCKET, 1, 0));
+    p.push(jump(JEQ_K, i386::SYS_SOCKETPAIR, 0, 1));
     p.push(stmt(RET_K, RET_ERRNO | libc::ENOSYS as u32));
     p.push(stmt(LD_W_ABS, OFF_NR));
 }
@@ -402,7 +406,7 @@ fn boundary() -> Vec<Insn> {
             deny(&mut compat, nr);
         }
         deny_vsock(&mut compat, i386::SOCKET);
-        deny_socketcall_socket(&mut compat);
+        deny_i386_socketcall_create(&mut compat);
         dispatch(native, compat)
     }
 }
@@ -438,7 +442,7 @@ fn program(caps: u64) -> Vec<Insn> {
         }
         deny_personality(&mut compat, i386::PERSONALITY);
         deny_vsock(&mut compat, i386::SOCKET);
-        deny_socketcall_socket(&mut compat);
+        deny_i386_socketcall_create(&mut compat);
         if !has(CAP_SYS_ADMIN) {
             deny_clone_namespaces(&mut compat, i386::CLONE3, i386::CLONE);
         }
@@ -696,9 +700,9 @@ mod tests {
         }
 
         // Ordinary 32-bit loader & runtime syscalls pass in both modes:
-        // read=3, write=4, open=5, close=6, socketcall=102, mmap2=192,
-        // stat64=195, fstat64=197, futex=240, set_thread_area=243, exit_group=252.
-        for nr in [3u32, 4, 5, 6, 90, 91, 102, 125, 191, 192, 195, 197, 220, 240, 243, 252, 258, 265, 295, 355, 403] {
+        // read=3, write=4, open=5, close=6, mmap2=192, stat64=195,
+        // fstat64=197, futex=240, set_thread_area=243, exit_group=252.
+        for nr in [3u32, 4, 5, 6, 90, 91, 125, 191, 192, 195, 197, 220, 240, 243, 252, 258, 265, 295, 355, 403] {
             assert_eq!(answer_arch(&plain, AUDIT_ARCH_I386, nr, 0), RET_ALLOW, "i386 nr {nr} should pass default filter");
             assert_eq!(answer_arch(&privileged, AUDIT_ARCH_I386, nr, 0), RET_ALLOW, "i386 nr {nr} should pass boundary");
         }
@@ -727,11 +731,15 @@ mod tests {
         for nr in [i386::IO_URING_SETUP, i386::IO_URING_ENTER, i386::IO_URING_REGISTER] {
             assert_eq!(answer_arch(&privileged, AUDIT_ARCH_I386, nr, 0), eperm);
         }
+        const SYS_CONNECT: u32 = 3;
         for p in [&plain, &program(u64::MAX), &privileged] {
+            check_jumps(p);
             assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKET, libc::AF_VSOCK as u32), eafnosupport);
             assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKET, libc::AF_INET as u32), RET_ALLOW);
             assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, i386::SYS_SOCKET), enosys);
-            for subcall in [2u32, 3, 5, 8, 11, 12] {
+            assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, i386::SYS_SOCKETPAIR), enosys);
+            assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, SYS_CONNECT), RET_ALLOW);
+            for subcall in [2u32, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] {
                 assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, subcall), RET_ALLOW);
             }
         }
@@ -824,7 +832,22 @@ mod tests {
         ]);
         fail_with(&mut code, 4);
 
-        // 3c. direct socket(AF_INET=2, SOCK_STREAM=1, 0) >= 0, then close(fd)
+        // 3c. socketcall(SYS_SOCKETPAIR=8, &[AF_VSOCK=40, SOCK_STREAM=1, 0, sv]) -> -ENOSYS (-38 = 0xffffffda)
+        code.extend_from_slice(&[
+            0x8d, 0x46, 0x20, // lea eax, [esi+0x20]
+            0x89, 0x46, 0x0c, // mov dword ptr [esi+12], eax
+            0xb8, 102, 0, 0, 0, // mov eax, 102 (__NR_socketcall)
+            0xbb, 8, 0, 0, 0, // mov ebx, 8 (SYS_SOCKETPAIR)
+            0x89, 0xf1, // mov ecx, esi
+            0xcd, 0x80, // int 0x80
+            0x83, 0xf8, 0xda, // cmp eax, -38 (-ENOSYS)
+            0x74, 12, // je +12
+        ]);
+        fail_with(&mut code, 5);
+
+        // 3d. direct socket(AF_INET=2, SOCK_STREAM=1, 0) >= 0, then
+        // socketcall(SYS_CONNECT=3, &[fd, 0, 0]) -> -EINVAL (-22, reaching kernel),
+        // then close(fd).
         code.extend_from_slice(&[
             0xb8, 0x67, 0x01, 0, 0, // mov eax, 359 (__NR_socket)
             0xbb, 2, 0, 0, 0, // mov ebx, 2 (AF_INET)
@@ -834,9 +857,22 @@ mod tests {
             0x85, 0xc0, // test eax, eax
             0x7d, 12, // jge +12
         ]);
-        fail_with(&mut code, 5);
+        fail_with(&mut code, 6);
         code.extend_from_slice(&[
-            0x89, 0xc3, // mov ebx, eax
+            0x89, 0xc7, // mov edi, eax (fd)
+            0x89, 0x7e, 0x10, // mov dword ptr [esi+0x10], edi
+            0xc7, 0x46, 0x14, 0, 0, 0, 0, // mov dword ptr [esi+0x14], 0
+            0xc7, 0x46, 0x18, 0, 0, 0, 0, // mov dword ptr [esi+0x18], 0
+            0xb8, 102, 0, 0, 0, // mov eax, 102 (__NR_socketcall)
+            0xbb, 3, 0, 0, 0, // mov ebx, 3 (SYS_CONNECT)
+            0x8d, 0x4e, 0x10, // lea ecx, [esi+0x10]
+            0xcd, 0x80, // int 0x80
+            0x83, 0xf8, 0xea, // cmp eax, -22 (-EINVAL)
+            0x74, 12, // je +12
+        ]);
+        fail_with(&mut code, 7);
+        code.extend_from_slice(&[
+            0x89, 0xfb, // mov ebx, edi
             0xb8, 6, 0, 0, 0, // mov eax, 6 (__NR_close)
             0xcd, 0x80, // int 0x80
         ]);

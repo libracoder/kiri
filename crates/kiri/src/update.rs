@@ -19,7 +19,7 @@
 use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::io::Read;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -64,36 +64,17 @@ pub struct Release {
     pub announce: Option<serde_json::Value>,
 }
 
-/// Whether `v` reads as a version: `[v]N(.N)*`, optionally `-` and
-/// dot-separated alphanumeric identifiers (`0.1.8-dev.42`).
-fn is_version(v: &str) -> bool {
-    let s = v.strip_prefix('v').unwrap_or(v);
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (s, None),
-    };
-    let numeric = |seg: &str| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
-    let ident = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    core.split('.').all(numeric) && pre.is_none_or(|p| p.split('.').all(ident))
+#[allow(dead_code)]
+pub fn is_test_build(v: &str) -> bool {
+    crate::version::is_test_build(v)
 }
 
-/// `1.2.10` > `1.2.9`; a missing part counts as 0, and a test build
-/// (`0.1.8-dev.42`, scripts/ci/test-version.sh) sorts above its release.
-/// A string that isn't a version is never newer, and nothing is newer
-/// than one.
+/// `1.2.10` > `1.2.9`; a missing part counts as 0. Pre-releases (`0.3.1-rc.42`,
+/// scripts/ci/test-version.sh) sort after `0.3.0` and before `0.3.1`, while
+/// legacy `-dev` builds (`0.1.8-dev.42`) sort above their release. A string
+/// that isn't a version is never newer, and nothing is newer than one.
 pub fn newer(candidate: &str, current: &str) -> bool {
-    if !is_version(candidate) || !is_version(current) {
-        return false;
-    }
-    let parts = |v: &str| -> Vec<u64> { v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect() };
-    let (a, b) = (parts(candidate), parts(current));
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+    crate::version::newer(candidate, current)
 }
 
 /// The same guard the registry client (`kiri-image/src/connect.rs`) uses: a
@@ -124,6 +105,45 @@ fn agent_for(url: &str) -> ureq::Agent {
     kiri_image::agent_from_config(cfg.build())
 }
 
+pub(crate) fn format_ureq_call_error(url: &str, err: ureq::Error) -> io::Error {
+    format_ureq_error(url, err, true)
+}
+
+pub(crate) fn format_ureq_body_error(url: &str, err: ureq::Error) -> io::Error {
+    format_ureq_error(url, err, false)
+}
+
+fn format_ureq_error(url: &str, err: ureq::Error, before_headers: bool) -> io::Error {
+    let is_tls = match &err {
+        ureq::Error::Tls(_) | ureq::Error::TlsRequired => true,
+        ureq::Error::Rustls(r) => !matches!(
+            r,
+            rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_)
+        ),
+        ureq::Error::Io(io_err) => {
+            if let Some(r) = io_err.get_ref().and_then(|src| src.downcast_ref::<rustls::Error>()) {
+                !matches!(
+                    r,
+                    rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_)
+                )
+            } else {
+                crate::update_err::is_tls_handshake_io_error(url, io_err, before_headers)
+            }
+        }
+        _ => false,
+    };
+    if is_tls {
+        #[cfg(unix)]
+        crate::diag::warn!(
+            "update TLS handshake interrupted",
+            host = crate::update_err::extract_host(url).unwrap_or("unknown"),
+            raw = err
+        );
+        return io::Error::other(crate::update_err::blocked_tls_message(url));
+    }
+    io::Error::other(err)
+}
+
 fn feed_url(env_override: Option<&str>) -> &str {
     env_override.map(str::trim).filter(|u| !u.is_empty()).unwrap_or(FEED)
 }
@@ -135,7 +155,13 @@ pub fn latest() -> io::Result<Release> {
 
 fn latest_from(url: &str) -> io::Result<Release> {
     let release = (|| -> io::Result<Release> {
-        let body = agent_for(url).get(url).call().map_err(io::Error::other)?.body_mut().with_config().limit(64 << 10).read_to_vec().map_err(io::Error::other)?;
+        let mut resp = agent_for(url).get(url).call().map_err(|e| format_ureq_call_error(url, e))?;
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(64 << 10)
+            .read_to_vec()
+            .map_err(|e| format_ureq_body_error(url, e))?;
         serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{url}: {e}")))
     })();
     #[cfg(unix)]
@@ -353,7 +379,7 @@ pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), c
 fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> io::Result<()> {
     // Download, hashing as it streams to disk.
     let tgz = dir.join("Kiri.tar.gz");
-    let mut resp = agent_for(&release.url).get(&release.url).call().map_err(io::Error::other)?;
+    let mut resp = agent_for(&release.url).get(&release.url).call().map_err(|e| format_ureq_call_error(&release.url, e))?;
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let mut body = resp.body_mut().with_config().limit(MAX_DOWNLOAD).reader();
     let mut out = std::fs::File::create(&tgz)?;
@@ -364,7 +390,7 @@ fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let n = body.read(&mut buf)?;
+        let n = body.read(&mut buf).map_err(|e| crate::update_err::format_io_error(&release.url, e, false))?;
         if n == 0 {
             break;
         }
@@ -393,6 +419,65 @@ fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn staged_in(dir: &Path, current: &str) -> Option<String> {
+    let version = std::fs::read_to_string(dir.join("version")).ok()?.trim().to_owned();
+    (dir.join("Kiri.app").is_dir() && newer(&version, current)).then_some(version)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ignorable_clean_error(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clean_stale_at(dir: &Path, current: &str) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if staged_in(dir, current).is_none() {
+        if let Err(e) = std::fs::remove_dir_all(dir)
+            && !ignorable_clean_error(&e)
+        {
+            #[cfg(unix)]
+            crate::diag::warn!("stale update cleanup failed", path = dir.display(), error = e);
+            #[cfg(not(unix))]
+            let _ = e;
+        }
+        return;
+    }
+    for name in ["Kiri.old.app", "Kiri.tar.gz", "unpacked"] {
+        let p = dir.join(name);
+        if let Ok(m) = std::fs::symlink_metadata(&p) {
+            let res = if m.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            if let Err(e) = res
+                && !ignorable_clean_error(&e)
+            {
+                #[cfg(unix)]
+                crate::diag::warn!("stale update remnant cleanup failed", path = p.display(), error = e);
+                #[cfg(not(unix))]
+                let _ = e;
+            }
+        }
+    }
+}
+
+/// Removes `<app.parent()>/.kiri-update` when staged data is no longer newer
+/// than this build or holds partial remnants (`Kiri.old.app`, `.tar.gz`,
+/// `unpacked/`) without a valid newer staged app. Silently ignores permission
+/// and read-only filesystem errors. Never touches `~/Downloads`.
+#[cfg(target_os = "macos")]
+pub fn clean_stale() {
+    let Some(_stage_guard) = try_enter_single_flight(&STAGE_IN_FLIGHT) else { return };
+    let Ok(app) = app() else { return };
+    if is_homebrew_formula_bundle(&app) {
+        return;
+    }
+    let Ok(dir) = stage_dir(&app) else { return };
+    clean_stale_at(&dir, env!("CARGO_PKG_VERSION"));
+}
+
 /// The staged update's version, when there is one newer than this build.
 #[cfg(target_os = "macos")]
 pub fn staged() -> Option<String> {
@@ -401,8 +486,7 @@ pub fn staged() -> Option<String> {
         return None;
     }
     let dir = stage_dir(&app).ok()?;
-    let version = std::fs::read_to_string(dir.join("version")).ok()?.trim().to_owned();
-    (dir.join("Kiri.app").is_dir() && newer(&version, env!("CARGO_PKG_VERSION"))).then_some(version)
+    staged_in(&dir, env!("CARGO_PKG_VERSION"))
 }
 
 /// Swaps the staged app in for the running one, checking it again first:
@@ -612,19 +696,38 @@ fn spawn_daemon() -> io::Result<()> {
 pub fn stop_engine() -> io::Result<()> {
     let Some(pid) = engine_pid() else { return Ok(()) };
     crate::diag::info!("stopping the engine", pid = pid);
-    for (sig, wait) in [(libc::SIGTERM, 30_000u64), (libc::SIGKILL, 5_000)] {
+    stop_process(pid, [(libc::SIGTERM, std::time::Duration::from_secs(30)), (libc::SIGKILL, std::time::Duration::from_secs(5))])
+}
+
+/// Sends each signal in turn and waits up to its time for `pid` to be gone.
+#[cfg(target_os = "macos")]
+fn stop_process(pid: libc::pid_t, steps: [(libc::c_int, std::time::Duration); 2]) -> io::Result<()> {
+    for (sig, wait) in steps {
         // SAFETY: kill on a pid we just read from the socket's peer.
         unsafe { libc::kill(pid, sig) };
         let began = std::time::Instant::now();
-        while began.elapsed() < std::time::Duration::from_millis(wait) {
-            // SAFETY: signal 0 only asks whether the process is there.
-            if unsafe { libc::kill(pid, 0) } != 0 {
+        while began.elapsed() < wait {
+            if process_gone(pid) {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     Err(io::Error::other(format!("the engine (process {pid}) did not stop")))
+}
+
+/// Whether `pid` has exited. An engine the window started itself
+/// (spawn_daemon) is the window's child: once it exits it stays a zombie,
+/// which `kill(pid, 0)` still finds, until it is reaped here.
+#[cfg(target_os = "macos")]
+fn process_gone(pid: libc::pid_t) -> bool {
+    // SAFETY: WNOHANG never blocks; for a process that is not our child it
+    // fails with ECHILD and reaps nothing.
+    if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == pid {
+        return true;
+    }
+    // SAFETY: signal 0 only asks whether the process is there.
+    unsafe { libc::kill(pid, 0) != 0 }
 }
 
 /// The process answering on the engine's socket (macOS's LOCAL_PEERPID):
@@ -738,8 +841,10 @@ fn has_cpu(head: &[u8], want: u32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-const USAGE: &str = "usage: kiri update [--check] [--forge [-y|--yes]]";
-#[cfg(any(target_os = "linux", windows))]
+const USAGE: &str = "usage: kiri update [--check] [--forge [-y|--yes]] | --when-away [on|off]";
+#[cfg(windows)]
+const USAGE: &str = "usage: kiri update --check | --forge [-y|--yes] | --when-away [on|off]";
+#[cfg(target_os = "linux")]
 const USAGE: &str = "usage: kiri update --check | --forge [-y|--yes]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -755,20 +860,51 @@ struct CliFlags {
     check: bool,
     forge: bool,
     yes: bool,
+    when_away: Option<WhenAway>,
+}
+
+/// `--when-away`: alone it says the setting; `on` or `off` sets it. On
+/// Linux every form says why there is no such setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+enum WhenAway {
+    Show,
+    Set(bool),
+    /// Followed by a word that is neither.
+    Bad,
 }
 
 fn parse_cli_flags(args: &[String]) -> CliFlags {
     let mut f = CliFlags::default();
-    for a in args {
-        match a.as_str() {
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(a) = args.next() {
+        match a {
             "-h" | "--help" => f.help = true,
             "--check" => f.check = true,
             "--forge" => f.forge = true,
             "-y" | "--yes" => f.yes = true,
-            _ => {}
+            "--when-away" => {
+                f.when_away = Some(match args.next_if(|v| !v.starts_with('-')) {
+                    None => WhenAway::Show,
+                    Some(v) => when_away_value(v),
+                });
+            }
+            _ => {
+                if let Some(v) = a.strip_prefix("--when-away=") {
+                    f.when_away = Some(when_away_value(v));
+                }
+            }
         }
     }
     f
+}
+
+fn when_away_value(v: &str) -> WhenAway {
+    match v {
+        "on" => WhenAway::Set(true),
+        "off" => WhenAway::Set(false),
+        _ => WhenAway::Bad,
+    }
 }
 
 trait ForgeUpdater {
@@ -879,6 +1015,9 @@ fn run_with_all_hooks(
     if flags.help {
         return writeln!(out, "{USAGE}");
     }
+    if let Some(w) = flags.when_away {
+        return when_away(w, out);
+    }
     if flags.forge {
         if let Some(f) = forge {
             return f.run(flags.check, flags.yes);
@@ -890,6 +1029,86 @@ fn run_with_all_hooks(
     }
     let release = lookup()?;
     run_release(flags, homebrew_formula, &release, current, out, forge)
+}
+
+/// What `kiri update --when-away on|off` says it now does.
+#[cfg(any(target_os = "macos", windows, test))]
+const WHEN_AWAY_ON: &str = "Update first after two weeks away is on: when Kiri hasn't been opened for 14 days, it downloads the newest version as it opens, and still asks before it restarts.";
+#[cfg(any(target_os = "macos", windows, test))]
+const WHEN_AWAY_OFF: &str = "Update first after two weeks away is off: Kiri offers the update on its card and waits for you to download it.";
+
+/// `kiri update --when-away [on|off]`: whether the window downloads the
+/// newest Kiri by itself when it opens after two weeks away (`updateAway` in
+/// the window's ui.json, as Settings → About saves it; ui/away.rs).
+fn when_away(w: WhenAway, out: &mut dyn Write) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (w, out);
+        Err(io::Error::other("Kiri on Linux is updated by the system's package manager, so it never downloads an update itself"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let path = ui_json().ok_or_else(|| io::Error::other("can't find the folder Kiri keeps its window's settings in"))?;
+        when_away_at(&path, w, out)
+    }
+}
+
+/// The window's settings: in Kiri's folder in the home directory on the Mac
+/// (as the window's own prefs_path), in %LOCALAPPDATA%\Kiri on Windows (as
+/// kiri-win's).
+#[cfg(target_os = "macos")]
+fn ui_json() -> Option<PathBuf> {
+    crate::ui::state_dir().map(|d| d.join("ui.json"))
+}
+#[cfg(windows)]
+fn ui_json() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Kiri").join("ui.json"))
+}
+
+/// Says or sets `updateAway` in the ui.json at `path`, keeping every other
+/// setting in it as it is. A ui.json made here holds that setting alone,
+/// which both windows still take as a first start (ui/away.rs, untouched),
+/// so the window opening for the first time afterwards still asks for the
+/// language.
+#[cfg(any(target_os = "macos", windows, test))]
+fn when_away_at(path: &Path, w: WhenAway, out: &mut dyn Write) -> io::Result<()> {
+    let on = match w {
+        WhenAway::Bad => return Err(io::Error::new(io::ErrorKind::InvalidInput, "--when-away takes on or off")),
+        WhenAway::Show => {
+            let off = read_ui_json(path)?.get("updateAway") == Some(&serde_json::Value::Bool(false));
+            return writeln!(out, "{}", if off { "off" } else { "on" });
+        }
+        WhenAway::Set(on) => on,
+    };
+    #[cfg(any(target_os = "macos", windows))]
+    let (_held, _) = crate::star::settings_lock_or_here(path);
+    let mut saved = read_ui_json(path)?;
+    saved.insert("updateAway".to_owned(), on.into());
+    #[cfg(any(target_os = "macos", windows))]
+    crate::star::write(path, &serde_json::Value::Object(saved))?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::Value::Object(saved).to_string()).and_then(|()| std::fs::rename(&tmp, path))?;
+    }
+    writeln!(out, "{}", if on { WHEN_AWAY_ON } else { WHEN_AWAY_OFF })
+}
+
+/// ui.json's settings, none when the window has never saved any. A file that
+/// isn't settings is left alone rather than written over.
+#[cfg(any(target_os = "macos", windows, test))]
+fn read_ui_json(path: &Path) -> io::Result<serde_json::Map<String, serde_json::Value>> {
+    match std::fs::read(path) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(serde_json::Value::Object(m)) => Ok(m),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} isn't a settings file Kiri can read; change it in Settings → About instead", path.display()))),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
 }
 
 fn report_forge_status(out: &mut dyn Write, status: &ForgeStatus) -> io::Result<()> {
@@ -1003,8 +1222,10 @@ mod tests {
     #[test]
     fn help_skips_release_lookup() {
         #[cfg(target_os = "macos")]
-        assert_eq!(USAGE, "usage: kiri update [--check] [--forge [-y|--yes]]");
-        #[cfg(any(target_os = "linux", windows))]
+        assert_eq!(USAGE, "usage: kiri update [--check] [--forge [-y|--yes]] | --when-away [on|off]");
+        #[cfg(windows)]
+        assert_eq!(USAGE, "usage: kiri update --check | --forge [-y|--yes] | --when-away [on|off]");
+        #[cfg(target_os = "linux")]
         assert_eq!(USAGE, "usage: kiri update --check | --forge [-y|--yes]");
 
         for dev in [false, true] {
@@ -1013,6 +1234,7 @@ mod tests {
                 (&["-h"], true),
                 (&["--check", "--help"], true),
                 (&["--forge", "--help"], true),
+                (&["--when-away", "off", "--help"], true),
                 (&[], false),
                 (&["--check"], false),
             ] {
@@ -1059,10 +1281,15 @@ mod tests {
         assert!(!newer("1.0.0", "1.0"));
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1.0", "0.2.0"));
-        // A test build (scripts/ci/test-version.sh) sorts above its release.
+        // Legacy -dev test builds sort above their release; -rc builds sort between X.Y.Z-1 and X.Y.Z.
         assert!(newer("0.1.8-dev.42", "0.1.8"));
         assert!(!newer("0.1.8", "0.1.8-dev.42"));
         assert!(newer("0.1.8-dev.43", "0.1.8-dev.42"));
+        assert!(newer("0.3.1-rc.1028", "0.3.0"));
+        assert!(!newer("0.3.0", "0.3.1-rc.1028"));
+        assert!(newer("0.3.1", "0.3.1-rc.1028"));
+        assert!(!newer("0.3.1-rc.1028", "0.3.1"));
+        assert!(newer("0.3.1-rc.1029", "0.3.1-rc.1028"));
         for bad in ["", "vv1.0.0", "1.+2.0", "1.2.", "1.2.0-", "1.2.0-rc..1", "99.0.0/../../evil", "99.0.0\\evil"] {
             assert!(!newer(bad, "0.2.0"), "accepted invalid candidate {bad:?}");
             assert!(!newer("99.0.0", bad), "accepted invalid current {bad:?}");
@@ -1444,5 +1671,243 @@ mod tests {
         let mut apply_out = Vec::new();
         let err = run_with_all_hooks(&[], false, true, "0.3.0", &mut apply_out, rel, None).unwrap_err();
         assert_eq!(err.to_string(), HOMEBREW_UPDATE_MESSAGE);
+    }
+
+    #[test]
+    fn when_away_takes_on_or_off_and_keeps_the_other_flags() {
+        use super::{CliFlags, WhenAway, parse_cli_flags};
+        let p = |v: &[&str]| parse_cli_flags(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(p(&["--when-away"]).when_away, Some(WhenAway::Show));
+        assert_eq!(p(&["--when-away", "on"]).when_away, Some(WhenAway::Set(true)));
+        assert_eq!(p(&["--when-away", "off"]).when_away, Some(WhenAway::Set(false)));
+        assert_eq!(p(&["--when-away=off"]).when_away, Some(WhenAway::Set(false)));
+        assert_eq!(p(&["--when-away", "maybe"]).when_away, Some(WhenAway::Bad));
+        assert_eq!(p(&["--when-away="]).when_away, Some(WhenAway::Bad));
+        // A flag after it is a flag, not its value.
+        let f = p(&["--when-away", "--help"]);
+        assert_eq!((f.when_away, f.help), (Some(WhenAway::Show), true));
+        assert_eq!(p(&["--check", "--forge", "-y"]), CliFlags { check: true, forge: true, yes: true, ..CliFlags::default() });
+        assert_eq!(p(&[]).when_away, None);
+    }
+
+    /// The setting goes into the window's own ui.json: read, one key
+    /// changed, the rest kept, written through a temporary file.
+    #[test]
+    fn when_away_reads_and_changes_one_key_of_ui_json() {
+        use super::{WHEN_AWAY_OFF, WHEN_AWAY_ON, WhenAway, when_away_at};
+        let dir = std::env::temp_dir().join(format!("kiri-when-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Kiri").join("ui.json");
+        let run = |w| {
+            let mut out = Vec::new();
+            when_away_at(&path, w, &mut out).map(|()| String::from_utf8(out).unwrap())
+        };
+        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+
+        // Before the window ever saved a setting: on, and nothing written.
+        assert_eq!(run(WhenAway::Show).unwrap(), "on\n");
+        assert!(!path.exists(), "saying the setting writes nothing");
+        // Turned off then: a ui.json with that setting alone, which the
+        // window still takes as its first start (the language step).
+        assert_eq!(run(WhenAway::Set(false)).unwrap(), format!("{WHEN_AWAY_OFF}\n"));
+        assert_eq!(read(), serde_json::json!({"updateAway": false}));
+        #[cfg(target_os = "macos")]
+        assert!(crate::ui::away::untouched(&std::fs::read(&path).unwrap()), "the window must still see a first start");
+        assert_eq!(run(WhenAway::Show).unwrap(), "off\n");
+
+        // The window's settings stay as they are.
+        std::fs::write(&path, r#"{"theme":"light","lang":"de","lastSeen":1700000000000,"updateAway":false,"columnWidths":{"c":[1,2]}}"#).unwrap();
+        assert_eq!(run(WhenAway::Set(true)).unwrap(), format!("{WHEN_AWAY_ON}\n"));
+        assert_eq!(read(), serde_json::json!({"theme": "light", "lang": "de", "lastSeen": 1700000000000u64, "updateAway": true, "columnWidths": {"c": [1, 2]}}));
+        assert_eq!(run(WhenAway::Show).unwrap(), "on\n");
+        assert!(!path.with_extension("json.tmp").exists(), "the temporary file is renamed into place");
+
+        // Neither on nor off: refused, the file untouched.
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(run(WhenAway::Bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A file that isn't settings is left alone, not written over.
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(run(WhenAway::Set(false)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(run(WhenAway::Show).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux's kiri comes from a package: there is no such setting there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn when_away_on_linux_says_the_package_manager_updates_kiri() {
+        for args in [&["--when-away"][..], &["--when-away", "off"]] {
+            let args = args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+            let mut out = Vec::new();
+            let err = run_with_lookup(&args, false, "0.3.0", &mut out, || panic!("no feed lookup")).unwrap_err();
+            assert!(err.to_string().contains("package manager"), "{err}");
+            assert!(out.is_empty());
+        }
+    }
+
+    /// #1201: an engine the window started itself is its child, never waited
+    /// for. Once SIGTERM ends it, it is a zombie that `kill(pid, 0)` still
+    /// finds, so Quit waited out SIGTERM's 30 s and SIGKILL's 5 s and then
+    /// said the engine did not stop.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_engine_the_window_started_counts_as_stopped_once_it_exits() {
+        use std::time::{Duration, Instant};
+        let child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // As spawn_daemon does: the handle is dropped, nothing waits.
+        drop(child);
+        let began = Instant::now();
+        let stopped = super::stop_process(pid, [(libc::SIGTERM, Duration::from_secs(5)), (libc::SIGKILL, Duration::from_secs(1))]);
+        let took = began.elapsed();
+        assert!(stopped.is_ok(), "{stopped:?}");
+        assert!(took < Duration::from_secs(2), "stopping took {took:?}");
+        // SAFETY: signal 0 only asks whether the process is there.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the exited engine was left a zombie");
+    }
+
+    #[test]
+    fn clean_stale_removes_old_or_partial_stages_and_keeps_valid_newer_and_downloads() {
+        let root = std::env::temp_dir().join(format!("kiri-update-clean-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stage = root.join(".kiri-update");
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let keep_dl = downloads.join("Kiri-0.1.0.dmg");
+        std::fs::write(&keep_dl, b"user file").unwrap();
+
+        // 1. Staged version equal or older than current is removed.
+        std::fs::create_dir_all(stage.join("Kiri.app")).unwrap();
+        std::fs::write(stage.join("version"), "0.2.0\n").unwrap();
+        super::clean_stale_at(&stage, "0.2.0");
+        assert!(!stage.exists(), "equal version stage must be removed");
+        assert!(keep_dl.is_file(), "Downloads must never be touched");
+
+        // 2. Partial .tar.gz / unpacked / Kiri.old.app without a valid newer staged dir is removed.
+        std::fs::create_dir_all(stage.join("unpacked")).unwrap();
+        std::fs::create_dir_all(stage.join("Kiri.old.app")).unwrap();
+        std::fs::write(stage.join("Kiri.tar.gz"), b"partial").unwrap();
+        super::clean_stale_at(&stage, "0.2.0");
+        assert!(!stage.exists(), "partial remnants without valid staged dir must be removed");
+
+        // 3. Valid newer staged update is preserved, while leftover Kiri.old.app / .tar.gz / unpacked are removed.
+        std::fs::create_dir_all(stage.join("Kiri.app")).unwrap();
+        std::fs::write(stage.join("version"), "0.3.0").unwrap();
+        std::fs::create_dir_all(stage.join("Kiri.old.app")).unwrap();
+        std::fs::write(stage.join("Kiri.tar.gz"), b"old tgz").unwrap();
+        super::clean_stale_at(&stage, "0.2.0");
+        assert!(stage.join("Kiri.app").is_dir(), "newer staged app must stay");
+        assert!(stage.join("version").is_file(), "newer version marker must stay");
+        assert!(!stage.join("Kiri.old.app").exists(), "old backup alongside valid stage removed");
+        assert!(!stage.join("Kiri.tar.gz").exists(), "leftover tgz alongside valid stage removed");
+
+        // 4. Unwritable stage directory ignores PermissionDenied silently (except root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_parent = root.join("ro");
+            let ro_stage = ro_parent.join(".kiri-update");
+            std::fs::create_dir_all(ro_stage.join("Kiri.old.app")).unwrap();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            super::clean_stale_at(&ro_stage, "0.2.0");
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tls_handshake_errors_name_host_while_non_tls_errors_pass_through() {
+        use crate::update_err::{blocked_tls_message, extract_host, format_io_error};
+        use super::{format_ureq_body_error, format_ureq_call_error};
+
+        let feed = "https://download.runkiri.com/latest-mac-arm64.json";
+        let expected = "Couldn't reach download.runkiri.com: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it.";
+
+        // Host extraction across standard, port, userinfo, IPv6, and non-network URLs.
+        assert_eq!(extract_host(feed), Some("download.runkiri.com"));
+        assert_eq!(extract_host("https://user@download.runkiri.com:8443/feed.json?v=1"), Some("download.runkiri.com"));
+        assert_eq!(extract_host("https://127.0.0.1:1234/latest.json"), Some("127.0.0.1"));
+        assert_eq!(extract_host("https://[::1]:8443/latest.json"), Some("::1"));
+        assert_eq!(extract_host("file:///tmp/latest.json"), None);
+        assert_eq!(extract_host(""), None);
+        assert_eq!(blocked_tls_message(feed), expected);
+        assert_eq!(
+            blocked_tls_message("file:///tmp/latest.json"),
+            "Couldn't reach the update server: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it."
+        );
+
+        // TLS handshake errors translate to the plain-language host message.
+        for raw in [
+            io::Error::new(io::ErrorKind::InvalidData, "received corrupt message of type InvalidContentType"),
+            io::Error::other("io: received corrupt message of type InvalidContentType"),
+            io::Error::other("received corrupt message"),
+            io::Error::other("tls: handshake failed"),
+            io::Error::other("io: tls handshake eof"),
+            io::Error::new(io::ErrorKind::UnexpectedEof, "UnexpectedEof"),
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+        ] {
+            let formatted = format_io_error(feed, raw, true);
+            assert_eq!(formatted.to_string(), expected);
+        }
+
+        // Direct rustls::Error::InvalidMessage(InvalidContentType) wrapped inside ureq::Error::Io.
+        let rustls_io = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+        );
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::Io(rustls_io)).to_string(), expected);
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::Tls("handshake failed")).to_string(), expected);
+
+        // Normal non-TLS errors (HTTP 404/500, DNS, refused, timeout, cert trust, plain HTTP EOF, /utils/ path) stay distinct.
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::StatusCode(404)).to_string(), "http status: 404");
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::StatusCode(500)).to_string(), "http status: 500");
+        assert_eq!(format_ureq_call_error(feed, ureq::Error::HostNotFound).to_string(), "host not found");
+        assert_eq!(
+            format_io_error(feed, io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused"), true).to_string(),
+            "connection refused"
+        );
+        assert_eq!(
+            format_io_error("https://download.runkiri.com/utils/latest.json", io::Error::other("404 not found"), true).to_string(),
+            "404 not found"
+        );
+        assert_eq!(
+            format_io_error("http://127.0.0.1:8080/latest.json", io::Error::from(io::ErrorKind::UnexpectedEof), true).to_string(),
+            io::Error::from(io::ErrorKind::UnexpectedEof).to_string()
+        );
+        // Post-header body UnexpectedEof and InvalidCertificate stay distinct too.
+        assert_eq!(
+            format_ureq_body_error(feed, ureq::Error::Io(io::Error::from(io::ErrorKind::UnexpectedEof))).to_string(),
+            format!("io: {}", io::Error::from(io::ErrorKind::UnexpectedEof))
+        );
+        let cert_err = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        assert!(format_ureq_call_error(feed, ureq::Error::Rustls(cert_err)).to_string().contains("invalid peer certificate"));
+
+        // Live TLS socket test: injecting 0xff bytes (exact #1278 repro) and immediate EOF.
+        for reply in [&[0xffu8; 256][..], &[][..]] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = reply.to_vec();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    if !payload.is_empty() {
+                        let _ = stream.write_all(&payload);
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            let url = format!("https://{addr}/latest.json");
+            let err = latest_from(&url).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Couldn't reach 127.0.0.1: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it.",
+                "live TLS failure for payload len {} gave {err}",
+                reply.len()
+            );
+        }
     }
 }

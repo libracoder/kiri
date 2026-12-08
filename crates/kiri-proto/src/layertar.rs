@@ -259,7 +259,7 @@ pub fn header(out: &mut Vec<u8>, e: &Entry<'_>) {
             pax.push((key, itoa(v).into_bytes()));
         }
     }
-    if !fits_octal(12, i128::from(e.mtime)) {
+    if !fits_octal(12, i128::from(e.mtime)) && !e.records.iter().any(|(k, _)| *k == "mtime") {
         ustar = false;
         pax.push(("mtime", itoa(i128::from(e.mtime)).into_bytes()));
     }
@@ -396,6 +396,17 @@ mod tests {
         assert!(text.starts_with("12 mtime=-5\n15 uid=3000000\n"), "{text:?}");
         assert_eq!(&b[2 * BLOCK + 108..2 * BLOCK + 116], b"0000000\0");
         assert_eq!(&b[2 * BLOCK + 136..2 * BLOCK + 148], b"00000000000\0");
+    }
+
+    #[test]
+    fn explicit_pax_mtime_record_preserves_subseconds() {
+        let mut e = file(b"f", 0);
+        e.mtime = -1;
+        let recs = [("mtime", &b"-0.25"[..])];
+        e.records = &recs;
+        let b = one(&e);
+        let text = core::str::from_utf8(&b[BLOCK..2 * BLOCK]).unwrap();
+        assert!(text.starts_with("15 mtime=-0.25\n\0"), "{text:?}");
     }
 
     #[test]

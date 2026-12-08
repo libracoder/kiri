@@ -286,7 +286,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         // inside WSL: its layers and its Grype scans (crate::scan), as the
         // Mac's window reads them itself.
         ("GET", "/kiri/images/layers") => return reply(w, crate::builds::image_layers(req.query("name").unwrap_or_default()).map_err(Error::Io), 200),
-        ("POST", "/kiri/images/scan") => return image_scan(req, w),
+        ("POST", "/kiri/images/scan") => return image_scan(req, engine, w),
         ("GET", "/kiri/images/scans") => return reply(w, crate::scan::history(req.query("name").unwrap_or_default()).map_err(Error::Io), 200),
         ("GET", "/kiri/images/scan") => {
             let at = req.query("at").and_then(|a| a.parse().ok());
@@ -310,6 +310,10 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         }
         ("GET", "/kiri/build-path") => return super::nativebuild::get_path(req, engine, w),
         ("POST", "/kiri/build-path") => return reply(w, super::nativebuild::post_path(req), 204),
+        ("GET", "/kiri/builds") => return reply(w, super::nativebuild::list_builds(), 200),
+        ("GET", p) if p.strip_prefix("/kiri/builds/").and_then(|r| r.strip_suffix("/layers")).is_some_and(super::nativebuild::valid_build_id) => return reply(w, super::nativebuild::build_layers(engine, p.strip_prefix("/kiri/builds/").and_then(|r| r.strip_suffix("/layers")).unwrap_or_default()), 200),
+        ("GET", p) if p.strip_prefix("/kiri/builds/").is_some_and(super::nativebuild::valid_build_id) => return reply(w, super::nativebuild::build_detail(p.strip_prefix("/kiri/builds/").unwrap_or_default()), 200),
+        ("DELETE", p) if p.strip_prefix("/kiri/builds/").is_some_and(super::nativebuild::valid_build_id) => return reply(w, super::nativebuild::remove_build(p.strip_prefix("/kiri/builds/").unwrap_or_default()), 204),
         ("POST", "/build/cancel") => return reply(w, super::builder::cancel(req, engine), 200),
         ("POST", "/build/prune") => return reply(w, super::builder::prune(req, engine), 200),
         ("POST", "/grpc") => return super::grpc::grpc(req, engine, w, r),
@@ -323,7 +327,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("DELETE", "/kiri/storage/old") => return reply(w, super::storage::remove_old(engine), 200),
         ("GET", "/kiri/builder") => return reply(w, Ok(super::builder::settings_report(engine)), 200),
         ("GET", "/kiri/builder/check") => return reply(w, super::builder::check_forge_update(), 200),
-        ("POST", "/kiri/builder") => return reply(w, super::builder::set_settings(req).map(|()| super::builder::settings_report(engine)), 200),
+        ("POST", "/kiri/builder") => return reply(w, super::builder::set_settings(req, engine).map(|()| super::builder::settings_report(engine)), 200),
         ("POST", "/kiri/builder/update") => return reply(w, super::builder::update_forge(engine), 200),
         ("GET", "/kiri/watch-roots") => return reply(w, Ok(watch_roots(engine)), 200),
         ("POST", "/kiri/fs-events") => return reply(w, fs_events(req, engine), 204),
@@ -564,7 +568,8 @@ fn info(engine: &Engine) -> Value {
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
     let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
-    json!({
+    let mem_status = engine.memory_status();
+    let mut v = json!({
         "ID": "kiri",
         "Name": "kiri",
         "Containers": states.len(),
@@ -613,7 +618,12 @@ fn info(engine: &Engine) -> Value {
         "KiriStorageReadOnly": engine.storage_readonly(),
         "KiriStorageZfs": engine.storage_zfs(),
         "Warnings": engine.records_damage().into_iter().chain(engine.image_damage()).chain(engine.host_warnings()).collect::<Vec<_>>(),
-    })
+    });
+    v["KiriMemoryAvailable"] = json!(engine.memory_available_bytes());
+    v["KiriMemoryBalloon"] = json!(mem_status.balloon_bytes);
+    v["KiriMemoryCommitted"] = json!(mem_status.committed_bytes);
+    v["KiriMemoryReason"] = json!(mem_status.reason.map(|r| r.as_str()));
+    v
 }
 
 pub(super) fn filters(req: &Request, known: &[&str]) -> Result<Filters, Error> {
@@ -824,7 +834,7 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // strict boolean; `before`/`since` name images (the oldest `before`,
     // the newest `since`, an unknown name is an error); `until` is a time
     // and narrows `before`; `reference` never lists an untagged image.
-    let dangling = image_list_dangling(&f)?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let mut before: Option<f64> = None;
     let mut since: Option<f64> = None;
     for (key, slot) in [("before", &mut before), ("since", &mut since)] {
@@ -897,18 +907,6 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     ))
 }
 
-/// The image list's `dangling` filter as Docker's `GetBoolOrDefault` reads
-/// it: `true`/`1` or `false`/`0`; both, or anything else, is refused.
-fn image_list_dangling(f: &Filters) -> Result<Option<bool>, Error> {
-    let Some(v) = f.values("dangling") else { return Ok(None) };
-    let yes = v.iter().any(|s| s == "1" || s == "true");
-    let no = v.iter().any(|s| s == "0" || s == "false");
-    if yes == no {
-        return Err(Error::BadRequest(format!("invalid filter 'dangling=[{}]'", v.join(" "))));
-    }
-    Ok(Some(yes))
-}
-
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     let (i, _blob_pins) = engine.inspect_image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg = image_config_json(engine, &i.config_digest);
@@ -950,7 +948,17 @@ fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error
     // With another tag on the same image, removing this one only untags it.
     // Another image sharing `config_digest` with different layer blobs is NOT
     // another tag on these blobs, so removing this one still checks containers.
-    let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name && o.layers == i.layers);
+    let same_layers = |a: &[kiri_image::Layer], b: &[kiri_image::Layer]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.digest == y.digest && x.size == y.size && x.media_type == y.media_type)
+    };
+    let other_tags = engine
+        .store
+        .images()?
+        .iter()
+        .any(|o| o.config_digest == i.config_digest && o.name != i.name && same_layers(&o.layers, &i.layers));
     let mine = |c: &super::engine::Container| c.layers.is_empty() || c.layers.iter().eq(i.layers.iter().rev().map(|l| &l.digest));
     let in_use = if other_tags { Vec::new() } else { engine.each(|c| (c.spec.image_id == i.config_digest && mine(c)).then(|| c.short_id().to_owned())) };
     if let Some(c) = in_use.first() {
@@ -972,6 +980,7 @@ fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error
         return Ok(json!([{"Untagged": i.name}]));
     }
     engine.prune_layers();
+    let _ = engine.prune_blobs();
     engine.emit_image("delete", &i.config_digest, &i.name);
     Ok(json!([{"Untagged": i.name}, {"Deleted": i.config_digest}]))
 }
@@ -1132,15 +1141,36 @@ fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<St
     // An uncompressed layer: its digest is its diff id.
     let mut layer = engine.store.ingest()?;
     io::copy(&mut io::Cursor::new(block).chain(tar), &mut layer).map_err(|e| upload_error(gzip, e))?;
-    let (digest, size, _layer_pin) = layer.finish_pinned()?;
+    let (digest, size, layer_pin) = layer.finish_pinned()?;
     cfg["rootfs"]["diff_ids"] = json!([digest]);
-    let bytes = serde_json::to_vec(&cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
-    let mut w = engine.store.ingest()?;
-    io::Write::write_all(&mut w, &bytes)?;
-    let (config_digest, _, _config_pin) = w.finish_pinned()?;
-    let layers = vec![kiri_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
+    let bytes = match serde_json::to_vec(&cfg) {
+        Ok(b) => b,
+        Err(e) => {
+            drop(layer_pin);
+            let _ = engine.store.remove_if_unused(&digest);
+            return Err(Error::Io(io::Error::other(e)));
+        }
+    };
+    let (config_digest, _, config_pin) = match (|| -> io::Result<(String, u64, kiri_image::store::Pin)> {
+        let mut w = engine.store.ingest()?;
+        io::Write::write_all(&mut w, &bytes)?;
+        w.finish_pinned()
+    })() {
+        Ok(v) => v,
+        Err(e) => {
+            drop(layer_pin);
+            let _ = engine.store.remove_if_unused(&digest);
+            return Err(Error::Io(e));
+        }
+    };
+    let layers = vec![kiri_image::Layer::new(digest.clone(), size, "application/vnd.oci.image.layer.v1.tar".into())];
     let name = name.unwrap_or_else(|| config_digest.clone());
-    engine.store.put_image(kiri_image::archive::from_config(name.clone(), &config_digest, &cfg, layers))?;
+    if let Err(e) = engine.store.put_image(kiri_image::archive::from_config(name.clone(), &config_digest, &cfg, layers)) {
+        drop((config_pin, layer_pin));
+        let _ = engine.store.remove_if_unused(&config_digest);
+        let _ = engine.store.remove_if_unused(&digest);
+        return Err(Error::Io(e));
+    }
     engine.prune_layers();
     engine.emit_image("import", &config_digest, &name);
     Ok(config_digest)
@@ -1178,19 +1208,21 @@ fn tar_header(block: &[u8]) -> bool {
 fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
     let mut images = Vec::new();
     let mut _lookup_pins = Vec::new();
+    let mut _layer_pins = Vec::new();
     for n in names {
-        match engine.image_pinned(n) {
-            Ok(Some((i, pins))) => {
+        match engine.image_pinned_with_layers(n) {
+            Ok(Some((i, pins, layer_pin))) => {
                 images.push(i);
                 _lookup_pins.extend(pins);
+                _layer_pins.push(layer_pin);
             }
             Ok(None) => return reply(w, Err(Error::NotFound(format!("No such image: {n}"))), 200),
             Err(e) => return reply(w, Err(Error::Io(e)), 200),
         }
     }
-    // Held from here to the end of the stream; a blob already gone is an
-    // error reply, not an archive cut short.
-    let _held = match kiri_image::archive::hold(&engine.store, &images) {
+    // Held from here to the end of the stream; a blob already gone (and not
+    // unpacked in the guest) is an error reply, not an archive cut short.
+    let _held = match kiri_image::archive::hold_with_pack(&engine.store, &images, true) {
         Ok(p) => p,
         Err(e) => return reply(w, Err(Error::Io(e)), 200),
     };
@@ -1206,23 +1238,35 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
         }
     }
     let out = io::BufWriter::with_capacity(256 * 1024, Chunked(w));
-    kiri_image::archive::save(&engine.store, &images, out)?;
+    let pack = |d: &str, buf: &mut dyn io::Write| engine.pack_layer(d, buf);
+    kiri_image::archive::save_with_pack(&engine.store, &images, out, Some(&pack))?;
     http::end(w)?;
     Ok(Next::KeepAlive)
 }
 
 /// Scans an image with Grype, streamed as JSON lines: `{phase, pct}` as it
 /// goes (crate::scan::scan's progress), then `{result}` or `{error}`.
-fn image_scan(req: &Request, w: &mut UnixStream) -> io::Result<Next> {
+fn image_scan(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
     let line = |w: &mut UnixStream, v: Value| {
         let mut s = v.to_string();
         s.push('\n');
         http::chunk(w, s.as_bytes())
     };
     http::begin_stream(w, 200, "application/json")?;
-    let r = crate::scan::scan(req.query("name").unwrap_or_default(), &mut |phase, pct| {
-        let _ = line(w, json!({"phase": phase, "pct": pct}));
-    });
+    let pack = |d: &str, out: &mut dyn io::Write| engine.pack_layer(d, out);
+    let pin_guest = |img: &kiri_image::Image| -> Box<dyn std::any::Any> {
+        let digests: Vec<String> = img.layers.iter().map(|l| l.digest.clone()).collect();
+        Box::new(engine.pin_layers_owned(&digests))
+    };
+    let r = crate::scan::scan_with_hooks(
+        Some(engine.store.root()),
+        req.query("name").unwrap_or_default(),
+        Some(&pack),
+        Some(&pin_guest),
+        &mut |phase, pct| {
+            let _ = line(w, json!({"phase": phase, "pct": pct}));
+        },
+    );
     line(w, match r {
         Ok(res) => json!({"result": res}),
         Err(e) => json!({"error": e.to_string()}),
@@ -1617,8 +1661,8 @@ fn auth(req: &Request) -> Result<Value, Error> {
 fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::Result<Next> {
     let tag = req.query("tag").unwrap_or_default();
     let full = if tag.is_empty() { name.to_owned() } else { format!("{name}:{tag}") };
-    let (image, _blob_pins, target) = match (engine.image_pinned(&full), Reference::parse(&full)) {
-        (Ok(Some((i, pins))), Ok(r)) => (i, pins, r),
+    let (image, _blob_pins, _layer_pin, target) = match (engine.image_pinned_with_layers(&full), Reference::parse(&full)) {
+        (Ok(Some((i, pins, layer_pin))), Ok(r)) => (i, pins, layer_pin, r),
         (Ok(None), _) => return reply(w, Err(Error::NotFound(format!("An image does not exist locally with the tag: {full}"))), 200),
         (Err(e), _) => return reply(w, Err(Error::Io(e)), 200),
         (_, Err(e)) => return reply(w, Err(Error::BadRequest(e.to_string())), 200),
@@ -1632,11 +1676,18 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
     };
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     line(json!({"status": format!("The push refers to repository [{}]", if target.registry == "docker.io" { format!("docker.io/{}", target.repository) } else { format!("{}/{}", target.registry, target.repository) })}));
-    let result = client_for(req).push(&engine.store, &image, &target, &|p| match p {
-        kiri_image::PushProgress::Exists { digest } => line(json!({"status": "Layer already exists", "progressDetail": {}, "id": short(&digest)})),
-        kiri_image::PushProgress::Uploading { digest, .. } => line(json!({"status": "Pushing", "progressDetail": {}, "id": short(&digest)})),
-        kiri_image::PushProgress::Pushed { digest } => line(json!({"status": "Pushed", "progressDetail": {}, "id": short(&digest)})),
-    });
+    let pack = |d: &str, buf: &mut dyn io::Write| engine.pack_layer(d, buf);
+    let result = client_for(req).push_with_pack(
+        &engine.store,
+        &image,
+        &target,
+        &|p| match p {
+            kiri_image::PushProgress::Exists { digest } => line(json!({"status": "Layer already exists", "progressDetail": {}, "id": short(&digest)})),
+            kiri_image::PushProgress::Uploading { digest, .. } => line(json!({"status": "Pushing", "progressDetail": {}, "id": short(&digest)})),
+            kiri_image::PushProgress::Pushed { digest } => line(json!({"status": "Pushed", "progressDetail": {}, "id": short(&digest)})),
+        },
+        Some(&pack),
+    );
     match result {
         Ok((digest, size)) => {
             if let Err(e) = engine.store.set_pushed(&image.name, &image.config_digest, &digest) {
@@ -1736,7 +1787,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     if _pull_awake.is_some() {
         let _ = engine.vm();
     }
-    let tee = (!loopback).then(|| engine.layer_tee()).flatten();
+    let tee = engine.pull_tee(!loopback);
     let tee = tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
     let mut result = client.pull_tee(&engine.store, reference, &wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
@@ -3493,6 +3544,7 @@ fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["name", "label", "label!", "dangling", "driver"])?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<Value> = engine
         .volume_list()
         .iter()
@@ -3500,7 +3552,7 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
             f.name(&v.name)
                 && f.labels(&v.labels)
                 && f.any("driver", |d| d == "local")
-                && f.bool("dangling").is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
+                && dangling.is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
         })
         .map(volume_json)
         .collect();
@@ -3868,8 +3920,12 @@ pub(super) fn limits_from(h: &Value, base: super::engine::Limits) -> Result<supe
         l.cpu_shares = shares;
         l.cpu_weight = cpu_weight(shares);
     }
-    if let Some(p) = h["PidsLimit"].as_u64().filter(|p| *p > 0) {
+    if h["PidsLimit"].as_i64().is_some_and(|p| p <= 0) {
+        l.pids_max = 0;
+        l.pids_limit_cleared = true;
+    } else if let Some(p) = h["PidsLimit"].as_u64() {
         l.pids_max = u32::try_from(p).map_err(|_| Error::BadRequest("PidsLimit is too large".into()))?;
+        l.pids_limit_cleared = false;
     }
     Ok(l)
 }
@@ -4144,13 +4200,19 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         return Err(Error::BadRequest("conflicting options: hostname and the UTS mode".into()));
     }
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
-    let limits = super::engine::Limits { shm_size: host["ShmSize"].as_u64().unwrap_or(0), ..limits_from(host, super::engine::Limits::default())? };
+    let limits = super::engine::Limits {
+        shm_size: host["ShmSize"].as_u64().unwrap_or(0),
+        // Docker treats a nonpositive limit at create as unset; only an update clears it.
+        pids_limit_cleared: false,
+        ..limits_from(host, super::engine::Limits::default())?
+    };
     if let Some(s) = body["StopSignal"].as_str().filter(|s| !s.is_empty()) {
         parse_signal(s)?;
     }
 
-    let (image, _blob_pins) = engine.image_pinned(image_name)?.ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
-    let _layer_pin = engine.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
+    let (image, _blob_pins, _layer_pin) = engine
+        .image_pinned_with_layers(image_name)?
+        .ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
     if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
         return Err(Error::BadRequest(why));
     }
@@ -4284,6 +4346,8 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         restart,
     };
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
+    drop(_blob_pins);
+    engine.evict_image_blobs(&image);
     Ok(json!({"Id": id, "Warnings": warnings}))
 }
 
@@ -4562,11 +4626,126 @@ fn spec_wsl_distro(spec: &super::engine::Spec) -> Option<String> {
     None
 }
 
+/// One parsed `publish` or `expose` container-list filter entry:
+/// `<port>[/<proto>]` or `<start>-<end>[/<proto>]` (`tcp`, `udp`, or `sctp`,
+/// defaulting to `tcp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PortFilter {
+    start: u16,
+    end: u16,
+    proto: &'static str,
+}
+
+impl PortFilter {
+    fn parse(key: &str, raw: &str) -> Result<Self, Error> {
+        if raw.contains(':') {
+            return Err(Error::BadRequest(format!("filter for '{key}' should not contain ':': {raw}")));
+        }
+        let (range_part, proto) = match raw.split_once('/') {
+            Some((r, p)) => {
+                let proto = match p.to_ascii_lowercase().as_str() {
+                    "tcp" => "tcp",
+                    "udp" => "udp",
+                    "sctp" => "sctp",
+                    _ => return Err(Error::BadRequest(format!("invalid filter '{key}={raw}': invalid protocol '{p}'"))),
+                };
+                (r, proto)
+            }
+            None => (raw, "tcp"),
+        };
+        let parse_num = |s: &str| -> Result<u16, Error> {
+            s.parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0 && s.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| Error::BadRequest(format!("invalid filter '{key}={raw}': invalid port '{s}'")))
+        };
+        let (start, end) = match range_part.split_once('-') {
+            Some((lo, hi)) => {
+                let start = parse_num(lo)?;
+                let end = parse_num(hi)?;
+                if end < start {
+                    return Err(Error::BadRequest(format!("invalid filter '{key}={raw}': invalid port range '{range_part}'")));
+                }
+                (start, end)
+            }
+            None => {
+                let port = parse_num(range_part)?;
+                (port, port)
+            }
+        };
+        Ok(Self { start, end, proto })
+    }
+
+    fn matches(self, port: u16, proto: &str) -> bool {
+        (self.start..=self.end).contains(&port) && self.proto.eq_ignore_ascii_case(proto)
+    }
+}
+
+fn parse_port_filters(f: &Filters, key: &str) -> Result<Vec<PortFilter>, Error> {
+    f.values(key)
+        .map(|vals| vals.iter().map(|v| PortFilter::parse(key, v)).collect())
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// Matches active bound host ports (`PublicPort` + `Type`); stopped
+/// containers and `--network host` containers have no active bindings (`Ports`
+/// is empty), matching Docker's `publish` filter.
+fn matches_published(c: &Container, filters: &[PortFilter]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let Some(fw) = &c.forwards else { return false };
+    fw.bound
+        .iter()
+        .any(|(b, _, host_port)| filters.iter().any(|pf| pf.matches(*host_port, &b.proto)))
+}
+
+/// Matches the container's exposed ports: image/create `ExposedPorts`
+/// (`c.spec.exposed`) plus published container ports (`c.spec.ports`).
+fn matches_exposed(c: &Container, filters: &[PortFilter]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    if c.spec.ports.iter().any(|b| filters.iter().any(|pf| pf.matches(b.container_port, &b.proto))) {
+        return true;
+    }
+    c.spec.exposed.iter().any(|key| {
+        let (port_str, proto) = key.split_once('/').unwrap_or((key.as_str(), "tcp"));
+        let Ok(port) = port_str.parse::<u16>() else { return false };
+        filters.iter().any(|pf| pf.matches(port, proto))
+    })
+}
+
 fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health"])?;
+    let f = filters(
+        req,
+        &[
+            "id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health",
+            "publish", "expose", "before", "since", "is-task",
+        ],
+    )?;
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
         return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
     }
+    if let Some(bad) = f.values("status").and_then(|v| {
+        v.iter().find(|v| !matches!(v.as_str(), "created" | "restarting" | "running" | "removing" | "paused" | "exited" | "dead"))
+    }) {
+        return Err(Error::BadRequest(format!(
+            "invalid filter 'status={bad}': invalid value for state ({bad}): must be one of created, running, paused, restarting, removing, exited, dead"
+        )));
+    }
+    let exited: Option<Vec<i32>> = f
+        .values("exited")
+        .map(|vals| {
+            vals.iter()
+                .map(|v| v.parse::<i32>().map_err(|e| Error::BadRequest(format!("invalid filter 'exited={v}': {e}"))))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let is_task = f.bool("is-task").map_err(Error::BadRequest)?;
+    let publish_filters = parse_port_filters(&f, "publish")?;
+    let expose_filters = parse_port_filters(&f, "expose")?;
     let limit = match req.query("limit").filter(|v| !v.is_empty()) {
         Some(v) => {
             let n = v
@@ -4576,17 +4755,22 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         }
         None => None,
     };
+    let resolve_ids = |key: &str| -> Result<Vec<String>, Error> {
+        f.values(key).unwrap_or_default().iter().map(|v| engine.resolve(v)).collect()
+    };
+    let (before_ids, since_ids) = (resolve_ids("before")?, resolve_ids("since")?);
     let health = engine.health_statuses();
     // Docker matches the image each `ancestor` value names, by ID (#442).
     let ancestors = f.values("ancestor").map(|v| engine.ancestor_ids(v)).transpose()?;
-    // A status filter or a limit lists stopped containers without --all, as Docker does.
+    // A status filter or a limit lists stopped containers without --all, as Docker does;
+    // `before` and `since` keep Docker's default running-only visibility unless `all` is set.
     let all = req.flag("all")
         || limit.is_some()
         || f.values("status").is_some()
         || f.values("exited").is_some();
     let mut rows = engine.each_with_networks(|c, networks| {
-        if !all && c.status != Status::Running {
-            return None;
+        if (!all && c.status != Status::Running) || is_task == Some(true) {
+            return Some((c.created, c.id.clone(), None));
         }
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
         let first = (!c.spec.left_all_networks)
@@ -4596,16 +4780,18 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             && f.name(&c.name)
             && f.labels(&labels)
             && f.any("status", |v| v == state_word(c))
-            && f.any("exited", |v| c.status == Status::Exited && v.parse() == Ok(c.exit_code))
+            && exited.as_ref().is_none_or(|codes| c.status == Status::Exited && codes.contains(&c.exit_code))
             && ancestors.as_ref().is_none_or(|ids| ids.contains(&c.spec.image_id))
             && f.any("network", |v| {
                 first.is_some_and(|n| n.name == v || n.id.starts_with(v))
                     || c.spec.extra_networks.iter().any(|x| networks.iter().find(|n| n.name == x.name).is_some_and(|n| n.name == v || n.id.starts_with(v)))
             })
             && f.any("volume", |v| c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|n| n == v) || c.spec.mount_info.iter().any(|m| m["Destination"] == v || m["Source"] == v))
-            && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()));
+            && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()))
+            && matches_published(c, &publish_filters)
+            && matches_exposed(c, &expose_filters);
         if !keep {
-            return None;
+            return Some((c.created, c.id.clone(), None));
         }
         let mut row = json!({
             "Id": c.id,
@@ -4633,16 +4819,30 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if let Some(distro) = spec_wsl_distro(&c.spec) {
             row["KiriWslDistro"] = json!(distro);
         }
-        Some((c.created, row))
+        Some((c.created, c.id.clone(), Some(row)))
     });
-    rows.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1["Id"].as_str().cmp(&b.1["Id"].as_str()))
-    });
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let anchor_pos = |id: &str| {
+        rows.iter()
+            .position(|(_, cid, _)| cid == id)
+            .ok_or_else(|| Error::NotFound(format!("No such container: {id}")))
+    };
+    let start = before_ids
+        .iter()
+        .try_fold(0usize, |acc, id| Ok::<_, Error>(acc.max(anchor_pos(id)? + 1)))?;
+    let end = since_ids
+        .iter()
+        .try_fold(rows.len(), |acc, id| Ok::<_, Error>(acc.min(anchor_pos(id)?)))?;
+    let mut rows: Vec<Value> = rows
+        .into_iter()
+        .take(end)
+        .skip(start)
+        .filter_map(|(_, _, row)| row)
+        .collect();
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
-    Ok(Value::Array(rows.into_iter().map(|(_, v)| v).collect()))
+    Ok(Value::Array(rows))
 }
 
 fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]) -> Value {
@@ -4710,7 +4910,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             } else {
                 0
             },
-            "PidsLimit": if c.spec.limits.pids_max > 0 { Value::from(c.spec.limits.pids_max) } else { Value::Null },
+            "PidsLimit": c.spec.limits.pids_limit(),
             "NetworkMode": c.spec.network_mode,
             "PidMode": c.spec.pid_mode,
             "VolumesFrom": if c.spec.volumes_from.is_empty() { Value::Null } else { json!(c.spec.volumes_from) },
@@ -4859,23 +5059,27 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
     })
 }
 
-fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) -> bool {
+fn network_matches(f: &Filters, dangling: Option<bool>, engine: &Engine, n: &super::network::Network) -> bool {
     let labels = if n.labels.is_object() { n.labels.clone() } else { json!({}) };
     f.name(&n.name)
         && f.network_id(&n.id)
         && f.any("driver", |v| v == n.driver)
         && f.labels(&labels)
         && f.any("scope", |v| v == "local")
-        && f.any("type", |v| (v == "custom") != n.builtin())
-        && f.bool("dangling").is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
+        && f.any("type", |v| (v == "custom" && !n.builtin()) || (v == "builtin" && n.builtin()))
+        && dangling.is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
 }
 
 const NETWORK_FILTERS: &[&str] = &["name", "id", "driver", "label", "label!", "scope", "type", "dangling"];
 
 fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
+    if f.values("type").is_some_and(|vals| vals.iter().any(|v| !matches!(v.as_str(), "builtin" | "custom"))) {
+        return Err(Error::BadRequest("invalid value for filter 'type': must be 'builtin' or 'custom'".into()));
+    }
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
-    Ok(Value::Array(list.iter().filter(|n| network_matches(&f, engine, n)).map(|n| network_json(engine, n, false)).collect()))
+    Ok(Value::Array(list.iter().filter(|n| network_matches(&f, dangling, engine, n)).map(|n| network_json(engine, n, false)).collect()))
 }
 
 fn network_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
@@ -4902,7 +5106,7 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         no_ipv4: body["EnableIPv4"].as_bool() == Some(false),
         ipam6,
     };
-    let n = engine.lock_net().create(name, settings).map_err(net_error)?;
+    let n = engine.network_create(name, settings).map_err(net_error)?;
     Ok(json!({"Id": n.id, "Warning": ""}))
 }
 
@@ -5860,6 +6064,226 @@ mod tests {
             names(&[("limit", "1"), ("filters", r#"{"name":["first"]}"#)]),
             ["/first"]
         );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ps_before_since_and_is_task_filters_follow_docker() {
+        let (root, engine) = engine_in("ps-before-since", false);
+        let image = test_image("local:1");
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let mut created_ids = Vec::new();
+        for name in ["first", "second", "third", "fourth", "tie-a", "tie-b"] {
+            let id = engine.create(Some(name.into()), spec.clone(), &image).unwrap();
+            created_ids.push((name.to_owned(), id));
+        }
+        drop(engine);
+
+        // Order: fourth (ns+3) > third (ns+2) > second (ns+1) > first (ns+0),
+        // and tie-a / tie-b share ns-10 so tie-breaking follows ascending ID.
+        let records = root.join("containers.json");
+        let mut saved: Vec<Value> = serde_json::from_slice(&std::fs::read(&records).unwrap()).unwrap();
+        let mut tie_ids = Vec::new();
+        for record in &mut saved {
+            match record["name"].as_str().unwrap() {
+                "first" => record["created_ns"] = json!(1_000_000_000u64),
+                "second" => record["created_ns"] = json!(1_000_000_001u64),
+                "third" => record["created_ns"] = json!(1_000_000_002u64),
+                "fourth" => record["created_ns"] = json!(1_000_000_003u64),
+                "tie-a" | "tie-b" => {
+                    record["created_ns"] = json!(900_000_000u64);
+                    tie_ids.push(record["id"].as_str().unwrap().to_owned());
+                }
+                other => panic!("unexpected container {other}"),
+            }
+        }
+        std::fs::write(&records, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let id_of = |name: &str| {
+            created_ids
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap()
+                .1
+                .clone()
+        };
+        // first and third are running; second, fourth, tie-a, tie-b stay created (stopped).
+        engine.set_status(&id_of("first"), Status::Running);
+        engine.set_status(&id_of("third"), Status::Running);
+
+        let names = |query: &[(&str, &str)]| {
+            let req = Request::internal("GET", "/containers/json", query, Vec::new());
+            list(&req, &engine)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["Names"][0].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // `before` and `since` do NOT force `all=true`, and resolve stopped anchors.
+        assert_eq!(names(&[("filters", r#"{"before":["fourth"]}"#)]), ["/third", "/first"]);
+        assert_eq!(names(&[("filters", r#"{"since":["second"]}"#)]), ["/third"]);
+        assert_eq!(names(&[("filters", r#"{"before":["third"]}"#)]), ["/first"]);
+        assert_eq!(names(&[("filters", r#"{"since":["third"]}"#)]), Vec::<String>::new());
+
+        // With `all=1`: name, `/name`, short prefix, and full ID all resolve.
+        let third_id = id_of("third");
+        let second_id = id_of("second");
+        // Check exact ordering including tie-a/tie-b sorted by ascending ID.
+        tie_ids.sort();
+        let tie_earlier = engine.resolve(&tie_ids[0]).unwrap();
+        let tie_later = engine.resolve(&tie_ids[1]).unwrap();
+        let tie_earlier_name = format!("/{}", engine.with(&tie_earlier, |c| c.name.clone()).unwrap());
+        let tie_later_name = format!("/{}", engine.with(&tie_later, |c| c.name.clone()).unwrap());
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"before":["{}"]}}"#, &third_id[..8]))]),
+            vec!["/second".to_owned(), "/first".to_owned(), tie_earlier_name.clone(), tie_later_name.clone()]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"since":["first"],"before":["{second_id}"]}}"#))]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", r#"{"since":["/first"],"before":["fourth"]}"#)]),
+            ["/third", "/second"]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", r#"{"before":["fourth","third"]}"#)]),
+            vec!["/second".to_owned(), "/first".to_owned(), tie_earlier_name.clone(), tie_later_name.clone()]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", r#"{"since":["first","second"]}"#)]),
+            ["/fourth", "/third"]
+        );
+        assert!(names(&[("all", "1"), ("filters", r#"{"before":["second"],"since":["second"]}"#)]).is_empty());
+
+        // Tie-breaking within identical `created_ns` walks `(c.created, &c.id)` newest-first.
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"before":["{tie_earlier}"]}}"#))]),
+            vec![tie_later_name]
+        );
+        assert_eq!(
+            names(&[("all", "1"), ("filters", &format!(r#"{{"since":["{tie_later}"],"before":["first"]}}"#))]),
+            vec![tie_earlier_name]
+        );
+
+        // Unknown `before` / `since` return 404; invalid `status` takes 400 precedence before 404.
+        for key in ["before", "since"] {
+            let f = format!(r#"{{"{key}":["does-not-exist"]}}"#);
+            let req = Request::internal("GET", "/containers/json", &[("filters", &f)], Vec::new());
+            assert!(matches!(list(&req, &engine), Err(Error::NotFound(m)) if m.contains("No such container")));
+        }
+        let bad_and_missing = Request::internal(
+            "GET",
+            "/containers/json",
+            &[("filters", r#"{"status":["bogus"],"before":["does-not-exist"]}"#)],
+            Vec::new(),
+        );
+        assert!(matches!(list(&bad_and_missing, &engine), Err(Error::BadRequest(_))));
+
+        // `is-task`: false/0 keep containers without forcing all; true/1 match none; invalid bools return 400.
+        assert_eq!(names(&[("filters", r#"{"is-task":["false"]}"#)]), ["/third", "/first"]);
+        assert_eq!(names(&[("filters", r#"{"is-task":["0"]}"#)]), ["/third", "/first"]);
+        assert!(names(&[("all", "1"), ("filters", r#"{"is-task":["true"]}"#)]).is_empty());
+        assert!(names(&[("all", "1"), ("filters", r#"{"is-task":["1"]}"#)]).is_empty());
+        for bad in [r#"{"is-task":["yes"]}"#, r#"{"is-task":["TRUE"]}"#, r#"{"is-task":["true","false"]}"#] {
+            let req = Request::internal("GET", "/containers/json", &[("filters", bad)], Vec::new());
+            assert!(matches!(list(&req, &engine), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ps_status_exited_and_network_type_filters_validate_values() {
+        let (root, engine) = engine_in("ps-net-validate", false);
+        let image = test_image("local:1");
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let c_created = engine.create(Some("c-created".into()), spec.clone(), &image).unwrap();
+        let c_running = engine.create(Some("c-running".into()), spec.clone(), &image).unwrap();
+        let c_exited_0 = engine.create(Some("c-exited-0".into()), spec.clone(), &image).unwrap();
+        let c_exited_42 = engine.create(Some("c-exited-42".into()), spec.clone(), &image).unwrap();
+        let c_exited_neg = engine.create(Some("c-exited-neg".into()), spec, &image).unwrap();
+        let _ = c_created;
+        engine.set_status(&c_running, Status::Running);
+        engine.exit_for_test(&c_exited_0, 0);
+        engine.exit_for_test(&c_exited_42, 42);
+        engine.exit_for_test(&c_exited_neg, -1);
+
+        let ps_names = |f: &str| {
+            let req = Request::internal("GET", "/containers/json", &[("filters", f)], Vec::new());
+            list(&req, &engine).map(|v| {
+                let mut got: Vec<String> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["Names"][0].as_str().unwrap().to_owned())
+                    .collect();
+                got.sort();
+                got
+            })
+        };
+
+        for valid_empty in ["restarting", "removing", "paused", "dead"] {
+            let f = format!(r#"{{"status":["{valid_empty}"]}}"#);
+            assert!(ps_names(&f).unwrap().is_empty(), "status={valid_empty}");
+        }
+        assert_eq!(ps_names(r#"{"status":["created"]}"#).unwrap(), ["/c-created"]);
+        assert_eq!(ps_names(r#"{"status":["running"]}"#).unwrap(), ["/c-running"]);
+        assert_eq!(
+            ps_names(r#"{"status":["exited"]}"#).unwrap(),
+            ["/c-exited-0", "/c-exited-42", "/c-exited-neg"]
+        );
+        for bad in [r#"{"status":["bogus"]}"#, r#"{"status":["running","bogus"]}"#] {
+            assert!(matches!(ps_names(bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        // `exited` validates integers upfront and ignores non-exited containers.
+        assert_eq!(ps_names(r#"{"exited":["0"]}"#).unwrap(), ["/c-exited-0"]);
+        assert_eq!(ps_names(r#"{"exited":["-1","42"]}"#).unwrap(), ["/c-exited-42", "/c-exited-neg"]);
+        for bad in [r#"{"exited":["abc"]}"#, r#"{"exited":["0","abc"]}"#, r#"{"exited":[""]}"#] {
+            assert!(matches!(ps_names(bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        // `GET /networks` validates `type` against `builtin` and `custom`.
+        engine.lock_net().create("custom-net", Default::default()).unwrap();
+        let net_names = |f: &str| {
+            let req = Request::internal("GET", "/networks", &[("filters", f)], Vec::new());
+            networks(&req, &engine).map(|v| {
+                let mut got: Vec<String> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["Name"].as_str().unwrap().to_owned())
+                    .collect();
+                got.sort();
+                got
+            })
+        };
+        assert_eq!(net_names(r#"{"type":["builtin"]}"#).unwrap(), ["bridge", "host", "none"]);
+        assert_eq!(net_names(r#"{"type":["custom"]}"#).unwrap(), ["custom-net"]);
+        assert_eq!(
+            net_names(r#"{"type":["builtin","custom"]}"#).unwrap(),
+            ["bridge", "custom-net", "host", "none"]
+        );
+        for bad in [r#"{"type":["bogus"]}"#, r#"{"type":["custom","bogus"]}"#] {
+            assert!(matches!(net_names(bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -7643,12 +8067,12 @@ mod tests {
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         // Built here: the layer is its plain tar, its digest the diff id.
         let (plain, size) = put(&tar_bytes);
-        let built = kiri_image::archive::from_config("built:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: plain, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }]);
+        let built = kiri_image::archive::from_config("built:1".into(), &cfg, &config, vec![kiri_image::Layer::new(plain, size, "application/vnd.oci.image.layer.v1.tar".into())]);
         // Loaded: the same image with its layer gzipped, as BuildKit sends it.
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&tar_bytes).unwrap();
         let (blob, size) = put(&gz.finish().unwrap());
-        let src = kiri_image::archive::from_config("loaded:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: blob.clone(), size, media_type: "application/vnd.docker.image.rootfs.diff.tar.gzip".into() }]);
+        let src = kiri_image::archive::from_config("loaded:1".into(), &cfg, &config, vec![kiri_image::Layer::new(blob.clone(), size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into())]);
         let mut archive = Vec::new();
         kiri_image::archive::save(&engine.store, &[src], &mut archive).unwrap();
         engine.store.put_image(built).unwrap();
@@ -7686,7 +8110,7 @@ mod tests {
         });
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let (layer, size) = put(&layer_gz);
-        let layers = vec![kiri_image::Layer { digest: layer, size, media_type: "application/vnd.docker.image.rootfs.diff.tar.gzip".into() }];
+        let layers = vec![kiri_image::Layer::new(layer, size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into())];
         let image = kiri_image::archive::from_config("demo:gz".into(), &cfg, &config, layers);
         let mut plain = Vec::new();
         kiri_image::archive::save(&engine.store, &[image], &mut plain).unwrap();
@@ -8308,16 +8732,16 @@ mod tests {
         let (cfg_digest, _) = w.finish().unwrap();
 
         let layers = vec![
-            kiri_image::Layer {
-                digest: "sha256:7a48b8f0c8f6814ce77ef58a6d6e23c948fd30a793ce9d03c2a8b136c1317a49".into(),
-                size: 1024,
-                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
-            },
-            kiri_image::Layer {
-                digest: "sha256:aa57db58390911503d469fd9510d6f16ab424c25a8322d669a030e44ef73d421".into(),
-                size: 2048,
-                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
-            },
+            kiri_image::Layer::new(
+                "sha256:7a48b8f0c8f6814ce77ef58a6d6e23c948fd30a793ce9d03c2a8b136c1317a49".into(),
+                1024,
+                "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            ),
+            kiri_image::Layer::new(
+                "sha256:aa57db58390911503d469fd9510d6f16ab424c25a8322d669a030e44ef73d421".into(),
+                2048,
+                "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            ),
         ];
         let image = kiri_image::archive::from_config("demo:diffids".into(), &cfg_digest, &cfg, layers.clone());
         engine.store.put_image(image).unwrap();
@@ -8756,6 +9180,46 @@ mod network_option_tests {
     }
 
     #[test]
+    fn pid_limit_updates_preserve_missing_values_and_clear_nonpositive_values() {
+        use super::super::engine::Limits;
+        let capped = limits_from(&json!({"PidsLimit": 64}), Default::default()).unwrap();
+        assert_eq!(capped.pids_limit(), Some(64));
+        for update in [json!({}), json!({"PidsLimit": null})] {
+            assert_eq!(limits_from(&update, capped).unwrap(), capped);
+        }
+        for value in [-1, 0, -7] {
+            let cleared = limits_from(&json!({"PidsLimit": value}), capped).unwrap();
+            assert_eq!(cleared.wire().pids_max, 0, "PidsLimit={value}");
+            let saved = serde_json::to_vec(&cleared).unwrap();
+            let reloaded: Limits = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(reloaded.pids_limit(), Some(0));
+            assert_eq!(limits_from(&json!({}), reloaded).unwrap(), cleared);
+            let capped_again = limits_from(&json!({"PidsLimit": 64}), cleared).unwrap();
+            assert_eq!(capped_again, capped);
+        }
+        // Old containers stored only pids_max. Zero meant the default.
+        let mut legacy = json!({"memory_max": 0, "cpu_quota": 0, "cpu_period": 0, "cpu_weight": 0, "pids_max": 0});
+        for (stored, inspected) in [(0, None), (64, Some(64))] {
+            legacy["pids_max"] = json!(stored);
+            let limits: Limits = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(limits.pids_limit(), inspected);
+        }
+    }
+
+    #[test]
+    fn inspect_treats_nonpositive_pid_limits_as_unset_at_create() {
+        for (label, value, expected) in [
+            ("null", Value::Null, Value::Null),
+            ("zero", json!(0), Value::Null),
+            ("negative", json!(-1), Value::Null),
+            ("positive", json!(64), json!(64)),
+        ] {
+            let info = inspect_after_create(label, json!({"HostConfig": {"NetworkMode": "none", "PidsLimit": value}}));
+            assert_eq!(info["HostConfig"]["PidsLimit"], expected);
+        }
+    }
+
+    #[test]
     fn cpu_shares_become_the_weight_runc_gives() {
         // Docker 29 / runc 1.3.2: 1024 is the kernel's default weight.
         for (shares, weight) in [(2, 1), (512, 59), (1024, 100), (4096, 303), (262_144, 10_000), (1, 1), (999_999, 10_000)] {
@@ -8773,12 +9237,6 @@ mod network_option_tests {
         assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": -1}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": big}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": u64::MAX}), Default::default()), Err(Error::BadRequest(_))));
-        let pids_set = limits_from(&json!({"PidsLimit": 256}), Default::default()).unwrap();
-        assert_eq!(pids_set.pids_max, 256);
-        assert_eq!(limits_from(&json!({"PidsLimit": 0}), Default::default()).unwrap().pids_max, 0);
-        assert_eq!(limits_from(&json!({"PidsLimit": -1}), Default::default()).unwrap().pids_max, 0);
-        assert_eq!(limits_from(&json!({"PidsLimit": 0}), pids_set).unwrap().pids_max, 256);
-        assert_eq!(limits_from(&json!({"PidsLimit": -1}), pids_set).unwrap().pids_max, 256);
         assert!(matches!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": big}), true), Err(Error::BadRequest(_))));
         assert!(matches!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": u64::MAX}), false), Err(Error::BadRequest(_))));
         assert_eq!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": 5}), true).unwrap().max_retries, 5);
@@ -10906,5 +11364,357 @@ mod resources_disk_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod ps_port_filter_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn put_image_with_ports(engine: &Engine, name: &str, exposed: Value) {
+        let cfg = json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["true"], "ExposedPorts": exposed}
+        });
+        let mut w = engine.store.ingest().unwrap();
+        io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(name.to_owned(), &digest, &cfg, Vec::new()))
+            .unwrap();
+    }
+
+    fn create_ctr(engine: &Engine, name: &str, body: Value) -> String {
+        let req = Request::internal(
+            "POST",
+            "/containers/create",
+            &[("name", name)],
+            serde_json::to_vec(&body).unwrap(),
+        );
+        create(&req, engine).unwrap()["Id"].as_str().unwrap().to_owned()
+    }
+
+    fn binding(container_port: u16, proto: &str, host_port: u16) -> super::super::ports::Binding {
+        super::super::ports::Binding {
+            container_port,
+            proto: proto.to_owned(),
+            host_ip: String::new(),
+            host_port,
+        }
+    }
+
+    fn ps_names(engine: &Engine, all: bool, filters_json: &str) -> Vec<String> {
+        let mut query = vec![("filters", filters_json)];
+        if all {
+            query.push(("all", "1"));
+        }
+        let req = Request::internal("GET", "/containers/json", &query, Vec::new());
+        let mut names: Vec<String> = list(&req, engine)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["Names"][0].as_str().unwrap().trim_start_matches('/').to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn ps_publish_and_expose_filters_match_like_docker() {
+        let dir = std::env::temp_dir().join(format!("kiri-ps-port-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+        put_image_with_ports(&engine, "plain:1", json!({}));
+        put_image_with_ports(&engine, "demo:web", json!({"80/tcp": {}, "53/udp": {}, "132/SCTP": {}}));
+
+        // 1. Running container with explicit TCP + UDP host bindings and `--expose`.
+        let explicit_id = create_ctr(
+            &engine,
+            "c_explicit",
+            json!({
+                "Image": "plain:1",
+                "ExposedPorts": {"8443/tcp": {}},
+                "HostConfig": {
+                    "PortBindings": {
+                        "80/tcp": [{"HostIp": "", "HostPort": "8080"}],
+                        "53/udp": [{"HostIp": "", "HostPort": "15353"}]
+                    }
+                }
+            }),
+        );
+        engine.mark_running_with_ports_for_test(
+            &explicit_id,
+            [10, 88, 0, 2],
+            vec![
+                (binding(80, "tcp", 8080), "0.0.0.0".into(), 8080),
+                (binding(53, "udp", 15353), "0.0.0.0".into(), 15353),
+            ],
+        );
+
+        // 2. Running container with ephemeral `-p 0:8081` bound to host port 49152.
+        let eph_id = create_ctr(
+            &engine,
+            "c_ephemeral",
+            json!({
+                "Image": "plain:1",
+                "HostConfig": {"PortBindings": {"8081/tcp": [{"HostIp": "", "HostPort": "0"}]}}
+            }),
+        );
+        engine.mark_running_with_ports_for_test(
+            &eph_id,
+            [10, 88, 0, 3],
+            vec![(binding(8081, "tcp", 0), "0.0.0.0".into(), 49152)],
+        );
+
+        // 3. Running container with `-P` (`PublishAllPorts`) from image `EXPOSE`.
+        let pall_id = create_ctr(
+            &engine,
+            "c_publish_all",
+            json!({"Image": "demo:web", "HostConfig": {"PublishAllPorts": true}}),
+        );
+        engine.mark_running_with_ports_for_test(
+            &pall_id,
+            [10, 88, 0, 4],
+            vec![
+                (binding(80, "tcp", 0), "0.0.0.0".into(), 49200),
+                (binding(53, "udp", 0), "0.0.0.0".into(), 49201),
+            ],
+        );
+
+        // 4. Running container with image `EXPOSE` + `--expose 9000` only (nothing published).
+        let exp_only_id = create_ctr(
+            &engine,
+            "c_expose_only",
+            json!({"Image": "demo:web", "ExposedPorts": {"9000": {}}}),
+        );
+        engine.mark_running_for_test(&exp_only_id, [10, 88, 0, 5]);
+
+        // 5. Running `--network host` container with `-p 18081:80`: no bound forwarders (#764).
+        let host_id = create_ctr(
+            &engine,
+            "c_host",
+            json!({
+                "Image": "plain:1",
+                "HostConfig": {
+                    "NetworkMode": "host",
+                    "PortBindings": {"18081/tcp": [{"HostIp": "", "HostPort": "18081"}]}
+                }
+            }),
+        );
+        engine.mark_running_for_test(&host_id, [0; 4]);
+
+        // 6. Created (never started) container with `-p 8080:80` and `--expose 7070/udp`.
+        let _created_id = create_ctr(
+            &engine,
+            "c_created",
+            json!({
+                "Image": "plain:1",
+                "ExposedPorts": {"7070/udp": {}},
+                "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}}
+            }),
+        );
+
+        // 7. Exited container that was previously running with `-p 8080:80` and `--expose 7071`.
+        let exited_id = create_ctr(
+            &engine,
+            "c_exited",
+            json!({
+                "Image": "plain:1",
+                "ExposedPorts": {"7071/tcp": {}},
+                "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}}
+            }),
+        );
+        engine.mark_running_with_ports_for_test(
+            &exited_id,
+            [10, 88, 0, 6],
+            vec![(binding(80, "tcp", 8080), "0.0.0.0".into(), 8080)],
+        );
+        engine.exit_for_test(&exited_id, 0);
+
+        // `publish` checks bound host port + protocol (case-insensitive, default tcp).
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080/tcp"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080/TCP"]}"#), ["c_explicit"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["8080/udp"]}"#).is_empty());
+        assert!(ps_names(&engine, false, r#"{"publish":["8080/sctp"]}"#).is_empty());
+        assert!(ps_names(&engine, false, r#"{"publish":["80"]}"#).is_empty(), "container port must not match publish");
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["15353/udp"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["15353/UDP"]}"#), ["c_explicit"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["15353"]}"#).is_empty(), "default tcp must not match udp");
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8000-8100"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["8080-8080"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["15350-15360/udp"]}"#), ["c_explicit"]);
+
+        // Ephemeral `-p 0:8081` and `-P` match by actual bound host port.
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["49152"]}"#), ["c_ephemeral"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["8081"]}"#).is_empty());
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["49200"]}"#), ["c_publish_all"]);
+        assert_eq!(ps_names(&engine, false, r#"{"publish":["49201/udp"]}"#), ["c_publish_all"]);
+        assert!(ps_names(&engine, false, r#"{"publish":["49201"]}"#).is_empty());
+
+        // Host-network container and stopped containers have no active bindings (`Ports: []`).
+        assert!(ps_names(&engine, false, r#"{"publish":["18081"]}"#).is_empty());
+        assert_eq!(ps_names(&engine, true, r#"{"publish":["8080"]}"#), ["c_explicit"]);
+
+        // Legacy map-style filter object and OR semantics within `publish`.
+        assert_eq!(ps_names(&engine, false, r#"{"publish":{"8080":true}}"#), ["c_explicit"]);
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":{"8080":false}}"#),
+            ["c_ephemeral", "c_explicit", "c_expose_only", "c_host", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["1-65535"]}"#),
+            ["c_ephemeral", "c_explicit", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080","49152","49201/udp"]}"#),
+            ["c_ephemeral", "c_explicit", "c_publish_all"]
+        );
+
+        // `expose` checks image EXPOSE + `--expose` + `-p` container port, running and stopped (`--all`).
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["80"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["80/tcp"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["80/TCP"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert!(ps_names(&engine, false, r#"{"expose":["80/udp"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["53/udp"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert!(ps_names(&engine, false, r#"{"expose":["53"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["132/sctp"]}"#),
+            ["c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["132/SCTP"]}"#),
+            ["c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["70-90"]}"#),
+            ["c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["8443"]}"#), ["c_explicit"]);
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["8081"]}"#), ["c_ephemeral"]);
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["9000"]}"#), ["c_expose_only"]);
+        assert_eq!(ps_names(&engine, false, r#"{"expose":["18081"]}"#), ["c_host"]);
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["1-65535"]}"#),
+            ["c_ephemeral", "c_explicit", "c_expose_only", "c_host", "c_publish_all"]
+        );
+
+        // Stopped containers appear under `expose` when `--all` is set.
+        assert!(ps_names(&engine, false, r#"{"expose":["7070/udp"]}"#).is_empty());
+        assert_eq!(ps_names(&engine, true, r#"{"expose":["7070/udp"]}"#), ["c_created"]);
+        assert_eq!(ps_names(&engine, true, r#"{"expose":["7071"]}"#), ["c_exited"]);
+        assert_eq!(
+            ps_names(&engine, true, r#"{"expose":["80"]}"#),
+            ["c_created", "c_exited", "c_explicit", "c_expose_only", "c_publish_all"]
+        );
+        assert_eq!(
+            ps_names(&engine, false, r#"{"expose":["8443","8081"]}"#),
+            ["c_ephemeral", "c_explicit"]
+        );
+
+        // AND semantics across `publish` and `expose`.
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080"],"expose":["8443"]}"#),
+            ["c_explicit"]
+        );
+        assert!(ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080","49152"],"expose":["8081"]}"#),
+            ["c_ephemeral"]
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ps_publish_and_expose_invalid_filters_return_bad_request_400() {
+        let dir = std::env::temp_dir().join(format!("kiri-ps-port-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+
+        let invalid = [
+            "",
+            "0",
+            "0/tcp",
+            "0-80",
+            "80-0",
+            "abc",
+            "99999",
+            "65536",
+            "8000-70000",
+            "8080-8000",
+            "8080/icmp",
+            "8080/",
+            "/tcp",
+            "-80",
+            "80-",
+            "+80",
+            "8080/tcp/extra",
+            "8080:80",
+            "80-81-82",
+        ];
+
+        for key in ["publish", "expose"] {
+            for bad in invalid {
+                let filters_json = json!({key: [bad]}).to_string();
+                let req = Request::internal("GET", "/containers/json", &[("filters", &filters_json)], Vec::new());
+                assert!(
+                    matches!(list(&req, &engine), Err(Error::BadRequest(_))),
+                    "{key}={bad:?} must return Error::BadRequest"
+                );
+            }
+            let mixed_json = json!({key: ["8080", "abc"]}).to_string();
+            let req = Request::internal("GET", "/containers/json", &[("filters", &mixed_json)], Vec::new());
+            assert!(
+                matches!(list(&req, &engine), Err(Error::BadRequest(_))),
+                "{key} with valid and invalid values must return Error::BadRequest"
+            );
+        }
+
+        // Verify HTTP status 400 over the real request router (`serve`).
+        for raw_filters in [r#"{"publish":["abc"]}"#, r#"{"expose":["8080/icmp"]}"#, r#"{"publish":["0"]}"#] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            let encoded: String = raw_filters
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            client
+                .write_all(
+                    format!("GET /v1.47/containers/json?filters={encoded} HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .unwrap();
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            served.join().unwrap().unwrap();
+            let status_line = raw.lines().next().unwrap();
+            assert!(status_line.starts_with("HTTP/1.1 400 "), "got {status_line:?} for {raw_filters}");
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

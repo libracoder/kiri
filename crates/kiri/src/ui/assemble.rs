@@ -1,5 +1,6 @@
-//! The window's page as every system loads it: index.html with its icons
-//! and the terminal emulator (xterm.js, vendored unmodified in `xterm/`)
+//! The window's page as every system loads it: index.html with its icons,
+//! the terminal emulator (xterm.js, vendored unmodified in `xterm/`) and the
+//! star prompt's confetti (canvas-confetti in `confetti/`, its worker path taken out)
 //! spliced into their placeholders. The Mac and Linux window (crates/kiri)
 //! and Windows (kiri-win includes this file) load the same string, and
 //! scripts/ui-test.py builds it the same way.
@@ -24,6 +25,9 @@ const XTERM_CSS: &str = include_str!("xterm/xterm.css");
 /// xterm.js 6.0.0 and its fit, search and web-links add-ons (UMD builds,
 /// each defining a global), in the order they load.
 const XTERM_JS: [&str; 4] = [include_str!("xterm/xterm.js"), include_str!("xterm/addon-fit.js"), include_str!("xterm/addon-search.js"), include_str!("xterm/addon-web-links.js")];
+/// canvas-confetti 1.9.4 (its browser build, defining `confetti`): the
+/// confetti when someone stars Kiri from the window.
+const CONFETTI_JS: &str = include_str!("confetti/confetti.browser.js");
 
 /// `index` (index.html) with everything spliced in, `lang` (the `lang`
 /// setting) picking its language.
@@ -39,6 +43,7 @@ pub fn page(index: &str, lang: Option<&str>) -> String {
         .replacen("/*LANGSTEP*/", LANGSTEP_JS, 1)
         .replacen("/*XTERM_CSS*/", XTERM_CSS, 1)
         .replacen("/*XTERM_JS*/", &js, 1)
+        .replacen("/*CONFETTI_JS*/", CONFETTI_JS, 1)
         .replacen("/*LANG*/", &super::lang::boot_js(lang), 1)
         .replacen("/*STRINGS*/{}", &super::lang::strings_js(super::lang::resolve(lang)), 1);
     with_script_hashes(page)
@@ -601,10 +606,11 @@ mod tests {
     fn every_placeholder_is_filled_once_and_the_page_stays_a_sane_size() {
         let units = |s: &str| s.encode_utf16().count();
         let page = super::page(include_str!("index.html"), None);
-        for p in ["/*ICONS*/", "/*LANGSTEP*/", "/*XTERM_CSS*/", "/*XTERM_JS*/", "/*LANG*/", "/*STRINGS*/", "/*SCRIPT_HASHES*/"] {
+        for p in ["/*ICONS*/", "/*LANGSTEP*/", "/*XTERM_CSS*/", "/*XTERM_JS*/", "/*CONFETTI_JS*/", "/*LANG*/", "/*STRINGS*/", "/*SCRIPT_HASHES*/"] {
             assert!(!page.contains(p), "{p} left in the page");
         }
         assert!(page.contains(".xterm-viewport"), "xterm.css missing");
+        assert!(page.contains("// canvas-confetti v1.9.4") && page.contains("window.confetti = module.exports;"), "canvas-confetti missing");
         assert!(page.contains("function langStep(") && page.contains("const LANGS = ["), "langstep.js missing");
         let setup = super::words(include_str!("../../../kiri-win/src/setup.html"), None);
         for p in ["/*LANGSTEP*/", "/*LANG*/", "/*STRINGS*/"] {
@@ -654,7 +660,7 @@ mod tests {
             let script: Vec<&str> = directive("script-src").split(' ').skip(1).collect();
             let want: Vec<String> = super::scripts(&page).into_iter().map(|(a, b)| super::script_hash(&page[a..b])).collect();
             assert_eq!(script, want, "{lang:?}: the hashes are not the page's scripts'");
-            assert_eq!(want.len(), 3, "the icons, xterm.js and the page's own script");
+            assert_eq!(want.len(), 4, "the icons, xterm.js, canvas-confetti and the page's own script");
         }
         // As a browser hashes it: SHA-256 of the UTF-8 text, line ends read as LF.
         assert_eq!(super::script_hash("alert(1)"), "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='");

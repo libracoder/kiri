@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 if [ "$1" = build ]; then
   for a in "$@"; do printf '%s\0' "$a"; done > "$KB_OUT/argv"
@@ -133,6 +135,7 @@ fn kiri_forge(env: &Env, args: &[&str], native_env: Option<&str>, stdin: &[u8]) 
         .env("KIRI_SOCKET", &env.socket)
         .env("KB_OUT", &env.out)
         .env("BUILDX_BUILDER", "kb-test");
+    common::own_sign_in(&mut cmd, &env.dir);
     if let Some(v) = native_env {
         cmd.env("KIRI_NATIVE_BUILD", v);
     }
@@ -347,6 +350,7 @@ fn run_kiri_custom(
         .env("KB_OUT", &env.out)
         .env("BUILDX_BUILDER", "kb-test")
         .env("KIRI_CLI_PLUGIN_SYSTEM_DIRS", &empty_sys);
+    common::own_sign_in(&mut cmd, &env.dir);
     if let Some(dc) = docker_config {
         cmd.env("DOCKER_CONFIG", dc);
     }

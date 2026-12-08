@@ -819,15 +819,16 @@ pub fn fetch_latest_release() -> io::Result<ForgeRelease> {
     let override_url = env_nonempty("KIRI_FORGE_UPDATE_URL");
     let feed_url = override_url.as_deref().unwrap_or(DEFAULT_FEED);
     validate_feed_or_download_url(feed_url, override_url.as_deref())?;
-    let body = http_agent_for(feed_url)
+    let mut resp = http_agent_for(feed_url)
         .get(feed_url)
         .call()
-        .map_err(io::Error::other)?
+        .map_err(|e| crate::update::format_ureq_call_error(feed_url, e))?;
+    let body = resp
         .body_mut()
         .with_config()
         .limit(64 << 10)
         .read_to_vec()
-        .map_err(io::Error::other)?;
+        .map_err(|e| crate::update::format_ureq_body_error(feed_url, e))?;
     let mut rel: ForgeRelease = serde_json::from_slice(&body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{feed_url}: {e}")))?;
     rel.version = rel.version.trim().trim_start_matches('v').to_owned();
@@ -1521,15 +1522,16 @@ fn fetch_bounded_https(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
             format!("refusing non-HTTPS release checksum URL: {url}"),
         ));
     }
-    let bytes = http_agent_for(url)
+    let mut resp = http_agent_for(url)
         .get(url)
         .call()
-        .map_err(io::Error::other)?
+        .map_err(|e| crate::update::format_ureq_call_error(url, e))?;
+    let bytes = resp
         .body_mut()
         .with_config()
         .limit((max_bytes as u64) + 1)
         .read_to_vec()
-        .map_err(io::Error::other)?;
+        .map_err(|e| crate::update::format_ureq_body_error(url, e))?;
     if bytes.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1571,7 +1573,10 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
     let _cleanup = StagingCleanup(staging.clone());
 
     let archive_path = staging.join("download.bin");
-    let mut resp = http_agent_for(&rel.url).get(&rel.url).call().map_err(io::Error::other)?;
+    let mut resp = http_agent_for(&rel.url)
+        .get(&rel.url)
+        .call()
+        .map_err(|e| crate::update::format_ureq_call_error(&rel.url, e))?;
     let mut reader = resp.body_mut().with_config().limit(MAX_FORGE_DOWNLOAD + 1).reader();
     let mut out = fs::OpenOptions::new()
         .write(true)
@@ -1582,7 +1587,9 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
     let mut buf = vec![0u8; 256 << 10];
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| crate::update_err::format_io_error(&rel.url, e, false))?;
         if n == 0 {
             break;
         }
@@ -2528,5 +2535,61 @@ while running:
 
         shutdown_worker_in(&state_dir);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fetch_latest_release_formats_blocked_tls_handshake_and_preserves_http_500() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_url = std::env::var_os("KIRI_FORGE_UPDATE_URL");
+        let prev_allow = std::env::var_os("KIRI_FORGE_ALLOW_LOOPBACK_HTTP");
+
+        // 1. Corrupted TLS handshake (0xff bytes injected before ServerHello).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&[0xffu8; 256]);
+                let _ = stream.flush();
+            }
+        });
+        unsafe {
+            std::env::set_var("KIRI_FORGE_UPDATE_URL", format!("https://{addr}/latest-forge.json"));
+        }
+        let err = fetch_latest_release().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Couldn't reach 127.0.0.1: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it."
+        );
+
+        // 2. HTTP 500 stays a distinct HTTP status error.
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = http_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+        unsafe {
+            std::env::set_var("KIRI_FORGE_UPDATE_URL", format!("http://{http_addr}/latest-forge.json"));
+            std::env::set_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP", "1");
+        }
+        let http_err = fetch_latest_release().unwrap_err();
+        assert!(http_err.to_string().contains("500"), "expected HTTP 500, got {http_err}");
+
+        unsafe {
+            match prev_url {
+                Some(v) => std::env::set_var("KIRI_FORGE_UPDATE_URL", v),
+                None => std::env::remove_var("KIRI_FORGE_UPDATE_URL"),
+            }
+            match prev_allow {
+                Some(v) => std::env::set_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP", v),
+                None => std::env::remove_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP"),
+            }
+        }
     }
 }

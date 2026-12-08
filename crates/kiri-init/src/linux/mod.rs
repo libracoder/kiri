@@ -37,7 +37,7 @@ mod volmount;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use kiri_proto::{HOST_PORT, Hello, Msg, PROTOCOL};
@@ -162,11 +162,68 @@ fn engine_rlimits() {
     }
 }
 
+const STORE_ID_FILE: &str = ".store-id";
+
+fn is_valid_store_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Reads `<data_dir>/.store-id` if valid (32 ASCII hex characters on a regular
+/// file), or generates a fresh 128-bit random hex ID from `/dev/urandom`, writes
+/// it atomically via `sync_all` + `rename`, and fsyncs the parent directory.
+pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(STORE_ID_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_file()
+        && let Ok(f) = File::open(&path)
+    {
+        let mut raw = String::new();
+        if f.take(65).read_to_string(&mut raw).is_ok() {
+            let trimmed = raw.trim();
+            if is_valid_store_id(trimmed) {
+                return Ok(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut entropy = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(32);
+    for b in entropy {
+        id.push(HEX[(b >> 4) as usize] as char);
+        id.push(HEX[(b & 0xf) as usize] as char);
+    }
+
+    let tmp = data_dir.join(format!("{STORE_ID_FILE}.tmp-{}-{}", std::process::id(), &id[..8]));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(id.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+        File::open(data_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(id)
+}
+
 fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
+    let data_root = paths.layers.parent().unwrap_or_else(|| std::path::Path::new(DATA));
+    let store_id = ensure_store_id(data_root)?;
     let mut conn = dial_host()?;
     let (mem_total_kib, mem_available_kib) = meminfo();
     let mut out = Vec::with_capacity(256);
-    Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns, ready_ns: boottime_ns(), mem_total_kib, mem_available_kib })
+    Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns, ready_ns: boottime_ns(), mem_total_kib, mem_available_kib, store_id: &store_id })
         .encode(&mut out);
     conn.write_all(&out)?;
     agent::serve(conn, paths)
@@ -1178,5 +1235,61 @@ mod panic_hook_tests {
 
         let mut empty = [];
         assert_eq!(super::format_panic_message(&mut empty, Some(("a.rs", 1)), Some("x")), b"");
+    }
+}
+
+#[cfg(test)]
+mod store_id_tests {
+    #[test]
+    fn store_id_is_created_with_valid_32_hex_and_persists_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("kiri-store-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let id1 = super::ensure_store_id(&dir).unwrap();
+        assert_eq!(id1.len(), 32);
+        assert!(id1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "unexpected chars in {id1}");
+        assert_eq!(std::fs::read_to_string(dir.join(".store-id")).unwrap(), id1);
+
+        // No temporary files left beside `.store-id`.
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(".store-id")]);
+
+        // Subsequent restarts return the exact same `.store-id`.
+        let id2 = super::ensure_store_id(&dir).unwrap();
+        assert_eq!(id2, id1);
+
+        // Corrupt `.store-id` is replaced atomically with a valid fresh ID.
+        std::fs::write(dir.join(".store-id"), b"corrupt-id\n").unwrap();
+        let id3 = super::ensure_store_id(&dir).unwrap();
+        assert_ne!(id3, id1);
+        assert!(super::is_valid_store_id(&id3));
+        assert_eq!(std::fs::read_to_string(dir.join(".store-id")).unwrap(), id3);
+
+        // A pre-existing symlink is replaced without overwriting its target.
+        let outside = std::env::temp_dir().join(format!("kiri-store-id-outside-{}", std::process::id()));
+        std::fs::write(&outside, b"untouched").unwrap();
+        std::fs::remove_file(dir.join(".store-id")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".store-id")).unwrap();
+        let id4 = super::ensure_store_id(&dir).unwrap();
+        assert!(super::is_valid_store_id(&id4));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
+        assert!(!std::fs::symlink_metadata(dir.join(".store-id")).unwrap().file_type().is_symlink());
+
+        // Encodes cleanly into Hello on protocol 15.
+        let mut buf = Vec::new();
+        kiri_proto::Msg::Hello(kiri_proto::Hello {
+            protocol: kiri_proto::PROTOCOL,
+            init_start_ns: 1,
+            ready_ns: 2,
+            mem_total_kib: 3,
+            mem_available_kib: 4,
+            store_id: &id4,
+        })
+        .encode(&mut buf);
+        let Ok(kiri_proto::Msg::Hello(decoded)) = kiri_proto::decode(&buf) else { panic!() };
+        assert_eq!(decoded.store_id, id4);
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

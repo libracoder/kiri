@@ -99,17 +99,34 @@ fn settings() -> Value {
     settings_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
-/// The disk the daemon's state is on, in bytes (0 if unknown).
-fn disk_total() -> u64 {
-    let Some(dir) = super::state_dir().ok().and_then(|d| std::ffi::CString::new(d.as_os_str().as_encoded_bytes()).ok()) else { return 0 };
-    // SAFETY: statvfs fills the zeroed struct for a valid C path.
-    unsafe {
-        let mut s: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(dir.as_ptr(), &mut s) != 0 {
-            return 0;
-        }
-        (s.f_blocks as u64).saturating_mul(s.f_frsize as u64)
+/// Returns `host_statvfs` capped by `vm_cap` when both are non-zero (macOS),
+/// falling back to `vm_cap` if host capacity could not be read.
+fn disk_total_with(host_statvfs: u64, vm_cap: Option<u64>) -> u64 {
+    match (host_statvfs, vm_cap.filter(|&c| c > 0)) {
+        (0, Some(cap)) => cap,
+        (host, Some(cap)) => host.min(cap),
+        (host, None) => host,
     }
+}
+
+/// The disk the daemon's state is on, capped by the guest VM disk on macOS (0 if unknown).
+fn disk_total() -> u64 {
+    let host = super::state_dir()
+        .ok()
+        .and_then(|d| std::ffi::CString::new(d.as_os_str().as_encoded_bytes()).ok())
+        .map_or(0, |dir| {
+            // SAFETY: statvfs fills the zeroed struct for a valid C path.
+            unsafe {
+                let mut s: libc::statvfs = std::mem::zeroed();
+                if libc::statvfs(dir.as_ptr(), &mut s) != 0 {
+                    0
+                } else {
+                    (s.f_blocks as u64).saturating_mul(s.f_frsize as u64)
+                }
+            }
+        });
+    let vm_cap = cfg!(target_os = "macos").then(|| super::engine::vm_disk_gb().saturating_mul(GB));
+    disk_total_with(host, vm_cap)
 }
 
 /// The build cache's default cap: a tenth of the disk, at most 20 GB.
@@ -117,15 +134,26 @@ fn default_cache(disk: u64) -> u64 {
     if disk == 0 { 20 * GB } else { (disk / 10).clamp(GB, 20 * GB) }
 }
 
-fn cache_limit_from(gb: Option<u64>, disk: impl FnOnce() -> u64) -> u64 {
-    gb.filter(|g| *g > 0).map_or_else(|| default_cache(disk()), |g| g.saturating_mul(GB))
+fn cache_limit_from(env_gb: Option<u64>, settings_gb: Option<u64>, daemon_keep: Option<u64>, disk: impl FnOnce() -> u64) -> u64 {
+    if let Some(g) = env_gb.filter(|g| *g > 0) {
+        return g.saturating_mul(GB);
+    }
+    if let Some(g) = settings_gb.filter(|g| *g > 0) {
+        return g.saturating_mul(GB);
+    }
+    if let Some(bytes) = daemon_keep.filter(|b| *b > 0) {
+        return bytes;
+    }
+    default_cache(disk())
 }
 
-/// The build cache's cap in bytes: `KIRI_BUILD_CACHE_GB`, else Settings,
+/// The build cache's cap in bytes: `KIRI_BUILD_CACHE_GB`, else Settings
+/// (`builder.json`), else `daemon.json` (`builder.gc.defaultKeepStorage`),
 /// else [`default_cache`]. BuildKit's garbage collector keeps the cache under it.
 pub fn cache_limit() -> u64 {
-    let gb = std::env::var("KIRI_BUILD_CACHE_GB").ok().and_then(|v| v.parse::<u64>().ok()).or_else(|| settings()["cache_gb"].as_u64());
-    cache_limit_from(gb, disk_total)
+    let env_gb = std::env::var("KIRI_BUILD_CACHE_GB").ok().and_then(|v| v.parse::<u64>().ok());
+    let settings_gb = settings()["cache_gb"].as_u64();
+    cache_limit_from(env_gb, settings_gb, super::daemon_json::builder_keep_storage(), disk_total)
 }
 
 /// Seconds without a build before the builder stops: `KIRI_BUILDER_IDLE_SECS`,
@@ -153,12 +181,12 @@ fn native_of(settings: &Value) -> bool {
 }
 
 /// buildkitd.toml, written at each start: the garbage collector's limits.
-/// BuildKit 0.17+ keys: the cache may use up to `maxUsedSpace`, and GC never
-/// takes it below `reservedSpace`.
+/// BuildKit 0.17+ `[worker.oci]` keys: `gc = true`, `reservedSpace`,
+/// `maxUsedSpace`, and `minFreeSpace`.
 /// `registries` is the mirror's part (mirror.rs): Kiri's own images for `FROM`.
 fn config_toml(limit: u64, registries: &str) -> String {
     format!(
-        "# Written by Kiri each time its builder starts (Settings: the build cache's size).\n[worker.oci]\n  gc = true\n  maxUsedSpace = {limit}\n  reservedSpace = {}\n{registries}",
+        "# Written by Kiri each time its builder starts (Settings: the build cache's size).\n[worker.oci]\n  gc = true\n  reservedSpace = {}\n  maxUsedSpace = {limit}\n  minFreeSpace = \"10%\"\n{registries}",
         limit / 4
     )
 }
@@ -202,12 +230,34 @@ pub fn update_forge(engine: &Engine) -> Result<Value, Error> {
 /// `POST /kiri/builder` `{"cache_gb": 20 | null, "idle_secs": 300, "native":
 /// true}`: null or 0 is the default cap, used from the builder's next start;
 /// `native` from the next `kiri build`.
-pub fn set_settings(req: &Request) -> Result<(), Error> {
+pub fn set_settings(req: &Request, engine: &Engine) -> Result<(), Error> {
+    let Some(path) = settings_path() else {
+        return Err(Error::Io(io::Error::other("HOME is not set")));
+    };
+    let builds = &BUILDS;
+    set_settings_with(
+        req,
+        &path,
+        cache_limit,
+        || builds.load(Ordering::Relaxed) == 0,
+        || refresh(engine),
+    )
+}
+
+fn set_settings_with(
+    req: &Request,
+    path: &std::path::Path,
+    limit: impl Fn() -> u64,
+    no_active_builds: impl FnOnce() -> bool,
+    on_cache_change: impl FnOnce(),
+) -> Result<(), Error> {
+    let before_limit = limit();
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-    let mut s = settings();
-    if !s.is_object() {
-        s = json!({});
-    }
+    let mut s: Value = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     match &body["cache_gb"] {
         Value::Null if body.get("cache_gb").is_some() => s["cache_gb"] = Value::Null,
         Value::Null => {}
@@ -224,9 +274,15 @@ pub fn set_settings(req: &Request) -> Result<(), Error> {
     if !body["idle_secs"].is_null() {
         s["idle_secs"] = body["idle_secs"].as_u64().filter(|v| *v <= 7 * 86400).ok_or_else(|| Error::BadRequest("idle_secs must be 0 to 604800".into()))?.into();
     }
-    let path = settings_path().ok_or_else(|| Error::Io(io::Error::other("HOME is not set")))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(Error::Io)?;
+    }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, s.to_string()).and_then(|()| std::fs::rename(&tmp, &path)).map_err(Error::Io)
+    std::fs::write(&tmp, s.to_string()).and_then(|()| std::fs::rename(&tmp, path)).map_err(Error::Io)?;
+    if limit() != before_limit && no_active_builds() {
+        on_cache_change();
+    }
+    Ok(())
 }
 
 // --- The container -------------------------------------------------------
@@ -373,9 +429,9 @@ fn start_with(
     Some(start(&id))
 }
 
-/// What the builder's registry tables come from: daemon.json's settings,
+/// What the builder's config comes from: daemon.json's settings,
 /// the registries mirrored from Kiri's store, those reached without verified
-/// TLS, and whether the builder runs on the host network.
+/// TLS, whether the builder runs on the host network, and the cache limit.
 #[derive(Debug, Clone, PartialEq)]
 struct Registries {
     config: std::sync::Arc<kiri_image::RegistryConfig>,
@@ -383,6 +439,7 @@ struct Registries {
     unverified: Vec<String>,
     host_net: bool,
     endpoint: Option<String>,
+    cache_limit: u64,
 }
 
 impl Registries {
@@ -393,7 +450,8 @@ impl Registries {
         mirrored.dedup();
         let unverified = super::mirror::unverified(&config, names);
         let endpoint = super::mirror::upload_endpoint(engine, host_net);
-        Registries { config, mirrored, unverified, host_net, endpoint }
+        let cache_limit = cache_limit();
+        Registries { config, mirrored, unverified, host_net, endpoint, cache_limit }
     }
 }
 
@@ -419,7 +477,7 @@ fn write_config(engine: &Engine, id: &str) -> Result<(), Error> {
     let names = super::mirror::registry_names(engine);
     let host_net = builder_host_net(engine, id);
     let current = Registries::now(engine, &names, host_net);
-    let toml = config_toml(cache_limit(), &super::mirror::config_for(engine, &current.config, &names, host_net));
+    let toml = config_toml(current.cache_limit, &super::mirror::config_for(engine, &current.config, &names, host_net));
     let archive = tar(&[("buildkit/", None), ("buildkit/buildkitd.toml", Some(toml.as_bytes()))]);
     let written = copy_in(engine, id, "/etc", &mut io::Cursor::new(archive));
     *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = written.is_ok().then(|| std::sync::Arc::new(current));
@@ -1434,18 +1492,126 @@ fn failure(tail: &[String], code: i32) -> String {
 
 // --- Build cache -------------------------------------------------------------
 
+enum OrphanPrune {
+    Removed { vol: String, bytes: u64 },
+    Skipped,
+    BuilderPresent,
+}
+
+fn orphan_matches(v: &super::volumes::Volume, sel: &super::buildcache::Selection) -> bool {
+    if sel.inuse || sel.parent || sel.shared {
+        return false;
+    }
+    if sel.kind.as_deref().is_some_and(|k| k != "regular") {
+        return false;
+    }
+    if sel.id.as_deref().is_some_and(|i| !v.name.contains(i)) {
+        return false;
+    }
+    if sel.description.as_deref().is_some_and(|d| d != "buildkit cache volume") {
+        return false;
+    }
+    if let Some(cut) = sel.cut {
+        let created_secs = (v.created_ns as f64) / 1e9;
+        if !super::ops::before(Some(cut), created_secs) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prune_orphaned_volume(engine: &Engine, sel: &super::buildcache::Selection) -> Result<OrphanPrune, Error> {
+    let vol = volume_name();
+    if BUILDS.load(Ordering::Relaxed) > 0
+        || !engine.volume_users(&vol).is_empty()
+        || engine.volume_get(&vol).is_none_or(|v| !orphan_matches(&v, sel))
+    {
+        return Ok(OrphanPrune::Skipped);
+    }
+    let _g = ENSURE.lock().unwrap_or_else(|e| e.into_inner());
+    if find(engine).is_some() {
+        return Ok(OrphanPrune::BuilderPresent);
+    }
+    if BUILDS.load(Ordering::Relaxed) > 0 || !engine.volume_users(&vol).is_empty() {
+        return Ok(OrphanPrune::Skipped);
+    }
+    let Some(v) = engine.volume_get(&vol) else {
+        return Ok(OrphanPrune::Skipped);
+    };
+    if !orphan_matches(&v, sel) {
+        return Ok(OrphanPrune::Skipped);
+    }
+    if let Some(why) = engine.refusal(&format!(
+        "Volume {vol} was not removed, because the container list may be missing a container that uses it; `docker volume rm --force` removes it anyway"
+    )) {
+        return Err(Error::Conflict(why));
+    }
+    let cached = engine.volume_sizes_snapshot(Duration::ZERO).sizes.get(&vol).copied().unwrap_or(0);
+    let live = if !engine.is_stopped() {
+        let _awake = engine.hold_awake();
+        engine.vm().ok().and_then(|vm| vm.usage(Duration::from_secs(120)))
+    } else {
+        None
+    };
+    let bytes = live
+        .as_deref()
+        .and_then(|lines| super::ops::parse_volume_usage(lines).get(&vol).copied())
+        .unwrap_or(cached);
+    match engine.volume_remove(&vol, false) {
+        Ok(()) => Ok(OrphanPrune::Removed { vol, bytes }),
+        Err(Error::NotFound(_)) => Ok(OrphanPrune::Skipped),
+        Err(e) => Err(e),
+    }
+}
+
 /// `POST /build/prune`: Kiri's own builder's caches, then BuildKit's prune
-/// if the builder exists (started for it if stopped).
+/// if the builder exists (started for it if stopped), or safely removes an
+/// orphaned builder cache volume when the builder container is absent and no
+/// build is active.
 /// `{CachesDeleted, SpaceReclaimed}`, of both.
 pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
+    prune_with_native(req, engine, native_prune)
+}
+
+fn prune_with_native(
+    req: &Request,
+    engine: &Engine,
+    prune_native: impl FnOnce(&Request, &Engine) -> Result<(Vec<String>, u64), Error>,
+) -> Result<Value, Error> {
     // Docker's daemon puts this before every prune error.
-    let argv = prune_filters(req).and_then(|f| prune_argv(req, &f)).map_err(|e| match e {
+    let f = prune_filters(req).map_err(|e| match e {
         Error::BadRequest(m) => Error::BadRequest(format!("failed to prune build cache: {m}")),
         e => e,
     })?;
-    let (mut ids, mut space) = native_prune(req, engine)?;
+    let argv = prune_argv(req, &f).map_err(|e| match e {
+        Error::BadRequest(m) => Error::BadRequest(format!("failed to prune build cache: {m}")),
+        e => e,
+    })?;
+    let sel = super::buildcache::Selection::of(req, &f).map_err(|e| match e {
+        Error::BadRequest(m) => Error::BadRequest(format!("failed to prune build cache: {m}")),
+        e => e,
+    })?;
+    let (mut ids, mut space) = prune_native(req, engine)?;
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    space = space.saturating_add(blob_reclaimed);
     if find(engine).is_none() {
-        return Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}));
+        match prune_orphaned_volume(engine, &sel)? {
+            OrphanPrune::Removed { vol, bytes } => {
+                ids.push(vol);
+                space = space.saturating_add(bytes);
+                if space > 0 {
+                    engine.mark_disk_dirty();
+                }
+                return Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}));
+            }
+            OrphanPrune::Skipped => {
+                if space > 0 {
+                    engine.mark_disk_dirty();
+                }
+                return Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}));
+            }
+            OrphanPrune::BuilderPresent => {}
+        }
     }
     let (id, _busy) = ensure_running(engine, &mut |_| {})?;
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -1454,9 +1620,14 @@ pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("buildctl prune failed");
         return Err(Error::Io(io::Error::other(last.trim_start_matches("error: ").to_owned())));
     }
+    let vol = volume_name();
+    engine.mark_volumes_dirty([&vol]);
     let (bk_ids, bk_space) = parse_prune(&text);
     ids.extend(bk_ids);
     space += bk_space;
+    if space > 0 {
+        engine.mark_disk_dirty();
+    }
     Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}))
 }
 
@@ -1529,7 +1700,7 @@ fn prune_argv(req: &Request, f: &super::filters::Filters) -> Result<Vec<String>,
         }
     }
     for key in ["inuse", "shared", "private"] {
-        if f.bool(key) == Some(true) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
+        if f.bool(key) == Ok(Some(true)) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
             a.extend(["--filter".into(), key.to_owned()]);
         }
     }
@@ -1550,10 +1721,14 @@ fn parse_prune(text: &str) -> (Vec<String>, u64) {
 }
 
 /// `system df`'s BuildCache: Kiri's own builder's caches, and BuildKit's
-/// records while the builder runs (asking a stopped one would start it).
+/// records while the builder runs unpaused (asking a stopped one would start
+/// it, and asking a paused one would unpause it via `exec_create`).
 pub fn cache(engine: &Engine) -> Value {
     let mut rows = native_caches(engine, super::buildcache::rows).unwrap_or_default();
     let Some((id, Status::Running)) = find(engine) else { return Value::Array(rows) };
+    if engine.is_paused(&id) {
+        return Value::Array(rows);
+    }
     let _busy = Busy::new();
     if let Ok((0, text)) = engine.exec_capture(&id, &["buildctl", "du", "--format", "{{json .}}"])
         && let Value::Array(bk) = du_rows(&text)
@@ -1595,12 +1770,15 @@ mod tests {
             unverified: unverified.iter().map(|s| s.to_string()).collect(),
             host_net: false,
             endpoint: None,
+            cache_limit: 20 * GB,
         };
         let none = r(kiri_image::RegistryConfig::default(), &[]);
         let some = r(kiri_image::RegistryConfig { insecure: vec![kiri_image::Insecure::parse("registry.lan:5000").unwrap()], ..Default::default() }, &[]);
         assert!(is_stale(None, &none), "never written by this daemon");
         assert!(is_stale(Some(&none), &some));
         assert!(!is_stale(Some(&some), &some));
+        let changed_cap = Registries { cache_limit: 8 * GB, ..some.clone() };
+        assert!(is_stale(Some(&some), &changed_cap), "changing cache_limit must mark builder stale");
     }
 
     /// An image pulled from a new registry after the builder started makes it
@@ -1615,7 +1793,7 @@ mod tests {
             let unverified = super::super::mirror::unverified(&c, &mirrored);
             mirrored.sort();
             mirrored.dedup();
-            Registries { config: c.clone(), mirrored, unverified, host_net, endpoint: Some("172.17.0.1:47391".into()) }
+            Registries { config: c.clone(), mirrored, unverified, host_net, endpoint: Some("172.17.0.1:47391".into()), cache_limit: 20 * GB }
         };
         let before = make(&["docker.io", "ghcr.io"], false);
         let after = make(&["docker.io", "ghcr.io", "10.1.2.3:5000"], false);
@@ -2224,14 +2402,127 @@ mod tests {
         assert_eq!(default_cache(0), 20 * GB);
         assert_eq!(default_cache(100 * GB), 10 * GB);
         assert_eq!(default_cache(2000 * GB), 20 * GB);
-        assert_eq!(cache_limit_from(None, || 100 * GB), 10 * GB);
-        assert_eq!(cache_limit_from(Some(0), || 100 * GB), 10 * GB);
-        assert_eq!(cache_limit_from(Some(12), || panic!("disk_total not needed when gb > 0")), 12 * GB);
-        assert_eq!(cache_limit_from(Some((u64::MAX / GB) + 1), || 100 * GB), u64::MAX);
-        assert_eq!(cache_limit_from(Some(u64::MAX), || 100 * GB), u64::MAX);
-        assert!(config_toml(8 * GB, "").contains(&format!("maxUsedSpace = {}", 8 * GB)));
+        assert_eq!(disk_total_with(1000 * GB, Some(64 * GB)), 64 * GB);
+        assert_eq!(disk_total_with(40 * GB, Some(64 * GB)), 40 * GB);
+        assert_eq!(disk_total_with(0, Some(64 * GB)), 64 * GB);
+        assert_eq!(disk_total_with(100 * GB, None), 100 * GB);
+        assert_eq!(cache_limit_from(None, None, None, || 100 * GB), 10 * GB);
+        assert_eq!(cache_limit_from(Some(0), Some(0), Some(0), || 100 * GB), 10 * GB);
+        assert_eq!(cache_limit_from(None, None, Some(15 * GB), || panic!("disk_total not needed when daemonKeepStorage > 0")), 15 * GB);
+        assert_eq!(cache_limit_from(None, Some(12), Some(15 * GB), || panic!("disk_total not needed when cache_gb > 0")), 12 * GB);
+        assert_eq!(cache_limit_from(Some(6), Some(12), Some(15 * GB), || panic!("disk_total not needed when env > 0")), 6 * GB);
+        assert_eq!(cache_limit_from(Some((u64::MAX / GB) + 1), None, None, || 100 * GB), u64::MAX);
+        assert_eq!(cache_limit_from(Some(u64::MAX), None, None, || 100 * GB), u64::MAX);
+        let toml = config_toml(8 * GB, "");
+        assert!(toml.contains("[worker.oci]"), "{toml}");
+        assert!(toml.contains("gc = true"), "{toml}");
+        assert!(toml.contains(&format!("reservedSpace = {}", 2 * GB)), "{toml}");
+        assert!(toml.contains(&format!("maxUsedSpace = {}", 8 * GB)), "{toml}");
+        assert!(toml.contains("minFreeSpace = \"10%\""), "{toml}");
+        assert!(!toml.contains("defaultKeepStorage"), "{toml}");
         assert_eq!(failure(&["#5 ERROR: boom".into(), "error: failed to solve: boom".into()], 1), "failed to solve: boom");
         assert_eq!(failure(&[], 2), "buildctl exited with code 2");
+    }
+
+    #[test]
+    fn paused_builder_is_not_unpaused_by_cache_poll_and_orphaned_volume_prunes_safely() {
+        let dir = std::env::temp_dir().join(format!("kiri-builder-gc-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let cfg = json!({
+            "created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux",
+            "config": {"Cmd": ["buildkitd"]},
+            "rootfs": {"type": "layers", "diff_ids": []},
+        });
+        let pinned_digest = PINNED_CONFIGS[1];
+        std::fs::write(engine.store.blob_path(pinned_digest).unwrap(), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        engine.store.put_image(kiri_image::archive::from_config(IMAGE.into(), pinned_digest, &cfg, Vec::new())).unwrap();
+
+        // 1. Paused running builder must NOT be unpaused (or receive exec_create) on passive `cache()`.
+        let name = container_name();
+        let create_req = Request::internal("POST", "/containers/create", &[("name", &name)], Vec::new());
+        let created = create_for_buildx(&engine, &create_req).unwrap().unwrap();
+        let cid = created["Id"].as_str().unwrap().to_owned();
+        engine.set_running_paused_for_test(&cid, true);
+        assert_eq!(engine.exec_count_for_test(), 0);
+        let rows = cache(&engine);
+        assert!(rows.is_array());
+        assert!(engine.is_paused(&cid), "passive cache() must leave paused builder paused");
+        assert_eq!(engine.exec_count_for_test(), 0, "passive cache() must not create execs when paused");
+
+        // Remove the builder container while leaving its cache volume orphaned on disk.
+        engine.set_status(&cid, Status::Exited);
+        engine.remove(&cid, false, false).unwrap();
+        assert!(find(&engine).is_none());
+        let vol = volume_name();
+        engine.volume_ensure(&vol, json!({}), false).unwrap();
+        engine.set_volume_sizes_cache_at(Instant::now(), std::collections::HashMap::from([(vol.clone(), 42_000_000)]));
+
+        // 2. Active build (BUILDS > 0) protects the volume even when container is gone.
+        {
+            let _g = ENSURE.lock().unwrap_or_else(|e| e.into_inner());
+            let _active = Busy::new();
+            let res = prune(&Request::internal("POST", "/build/prune", &[("all", "1")], Vec::new()), &engine).unwrap();
+            assert_eq!(res["SpaceReclaimed"], 0);
+            assert!(engine.volume_get(&vol).is_some(), "active build must protect volume");
+        }
+
+        // 3. Past `until` filter keeps the newly created volume (`e2e.sh` compatibility).
+        let old_cut = Request::internal(
+            "POST",
+            "/build/prune",
+            &[("filters", r#"{"until":["2000-01-01T00:00:00Z"]}"#)],
+            Vec::new(),
+        );
+        let res = prune(&old_cut, &engine).unwrap();
+        assert_eq!(res["SpaceReclaimed"], 0);
+        assert!(engine.volume_get(&vol).is_some(), "until=2000-01-01 must keep newer volume");
+
+        // 4. With no builder and no active build, prune safely removes orphaned volume and reports size.
+        let res = prune(&Request::internal("POST", "/build/prune", &[("all", "1")], Vec::new()), &engine).unwrap();
+        assert_eq!(res["SpaceReclaimed"], 42_000_000);
+        assert!(
+            res["CachesDeleted"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(vol.as_str()))),
+            "{res:?}"
+        );
+        assert!(engine.volume_get(&vol).is_none(), "orphaned builder volume should be removed");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_settings_triggers_refresh_only_when_cache_limit_changes_and_idle() {
+        let dir = std::env::temp_dir().join(format!("kiri-builder-set-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("builder.json");
+        let read_limit = || {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["cache_gb"].as_u64())
+                .filter(|g| *g > 0)
+                .map_or(20 * GB, |g| g * GB)
+        };
+
+        // 1. Changing cache_gb when no build is active triggers refresh.
+        let mut refreshed = 0;
+        let req = Request::internal("POST", "/kiri/builder", &[], br#"{"cache_gb": 12}"#.to_vec());
+        set_settings_with(&req, &path, read_limit, || true, || refreshed += 1).unwrap();
+        assert_eq!(refreshed, 1);
+
+        // 2. Changing only idle_secs leaves cache_limit identical -> no refresh.
+        let req = Request::internal("POST", "/kiri/builder", &[], br#"{"idle_secs": 600}"#.to_vec());
+        set_settings_with(&req, &path, read_limit, || true, || refreshed += 1).unwrap();
+        assert_eq!(refreshed, 1);
+
+        // 3. Changing cache_gb while a build is active does not refresh synchronously.
+        let req = Request::internal("POST", "/kiri/builder", &[], br#"{"cache_gb": 8}"#.to_vec());
+        set_settings_with(&req, &path, read_limit, || false, || refreshed += 1).unwrap();
+        assert_eq!(refreshed, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2331,7 +2622,7 @@ mod tests {
             IMAGE.into(),
             &spoof_cfg_digest,
             &spoof_cfg,
-            vec![kiri_image::Layer { digest: real_layer_digest.clone(), size: real_layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }],
+            vec![kiri_image::Layer::new(real_layer_digest.clone(), real_layer_size, "application/vnd.oci.image.layer.v1.tar+gzip".into())],
         );
         assert!(!is_pinned(&store, &spoof_img), "unpinned config_digest must be rejected");
 
@@ -2353,7 +2644,7 @@ mod tests {
             IMAGE.into(),
             PINNED_CONFIGS[0],
             &pinned_cfg,
-            vec![kiri_image::Layer { digest: evil_layer_digest, size: evil_layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }],
+            vec![kiri_image::Layer::new(evil_layer_digest, evil_layer_size, "application/vnd.oci.image.layer.v1.tar+gzip".into())],
         );
         assert!(!is_pinned(&store, &mismatched_layers), "mismatched layer diff_id under pinned config must be rejected");
 
@@ -2363,7 +2654,7 @@ mod tests {
             "mirror.gcr.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea".into(),
             PINNED_CONFIGS[0],
             &pinned_cfg,
-            vec![kiri_image::Layer { digest: real_layer_digest, size: real_layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }],
+            vec![kiri_image::Layer::new(real_layer_digest, real_layer_size, "application/vnd.oci.image.layer.v1.tar+gzip".into())],
         );
         from_mirror.index_digest = Some("sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea".into());
         assert!(is_pinned(&store, &from_mirror));
@@ -2413,5 +2704,26 @@ mod tests {
             assert!(matches!(err, Error::BadRequest(ref m) if m.starts_with("invalid extra host ")), "{bad:?}: {err:?}");
         }
         assert!(matches!(parse_extra_host("a,b:10.0.0.2"), Err(Error::BadRequest(_))));
+    }
+
+    #[test]
+    fn prune_marks_disk_dirty_only_when_space_reclaimed_is_nonzero() {
+        let root = std::env::temp_dir().join(format!("kiri-builder-prune-dirty-{}", super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let r = Request::internal("POST", "/build/prune", &[], Vec::new());
+
+        let zero = super::prune_with_native(&r, &engine, |_, _| Ok((Vec::new(), 0))).unwrap();
+        assert_eq!(zero["SpaceReclaimed"], 0);
+        assert!(!engine.is_disk_dirty());
+
+        let nonzero = super::prune_with_native(&r, &engine, |_, _| Ok((vec!["step1".into()], 4096))).unwrap();
+        assert_eq!(nonzero["SpaceReclaimed"], 4096);
+        assert!(engine.is_disk_dirty());
+        assert!(engine.take_disk_dirty());
+        assert!(!engine.is_disk_dirty());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

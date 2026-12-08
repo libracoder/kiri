@@ -20,9 +20,11 @@
 //!    is Authenticode-signed.
 //! 5. MSI database `UpgradeCode`, `Template` architecture, and `ProductVersion`
 //!    newer than `CARGO_PKG_VERSION`.
-//! 6. Unsigned builds without `KIRI_UPDATE_PUBLIC_KEY` still report available
-//!    versions via `latest()` / `--check`, but refuse silent `msiexec /qn`
-//!    auto-install and direct the user to `https://runkiri.com/releases/`.
+//! 6. A build that carries neither proof (an unsigned `kiri-win.exe` built
+//!    without `KIRI_UPDATE_PUBLIC_KEY`) has no signature to hold an update to,
+//!    so it installs on layers 1, 2 and 5. A signature that is present but
+//!    does not verify, on the MSI or on `kiri-win.exe`, is still refused.
+//!    Refusing instead left every unsigned release unable to update itself.
 
 use std::io;
 #[cfg(windows)]
@@ -40,6 +42,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 #[path = "../../kiri/src/ui/recheck.rs"]
 mod recheck;
+#[cfg(windows)]
+#[path = "../../kiri/src/ui/away.rs"]
+pub(crate) mod away;
 
 #[cfg(windows)]
 use serde_json::json;
@@ -52,7 +57,6 @@ const FEED: &str = "https://download.runkiri.com/latest-windows-x86_64.json";
 #[cfg(target_arch = "aarch64")]
 const FEED: &str = "https://download.runkiri.com/latest-windows-arm64.json";
 const DEFAULT_HOST: &str = "download.runkiri.com";
-const RELEASES_URL: &str = "https://runkiri.com/releases/";
 /// The biggest download accepted (the MSI is about 55 MB).
 #[cfg(windows)]
 const MAX_DOWNLOAD: u64 = 2 << 30;
@@ -91,35 +95,21 @@ fn compiled_public_key() -> Option<&'static str> {
 }
 
 /// Whether `v` reads as a version: `[v]N(.N)*`, optionally `-` and
-/// dot-separated alphanumeric identifiers (`0.1.8-dev.42`).
+/// dot-separated alphanumeric identifiers (`0.3.1-rc.42`, `0.1.8-dev.42`).
 fn is_version(v: &str) -> bool {
-    let s = v.strip_prefix('v').unwrap_or(v);
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (s, None),
-    };
-    let numeric = |seg: &str| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
-    let ident = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    core.split('.').all(numeric) && pre.is_none_or(|p| p.split('.').all(ident))
+    crate::version::is_version(v)
 }
 
-/// `1.2.10` > `1.2.9`; a missing part counts as 0, and a test build
-/// (`0.1.8-dev.42`, scripts/ci/test-version.sh) sorts above its release.
-/// A string that isn't a version is never newer, and nothing is newer
-/// than one.
+fn is_test_build(v: &str) -> bool {
+    crate::version::is_test_build(v)
+}
+
+/// `1.2.10` > `1.2.9`; a missing part counts as 0. Pre-releases (`0.3.1-rc.42`,
+/// scripts/ci/test-version.sh) sort after `0.3.0` and before `0.3.1`, while
+/// legacy `-dev` builds (`0.1.8-dev.42`) sort above their release. A string
+/// that isn't a version is never newer, and nothing is newer than one.
 pub fn newer(candidate: &str, current: &str) -> bool {
-    if !is_version(candidate) || !is_version(current) {
-        return false;
-    }
-    let parts = |v: &str| -> Vec<u64> { v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect() };
-    let (a, b) = (parts(candidate), parts(current));
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+    crate::version::newer(candidate, current)
 }
 
 fn valid_sha256_hex(s: &str) -> bool {
@@ -294,7 +284,7 @@ fn platform_matches(template: &str, arch: &str) -> bool {
     template.split(';').next().is_some_and(|p| p.trim().eq_ignore_ascii_case(arch))
 }
 
-fn staged_in(dir: &Path) -> Option<String> {
+fn staged_version_in(dir: &Path, current: &str) -> Option<String> {
     if let Ok(bytes) = std::fs::read(dir.join("release.json"))
         && let Ok(rel) = serde_json::from_slice::<Release>(&bytes)
     {
@@ -302,7 +292,7 @@ fn staged_in(dir: &Path) -> Option<String> {
         if is_version(&version)
             && valid_sha256_hex(&rel.sha256)
             && dir.join(format!("Kiri-{version}.msi")).is_file()
-            && newer(&version, CURRENT)
+            && newer(&version, current)
         {
             return Some(version);
         }
@@ -310,7 +300,61 @@ fn staged_in(dir: &Path) -> Option<String> {
     }
     let raw = std::fs::read_to_string(dir.join("version")).ok()?;
     let version = raw.trim().strip_prefix('v').unwrap_or(raw.trim()).to_owned();
-    (is_version(&version) && dir.join(format!("Kiri-{version}.msi")).is_file() && newer(&version, CURRENT)).then_some(version)
+    (is_version(&version) && dir.join(format!("Kiri-{version}.msi")).is_file() && newer(&version, current)).then_some(version)
+}
+
+fn staged_in(dir: &Path) -> Option<String> {
+    staged_version_in(dir, CURRENT)
+}
+
+fn is_stray_msi_or_part(name: &str, keep_msi: Option<&str>) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".part") {
+        return true;
+    }
+    lower.starts_with("kiri-")
+        && lower.ends_with(".msi")
+        && keep_msi.is_none_or(|keep| !lower.eq_ignore_ascii_case(keep))
+}
+
+/// Cleans stale installers and partial downloads from `dir`:
+/// - When a valid staged update newer than `current` exists, preserves it and
+///   only removes stray `Kiri-*.msi` / `*.part` files that do not match it.
+/// - Otherwise selectively deletes `Kiri-*.msi` and `*.part` files first, then
+///   attempts `remove_dir_all`, so a locked `.log` file never blocks reclaiming
+///   large installer files.
+fn clean_stale_in(dir: &Path, current: &str) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let valid = staged_version_in(dir, current);
+    let keep_msi = valid.as_deref().map(|v| format!("Kiri-{v}.msi"));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if is_stray_msi_or_part(name, keep_msi.as_deref()) {
+                let p = entry.path();
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    if valid.is_none() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Removes stale staged updates or partial `.msi.part` downloads on startup.
+#[cfg(windows)]
+pub fn clean_stale() {
+    if RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(dir) = stage_dir() else { return };
+    clean_stale_in(&dir, CURRENT);
 }
 
 /// `%LOCALAPPDATA%\Kiri` — refuses to fall back to `.` or world-writable `%TEMP%`.
@@ -380,7 +424,12 @@ pub fn latest() -> io::Result<Release> {
     allowed_feed_url(url, is_custom)?;
     let out = curl().args(["-fsSL", "--max-time", "20", "--max-filesize", "65536", "--"]).arg(url).output()?;
     if !out.status.success() {
-        return Err(io::Error::other(first_line(&out.stderr, "could not fetch the update feed")));
+        return Err(io::Error::other(crate::update_err::format_curl_error(
+            url,
+            out.status.code(),
+            &out.stderr,
+            "could not fetch the update feed",
+        )));
     }
     let rel: Release = serde_json::from_slice(&out.stdout).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{url}: {e}")))?;
     if let Some(pk) = compiled_public_key() {
@@ -664,52 +713,39 @@ fn running_exe_signer() -> io::Result<Option<SignerIdentity>> {
 /// - If `KIRI_UPDATE_PUBLIC_KEY` is compiled in, `release.signature` MUST pass Ed25519 verification.
 /// - If the running `kiri-win.exe` is Authenticode-signed, `msi_path` MUST carry a valid
 ///   Authenticode signature whose leaf certificate matches `kiri-win.exe`.
-/// - Otherwise (unsigned `kiri-win.exe`), allow install ONLY if `KIRI_UPDATE_PUBLIC_KEY`
-///   is compiled in AND `release.signature` passed Ed25519 verification (or if `msi_path`
-///   has a valid Authenticode signature when `KIRI_UPDATE_PUBLIC_KEY` is set); an unsigned
-///   build without `KIRI_UPDATE_PUBLIC_KEY` refuses silent `msiexec /qn` auto-install and
-///   directs the user to `https://runkiri.com/releases/`.
+/// - An unsigned `kiri-win.exe` built without `KIRI_UPDATE_PUBLIC_KEY` has neither
+///   proof to check, so nothing more is asked of the MSI here: the caller has already
+///   matched it to the HTTPS feed's SHA-256, and `check` reads its MSI properties.
 #[cfg(windows)]
 fn verify_msi_trust(msi_path: &Path, msi_file: &std::fs::File, release: &Release) -> io::Result<()> {
-    let ed25519_verified = match compiled_public_key() {
-        Some(pk) => {
-            verify_ed25519_with_key(pk, release)?;
-            true
-        }
-        None => false,
-    };
-
+    if let Some(pk) = compiled_public_key() {
+        verify_ed25519_with_key(pk, release)?;
+    }
+    // A broken or revoked signature on the MSI fails here, required or not.
     let msi_signed = win_verify_trust(msi_path, Some(msi_file))?;
-    if let Some(exe_signer) = running_exe_signer()? {
-        if !msi_signed {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the downloaded MSI is not Authenticode-signed",
-            ));
-        }
-        let msi_signer = extract_authenticode_signer(msi_path)?;
-        if !msi_signer.matches(&exe_signer) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "the update MSI signer ({}) does not match this Kiri installation ({})",
-                    msi_signer.display_name, exe_signer.display_name
-                ),
-            ));
-        }
+    let Some(exe_signer) = running_exe_signer()? else {
+        // An unsigned Kiri has no signer to pin the MSI to. With a feed key
+        // the signature above has vouched for it; without one the feed's
+        // SHA-256 is the check.
         return Ok(());
+    };
+    if !msi_signed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the downloaded MSI is not Authenticode-signed",
+        ));
     }
-
-    if ed25519_verified {
-        return Ok(());
+    let msi_signer = extract_authenticode_signer(msi_path)?;
+    if !msi_signer.matches(&exe_signer) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the update MSI signer ({}) does not match this Kiri installation ({})",
+                msi_signer.display_name, exe_signer.display_name
+            ),
+        ));
     }
-
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "cannot verify update authenticity on an unsigned Kiri build; download the latest release from {RELEASES_URL}"
-        ),
-    ))
+    Ok(())
 }
 
 /// Downloads `release`, checks it and stages it for `install_staged`.
@@ -725,17 +761,12 @@ pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), c
     }
     let is_custom = custom_feed_url().is_some();
     let _msi_name = allowed_msi_url(&release.url, is_custom)?;
+    // Fail fast, before the download, on a feed whose signature is wrong
+    // and on a Kiri whose own signature no longer verifies.
     if let Some(pk) = compiled_public_key() {
         verify_ed25519_with_key(pk, release)?;
-    } else if running_exe_signer()?.is_none() {
-        // Fail fast before downloading 55 MB if this unsigned build cannot auto-install updates.
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "cannot verify update authenticity on an unsigned Kiri build; download the latest release from {RELEASES_URL}"
-            ),
-        ));
     }
+    running_exe_signer()?;
     let dir = stage_dir()?;
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
@@ -751,7 +782,7 @@ fn fetch_and_check(release: &Release, dir: &Path, progress: &mut dyn FnMut(u64, 
     let part = dir.join("Kiri.msi.part");
     let total = if release.size > 0 { Some(release.size) } else { content_length(&release.url) };
     let mut child = curl()
-        .args(["-fsSL", "--retry", "3", "--max-time", "3600", "--max-filesize", &MAX_DOWNLOAD.to_string(), "-o"])
+        .args(["-fsSL", "--connect-timeout", "20", "--retry", "3", "--max-time", "3600", "--max-filesize", &MAX_DOWNLOAD.to_string(), "-o"])
         .arg(&part)
         .arg("--")
         .arg(&release.url)
@@ -773,7 +804,12 @@ fn fetch_and_check(release: &Release, dir: &Path, progress: &mut dyn FnMut(u64, 
                 if let Some(mut e) = stderr.take() {
                     let _ = e.read_to_end(&mut err);
                 }
-                return Err(io::Error::other(first_line(&err, "downloading the update failed: check the internet connection")));
+                return Err(io::Error::other(crate::update_err::format_curl_error(
+                    &release.url,
+                    status.code(),
+                    &err,
+                    "downloading the update failed: check the internet connection",
+                )));
             }
             break;
         }
@@ -1057,6 +1093,29 @@ fn msi_template(msi: &Path) -> io::Result<String> {
 static CANCEL: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static RESTART_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static BG_UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static MANUAL_UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+struct SingleFlightGuard<'a>(&'a AtomicBool);
+
+#[cfg(windows)]
+impl Drop for SingleFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+fn try_enter_single_flight(flag: &AtomicBool) -> Option<SingleFlightGuard<'_>> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| SingleFlightGuard(flag))
+}
 
 #[cfg(windows)]
 fn update_state(state: &str, latest: Option<&str>, error: Option<String>) {
@@ -1084,8 +1143,65 @@ pub fn check_now(manual: bool) {
 }
 
 #[cfg(windows)]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The window came on screen (app.rs, `Ui::show`): keeps when it was last
+/// seen for the check that follows, then writes now (away.rs). A page that
+/// stayed loaded while the window was in the tray dropped what was sent
+/// meanwhile and has nothing coming that would check (`page_kept`), so
+/// after two weeks away it checks now; a new page checks when it loads.
+#[cfg(windows)]
+pub fn window_shown(page_kept: bool) {
+    let now = now_ms();
+    let away = away::shown(crate::engine::swap_last_seen(now), now);
+    crate::engine::enqueue_last_seen(now);
+    if away && page_kept {
+        crate::win::spawn_logged("kiri-update-check", || feed_check(false));
+    }
+}
+
+/// An automatic check's `away`: the whole days since the window was last on
+/// screen, when that is two weeks or more and the person lets Kiri update first
+/// (Settings → About; `kiri update --when-away`). Never triggers while the window
+/// is hidden in the tray. Read before this check notes the window on screen again.
+#[cfg(windows)]
+fn away_now() -> Option<u64> {
+    if !crate::app::is_visible() {
+        return None;
+    }
+    let p = crate::engine::prefs_fast();
+    let now = now_ms();
+    let saved = crate::engine::current_last_seen().or_else(|| p["lastSeen"].as_u64());
+    let days = away::days(away::since(saved, now), now);
+    if !crate::app::is_visible() {
+        return None;
+    }
+    let _ = crate::engine::swap_last_seen(now);
+    crate::engine::enqueue_last_seen(now);
+    days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
+}
+
+/// An update event with `away` when there is one; without the field otherwise.
+#[cfg(windows)]
+fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
+    if let Some(days) = away {
+        ev["away"] = days.into();
+    }
+    ev.to_string()
+}
+
+#[cfg(windows)]
 fn feed_check(manual: bool) {
-    if CURRENT.contains("-dev") {
+    let flag = if manual { &MANUAL_UPDATE_CHECK_RUNNING } else { &BG_UPDATE_CHECK_RUNNING };
+    let Some(_check_guard) = try_enter_single_flight(flag) else {
+        return;
+    };
+    // Two weeks away from the window (away.rs), read before this check counts
+    // as the window being seen.
+    let away = if manual { None } else { away_now() };
+    if is_test_build(CURRENT) {
         if manual {
             emit(notice("ok", &trf("Kiri {version} is a test build: it doesn't update itself", &[("version", &CURRENT)])));
         }
@@ -1093,7 +1209,7 @@ fn feed_check(manual: bool) {
         return;
     }
     if let Some(v) = staged() {
-        emit(json!({"type": "updateready", "version": v}).to_string());
+        emit(with_away(json!({"type": "updateready", "version": v}), away));
         return;
     }
     if !manual && crate::engine::prefs()["updateAuto"] == false {
@@ -1104,7 +1220,7 @@ fn feed_check(manual: bool) {
         Ok(mut r) if newer(&r.version, CURRENT) => {
             crate::announce::prepare(&mut r);
             update_state("available", Some(&r.version), None);
-            emit(json!({"type": "update", "release": r, "current": CURRENT, "manual": manual}).to_string());
+            emit(with_away(json!({"type": "update", "release": r, "current": CURRENT, "manual": manual}), away));
         }
         Ok(r) => {
             update_state("uptodate", None, None);
@@ -1124,33 +1240,41 @@ fn feed_check(manual: bool) {
 
 #[cfg(windows)]
 pub fn download_now() {
-    if RUNNING.swap(true, Ordering::SeqCst) {
+    // One slot for the progress and the end: a window hidden in the tray
+    // meanwhile (which drops other events) gets the latest when it opens,
+    // so its download (the update card's, or the update-first screen's)
+    // never shows as stuck part way.
+    let emit = |json: String| crate::engine::emit_coalesced("updatedownload", json);
+    let Some(run_guard) = try_enter_single_flight(&RUNNING) else {
+        emit(json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
         return;
-    }
+    };
     CANCEL.store(false, Ordering::Relaxed);
-    if !crate::win::spawn_logged("kiri-update", || {
-        let result = latest().and_then(|r| {
-            let mut last = Instant::now() - Duration::from_secs(1);
-            download(
-                &r,
-                &mut |got, total| {
-                    if last.elapsed() >= Duration::from_millis(250) {
-                        last = Instant::now();
-                        emit(json!({"type": "updateprogress", "got": got, "total": total}).to_string());
-                    }
-                },
-                &CANCEL,
-            )
-            .map(|()| r.version)
-        });
-        RUNNING.store(false, Ordering::SeqCst);
+    if !crate::win::spawn_logged("kiri-update", move || {
+        let result = {
+            let _guard = run_guard;
+            latest().and_then(|r| {
+                let mut last = Instant::now() - Duration::from_secs(1);
+                download(
+                    &r,
+                    &mut |got, total| {
+                        if last.elapsed() >= Duration::from_millis(250) {
+                            last = Instant::now();
+                            emit(json!({"type": "updateprogress", "got": got, "total": total}).to_string());
+                        }
+                    },
+                    &CANCEL,
+                )
+                .map(|()| r.version)
+            })
+        };
         emit(match result {
             Ok(v) => json!({"type": "updateready", "version": v}).to_string(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => r#"{"type":"updatecancelled"}"#.to_owned(),
             Err(e) => json!({"type": "updateerror", "error": e.to_string()}).to_string(),
         });
     }) {
-        RUNNING.store(false, Ordering::SeqCst);
+        emit(json!({"type": "updateerror", "error": "could not start the update download"}).to_string());
     }
 }
 
@@ -1161,12 +1285,24 @@ pub fn cancel_download() {
 
 #[cfg(windows)]
 pub fn restart_now() {
-    match verify_staged() {
-        Ok(_) => crate::app::Handle.run(|_| {
-            // SAFETY: ends this thread's message loop; run on the window's thread.
-            unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) }
-        }),
-        Err(e) => emit(json!({"type": "updateerror", "error": e.to_string()}).to_string()),
+    if RUNNING.load(Ordering::Acquire) || RESTART_RUNNING.swap(true, Ordering::AcqRel) {
+        emit(json!({"type": "updateerror", "error": "an update is already in progress"}).to_string());
+        return;
+    }
+    if !crate::win::spawn_logged("kiri-update-restart", || {
+        match verify_staged() {
+            Ok(_) => crate::app::Handle.run(|_| {
+                // SAFETY: ends this thread's message loop; run on the window's thread.
+                unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) }
+            }),
+            Err(e) => {
+                RESTART_RUNNING.store(false, Ordering::Release);
+                emit(json!({"type": "updateerror", "error": e.to_string()}).to_string());
+            }
+        }
+    }) {
+        RESTART_RUNNING.store(false, Ordering::Release);
+        emit(json!({"type": "updateerror", "error": "could not start the update restart"}).to_string());
     }
 }
 
@@ -1310,10 +1446,18 @@ mod tests {
         assert!(!newer("1.0.0", "1.0"));
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1.0", "0.2.0"));
-        // A test build (scripts/ci/test-version.sh) sorts above its release.
+        // Legacy -dev test builds sort above their release; -rc builds sort between X.Y.Z-1 and X.Y.Z.
         assert!(newer("0.1.8-dev.42", "0.1.8"));
         assert!(!newer("0.1.8", "0.1.8-dev.42"));
         assert!(newer("0.1.8-dev.43", "0.1.8-dev.42"));
+        assert!(newer("0.3.1-rc.1028", "0.3.0"));
+        assert!(!newer("0.3.0", "0.3.1-rc.1028"));
+        assert!(newer("0.3.1", "0.3.1-rc.1028"));
+        assert!(!newer("0.3.1-rc.1028", "0.3.1"));
+        assert!(newer("0.3.1-rc.1029", "0.3.1-rc.1028"));
+        assert!(super::is_test_build("0.3.1-rc.1028"));
+        assert!(super::is_test_build("0.1.8-dev.42"));
+        assert!(!super::is_test_build("0.3.1"));
         for bad in ["", "vv1.0.0", "1.+2.0", "1.2.", "1.2.0-", "1.2.0-rc..1", "99.0.0/../../evil", r"99.0.0\evil", "99.0.0:ads"] {
             assert!(!newer(bad, "0.2.0"), "accepted invalid candidate {bad:?}");
             assert!(!newer("99.0.0", bad), "accepted invalid current {bad:?}");
@@ -1427,10 +1571,25 @@ mod tests {
         let name = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
         let msi = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").join(format!("Kiri-{}-{name}.msi", env!("CARGO_PKG_VERSION")));
         if msi.is_file() {
-            assert_eq!(super::msi_property(&msi, "ProductVersion").unwrap(), env!("CARGO_PKG_VERSION"));
+            assert_eq!(super::msi_property(&msi, "ProductVersion").unwrap(), env!("CARGO_PKG_VERSION").split('-').next().unwrap_or(env!("CARGO_PKG_VERSION")));
             assert!(super::msi_property(&msi, "UpgradeCode").unwrap().eq_ignore_ascii_case(super::UPGRADE_CODE));
             assert!(super::platform_matches(&super::msi_template(&msi).unwrap(), crate::win::BUILD_ARCH));
         }
+    }
+
+    /// An unsigned Kiri built without a feed key has no signature to hold an
+    /// update to: it must not refuse the update for want of one. The test
+    /// binary stands in for both the running Kiri and the unsigned MSI.
+    #[cfg(windows)]
+    #[test]
+    fn unsigned_build_without_a_feed_key_does_not_demand_a_signature() {
+        if super::compiled_public_key().is_some() || super::running_exe_signer().unwrap().is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&exe).unwrap();
+        assert!(!super::win_verify_trust(&exe, Some(&file)).unwrap(), "the test binary is unsigned");
+        super::verify_msi_trust(&exe, &file, &Release::default()).unwrap();
     }
 
     #[test]
@@ -1440,5 +1599,94 @@ mod tests {
         assert!(!super::platform_matches("x64;1033", "arm64"));
         assert!(!super::platform_matches("Arm64;1033", "x64"));
         assert!(!super::platform_matches("Intel;1033", "x64"));
+    }
+
+    #[test]
+    fn clean_stale_reclaims_old_or_partial_msis_even_with_locked_log_and_keeps_valid_newer() {
+        let root = std::env::temp_dir().join(format!("kiri-win-update-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stage = root.join("updates");
+
+        // 1. Version equal to current in release.json -> selective delete of Kiri-*.msi & .part + dir cleanup.
+        std::fs::create_dir_all(&stage).unwrap();
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let rel = Release { version: "0.2.0".into(), url: "https://download.runkiri.com/Kiri-0.2.0-x86_64.msi".into(), sha256: sha.into(), ..Default::default() };
+        std::fs::write(stage.join("release.json"), serde_json::to_vec(&rel).unwrap()).unwrap();
+        std::fs::write(stage.join("version"), "0.2.0").unwrap();
+        std::fs::write(stage.join("Kiri-0.2.0.msi"), b"msi").unwrap();
+        std::fs::write(stage.join("Kiri.msi.part"), b"part").unwrap();
+        super::clean_stale_in(&stage, "0.2.0");
+        assert!(!stage.exists(), "stale same-version stage dir should be removed");
+
+        // 2. Stray MSI/part without version/release.json or with an open log file: MSI & .part are removed first.
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("version"), "0.1.9").unwrap();
+        std::fs::write(stage.join("Kiri-0.1.9.msi"), b"old msi").unwrap();
+        std::fs::write(stage.join("Kiri.msi.part"), b"partial").unwrap();
+        let log_file = std::fs::File::create(stage.join("update.log")).unwrap();
+        super::clean_stale_in(&stage, "0.2.0");
+        drop(log_file);
+        assert!(!stage.join("Kiri-0.1.9.msi").exists(), "old MSI deleted selectively");
+        assert!(!stage.join("Kiri.msi.part").exists(), "partial download deleted selectively");
+
+        // 3. Valid newer staged MSI stays, while stray older MSI and .part beside it are reclaimed.
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage).unwrap();
+        let newer_rel = Release { version: "0.3.0".into(), url: "https://download.runkiri.com/Kiri-0.3.0-x86_64.msi".into(), sha256: sha.into(), ..Default::default() };
+        std::fs::write(stage.join("release.json"), serde_json::to_vec(&newer_rel).unwrap()).unwrap();
+        std::fs::write(stage.join("version"), "0.3.0").unwrap();
+        std::fs::write(stage.join("Kiri-0.3.0.msi"), b"newer msi").unwrap();
+        std::fs::write(stage.join("Kiri-0.1.8.msi"), b"stray msi").unwrap();
+        std::fs::write(stage.join("Kiri.msi.part"), b"stray part").unwrap();
+        super::clean_stale_in(&stage, "0.2.0");
+        assert!(stage.join("Kiri-0.3.0.msi").is_file(), "valid newer staged MSI must stay");
+        assert!(stage.join("release.json").is_file(), "valid release metadata must stay");
+        assert!(!stage.join("Kiri-0.1.8.msi").exists(), "stray MSI removed");
+        assert!(!stage.join("Kiri.msi.part").exists(), "stray .part removed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_curl_tls_errors_and_preserves_other_failures() {
+        let feed = "https://download.runkiri.com/latest-windows-x86_64.json";
+        let expected = "Couldn't reach download.runkiri.com: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it.";
+
+        // curl exit 35 (CURLE_SSL_CONNECT_ERROR), including localized/empty stderr and tlsv1/SSL messages.
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(35), b"curl: (35) schannel: failed to receive handshake, SSL/TLS connection failed", "fallback"),
+            expected
+        );
+        assert_eq!(crate::update_err::format_curl_error(feed, Some(35), b"", "fallback"), expected);
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, None, b"curl: (35) error:0A00042E:SSL routines::tlsv1 alert protocol version", "fallback"),
+            expected
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(56), b"OpenSSL SSL_connect: SSL_ERROR_SYSCALL", "fallback"),
+            expected
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error("https://updates.example.com:8443/Kiri.msi", Some(35), b"SSL connect error", "fallback"),
+            "Couldn't reach updates.example.com: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it."
+        );
+
+        // HTTP status, DNS, timeout, and certificate verification errors pass through unchanged.
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(22), b"curl: (22) The requested URL returned error: 404", "fallback"),
+            "curl: (22) The requested URL returned error: 404"
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(6), b"curl: (6) Could not resolve host: download.runkiri.com", "fallback"),
+            "curl: (6) Could not resolve host: download.runkiri.com"
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(28), b"curl: (28) Connection timed out after 20000 milliseconds", "fallback"),
+            "curl: (28) Connection timed out after 20000 milliseconds"
+        );
+        assert_eq!(
+            crate::update_err::format_curl_error(feed, Some(60), b"curl: (60) SSL certificate problem: unable to get local issuer certificate", "fallback"),
+            "curl: (60) SSL certificate problem: unable to get local issuer certificate"
+        );
     }
 }

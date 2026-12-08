@@ -82,11 +82,71 @@ pub struct Config {
 }
 
 fn config_path() -> io::Result<PathBuf> {
-    if let Some(p) = std::env::var_os("KIRI_SHARE_CONFIG") {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    resolve_config_path(std::env::var_os("KIRI_SHARE_CONFIG"), home, crate::flavor::STATE.get(), cfg!(test))
+}
+
+/// Where the sign-in lives: `KIRI_SHARE_CONFIG` when set, else `share.json`
+/// in this Kiri's state folder under `home`. In a unit-test binary (this
+/// crate's, and kiri-win's, which builds this file as its own module, so
+/// `cfg!(test)` holds there too) it is never the person's: each test gets a
+/// file of its own in the temp folder, so a test can't sign the installed
+/// Kiri out and parallel tests don't share one. Tests that spawn the `kiri`
+/// binary give it a `KIRI_SHARE_CONFIG` of their own (tests/common).
+fn resolve_config_path(env: Option<std::ffi::OsString>, home: Option<PathBuf>, state: &str, under_test: bool) -> io::Result<PathBuf> {
+    if let Some(p) = env.filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
-    Ok(home.join(".kiri/share.json"))
+    if under_test {
+        return Ok(test_config_path());
+    }
+    let home = home.ok_or_else(|| io::Error::other("HOME is not set"))?;
+    Ok(state_file(&home, state))
+}
+
+thread_local! {
+    /// In a test build, the sign-in file this thread uses: its test's.
+    static TEST_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This test's own sign-in file, chosen once per test: libtest runs each
+/// test on a thread named after the test's path (with `--test-threads=1`
+/// too: it still spawns one per test), and threads the test starts through
+/// [`spawn`] are handed the same file. A thread with no name, or named
+/// `main` (a harness that runs tests inline), gets one by its thread id.
+fn test_config_path() -> PathBuf {
+    TEST_FILE.with(|f| {
+        f.borrow_mut()
+            .get_or_insert_with(|| {
+                let t = std::thread::current();
+                let key: String = match t.name().filter(|n| *n != "main") {
+                    Some(n) => n.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(100).collect(),
+                    None => format!("thread-{}", format!("{:?}", t.id()).chars().filter(char::is_ascii_digit).collect::<String>()),
+                };
+                std::env::temp_dir().join(format!("kiri-test-share-{}", std::process::id())).join(key).join("share.json")
+            })
+            .clone()
+    })
+}
+
+/// `std::thread::spawn` for work that reads or writes the sign-in: the
+/// same, except that in a test build the new thread keeps the test's own
+/// sign-in file.
+pub(crate) fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    let file = cfg!(test).then(test_config_path);
+    std::thread::spawn(move || {
+        if let Some(p) = file {
+            TEST_FILE.with(|t| *t.borrow_mut() = Some(p));
+        }
+        f()
+    })
+}
+
+/// `share.json` in the state folder `state` under `home`: `.kiri` for Kiri,
+/// `.kiri-builds` or `.kiri-repro` for a feature app such as Kiri Builds or Kiri
+/// Repro, so each keeps its own sign-in beside its other state.
+pub(crate) fn state_file(home: &std::path::Path, state: &str) -> PathBuf {
+    home.join(state).join("share.json")
 }
 
 // ---------------------------------------------------------------- traffic file
@@ -654,6 +714,94 @@ pub fn whoami() -> io::Result<Value> {
     Ok(v)
 }
 
+// ---------------------------------------------------------------- single sign-on
+
+/// What Kiri Cloud knows about a work email's company
+/// (`GET /v1/sso/discover?email=`): the team whose verified domain it is,
+/// and its single sign-on provider when Kiri Cloud names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    pub sso: bool,
+    pub team: Option<DiscoveredTeam>,
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredTeam {
+    pub slug: String,
+    pub name: String,
+}
+
+/// Whether `email` looks like an email address worth asking about.
+pub fn plausible_email(email: &str) -> bool {
+    let e = email.trim();
+    let Some((user, domain)) = e.split_once('@') else { return false };
+    (3..=254).contains(&e.len())
+        && !user.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && !e.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A team's short name as Kiri Cloud spells it: lower-case letters, digits, `-`, `_` and `.`.
+fn valid_slug(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A short, plain name from Kiri Cloud (a team's or a provider's), or none.
+fn plain_text(v: &Value, max: usize) -> Option<String> {
+    let s: String = v.as_str()?.chars().filter(|c| !c.is_control()).take(max).collect();
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn parse_discovery(v: &Value) -> Discovery {
+    let team = v["team"]["slug"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| valid_slug(s)).map(|slug| DiscoveredTeam {
+        name: plain_text(&v["team"]["name"], 80).unwrap_or_else(|| slug.clone()),
+        slug,
+    });
+    Discovery { sso: v["sso"].as_bool() == Some(true) && team.is_some(), provider: plain_text(&v["provider"], 40).filter(|_| team.is_some()), team }
+}
+
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The discover request for `email`: the server is the one this person
+/// signs in to (`server(cfg)`: Kiri Cloud's edge by default, or their own
+/// server from `KIRI_SHARE_SERVER` or the config's `server`), since that is
+/// the Kiri Cloud that knows their company. It is asked anonymously: never a
+/// token, signed in or not, so looking up an email can't tie it to an account.
+fn discover_request(cfg: &Config, email: &str) -> (Server, String, Option<String>) {
+    (server(cfg), format!("/v1/sso/discover?email={}", encode_query_component(email.trim())), None)
+}
+
+/// Finds the company a work email belongs to (Kiri Cloud's verified
+/// domains). Nothing is signed in: the window only says what it found. An
+/// email that doesn't look like one is `InvalidInput` without asking; any
+/// other error is the server's or the network's.
+pub fn sso_discover(email: &str) -> io::Result<Discovery> {
+    if !plausible_email(email) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "enter your work email address"));
+    }
+    let (srv, path, token) = discover_request(&read_config(), email);
+    let (status, v) = api(&srv, "GET", &path, None, token.as_deref())?;
+    match status {
+        200 => Ok(parse_discovery(&v)),
+        _ => Err(api_error(&v, status)),
+    }
+}
+
 // ---------------------------------------------------------------- reserved names
 
 /// A signed-in API call: the saved token, and a plain message when it has expired.
@@ -854,7 +1002,7 @@ fn auto_reserve(name: &str) -> io::Result<AutoReserve> {
 // ---------------------------------------------------------------- targets
 
 /// What a tunnel forwards to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Target {
     /// `host:port` to connect to for each visitor connection.
     pub addr: String,
@@ -1031,7 +1179,126 @@ pub fn parse_status_line(b: &[u8]) -> Option<u16> {
 
 // ---------------------------------------------------------------- tunnels
 
-#[derive(Debug, Clone)]
+/// Basic Auth credentials enforced by the local share proxy before dialing
+/// `target`.
+///
+/// If the configured string contains `:` (`user:pass`), both username and
+/// password must match in constant time. Otherwise (`passcode`), any username
+/// (including empty) is accepted as long as the password matches `passcode`.
+/// `Debug` redacts the secret so it never reaches logs or error messages.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShareAuth {
+    user: Option<String>,
+    pass: String,
+}
+
+impl std::fmt::Debug for ShareAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShareAuth([redacted])")
+    }
+}
+
+impl ShareAuth {
+    /// Parses `USER:PASS` or `PASSCODE`. Rejects empty passcodes, empty
+    /// passwords after `:`, and control characters (`\r`, `\n`, `\0`).
+    pub fn parse(raw: &str) -> io::Result<Self> {
+        if raw.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "auth passcode cannot be empty"));
+        }
+        if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "auth passcode cannot contain control characters"));
+        }
+        if let Some((user, pass)) = raw.split_once(':') {
+            if pass.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "auth password after ':' cannot be empty"));
+            }
+            Ok(Self { user: Some(user.to_owned()), pass: pass.to_owned() })
+        } else {
+            Ok(Self { user: None, pass: raw.to_owned() })
+        }
+    }
+
+    fn matches_header(&self, header_val: &str) -> bool {
+        let Some((got_user, got_pass)) = decode_basic_auth(header_val) else {
+            return false;
+        };
+        match &self.user {
+            Some(user) => ct_eq(&got_user, user.as_bytes()) & ct_eq(&got_pass, self.pass.as_bytes()),
+            None => ct_eq(&got_pass, self.pass.as_bytes()),
+        }
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = usize::from(a.len() != b.len());
+    for (i, &x) in a.iter().enumerate() {
+        let y = b.get(i).copied().unwrap_or(x);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn decode_basic_auth(header_val: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let trimmed = header_val.trim_matches(|c: char| c == ' ' || c == '\t');
+    let split = trimmed.find(|c: char| c == ' ' || c == '\t')?;
+    let (scheme, rest) = trimmed.split_at(split);
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let b64 = rest.trim_matches(|c: char| c == ' ' || c == '\t');
+    let decoded = decode_base64_strict(b64)?;
+    let colon = decoded.iter().position(|&b| b == b':')?;
+    Some((decoded[..colon].to_vec(), decoded[colon + 1..].to_vec()))
+}
+
+fn decode_base64_strict(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let chunks = bytes.len() / 4;
+    for (ci, chunk) in bytes.chunks_exact(4).enumerate() {
+        let last = ci + 1 == chunks;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     pub target: Target,
     /// Preferred first label of the hostname; defaults to `target.label`.
@@ -1039,6 +1306,8 @@ pub struct Options {
     /// Opened by the app, not `kiri share`: the edge lists it under the
     /// app's name.
     pub app: bool,
+    /// Optional Basic Auth protection enforced locally before dialing `target`.
+    pub auth: Option<ShareAuth>,
 }
 
 /// One visitor request, logged when its stream ends.
@@ -1072,11 +1341,26 @@ pub enum Event {
 
 /// A running tunnel. Dropping it leaves the tunnel running; call [`Handle::stop`].
 #[derive(Debug)]
-// `stop` and `is_finished` are for the daemon, which hosts tunnels for the UI.
+// `stop`, `is_finished` and `auth_handle` are for the daemon/window, which hosts tunnels for the UI.
 #[allow(dead_code)]
 pub struct Handle {
     stop: Arc<Stopper>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Cloneable handle to update a live tunnel's Basic Auth settings without
+/// holding any caller lock across stream resets.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ShareAuthHandle {
+    stop: Arc<Stopper>,
+}
+
+#[allow(dead_code)]
+impl ShareAuthHandle {
+    pub fn set(&self, auth: Option<ShareAuth>) {
+        self.stop.set_auth(auth);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1085,9 +1369,49 @@ struct Stopper {
     cv: Condvar,
     /// The live edge socket, shut down to wake the reader.
     sock: Mutex<Option<TcpStream>>,
+    /// Active Basic Auth configuration enforced by the local proxy.
+    auth: Mutex<Option<ShareAuth>>,
+    /// Active session, used to close existing unauthenticated streams if auth is enabled live.
+    active: Mutex<Option<std::sync::Weak<Session>>>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").field("target", &self.target.addr).finish()
+    }
 }
 
 impl Stopper {
+    fn with_auth(auth: Option<ShareAuth>) -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            cv: Condvar::new(),
+            sock: Mutex::new(None),
+            auth: Mutex::new(auth),
+            active: Mutex::new(None),
+        }
+    }
+
+    fn current_auth(&self) -> Option<ShareAuth> {
+        self.auth.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set_auth(&self, auth: Option<ShareAuth>) {
+        let enabling = auth.is_some();
+        *self.auth.lock().unwrap_or_else(PoisonError::into_inner) = auth;
+        if enabling {
+            let sess = self
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            if let Some(sess) = sess {
+                sess.reset_all_streams();
+            }
+        }
+    }
+
     fn is_stopped(&self) -> bool {
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1108,6 +1432,14 @@ impl Handle {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+
+    pub fn auth_handle(&self) -> ShareAuthHandle {
+        ShareAuthHandle { stop: self.stop.clone() }
+    }
+
+    pub fn set_auth(&self, auth: Option<ShareAuth>) {
+        self.stop.set_auth(auth);
     }
 
     fn signal(&self) {
@@ -1138,7 +1470,7 @@ pub fn start(opts: Options, on_event: impl Fn(Event) + Send + Sync + 'static) ->
     let cfg = load()?;
     let token = cfg.token.clone().ok_or_else(|| io::Error::other("not signed in; run `kiri share login`"))?;
     let srv = server(&cfg);
-    let stop = Arc::new(Stopper::default());
+    let stop = Arc::new(Stopper::with_auth(opts.auth.clone()));
     let on_event: OnEvent = Arc::new(move |e: Event| {
         log_event(&e);
         on_event(e)
@@ -1271,6 +1603,7 @@ struct Session {
     /// Where the extra connections dial.
     srv: Server,
     lanes: Lanes,
+    stop: Arc<Stopper>,
 }
 
 /// The connections a session spreads stream bytes over when the edge allows
@@ -1348,26 +1681,369 @@ fn write_all_tls(tls: &Mutex<rustls::ClientConnection>, sock: &TcpStream, mut by
     Ok(())
 }
 
+const MAX_AUTH_HEAD: usize = 64 * 1024;
+const AUTH_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+const UNAUTH_RESPONSE: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Kiri Share\", charset=\"UTF-8\"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 13\r\nConnection: close\r\n\r\nUnauthorized\n";
+const BAD_REQ_RESPONSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 12\r\nConnection: close\r\n\r\nBad Request\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeState {
+    Pending,
+    Confirmed,
+    Rejected,
+}
+
 struct Stream {
     to_local: mpsc::Sender<Option<Vec<u8>>>,
     credit: Mutex<u32>,
     cv: Condvar,
     reset: AtomicBool,
-    local: Mutex<Option<TcpStream>>,
+    local: Mutex<Option<Arc<TcpStream>>>,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     request: Mutex<Option<(String, String)>>,
     status: Mutex<u16>,
+    upgrade_state: Mutex<UpgradeState>,
+    upgrade_cv: Condvar,
 }
 
 impl Stream {
     fn kill(&self) {
         self.reset.store(true, Ordering::Release);
         self.cv.notify_all();
+        {
+            let mut st = self.upgrade_state.lock().unwrap_or_else(PoisonError::into_inner);
+            if *st == UpgradeState::Pending {
+                *st = UpgradeState::Rejected;
+            }
+            self.upgrade_cv.notify_all();
+        }
         if let Some(s) = self.local.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
+
+    fn set_upgrade_state(&self, next: UpgradeState) {
+        let mut st = self.upgrade_state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *st == UpgradeState::Pending {
+            *st = next;
+            self.upgrade_cv.notify_all();
+        }
+    }
+
+    fn wait_upgrade(&self) -> UpgradeState {
+        let g = self.upgrade_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let g = self
+            .upgrade_cv
+            .wait_while(g, |st| *st == UpgradeState::Pending && !self.reset.load(Ordering::Acquire))
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.reset.load(Ordering::Acquire) && *g == UpgradeState::Pending {
+            UpgradeState::Rejected
+        } else {
+            *g
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    SizeLine,
+    Data(usize),
+    DataCr,
+    DataLf,
+    TrailerLineStart,
+    TrailerLine,
+    TrailerLineLf,
+    TrailerEndLf,
+    Done,
+}
+
+struct ChunkTracker {
+    state: ChunkState,
+    line: Vec<u8>,
+}
+
+impl ChunkTracker {
+    fn new() -> Self {
+        Self { state: ChunkState::SizeLine, line: Vec::new() }
+    }
+
+    /// Consumes bytes from `input` belonging to a single HTTP/1.1 chunked body.
+    /// Returns `(forward_len, finished)` where `forward_len <= input.len()` and
+    /// `finished` is true once the terminating `0\r\n[trailers]\r\n` completes.
+    fn scan(&mut self, input: &[u8]) -> Result<(usize, bool), ()> {
+        let mut i = 0;
+        while i < input.len() {
+            match self.state {
+                ChunkState::Done => return Ok((i, true)),
+                ChunkState::Data(rem) => {
+                    let take = rem.min(input.len() - i);
+                    i += take;
+                    if take == rem {
+                        self.state = ChunkState::DataCr;
+                    } else {
+                        self.state = ChunkState::Data(rem - take);
+                    }
+                }
+                ChunkState::SizeLine => {
+                    let b = input[i];
+                    i += 1;
+                    self.line.push(b);
+                    if self.line.len() > 1024 {
+                        return Err(());
+                    }
+                    if b == b'\n' {
+                        let Some(line) = self.line.strip_suffix(b"\r\n") else {
+                            return Err(());
+                        };
+                        let s = std::str::from_utf8(line).map_err(|_| ())?;
+                        let hex = s.split(';').next().unwrap_or("").trim_matches(|c: char| c == ' ' || c == '\t');
+                        if hex.is_empty() || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                            return Err(());
+                        }
+                        let size = usize::from_str_radix(hex, 16).map_err(|_| ())?;
+                        self.line.clear();
+                        if size == 0 {
+                            self.state = ChunkState::TrailerLineStart;
+                        } else {
+                            self.state = ChunkState::Data(size);
+                        }
+                    }
+                }
+                ChunkState::DataCr => {
+                    if input[i] != b'\r' {
+                        return Err(());
+                    }
+                    i += 1;
+                    self.state = ChunkState::DataLf;
+                }
+                ChunkState::DataLf => {
+                    if input[i] != b'\n' {
+                        return Err(());
+                    }
+                    i += 1;
+                    self.state = ChunkState::SizeLine;
+                }
+                ChunkState::TrailerLineStart => {
+                    let b = input[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.state = ChunkState::TrailerEndLf;
+                    } else if b == b'\n' {
+                        return Err(());
+                    } else {
+                        self.state = ChunkState::TrailerLine;
+                    }
+                }
+                ChunkState::TrailerEndLf => {
+                    if input[i] != b'\n' {
+                        return Err(());
+                    }
+                    i += 1;
+                    self.state = ChunkState::Done;
+                    return Ok((i, true));
+                }
+                ChunkState::TrailerLine => {
+                    let b = input[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.state = ChunkState::TrailerLineLf;
+                    } else if b == b'\n' {
+                        return Err(());
+                    }
+                }
+                ChunkState::TrailerLineLf => {
+                    if input[i] != b'\n' {
+                        return Err(());
+                    }
+                    i += 1;
+                    self.state = ChunkState::TrailerLineStart;
+                }
+            }
+        }
+        Ok((i, self.state == ChunkState::Done))
+    }
+}
+
+enum BodyMode {
+    Fixed(u64),
+    Chunked(ChunkTracker),
+    Upgrade { initial_len: u64 },
+}
+
+enum RequestAuthVerdict {
+    Authorized {
+        method: String,
+        path: String,
+        rewritten_head: Vec<u8>,
+        body_mode: BodyMode,
+    },
+    Unauthorized(Option<(String, String)>),
+    BadRequest(String, String),
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn valid_header_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.iter().all(|&b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+}
+
+fn header_has_token(val: &[u8], token: &str) -> bool {
+    let Ok(s) = std::str::from_utf8(val) else { return false };
+    s.split(',').any(|part| part.trim_matches(|c: char| c == ' ' || c == '\t').eq_ignore_ascii_case(token))
+}
+
+fn split_crlf_lines(head: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    let mut parts = head.split(|&b| b == b'\n').peekable();
+    while let Some(raw) = parts.next() {
+        let line = if parts.peek().is_some() {
+            raw.strip_suffix(b"\r")?
+        } else {
+            raw
+        };
+        if line.is_empty() || line.contains(&b'\r') {
+            return None;
+        }
+        out.push(line);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn inspect_authed_request(head: &[u8], auth: &ShareAuth) -> RequestAuthVerdict {
+    let req_line = parse_request_line(head);
+    let Some((method, path)) = req_line.clone() else {
+        return RequestAuthVerdict::Unauthorized(req_line);
+    };
+    let Some(crlf_lines) = split_crlf_lines(head) else {
+        return RequestAuthVerdict::Unauthorized(Some((method, path)));
+    };
+    let first_line = crlf_lines[0];
+    let Ok(first_str) = std::str::from_utf8(first_line) else {
+        return RequestAuthVerdict::Unauthorized(Some((method, path)));
+    };
+    let Some(version) = first_str.split(' ').nth(2) else {
+        return RequestAuthVerdict::Unauthorized(Some((method, path)));
+    };
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return RequestAuthVerdict::Unauthorized(Some((method, path)));
+    }
+
+    let mut parsed_headers: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut auth_count = 0usize;
+    let mut auth_val: Option<&str> = None;
+    let mut cl_count = 0usize;
+    let mut cl_val: Option<u64> = None;
+    let mut cl_invalid = false;
+    let mut te_count = 0usize;
+    let mut te_invalid = false;
+    let mut has_upgrade = false;
+    let mut conn_upgrade = false;
+
+    for &line in &crlf_lines[1..] {
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            return RequestAuthVerdict::Unauthorized(Some((method, path)));
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return RequestAuthVerdict::Unauthorized(Some((method, path)));
+        };
+        let (name, val) = (&line[..colon], &line[colon + 1..]);
+        if !valid_header_name(name) {
+            return RequestAuthVerdict::Unauthorized(Some((method, path)));
+        }
+        if name.eq_ignore_ascii_case(b"authorization") {
+            auth_count += 1;
+            auth_val = std::str::from_utf8(val).ok();
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            cl_count += 1;
+            let trimmed = std::str::from_utf8(val).ok().map(|s| s.trim_matches(|c: char| c == ' ' || c == '\t')).unwrap_or("");
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                cl_invalid = true;
+            } else if let Ok(n) = trimmed.parse::<u64>() {
+                if let Some(prev) = cl_val && prev != n {
+                    cl_invalid = true;
+                }
+                cl_val = Some(n);
+            } else {
+                cl_invalid = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            te_count += 1;
+            let trimmed = std::str::from_utf8(val).ok().map(|s| s.trim_matches(|c: char| c == ' ' || c == '\t')).unwrap_or("");
+            if !trimmed.eq_ignore_ascii_case("chunked") {
+                te_invalid = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"upgrade") {
+            if val.iter().any(|&b| b != b' ' && b != b'\t') {
+                has_upgrade = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"connection") && header_has_token(val, "upgrade") {
+            conn_upgrade = true;
+        }
+        parsed_headers.push((name, line));
+    }
+
+    if auth_count != 1 || !auth_val.is_some_and(|v| auth.matches_header(v)) {
+        return RequestAuthVerdict::Unauthorized(Some((method, path)));
+    }
+    if (cl_count > 0 && te_count > 0) || cl_count > 1 || te_count > 1 || cl_invalid || te_invalid {
+        return RequestAuthVerdict::BadRequest(method, path);
+    }
+
+    let is_upgrade = has_upgrade && conn_upgrade;
+    let body_mode = if is_upgrade {
+        BodyMode::Upgrade { initial_len: cl_val.unwrap_or(0) }
+    } else if te_count > 0 {
+        BodyMode::Chunked(ChunkTracker::new())
+    } else {
+        BodyMode::Fixed(cl_val.unwrap_or(0))
+    };
+
+    let mut rewritten = Vec::with_capacity(head.len() + 32);
+    rewritten.extend_from_slice(first_line);
+    rewritten.extend_from_slice(b"\r\n");
+    for (name, line) in parsed_headers {
+        if name.eq_ignore_ascii_case(b"authorization") {
+            continue;
+        }
+        if !is_upgrade && (name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive") || name.eq_ignore_ascii_case(b"proxy-connection")) {
+            continue;
+        }
+        rewritten.extend_from_slice(line);
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    if !is_upgrade {
+        rewritten.extend_from_slice(b"Connection: close\r\n");
+    }
+    rewritten.extend_from_slice(b"\r\n");
+
+    RequestAuthVerdict::Authorized { method, path, rewritten_head: rewritten, body_mode }
+}
+
+fn rewrite_response_head_close(head: &[u8]) -> Vec<u8> {
+    let Some(lines) = split_crlf_lines(head) else {
+        let mut out = Vec::with_capacity(head.len() + 4);
+        out.extend_from_slice(head);
+        out.extend_from_slice(b"\r\n\r\n");
+        return out;
+    };
+    let mut out = Vec::with_capacity(head.len() + 32);
+    out.extend_from_slice(lines[0]);
+    out.extend_from_slice(b"\r\n");
+    for &line in &lines[1..] {
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = &line[..colon];
+            if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive") || name.eq_ignore_ascii_case(b"proxy-connection") {
+                continue;
+            }
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
 }
 
 impl Session {
@@ -1507,6 +2183,20 @@ impl Session {
         }
     }
 
+    fn reset_all_streams(&self) {
+        let drained: Vec<(u32, Arc<Stream>)> = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .collect();
+        for (id, s) in drained {
+            s.kill();
+            let _ = s.to_local.send(None);
+            let _ = self.send(Msg::Reset { stream: id });
+        }
+    }
+
     /// Handles one frame; `Some` ends the session.
     fn handle(self: &Arc<Self>, frame: &[u8], welcomed: &mut Option<String>) -> Option<End> {
         let m = match proto::decode(frame) {
@@ -1596,6 +2286,8 @@ impl Session {
             bytes_out: AtomicU64::new(0),
             request: Mutex::new(None),
             status: Mutex::new(0),
+            upgrade_state: Mutex::new(UpgradeState::Pending),
+            upgrade_cv: Condvar::new(),
         });
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(id, stream.clone());
         let sess = self.clone();
@@ -1617,11 +2309,75 @@ impl Session {
         Err(last)
     }
 
+    fn send_edge_bytes(&self, id: u32, stream: &Stream, seq: &mut u32, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            let allow = {
+                let mut c = stream.credit.lock().unwrap_or_else(PoisonError::into_inner);
+                while *c == 0 && !stream.reset.load(Ordering::Acquire) {
+                    c = stream.cv.wait(c).unwrap_or_else(PoisonError::into_inner);
+                }
+                if stream.reset.load(Ordering::Acquire) {
+                    return false;
+                }
+                (*c as usize).min(proto::MAX_CHUNK).min(bytes.len())
+            };
+            let chunk = &bytes[..allow];
+            {
+                let mut c = stream.credit.lock().unwrap_or_else(PoisonError::into_inner);
+                *c = c.saturating_sub(allow as u32);
+            }
+            let sent = match self.lanes.pick() {
+                Some(lane) => {
+                    let mut frame = Vec::with_capacity(proto::CHUNK_HEADER + allow);
+                    frame.extend_from_slice(&proto::chunk_header(id, *seq, false, allow));
+                    frame.extend_from_slice(chunk);
+                    *seq = seq.wrapping_add(1);
+                    lane.send(frame)
+                }
+                None => {
+                    let mut frame = Vec::with_capacity(proto::HEADER + 4 + allow);
+                    frame.extend_from_slice(&proto::data_header(id, allow));
+                    frame.extend_from_slice(chunk);
+                    self.send_raw(&frame).is_ok()
+                }
+            };
+            if !sent {
+                return false;
+            }
+            stream.bytes_out.fetch_add(allow as u64, Ordering::Relaxed);
+            bytes = &bytes[allow..];
+        }
+        true
+    }
+
+    fn send_edge_close(&self, id: u32, seq: u32) {
+        match self.lanes.pick() {
+            Some(lane) => {
+                lane.send(proto::chunk_header(id, seq, true, 0).to_vec());
+            }
+            None => {
+                let _ = self.send(Msg::Close { stream: id });
+            }
+        }
+    }
+
+    fn notify_offline(&self, e: &io::Error) {
+        let mut last = self.offline_notice.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            *last = Some(Instant::now());
+            (self.on_event)(Event::Notice(format!("nothing is answering on {} ({e})", self.target.addr)));
+        }
+    }
+
     /// Runs one stream: this thread carries local → edge; a second carries
     /// edge → local.
     fn carry(self: Arc<Self>, id: u32, stream: Arc<Stream>, rx: mpsc::Receiver<Option<Vec<u8>>>) {
         let started = Instant::now();
         let at = SystemTime::now();
+        if let Some(auth) = self.stop.current_auth() {
+            self.carry_authed(id, stream, rx, &auth, started, at);
+            return;
+        }
         let local = match self.connect_local() {
             Ok(s) => s,
             Err(e) => {
@@ -1633,30 +2389,26 @@ impl Session {
                 {
                     (self.on_event)(Event::Request(Request { method, path, status: 0, ms: started.elapsed().as_millis() as u64, bytes_in: first.len() as u64, bytes_out: 0, at }));
                 }
-                let mut last = self.offline_notice.lock().unwrap_or_else(PoisonError::into_inner);
-                if last.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
-                    *last = Some(Instant::now());
-                    (self.on_event)(Event::Notice(format!("nothing is answering on {} ({e})", self.target.addr)));
-                }
+                self.notify_offline(&e);
                 return;
             }
         };
         let _ = local.set_nodelay(true);
-        let (Ok(writer_sock), Ok(handle)) = (local.try_clone(), local.try_clone()) else {
-            self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-            let _ = self.send(Msg::Reset { stream: id });
-            return;
-        };
-        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        // Share one socket via Arc instead of TcpStream::try_clone(): on Windows,
+        // WSADuplicateSocketW immediately after connect_timeout() can return a
+        // handle whose shutdown()/getpeername() fails with WSAENOTCONN (10057).
+        let local = Arc::new(local);
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = Some(local.clone());
         if stream.reset.load(Ordering::Acquire) {
             let _ = local.shutdown(Shutdown::Both);
         }
 
         let sess = self.clone();
         let st = stream.clone();
+        let writer_sock = local.clone();
         let writer = std::thread::Builder::new().name("share-stream-in".into()).spawn(move || sess.to_local(id, st, rx, writer_sock));
 
-        let mut local = local;
+        let mut reader: &TcpStream = &local;
         let mut buf = vec![0u8; proto::MAX_CHUNK];
         let mut first = true;
         // Over lanes, bytes go as numbered chunks on whichever lane is least busy.
@@ -1672,17 +2424,10 @@ impl Session {
                 }
                 (*c as usize).min(proto::MAX_CHUNK)
             };
-            let n = match local.read(&mut buf[..allow]) {
+            let n = match reader.read(&mut buf[..allow]) {
                 Ok(0) => {
                     if !stream.reset.load(Ordering::Acquire) {
-                        match self.lanes.pick() {
-                            Some(lane) => {
-                                lane.send(proto::chunk_header(id, seq, true, 0).to_vec());
-                            }
-                            None => {
-                                let _ = self.send(Msg::Close { stream: id });
-                            }
-                        }
+                        self.send_edge_close(id, seq);
                     }
                     break;
                 }
@@ -1726,9 +2471,11 @@ impl Session {
             }
             stream.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
         }
+        let _ = stream.to_local.send(None);
         if let Ok(w) = writer {
             let _ = w.join();
         }
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         let request = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some((method, path)) = request {
@@ -1744,8 +2491,450 @@ impl Session {
         }
     }
 
+    /// Reads the HTTP request head and enforces Basic Auth BEFORE connecting
+    /// to `self.target.addr`, so unauthenticated visitors never touch the local
+    /// service.
+    fn carry_authed(self: Arc<Self>, id: u32, stream: Arc<Stream>, rx: mpsc::Receiver<Option<Vec<u8>>>, auth: &ShareAuth, started: Instant, at: SystemTime) {
+        let mut req_buf: Vec<u8> = Vec::new();
+        let deadline = Instant::now() + AUTH_HEAD_TIMEOUT;
+        let split = loop {
+            if stream.reset.load(Ordering::Acquire) {
+                self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                return;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break None;
+            }
+            match rx.recv_timeout(rem) {
+                Ok(Some(chunk)) => {
+                    req_buf.extend_from_slice(&chunk);
+                    if let Some(pos) = find_header_end(&req_buf) {
+                        if pos <= MAX_AUTH_HEAD {
+                            break Some(pos);
+                        }
+                        break None;
+                    }
+                    if req_buf.len() > MAX_AUTH_HEAD {
+                        break None;
+                    }
+                }
+                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                    break None;
+                }
+            }
+        };
+
+        let reject_unauthed = |req_line: Option<(String, String)>| {
+            self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            if !stream.reset.load(Ordering::Acquire) {
+                let mut seq = 0u32;
+                if self.send_edge_bytes(id, &stream, &mut seq, UNAUTH_RESPONSE) {
+                    self.send_edge_close(id, seq);
+                }
+            }
+            if let Some((method, path)) = req_line {
+                (self.on_event)(Event::Request(Request {
+                    method,
+                    path,
+                    status: 401,
+                    ms: started.elapsed().as_millis() as u64,
+                    bytes_in: stream.bytes_in.load(Ordering::Relaxed),
+                    bytes_out: UNAUTH_RESPONSE.len() as u64,
+                    at,
+                }));
+            }
+        };
+
+        let Some(pos) = split else {
+            if !req_buf.is_empty() {
+                reject_unauthed(parse_request_line(&req_buf));
+            } else {
+                self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            }
+            return;
+        };
+
+        let (head, rest) = (&req_buf[..pos], req_buf[pos + 4..].to_vec());
+        let (method, path, rewritten_head, body_mode) = match inspect_authed_request(head, auth) {
+            RequestAuthVerdict::Authorized { method, path, rewritten_head, body_mode } => (method, path, rewritten_head, body_mode),
+            RequestAuthVerdict::Unauthorized(req_line) => {
+                reject_unauthed(req_line);
+                return;
+            }
+            RequestAuthVerdict::BadRequest(method, path) => {
+                self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                if !stream.reset.load(Ordering::Acquire) {
+                    let mut seq = 0u32;
+                    if self.send_edge_bytes(id, &stream, &mut seq, BAD_REQ_RESPONSE) {
+                        self.send_edge_close(id, seq);
+                    }
+                }
+                (self.on_event)(Event::Request(Request {
+                    method,
+                    path,
+                    status: 400,
+                    ms: started.elapsed().as_millis() as u64,
+                    bytes_in: stream.bytes_in.load(Ordering::Relaxed),
+                    bytes_out: BAD_REQ_RESPONSE.len() as u64,
+                    at,
+                }));
+                return;
+            }
+        };
+
+        let local = match self.connect_local() {
+            Ok(s) => s,
+            Err(e) => {
+                self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                let _ = self.send(Msg::Reset { stream: id });
+                (self.on_event)(Event::Request(Request {
+                    method,
+                    path,
+                    status: 0,
+                    ms: started.elapsed().as_millis() as u64,
+                    bytes_in: stream.bytes_in.load(Ordering::Relaxed),
+                    bytes_out: 0,
+                    at,
+                }));
+                self.notify_offline(&e);
+                return;
+            }
+        };
+        let _ = local.set_nodelay(true);
+        let local = Arc::new(local);
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = Some(local.clone());
+        *stream.request.lock().unwrap_or_else(PoisonError::into_inner) = Some((method, path));
+        if stream.reset.load(Ordering::Acquire) {
+            let _ = local.shutdown(Shutdown::Both);
+        }
+
+        let initial_consumed = req_buf.len() as u32;
+        let sess = self.clone();
+        let st = stream.clone();
+        let writer_sock = local.clone();
+        let writer = std::thread::Builder::new()
+            .name("share-stream-in".into())
+            .spawn(move || sess.to_local_authed(id, st, rx, writer_sock, rewritten_head, rest, body_mode, initial_consumed));
+
+        let mut reader: &TcpStream = &local;
+        let mut resp_buf: Vec<u8> = Vec::new();
+        let mut header_done = false;
+        let mut buf = vec![0u8; proto::MAX_CHUNK];
+        let mut seq = 0u32;
+
+        while !header_done {
+            if stream.reset.load(Ordering::Acquire) {
+                break;
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => {
+                    stream.set_upgrade_state(UpgradeState::Rejected);
+                    if !resp_buf.is_empty() {
+                        if let Some(code) = parse_status_line(&resp_buf) {
+                            *stream.status.lock().unwrap_or_else(PoisonError::into_inner) = code;
+                        }
+                        if !self.send_edge_bytes(id, &stream, &mut seq, &resp_buf) {
+                            stream.kill();
+                        }
+                    }
+                    if !stream.reset.load(Ordering::Acquire) {
+                        self.send_edge_close(id, seq);
+                    }
+                    let _ = stream.to_local.send(None);
+                    if let Ok(w) = writer {
+                        let _ = w.join();
+                    }
+                    *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                    if let Some((method, path)) = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                        (self.on_event)(Event::Request(Request {
+                            method,
+                            path,
+                            status: *stream.status.lock().unwrap_or_else(PoisonError::into_inner),
+                            ms: started.elapsed().as_millis() as u64,
+                            bytes_in: stream.bytes_in.load(Ordering::Relaxed),
+                            bytes_out: stream.bytes_out.load(Ordering::Relaxed),
+                            at,
+                        }));
+                    }
+                    return;
+                }
+                Ok(n) => n,
+                Err(_) => {
+                    stream.set_upgrade_state(UpgradeState::Rejected);
+                    if !stream.reset.swap(true, Ordering::AcqRel) {
+                        self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                        let _ = self.send(Msg::Reset { stream: id });
+                    }
+                    let _ = stream.to_local.send(None);
+                    if let Ok(w) = writer {
+                        let _ = w.join();
+                    }
+                    *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    if let Some((method, path)) = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                        (self.on_event)(Event::Request(Request {
+                            method,
+                            path,
+                            status: *stream.status.lock().unwrap_or_else(PoisonError::into_inner),
+                            ms: started.elapsed().as_millis() as u64,
+                            bytes_in: stream.bytes_in.load(Ordering::Relaxed),
+                            bytes_out: stream.bytes_out.load(Ordering::Relaxed),
+                            at,
+                        }));
+                    }
+                    return;
+                }
+            };
+            resp_buf.extend_from_slice(&buf[..n]);
+            while let Some(pos) = find_header_end(&resp_buf) {
+                let code = parse_status_line(&resp_buf[..pos]);
+                if matches!(code, Some(100 | 102..=199)) {
+                    let end = pos + 4;
+                    if !self.send_edge_bytes(id, &stream, &mut seq, &resp_buf[..end]) {
+                        stream.kill();
+                        header_done = true;
+                        break;
+                    }
+                    resp_buf.drain(..end);
+                    continue;
+                }
+                if let Some(c) = code {
+                    *stream.status.lock().unwrap_or_else(PoisonError::into_inner) = c;
+                }
+                if code == Some(101) {
+                    stream.set_upgrade_state(UpgradeState::Confirmed);
+                    if !self.send_edge_bytes(id, &stream, &mut seq, &resp_buf) {
+                        stream.kill();
+                    }
+                } else {
+                    stream.set_upgrade_state(UpgradeState::Rejected);
+                    let mut out = if code.is_some() {
+                        rewrite_response_head_close(&resp_buf[..pos])
+                    } else {
+                        let mut v = resp_buf[..pos].to_vec();
+                        v.extend_from_slice(b"\r\n\r\n");
+                        v
+                    };
+                    out.extend_from_slice(&resp_buf[pos + 4..]);
+                    if !self.send_edge_bytes(id, &stream, &mut seq, &out) {
+                        stream.kill();
+                    }
+                }
+                resp_buf.clear();
+                header_done = true;
+                break;
+            }
+            if !header_done && resp_buf.len() > MAX_AUTH_HEAD {
+                stream.set_upgrade_state(UpgradeState::Rejected);
+                if let Some(code) = parse_status_line(&resp_buf) {
+                    *stream.status.lock().unwrap_or_else(PoisonError::into_inner) = code;
+                }
+                if !self.send_edge_bytes(id, &stream, &mut seq, &resp_buf) {
+                    stream.kill();
+                }
+                resp_buf.clear();
+                header_done = true;
+            }
+        }
+
+        stream.set_upgrade_state(UpgradeState::Rejected);
+        loop {
+            if stream.reset.load(Ordering::Acquire) {
+                break;
+            }
+            let allow = {
+                let mut c = stream.credit.lock().unwrap_or_else(PoisonError::into_inner);
+                while *c == 0 && !stream.reset.load(Ordering::Acquire) {
+                    c = stream.cv.wait(c).unwrap_or_else(PoisonError::into_inner);
+                }
+                if stream.reset.load(Ordering::Acquire) {
+                    break;
+                }
+                (*c as usize).min(proto::MAX_CHUNK)
+            };
+            let n = match reader.read(&mut buf[..allow]) {
+                Ok(0) => {
+                    if !stream.reset.load(Ordering::Acquire) {
+                        self.send_edge_close(id, seq);
+                    }
+                    break;
+                }
+                Ok(n) => n,
+                Err(_) => {
+                    if !stream.reset.swap(true, Ordering::AcqRel) {
+                        self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                        let _ = self.send(Msg::Reset { stream: id });
+                    }
+                    break;
+                }
+            };
+            if !self.send_edge_bytes(id, &stream, &mut seq, &buf[..n]) {
+                stream.kill();
+                break;
+            }
+        }
+
+        let _ = stream.to_local.send(None);
+        if let Ok(w) = writer {
+            let _ = w.join();
+        }
+        *stream.local.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        let request = stream.request.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((method, path)) = request {
+            (self.on_event)(Event::Request(Request {
+                method,
+                path,
+                status: *stream.status.lock().unwrap_or_else(PoisonError::into_inner),
+                ms: started.elapsed().as_millis() as u64,
+                bytes_in: stream.bytes_in.load(Ordering::Relaxed),
+                bytes_out: stream.bytes_out.load(Ordering::Relaxed),
+                at,
+            }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn to_local_authed(
+        &self,
+        id: u32,
+        stream: Arc<Stream>,
+        rx: mpsc::Receiver<Option<Vec<u8>>>,
+        local: Arc<TcpStream>,
+        rewritten_head: Vec<u8>,
+        rest: Vec<u8>,
+        mut body_mode: BodyMode,
+        initial_consumed: u32,
+    ) {
+        let mut writer: &TcpStream = &local;
+        let write_or_reset = |sock: &mut &TcpStream, bytes: &[u8]| -> bool {
+            if bytes.is_empty() {
+                return true;
+            }
+            if sock.write_all(bytes).is_err() {
+                if !stream.reset.swap(true, Ordering::AcqRel) {
+                    self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                    let _ = self.send(Msg::Reset { stream: id });
+                }
+                stream.kill();
+                return false;
+            }
+            true
+        };
+
+        if !write_or_reset(&mut writer, &rewritten_head) {
+            return;
+        }
+
+        let mut unacked = initial_consumed;
+        while unacked >= proto::INITIAL_WINDOW / 4 {
+            let grant = (proto::INITIAL_WINDOW / 4).min(unacked);
+            if self.send(Msg::Window { stream: id, credit: grant }).is_err() {
+                return;
+            }
+            unacked -= grant;
+        }
+
+        let mut done_writing = false;
+        let mut raw_passthrough = false;
+
+        let mut handle_slice = |slice: &[u8], sock: &mut &TcpStream| -> bool {
+            if done_writing {
+                if !slice.is_empty() {
+                    // Any second HTTP request arriving after Connection: close is dropped
+                    // without reaching local; signal EOF on local's read side.
+                    let _ = sock.shutdown(Shutdown::Write);
+                }
+                return true;
+            }
+            if raw_passthrough {
+                return write_or_reset(sock, slice);
+            }
+            match &mut body_mode {
+                BodyMode::Fixed(rem) => {
+                    let take = (*rem).min(slice.len() as u64) as usize;
+                    if !write_or_reset(sock, &slice[..take]) {
+                        return false;
+                    }
+                    *rem -= take as u64;
+                    if *rem == 0 {
+                        done_writing = true;
+                        if take < slice.len() {
+                            // Never forward pipelined post-request bytes when auth + Connection: close are active.
+                            let _ = sock.shutdown(Shutdown::Write);
+                        }
+                    }
+                }
+                BodyMode::Chunked(tracker) => match tracker.scan(slice) {
+                    Ok((take, finished)) => {
+                        if !write_or_reset(sock, &slice[..take]) {
+                            return false;
+                        }
+                        if finished {
+                            done_writing = true;
+                            if take < slice.len() {
+                                let _ = sock.shutdown(Shutdown::Write);
+                            }
+                        }
+                    }
+                    Err(()) => {
+                        done_writing = true;
+                        let _ = sock.shutdown(Shutdown::Write);
+                    }
+                },
+                BodyMode::Upgrade { initial_len } => {
+                    let take = (*initial_len).min(slice.len() as u64) as usize;
+                    if !write_or_reset(sock, &slice[..take]) {
+                        return false;
+                    }
+                    *initial_len -= take as u64;
+                    if *initial_len == 0 {
+                        match stream.wait_upgrade() {
+                            UpgradeState::Confirmed => {
+                                raw_passthrough = true;
+                                if !write_or_reset(sock, &slice[take..]) {
+                                    return false;
+                                }
+                            }
+                            UpgradeState::Rejected | UpgradeState::Pending => {
+                                done_writing = true;
+                                if take < slice.len() {
+                                    let _ = sock.shutdown(Shutdown::Write);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        if !handle_slice(&rest, &mut writer) {
+            return;
+        }
+
+        while let Ok(msg) = rx.recv() {
+            let Some(data) = msg else {
+                let _ = local.shutdown(Shutdown::Write);
+                break;
+            };
+            if !handle_slice(&data, &mut writer) {
+                break;
+            }
+            unacked = unacked.saturating_add(data.len() as u32);
+            if unacked >= proto::INITIAL_WINDOW / 4 {
+                if self.send(Msg::Window { stream: id, credit: unacked }).is_err() {
+                    break;
+                }
+                unacked = 0;
+            }
+        }
+    }
+
     /// Edge → local service, returning window credit as data is written.
-    fn to_local(&self, id: u32, stream: Arc<Stream>, rx: mpsc::Receiver<Option<Vec<u8>>>, mut local: TcpStream) {
+    fn to_local(&self, id: u32, stream: Arc<Stream>, rx: mpsc::Receiver<Option<Vec<u8>>>, local: Arc<TcpStream>) {
+        let mut writer: &TcpStream = &local;
         let mut unacked = 0u32;
         let mut first = true;
         while let Ok(msg) = rx.recv() {
@@ -1757,7 +2946,7 @@ impl Session {
                 first = false;
                 *stream.request.lock().unwrap_or_else(PoisonError::into_inner) = parse_request_line(&data);
             }
-            if local.write_all(&data).is_err() {
+            if writer.write_all(&data).is_err() {
                 if !stream.reset.swap(true, Ordering::AcqRel) {
                     self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
                     let _ = self.send(Msg::Reset { stream: id });
@@ -1783,7 +2972,7 @@ fn issued_name(url: &str) -> String {
 
 /// One connection to the edge, until it ends. Returns how it ended and,
 /// if the edge welcomed the tunnel, the name it issued.
-fn session(srv: &Server, token: &str, who: &Who, name: &str, target: &Target, stop: &Stopper, on_event: &OnEvent) -> io::Result<(End, Option<String>)> {
+fn session(srv: &Server, token: &str, who: &Who, name: &str, target: &Target, stop: &Arc<Stopper>, on_event: &OnEvent) -> io::Result<(End, Option<String>)> {
     let (sock, conn) = dial(srv, proto::ALPN)?;
     if conn.alpn_protocol() != Some(proto::ALPN) {
         return Ok((End::Final(format!("{} isn't a Kiri Share server", srv.host)), None));
@@ -1805,7 +2994,9 @@ fn session(srv: &Server, token: &str, who: &Who, name: &str, target: &Target, st
         device: who.device.clone(),
         srv: srv.clone(),
         lanes: Lanes::default(),
+        stop: stop.clone(),
     });
+    *stop.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&sess));
     let features = proto::FEATURE_LANES | proto::FEATURE_WINDOW | if build_key().is_some() { proto::FEATURE_ATTEST } else { 0 };
     sess.send(Msg::Hello(proto::Hello {
         protocol: proto::PROTOCOL,
@@ -1821,6 +3012,7 @@ fn session(srv: &Server, token: &str, who: &Who, name: &str, target: &Target, st
 
     let mut welcomed = None;
     let end = read_loop(&sess, &mut reader, &mut welcomed);
+    *stop.active.lock().unwrap_or_else(PoisonError::into_inner) = None;
     sess.end_all();
     let _ = sess.sock.shutdown(Shutdown::Both);
     *stop.sock.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -1888,7 +3080,7 @@ fn read_loop(sess: &Arc<Session>, reader: &mut TcpStream, welcomed: &mut Option<
 // ---------------------------------------------------------------- the CLI
 
 const USAGE: &str = "\
-usage: kiri share PORT | HOST:PORT | CONTAINER [NAME | --name NAME] [--no-reserve] [--json]
+usage: kiri share PORT | HOST:PORT | CONTAINER [NAME | --name NAME] [--auth USER:PASS|PASSCODE] [--no-reserve] [--json]
        kiri share reserve NAME     ask to keep NAME.runkiri.cloud for yourself
        kiri share names            your reserved names, and requests waiting for review
        kiri share release NAME     give a reserved name up, or withdraw a request
@@ -1900,7 +3092,8 @@ usage: kiri share PORT | HOST:PORT | CONTAINER [NAME | --name NAME] [--no-reserv
 --name myapp) at myapp.runkiri.cloud once it's reserved. Kiri Cloud checks each name before it's
 yours, usually within a day, and emails you; until then shares get a random address. If the name is free
 and your plan has a slot left, it's asked for first; --no-reserve uses it only as the start of a random
-address. --json prints
+address. --auth requires HTTP Basic Auth (`USER:PASS`, or a passcode alone with
+any username) before forwarding to your service. --json prints
 each event as a line of JSON (`event`: connecting, live, request, notice,
 reconnecting or ended), for programs that run a share.";
 
@@ -1986,7 +3179,7 @@ fn shorten(path: &str, max: usize) -> String {
 }
 
 /// Prints events the way `kiri share` shows them.
-fn printer(target: String) -> impl Fn(Event) + Send + Sync + 'static {
+fn printer(target: String, protected: bool) -> impl Fn(Event) + Send + Sync + 'static {
     let p = Paint::new();
     let shown_url = Mutex::new(None::<String>);
     let header_done = AtomicBool::new(false);
@@ -2014,6 +3207,9 @@ fn printer(target: String) -> impl Fn(Event) + Send + Sync + 'static {
             for d in &domains {
                 println!("  {}  {:<9}{}", p.accent("●"), "domain", p.accent(&p.bold(d)));
             }
+            if protected {
+                println!("  {}  {:<9}{}", p.accent("●"), "access", p.dim("Password protected"));
+            }
             println!("     {:<9}{}", "", p.dim(&limits_line(rate, remaining, warning)));
             println!();
             println!("  {}", p.dim("Requests show up below. Press Ctrl+C to stop sharing."));
@@ -2040,6 +3236,77 @@ fn printer(target: String) -> impl Fn(Event) + Send + Sync + 'static {
             }
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShareCliArgs {
+    target: String,
+    name: Option<String>,
+    auth: Option<ShareAuth>,
+    no_reserve: bool,
+    json: bool,
+}
+
+fn parse_share_args(args: &[String]) -> io::Result<ShareCliArgs> {
+    let mut target: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut flag_name = false;
+    let mut auth: Option<ShareAuth> = None;
+    let mut no_reserve = false;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--name" {
+            let v = args.get(i + 1).ok_or_else(|| io::Error::other(USAGE))?;
+            if v.is_empty() {
+                return Err(io::Error::other("--name cannot be empty"));
+            }
+            if name.is_some() {
+                return Err(io::Error::other(format!("unexpected argument `{v}`\n{USAGE}")));
+            }
+            name = Some(v.clone());
+            flag_name = true;
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--name=") {
+            if v.is_empty() {
+                return Err(io::Error::other("--name cannot be empty"));
+            }
+            if name.is_some() {
+                return Err(io::Error::other(format!("unexpected argument `{v}`\n{USAGE}")));
+            }
+            name = Some(v.to_owned());
+            flag_name = true;
+            i += 1;
+        } else if a == "--auth" {
+            let v = args.get(i + 1).ok_or_else(|| io::Error::other("--auth requires USER:PASS or PASSCODE"))?;
+            auth = Some(ShareAuth::parse(v).map_err(|e| io::Error::other(format!("invalid --auth: {e}")))?);
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--auth=") {
+            auth = Some(ShareAuth::parse(v).map_err(|e| io::Error::other(format!("invalid --auth: {e}")))?);
+            i += 1;
+        } else if a == "--no-reserve" {
+            no_reserve = true;
+            i += 1;
+        } else if a == "--json" {
+            json = true;
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(io::Error::other(format!("unknown option `{a}`\n{USAGE}")));
+        } else if target.is_none() {
+            target = Some(a.clone());
+            i += 1;
+        } else if name.is_none() && !flag_name {
+            name = Some(a.clone());
+            i += 1;
+        } else {
+            return Err(io::Error::other(format!("unexpected argument `{a}`\n{USAGE}")));
+        }
+    }
+
+    let target = target.ok_or_else(|| io::Error::other(USAGE))?;
+    Ok(ShareCliArgs { target, name, auth, no_reserve, json })
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
@@ -2079,36 +3346,29 @@ pub fn run(args: &[String]) -> io::Result<()> {
             println!("Released `{name}`. Anyone can ask for it now.");
             Ok(())
         }
-        Some(target) => {
-            let flag_name = match args.iter().position(|a| a == "--name") {
-                Some(i) => Some(args.get(i + 1).ok_or_else(|| io::Error::other(USAGE))?.clone()),
-                None => None,
-            };
-            // `kiri 3000 myapp` is `kiri 3000 --name myapp`.
-            let mut rest = args[1..].iter().filter(|a| !a.starts_with("--") && Some(*a) != flag_name.as_ref());
-            let name = match (flag_name.as_ref(), rest.next()) {
-                (None, Some(n)) => Some(n.clone()),
-                (Some(n), None) => Some(n.clone()),
-                (None, None) => None,
-                (Some(_), Some(extra)) => return Err(io::Error::other(format!("unexpected argument `{extra}`\n{USAGE}"))),
-            };
-            if let Some(extra) = rest.next() {
-                return Err(io::Error::other(format!("unexpected argument `{extra}`\n{USAGE}")));
-            }
-            // --json: one JSON object per line on stdout, for programs that run a share.
-            let json = args.iter().any(|a| a == "--json");
-            let target = match resolve(target) {
-                Ok(t) => t,
-                Err(e) if json => {
+        Some(_) => {
+            let json_flag = args.iter().any(|a| a == "--json");
+            let parsed = match parse_share_args(args) {
+                Ok(p) => p,
+                Err(e) if json_flag => {
                     println!("{}", serde_json::json!({ "event": "ended", "reason": e.to_string(), "error": true }));
                     return Err(e);
                 }
                 Err(e) => return Err(e),
             };
-            if let Some(n) = name.as_ref().filter(|_| !args.iter().any(|a| a == "--no-reserve")) {
+            let target = match resolve(&parsed.target) {
+                Ok(t) => t,
+                Err(e) if parsed.json => {
+                    println!("{}", serde_json::json!({ "event": "ended", "reason": e.to_string(), "error": true }));
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            let name = parsed.name;
+            if let Some(n) = name.as_ref().filter(|_| !parsed.no_reserve) {
                 let p = Paint::new();
                 match auto_reserve(n) {
-                    Ok(AutoReserve::Reserved(_) | AutoReserve::Requested(_) | AutoReserve::Waiting | AutoReserve::Full(_)) if json => {}
+                    Ok(AutoReserve::Reserved(_) | AutoReserve::Requested(_) | AutoReserve::Waiting | AutoReserve::Full(_)) if parsed.json => {}
                     Ok(AutoReserve::Reserved(url)) => {
                         println!();
                         println!("  {}  Reserved {} for you. It's yours across restarts.", p.accent("●"), p.bold(&url));
@@ -2134,10 +3394,11 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 }
             }
             let failed = Arc::new(Mutex::new(None::<String>));
-            let print: Box<dyn Fn(Event) + Send + Sync> = if json { Box::new(|e| println!("{}", event_json(&e))) } else { Box::new(printer(target.display.clone())) };
+            let protected = parsed.auth.is_some();
+            let print: Box<dyn Fn(Event) + Send + Sync> = if parsed.json { Box::new(|e| println!("{}", event_json(&e))) } else { Box::new(printer(target.display.clone(), protected)) };
             let f = failed.clone();
             let traffic = TrafficFile::start();
-            let handle = start(Options { target, name, app: false }, move |e| {
+            let handle = start(Options { target, name, app: false, auth: parsed.auth }, move |e| {
                 if let Event::Ended { reason, error: true } = &e {
                     *f.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.clone());
                 }
@@ -2148,7 +3409,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             });
             let handle = match handle {
                 Ok(h) => h,
-                Err(e) if json => {
+                Err(e) if parsed.json => {
                     println!("{}", serde_json::json!({ "event": "ended", "reason": e.to_string(), "error": true }));
                     return Err(e);
                 }
@@ -2283,6 +3544,82 @@ fn status_cli(json: bool) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn each_kiri_keeps_its_own_sign_in() {
+        use super::resolve_config_path as at;
+        let home = std::env::temp_dir().join(format!("kiri-home-{}", std::process::id()));
+        // Outside a test, under HOME: Kiri's stays where it always was, a feature app's beside its state.
+        assert_eq!(at(None, Some(home.clone()), ".kiri", false).unwrap(), home.join(".kiri/share.json"));
+        assert_eq!(at(None, Some(home.clone()), ".kiri-builds", false).unwrap(), home.join(".kiri-builds/share.json"));
+        assert_eq!(at(None, Some(home.clone()), ".kiri-repro", false).unwrap(), home.join(".kiri-repro/share.json"));
+        assert_eq!(super::state_file(&home, ".kiri"), home.join(".kiri/share.json"));
+        assert!(at(None, None, ".kiri", false).is_err(), "no HOME, no guess");
+        // KIRI_SHARE_CONFIG wins, test or not; an empty one is no setting.
+        assert_eq!(at(Some("/x/share.json".into()), Some(home.clone()), ".kiri", true).unwrap(), std::path::PathBuf::from("/x/share.json"));
+        assert_eq!(at(Some("".into()), Some(home.clone()), ".kiri", false).unwrap(), home.join(".kiri/share.json"));
+        // A test build never reaches the person's file, whatever HOME says.
+        let p = at(None, Some(home.clone()), ".kiri", true).unwrap();
+        assert!(p.starts_with(std::env::temp_dir()) && !p.starts_with(&home), "{}", p.display());
+        // And this test binary is one: its own sign-in file, not HOME's.
+        if std::env::var_os("KIRI_SHARE_CONFIG").is_none() {
+            assert_eq!(super::config_path().unwrap(), super::test_config_path());
+        }
+    }
+
+    #[test]
+    fn each_test_has_its_own_sign_in_file() {
+        let mine = super::test_config_path();
+        assert_eq!(mine, super::test_config_path(), "stable within a test");
+        assert!(mine.starts_with(std::env::temp_dir()) && mine.to_string_lossy().contains("each_test_has_its_own_sign_in_file"), "{}", mine.display());
+        // Another test (another libtest thread name) has another file.
+        let other = std::thread::Builder::new().name("share::tests::another_test".into()).spawn(super::test_config_path).unwrap().join().unwrap();
+        assert_ne!(mine, other);
+        // Work this test starts keeps its file, as the window's workers do.
+        assert_eq!(super::spawn(super::test_config_path).join().unwrap(), mine, "a worker keeps the test's file");
+        assert_eq!(super::spawn(|| super::spawn(super::test_config_path).join().unwrap()).join().unwrap(), mine, "and its workers too");
+        if std::env::var_os("KIRI_SHARE_CONFIG").is_none() {
+            assert_eq!(super::spawn(|| super::config_path().unwrap()).join().unwrap(), mine);
+        }
+    }
+
+    #[test]
+    fn discover_asks_the_sign_in_server_without_a_token() {
+        let cfg = super::Config { server: Some("cloud.example.com:8443".into()), token: Some("ks_secret".into()), login: Some("ada".into()), device: "d".into() };
+        let (srv, path, token) = super::discover_request(&cfg, " ada+x@acme.dev ");
+        assert_eq!(token, None, "never a token, even signed in");
+        assert_eq!(path, "/v1/sso/discover?email=ada%2Bx%40acme.dev");
+        if std::env::var_os("KIRI_SHARE_SERVER").is_none() {
+            assert_eq!((srv.host.as_str(), srv.port), ("cloud.example.com", 8443), "the person's own server");
+            let (srv, ..) = super::discover_request(&super::Config::default(), "a@b.co");
+            assert_eq!(srv.host, "edge.runkiri.com", "Kiri Cloud's by default");
+        }
+    }
+
+    #[test]
+    fn discovery_reads_only_plain_fields() {
+        use super::parse_discovery;
+        use serde_json::json;
+        let d = parse_discovery(&json!({"sso": true, "team": {"name": "Acme", "slug": "acme"}, "start_url": "https://x/v1/orgs/1/sso/start", "provider": "Okta"}));
+        assert_eq!((d.sso, d.team.as_ref().map(|t| t.slug.as_str()), d.provider.as_deref()), (true, Some("acme"), Some("Okta")));
+        assert_eq!(parse_discovery(&json!({"sso": true, "team": {"name": "Acme", "slug": "acme"}})).provider, None);
+        // No team, or a slug that isn't one: nothing found.
+        assert_eq!(parse_discovery(&json!({"sso": true, "provider": "Okta"})), super::Discovery::default());
+        assert_eq!(parse_discovery(&json!({"sso": true, "team": {"slug": "<b>x</b>"}})), super::Discovery::default());
+        // Control characters go; a missing name falls back to the slug.
+        let d = parse_discovery(&json!({"sso": true, "team": {"slug": "Acme", "name": "Ac\u{7}me"}, "provider": "\u{0}"}));
+        assert_eq!((d.team.as_ref().map(|t| (t.slug.as_str(), t.name.as_str())), d.provider), (Some(("acme", "Acme")), None));
+        assert_eq!(parse_discovery(&json!({"sso": false, "team": {"slug": "acme"}})).team.map(|t| t.name), Some("acme".into()));
+        for good in ["ada@acme.dev", " ada@acme.co.uk "] {
+            assert!(super::plausible_email(good), "{good}");
+        }
+        for bad in ["ada", "@acme.dev", "ada@acme", "ada@.acme.dev", "ada@acme.dev.", "a da@acme.dev", "ada@@acme.dev"] {
+            assert!(!super::plausible_email(bad), "{bad}");
+        }
+        assert_eq!(super::encode_query_component("ada+x@acme.dev"), "ada%2Bx%40acme.dev");
+        let e = super::sso_discover("not an email").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn a_name_waiting_for_review_is_pending() {
@@ -2650,5 +3987,570 @@ mod tests {
         assert!(!leftover_tmp());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 { TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3f) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    fn basic_header(user: &str, pass: &str) -> String {
+        format!("Basic {}", encode_b64(format!("{user}:{pass}").as_bytes()))
+    }
+
+    struct FakeEdge {
+        srv: rustls::ServerConnection,
+        sock: TcpStream,
+        plain: Vec<u8>,
+        stop: Arc<Stopper>,
+        ev_rx: mpsc::Receiver<Event>,
+        loop_thread: Option<JoinHandle<End>>,
+    }
+
+    impl FakeEdge {
+        fn start(target_addr: String, auth: Option<ShareAuth>) -> Self {
+            let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+            let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap();
+            srv_cfg.alpn_protocols = vec![proto::ALPN.to_vec()];
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert_der).unwrap();
+            let mut cli_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cli_cfg.alpn_protocols = vec![proto::ALPN.to_vec()];
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept_thread = std::thread::spawn(move || listener.accept().unwrap().0);
+            let mut client_sock = TcpStream::connect(addr).unwrap();
+            let mut server_sock = accept_thread.join().unwrap();
+            let _ = client_sock.set_nodelay(true);
+            let _ = server_sock.set_nodelay(true);
+            let _ = client_sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = server_sock.set_read_timeout(Some(Duration::from_secs(5)));
+
+            let mut server_tls = rustls::ServerConnection::new(Arc::new(srv_cfg)).unwrap();
+            let mut client_tls = rustls::ClientConnection::new(Arc::new(cli_cfg), ServerName::try_from("localhost").unwrap()).unwrap();
+            let srv_hs = std::thread::spawn(move || {
+                while server_tls.is_handshaking() {
+                    server_tls.complete_io(&mut server_sock).unwrap();
+                }
+                (server_tls, server_sock)
+            });
+            while client_tls.is_handshaking() {
+                client_tls.complete_io(&mut client_sock).unwrap();
+            }
+            let (server_tls, server_sock) = srv_hs.join().unwrap();
+            client_tls.set_buffer_limit(None);
+
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let stop = Arc::new(Stopper::with_auth(auth));
+            *stop.sock.lock().unwrap() = Some(client_sock.try_clone().unwrap());
+            let mut reader = client_sock.try_clone().unwrap();
+            let sess = Arc::new(Session {
+                tls: Mutex::new(client_tls),
+                sock: client_sock,
+                streams: Mutex::new(HashMap::new()),
+                target: Target { addr: target_addr, label: "app".into(), display: "app".into() },
+                on_event: Arc::new(move |ev| {
+                    let _ = ev_tx.send(ev);
+                }),
+                offline_notice: Mutex::new(None),
+                token: "tok".into(),
+                device: "dev".into(),
+                srv: Server { host: "localhost".into(), dial: addr.to_string(), port: addr.port() },
+                lanes: Lanes::default(),
+                stop: stop.clone(),
+            });
+            *stop.active.lock().unwrap() = Some(Arc::downgrade(&sess));
+            let loop_sess = sess.clone();
+            let loop_thread = std::thread::spawn(move || {
+                let mut welcomed = None;
+                read_loop(&loop_sess, &mut reader, &mut welcomed)
+            });
+
+            Self { srv: server_tls, sock: server_sock, plain: Vec::new(), stop, ev_rx, loop_thread: Some(loop_thread) }
+        }
+
+        fn send_msg(&mut self, msg: Msg<'_>) {
+            let mut buf = Vec::new();
+            msg.encode(&mut buf);
+            let mut slice = buf.as_slice();
+            while !slice.is_empty() {
+                let n = self.srv.writer().write(slice).unwrap();
+                slice = &slice[n..];
+                while self.srv.wants_write() {
+                    self.srv.write_tls(&mut self.sock).unwrap();
+                }
+            }
+        }
+
+        fn open_stream(&mut self, stream: u32) {
+            self.send_msg(Msg::Open { stream, remote: "127.0.0.1" });
+        }
+
+        fn next_frame(&mut self) -> Option<Vec<u8>> {
+            let mut raw = [0u8; 16 * 1024];
+            loop {
+                if self.plain.len() >= 4
+                    && let Ok(len) = proto::frame_len(self.plain[..4].try_into().unwrap())
+                    && self.plain.len() >= len
+                {
+                    let frame = self.plain[..len].to_vec();
+                    self.plain.drain(..len);
+                    return Some(frame);
+                }
+                let n = match self.sock.read(&mut raw) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => n,
+                };
+                let mut input = &raw[..n];
+                while !input.is_empty() {
+                    self.srv.read_tls(&mut input).unwrap();
+                    self.srv.process_new_packets().unwrap();
+                    match self.srv.reader().read_to_end(&mut self.plain) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => panic!("edge tls read failed: {e}"),
+                    }
+                }
+                while self.srv.wants_write() {
+                    let _ = self.srv.write_tls(&mut self.sock);
+                }
+            }
+        }
+
+        fn read_stream_to_end(&mut self, target_stream: u32) -> (Vec<u8>, bool) {
+            let mut out = Vec::new();
+            let mut was_reset = false;
+            while let Some(frame) = self.next_frame() {
+                match proto::decode(&frame).unwrap() {
+                    Msg::Data { stream, data } if stream == target_stream => out.extend_from_slice(data),
+                    Msg::Close { stream } if stream == target_stream => break,
+                    Msg::Reset { stream } if stream == target_stream => {
+                        was_reset = true;
+                        break;
+                    }
+                    Msg::Window { .. } => {}
+                    _ => {}
+                }
+            }
+            (out, was_reset)
+        }
+
+        fn read_until(&mut self, target_stream: u32, needle: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            while let Some(frame) = self.next_frame() {
+                match proto::decode(&frame).unwrap() {
+                    Msg::Data { stream, data } if stream == target_stream => {
+                        out.extend_from_slice(data);
+                        if out.windows(needle.len()).any(|w| w == needle) {
+                            break;
+                        }
+                    }
+                    Msg::Close { stream } | Msg::Reset { stream } if stream == target_stream => break,
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        fn next_request_event(&self) -> Request {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(ev) = self.ev_rx.recv_timeout(Duration::from_millis(50))
+                    && let Event::Request(r) = ev
+                {
+                    return r;
+                }
+            }
+            panic!("timed out waiting for Event::Request");
+        }
+    }
+
+    impl Drop for FakeEdge {
+        fn drop(&mut self) {
+            *self.stop.stopped.lock().unwrap() = true;
+            self.stop.cv.notify_all();
+            let _ = self.sock.shutdown(Shutdown::Both);
+            if let Some(s) = self.stop.sock.lock().unwrap().as_ref() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            if let Some(t) = self.loop_thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    #[test]
+    fn share_auth_parsing_and_debug_redaction() {
+        assert!(ShareAuth::parse("").is_err());
+        assert!(ShareAuth::parse("alice:").is_err());
+        assert!(ShareAuth::parse("bad\rpass").is_err());
+        assert!(ShareAuth::parse("bad\npass").is_err());
+        assert!(ShareAuth::parse("bad\0pass").is_err());
+
+        let up = ShareAuth::parse("alice:s3cr3t:colon").unwrap();
+        assert!(up.matches_header(&basic_header("alice", "s3cr3t:colon")));
+        assert!(!up.matches_header(&basic_header("bob", "s3cr3t:colon")));
+        assert!(!up.matches_header(&basic_header("alice", "wrong")));
+
+        let passcode = ShareAuth::parse("pass-99").unwrap();
+        assert!(passcode.matches_header(&basic_header("", "pass-99")));
+        assert!(passcode.matches_header(&basic_header("anyone", "pass-99")));
+        assert!(!passcode.matches_header(&basic_header("anyone", "pass-98")));
+
+        let opts = Options { target: Target::default(), name: Some("app".into()), app: true, auth: Some(up.clone()) };
+        let dbg = format!("{up:?} {opts:?}");
+        assert!(!dbg.contains("s3cr3t"), "Debug must redact credentials: {dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+
+        let stop = Arc::new(Stopper::with_auth(Some(passcode)));
+        let dbg_stop = format!("{stop:?}");
+        assert!(!dbg_stop.contains("pass-99"), "Stopper Debug must redact passcode: {dbg_stop}");
+    }
+
+    #[test]
+    fn ct_eq_and_basic_auth_header_validation() {
+        assert!(ct_eq(b"secret", b"secret"));
+        assert!(!ct_eq(b"secret", b"secre"));
+        assert!(!ct_eq(b"secret", b"secrets"));
+        assert!(!ct_eq(b"secret", b"secreX"));
+        assert!(ct_eq(b"", b""));
+
+        let auth = ShareAuth::parse("pass123").unwrap();
+        let valid_b64 = encode_b64(b":pass123");
+        assert!(auth.matches_header(&format!("Basic {valid_b64}")));
+        assert!(auth.matches_header(&format!("\t bAsIc \t {valid_b64} \t")));
+
+        // Scheme errors and malformed Base64 must fail cleanly.
+        assert!(!auth.matches_header(&format!("Bearer {valid_b64}")));
+        assert!(!auth.matches_header(&valid_b64));
+        assert!(!auth.matches_header("Basic "));
+        assert!(!auth.matches_header(&format!("Basic {}", encode_b64(b"nocolon"))));
+        // Unpadded or trailing non-zero bits or mid-string '=' must be rejected.
+        assert!(!auth.matches_header("Basic YT1i")); // "a=b" has 4 chars? No, strip padding test:
+        assert!(!auth.matches_header("Basic cGFzcw")); // unpadded "pass"
+        assert!(!auth.matches_header("Basic c==c"));
+        assert!(!auth.matches_header("Basic cGFz!"));
+        assert!(decode_base64_strict("YWI=").is_some());
+        // Non-canonical trailing bits in 2-byte padded group: 'a','b' with bottom 2 bits non-zero
+        assert!(decode_base64_strict("YWL=").is_none());
+    }
+
+    #[test]
+    fn cli_parse_share_args_auth() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let parsed = parse_share_args(&s(&["3000", "--auth", "alice:secret"])).unwrap();
+        assert_eq!(parsed.target, "3000");
+        assert_eq!(parsed.auth, Some(ShareAuth::parse("alice:secret").unwrap()));
+
+        let parsed = parse_share_args(&s(&["--auth=secret123", "--no-reserve", "--json", "web", "myapp"])).unwrap();
+        assert_eq!(parsed.target, "web");
+        assert_eq!(parsed.name.as_deref(), Some("myapp"));
+        assert!(parsed.no_reserve && parsed.json);
+        assert_eq!(parsed.auth, Some(ShareAuth::parse("secret123").unwrap()));
+
+        assert!(parse_share_args(&s(&["3000", "--auth", ""])).is_err());
+        assert!(parse_share_args(&s(&["3000", "--auth="])).is_err());
+        assert!(parse_share_args(&s(&["3000", "--auth", "alice:"])).is_err());
+        assert!(parse_share_args(&s(&["3000", "--auth"])).is_err());
+        assert!(parse_share_args(&s(&["3000", "--unknown"])).is_err());
+        assert!(USAGE.contains("--auth"));
+    }
+
+    #[test]
+    fn auth_proxy_blocks_unauthenticated_before_dialing_local() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let _srv = std::thread::spawn(move || {
+            for _ in listener.incoming().flatten() {
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let mut edge = FakeEdge::start(addr, Some(ShareAuth::parse("alice:topsecret").unwrap()));
+        let wrong_user = basic_header("bob", "topsecret");
+        let wrong_pass = basic_header("alice", "bad");
+        let valid = basic_header("alice", "topsecret");
+        let bad_cases = [
+            "GET /private HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            format!("GET /private HTTP/1.1\r\nHost: x\r\nAuthorization: {wrong_user}\r\n\r\n"),
+            format!("GET /private HTTP/1.1\r\nHost: x\r\nAuthorization: {wrong_pass}\r\n\r\n"),
+            "GET /private HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n".to_owned(),
+            "GET /private HTTP/1.1\r\nHost: x\r\nAuthorization: Basic !!!\r\n\r\n".to_owned(),
+            format!("GET /private HTTP/1.1\r\nHost: x\r\nAuthorization: {wrong_pass}\r\nAuthorization: {valid}\r\n\r\n"),
+            format!("GET /private HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\nAuthorization: {wrong_pass}\r\n\r\n"),
+        ];
+
+        for (idx, req) in bad_cases.iter().enumerate() {
+            let sid = (idx + 1) as u32;
+            edge.open_stream(sid);
+            edge.send_msg(Msg::Data { stream: sid, data: req.as_bytes() });
+            edge.send_msg(Msg::Close { stream: sid });
+            let (resp, was_reset) = edge.read_stream_to_end(sid);
+            assert!(!was_reset, "case {idx}: expected clean 401 response");
+            let text = std::str::from_utf8(&resp).unwrap();
+            assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "case {idx}: {text}");
+            assert!(text.contains("WWW-Authenticate: Basic realm=\"Kiri Share\", charset=\"UTF-8\"\r\n"));
+            assert!(text.contains("\r\nConnection: close\r\n"));
+            assert!(text.ends_with("\r\n\r\nUnauthorized\n"));
+            let ev = edge.next_request_event();
+            assert_eq!((ev.method.as_str(), ev.path.as_str(), ev.status), ("GET", "/private", 401));
+        }
+
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "local service must never receive a connection on auth failures");
+    }
+
+    #[test]
+    fn auth_proxy_forwards_valid_request_strips_header_and_blocks_keepalive() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let rec_srv = received.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if find_header_end(&buf).is_some() {
+                        break;
+                    }
+                }
+                rec_srv.lock().unwrap().push(buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\nok");
+                // Read briefly after response to confirm any second pipelined request never reaches local.
+                let mut trailing = Vec::new();
+                let _ = s.set_read_timeout(Some(Duration::from_millis(120)));
+                let _ = s.read_to_end(&mut trailing);
+                let _ = done_tx.send(trailing);
+            }
+        });
+
+        let mut edge = FakeEdge::start(addr, Some(ShareAuth::parse("secret123").unwrap()));
+        // Split headers across multiple chunks, lowercase header & scheme, empty username in passcode mode,
+        // keep-alive header + pipelined 2nd request without Authorization.
+        let hdr = format!(
+            "GET /ok HTTP/1.1\r\nHost: localhost\r\nconnection: keep-alive\r\nKeep-Alive: timeout=5\r\nX-Test: yes\r\nauthorization:   basic {}\t\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            encode_b64(b":secret123")
+        );
+        edge.open_stream(1);
+        for chunk in hdr.as_bytes().chunks(13) {
+            edge.send_msg(Msg::Data { stream: 1, data: chunk });
+        }
+        // Send another pipelined request later on the same stream.
+        edge.send_msg(Msg::Data { stream: 1, data: b"GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n" });
+        edge.send_msg(Msg::Close { stream: 1 });
+
+        let (resp, was_reset) = edge.read_stream_to_end(1);
+        assert!(!was_reset);
+        let resp_str = std::str::from_utf8(&resp).unwrap();
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_str}");
+        assert!(resp_str.contains("Connection: close\r\n"), "{resp_str}");
+        assert!(!resp_str.to_ascii_lowercase().contains("keep-alive"), "{resp_str}");
+        assert!(resp_str.ends_with("\r\n\r\nok"), "{resp_str}");
+
+        let trailing = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(trailing.is_empty(), "pipelined post-request bytes must never reach local: {:?}", String::from_utf8_lossy(&trailing));
+
+        let recs = received.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        let req_str = std::str::from_utf8(&recs[0]).unwrap();
+        assert!(!req_str.to_ascii_lowercase().contains("authorization:"), "Authorization must be stripped: {req_str}");
+        assert!(!req_str.contains("secret123") && !req_str.contains(&encode_b64(b":secret123")));
+        assert!(req_str.contains("Connection: close\r\n"), "{req_str}");
+        assert!(req_str.contains("X-Test: yes\r\n"), "{req_str}");
+        assert!(!req_str.contains("/smuggled"), "{req_str}");
+
+        let ev = edge.next_request_event();
+        assert_eq!((ev.method.as_str(), ev.path.as_str(), ev.status), ("GET", "/ok", 200));
+    }
+
+    #[test]
+    fn auth_proxy_forwards_chunked_body_and_blocks_post_body_smuggling() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = Vec::new();
+                let _ = s.read_to_end(&mut req);
+                let _ = s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\n\r\ndone");
+                let _ = tx.send(req);
+            }
+        });
+
+        let mut edge = FakeEdge::start(addr, Some(ShareAuth::parse("secret").unwrap()));
+        let mut payload = format!(
+            "POST /upload HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-End: 1\r\n\r\n",
+            basic_header("bob", "secret")
+        )
+        .into_bytes();
+        payload.extend_from_slice(b"GET /evil HTTP/1.1\r\nHost: x\r\n\r\n");
+
+        edge.open_stream(1);
+        edge.send_msg(Msg::Data { stream: 1, data: &payload });
+        let (resp, _) = edge.read_stream_to_end(1);
+        assert!(std::str::from_utf8(&resp).unwrap().starts_with("HTTP/1.1 201 Created"));
+
+        let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let req_str = std::str::from_utf8(&req).unwrap();
+        assert!(req_str.contains("5\r\nhello\r\n0\r\nX-End: 1\r\n\r\n"), "{req_str}");
+        assert!(!req_str.contains("/evil"), "post-chunked pipelined request must be blocked: {req_str}");
+    }
+
+    #[test]
+    fn auth_proxy_websocket_upgrade_and_rejected_upgrade_smuggling() {
+        // Case A: valid Upgrade -> 101 Switching Protocols relays raw bidirectional data.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (req_tx, req_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut incoming = listener.incoming();
+            // Connection 1: genuine WebSocket 101 upgrade.
+            if let Some(Ok(mut s)) = incoming.next() {
+                let mut head = Vec::new();
+                let mut b = [0u8; 512];
+                while let Ok(n) = s.read(&mut b) {
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&b[..n]);
+                    if find_header_end(&head).is_some() {
+                        break;
+                    }
+                }
+                let _ = req_tx.send(String::from_utf8_lossy(&head).into_owned());
+                let _ = s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+                let mut msg = [0u8; 64];
+                let n = s.read(&mut msg).unwrap();
+                if &msg[..n] == b"ping" {
+                    let _ = s.write_all(b"pong");
+                }
+            }
+            // Connection 2: server refuses Upgrade (responds 200 OK instead of 101).
+            if let Some(Ok(mut s)) = incoming.next() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno");
+                let mut rest = Vec::new();
+                let _ = s.read_to_end(&mut rest);
+                let _ = req_tx.send(String::from_utf8_lossy(&rest).into_owned());
+            }
+        });
+
+        let mut edge = FakeEdge::start(addr, Some(ShareAuth::parse("ws-pass").unwrap()));
+        // Unauthenticated WebSocket request must get 401 and zero local hits.
+        edge.open_stream(1);
+        edge.send_msg(Msg::Data {
+            stream: 1,
+            data: b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        });
+        edge.send_msg(Msg::Close { stream: 1 });
+        let (resp1, _) = edge.read_stream_to_end(1);
+        assert!(std::str::from_utf8(&resp1).unwrap().starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // Authenticated WebSocket upgrade + bidirectional frame relay.
+        let hs = format!(
+            "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nAuthorization: {}\r\n\r\n",
+            basic_header("", "ws-pass")
+        );
+        edge.open_stream(2);
+        edge.send_msg(Msg::Data { stream: 2, data: hs.as_bytes() });
+        let hs_resp = edge.read_until(2, b"\r\n\r\n");
+        let hs_resp_str = std::str::from_utf8(&hs_resp).unwrap();
+        assert!(hs_resp_str.starts_with("HTTP/1.1 101 Switching Protocols"), "{hs_resp_str}");
+        assert!(hs_resp_str.contains("Connection: Upgrade\r\n"), "{hs_resp_str}");
+
+        let seen_hs = req_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!seen_hs.to_ascii_lowercase().contains("authorization:"), "{seen_hs}");
+        assert!(seen_hs.contains("Connection: keep-alive, Upgrade\r\n"), "{seen_hs}");
+
+        edge.send_msg(Msg::Data { stream: 2, data: b"ping" });
+        let (ws_echo, _) = edge.read_stream_to_end(2);
+        assert_eq!(&ws_echo, b"pong");
+
+        // Case B: smuggling attempt where client sends Upgrade + pipelined GET /secret, server refuses with 200 OK.
+        let smuggle = format!(
+            "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAuthorization: {}\r\n\r\nGET /secret HTTP/1.1\r\nHost: x\r\n\r\n",
+            basic_header("", "ws-pass")
+        );
+        edge.open_stream(3);
+        edge.send_msg(Msg::Data { stream: 3, data: smuggle.as_bytes() });
+        edge.send_msg(Msg::Close { stream: 3 });
+        let (resp3, _) = edge.read_stream_to_end(3);
+        let resp3_str = std::str::from_utf8(&resp3).unwrap();
+        assert!(resp3_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp3_str.contains("Connection: close\r\n"));
+        let trailing = req_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!trailing.contains("/secret"), "rejected upgrade must block pipelined GET /secret: {trailing}");
+    }
+
+    #[test]
+    fn auth_proxy_live_toggle_via_handle_resets_and_enforces() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let mut s = s;
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nopen");
+            }
+        });
+
+        let mut edge = FakeEdge::start(addr, None);
+        let auth_h = ShareAuthHandle { stop: edge.stop.clone() };
+
+        // 1. Unprotected initially -> 200 OK without Authorization.
+        edge.open_stream(1);
+        edge.send_msg(Msg::Data { stream: 1, data: b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n" });
+        edge.send_msg(Msg::Close { stream: 1 });
+        let (r1, _) = edge.read_stream_to_end(1);
+        assert!(std::str::from_utf8(&r1).unwrap().starts_with("HTTP/1.1 200 OK"));
+
+        // 2. Enable protection live -> unauthenticated request gets 401.
+        auth_h.set(Some(ShareAuth::parse("live-pass").unwrap()));
+        edge.open_stream(2);
+        edge.send_msg(Msg::Data { stream: 2, data: b"GET /b HTTP/1.1\r\nHost: x\r\n\r\n" });
+        edge.send_msg(Msg::Close { stream: 2 });
+        let (r2, _) = edge.read_stream_to_end(2);
+        assert!(std::str::from_utf8(&r2).unwrap().starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // 3. Disable protection live -> unauthenticated request passes again.
+        auth_h.set(None);
+        edge.open_stream(3);
+        edge.send_msg(Msg::Data { stream: 3, data: b"GET /c HTTP/1.1\r\nHost: x\r\n\r\n" });
+        edge.send_msg(Msg::Close { stream: 3 });
+        let (r3, _) = edge.read_stream_to_end(3);
+        assert!(std::str::from_utf8(&r3).unwrap().starts_with("HTTP/1.1 200 OK"));
     }
 }

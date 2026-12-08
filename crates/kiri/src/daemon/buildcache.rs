@@ -119,7 +119,7 @@ impl Selection {
     /// Read from a `/build/prune` whose filters builder.rs has checked.
     pub fn of(req: &Request, f: &Filters) -> Result<Selection, Error> {
         let one = |k: &str| f.values(k).and_then(|v| v.first()).cloned();
-        let flag = |k: &str| f.bool(k) == Some(true) || f.values(k).is_some_and(|v| v.iter().any(String::is_empty));
+        let flag = |k: &str| f.bool(k) == Ok(Some(true)) || f.values(k).is_some_and(|v| v.iter().any(String::is_empty));
         let mut cut = None;
         for key in ["until", "unused-for"] {
             if let Some(c) = super::ops::prune_until(f, key)? {
@@ -503,11 +503,11 @@ mod tests {
                     digest: format!("sha256:{}", "1".repeat(64)),
                     index_digest: None,
                     config_digest: cfg.as_str().to_owned(),
-                    layers: vec![kiri_image::Layer {
-                        digest: layer.as_str().to_owned(),
-                        size: 1,
-                        media_type: "application/vnd.oci.image.layer.v1.tar".into(),
-                    }],
+                    layers: vec![kiri_image::Layer::new(
+                        layer.as_str().to_owned(),
+                        1,
+                        "application/vnd.oci.image.layer.v1.tar".into(),
+                    )],
                     size: 0,
                     platform: "linux/amd64".into(),
                     created: String::new(),

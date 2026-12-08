@@ -23,9 +23,25 @@ t("the keys go back too", () => {
   if (ui.view !== "images") throw new Error(ui.view);
   show("containers");
 });
-t("Settings opens Settings", () => {
-  $("strip-settings").click();
+t("Settings is in the strip, not the sidebar, and opens Settings with active styling", () => {
+  const b = document.querySelector(".strip #strip-settings");
+  if (!b) throw new Error("missing #strip-settings in .strip");
+  if (document.querySelector('aside [data-view="settings"]')) throw new Error("Settings still in aside");
+  if (b.getAttribute("aria-label") !== "Settings" || b.title !== "Settings") throw new Error(`label=${b.getAttribute("aria-label")} title=${b.title}`);
+  if (b.getAttribute("aria-pressed") !== "false") throw new Error(`initial aria-pressed=${b.getAttribute("aria-pressed")}`);
+  b.click();
   if (ui.view !== "settings") throw new Error(ui.view);
+  if (b.getAttribute("aria-pressed") !== "true") throw new Error(`active aria-pressed=${b.getAttribute("aria-pressed")}`);
+  if (document.querySelector('aside nav button[aria-current="page"]')) throw new Error("sidebar nav still marked current");
+  show("containers");
+  if (b.getAttribute("aria-pressed") !== "false") throw new Error(`reset aria-pressed=${b.getAttribute("aria-pressed")}`);
+  if (document.querySelector('aside nav button[aria-current="page"]')?.dataset.view !== "containers") throw new Error("containers not restored as current");
+});
+t("⌘, / Ctrl+, opens Settings", () => {
+  show("containers");
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: !(WIN || LINUX), ctrlKey: WIN || LINUX, bubbles: true }));
+  if (ui.view !== "settings") throw new Error(ui.view);
+  if ($("strip-settings").getAttribute("aria-pressed") !== "true") throw new Error("strip-settings not pressed");
   show("containers");
 });
 t("the strip drags the window, its buttons don't", () => {

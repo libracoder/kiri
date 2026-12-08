@@ -136,7 +136,7 @@ pub fn installed() -> bool {
 /// script is what malware droppers do, and Defender quarantined a
 /// kiri-win.exe that carried it (Trojan:Win32/Bearfoos.A!ml).
 pub fn install(on: bool) -> io::Result<()> {
-    let script = crate::setup::verified("kiri-admin.ps1")?;
+    let script = crate::setup::VerifiedScript::open("kiri-admin.ps1")?;
     let mut args = vec!["-Dns", "-Suffix", SUFFIX];
     if !on {
         args.push("-Off");

@@ -381,11 +381,14 @@ struct Moving {
 static MOVE: Mutex<Moving> = Mutex::new(Moving { to: None, phase: "", done: 0, total: 0, error: None });
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static USED_CACHE: Mutex<Option<(PathBuf, Instant, u64)>> = Mutex::new(None);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static LAST_IN_USE: Mutex<Option<u64>> = Mutex::new(None);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static LAST_CAPACITY: Mutex<Option<u64>> = Mutex::new(None);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static RECLAIMING: AtomicBool = AtomicBool::new(false);
 
 /// Persisted non-trimmable VM disk allocation (`<root>/vm/disk-overhead`),
@@ -541,7 +544,6 @@ pub fn refuse_while_moving(w: &mut UnixStream) -> io::Result<()> {
     http::error(w, 503, MOVING_TEXT)
 }
 
-#[cfg(target_os = "macos")]
 fn invalidate_used_cache() {
     *USED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -647,24 +649,39 @@ pub fn report(engine: &Engine) -> Value {
     status_with(root, false, disk)
 }
 
-/// `POST /kiri/storage/reclaim`: trims unused blocks in the VM data disk and
-/// reports host `data.img` allocated bytes before and after.
-#[cfg(target_os = "macos")]
-pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
-    if RECLAIMING.swap(true, Ordering::SeqCst) {
-        return Err(Error::Conflict("Disk reclaim is already running".into()));
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const AUTO_RECLAIM_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct ReclaimGuard;
+
+#[cfg(any(target_os = "macos", test))]
+impl ReclaimGuard {
+    fn try_acquire() -> Option<Self> {
+        (!RECLAIMING.swap(true, Ordering::SeqCst)).then_some(Self)
     }
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            RECLAIMING.store(false, Ordering::SeqCst);
-        }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        RECLAIMING.store(false, Ordering::SeqCst);
     }
-    let _guard = Guard;
-    let t0 = Instant::now();
-    let root = engine.store.root();
-    let before = data_img_allocated(root).unwrap_or(0);
-    let (trimmed, raw_in_use, capacity) = engine.trim_disk().map_err(Error::Io)?;
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn record_trim_result(
+    root: &Path,
+    before: u64,
+    trimmed: u64,
+    raw_in_use: u64,
+    capacity: u64,
+    t0: Instant,
+    auto: bool,
+) -> (u64, u64, u64, u64) {
     // Flush pending VirtioBlock DISCARD hole-punches through XNU/APFS before
     // sampling `st_blocks` so `after` reflects every reclaimed block immediately.
     if let Ok(f) = std::fs::File::open(root.join("vm/data.img")) {
@@ -679,8 +696,9 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     invalidate_used_cache();
     let reclaimed = before.saturating_sub(after);
     let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let msg = if auto { "auto-reclaimed idle VM disk space" } else { "reclaimed VM disk space" };
     crate::diag::info!(
-        "reclaimed VM disk space",
+        msg,
         before = before,
         after = after,
         reclaimed = reclaimed,
@@ -690,6 +708,70 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
         overhead = overhead,
         elapsed_ms = elapsed_ms
     );
+    (after, reclaimed, in_use, elapsed_ms)
+}
+
+/// Runs an online `FITRIM` pass before the VM goes to idle sleep when guest
+/// deletions dirtied `data.img`. Uses `awake_link()` and a bounded RPC timeout
+/// without calling `hold_awake()` or `touch()`, and re-sets `disk_dirty` on
+/// error, cancel, or busy so a later idle cycle retries.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn auto_reclaim_on_idle(engine: &Engine) {
+    if !engine.is_disk_dirty() || moving() || engine.idle_reclaim_blocked() || !engine.has_awake_vm() {
+        return;
+    }
+    if !engine.take_disk_dirty() {
+        return;
+    }
+    let Some(_guard) = ReclaimGuard::try_acquire() else {
+        engine.mark_disk_dirty();
+        return;
+    };
+    if moving() || engine.idle_reclaim_blocked() {
+        engine.mark_disk_dirty();
+        return;
+    }
+    let t0 = Instant::now();
+    let root = engine.store.root();
+    let before = data_img_allocated(root).unwrap_or(0);
+    match engine.try_trim_disk_awake(AUTO_RECLAIM_RPC_TIMEOUT) {
+        Some(Ok((trimmed, raw_in_use, capacity))) => {
+            record_trim_result(root, before, trimmed, raw_in_use, capacity, t0, true);
+        }
+        Some(Err(e)) => {
+            engine.mark_disk_dirty();
+            crate::diag::warn!("idle VM disk reclaim failed; will retry on next idle", error = e);
+        }
+        None => {
+            engine.mark_disk_dirty();
+        }
+    }
+}
+
+/// `POST /kiri/storage/reclaim`: trims unused blocks in the VM data disk and
+/// reports host `data.img` allocated bytes before and after.
+#[cfg(target_os = "macos")]
+pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
+    let Some(_guard) = ReclaimGuard::try_acquire() else {
+        return Err(Error::Conflict("Disk reclaim is already running".into()));
+    };
+    let t0 = Instant::now();
+    engine.prune_layers();
+    let _ = engine.prune_blobs();
+    let root = engine.store.root();
+    let before = data_img_allocated(root).unwrap_or(0);
+    let was_dirty = engine.take_disk_dirty();
+    let (trimmed, raw_in_use, capacity) = match engine.trim_disk() {
+        Ok(v) => v,
+        Err(e) => {
+            if was_dirty {
+                engine.mark_disk_dirty();
+            }
+            return Err(Error::Io(e));
+        }
+    };
+    let (after, reclaimed, in_use, elapsed_ms) = record_trim_result(root, before, trimmed, raw_in_use, capacity, t0, false);
     Ok(json!({
         "before": before,
         "after": after,
@@ -700,18 +782,31 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     }))
 }
 
-/// `POST /kiri/storage/reclaim` on native Linux: no VM disk image to trim.
+/// `POST /kiri/storage/reclaim` on non-macOS hosts: prunes unreferenced host
+/// blobs and unpacked layers first, then returns native Linux or WSL guidance.
 #[cfg(not(target_os = "macos"))]
-pub fn reclaim(_engine: &Engine) -> Result<Value, Error> {
+pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     #[cfg(target_os = "linux")]
     let wsl = super::rofs::is_wsl();
     #[cfg(not(target_os = "linux"))]
     let wsl = false;
-    native_reclaim(wsl)
+    reclaim_non_macos_with(engine, wsl)
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
 const WSL_RECLAIM_CONFLICT: &str = "To reclaim disk space on Windows, open Kiri and choose Settings -> Storage -> Compact disk.";
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn reclaim_non_macos_with(engine: &Engine, wsl: bool) -> Result<Value, Error> {
+    engine.prune_layers();
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    if blob_reclaimed > 0 {
+        invalidate_used_cache();
+    }
+    let mut out = native_reclaim(wsl)?;
+    out["reclaimed"] = json!(blob_reclaimed);
+    Ok(out)
+}
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn native_reclaim(wsl: bool) -> Result<Value, Error> {
@@ -1515,5 +1610,178 @@ mod reclaim_regression_1139 {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_prunes_orphaned_blobs_on_both_wsl_and_native_linux() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-reclaim-blobs-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let put = |data: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let (kept_layer, kept_size) = put(b"kept-image-layer");
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "rootfs": {"type": "layers", "diff_ids": [kept_layer]},
+        });
+        let (cfg_digest, cfg_size) = put(&serde_json::to_vec(&cfg).unwrap());
+        let img = kiri_image::archive::from_config(
+            "kept:1".into(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer::new(
+                kept_layer.clone(),
+                kept_size,
+                "application/vnd.oci.image.layer.v1.tar".into(),
+            )],
+        );
+        engine.store.put_image(img).unwrap();
+
+        // WSL: reclaim still returns 409 WSL_RECLAIM_CONFLICT while sweeping orphan blobs first.
+        let (wsl_orphan, wsl_orphan_size) = put(b"wsl-orphan-blob");
+        let err = reclaim_non_macos_with(&engine, true).unwrap_err();
+        assert!(matches!(err, Error::Conflict(ref msg) if msg == WSL_RECLAIM_CONFLICT));
+        assert!(!engine.store.has_blob(&wsl_orphan, wsl_orphan_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+        assert!(engine.store.has_blob(&cfg_digest, cfg_size));
+
+        // Native Linux: reclaim sweeps orphan blobs and reports freed bytes in `reclaimed`.
+        let (lin_orphan, lin_orphan_size) = put(b"linux-orphan-blob");
+        let res = reclaim_non_macos_with(&engine, false).unwrap();
+        assert_eq!(res["native"], true);
+        assert_eq!(res["reclaimed"], lin_orphan_size);
+        assert!(!engine.store.has_blob(&lin_orphan, lin_orphan_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+
+        // Reclaim also evicts cached layer tars over cap via Engine::prune_blobs while keeping blobs.
+        let (tar_path, tar_pin) = engine
+            .store
+            .layer_tar(&kept_layer, &kept_layer, &mut |w| w.write_all(b"kept-image-layer"))
+            .unwrap();
+        let tar_size = std::fs::metadata(&tar_path).unwrap().len();
+        drop(tar_pin);
+        engine.store.set_layer_tar_cap_bytes(0);
+        let res_evict = reclaim_non_macos_with(&engine, false).unwrap();
+        assert_eq!(res_evict["reclaimed"], tar_size);
+        assert!(!tar_path.exists());
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod auto_reclaim_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static RECLAIM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn auto_reclaim_on_idle_respects_busy_errors_and_never_resets_idle_clock() {
+        let _serial = RECLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *LAST_IN_USE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_CAPACITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        invalidate_used_cache();
+        RECLAIMING.store(false, Ordering::SeqCst);
+
+        let root = std::env::temp_dir().join(format!(
+            "kiri-auto-reclaim-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("vm")).unwrap();
+        std::fs::write(root.join("vm/data.img"), vec![0u8; 4096]).unwrap();
+
+        let engine = super::super::engine::boot_without_vm(&root);
+        engine.set_unstopped_for_test();
+
+        // 1. Sleeping VM (no awake link / no fixture): skips without clearing disk_dirty.
+        engine.mark_disk_dirty();
+        auto_reclaim_on_idle(&engine);
+        assert!(engine.is_disk_dirty(), "sleeping VM must preserve disk_dirty for next wake/idle");
+
+        // Configure test trim fixture on the engine.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let seen_timeout = Arc::new(Mutex::new(None));
+        let c_ref = Arc::clone(&calls);
+        let f_ref = Arc::clone(&fail_next);
+        let t_ref = Arc::clone(&seen_timeout);
+        engine.set_trim_disk_fixture_for_test(Box::new(move |_, timeout| {
+            c_ref.fetch_add(1, Ordering::SeqCst);
+            *t_ref.lock().unwrap() = Some(timeout);
+            if f_ref.load(Ordering::SeqCst) {
+                Err(io::Error::other("simulated trim failure"))
+            } else {
+                Ok((2048, 1024, 65536))
+            }
+        }));
+
+        // 2. Clean disk_dirty == false: does nothing.
+        assert!(engine.take_disk_dirty());
+        auto_reclaim_on_idle(&engine);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 3. Busy engine (hold_awake held): skips and keeps disk_dirty == true.
+        engine.mark_disk_dirty();
+        {
+            let _hold = engine.hold_awake();
+            auto_reclaim_on_idle(&engine);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(engine.is_disk_dirty());
+        }
+
+        // 4. Shared RECLAIMING guard held: skips and re-sets disk_dirty == true.
+        let idle_ts = engine.set_idle_activity_for_test(120);
+        {
+            let _manual = ReclaimGuard::try_acquire().unwrap();
+            auto_reclaim_on_idle(&engine);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(engine.is_disk_dirty());
+        }
+
+        // 5. TrimDisk error: re-sets disk_dirty == true so a later idle cycle retries.
+        fail_next.store(true, Ordering::SeqCst);
+        auto_reclaim_on_idle(&engine);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(engine.is_disk_dirty());
+        assert_eq!(engine.last_activity_for_test(), idle_ts, "failed trim must not touch idle clock");
+
+        // 6. Seed USED_CACHE and verify successful auto_reclaim_on_idle clears it,
+        //    updates LAST_IN_USE/LAST_CAPACITY/disk-overhead, clears disk_dirty,
+        //    and NEVER resets last_activity.
+        let _ = used(&root);
+        assert!(USED_CACHE.lock().unwrap().is_some());
+        fail_next.store(false, Ordering::SeqCst);
+        auto_reclaim_on_idle(&engine);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen_timeout.lock().unwrap(), Some(AUTO_RECLAIM_RPC_TIMEOUT));
+        assert!(!engine.is_disk_dirty());
+        assert_eq!(
+            engine.last_activity_for_test(),
+            idle_ts,
+            "auto_reclaim_on_idle must never call touch() or reset the 60s idle clock"
+        );
+        assert_eq!(*LAST_IN_USE.lock().unwrap(), Some(1024));
+        assert_eq!(*LAST_CAPACITY.lock().unwrap(), Some(65536));
+        assert!(read_disk_overhead(&root).is_some());
+        assert!(USED_CACHE.lock().unwrap().is_none());
+        assert!(!RECLAIMING.load(Ordering::SeqCst));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -85,10 +85,13 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// older agent would take a `layers=` line for a plain bind of the path it
 /// names and mount that path of its own root into the step. 13 added
 /// `run_flags::HOLD_EXEC` and `StartExec`. 14 removed `media_type` from
-/// `LayerBegin` (both host and guest sniff format from the blob's first bytes)
-/// and added verified `diff_id` to `LayerStatus` and `LayerStored` so the host
-/// verifies unpacked guest layers.
-pub const PROTOCOL: u16 = 14;
+/// `layer-unpack`: 14 removed `media_type` from `LayerBegin` (both host and
+/// guest sniff format from the blob's first bytes) and added verified `diff_id`
+/// to `LayerStatus` and `LayerStored` so the host verifies unpacked guest
+/// layers. 15 added `store_id` to `Hello`, `LayerInventoryQuery` /
+/// `LayerInventory`, and `copy_op::PACK_LAYER`: an older agent's `Hello`
+/// lacks `store_id`.
+pub const PROTOCOL: u16 = 15;
 
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
@@ -243,7 +246,7 @@ impl UnpackMeter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
     /// Guest → host, sent once on connect.
-    Hello(Hello),
+    Hello(Hello<'a>),
     /// Either direction; the peer answers with `Pong` carrying the same value.
     Ping(u64),
     Pong(u64),
@@ -441,6 +444,12 @@ pub enum Msg<'a> {
     /// to exec its program once secondary networks are attached. Answered by
     /// `Ack` or `Error`.
     StartExec { id: &'a str },
+    /// Host → guest: list all verified `.done` unpacked layers in the guest
+    /// layer store. Answered by `LayerInventory` or `Error`.
+    LayerInventoryQuery,
+    /// Guest → host: one `<hex>\t<diff_id>\t<unpacked_bytes>` line per `.done`
+    /// layer in `<paths.layers>` (omitting `.staging` leftovers).
+    LayerInventory(StrList<'a>),
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -537,6 +546,12 @@ pub mod copy_op {
     /// without reading file bodies or generating a tar stream.
     /// Answers `CopyDone`, `folder_times` chunks, empty chunk, `CopyDone`.
     pub const STEP_ADOPT_EPHEMERAL: u8 = 14;
+    /// Packs an already-unpacked verified guest layer (`layers/<hex>`) back
+    /// into an OCI layer tar stream over `COPY_PORT` (`id` = layer digest or
+    /// 64-hex): validates `<hex>.done` exists, chroots into `layers/<hex>`,
+    /// answers `CopyDone`, streams deterministic OCI tar chunks + `0u32`, then
+    /// `CopyDone` (or `Error`).
+    pub const PACK_LAYER: u8 = 15;
 }
 
 pub mod copy_flags {
@@ -697,7 +712,7 @@ pub struct Stats {
 
 /// What the guest knows about its own boot, in nanoseconds of CLOCK_BOOTTIME.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Hello {
+pub struct Hello<'a> {
     pub protocol: u16,
     /// When PID 1 started running.
     pub init_start_ns: u64,
@@ -706,6 +721,8 @@ pub struct Hello {
     /// MemTotal and MemAvailable from /proc/meminfo, in KiB.
     pub mem_total_kib: u64,
     pub mem_available_kib: u64,
+    /// Persistent 32-hex store identifier from `<DATA>/.store-id`.
+    pub store_id: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1165,6 +1182,8 @@ pub mod kind {
     pub const TRIM_DISK: u16 = 87;
     pub const DISK_TRIMMED: u16 = 88;
     pub const START_EXEC: u16 = 89;
+    pub const LAYER_INVENTORY_QUERY: u16 = 90;
+    pub const LAYER_INVENTORY: u16 = 91;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1287,6 +1306,11 @@ pub fn encode_usage<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
     frame(out, kind::USAGE, |out| StrList::put_capped(out, lines, MAX_BODY));
 }
 
+/// Encodes a `LayerInventory` reply from the sender's `<hex>\t<diff_id>\t<unpacked_bytes>` lines.
+pub fn encode_layer_inventory<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
+    frame(out, kind::LAYER_INVENTORY, |out| StrList::put_capped(out, lines, MAX_BODY));
+}
+
 /// Encodes a `Top` reply from the sender's lines.
 pub fn encode_top<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
     frame(out, kind::TOP, |out| StrList::put_capped(out, lines, MAX_BODY));
@@ -1396,6 +1420,7 @@ impl Msg<'_> {
                 for v in [h.init_start_ns, h.ready_ns, h.mem_total_kib, h.mem_available_kib] {
                     put_u64(o, v);
                 }
+                put_str(o, h.store_id);
             }),
             Msg::Ping(v) => frame(out, kind::PING, |o| put_u64(o, v)),
             Msg::Pong(v) => frame(out, kind::PONG, |o| put_u64(o, v)),
@@ -1605,6 +1630,11 @@ impl Msg<'_> {
                 put_u64(o, capacity);
             }),
             Msg::StartExec { id } => frame(out, kind::START_EXEC, |o| put_str(o, id)),
+            Msg::LayerInventoryQuery => frame(out, kind::LAYER_INVENTORY_QUERY, |_| {}),
+            Msg::LayerInventory(lines) => frame(out, kind::LAYER_INVENTORY, |o| {
+                put_u32(o, lines.count);
+                o.extend_from_slice(lines.raw);
+            }),
             Msg::Listening(lines) => frame(out, kind::LISTENING, |o| {
                 put_u32(o, lines.count);
                 o.extend_from_slice(lines.raw);
@@ -1744,13 +1774,15 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
     let kind = u16::from_le_bytes([frame[4], frame[5]]);
     let mut r = Reader { buf: &frame[HEADER..], pos: 0 };
     Ok(match kind {
-        kind::HELLO => Msg::Hello(Hello {
-            protocol: r.u16()?,
-            init_start_ns: r.u64()?,
-            ready_ns: r.u64()?,
-            mem_total_kib: r.u64()?,
-            mem_available_kib: r.u64()?,
-        }),
+        kind::HELLO => {
+            let protocol = r.u16()?;
+            let init_start_ns = r.u64()?;
+            let ready_ns = r.u64()?;
+            let mem_total_kib = r.u64()?;
+            let mem_available_kib = r.u64()?;
+            let store_id = if protocol >= 15 || r.remaining() > 0 { r.str()? } else { "" };
+            Msg::Hello(Hello { protocol, init_start_ns, ready_ns, mem_total_kib, mem_available_kib, store_id })
+        }
         kind::PING => Msg::Ping(r.u64()?),
         kind::PONG => Msg::Pong(r.u64()?),
         kind::SHUTDOWN => Msg::Shutdown,
@@ -1927,6 +1959,8 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::TRIM_DISK => Msg::TrimDisk,
         kind::DISK_TRIMMED => Msg::DiskTrimmed { trimmed: r.u64()?, in_use: r.u64()?, capacity: r.u64()? },
         kind::START_EXEC => Msg::StartExec { id: r.str()? },
+        kind::LAYER_INVENTORY_QUERY => Msg::LayerInventoryQuery,
+        kind::LAYER_INVENTORY => Msg::LayerInventory(r.list()?),
         kind::NET_ATTACH => Msg::NetAttach {
             id: r.str()?,
             ifname: r.str()?,
@@ -2006,7 +2040,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        round(Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4 }));
+        round(Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4, store_id: "0123456789abcdef0123456789abcdef" }));
         round(Msg::Ping(7));
         round(Msg::Pong(7));
         round(Msg::Shutdown);
@@ -2135,7 +2169,7 @@ mod tests {
         const { assert!(PROTOCOL >= 8) };
         for old in [0, 6, 7, PROTOCOL + 1] {
             let mut buf = Vec::new();
-            Msg::Hello(Hello { protocol: old, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4 }).encode(&mut buf);
+            Msg::Hello(Hello { protocol: old, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4, store_id: "0123456789abcdef0123456789abcdef" }).encode(&mut buf);
             let Msg::Hello(h) = decode(&buf).unwrap() else { panic!() };
             let e = check_protocol(h.protocol).unwrap_err().to_string();
             assert!(e.contains(&format!("protocol {old}")) && e.contains(&format!("speaks {PROTOCOL}")), "{e}");
@@ -2158,7 +2192,7 @@ mod tests {
         // that speaks 5, which never answers `starting`).
         const { assert!(PROTOCOL >= 6) };
         let mut buf = Vec::new();
-        Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4 }).encode(&mut buf);
+        Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4, store_id: "" }).encode(&mut buf);
         let Msg::Hello(h) = decode(&buf).unwrap() else { panic!() };
         assert_eq!(h.protocol, PROTOCOL);
     }
@@ -2169,9 +2203,61 @@ mod tests {
         // it (guest.rs compares the Hello's version with this one).
         const { assert!(PROTOCOL >= 5) };
         let mut buf = Vec::new();
-        Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4 }).encode(&mut buf);
+        Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4, store_id: "" }).encode(&mut buf);
         let Msg::Hello(h) = decode(&buf).unwrap() else { panic!() };
         assert_eq!(h.protocol, PROTOCOL);
+    }
+
+    #[test]
+    fn hello_store_id_layer_inventory_and_pack_layer_protocol_15() {
+        const { assert!(PROTOCOL >= 15) };
+        assert_eq!(copy_op::PACK_LAYER, 15);
+
+        let store_id = "deadbeef0123456789abcdef00112233";
+        round(Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 10, ready_ns: 20, mem_total_kib: 30, mem_available_kib: 40, store_id }));
+
+        // A protocol-14 Hello without trailing store_id decodes cleanly so
+        // check_protocol rejects it with ProtocolMismatch instead of Truncated.
+        let mut legacy = Vec::new();
+        frame(&mut legacy, kind::HELLO, |o| {
+            o.extend_from_slice(&14u16.to_le_bytes());
+            for v in [10u64, 20, 30, 40] {
+                put_u64(o, v);
+            }
+        });
+        let Msg::Hello(h14) = decode(&legacy).unwrap() else { panic!() };
+        assert_eq!((h14.protocol, h14.store_id), (14, ""));
+        assert!(check_protocol(h14.protocol).is_err());
+
+        // A protocol-15 Hello truncated before store_id fails decoding.
+        let mut trunc = Vec::new();
+        frame(&mut trunc, kind::HELLO, |o| {
+            o.extend_from_slice(&PROTOCOL.to_le_bytes());
+            for v in [10u64, 20, 30, 40] {
+                put_u64(o, v);
+            }
+        });
+        assert_eq!(decode(&trunc), Err(DecodeError::Truncated));
+
+        // LayerInventoryQuery and LayerInventory round-trip.
+        round(Msg::LayerInventoryQuery);
+        let mut inv = Vec::new();
+        let entries = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tsha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\t4096",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\t\t8192",
+        ];
+        encode_layer_inventory(&mut inv, &entries);
+        let Msg::LayerInventory(list) = decode(&inv).unwrap() else { panic!() };
+        assert_eq!(list.iter().collect::<Vec<_>>(), entries);
+        let mut again = Vec::new();
+        Msg::LayerInventory(list).encode(&mut again);
+        assert_eq!(inv, again);
+
+        // copy_op::PACK_LAYER Copy frame round-trip.
+        let mut copy_buf = Vec::new();
+        encode_copy::<&str>(&mut copy_buf, copy_op::PACK_LAYER, "sha256:0123", "", 0, &[], &[]);
+        let Msg::Copy(spec) = decode(&copy_buf).unwrap() else { panic!() };
+        assert_eq!((spec.op, spec.id, spec.path, spec.flags), (copy_op::PACK_LAYER, "sha256:0123", "", 0));
     }
 
     #[test]
@@ -2340,6 +2426,7 @@ mod tests {
             kind::DISK_USAGE_QUERY,
             kind::TRIM_DISK,
             kind::START_EXEC,
+            kind::LAYER_INVENTORY_QUERY,
         ];
         let guest_to_host = [
             kind::HELLO,
@@ -2367,6 +2454,7 @@ mod tests {
             kind::USB_NODES,
             kind::DISK_USAGE,
             kind::DISK_TRIMMED,
+            kind::LAYER_INVENTORY,
         ];
         let mut seen = std::collections::HashSet::new();
         for k in one_way {
@@ -2383,7 +2471,7 @@ mod tests {
             cut[4..6].copy_from_slice(&k.to_le_bytes());
             assert!(!takes_no_reply(&cut), "kind {k} gets a reply");
         }
-        assert_eq!(seen.len(), 69, "every defined protocol kind must be classified");
+        assert_eq!(seen.len(), 71, "every defined protocol kind must be classified");
         assert!(!takes_no_reply(&[]), "a frame shorter than its header has no kind");
         assert!(!takes_no_reply(&[0u8; HEADER - 1]), "a partial header has no kind");
     }
@@ -2589,6 +2677,7 @@ mod tests {
         let encoders: &[(&str, ListEnc)] = &[
             ("top", encode_top::<String>),
             ("usage", encode_usage::<String>),
+            ("layer_inventory", encode_layer_inventory::<String>),
             ("usb_nodes", encode_usb_nodes::<String>),
             ("fs_events", encode_fs_events::<String>),
             ("set_egress_routes", encode_set_egress_routes::<String>),

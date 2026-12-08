@@ -40,6 +40,8 @@ mod logins;
 // Signing in through the registry's own page (Pull from's Sign in), also the Mac's file.
 #[path = "../../kiri/src/ui/weblogin.rs"]
 mod weblogin;
+#[path = "../../kiri/src/ui/storage_prune.rs"]
+mod storage_prune_seq;
 
 /// How often the VM panel's figures refresh. The lists refresh on events.
 const TICK: Duration = Duration::from_secs(2);
@@ -76,6 +78,8 @@ struct PageCmd {
     cmd: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    source: String,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -1374,10 +1378,12 @@ fn spawn_clipboard_copy(text: String) {
 }
 
 /// Kiri opening for the first time on this account: no settings were saved
-/// before this run. Worked out on the first read, before anything is saved.
+/// before this run (when the window was last on screen and `kiri update
+/// --when-away` don't count: away.rs, untouched). Worked out on the first
+/// read, before anything is saved.
 pub(crate) fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists()))
+    *FRESH.get_or_init(|| prefs_path().is_some_and(|p| !p.exists() || std::fs::read(&p).is_ok_and(|b| crate::update::away::untouched(&b))))
 }
 
 /// The language step, once: on a first start, or after an update that
@@ -1448,6 +1454,45 @@ pub fn trf(en: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> String {
     crate::lang::fill(tr(en), vars)
 }
 
+/// The page's `star` command (star.rs): "use" and "start" count, and once
+/// it is due gh is asked; "star" stars with gh; "dismiss" never asks again.
+/// Its writes and set_pref's take turns (star::settings_lock). Under the
+/// test hook nothing is counted or kept, and only the hook asks.
+fn star(action: &str) {
+    use crate::star::{self, Use};
+    let path = if star::hook().is_some() { None } else { prefs_path() };
+    match action {
+        "use" | "start" => {
+            let what = if action == "start" { Use::Start } else { Use::Day };
+            let due = match path.as_deref().map(|p| star::record_in(p, what, star::today())) {
+                Some(Ok(due)) => due,
+                Some(Err(e)) => {
+                    crate::serve::log(&format!("star prompt: settings not saved, so it never asks: {e}"));
+                    false
+                }
+                None => false,
+            };
+            if due
+                && star::claim_check()
+                && let Some(ev) = star::ask_event(path.as_deref(), None, &star_unsaved)
+            {
+                emit(ev);
+            }
+        }
+        "star" => emit(star::star_event(path.as_deref(), &star_unsaved)),
+        "dismiss" => {
+            if let Some(Err(e)) = path.as_deref().map(|p| star::set_asked(p, true)) {
+                star_unsaved(&e);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn star_unsaved(e: &std::io::Error) {
+    crate::serve::log(&format!("star prompt: the answer was not saved: {e}"));
+}
+
 fn set_pref(name: &str, value: Value) {
     if name == "watchBindMounts" {
         let on = value.as_bool().unwrap_or(false);
@@ -1460,16 +1505,108 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
         return;
     }
     let Some(path) = prefs_path() else { return };
+    // Its writes, the star prompt's and `kiri star-prompt`'s take turns
+    // (star.rs). Where the OS can't lock the file it still saves, as it did
+    // before the lock, and says so in the log once.
+    let (held, unlocked) = crate::star::settings_lock_or_here(&path);
+    if let Some(e) = unlocked {
+        crate::serve::log(&format!("settings: saved without the file lock: {e}"));
+    }
     let mut p = prefs();
     p[name] = value;
-    let tmp = path.with_extension("json.tmp");
-    let saved = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, p.to_string())).and_then(|()| std::fs::rename(&tmp, &path));
+    let saved = crate::star::write(&path, &p);
+    drop(held);
     if saved.is_err() {
         emit(notice("error", &trf("Could not save the setting to {path}", &[("path", &"%LOCALAPPDATA%\\Kiri\\ui.json")])));
+    }
+}
+
+/// In-memory `lastSeen` seeded once at startup so the Win32 UI thread never
+/// reads `ui.json` or takes the file lock in `update::window_shown`.
+static LAST_SEEN: Mutex<Option<Option<u64>>> = Mutex::new(None);
+static PENDING_LAST_SEEN: Mutex<Option<u64>> = Mutex::new(None);
+static LAST_SEEN_SAVING: AtomicBool = AtomicBool::new(false);
+
+pub fn seed_last_seen() {
+    static SEEDED: std::sync::Once = std::sync::Once::new();
+    SEEDED.call_once(|| {
+        let val = prefs_fast()["lastSeen"].as_u64();
+        let mut slot = LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(val);
+        }
+    });
+}
+
+pub fn current_last_seen() -> Option<u64> {
+    seed_last_seen();
+    LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).flatten()
+}
+
+pub fn swap_last_seen(now: u64) -> Option<u64> {
+    seed_last_seen();
+    let mut slot = LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let prev = slot.flatten();
+    *slot = Some(Some(now));
+    prev
+}
+
+/// Persists `lastSeen` asynchronously through a coalescing single-flight worker
+/// so the Win32 STA thread stays non-blocking and later timestamps never get
+/// overwritten by earlier ones.
+pub fn enqueue_last_seen(now: u64) {
+    *PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+    if LAST_SEEN_SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !crate::win::spawn_logged("kiri-last-seen", || loop {
+        let next = PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(ts) = next else {
+            LAST_SEEN_SAVING.store(false, Ordering::Release);
+            if PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+                && !LAST_SEEN_SAVING.swap(true, Ordering::AcqRel)
+            {
+                continue;
+            }
+            return;
+        };
+        save_last_seen(ts);
+    }) {
+        LAST_SEEN_SAVING.store(false, Ordering::Release);
+    }
+}
+
+/// `lastSeen` in ui.json (update.rs, away.rs), quietly: no notice when it
+/// can't be saved, none of the defaults prefs() fills in, and not through
+/// set_pref, whose names are the page's to save.
+pub fn save_last_seen(now: u64) {
+    let Some(path) = prefs_path() else { return };
+    // A first start is told apart before the file first exists.
+    fresh();
+    save_last_seen_at(&path, now);
+}
+
+/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
+/// valid JSON object; leaves corrupted, unreadable, or non-object files untouched.
+fn save_last_seen_at(path: &std::path::Path, now: u64) {
+    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
+    if let Some(e) = unlocked {
+        crate::serve::log(&format!("lastSeen: saved without the file lock: {e}"));
+    }
+    let mut all = match crate::star::read(path) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::serve::log(&format!("lastSeen: not saved so {} stays untouched: {e}", path.display()));
+            return;
+        }
+    };
+    all["lastSeen"] = now.into();
+    if let Err(e) = crate::star::write(path, &all) {
+        crate::serve::log(&format!("lastSeen: could not write {}: {e}", path.display()));
     }
 }
 
@@ -1625,6 +1762,20 @@ mod tests {
         super::set_pref("forgeSnoozeUntil", serde_json::json!(1700000000000u64));
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
+        // The sidebar's "Kiri Forge is out" card stays closed once its × is pressed.
+        super::set_pref("forgeOutClosed", serde_json::json!(true));
+        assert_eq!(super::prefs()["forgeOutClosed"], true);
+        super::save_last_seen(1_800_000_000_000);
+        assert_eq!(super::prefs()["lastSeen"], 1_800_000_000_000u64);
+        assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
+        let bad = dir.join("bad-ui.json");
+        std::fs::write(&bad, b"not json").unwrap();
+        super::save_last_seen_at(&bad, 1_900_000_000_000);
+        assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
+        let non_obj = dir.join("arr-ui.json");
+        std::fs::write(&non_obj, b"[1,2]").unwrap();
+        super::save_last_seen_at(&non_obj, 1_900_000_000_000);
+        assert_eq!(std::fs::read(&non_obj).unwrap(), b"[1,2]");
         match old {
             Some(v) => unsafe { std::env::set_var("LOCALAPPDATA", v) },
             None => unsafe { std::env::remove_var("LOCALAPPDATA") },
@@ -1677,9 +1828,15 @@ fn ready_background() {
         });
         let current_prefs = prefs();
         emit_coalesced("prefs", json!({"type": "prefs", "prefs": current_prefs}).to_string());
-        // KIRI_STAR_PROMPT=1 shows the star card now, as on the Mac.
-        if std::env::var_os("KIRI_STAR_PROMPT").is_some() {
-            emit(r#"{"type":"starprompt"}"#.to_owned());
+        // KIRI_STAR_PROMPT (star.rs) asks for a star now, as on the Mac.
+        if let Some(hook) = crate::star::hook() {
+            crate::win::spawn_logged("kiri-star", move || {
+                if crate::star::claim_check()
+                    && let Some(ev) = crate::star::ask_event(None, Some(hook), &star_unsaved)
+                {
+                    emit(ev);
+                }
+            });
         }
         let dns_installed = crate::dns::installed();
         let dns_serving = crate::dns::serving();
@@ -1827,13 +1984,10 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "k8s" => crate::k8s::handle(&c.action, &c.value),
         // Share: public links for a port or container, and the Share account.
         "shares" => sharing::list(),
-        "share" => sharing::open(c.name, c.value.as_str().unwrap_or_default().to_owned()),
-        // A Kubernetes service or pod: value {ip, port, label}.
-        "k8sshare" => {
-            let v = &c.value;
-            let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
-            sharing::open_k8s(c.name, v["ip"].as_str().unwrap_or_default().to_owned(), port, v["label"].as_str().unwrap_or_default().to_owned(), v["name"].as_str().unwrap_or_default().to_owned());
-        }
+        "share" => sharing::open_cmd(c.name, &c.value),
+        // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
+        "k8sshare" => sharing::open_k8s_cmd(c.name, &c.value),
+        "sharelock" => sharing::set_auth(c.id.parse().unwrap_or(0), c.value.as_str().map(str::to_owned)),
         "shareusage" => sharing::usage(),
         // The account's live tunnels from every computer, and closing one this window didn't open.
         "sharetunnels" => sharing::tunnels(),
@@ -1848,6 +2002,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "sharelogin" => sharing::sign_in(),
         "sharecancel" => sharing::cancel_sign_in(),
         "sharelogout" => sharing::sign_out(),
+        "ssodiscover" => sharing::discover(c.value.as_str().unwrap_or_default().to_owned(), c.id),
         // The built-in terminal: its shells, and its own clipboard and links.
         "term" => match c.name.as_str() {
             // A selection can be a whole screen of output.
@@ -1919,6 +2074,12 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
                 crate::app::open_url(&c.name);
             }
         }
+        // The ask for a star (star.rs), as on the Mac: off the window's
+        // thread, since its counts are written to ui.json and gh may be asked.
+        "star" => {
+            let action = c.action;
+            crate::win::spawn_logged("kiri-star", move || star(&action));
+        }
         "setpref" => {
             if c.name == "theme" {
                 let theme = c.value.as_str().unwrap_or("").to_owned();
@@ -1987,12 +2148,12 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         "build" => {
             crate::win::spawn_logged("kiri-build-detail", move || {
-                emit(match crate::builds::detail(&c.name, &c.id) {
+                emit(match crate::builds::detail_for(&c.source, &c.name, &c.id) {
                     Ok(mut b) => {
                         b["type"] = "build".into();
                         b
                     }
-                    Err(e) => json!({"type": "build", "builder": c.name, "id": c.id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
+                    Err(e) => json!({"type": "build", "builder": c.name, "source": c.source, "id": c.id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
                 }
                 .to_string());
             });
@@ -2000,12 +2161,12 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         // Builds → Layers: the image a build made.
         "buildlayers" => {
             crate::win::spawn_logged("kiri-build-layers", move || {
-                emit(match crate::builds::layers(&c.name, &c.id) {
+                emit(match crate::builds::layers_for(&c.source, &c.name, &c.id) {
                     Ok(mut l) => {
                         l["type"] = "buildlayers".into();
                         l
                     }
-                    Err(e) => json!({"type": "buildlayers", "builder": c.name, "id": c.id, "error": e.to_string()}),
+                    Err(e) => json!({"type": "buildlayers", "builder": c.name, "source": c.source, "id": c.id, "error": e.to_string()}),
                 }
                 .to_string());
             });
@@ -2072,7 +2233,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "advisory" => crate::scan::open_advisory(&c.name),
         "rmbuild" => {
             crate::win::spawn_logged("kiri-rm-build", move || {
-                if let Err(e) = crate::builds::remove(&c.name, &c.id) {
+                if let Err(e) = crate::builds::remove_for(&c.source, &c.name, &c.id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
                 spawn_builds_fn();
@@ -2441,35 +2602,11 @@ fn registry_config(set: Option<Value>) {
 }
 
 fn storage_prune() {
-    let mut freed = 0u64;
-    let mut containers = 0usize;
-    let mut images = 0usize;
-    let mut err: Option<String> = None;
-    for (endpoint, kind) in [("/containers/prune", "c"), ("/images/prune", "i"), ("/build/prune?all=1", "b")] {
-        match client::request("POST", endpoint, None) {
-            Ok(r) if r.ok() => {
-                let v = r.json();
-                freed = freed.saturating_add(v["SpaceReclaimed"].as_u64().unwrap_or(0));
-                if kind == "c" {
-                    containers = v["ContainersDeleted"].as_array().map_or(0, Vec::len);
-                } else if kind == "i" {
-                    images = v["ImagesDeleted"].as_array().map_or(0, Vec::len);
-                }
-            }
-            Ok(r) => {
-                err = Some(r.error());
-                break;
-            }
-            Err(e) => {
-                err = Some(e.to_string());
-                break;
-            }
-        }
-    }
-    let ev = match err {
-        Some(e) => json!({"type": "storagepruned", "error": e}),
-        None => json!({"type": "storagepruned", "freed": freed, "containers": containers, "images": images}),
-    };
+    let ev = storage_prune_seq::run_with(|endpoint| match client::request("POST", endpoint, None) {
+        Ok(r) if r.ok() => Ok(r.json()),
+        Ok(r) => Err(r.error()),
+        Err(e) => Err(e.to_string()),
+    });
     emit(ev.to_string());
     crate::storage::emit_report();
     send(Cmd::Refresh);
@@ -2557,6 +2694,30 @@ fn notes_url_ok(url: &str) -> bool {
         || ["https://runkiri.com/", "https://github.com/libracoder/kiri/releases/", "https://github.com/libracoder/kiri-forge/"]
             .iter()
             .any(|p| url.strip_prefix(p).is_some_and(|rest| !rest.contains("..") && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/#".contains(&b))))
+}
+
+#[cfg(test)]
+mod page_cmd_tests {
+    /// The account menu's SSO lookup exactly as the page sends it. Windows
+    /// reads `id` only as text (a number drops the whole command), so the
+    /// page sends its request number as text.
+    #[test]
+    fn the_sso_lookup_reaches_its_handler() {
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"ssodiscover","value":"ada@acme.dev","id":"3"}"#).unwrap();
+        assert_eq!((c.cmd.as_str(), c.value.as_str(), c.id.as_str()), ("ssodiscover", Some("ada@acme.dev"), "3"));
+        assert!(serde_json::from_str::<super::PageCmd>(r#"{"cmd":"ssodiscover","value":"a@b.co","id":3}"#).is_err(), "why the page sends text");
+    }
+
+    #[test]
+    fn share_auth_commands_parse_from_page() {
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"share","name":"3000","value":{"name":"demo","auth":"pass123"}}"#).unwrap();
+        assert_eq!((c.cmd.as_str(), c.name.as_str(), c.value["auth"].as_str()), ("share", "3000", Some("pass123")));
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"k8sshare","name":"svc default/web :80","value":{"ip":"10.0.0.1","port":80,"label":"web","auth":"user:pass"}}"#).unwrap();
+        assert_eq!(c.value["auth"].as_str(), Some("user:pass"));
+        let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"sharelock","id":"9","value":"next-pass"}"#).unwrap();
+        assert_eq!((c.cmd.as_str(), c.id.as_str(), c.value.as_str()), ("sharelock", "9", Some("next-pass")));
+        assert!(serde_json::from_str::<super::PageCmd>(r#"{"cmd":"sharelock","id":9,"value":"next-pass"}"#).is_err(), "Windows PageCmd requires string id");
+    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@
 //! images through it. Manifests are made from the store's records (layers,
 //! config), the same bytes for the same image every time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -797,7 +797,7 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
         head(w, "405 Method Not Allowed", "", 0)?;
         return w.flush();
     }
-    match lookup(&engine.store, path, &token()) {
+    match lookup(engine, path, &token()) {
         Some(Found::Manifest(bytes, media_type, digest)) => {
             head(w, "200 OK", &format!("Content-Type: {media_type}\r\nDocker-Content-Digest: {digest}\r\n"), bytes.len() as u64)?;
             if method == "GET" {
@@ -806,6 +806,20 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
         }
         Some(Found::Blob(path, digest, _pin)) => {
             let mut f = std::fs::File::open(&path)?;
+            let len = f.metadata()?.len();
+            head(w, "200 OK", &format!("Content-Type: application/octet-stream\r\nDocker-Content-Digest: {digest}\r\n"), len)?;
+            if method == "GET" {
+                io::copy(&mut f, w)?;
+            }
+        }
+        Some(Found::MemoryBlob(bytes, digest)) => {
+            head(w, "200 OK", &format!("Content-Type: application/octet-stream\r\nDocker-Content-Digest: {digest}\r\n"), bytes.len() as u64)?;
+            if method == "GET" {
+                w.write_all(&bytes)?;
+            }
+        }
+        Some(Found::TempBlob(out, digest)) => {
+            let mut f = std::fs::File::open(&out.path)?;
             let len = f.metadata()?.len();
             head(w, "200 OK", &format!("Content-Type: application/octet-stream\r\nDocker-Content-Digest: {digest}\r\n"), len)?;
             if method == "GET" {
@@ -1118,7 +1132,7 @@ fn commit_load_manifest(engine: &Engine, slot: &LoadSlot, raw: &[u8]) -> io::Res
             .map(str::to_owned)
             .unwrap_or_else(|| layer_media_type(&path).to_owned());
         used.push(digest.clone());
-        layers.push(Layer { digest, size, media_type });
+        layers.push(Layer::new(digest, size, media_type));
     }
 
     let mut pins = slot.pins.lock().unwrap_or_else(|e| e.into_inner());
@@ -1145,10 +1159,152 @@ const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const MAX_MANIFEST: u64 = 4 << 20;
 
+const MAX_MIRROR_REPACKED: usize = 16;
+
 #[derive(Debug)]
 enum Found {
     Manifest(Vec<u8>, String, String),
     Blob(std::path::PathBuf, String, kiri_image::store::Pin),
+    MemoryBlob(Vec<u8>, String),
+    TempBlob(Arc<kiri_image::compress::Outgoing>, String),
+}
+
+struct RepackedImage {
+    store_root: std::path::PathBuf,
+    registry: String,
+    repo: String,
+    source_key: (String, Vec<String>),
+    manifest_bytes: Vec<u8>,
+    manifest_digest: String,
+    config_digest: String,
+    config_bytes: Option<Vec<u8>>,
+    /// `(orig_digest, repacked_digest, temp_gzip_file)` keyed by original layer
+    /// digest so multi-layer images and cross-image lookups match cleanly.
+    layers: Vec<(String, String, Arc<kiri_image::compress::Outgoing>)>,
+    /// Layer digests that remained on host disk when this cached manifest was built.
+    on_disk_layers: Vec<String>,
+}
+
+static MIRROR_REPACKED: Mutex<VecDeque<Arc<RepackedImage>>> = Mutex::new(VecDeque::new());
+
+fn repacked_for_image(
+    store: &kiri_image::Store,
+    registry: &str,
+    repo: &str,
+    image: &Image,
+    pack: kiri_image::compress::PackLayerFn<'_>,
+) -> Option<Arc<RepackedImage>> {
+    let source_key = (
+        image.config_digest.clone(),
+        image.layers.iter().map(|l| l.digest.clone()).collect::<Vec<_>>(),
+    );
+    {
+        let mut cache = MIRROR_REPACKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|e| {
+            e.store_root == store.root()
+                && e.registry == registry
+                && e.repo == repo
+                && e.source_key == source_key
+        }) {
+            let valid = cache[pos].layers.iter().all(|(_, _, out)| out.path.is_file())
+                && cache[pos]
+                    .on_disk_layers
+                    .iter()
+                    .all(|d| store.verified_blob_path(d).is_ok_and(|p| p.is_file()));
+            if valid {
+                let entry = cache.remove(pos).expect("index valid");
+                cache.push_front(Arc::clone(&entry));
+                return Some(entry);
+            }
+            cache.remove(pos);
+        }
+    }
+
+    let mut manifest_layers = Vec::with_capacity(image.layers.len());
+    let mut replacements: Vec<Option<String>> = Vec::with_capacity(image.layers.len());
+    let mut temp_layers: Vec<(String, String, Arc<kiri_image::compress::Outgoing>)> = Vec::new();
+    let mut on_disk_layers: Vec<String> = Vec::new();
+    for l in &image.layers {
+        let on_disk = store.verified_blob_path(&l.digest).is_ok_and(|p| p.is_file());
+        if on_disk {
+            manifest_layers.push(json!({"mediaType": l.media_type, "digest": l.digest, "size": l.size}));
+            replacements.push(None);
+            if !on_disk_layers.contains(&l.digest) {
+                on_disk_layers.push(l.digest.clone());
+            }
+        } else if l.diff_id.is_some() {
+            let cached_layer = temp_layers
+                .iter()
+                .find(|(orig, _, o)| orig == &l.digest && o.path.is_file())
+                .map(|(_, _, o)| Arc::clone(o))
+                .or_else(|| {
+                    let cache = MIRROR_REPACKED.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.iter().find_map(|e| {
+                        (e.store_root == store.root())
+                            .then(|| {
+                                e.layers
+                                    .iter()
+                                    .find(|(orig, _, o)| orig == &l.digest && o.path.is_file())
+                                    .map(|(_, _, o)| Arc::clone(o))
+                            })
+                            .flatten()
+                    })
+                });
+            let out = match cached_layer {
+                Some(o) => o,
+                None => Arc::new(kiri_image::compress::outgoing_packed_gzip(store, &l.digest, pack).ok()?),
+            };
+            manifest_layers.push(json!({
+                "mediaType": out.layer.media_type,
+                "digest": out.layer.digest,
+                "size": out.layer.size,
+            }));
+            replacements.push(out.layer.diff_id.clone());
+            temp_layers.push((l.digest.clone(), out.layer.digest.clone(), out));
+        } else {
+            return None;
+        }
+    }
+
+    let orig_cfg = store.read_config(&image.config_digest).ok()?;
+    let (config_digest, config_size, config_bytes) = if replacements.iter().any(Option::is_some) {
+        match kiri_image::diffid::rewrite_config_if_changed(&orig_cfg, &replacements).ok()? {
+            Some((new_digest, new_bytes)) => {
+                let sz = new_bytes.len() as u64;
+                (new_digest, sz, Some(new_bytes))
+            }
+            None => (image.config_digest.clone(), orig_cfg.len() as u64, None),
+        }
+    } else {
+        (image.config_digest.clone(), orig_cfg.len() as u64, None)
+    };
+
+    let m = json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest, "size": config_size},
+        "layers": manifest_layers,
+    });
+    let manifest_bytes = serde_json::to_vec(&m).ok()?;
+    let manifest_digest = kiri_image::store::sha256_digest(&manifest_bytes);
+    let entry = Arc::new(RepackedImage {
+        store_root: store.root().to_owned(),
+        registry: registry.to_owned(),
+        repo: repo.to_owned(),
+        source_key,
+        manifest_bytes,
+        manifest_digest,
+        config_digest,
+        config_bytes,
+        layers: temp_layers,
+        on_disk_layers,
+    });
+    let mut cache = MIRROR_REPACKED.lock().unwrap_or_else(|e| e.into_inner());
+    cache.push_front(Arc::clone(&entry));
+    while cache.len() > MAX_MIRROR_REPACKED {
+        cache.pop_back();
+    }
+    Some(entry)
 }
 
 /// Content-Type for raw manifest or index JSON `bytes`.
@@ -1215,24 +1371,63 @@ fn serve_tag(i: &Image) -> bool {
     i.repo_digest().is_none()
 }
 
-fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
+fn lookup(engine: &Engine, path: &str, token: &str) -> Option<Found> {
+    let pack = |d: &str, out: &mut dyn Write| engine.pack_layer(d, out);
+    lookup_with_engine(Some(engine), &engine.store, path, token, Some(&pack))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn lookup_with(
+    store: &kiri_image::Store,
+    path: &str,
+    token: &str,
+    pack: Option<kiri_image::compress::PackLayerFn<'_>>,
+) -> Option<Found> {
+    lookup_with_engine(None, store, path, token, pack)
+}
+
+fn lookup_with_engine(
+    engine: Option<&Engine>,
+    store: &kiri_image::Store,
+    path: &str,
+    token: &str,
+    pack: Option<kiri_image::compress::PackLayerFn<'_>>,
+) -> Option<Found> {
     let (registry, repo, is_manifest, reference) = parse(path, token)?;
     let in_repo = |i: &&Image| Reference::parse(&i.name).is_ok_and(|n| n.registry == registry && n.repository == repo);
+    let any_evicted = |i: &Image| {
+        i.layers
+            .iter()
+            .any(|l| !store.verified_blob_path(&l.digest).is_ok_and(|p| p.is_file()))
+    };
     if is_manifest {
         if reference.starts_with("sha256:") {
-            // Pin owned raw manifest/index and repo config blobs under the
-            // index lock so a concurrent `put_image` overwrite cannot delete
-            // them before `stored_manifest` / `manifest` reads them.
-            let (raw_pin, repo_images) = store
+            // Pin owned raw manifest/index, repo image blobs (store + guest
+            // layers) under the index lock so a concurrent `put_image` or `rmi`
+            // cannot delete them before `repacked_for_image` or `manifest` runs.
+            let (raw_pin, repo_images, _layer_pin) = store
                 .with_images(|images| {
                     let raw_pin = images
                         .iter()
                         .filter(in_repo)
                         .any(|i| i.digest == reference || i.index_digest.as_deref() == Some(reference.as_str()))
                         .then(|| store.pin(&reference));
-                    let repo_images: Vec<(Image, kiri_image::store::Pin)> =
-                        images.iter().filter(in_repo).map(|i| (i.clone(), store.pin(&i.config_digest))).collect();
-                    (raw_pin, repo_images)
+                    let repo_images: Vec<(Image, Vec<kiri_image::store::Pin>)> = images
+                        .iter()
+                        .filter(in_repo)
+                        .map(|i| {
+                            let pins = store.hold_image(i);
+                            (i.clone(), pins)
+                        })
+                        .collect();
+                    let layer_pin = engine.map(|e| {
+                        let digests: Vec<String> = repo_images
+                            .iter()
+                            .flat_map(|(i, _)| i.layers.iter().map(|l| l.digest.clone()))
+                            .collect();
+                        e.pin_layers_owned(&digests)
+                    });
+                    (raw_pin, repo_images, layer_pin)
                 })
                 .ok()?;
             // Serve the exact raw manifest or multi-arch index bytes saved
@@ -1244,10 +1439,28 @@ fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
             {
                 return Some(Found::Manifest(b, mt, reference));
             }
-            return repo_images
+            if let Some((b, d)) = repo_images
                 .iter()
                 .find_map(|(i, _)| manifest(store, i).filter(|(_, d)| *d == reference))
-                .map(|(b, d)| Found::Manifest(b, OCI_MANIFEST.to_owned(), d));
+            {
+                return Some(Found::Manifest(b, OCI_MANIFEST.to_owned(), d));
+            }
+            if let Some(pack_fn) = pack {
+                for (i, _) in &repo_images {
+                    if serve_tag(i)
+                        && any_evicted(i)
+                        && let Some(repacked) = repacked_for_image(store, &registry, &repo, i, pack_fn)
+                        && repacked.manifest_digest == reference
+                    {
+                        return Some(Found::Manifest(
+                            repacked.manifest_bytes.clone(),
+                            OCI_MANIFEST.to_owned(),
+                            repacked.manifest_digest.clone(),
+                        ));
+                    }
+                }
+            }
+            return None;
         }
         let wanted = Reference::parse(&format!("{registry}/{repo}:{reference}")).ok()?.short();
         // A tag a registry published is the registry's to answer: Kiri holds
@@ -1255,29 +1468,85 @@ fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
         // other, so a build for another platform takes these binaries and
         // fails on them (issue #57). 404 here makes the builder skip this
         // mirror and pull the platform it asked for.
-        let (i, _pin) = store
+        let (i, _pins, _layer_pin) = store
             .with_images(|images| {
                 let i = images.iter().find(|i| i.name == wanted && serve_tag(i))?.clone();
-                let pin = store.pin(&i.config_digest);
-                Some((i, pin))
+                let pins = store.hold_image(&i);
+                let layer_pin = engine.map(|e| {
+                    let digests: Vec<String> = i.layers.iter().map(|l| l.digest.clone()).collect();
+                    e.pin_layers_owned(&digests)
+                });
+                Some((i, pins, layer_pin))
             })
             .ok()??;
-        let (b, d) = manifest(store, &i)?;
-        return Some(Found::Manifest(b, OCI_MANIFEST.to_owned(), d));
+        if !any_evicted(&i) {
+            let (b, d) = manifest(store, &i)?;
+            return Some(Found::Manifest(b, OCI_MANIFEST.to_owned(), d));
+        }
+        let pack_fn = pack?;
+        let repacked = repacked_for_image(store, &registry, &repo, &i, pack_fn)?;
+        return Some(Found::Manifest(
+            repacked.manifest_bytes.clone(),
+            OCI_MANIFEST.to_owned(),
+            repacked.manifest_digest.clone(),
+        ));
     }
     // Only blobs of that repository's images. Keep the pin inside `Found::Blob`
-    // until `answer` finishes opening and streaming the file.
-    let pin = store
+    // until `answer` finishes opening and streaming the file. Evicted pulled
+    // blobs return None (404) so BuildKit falls back to upstream.
+    let (repo_images, _pins, _layer_pin) = store
         .with_images(|images| {
-            images
-                .iter()
-                .filter(in_repo)
-                .any(|i| i.referenced_digests().any(|d| d == reference))
-                .then(|| store.pin(&reference))
+            let matching: Vec<Image> = images.iter().filter(in_repo).cloned().collect();
+            let mut pins = Vec::new();
+            let mut layer_digests = Vec::new();
+            for i in &matching {
+                pins.extend(store.hold_image(i));
+                layer_digests.extend(i.layers.iter().map(|l| l.digest.clone()));
+            }
+            let layer_pin = engine.map(|e| e.pin_layers_owned(&layer_digests));
+            (matching, pins, layer_pin)
         })
-        .ok()??;
-    let path = store.verified_blob_path(&reference).ok()?;
-    path.is_file().then_some(Found::Blob(path, reference, pin))
+        .ok()?;
+    if repo_images.iter().any(|i| i.referenced_digests().any(|d| d == reference)) {
+        let pin = store.pin(&reference);
+        if let Ok(path) = store.verified_blob_path(&reference)
+            && path.is_file()
+        {
+            return Some(Found::Blob(path, reference, pin));
+        }
+    }
+    // Check bounded repacked blobs only when a `serve_tag` local image still
+    // exists in `(registry, repo)` and cached on-disk assumptions still hold.
+    let cache = MIRROR_REPACKED.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in cache.iter() {
+        if entry.store_root != store.root() || entry.registry != registry || entry.repo != repo {
+            continue;
+        }
+        let still_owned = repo_images.iter().any(|i| {
+            serve_tag(i)
+                && entry.source_key.0 == i.config_digest
+                && entry.source_key.1.len() == i.layers.len()
+                && entry.source_key.1.iter().zip(&i.layers).all(|(a, b)| a == &b.digest)
+        });
+        let cache_valid = entry
+            .on_disk_layers
+            .iter()
+            .all(|d| store.verified_blob_path(d).is_ok_and(|p| p.is_file()));
+        if !still_owned || !cache_valid {
+            continue;
+        }
+        if entry.config_digest == reference
+            && let Some(bytes) = &entry.config_bytes
+        {
+            return Some(Found::MemoryBlob(bytes.clone(), reference));
+        }
+        if let Some((_, _, out)) = entry.layers.iter().find(|(_, repacked, _)| repacked == &reference)
+            && out.path.is_file()
+        {
+            return Some(Found::TempBlob(Arc::clone(out), reference));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1424,7 +1693,7 @@ mod tests {
         let cfg = json!({"architecture": "amd64", "os": "linux", "config": {}});
         let (cfg_digest, _) = write_blob(&serde_json::to_vec(&cfg).unwrap());
         let (layer_digest, layer_size) = write_blob(b"layer-bytes");
-        let layers = vec![kiri_image::Layer { digest: layer_digest.clone(), size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }];
+        let layers = vec![kiri_image::Layer::new(layer_digest.clone(), layer_size, "application/vnd.oci.image.layer.v1.tar+gzip".into())];
 
         // 1. Registry-pulled image (also when pulled via a #119 mirror): tag
         // lookup returns None (404) so BuildKit falls through to the configured
@@ -1440,40 +1709,40 @@ mod tests {
         let (_, pulled_manifest_digest) = manifest(&store, &pulled).unwrap();
         store.put_image(pulled.clone()).unwrap();
 
-        assert!(lookup(&store, "/v2/tok/docker.io/library/alpine/manifests/3.20", "tok").is_none());
+        assert!(lookup_with(&store, "/v2/tok/docker.io/library/alpine/manifests/3.20", "tok", None).is_none());
         assert!(matches!(
-            lookup(&store, &format!("/v2/tok/docker.io/library/alpine/manifests/{pulled_manifest_digest}"), "tok"),
+            lookup_with(&store, &format!("/v2/tok/docker.io/library/alpine/manifests/{pulled_manifest_digest}"), "tok", None),
             Some(Found::Manifest(_, _, d)) if d == pulled_manifest_digest
         ));
         assert!(matches!(
-            lookup(&store, &format!("/v2/tok/docker.io/library/alpine/blobs/{layer_digest}"), "tok"),
+            lookup_with(&store, &format!("/v2/tok/docker.io/library/alpine/blobs/{layer_digest}"), "tok", None),
             Some(Found::Blob(_, d, _)) if d == layer_digest
         ));
         assert!(matches!(
-            lookup(&store, &format!("/v2/tok/docker.io/library/alpine/blobs/{cfg_digest}"), "tok"),
+            lookup_with(&store, &format!("/v2/tok/docker.io/library/alpine/blobs/{cfg_digest}"), "tok", None),
             Some(Found::Blob(_, d, _)) if d == cfg_digest
         ));
         // Another repository cannot read alpine's blobs.
-        assert!(lookup(&store, &format!("/v2/tok/docker.io/library/other/blobs/{layer_digest}"), "tok").is_none());
+        assert!(lookup_with(&store, &format!("/v2/tok/docker.io/library/other/blobs/{layer_digest}"), "tok", None).is_none());
 
         // 2. Retagged into a local repository (`docker tag alpine:3.20 mybase:dev`):
         // served by tag and by blob under the new repository.
         store.put_image(pulled.tagged("mybase:dev".into())).unwrap();
         assert!(matches!(
-            lookup(&store, "/v2/tok/docker.io/library/mybase/manifests/dev", "tok"),
+            lookup_with(&store, "/v2/tok/docker.io/library/mybase/manifests/dev", "tok", None),
             Some(Found::Manifest(_, _, d)) if d == pulled_manifest_digest
         ));
         assert!(matches!(
-            lookup(&store, &format!("/v2/tok/docker.io/library/mybase/blobs/{layer_digest}"), "tok"),
+            lookup_with(&store, &format!("/v2/tok/docker.io/library/mybase/blobs/{layer_digest}"), "tok", None),
             Some(Found::Blob(_, d, _)) if d == layer_digest
         ));
 
         // 3. Built, loaded or committed here: served by tag until pushed to a registry.
         let local = kiri_image::archive::from_config("localhost:5000/myapp:dev".into(), &cfg_digest, &cfg, layers.clone());
         store.put_image(local).unwrap();
-        assert!(matches!(lookup(&store, "/v2/tok/localhost:5000/myapp/manifests/dev", "tok"), Some(Found::Manifest(..))));
+        assert!(matches!(lookup_with(&store, "/v2/tok/localhost:5000/myapp/manifests/dev", "tok", None), Some(Found::Manifest(..))));
         store.set_pushed("localhost:5000/myapp:dev", &cfg_digest, &format!("sha256:{}", "c".repeat(64))).unwrap();
-        assert!(lookup(&store, "/v2/tok/localhost:5000/myapp/manifests/dev", "tok").is_none());
+        assert!(lookup_with(&store, "/v2/tok/localhost:5000/myapp/manifests/dev", "tok", None).is_none());
 
         // 4. Digest-pinned multi-arch pull (`docker pull oven/bun:1-alpine@sha256:<index>`):
         // raw index and platform manifest bytes are served verbatim with their
@@ -1495,7 +1764,7 @@ mod tests {
             ..kiri_image::archive::from_config(format!("oven/bun@{raw_idx_digest}"), &cfg_digest, &cfg, layers)
         };
         store.put_image(pinned).unwrap();
-        match lookup(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_idx_digest}"), "tok") {
+        match lookup_with(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_idx_digest}"), "tok", None) {
             Some(Found::Manifest(b, mt, d)) => {
                 assert_eq!(b, raw_index.as_bytes(), "exact upstream index bytes");
                 assert_eq!(kiri_image::store::sha256_digest(&b), raw_idx_digest);
@@ -1504,7 +1773,7 @@ mod tests {
             }
             other => panic!("expected raw index manifest, got {other:?}"),
         }
-        match lookup(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_man_digest}"), "tok") {
+        match lookup_with(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_man_digest}"), "tok", None) {
             Some(Found::Manifest(b, mt, d)) => {
                 assert_eq!(b, raw_manifest.as_bytes(), "exact upstream platform manifest bytes");
                 assert_eq!(kiri_image::store::sha256_digest(&b), raw_man_digest);
@@ -1514,9 +1783,9 @@ mod tests {
             other => panic!("expected raw platform manifest, got {other:?}"),
         }
         // Unpulled platform digest returns None (404) so BuildKit falls back to the registry.
-        assert!(lookup(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/sha256:{}", "e".repeat(64)), "tok").is_none());
+        assert!(lookup_with(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/sha256:{}", "e".repeat(64)), "tok", None).is_none());
         // Cross-repo isolation holds for raw manifests too.
-        assert!(lookup(&store, &format!("/v2/tok/docker.io/library/other/manifests/{raw_idx_digest}"), "tok").is_none());
+        assert!(lookup_with(&store, &format!("/v2/tok/docker.io/library/other/manifests/{raw_idx_digest}"), "tok", None).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1773,5 +2042,217 @@ mod tests {
             drop(engine);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn lookup_returns_404_for_evicted_pulled_blobs_and_repacks_local_images() {
+        let dir = std::env::temp_dir().join(format!("kiri-mirror-evicted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let write_blob = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+
+        let orig_tar = b"original tar payload padded".to_vec();
+        let orig_diff = kiri_image::store::sha256_digest(&orig_tar);
+        let cfg = json!({"architecture": "amd64", "os": "linux", "config": {}, "rootfs": {"type": "layers", "diff_ids": [&orig_diff]}});
+        let (cfg_digest, _) = write_blob(&serde_json::to_vec(&cfg).unwrap());
+        let (pulled_d, pulled_sz) = write_blob(b"compressed-pulled");
+        let (local_d, local_sz) = write_blob(b"compressed-local");
+
+        let mut pulled_layer = kiri_image::Layer::new(
+            pulled_d.clone(),
+            pulled_sz,
+            "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+        );
+        pulled_layer.diff_id = Some(orig_diff.clone());
+        pulled_layer.unpacked_bytes = Some(orig_tar.len() as u64);
+        let pulled = Image {
+            name: "alpine:3.20".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+            ..kiri_image::archive::from_config("alpine:3.20".into(), &cfg_digest, &cfg, vec![pulled_layer])
+        };
+        store.put_image(pulled).unwrap();
+        assert!(store.evict_unpacked_blob(&pulled_d) >= pulled_sz);
+
+        let mut local_layer = kiri_image::Layer::new(
+            local_d.clone(),
+            local_sz,
+            "application/vnd.oci.image.layer.v1.tar".into(),
+        );
+        local_layer.diff_id = Some(orig_diff);
+        local_layer.unpacked_bytes = Some(orig_tar.len() as u64);
+        let local = kiri_image::archive::from_config("localhost:5000/myapp:evicted".into(), &cfg_digest, &cfg, vec![local_layer]);
+        store.put_image(local).unwrap();
+        assert!(store.evict_unpacked_blob(&local_d) >= local_sz);
+
+        let repacked_tar = b"repacked guest tar bytes".to_vec();
+        let repacked_diff = kiri_image::store::sha256_digest(&repacked_tar);
+        let pack = |digest: &str, out: &mut dyn Write| -> io::Result<u64> {
+            assert_eq!(digest, local_d);
+            out.write_all(&repacked_tar)?;
+            Ok(repacked_tar.len() as u64)
+        };
+
+        // Evicted pulled blob must return None (404) so BuildKit falls back upstream.
+        assert!(
+            lookup_with(&store, &format!("/v2/tok/docker.io/library/alpine/blobs/{pulled_d}"), "tok", Some(&pack)).is_none(),
+            "evicted pulled blob must return 404"
+        );
+
+        // Local-only (`serve_tag`) image with evicted layer serves repacked manifest,
+        // rewritten config JSON (`MemoryBlob`), and repacked gzip layer (`TempBlob`).
+        let man_bytes = match lookup_with(&store, "/v2/tok/localhost:5000/myapp/manifests/evicted", "tok", Some(&pack)) {
+            Some(Found::Manifest(b, mt, _)) => {
+                assert_eq!(mt, OCI_MANIFEST);
+                b
+            }
+            other => panic!("expected repacked manifest, got {other:?}"),
+        };
+        let man: Value = serde_json::from_slice(&man_bytes).unwrap();
+        let repacked_cfg_digest = man["config"]["digest"].as_str().unwrap();
+        let repacked_layer_digest = man["layers"][0]["digest"].as_str().unwrap();
+        assert_ne!(repacked_cfg_digest, cfg_digest);
+
+        match lookup_with(&store, &format!("/v2/tok/localhost:5000/myapp/blobs/{repacked_cfg_digest}"), "tok", Some(&pack)) {
+            Some(Found::MemoryBlob(bytes, d)) => {
+                assert_eq!(d, repacked_cfg_digest);
+                let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(parsed["rootfs"]["diff_ids"], json!([repacked_diff]));
+            }
+            other => panic!("expected rewritten config MemoryBlob, got {other:?}"),
+        }
+        match lookup_with(&store, &format!("/v2/tok/localhost:5000/myapp/blobs/{repacked_layer_digest}"), "tok", Some(&pack)) {
+            Some(Found::TempBlob(out, d)) => {
+                assert_eq!(d, repacked_layer_digest);
+                assert!(out.path.is_file());
+                let mut back = Vec::new();
+                flate2::read::MultiGzDecoder::new(std::fs::File::open(&out.path).unwrap())
+                    .read_to_end(&mut back)
+                    .unwrap();
+                assert_eq!(back, repacked_tar);
+            }
+            other => panic!("expected repacked layer TempBlob, got {other:?}"),
+        }
+        // Cross-repo isolation holds for repacked blobs too.
+        assert!(
+            lookup_with(&store, &format!("/v2/tok/docker.io/library/other/blobs/{repacked_layer_digest}"), "tok", Some(&pack))
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_repacks_multi_layer_evicted_and_invalidates_on_disk_eviction_with_engine_pin() {
+        use std::io::Read as _;
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("kiri-mirror-multi-evicted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let write_blob = |bytes: &[u8]| -> (String, u64) {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+
+        let tar1 = b"layer-one-content".to_vec();
+        let tar2 = b"layer-two-content-different".to_vec();
+        let diff1 = kiri_image::store::sha256_digest(&tar1);
+        let diff2 = kiri_image::store::sha256_digest(&tar2);
+        let cfg = json!({"architecture": "amd64", "os": "linux", "config": {}, "rootfs": {"type": "layers", "diff_ids": [&diff1, &diff2]}});
+        let (cfg_digest, _) = write_blob(&serde_json::to_vec(&cfg).unwrap());
+        let (d1, sz1) = write_blob(b"gz-layer-1");
+        let (d2, sz2) = write_blob(b"gz-layer-2");
+
+        let mut l1 = kiri_image::Layer::new(d1.clone(), sz1, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+        l1.diff_id = Some(diff1.clone());
+        l1.unpacked_bytes = Some(tar1.len() as u64);
+        let mut l2 = kiri_image::Layer::new(d2.clone(), sz2, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+        l2.diff_id = Some(diff2.clone());
+        l2.unpacked_bytes = Some(tar2.len() as u64);
+        let img = kiri_image::archive::from_config("localhost:5000/multi:v1".into(), &cfg_digest, &cfg, vec![l1, l2]);
+        engine.store.put_image(img).unwrap();
+
+        // Start with layer 1 still on disk and only layer 2 evicted, so cache
+        // entry records `on_disk_layers = [d1]`.
+        assert!(engine.store.evict_unpacked_blob(&d2) >= sz2);
+
+        let retained_saw_both = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let retained_flag = std::sync::Arc::clone(&retained_saw_both);
+        let d1_check = d1.clone();
+        let d2_check = d2.clone();
+        let tar1_c = tar1.clone();
+        let tar2_c = tar2.clone();
+        let eng_weak = std::sync::Arc::downgrade(&engine);
+        engine
+            .pack_layer_fixture
+            .set(Box::new(move |digest, out| {
+                if let Some(eng) = eng_weak.upgrade()
+                    && let Some(kept) = eng.retained_layers()
+                    && kept.contains(&d1_check)
+                    && kept.contains(&d2_check)
+                {
+                    retained_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if digest == d1_check {
+                    out.write_all(&tar1_c)?;
+                    Ok(tar1_c.len() as u64)
+                } else if digest == d2_check {
+                    out.write_all(&tar2_c)?;
+                    Ok(tar2_c.len() as u64)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, digest))
+                }
+            }))
+            .ok()
+            .unwrap();
+
+        // Request 1: layer 1 on disk, layer 2 repacked.
+        let man1_bytes = match lookup(&engine, "/v2/tok/localhost:5000/multi/manifests/v1", "tok") {
+            Some(Found::Manifest(b, _, _)) => b,
+            other => panic!("expected manifest 1, got {other:?}"),
+        };
+        assert!(retained_saw_both.load(std::sync::atomic::Ordering::SeqCst), "lookup must hold Engine::pin_layers across pack_layer");
+        let man1: Value = serde_json::from_slice(&man1_bytes).unwrap();
+        assert_eq!(man1["layers"][0]["digest"].as_str(), Some(d1.as_str()));
+        let repacked_d2_first = man1["layers"][1]["digest"].as_str().unwrap().to_owned();
+
+        // Now evict layer 1 from host disk too! Cache entry must invalidate
+        // because `d1` in `on_disk_layers` is absent, and repack BOTH layers
+        // with distinct digests and distinct decompressed payloads.
+        assert!(engine.store.evict_unpacked_blob(&d1) >= sz1);
+        let man2_bytes = match lookup(&engine, "/v2/tok/localhost:5000/multi/manifests/v1", "tok") {
+            Some(Found::Manifest(b, _, _)) => b,
+            other => panic!("expected invalidated+repacked manifest 2, got {other:?}"),
+        };
+        let man2: Value = serde_json::from_slice(&man2_bytes).unwrap();
+        let repacked_d1 = man2["layers"][0]["digest"].as_str().unwrap();
+        let repacked_d2 = man2["layers"][1]["digest"].as_str().unwrap();
+        assert_ne!(repacked_d1, d1);
+        assert_eq!(repacked_d2, repacked_d2_first, "cross-cache reuses repacked layer 2 by original digest");
+        assert_ne!(repacked_d1, repacked_d2, "layer 1 and layer 2 must produce distinct repacked digests");
+
+        let read_gz_blob = |blob_d: &str| -> Vec<u8> {
+            match lookup(&engine, &format!("/v2/tok/localhost:5000/multi/blobs/{blob_d}"), "tok") {
+                Some(Found::TempBlob(out, got_d)) => {
+                    assert_eq!(got_d, blob_d);
+                    let mut back = Vec::new();
+                    flate2::read::MultiGzDecoder::new(std::fs::File::open(&out.path).unwrap())
+                        .read_to_end(&mut back)
+                        .unwrap();
+                    back
+                }
+                other => panic!("expected TempBlob for {blob_d}, got {other:?}"),
+            }
+        };
+        assert_eq!(read_gz_blob(repacked_d1), tar1);
+        assert_eq!(read_gz_blob(repacked_d2), tar2);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

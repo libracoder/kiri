@@ -1,7 +1,7 @@
 // parity: macos windows linux
 // Settings → Builds, Settings → About, status bar, and #updcard handle
 // independent kiri-forge updates across Option A states (Forge-only card,
-// dual Kiri + Forge card, installing, hot-swapped, snooze/skip/hide, notes,
+// dual Kiri + Forge card, installing, updated, snooze/skip/hide, notes,
 // and error retry).
 const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
@@ -51,7 +51,7 @@ t("Check now displays update in Builds, #updcard State 2, and status bar", () =>
   const card = document.querySelector("#updcard .updcard");
   if (!card) throw new Error("missing #updcard");
   eq(card.textContent.includes("Kiri Forge 0.1.2 is available"), true, "State 2 title");
-  eq(card.textContent.includes("Updates in place — running containers keep running"), true, "State 2 reassurance");
+  eq(card.textContent.includes("No restart needed. Your containers keep running."), true, "State 2 reassurance");
   eq(!!card.querySelector("#updcard [data-forgeupdate]"), true, "State 2 Update Forge button");
 
   const sbUpd = document.querySelector("#statusbar .upd[data-forgeupd='show']");
@@ -82,6 +82,7 @@ t("What's new modal opens for Forge and closes", () => {
   const dlg = document.querySelector(".wn-dialog");
   if (!dlg) throw new Error("missing What's new modal");
   eq(dlg.textContent.includes("What's new in Kiri Forge 0.1.2"), true, "modal heading");
+  eq(dlg.textContent.includes("No restart needed. Your containers keep running."), true, "modal says containers keep running");
   eq(dlg.textContent.includes("Faster COPY layer splicing"), true, "modal notes");
   eq(!!dlg.querySelector("[data-wn='forgeupdate']"), true, "modal has Update Forge button");
   click(dlg.querySelector("[data-wn='close']"));
@@ -104,7 +105,7 @@ t("State 1 shows Kiri primary with Forge dual-sep footer when both are available
   eq(!!dual.querySelector("[data-forgeupdate]"), true, "dual footer Update Forge only button");
 });
 
-t("State 3 installing and error retry, then State 4 hot-swapped across About & Builds", () => {
+t("State 3 installing and error retry, then State 4 updated across About & Builds", () => {
   sent.length = 0;
   click(document.querySelector("#updcard .dual-sep [data-forgeupdate]"));
   eq(sent.map((m) => m.cmd), ["forgeupdate"], "sent forgeupdate from dual card");
@@ -134,9 +135,10 @@ t("State 3 installing and error retry, then State 4 hot-swapped across About & B
 
   const doneCard = document.querySelector("#updcard .updcard");
   eq(doneCard.textContent.includes("Kiri Forge updated to 0.1.2"), true, "State 4 title");
-  eq(doneCard.textContent.includes("Worker hot-swapped — no restart needed."), true, "State 4 subtitle");
+  eq(doneCard.textContent.includes("Already in use. No restart needed."), true, "State 4 subtitle");
   eq(!!document.querySelector("#updcard .ic.ok"), true, "State 4 ok icon");
   eq(document.querySelector("#statusbar .upd.ok").textContent.includes("Forge 0.1.2 live"), true, "status bar live chip");
+  eq(document.querySelector("#statusbar .upd.ok").title, "Already in use. No restart needed.", "and its tooltip");
 
   // Dismissing State 4 reveals the still-available Kiri 0.3.1 card again.
   click(document.querySelector("#updcard [data-forgeupd='dismiss']"));
@@ -157,7 +159,7 @@ t("State 3 installing and error retry, then State 4 hot-swapped across About & B
   eq(aboutForge.textContent.includes("Forge"), true, "About track names Forge");
   eq(aboutForge.textContent.includes("0.1.2"), true, "About track shows 0.1.2");
   eq(aboutForge.textContent.includes("Up to date"), true, "About track shows Up to date");
-  eq(aboutForge.textContent.includes("worker hot-swapped"), true, "About track shows worker hot-swapped");
+  eq([aboutForge.textContent.includes("Already in use. No restart needed."), aboutForge.textContent.includes("hot-swapped")], [true, false], "About track says no restart is needed, in plain words");
 });
 
 t("Skip suppresses Forge card and status bar chip until next manual check", () => {

@@ -386,6 +386,14 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // What builds of an engine that stopped mid-build left (spools, staged
     // binds, downloads), before anything else is built.
     nativebuild::sweep_at_start();
+    // Sweep orphaned host blobs (e.g. from a crash during rmi) in the background
+    // so `engine ready` is never delayed.
+    {
+        let prune_engine = engine.clone();
+        let _ = std::thread::Builder::new().name("kiri-blob-prune".into()).spawn(move || {
+            let _ = prune_engine.prune_blobs();
+        });
+    }
     // A Kubernetes node the engine restarted gets its kubectl context.
     crate::k8s::sync_at_start();
     // Kiri Dev leaves *.kiri.local and ports 80 and 443 to the installed

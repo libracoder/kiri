@@ -76,7 +76,7 @@ fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The file's registry settings and what was wrong with it, as last read.
+/// The file's settings and what was wrong with it, as last read.
 #[derive(Default)]
 struct Read {
     stamp: Option<Stamp>,
@@ -85,7 +85,15 @@ struct Read {
     /// plain-HTTP one whose host is not listed), so Settings and `kiri
     /// registry mirror remove` can take one out.
     listed: Vec<Mirror>,
+    builder_keep_storage: Option<u64>,
     problems: Vec<String>,
+}
+
+struct Parsed {
+    config: RegistryConfig,
+    problems: Vec<String>,
+    listed: Vec<Mirror>,
+    builder_keep_storage: Option<u64>,
 }
 
 static READ: Mutex<Option<Read>> = Mutex::new(None);
@@ -96,22 +104,43 @@ pub fn current() -> Arc<RegistryConfig> {
     with_current(|r| r.config.clone())
 }
 
+/// Docker's `builder.gc.defaultKeepStorage` in bytes, if configured and valid.
+pub fn builder_keep_storage() -> Option<u64> {
+    with_current(|r| r.builder_keep_storage)
+}
+
 fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
     let path = path();
     let stamp = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| stamp_of(&m));
     let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_none_or(|r| r.stamp != stamp) {
-        let (config, problems, listed) = match (&path, stamp) {
+        let parsed = match (&path, stamp) {
             (Some(p), Some(_)) => match read_limited(p) {
                 Ok(bytes) => parse_all(&bytes),
-                Err(e) => (RegistryConfig::default(), vec![format!("{} could not be read: {e}", p.display())], Vec::new()),
+                Err(e) => Parsed {
+                    config: RegistryConfig::default(),
+                    problems: vec![format!("{} could not be read: {e}", p.display())],
+                    listed: Vec::new(),
+                    builder_keep_storage: None,
+                },
             },
-            _ => (RegistryConfig::default(), Vec::new(), Vec::new()),
+            _ => Parsed {
+                config: RegistryConfig::default(),
+                problems: Vec::new(),
+                listed: Vec::new(),
+                builder_keep_storage: None,
+            },
         };
-        for p in &problems {
+        for p in &parsed.problems {
             crate::diag::warn!("daemon.json", problem = p.as_str());
         }
-        *slot = Some(Read { stamp, config: Arc::new(config), listed, problems });
+        *slot = Some(Read {
+            stamp,
+            config: Arc::new(parsed.config),
+            listed: parsed.listed,
+            builder_keep_storage: parsed.builder_keep_storage,
+            problems: parsed.problems,
+        });
     }
     f(slot.as_ref().expect("just set"))
 }
@@ -121,8 +150,8 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
 /// daemon keeps running with the entries it could read and says what it
 /// skipped (Settings and `kiri registry` show it).
 fn parse(bytes: &[u8]) -> (RegistryConfig, Vec<String>) {
-    let (config, problems, _) = parse_all(bytes);
-    (config, problems)
+    let p = parse_all(bytes);
+    (p.config, p.problems)
 }
 
 /// `bytes` past a leading UTF-8 byte order mark, which dockerd skips when it
@@ -131,13 +160,27 @@ fn without_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
-/// [`parse`], and every mirror the file lists, the unused ones included.
-fn parse_all(bytes: &[u8]) -> (RegistryConfig, Vec<String>, Vec<Mirror>) {
+/// Parses `daemon.json`: registries, mirrors, and optional `builder.gc.defaultKeepStorage`.
+fn parse_all(bytes: &[u8]) -> Parsed {
     let mut problems = Problems::default();
     let v: Value = match serde_json::from_slice(without_bom(bytes)) {
         Ok(v @ Value::Object(_)) => v,
-        Ok(_) => return (RegistryConfig::default(), vec!["daemon.json is not a JSON object".into()], Vec::new()),
-        Err(e) => return (RegistryConfig::default(), vec![format!("daemon.json is not valid JSON: {e}")], Vec::new()),
+        Ok(_) => {
+            return Parsed {
+                config: RegistryConfig::default(),
+                problems: vec!["daemon.json is not a JSON object".into()],
+                listed: Vec::new(),
+                builder_keep_storage: None,
+            };
+        }
+        Err(e) => {
+            return Parsed {
+                config: RegistryConfig::default(),
+                problems: vec![format!("daemon.json is not valid JSON: {e}")],
+                listed: Vec::new(),
+                builder_keep_storage: None,
+            };
+        }
     };
     let mut read = |key: &str| strings(&v, key, &mut problems);
     let (insecure, mirrors) = (read(INSECURE), read(MIRRORS));
@@ -164,7 +207,54 @@ fn parse_all(bytes: &[u8]) -> (RegistryConfig, Vec<String>, Vec<Mirror>) {
         problems.push(|| format!("{MIRRORS}: {}", plain_mirror(&m)));
     }
     config.mirrors = usable;
-    (config, problems.into_list(), listed)
+    let builder_keep_storage = parse_keep_storage(&v, &mut problems);
+    Parsed { config, problems: problems.into_list(), listed, builder_keep_storage }
+}
+
+fn parse_keep_storage(v: &Value, problems: &mut Problems) -> Option<u64> {
+    let builder = match v.get("builder") {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(m)) => m,
+        Some(other) => {
+            problems.push(|| format!("builder must be an object, not {}", kind(other)));
+            return None;
+        }
+    };
+    let gc = match builder.get("gc") {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(m)) => m,
+        Some(other) => {
+            problems.push(|| format!("builder.gc must be an object, not {}", kind(other)));
+            return None;
+        }
+    };
+    match gc.get("defaultKeepStorage") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let Some(bytes) = crate::forge_rpc::ram_in_bytes(t).and_then(|b| u64::try_from(b).ok()) else {
+                let shown = entry(t).unwrap_or("too-long");
+                problems.push(|| format!("builder.gc.defaultKeepStorage: invalid size {shown:?}"));
+                return None;
+            };
+            (bytes > 0).then_some(bytes)
+        }
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => None,
+            Some(bytes) => Some(bytes),
+            None => {
+                problems.push(|| "builder.gc.defaultKeepStorage: must be a non-negative integer byte count".into());
+                None
+            }
+        },
+        Some(other) => {
+            problems.push(|| format!("builder.gc.defaultKeepStorage must be a size string or byte count, not {}", kind(other)));
+            None
+        }
+    }
 }
 
 /// Why a plain-HTTP mirror is not used.
@@ -552,17 +642,17 @@ mod tests {
         let d = scratch("hand-plain");
         let f = d.join("daemon.json");
         std::fs::write(&f, br#"{"registry-mirrors": ["http://mirror.lan:5000", "https://m.example.com"]}"#).unwrap();
-        let (c, problems, listed) = parse_all(&std::fs::read(&f).unwrap());
-        assert_eq!(c.mirrors.iter().map(Mirror::as_url).collect::<Vec<_>>(), ["https://m.example.com"]);
-        assert_eq!(listed.iter().map(Mirror::as_url).collect::<Vec<_>>(), ["http://mirror.lan:5000", "https://m.example.com"], "shown, in order");
-        assert!(problems.iter().any(|p| p.contains("plain HTTP")), "{problems:?}");
+        let p = parse_all(&std::fs::read(&f).unwrap());
+        assert_eq!(p.config.mirrors.iter().map(Mirror::as_url).collect::<Vec<_>>(), ["https://m.example.com"]);
+        assert_eq!(p.listed.iter().map(Mirror::as_url).collect::<Vec<_>>(), ["http://mirror.lan:5000", "https://m.example.com"], "shown, in order");
+        assert!(p.problems.iter().any(|p| p.contains("plain HTTP")), "{:?}", p.problems);
         save_at(&f, &json!({INSECURE: ["other.lan:5000"]})).unwrap();
         assert!(save_at(&f, &json!({MIRRORS: ["http://mirror.lan:5000", "https://m.example.com"]})).unwrap_err().contains("plain HTTP"));
         save_at(&f, &json!({MIRRORS: ["https://m.example.com"]})).unwrap();
-        let (c, problems, listed) = parse_all(&std::fs::read(&f).unwrap());
-        assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(listed, c.mirrors);
-        assert!(c.is_insecure("other.lan:5000"));
+        let p = parse_all(&std::fs::read(&f).unwrap());
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.listed, p.config.mirrors);
+        assert!(p.config.is_insecure("other.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -659,6 +749,43 @@ mod tests {
         assert_eq!(saved[INSECURE], json!(["registry.lan:5000"]));
         std::fs::write(&f, b"\xEF\xBB\xBF\n").unwrap();
         save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn builder_gc_default_keep_storage_is_parsed_and_preserved() {
+        let p = parse_all(br#"{"builder": {"gc": {"enabled": true, "defaultKeepStorage": "20GB"}}}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.builder_keep_storage, Some(20 * (1 << 30)));
+
+        let p = parse_all(br#"{"builder": {"gc": {"defaultKeepStorage": "512MiB"}}}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.builder_keep_storage, Some(512 * (1 << 20)));
+
+        let p = parse_all(br#"{"builder": {"gc": {"defaultKeepStorage": 5000000000}}}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.builder_keep_storage, Some(5_000_000_000));
+
+        let p = parse_all(br#"{"builder": {"gc": {"defaultKeepStorage": "0GB"}}}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.builder_keep_storage, None);
+
+        let p = parse_all(br#"{"builder": {"gc": {"defaultKeepStorage": "not-a-size"}}}"#);
+        assert_eq!(p.builder_keep_storage, None);
+        assert_eq!(p.problems.len(), 1, "{:?}", p.problems);
+
+        let p = parse_all(br#"{"builder": "wrong"}"#);
+        assert_eq!(p.builder_keep_storage, None);
+        assert_eq!(p.problems.len(), 1, "{:?}", p.problems);
+
+        // Unrelated saves keep builder.gc.defaultKeepStorage intact.
+        let d = scratch("keep-storage");
+        let f = d.join("daemon.json");
+        std::fs::write(&f, br#"{"builder": {"gc": {"defaultKeepStorage": "12GB"}}}"#).unwrap();
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        let p = parse_all(&std::fs::read(&f).unwrap());
+        assert_eq!(p.builder_keep_storage, Some(12 * (1 << 30)));
+        assert!(p.config.is_insecure("registry.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

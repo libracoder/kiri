@@ -30,11 +30,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 # -Update: waits for the kiri-win that downloaded the MSI to quit (its files
-# are in use until then), verifies the staged MSI's SHA-256 and Authenticode
-# signature (matching kiri-win.exe's SignerCertificate.Thumbprint when
-# kiri-win.exe is signed, refusing silent /qn install of unsigned MSIs),
-# upgrades silently (per user, no prompt; 3010 is "done, restart Windows
-# later"), clears the stage when that went through, and opens the new Kiri.
+# are in use until then), verifies the staged MSI's SHA-256 and, when the
+# installed kiri-win.exe is Authenticode-signed, that the MSI is signed by the
+# same certificate (an unsigned Kiri has no signer to hold the MSI to, so only
+# the SHA-256 is checked), upgrades silently (per user, no prompt; 3010 is
+# "done, restart Windows later"), clears the stage when that went through,
+# and opens the new Kiri.
 if ($Update) {
   if (-not $Msi) { throw "-Update needs -Msi" }
   if (-not $Sha256 -or $Sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "-Update needs a 64-character hex -Sha256" }
@@ -49,20 +50,30 @@ if ($Update) {
     if ($actualHash -notlike $Sha256 -or $actualHash.ToLowerInvariant() -ne $Sha256.ToLowerInvariant()) {
       throw "refusing silent install: SHA-256 mismatch for $Msi (expected $Sha256, got $actualHash)"
     }
-    $msiSig = Get-AuthenticodeSignature -LiteralPath $Msi
-    if ($msiSig.Status -ne 'Valid' -or -not $msiSig.SignerCertificate) {
-      throw "refusing silent install: $Msi does not have a valid Authenticode signature (status: $($msiSig.Status))"
-    }
     $installedExe = Join-Path $env:LOCALAPPDATA "Kiri\kiri-win.exe"
-    if (Test-Path -LiteralPath $installedExe -PathType Leaf) {
-      $exeSig = Get-AuthenticodeSignature -LiteralPath $installedExe
-      if ($exeSig.Status -eq 'Valid' -and $exeSig.SignerCertificate) {
-        if ($msiSig.SignerCertificate.Thumbprint -ne $exeSig.SignerCertificate.Thumbprint) {
-          throw "refusing silent install: MSI signer thumbprint $($msiSig.SignerCertificate.Thumbprint) does not match installed kiri-win.exe ($($exeSig.SignerCertificate.Thumbprint))"
-        }
-      }
+    if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) { throw "refusing silent install: $installedExe is missing" }
+    # Only a file with no signature at all counts as unsigned. A signature
+    # that is there but broken, revoked or untrusted is refused, on the
+    # installed Kiri and on the MSI alike.
+    $exeSig = Get-AuthenticodeSignature -LiteralPath $installedExe
+    $msiSig = Get-AuthenticodeSignature -LiteralPath $Msi
+    if ($msiSig.Status -ne 'Valid' -and $msiSig.Status -ne 'NotSigned') {
+      throw "refusing silent install: $Msi has an Authenticode signature that does not verify (status: $($msiSig.Status))"
     }
-    Say "installing verified $Msi (sha256=$($actualHash.ToLowerInvariant()), signer=$($msiSig.SignerCertificate.Thumbprint))"
+    if ($exeSig.Status -eq 'NotSigned') {
+      $signer = "none: this Kiri is unsigned"
+    } elseif ($exeSig.Status -eq 'Valid' -and $exeSig.SignerCertificate) {
+      if ($msiSig.Status -ne 'Valid' -or -not $msiSig.SignerCertificate) {
+        throw "refusing silent install: $Msi does not have a valid Authenticode signature (status: $($msiSig.Status))"
+      }
+      if ($msiSig.SignerCertificate.Thumbprint -ne $exeSig.SignerCertificate.Thumbprint) {
+        throw "refusing silent install: MSI signer thumbprint $($msiSig.SignerCertificate.Thumbprint) does not match installed kiri-win.exe ($($exeSig.SignerCertificate.Thumbprint))"
+      }
+      $signer = $msiSig.SignerCertificate.Thumbprint
+    } else {
+      throw "refusing silent install: the installed kiri-win.exe has an Authenticode signature that does not verify (status: $($exeSig.Status))"
+    }
+    Say "installing verified $Msi (sha256=$($actualHash.ToLowerInvariant()), signer=$signer)"
     $p = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\msiexec.exe") -ArgumentList "/i", "`"$Msi`"", "/qn", "/norestart", "/L*V", "`"$(Join-Path $stage 'install.log')`"" -Wait -PassThru
     Say "msiexec exit $($p.ExitCode)"
     if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }

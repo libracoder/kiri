@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use kiri_proto::{HEADER, Hello, LayerBegin, Msg, Stream};
+use kiri_proto::{HEADER, LayerBegin, Msg, Stream};
 use kiri_vmm::{Config, Event, Vm};
 
 pub mod disk;
@@ -124,6 +124,17 @@ pub struct RunResult {
     pub guest_run: Duration,
 }
 
+/// Owned snapshot of the guest agent's startup `Hello` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GuestHello {
+    pub protocol: u16,
+    pub init_start_ns: u64,
+    pub ready_ns: u64,
+    pub mem_total_kib: u64,
+    pub mem_available_kib: u64,
+    pub store_id: String,
+}
+
 #[derive(Debug)]
 pub struct Guest {
     vm: Vm,
@@ -133,7 +144,7 @@ pub struct Guest {
     out: Vec<u8>,
     rtts: Vec<Duration>,
     seq: u64,
-    pub hello: Hello,
+    pub hello: GuestHello,
     pub timings: BootTimings,
 }
 
@@ -227,7 +238,7 @@ impl Guest {
             out: Vec::with_capacity(64),
             rtts: Vec::new(),
             seq: 0,
-            hello: Hello { protocol: 0, init_start_ns: 0, ready_ns: 0, mem_total_kib: 0, mem_available_kib: 0 },
+            hello: GuestHello::default(),
             timings: BootTimings {
                 vm_started,
                 agent_ready: Duration::ZERO,
@@ -236,12 +247,20 @@ impl Guest {
             },
         };
         guest.hello = match guest.read()? {
-            Msg::Hello(h) => h,
+            Msg::Hello(h) => GuestHello {
+                protocol: h.protocol,
+                init_start_ns: h.init_start_ns,
+                ready_ns: h.ready_ns,
+                mem_total_kib: h.mem_total_kib,
+                mem_available_kib: h.mem_available_kib,
+                store_id: h.store_id.to_owned(),
+            },
             other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
         };
         // The agent comes from the same install, so another version means the
         // files changed under a running Kiri: stop rather than misread it.
         kiri_proto::check_protocol(guest.hello.protocol).map_err(|e| io::Error::other(e.to_string()))?;
+        guest.hello.store_id = validate_store_id(&guest.hello.store_id)?;
         guest.timings.agent_ready = t0.elapsed();
         // The guest has no real-time clock source of its own.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -369,10 +388,10 @@ impl Guest {
         }
     }
 
-    /// Hands over the VM and the agent connection, for callers that drive the
-    /// connection from several threads (the daemon).
-    pub fn into_parts(self) -> (Vm, File) {
-        (self.vm, self.conn)
+    /// Hands over the VM, the agent connection, and the validated `Hello`
+    /// metadata, for callers that drive the connection from several threads.
+    pub fn into_parts(self) -> (Vm, File, GuestHello) {
+        (self.vm, self.conn, self.hello)
     }
 
     fn send(&mut self, msg: Msg<'_>) -> io::Result<()> {
@@ -394,6 +413,14 @@ impl Guest {
 
 fn unexpected(wanted: &str, got: &Msg<'_>) -> io::Error {
     io::Error::other(format!("expected {wanted}, got {got:?}"))
+}
+
+/// Validates a 32-hex `store_id` from `Hello.store_id` and normalises it to lowercase.
+pub(crate) fn validate_store_id(store_id: &str) -> io::Result<String> {
+    if store_id.len() != 32 || !store_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid guest store_id {store_id:?}")));
+    }
+    Ok(store_id.to_ascii_lowercase())
 }
 
 /// The agent's data folder on a Linux host when Settings → Storage moved it

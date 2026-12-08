@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,7 +22,8 @@ use kiri_vmm::Vm;
 #[derive(Debug)]
 pub enum Reply {
     LayerStatus(bool, String),
-    LayerStored(String),
+    LayerStored(String, u64),
+    LayerInventory(Vec<String>),
     /// The process's PID, as the agent's kernel numbers it, and whether
     /// its root is still being made (see `VmLink::run`).
     Started(u32, bool),
@@ -78,6 +79,8 @@ const LONG_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 
 pub struct VmLink {
     rpc: Channel,
+    /// Persistent 32-hex store identifier received from the guest's `Hello`.
+    store_id: String,
     /// Layer `digest -> diff_id` confirmed unpacked in this guest instance,
     /// avoiding repeated `LayerQuery` round-trips across `create` and `start`.
     layers: Mutex<HashMap<String, String>>,
@@ -401,7 +404,8 @@ impl Channel {
                         continue;
                     }
                     Ok(Msg::LayerStatus { present, diff_id }) => Reply::LayerStatus(present, diff_id.to_owned()),
-                    Ok(Msg::LayerStored(s)) => Reply::LayerStored(s.diff_id.to_owned()),
+                    Ok(Msg::LayerStored(s)) => Reply::LayerStored(s.diff_id.to_owned(), s.unpacked_bytes),
+                    Ok(Msg::LayerInventory(lines)) => Reply::LayerInventory(lines.iter().map(str::to_owned).collect()),
                     Ok(Msg::Started { pid, starting, .. }) => Reply::Started(pid, starting),
                     Ok(Msg::Stats(s)) => Reply::Stats(s),
                     Ok(Msg::Pong(_)) => Reply::Pong,
@@ -535,6 +539,121 @@ impl Channel {
         encode(&mut w.out);
         w.write(&self.windows, None)
     }
+
+    fn layer_inventory(&self) -> io::Result<Vec<(String, String, u64)>> {
+        match self.call(|o| Msg::LayerInventoryQuery.encode(o), None)? {
+            Reply::LayerInventory(lines) => parse_layer_inventory(&lines),
+            other => Err(io::Error::other(format!("expected LayerInventory, got {other:?}"))),
+        }
+    }
+
+    fn has_layer(&self, cache: &Mutex<HashMap<String, String>>, digest: &str, expected_diff_id: &str) -> io::Result<bool> {
+        {
+            let cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(recorded) = cached.get(digest)
+                && !recorded.is_empty()
+                && (expected_diff_id.is_empty() || recorded == expected_diff_id)
+            {
+                return Ok(true);
+            }
+        }
+        match self.call(|o| Msg::LayerQuery(digest).encode(o), None)? {
+            Reply::LayerStatus(present, diff_id) => {
+                let matches = present && !diff_id.is_empty() && (expected_diff_id.is_empty() || diff_id == expected_diff_id);
+                let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if matches {
+                    cached.insert(digest.to_owned(), diff_id);
+                } else {
+                    cached.remove(digest);
+                }
+                Ok(matches)
+            }
+            other => Err(io::Error::other(format!("expected LayerStatus, got {other:?}"))),
+        }
+    }
+
+    fn send_layer(
+        &self,
+        cache: &Mutex<HashMap<String, String>>,
+        digest: &str,
+        expected_diff_id: &str,
+        blob: &Path,
+    ) -> io::Result<(String, u64)> {
+        // Opened first, its size from the open file, so a missing blob
+        // fails here rather than half-way through the request.
+        let file = File::open(blob)?;
+        let size = file.metadata()?.len();
+        let (got_diff_id, unpacked_bytes) =
+            match self.call_long(|o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o), Some((file, size)))? {
+                Reply::LayerStored(diff_id, unpacked_bytes) => (diff_id, unpacked_bytes),
+                other => return Err(io::Error::other(format!("expected LayerStored, got {other:?}"))),
+            };
+        if !expected_diff_id.is_empty() && got_diff_id != expected_diff_id {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(digest);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("layer {digest} unpacked to {got_diff_id} in guest, expected {expected_diff_id}"),
+            ));
+        }
+        if !got_diff_id.is_empty() {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(digest.to_owned(), got_diff_id.clone());
+        }
+        Ok((got_diff_id, unpacked_bytes))
+    }
+}
+
+fn seed_layer_cache(cache: &Mutex<HashMap<String, String>>, inv: &[(String, String, u64)]) {
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    for (hex, diff_id, _) in inv {
+        if !diff_id.is_empty() {
+            let digest = if hex.starts_with("sha256:") {
+                hex.clone()
+            } else {
+                format!("sha256:{hex}")
+            };
+            cached.insert(digest, diff_id.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_hello_store_id(frame: &[u8]) -> io::Result<String> {
+    let msg = kiri_proto::decode(frame)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad Hello frame: {e:?}")))?;
+    let Msg::Hello(h) = msg else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("expected Hello, got {msg:?}")));
+    };
+    kiri_proto::check_protocol(h.protocol).map_err(|e| io::Error::other(e.to_string()))?;
+    crate::guest::validate_store_id(h.store_id)
+}
+
+fn is_64_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_layer_inventory(lines: &[String]) -> io::Result<Vec<(String, String, u64)>> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut fields = line.split('\t');
+        let (Some(hex), Some(diff_id), Some(bytes_str), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad LayerInventory entry {line:?}")));
+        };
+        if !is_64_hex(hex) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad layer hex in inventory: {hex:?}")));
+        }
+        let valid_diff = diff_id.is_empty() || diff_id.strip_prefix("sha256:").is_some_and(is_64_hex);
+        if !valid_diff {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad layer diff_id in inventory: {diff_id:?}")));
+        }
+        let unpacked_bytes = bytes_str
+            .parse::<u64>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad unpacked_bytes in inventory {bytes_str:?}: {e}")))?;
+        out.push((hex.to_ascii_lowercase(), diff_id.to_ascii_lowercase(), unpacked_bytes));
+    }
+    Ok(out)
 }
 
 impl VmLink {
@@ -549,7 +668,8 @@ impl VmLink {
 
     /// Starts the reader thread. `on_event` runs on that thread, so it must
     /// not block for long: it holds up every reply behind it.
-    pub fn new(vm: Vm, conn: File, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<VmLink> {
+    pub fn new(vm: Vm, conn: File, store_id: String, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<VmLink> {
+        let store_id = crate::guest::validate_store_id(&store_id)?;
         let rpc = Channel::new(conn, WRITE_TIMEOUT, FAST_CALL_TIMEOUT, LONG_CALL_TIMEOUT, on_event)?;
         // On a Linux host the connection is a socket the agent process
         // shares with its children: one that hung before closing its copy
@@ -578,10 +698,41 @@ impl VmLink {
             #[cfg(target_os = "linux")]
             agent_dir,
             rpc,
+            store_id,
             layers: Mutex::new(HashMap::new()),
             connector: vm.connector(),
             _vm: Mutex::new(vm),
         })
+    }
+
+    pub(crate) fn store_id(&self) -> &str {
+        &self.store_id
+    }
+
+    pub(crate) fn layer_inventory(&self) -> io::Result<Vec<(String, String, u64)>> {
+        self.rpc.layer_inventory()
+    }
+
+    /// Pre-warms `VmLink`'s in-memory layer cache from boot `LayerInventory` entries
+    /// `(hex, diff_id, unpacked_bytes)` and returns entries with `sha256:<hex>` digests.
+    pub(crate) fn seed_inventory(&self, inv: &[(String, String, u64)]) {
+        seed_layer_cache(&self.layers, inv);
+    }
+
+    pub(crate) fn note_unpacked_layer(&self, digest: &str, diff_id: &str) {
+        if !diff_id.is_empty() {
+            self.layers.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.to_owned(), diff_id.to_owned());
+        }
+    }
+
+    pub(crate) fn pack_layer(&self, digest: &str, out: &mut dyn Write) -> io::Result<u64> {
+        let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+        if !is_64_hex(hex) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad layer digest {digest}")));
+        }
+        let stream = self.connect(kiri_proto::COPY_PORT)?;
+        let mut f = File::from(stream.fd.try_clone()?);
+        pack_layer_from_stream(&mut f, digest, out)
     }
 
     /// Sends one fast request and waits up to `FAST_CALL_TIMEOUT` for its reply.
@@ -619,50 +770,11 @@ impl VmLink {
     /// Returns `Ok(false)` if missing, legacy (empty marker), or `diff_id` mismatches
     /// so the caller re-unpacks the layer.
     pub fn has_layer(&self, digest: &str, expected_diff_id: &str) -> io::Result<bool> {
-        {
-            let cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(recorded) = cached.get(digest)
-                && !recorded.is_empty()
-                && (expected_diff_id.is_empty() || recorded == expected_diff_id)
-            {
-                return Ok(true);
-            }
-        }
-        match self.call(|o| Msg::LayerQuery(digest).encode(o), None)? {
-            Reply::LayerStatus(present, diff_id) => {
-                let matches = present && !diff_id.is_empty() && (expected_diff_id.is_empty() || diff_id == expected_diff_id);
-                let mut cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
-                if matches {
-                    cached.insert(digest.to_owned(), diff_id);
-                } else {
-                    cached.remove(digest);
-                }
-                Ok(matches)
-            }
-            other => Err(io::Error::other(format!("expected LayerStatus, got {other:?}"))),
-        }
+        self.rpc.has_layer(&self.layers, digest, expected_diff_id)
     }
 
-    pub fn send_layer(&self, digest: &str, expected_diff_id: &str, blob: &Path) -> io::Result<()> {
-        // Opened first, its size from the open file, so a missing blob
-        // fails here rather than half-way through the request.
-        let file = File::open(blob)?;
-        let size = file.metadata()?.len();
-        let got_diff_id = match self.call_long(|o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o), Some((file, size)))? {
-            Reply::LayerStored(diff_id) => diff_id,
-            other => return Err(io::Error::other(format!("expected LayerStored, got {other:?}"))),
-        };
-        if !expected_diff_id.is_empty() && got_diff_id != expected_diff_id {
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).remove(digest);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("layer {digest} unpacked to {got_diff_id} in guest, expected {expected_diff_id}"),
-            ));
-        }
-        if !got_diff_id.is_empty() {
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.to_owned(), got_diff_id);
-        }
-        Ok(())
+    pub fn send_layer(&self, digest: &str, expected_diff_id: &str, blob: &Path) -> io::Result<(String, u64)> {
+        self.rpc.send_layer(&self.layers, digest, expected_diff_id, blob)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -900,12 +1012,14 @@ impl VmLink {
     }
 
     /// Tells the guest which unpacked layers are still used; it deletes the rest.
-    pub fn retain_layers(&self, digests: &[String]) -> io::Result<()> {
-        {
-            let keep: std::collections::HashSet<&str> = digests.iter().map(String::as_str).collect();
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).retain(|d, _| keep.contains(d.as_str()));
-        }
-        self.send(|o| kiri_proto::encode_retain_layers(o, digests))
+    /// Returns the number of cached entries evicted from this session's layer cache.
+    pub fn retain_layers(&self, digests: &[String]) -> io::Result<usize> {
+        self.send(|o| kiri_proto::encode_retain_layers(o, digests))?;
+        let keep: std::collections::HashSet<&str> = digests.iter().map(String::as_str).collect();
+        let mut cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        let before = cached.len();
+        cached.retain(|d, _| keep.contains(d.as_str()));
+        Ok(before.saturating_sub(cached.len()))
     }
 
     /// Waits for every earlier no-reply frame (such as `retain_layers`) to
@@ -991,10 +1105,13 @@ impl VmLink {
     }
 
     pub fn trim_disk(&self) -> io::Result<(u64, u64, u64)> {
-        match self.call_long(|o| Msg::TrimDisk.encode(o), None)? {
-            Reply::DiskTrimmed { trimmed, in_use, capacity } => Ok((trimmed, in_use, capacity)),
-            other => Err(io::Error::other(format!("expected DiskTrimmed, got {other:?}"))),
-        }
+        parse_trim_reply(self.call_long(|o| Msg::TrimDisk.encode(o), None)?)
+    }
+
+    /// Sends `Msg::TrimDisk` with an explicit bounded RPC timeout (used by
+    /// idle auto-reclaim so a stalled guest cannot hang the sleeper loop).
+    pub fn trim_disk_timeout(&self, timeout: std::time::Duration) -> io::Result<(u64, u64, u64)> {
+        parse_trim_reply(self.rpc.call_with(timeout, true, |o| Msg::TrimDisk.encode(o), None)?)
     }
 
     /// What the agent on a Linux host found wrong with the host for `docker
@@ -1069,6 +1186,14 @@ impl VmLink {
     }
 }
 
+/// Extracts `(trimmed, in_use, capacity)` from a guest `DiskTrimmed` reply.
+fn parse_trim_reply(reply: Reply) -> io::Result<(u64, u64, u64)> {
+    match reply {
+        Reply::DiskTrimmed { trimmed, in_use, capacity } => Ok((trimmed, in_use, capacity)),
+        other => Err(io::Error::other(format!("expected DiskTrimmed, got {other:?}"))),
+    }
+}
+
 /// The PID a `Run` or `Exec` was answered with, and whether its root is
 /// still being made.
 fn started(r: Reply) -> io::Result<(u32, bool)> {
@@ -1105,16 +1230,12 @@ fn wait_started(mut ask: impl FnMut() -> io::Result<Reply>, mut sleep: impl FnMu
     unreachable!("the backoff never ends")
 }
 
-fn read_exact_blocking(fd: std::os::fd::RawFd, mut buf: &mut [u8]) -> io::Result<()> {
-    while !buf.is_empty() {
+fn read_some_blocking(fd: std::os::fd::RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
         // SAFETY: `fd` is a valid descriptor and `buf` is owned mutable memory.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            buf = &mut buf[n as usize..];
-            continue;
-        }
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+        if n >= 0 {
+            return Ok(n as usize);
         }
         let e = io::Error::last_os_error();
         match e.kind() {
@@ -1133,7 +1254,75 @@ fn read_exact_blocking(fd: std::os::fd::RawFd, mut buf: &mut [u8]) -> io::Result
             _ => return Err(e),
         }
     }
+}
+
+fn read_exact_blocking(fd: std::os::fd::RawFd, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = read_some_blocking(fd, buf)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+        }
+        buf = &mut buf[n..];
+    }
     Ok(())
+}
+
+struct CopyChunks<'a>(&'a mut File, u32, bool);
+
+impl Read for CopyChunks<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let fd = self.0.as_raw_fd();
+        while self.1 == 0 {
+            if self.2 || buf.is_empty() {
+                return Ok(0);
+            }
+            let mut len = [0u8; 4];
+            read_exact_blocking(fd, &mut len)?;
+            self.1 = u32::from_le_bytes(len);
+            self.2 = self.1 == 0;
+        }
+        let want = buf.len().min(self.1 as usize);
+        let n = read_some_blocking(fd, &mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "layer stream ended inside a chunk"));
+        }
+        self.1 -= n as u32;
+        Ok(n)
+    }
+}
+
+#[allow(dead_code)] // Wired through VmLink::pack_layer and unit tests.
+fn pack_layer_from_stream(stream: &mut File, digest: &str, out: &mut dyn Write) -> io::Result<u64> {
+    let mut req = Vec::new();
+    kiri_proto::encode_copy::<&str>(
+        &mut req,
+        kiri_proto::copy_op::PACK_LAYER,
+        digest,
+        "",
+        kiri_proto::copy_flags::CHUNKED,
+        &[],
+        &[],
+    );
+    stream.write_all(&req)?;
+
+    let mut frame = Vec::new();
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => {}
+        Ok(Msg::Error(e)) => return Err(io::Error::other(e.to_owned())),
+        Ok(other) => return Err(io::Error::other(format!("expected CopyDone, got {other:?}"))),
+        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad pack_layer reply: {e:?}"))),
+    }
+
+    let copied = io::copy(&mut CopyChunks(stream, 0, false), out)?;
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => Ok(copied),
+        Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
+        Ok(other) => Err(io::Error::other(format!("expected trailing CopyDone, got {other:?}"))),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad pack_layer trailer: {e:?}"))),
+    }
 }
 
 fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -1480,5 +1669,283 @@ mod tests {
         assert!(matches!(reply, Reply::Pong), "expected Pong in lockstep, got {reply:?}");
         let _keep_peer_open = guest.join().unwrap();
         assert!(!channel.windows.lock().lost);
+    }
+
+    #[test]
+    fn trim_disk_timeout_bounds_stalled_guest_without_waiting_for_long_timeout() {
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+
+        // 1. Happy path within bounded timeout returns `(trimmed, in_use, capacity)`.
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket).into(),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::TrimDisk)));
+            let mut out = Vec::new();
+            Msg::DiskTrimmed { trimmed: 1024, in_use: 4096, capacity: 8192 }.encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+        let reply = channel.call_with(Duration::from_millis(500), true, |o| Msg::TrimDisk.encode(o), None).unwrap();
+        assert_eq!(parse_trim_reply(reply).unwrap(), (1024, 4096, 8192));
+        let _keep = guest.join().unwrap();
+
+        // 2. Stalled guest aborts at the bounded timeout instead of `long_timeout` (60 s).
+        let (socket2, _peer2) = UnixStream::pair().unwrap();
+        let channel2 = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket2).into(),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let t0 = Instant::now();
+        let err = channel2
+            .call_with(Duration::from_millis(60), true, |o| Msg::TrimDisk.encode(o), None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(2), "bounded trim RPC hung for {:?}", t0.elapsed());
+        assert!(channel2.windows.lock().lost);
+    }
+
+    #[test]
+    fn hello_store_id_parses_and_validates_format_and_protocol() {
+        let store_id = "0123456789abcdefABCDEF0123456789";
+        let mut buf = Vec::new();
+        Msg::Hello(kiri_proto::Hello {
+            protocol: kiri_proto::PROTOCOL,
+            init_start_ns: 1,
+            ready_ns: 2,
+            mem_total_kib: 1024,
+            mem_available_kib: 512,
+            store_id,
+        })
+        .encode(&mut buf);
+        assert_eq!(parse_hello_store_id(&buf).unwrap(), store_id.to_ascii_lowercase());
+
+        // Older protocol Hello is rejected.
+        buf.clear();
+        Msg::Hello(kiri_proto::Hello {
+            protocol: kiri_proto::PROTOCOL - 1,
+            init_start_ns: 1,
+            ready_ns: 2,
+            mem_total_kib: 1024,
+            mem_available_kib: 512,
+            store_id,
+        })
+        .encode(&mut buf);
+        assert!(parse_hello_store_id(&buf).is_err());
+
+        // Empty or non-hex store_id is rejected.
+        for bad in ["", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", &"a".repeat(33)] {
+            buf.clear();
+            Msg::Hello(kiri_proto::Hello {
+                protocol: kiri_proto::PROTOCOL,
+                init_start_ns: 1,
+                ready_ns: 2,
+                mem_total_kib: 1024,
+                mem_available_kib: 512,
+                store_id: bad,
+            })
+            .encode(&mut buf);
+            assert!(parse_hello_store_id(&buf).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn layer_inventory_parses_wire_entries_and_rejects_malformed_lines() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = Channel::new(
+            std::os::fd::OwnedFd::from(socket).into(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .unwrap();
+
+        let h1 = "a".repeat(64);
+        let d1 = format!("sha256:{}", "b".repeat(64));
+        let h2 = "c".repeat(64);
+        let line1 = format!("{h1}\t{d1}\t4096");
+        let line2 = format!("{h2}\t\t8192");
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert_eq!(kiri_proto::decode(&frame), Ok(Msg::LayerInventoryQuery));
+            let mut out = Vec::new();
+            kiri_proto::encode_layer_inventory(&mut out, &[line1, line2]);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+
+        let inv = channel.layer_inventory().unwrap();
+        assert_eq!(inv, vec![(h1.clone(), d1.clone(), 4096), (h2.clone(), String::new(), 8192)]);
+        let _keep_peer_open = guest.join().unwrap();
+
+        assert!(parse_layer_inventory(&["not-hex\t\t1".into()]).is_err());
+        assert!(parse_layer_inventory(&[format!("{h1}\tbad-diff\t1")]).is_err());
+        assert!(parse_layer_inventory(&[format!("{h1}\t{d1}\tnot-u64")]).is_err());
+        assert!(parse_layer_inventory(&[format!("{h1}\t{d1}")]).is_err());
+        assert!(parse_layer_inventory(&[format!("{h1}\t{d1}\t1\textra")]).is_err());
+    }
+
+    #[test]
+    fn pack_layer_from_stream_transfers_chunks_and_surfaces_errors() {
+        use std::io::Write as _;
+
+        // 1. Successful chunked tar transfer followed by trailing CopyDone.
+        let (host, guest) = UnixStream::pair().unwrap();
+        let mut host_file: File = std::os::fd::OwnedFd::from(host).into();
+        let mut guest_file: File = std::os::fd::OwnedFd::from(guest).into();
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let expected_digest = digest.clone();
+        let payload = b"synthetic-tar-bytes-chunk-payload";
+        let peer = std::thread::spawn(move || {
+            let mut req = Vec::new();
+            read_frame(&mut guest_file, &mut req).unwrap();
+            let Msg::Copy(spec) = kiri_proto::decode(&req).unwrap() else { panic!() };
+            assert_eq!(spec.op, kiri_proto::copy_op::PACK_LAYER);
+            assert_eq!(spec.id, expected_digest);
+            assert_ne!(spec.flags & kiri_proto::copy_flags::CHUNKED, 0);
+
+            let mut frame = Vec::new();
+            Msg::CopyDone.encode(&mut frame);
+            guest_file.write_all(&frame).unwrap();
+            guest_file.write_all(&12u32.to_le_bytes()).unwrap();
+            guest_file.write_all(&payload[..12]).unwrap();
+            guest_file.write_all(&(payload.len() as u32 - 12).to_le_bytes()).unwrap();
+            guest_file.write_all(&payload[12..]).unwrap();
+            guest_file.write_all(&0u32.to_le_bytes()).unwrap();
+            frame.clear();
+            Msg::CopyDone.encode(&mut frame);
+            guest_file.write_all(&frame).unwrap();
+        });
+
+        let mut out = Vec::new();
+        let total = pack_layer_from_stream(&mut host_file, &digest, &mut out).unwrap();
+        peer.join().unwrap();
+        assert_eq!(total, payload.len() as u64);
+        assert_eq!(out, payload);
+
+        // 2. Initial Msg::Error (e.g. missing .done) surfaces cleanly.
+        let (host, guest) = UnixStream::pair().unwrap();
+        let mut host_file: File = std::os::fd::OwnedFd::from(host).into();
+        let mut guest_file: File = std::os::fd::OwnedFd::from(guest).into();
+        let peer = std::thread::spawn(move || {
+            let mut req = Vec::new();
+            read_frame(&mut guest_file, &mut req).unwrap();
+            let mut frame = Vec::new();
+            Msg::Error("layer missing .done").encode(&mut frame);
+            guest_file.write_all(&frame).unwrap();
+        });
+        let err = pack_layer_from_stream(&mut host_file, &digest, &mut Vec::new()).unwrap_err();
+        peer.join().unwrap();
+        assert!(err.to_string().contains("layer missing .done"), "{err}");
+
+        // 3. Mid-stream error after 0u32 terminator surfaces trailing Msg::Error.
+        let (host, guest) = UnixStream::pair().unwrap();
+        let mut host_file: File = std::os::fd::OwnedFd::from(host).into();
+        let mut guest_file: File = std::os::fd::OwnedFd::from(guest).into();
+        let peer = std::thread::spawn(move || {
+            let mut req = Vec::new();
+            read_frame(&mut guest_file, &mut req).unwrap();
+            let mut frame = Vec::new();
+            Msg::CopyDone.encode(&mut frame);
+            guest_file.write_all(&frame).unwrap();
+            guest_file.write_all(&4u32.to_le_bytes()).unwrap();
+            guest_file.write_all(b"part").unwrap();
+            guest_file.write_all(&0u32.to_le_bytes()).unwrap();
+            frame.clear();
+            Msg::Error("disk read i/o error").encode(&mut frame);
+            guest_file.write_all(&frame).unwrap();
+        });
+        let err = pack_layer_from_stream(&mut host_file, &digest, &mut Vec::new()).unwrap_err();
+        peer.join().unwrap();
+        assert!(err.to_string().contains("disk read i/o error"), "{err}");
+    }
+
+    #[test]
+    fn seed_inventory_and_send_layer_warm_cache_and_report_unpacked_bytes() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("kiri-vmlink-seed-{}", super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob_path = dir.join("blob.tar");
+        std::fs::write(&blob_path, b"layer-tar-bytes").unwrap();
+
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = Channel::new(
+            std::os::fd::OwnedFd::from(socket).into(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .unwrap();
+
+        let h1 = "1".repeat(64);
+        let d1 = format!("sha256:{h1}");
+        let diff1 = format!("sha256:{}", "2".repeat(64));
+        let d2 = format!("sha256:{}", "3".repeat(64));
+        let diff2 = format!("sha256:{}", "4".repeat(64));
+        let diff2_peer = diff2.clone();
+        let d2_peer = d2.clone();
+
+        let cache = Mutex::new(HashMap::new());
+        seed_layer_cache(&cache, &[(h1, diff1.clone(), 4096)]);
+        // Warm cache hit does not even touch the wire!
+        assert!(channel.has_layer(&cache, &d1, &diff1).unwrap());
+
+        let guest = std::thread::spawn(move || {
+            let mut req = Vec::new();
+            read_frame(&mut peer_file, &mut req).unwrap();
+            let Msg::LayerBegin(lb) = kiri_proto::decode(&req).unwrap() else { panic!() };
+            assert_eq!(lb.digest, d2_peer);
+            assert_eq!(lb.size, 15);
+            let mut body = vec![0u8; 15];
+            io::Read::read_exact(&mut peer_file, &mut body).unwrap();
+            assert_eq!(&body, b"layer-tar-bytes");
+            let mut out = Vec::new();
+            Msg::LayerStored(kiri_proto::LayerStored {
+                unpacked_bytes: 65536,
+                elapsed_ns: 123,
+                diff_id: &diff2_peer,
+            })
+            .encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+
+        let (got_diff, got_bytes) = channel.send_layer(&cache, &d2, &diff2, &blob_path).unwrap();
+        assert_eq!(got_diff, diff2);
+        assert_eq!(got_bytes, 65536);
+        // `send_layer` populated the cache so subsequent `has_layer` short-circuits cleanly.
+        assert!(channel.has_layer(&cache, &d2, &diff2).unwrap());
+
+        let _keep = guest.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

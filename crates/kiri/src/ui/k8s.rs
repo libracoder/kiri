@@ -473,7 +473,7 @@ fn kill(pid: u32) {
     });
 }
 
-fn stop_logs() {
+pub(super) fn stop_logs() {
     LOGS_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
         kill(pid);

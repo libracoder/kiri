@@ -116,8 +116,14 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
     // The images are recorded: what they name is safe, and what nothing
     // names goes unless another image or writer has it now.
     drop(pins);
-    for d in ingested.iter().filter(|d| !used(d)) {
-        store.remove_if_unused(d)?;
+    if read.is_ok() {
+        for d in ingested.iter().filter(|d| !used(d)) {
+            store.remove_if_unused(d)?;
+        }
+    } else {
+        for d in &ingested {
+            let _ = store.remove_if_unused(d);
+        }
     }
     read
 }
@@ -185,7 +191,7 @@ fn load_docker(store: &Store, files: &HashMap<String, (String, u64)>, manifest: 
                 layers.push(reused);
             } else {
                 let media_type = media_type_of(&store.blob_path(&digest)?)?;
-                layers.push(Layer { digest, size, media_type: media_type.to_owned() });
+                layers.push(Layer::new(digest, size, media_type.to_owned()));
             }
         }
         store.check_diff_ids_with(&config, &layers, &|| false)?;
@@ -405,7 +411,7 @@ fn load_oci(
                 }
             }
             let media_type = format_media_type(sniffed).to_owned();
-            layers.push(Layer { digest, size, media_type });
+            layers.push(Layer::new(digest, size, media_type));
         }
         store.check_diff_ids_with(&config, &layers, &|| false)?;
         let name = candidate.tag.unwrap_or_else(|| config_digest.clone());
@@ -424,12 +430,45 @@ fn load_oci(
 /// so a removal in between is seen. A caller that streams calls this before
 /// it starts, so a missing blob is an error reply, not a cut archive.
 pub fn hold(store: &Store, images: &[Image]) -> io::Result<Vec<crate::store::Pin>> {
+    hold_with_pack(store, images, false)
+}
+
+/// As [`hold`], permitting missing host layer blobs when `allow_evicted_layers`
+/// is true and `Layer.diff_id` is recorded (the layer lives in the guest VM
+/// and will be packed on demand). Config blobs must still exist on the host.
+pub fn hold_with_pack(
+    store: &Store,
+    images: &[Image],
+    allow_evicted_layers: bool,
+) -> io::Result<Vec<crate::store::Pin>> {
     let mut pins = Vec::new();
     for i in images {
-        for d in std::iter::once(&i.config_digest).chain(i.layers.iter().map(|l| &l.digest)) {
-            pins.push(store.pin(d));
-            if !store.verified_blob_path(d)?.is_file() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, format!("not found: blob {d} of {}", i.name)));
+        pins.push(store.pin(&i.config_digest));
+        if !store.verified_blob_path(&i.config_digest)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("not found: blob {} of {}", i.config_digest, i.name),
+            ));
+        }
+        for l in &i.layers {
+            pins.push(store.pin(&l.digest));
+            let present = match store.verified_blob_path(&l.digest) {
+                Ok(p) => p.is_file(),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+            if !present && !(allow_evicted_layers && l.diff_id.is_some()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("not found: blob {} of {}", l.digest, i.name),
+                ));
             }
         }
     }
@@ -438,7 +477,21 @@ pub fn hold(store: &Store, images: &[Image]) -> io::Result<Vec<crate::store::Pin
 
 /// Writes `images` as one archive `docker load` reads back.
 pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> {
-    let _held = hold(store, images)?;
+    save_with_pack(store, images, out, None)
+}
+
+/// Writes `images` as one archive `docker load` reads back, reconstructing
+/// evicted layer blobs via `pack` when absent from host `blobs/sha256/` and
+/// coherently rewriting `config.rootfs.diff_ids` + `config_digest` +
+/// `manifest.json` so `docker save -> docker load` passes strict `diff_id`
+/// verification.
+pub fn save_with_pack(
+    store: &Store,
+    images: &[Image],
+    out: impl Write,
+    pack: Option<crate::compress::PackLayerFn<'_>>,
+) -> io::Result<()> {
+    let _held = hold_with_pack(store, images, pack.is_some())?;
     let mut tar = tar::Builder::new(out);
     let mut written: Vec<String> = Vec::new();
     let mut manifest = Vec::new();
@@ -454,48 +507,108 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
             None => by_config.push((i, if i.name.starts_with("sha256:") { vec![] } else { vec![i.name.clone()] })),
         }
     }
-    // Layers go out as BuildKit's do: plain-tar ones gzipped (compress.rs).
-    // Store digest -> the digest it is saved under.
-    let mut sent: HashMap<String, String> = HashMap::new();
+    // Store digest -> (saved layer digest, optional repacked diff_id).
+    let mut sent: HashMap<String, (String, Option<String>)> = HashMap::new();
     let blob = |d: &str| format!("blobs/sha256/{}", d.strip_prefix("sha256:").unwrap_or(d));
-    let append = |tar: &mut tar::Builder<_>, name: String, path: &std::path::Path| -> io::Result<()> {
-        let mut f = std::fs::File::open(path)?;
+    let tar_header = |size: u64| {
         let mut h = tar::Header::new_ustar();
-        h.set_size(f.metadata()?.len());
+        h.set_size(size);
         h.set_mode(0o644);
         h.set_mtime(0);
         h.set_entry_type(tar::EntryType::Regular);
-        tar.append_data(&mut h, name, &mut f)
+        h
+    };
+    let append_file = |tar: &mut tar::Builder<_>, name: String, path: &std::path::Path| -> io::Result<()> {
+        let mut f = std::fs::File::open(path)?;
+        let h = tar_header(f.metadata()?.len());
+        tar.append_data(&mut h.clone(), name, &mut f)
+    };
+    let append_bytes = |tar: &mut tar::Builder<_>, name: String, bytes: &[u8]| -> io::Result<()> {
+        let mut h = tar_header(bytes.len() as u64);
+        tar.append_data(&mut h, name, bytes)
     };
     for (image, tags) in &by_config {
-        if !written.contains(&image.config_digest) {
-            append(&mut tar, blob(&image.config_digest), &store.verified_blob_path(&image.config_digest)?)?;
-            written.push(image.config_digest.clone());
-        }
+        // Process layers first so any repacked `diff_id` is known before writing the config blob.
         for l in &image.layers {
             if sent.contains_key(&l.digest) {
                 continue;
             }
-            let out = crate::compress::outgoing(store, l)?;
-            if !written.contains(&out.layer.digest) {
-                append(&mut tar, blob(&out.layer.digest), &out.path)?;
-                written.push(out.layer.digest.clone());
+            let host_present = match store.verified_blob_path(&l.digest) {
+                Ok(p) => p.is_file(),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+            if host_present {
+                let out = crate::compress::outgoing(store, l)?;
+                if !written.contains(&out.layer.digest) {
+                    append_file(&mut tar, blob(&out.layer.digest), &out.path)?;
+                    written.push(out.layer.digest.clone());
+                }
+                sent.insert(l.digest.clone(), (out.layer.digest.clone(), None));
+            } else if let Some(pack_fn) = pack
+                && l.diff_id.is_some()
+            {
+                let out = crate::compress::outgoing_packed_gzip(store, &l.digest, pack_fn)?;
+                if !written.contains(&out.layer.digest) {
+                    append_file(&mut tar, blob(&out.layer.digest), &out.path)?;
+                    written.push(out.layer.digest.clone());
+                }
+                sent.insert(
+                    l.digest.clone(),
+                    (out.layer.digest.clone(), out.layer.diff_id.clone()),
+                );
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("not found: blob {} of {}", l.digest, image.name),
+                ));
             }
-            sent.insert(l.digest.clone(), out.layer.digest.clone());
         }
+
+        let replacements: Vec<Option<String>> = image
+            .layers
+            .iter()
+            .map(|l| sent[&l.digest].1.clone())
+            .collect();
+        let rewritten = if replacements.iter().any(Option::is_some) {
+            let orig_cfg = store.read_config(&image.config_digest)?;
+            crate::diffid::rewrite_config_if_changed(&orig_cfg, &replacements)?
+        } else {
+            None
+        };
+        let cfg_digest = if let Some((new_digest, new_bytes)) = rewritten {
+            if !written.contains(&new_digest) {
+                append_bytes(&mut tar, blob(&new_digest), &new_bytes)?;
+                written.push(new_digest.clone());
+            }
+            new_digest
+        } else {
+            if !written.contains(&image.config_digest) {
+                append_file(
+                    &mut tar,
+                    blob(&image.config_digest),
+                    &store.verified_blob_path(&image.config_digest)?,
+                )?;
+                written.push(image.config_digest.clone());
+            }
+            image.config_digest.clone()
+        };
+
         manifest.push(json!({
-            "Config": blob(&image.config_digest),
+            "Config": blob(&cfg_digest),
             "RepoTags": tags.iter().map(|t| tagged(t)).collect::<Vec<_>>(),
-            "Layers": image.layers.iter().map(|l| blob(&sent[&l.digest])).collect::<Vec<_>>(),
+            "Layers": image.layers.iter().map(|l| blob(&sent[&l.digest].0)).collect::<Vec<_>>(),
         }));
     }
     let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-    let mut h = tar::Header::new_ustar();
-    h.set_size(bytes.len() as u64);
-    h.set_mode(0o644);
-    h.set_mtime(0);
-    h.set_entry_type(tar::EntryType::Regular);
-    tar.append_data(&mut h, "manifest.json", bytes.as_slice())?;
+    append_bytes(&mut tar, "manifest.json".to_owned(), &bytes)?;
     tar.into_inner()?.flush()
 }
 
@@ -590,7 +703,7 @@ mod tests {
         let config = json!({"os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [&a, &b]}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let gz = "application/vnd.docker.image.rootfs.diff.tar.gzip";
-        let image = from_config("solo:1".into(), &cfg, &config, vec![Layer { digest: a, size: sa, media_type: gz.into() }, Layer { digest: b, size: sb, media_type: gz.into() }]);
+        let image = from_config("solo:1".into(), &cfg, &config, vec![Layer::new(a, sa, gz.into()), Layer::new(b, sb, gz.into())]);
         store.put_image(image.clone()).unwrap();
         // A writer that lets the image go once the first bytes are out.
         struct Slow<'a> {
@@ -637,7 +750,7 @@ mod tests {
             let (layer, size) = put(&vec![7u8; 64 * 1024]);
             let config = json!({"os": "linux", "architecture": "amd64", "created": "2026-01-01T00:00:00Z", "config": {"Cmd": [cmd]}, "rootfs": {"type": "layers", "diff_ids": [&layer]}});
             let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
-            let image = from_config(name.into(), &cfg, &config, vec![Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }]);
+            let image = from_config(name.into(), &cfg, &config, vec![Layer::new(layer, size, "application/vnd.oci.image.layer.v1.tar".into())]);
             src.put_image(image.clone()).unwrap();
             let mut tarball = Vec::new();
             save(&src, &[image], &mut tarball).unwrap();
@@ -677,7 +790,7 @@ mod tests {
             "rootfs": {"type": "layers", "diff_ids": [crate::store::sha256_digest(&raw_tar)]}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let (layer, size) = put(&gz_layer);
-        let image = from_config("demo:1".into(), &cfg, &config, vec![Layer { digest: layer.clone(), size, media_type: media_type_of(&store.blob_path(&layer).unwrap()).unwrap().into() }]);
+        let image = from_config("demo:1".into(), &cfg, &config, vec![Layer::new(layer.clone(), size, media_type_of(&store.blob_path(&layer).unwrap()).unwrap().into())]);
         store.put_image(image.clone()).unwrap();
 
         let mut tarball = Vec::new();
@@ -720,8 +833,8 @@ mod tests {
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let plain = "application/vnd.oci.image.layer.v1.tar";
         let image = from_config("built:1".into(), &cfg, &config, vec![
-            Layer { digest: layer.clone(), size, media_type: plain.into() },
-            Layer { digest: empty, size: 1024, media_type: plain.into() },
+            Layer::new(layer.clone(), size, plain.into()),
+            Layer::new(empty, 1024, plain.into()),
         ]);
         let blobs_before = std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
         let mut tarball = Vec::new();
@@ -1207,9 +1320,9 @@ mod tests {
         let cfg_hex = cfg_digest.strip_prefix("sha256:").unwrap();
 
         // Keep an image referencing the authentic layer in the store.
-        let existing = from_config("legit:1".into(), &cfg_digest, &serde_json::from_slice(&config).unwrap(), vec![Layer {
-            digest: layer_digest.clone(), size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar".into(),
-        }]);
+        let existing = from_config("legit:1".into(), &cfg_digest, &serde_json::from_slice(&config).unwrap(), vec![Layer::new(
+            layer_digest.clone(), layer_size, "application/vnd.oci.image.layer.v1.tar".into(),
+        )]);
         store.put_image(existing).unwrap();
 
         // Adversarial archive claims path blobs/sha256/<H> with the same byte size
@@ -1266,9 +1379,9 @@ mod tests {
         let config = serde_json::to_vec(&json!({"architecture": "amd64", "os": "linux", "config": {}})).unwrap();
         let (cfg_digest, _cfg_size) = put(&store, &config);
         let cfg_hex = cfg_digest.strip_prefix("sha256:").unwrap();
-        store.put_image(from_config("kept:1".into(), &cfg_digest, &serde_json::from_slice(&config).unwrap(), vec![Layer {
-            digest: kept_layer.clone(), size: kept_size, media_type: "application/vnd.oci.image.layer.v1.tar".into(),
-        }])).unwrap();
+        store.put_image(from_config("kept:1".into(), &cfg_digest, &serde_json::from_slice(&config).unwrap(), vec![Layer::new(
+            kept_layer.clone(), kept_size, "application/vnd.oci.image.layer.v1.tar".into(),
+        )])).unwrap();
 
         let fresh_config = serde_json::to_vec(&json!({"architecture": "amd64", "os": "linux", "config": {"Cmd": ["/bin/bad"]}})).unwrap();
         let fresh_cfg_digest = crate::store::sha256_digest(&fresh_config);
@@ -1349,7 +1462,7 @@ mod tests {
             pinned.clone(),
             &cfg_digest,
             &config,
-            vec![Layer { digest: layer_digest, size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
+            vec![Layer::new(layer_digest, layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
         );
         src.put_image(image.clone()).unwrap();
 
@@ -1402,7 +1515,7 @@ mod tests {
         let (layer, size) = put(b"layer");
         let cfg = json!({"os": "linux", "architecture": "arm64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [&layer]}});
         let (cfg_digest, _) = put(&serde_json::to_vec(&cfg).unwrap());
-        let layers = vec![Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
+        let layers = vec![Layer::new(layer, size, "application/vnd.oci.image.layer.v1.tar".into())];
         let named = from_config("demo:1".into(), &cfg_digest, &cfg, layers.clone());
         let untagged = from_config(cfg_digest.clone(), &cfg_digest, &cfg, layers);
         let mut tarball = Vec::new();
@@ -1537,8 +1650,8 @@ mod tests {
             &base_cfg_digest,
             &base_cfg,
             vec![
-                Layer { digest: base1_blob.clone(), size: base1_sz, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() },
-                Layer { digest: base2_blob.clone(), size: base2_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() },
+                Layer::new(base1_blob.clone(), base1_sz, "application/vnd.oci.image.layer.v1.tar+gzip".into()),
+                Layer::new(base2_blob.clone(), base2_sz, "application/vnd.oci.image.layer.v1.tar".into()),
             ],
         );
         store.put_image(base_img).unwrap();
@@ -1586,6 +1699,140 @@ mod tests {
         assert!(err.to_string().contains("empty placeholder"), "{err}");
         assert!(empty.images().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(dir.join("empty/blobs/sha256")).unwrap().count(), 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_with_pack_round_trips_evicted_layer_and_rewrites_diff_ids_coherently() {
+        use crate::diffid::testing::{gzip, layer_tar, sha256};
+
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let orig_tar = layer_tar("etc/app.txt", b"original-payload\n");
+        let orig_diff = sha256(&orig_tar);
+        let orig_gz = gzip(&orig_tar);
+        let (orig_digest, orig_size) = put(&store, &orig_gz);
+
+        let cfg_val = json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "created": "2026-12-01T00:00:00Z",
+            "config": {"Cmd": ["sh"]},
+            "rootfs": {"type": "layers", "diff_ids": [&orig_diff]},
+        });
+        let (cfg_digest, _) = put(&store, &serde_json::to_vec(&cfg_val).unwrap());
+        let mut layer = Layer::new(orig_digest.clone(), orig_size, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+        layer.diff_id = Some(orig_diff.clone());
+        layer.unpacked_bytes = Some(orig_tar.len() as u64);
+        let image = from_config("evicted-save:1".into(), &cfg_digest, &cfg_val, vec![layer]);
+        store.put_image(image.clone()).unwrap();
+
+        // Evict the compressed host layer blob after storing.
+        assert!(store.evict_unpacked_blob(&orig_digest) >= orig_size);
+        assert!(!store.blob_path(&orig_digest).unwrap().exists());
+
+        // Pack produces a normalized tar with different bytes (and therefore new diff_id),
+        // exercising full coherent config.rootfs.diff_ids + manifest rewrite.
+        let repacked_tar = layer_tar("etc/app.txt", b"repacked-normalized-payload\n");
+        let repacked_diff = sha256(&repacked_tar);
+        assert_ne!(repacked_diff, orig_diff);
+        let pack = |digest: &str, out: &mut dyn Write| -> io::Result<u64> {
+            assert_eq!(digest, orig_digest);
+            out.write_all(&repacked_tar)?;
+            Ok(repacked_tar.len() as u64)
+        };
+
+        let mut tarball = Vec::new();
+        save_with_pack(&store, std::slice::from_ref(&image), &mut tarball, Some(&pack)).unwrap();
+        assert_eq!(std::fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
+        assert_eq!(store.find("evicted-save:1").unwrap().unwrap().config_digest, cfg_digest, "local index stays unmutated");
+
+        // `load` enforces strict `diff_id` verification against the saved config JSON.
+        let dst = Store::open(dir.join("dst")).unwrap();
+        let loaded = load(&dst, tarball.as_slice()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "evicted-save:1");
+        assert_eq!(dst.checked_diff_ids(&loaded[0]).unwrap(), vec![repacked_diff]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_zero_byte_placeholder_reuses_evicted_guest_layer() {
+        use crate::diffid::testing::{gzip, layer_tar, sha256};
+
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        store.use_native_checks();
+
+        let base_tar = layer_tar("lib/base.so", b"base-runtime\n");
+        let base_diff = sha256(&base_tar);
+        let base_gz = gzip(&base_tar);
+        let (base_blob, base_sz) = put(&store, &base_gz);
+        let base_cfg = json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&base_diff]},
+        });
+        let (base_cfg_digest, _) = put(&store, &serde_json::to_vec(&base_cfg).unwrap());
+        let mut base_layer = Layer::new(base_blob.clone(), base_sz, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+        base_layer.diff_id = Some(base_diff.clone());
+        base_layer.unpacked_bytes = Some(base_tar.len() as u64);
+        let base_img = from_config("base:evicted".into(), &base_cfg_digest, &base_cfg, vec![base_layer]);
+        store.put_image(base_img).unwrap();
+
+        // Evict the base layer blob so only the guest copy and Layer.diff_id remain.
+        assert!(store.evict_unpacked_blob(&base_blob) >= base_sz);
+        assert!(!store.blob_path(&base_blob).unwrap().exists());
+
+        let app_tar = layer_tar("workspace/app.jar", b"jar-bytes\n");
+        let app_diff = sha256(&app_tar);
+        let builder_cfg = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {"Cmd": ["/cnb/process/web"]},
+            "RootFS": {"diff_ids": [&base_diff, &app_diff]},
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&json!([{
+            "Config": "config.json",
+            "RepoTags": ["pack.local/builder/spring-evicted:latest"],
+            "Layers": ["base.tar", "app.tar"],
+        }]))
+        .unwrap();
+        let add_file = |b: &mut tar::Builder<Vec<u8>>, name: &str, bytes: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_path(name).unwrap();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append(&h, bytes).unwrap();
+        };
+        let mut sb = tar::Builder::new(Vec::new());
+        add_file(&mut sb, "config.json", &builder_cfg);
+        add_file(&mut sb, "base.tar", b"");
+        add_file(&mut sb, "app.tar", &app_tar);
+        add_file(&mut sb, "manifest.json", &manifest);
+        let archive_bytes = sb.into_inner().unwrap();
+
+        let loaded = load(&store, archive_bytes.as_slice()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].layers.len(), 2);
+        assert_eq!(loaded[0].layers[0].digest, base_blob);
+        assert_eq!(loaded[0].layers[0].size, base_sz);
+        assert_eq!(loaded[0].layers[0].media_type, "application/vnd.oci.image.layer.v1.tar+gzip");
+        assert_eq!(loaded[0].layers[0].diff_id.as_deref(), Some(base_diff.as_str()));
+        assert_eq!(loaded[0].layers[0].unpacked_bytes, Some(base_tar.len() as u64));
+        assert_eq!(loaded[0].layers[1].digest, sha256(&app_tar));
+        assert_eq!(store.checked_diff_ids(&loaded[0]).unwrap(), vec![base_diff, app_diff]);
+
+        // Surviving daemon restart / Store::check() retains both images cleanly.
+        drop(store);
+        let reopened = Store::open(&dir).unwrap();
+        reopened.check().unwrap();
+        assert!(reopened.find("pack.local/builder/spring-evicted:latest").unwrap().is_some());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

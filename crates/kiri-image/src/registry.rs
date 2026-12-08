@@ -899,8 +899,12 @@ fn remembered_scheme(key: &str) -> Option<&'static str> {
     SCHEMES.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied().filter(|(_, until)| Instant::now() < *until).map(|(s, _)| s)
 }
 
-fn remember_scheme(key: String, scheme: &'static str, ttl: Duration) {
-    let mut schemes = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
+fn remember_scheme_in(
+    schemes: &mut HashMap<String, (&'static str, Instant)>,
+    key: String,
+    scheme: &'static str,
+    ttl: Duration,
+) {
     if schemes.len() >= MAX_SCHEMES && !schemes.contains_key(&key) {
         let now = Instant::now();
         schemes.retain(|_, (_, until)| now < *until);
@@ -909,6 +913,11 @@ fn remember_scheme(key: String, scheme: &'static str, ttl: Duration) {
         }
     }
     schemes.insert(key, (scheme, Instant::now() + ttl));
+}
+
+fn remember_scheme(key: String, scheme: &'static str, ttl: Duration) {
+    let mut schemes = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
+    remember_scheme_in(&mut schemes, key, scheme, ttl);
 }
 
 /// The scheme an `insecure-registries` host answers on: `https` if it
@@ -1369,9 +1378,9 @@ impl Client {
             return Err(Error::Manifest(format!("{media_type} has no config or layers")));
         };
 
-        let layers: Vec<Layer> = layers
+        let mut layers: Vec<Layer> = layers
             .iter()
-            .map(|l| Layer { digest: l.digest.clone(), size: l.size, media_type: l.media_type.clone() })
+            .map(|l| Layer::new(l.digest.clone(), l.size, l.media_type.clone()))
             .collect();
         // The sizes are the registry's word: a total that overflows is no image.
         let total = layers.iter().try_fold(0u64, |sum, l| sum.checked_add(l.size)).ok_or_else(|| Error::Manifest("the layers' sizes add up to more than any image".into()))?;
@@ -1386,10 +1395,24 @@ impl Client {
         // records the image, so a concurrent tag replacement or removal of
         // another image sharing a blob cannot delete it mid-pull.
         let pins: Mutex<Vec<Pin>> = Mutex::new(Vec::new());
+        let unpacked_pins: Mutex<Vec<Box<dyn Send + Sync>>> = Mutex::new(Vec::new());
         let sinks: Mutex<Vec<(String, Box<dyn LayerSink>)>> = Mutex::new(Vec::new());
-        // Newly downloaded blobs in this pull, cleaned up if `diff_ids` or
-        // `put_image` rejects the image (unless cancelled).
+        // Newly downloaded blobs in this pull, cleaned up if any non-cancel
+        // failure (mirror mismatch, missing/bad layer, diff_ids, put_image)
+        // rejects the image. Cancelled pulls keep finished layers for retry
+        // while dropping pins so subsequent blob pruning can sweep them.
         let fetched: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let cleanup = |e: Error| -> Error {
+            pins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            unpacked_pins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            if cancel.is_cancelled() || matches!(e, Error::Cancelled) {
+                return Error::Cancelled;
+            }
+            for d in fetched.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                let _ = store.remove_if_unused(d);
+            }
+            e
+        };
         // Bounded: the manifest declares the size, and a config is small.
         let fetch_config = || -> Result<(), Error> {
             let _on = cancel.enter();
@@ -1408,21 +1431,29 @@ impl Client {
         // kept, as Docker keeps it.)
         let mirror = (target.registry != name.registry).then(|| target.registry.clone());
         if mirror.is_some() {
-            fetch_config().map_err(|e| if cancel.is_cancelled() { Error::Cancelled } else { e })?;
-            let cfg: ImageConfig = serde_json::from_slice(&store.read_config(&config.digest)?).map_err(|e| Error::Manifest(e.to_string()))?;
+            fetch_config().map_err(&cleanup)?;
+            let cfg_bytes = store.read_config(&config.digest).map_err(|e| cleanup(e.into()))?;
+            let cfg: ImageConfig = serde_json::from_slice(&cfg_bytes).map_err(|e| cleanup(Error::Manifest(e.to_string())))?;
             if cfg.os.as_deref() != Some(platform.os.as_str()) || cfg.architecture.as_deref() != Some(platform.architecture.as_str()) {
-                return Err(Error::NoPlatform { wanted: platform.to_string(), available: vec![format!("{}/{}", cfg.os.as_deref().unwrap_or_default(), cfg.architecture.as_deref().unwrap_or_default())] });
+                return Err(cleanup(Error::NoPlatform { wanted: platform.to_string(), available: vec![format!("{}/{}", cfg.os.as_deref().unwrap_or_default(), cfg.architecture.as_deref().unwrap_or_default())] }));
             }
         }
         // The layers are announced once the pull will fetch them: a mirror
-        // passed over above shows none. Pin any already on disk right away so
-        // they stay cached until the workers and `put_image` finish.
+        // passed over above shows none. Pin any already on disk right away
+        // (or already durably unpacked in the guest VM) so shared layers are
+        // neither deleted mid-pull nor re-downloaded.
         let mut initial_cached = Vec::with_capacity(layers.len());
+        let mut reused_unpacked: HashMap<String, (String, u64)> = HashMap::new();
         for l in &layers {
-            let pin = store.pin_existing(&l.digest, l.size);
-            initial_cached.push(pin.is_some());
-            if let Some(pin) = pin {
+            if let Some(pin) = store.pin_existing(&l.digest, l.size) {
+                initial_cached.push(true);
                 pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
+            } else if let Some(u) = tee.and_then(|t| t.has_unpacked(l)) {
+                initial_cached.push(true);
+                reused_unpacked.insert(l.digest.clone(), (u.diff_id, u.unpacked_bytes));
+                unpacked_pins.lock().unwrap_or_else(|e| e.into_inner()).push(u.pin);
+            } else {
+                initial_cached.push(false);
             }
         }
         let cached = initial_cached.iter().filter(|&&c| c).count();
@@ -1452,6 +1483,8 @@ impl Client {
                         }
                         let (cached, result) = if let Some(pin) = store.pin_existing(&layer.digest, layer.size) {
                             pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
+                            (true, Ok(layer.size))
+                        } else if reused_unpacked.contains_key(&layer.digest) {
                             (true, Ok(layer.size))
                         } else {
                             // No more than the manifest says (one byte over is
@@ -1484,39 +1517,25 @@ impl Client {
         });
         // Cancelled: whatever a stopped download said, that's why.
         if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+            return Err(cleanup(Error::Cancelled));
         }
         if let Some(e) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(e);
+            return Err(cleanup(e));
         }
-        let mut pins = pins.into_inner().unwrap_or_else(|e| e.into_inner());
-        let mut fetched = fetched.into_inner().unwrap_or_else(|e| e.into_inner());
-        let cleanup = |pins: &mut Vec<Pin>, fetched: &[String], e: Error| -> Error {
-            if cancel.is_cancelled() || matches!(e, Error::Cancelled) {
-                return Error::Cancelled;
-            }
-            pins.clear();
-            for d in fetched {
-                let _ = store.remove_if_unused(d);
-            }
-            e
-        };
 
-        let cfg_bytes = match store.read_config(&config.digest) {
-            Ok(b) => b,
-            Err(e) => return Err(cleanup(&mut pins, &fetched, e.into())),
-        };
-        let cfg: ImageConfig = match serde_json::from_slice(&cfg_bytes) {
-            Ok(c) => c,
-            Err(e) => return Err(cleanup(&mut pins, &fetched, Error::Manifest(e.to_string()))),
-        };
-        let raw: serde_json::Value = match serde_json::from_slice(&cfg_bytes) {
-            Ok(v) => v,
-            Err(e) => return Err(cleanup(&mut pins, &fetched, Error::Manifest(e.to_string()))),
-        };
-        if let Err(e) = store.check_diff_ids_with(&raw, &layers, &|| cancel.is_cancelled()) {
-            return Err(cleanup(&mut pins, &fetched, e.into()));
+        // Propagate recorded `diff_id` / `unpacked_bytes` for shared evicted layers
+        // before `check_diff_ids_with` so absent host blobs verify against config.
+        for l in &mut layers {
+            if let Some((did, unpacked_bytes)) = reused_unpacked.get(&l.digest) {
+                l.diff_id = Some(did.clone());
+                l.unpacked_bytes = Some(*unpacked_bytes);
+            }
         }
+
+        let cfg_bytes = store.read_config(&config.digest).map_err(|e| cleanup(e.into()))?;
+        let cfg: ImageConfig = serde_json::from_slice(&cfg_bytes).map_err(|e| cleanup(Error::Manifest(e.to_string())))?;
+        let raw: serde_json::Value = serde_json::from_slice(&cfg_bytes).map_err(|e| cleanup(Error::Manifest(e.to_string())))?;
+        store.check_diff_ids_with(&raw, &layers, &|| cancel.is_cancelled()).map_err(|e| cleanup(e.into()))?;
         // Each layer unpacked on the way is kept only with the config's
         // diff_id; one the config does not name is given up.
         let diff_ids: Vec<String> = crate::diffid::parse_config_diff_ids(&raw)
@@ -1535,7 +1554,7 @@ impl Client {
         });
 
         let run = cfg.config.unwrap_or_default();
-        let image = Image {
+        let mut image = Image {
             name: name.short(),
             digest: digest.clone(),
             index_digest: index_digest.clone(),
@@ -1559,15 +1578,15 @@ impl Client {
         // references (`FROM repo:tag@sha256:…` and `FROM repo@sha256:…`) with
         // matching SHA-256 digests (#288, #330).
         let save_result = (|| -> Result<(), Error> {
-            let mut save_raw = |d: &str, bytes: &[u8]| -> Result<(), Error> {
+            let save_raw = |d: &str, bytes: &[u8]| -> Result<(), Error> {
                 if let Some(pin) = store.pin_existing(d, bytes.len() as u64) {
-                    pins.push(pin);
+                    pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
                     return Ok(());
                 }
                 let mut w = store.blob_writer(d)?;
                 w.write_all(bytes)?;
-                pins.push(w.finish_pinned()?);
-                fetched.push(d.to_owned());
+                pins.lock().unwrap_or_else(|e| e.into_inner()).push(w.finish_pinned()?);
+                fetched.lock().unwrap_or_else(|e| e.into_inner()).push(d.to_owned());
                 Ok(())
             };
             save_raw(digest, manifest_bytes)?;
@@ -1582,9 +1601,13 @@ impl Client {
             Ok(())
         })();
         if let Err(e) = save_result {
-            return Err(cleanup(&mut pins, &fetched, e));
+            return Err(cleanup(e));
         }
         drop(pins);
+        drop(unpacked_pins);
+        if let Some(t) = tee {
+            t.finish_pull(&mut image);
+        }
         Ok(image)
     }
 
@@ -2066,11 +2089,32 @@ impl Client {
     /// Uploads `image` as `target` (`docker push`): blobs the registry
     /// lacks, then a manifest. Returns the manifest's digest and size.
     pub fn push(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress)) -> Result<(String, u64), Error> {
+        self.push_with_pack(store, image, target, progress, None)
+    }
+
+    /// As [`Client::push`], reconstructing evicted host layer blobs on demand
+    /// via `pack` when `HEAD /v2/<repo>/blobs/<orig_digest>` reports 404.
+    /// When a repacked layer produces a different `diff_id`, the outgoing config
+    /// JSON has its `rootfs.diff_ids` updated coherently before upload without
+    /// mutating the local store.
+    pub fn push_with_pack(
+        &self,
+        store: &Store,
+        image: &Image,
+        target: &Reference,
+        progress: &dyn Fn(PushProgress),
+        pack: Option<crate::compress::PackLayerFn<'_>>,
+    ) -> Result<(String, u64), Error> {
+        enum BlobSource<'a> {
+            File(&'a std::path::Path),
+            Bytes(&'a [u8]),
+        }
+
         let base = self.base(target.api_host());
         let repo = &target.repository;
         // Every blob held until the manifest is up: the image removed
         // meanwhile must not take a blob away mid-push.
-        let _held = crate::archive::hold(store, std::slice::from_ref(image))?;
+        let _held = crate::archive::hold_with_pack(store, std::slice::from_ref(image), pack.is_some())?;
         let config_path = store.verified_blob_path(&image.config_digest)?;
         let config_size = std::fs::metadata(&config_path)?.len();
         let blob_exists = |digest: &str| -> Result<bool, Error> {
@@ -2082,7 +2126,7 @@ impl Client {
             let head = self.authed(target, "pull,push", |auth| self.head_following(&url, &owner, auth))?;
             Ok(head.status().as_u16() == 200)
         };
-        let upload_blob = |digest: &str, size: u64, path: &std::path::Path| -> Result<(), Error> {
+        let upload_blob = |digest: &str, size: u64, src: BlobSource<'_>| -> Result<(), Error> {
             progress(PushProgress::Uploading { digest: digest.to_owned(), size });
             // Start an upload session, then send the blob in one PUT.
             let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
@@ -2109,12 +2153,17 @@ impl Client {
                 return Err(Error::Http(format!("{start_url} sent the upload to {put_url}: https to http, to a host not listed in insecure-registries")));
             }
             let put = self.authed(target, "pull,push", |auth| {
-                let mut f = std::fs::File::open(path).map_err(ureq::Error::Io)?;
                 let mut req = self.agent_for_hop(&put_url, &owner).put(&put_url).header("Content-Type", "application/octet-stream").header("Content-Length", &size.to_string());
                 if let Some(a) = auth.filter(|_| own_origin) {
                     req = req.header("Authorization", a);
                 }
-                req.send(ureq::SendBody::from_reader(&mut f))
+                match src {
+                    BlobSource::File(path) => {
+                        let mut f = std::fs::File::open(path).map_err(ureq::Error::Io)?;
+                        req.send(ureq::SendBody::from_reader(&mut f))
+                    }
+                    BlobSource::Bytes(bytes) => req.send(bytes),
+                }
             })?;
             ok(put, &put_url)?;
             progress(PushProgress::Pushed { digest: digest.to_owned() });
@@ -2124,49 +2173,112 @@ impl Client {
         // Layers go out as BuildKit pushes them: plain-tar ones gzipped
         // (compress.rs). When a plain-tar layer already has a cached gzip
         // digest stamp (#1070), probe HEAD first and skip recompressing it
-        // whenever the registry already holds the blob.
+        // whenever the registry already holds the blob. When a host layer blob
+        // was evicted after guest unpack, probe HEAD on its original digest
+        // first and only reconstruct + gzip from guest if absent (404).
         let mut pushed_layers = Vec::with_capacity(image.layers.len());
+        let mut diff_id_replacements: Vec<Option<String>> = Vec::with_capacity(image.layers.len());
+        let mut evicted_done: HashMap<String, (Layer, Option<String>)> = HashMap::new();
         for l in &image.layers {
-            if !crate::compress::will_gzip(store, l) {
-                let path = store.verified_blob_path(&l.digest)?;
-                if blob_exists(&l.digest)? {
-                    progress(PushProgress::Exists { digest: l.digest.clone() });
-                } else {
-                    upload_blob(&l.digest, l.size, &path)?;
+            let host_path = match store.verified_blob_path(&l.digest) {
+                Ok(p) if p.is_file() => Some(p),
+                Ok(_) => None,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
                 }
-                pushed_layers.push(l.clone());
-            } else if let Some(cached) = crate::compress::cached_outgoing_layer(store, l)? {
-                if blob_exists(&cached.digest)? {
-                    progress(PushProgress::Exists { digest: cached.digest.clone() });
-                    pushed_layers.push(cached);
+                Err(e) => return Err(e.into()),
+            };
+            if let Some(path) = host_path {
+                if !crate::compress::will_gzip(store, l) {
+                    if blob_exists(&l.digest)? {
+                        progress(PushProgress::Exists { digest: l.digest.clone() });
+                    } else {
+                        upload_blob(&l.digest, l.size, BlobSource::File(&path))?;
+                    }
+                    pushed_layers.push(l.clone());
+                } else if let Some(cached) = crate::compress::cached_outgoing_layer(store, l)? {
+                    if blob_exists(&cached.digest)? {
+                        progress(PushProgress::Exists { digest: cached.digest.clone() });
+                        pushed_layers.push(cached);
+                    } else {
+                        let out = crate::compress::outgoing(store, l)?;
+                        if out.layer.digest != cached.digest && blob_exists(&out.layer.digest)? {
+                            progress(PushProgress::Exists { digest: out.layer.digest.clone() });
+                        } else {
+                            upload_blob(&out.layer.digest, out.layer.size, BlobSource::File(&out.path))?;
+                        }
+                        pushed_layers.push(out.layer.clone());
+                    }
                 } else {
                     let out = crate::compress::outgoing(store, l)?;
-                    if out.layer.digest != cached.digest && blob_exists(&out.layer.digest)? {
+                    if blob_exists(&out.layer.digest)? {
                         progress(PushProgress::Exists { digest: out.layer.digest.clone() });
                     } else {
-                        upload_blob(&out.layer.digest, out.layer.size, &out.path)?;
+                        upload_blob(&out.layer.digest, out.layer.size, BlobSource::File(&out.path))?;
                     }
                     pushed_layers.push(out.layer.clone());
                 }
-            } else {
-                let out = crate::compress::outgoing(store, l)?;
-                if blob_exists(&out.layer.digest)? {
-                    progress(PushProgress::Exists { digest: out.layer.digest.clone() });
+                diff_id_replacements.push(None);
+            } else if let Some((pushed_layer, diff_rep)) = evicted_done.get(&l.digest) {
+                pushed_layers.push(pushed_layer.clone());
+                diff_id_replacements.push(diff_rep.clone());
+            } else if let Some(pack_fn) = pack
+                && l.diff_id.is_some()
+            {
+                let (pushed_layer, diff_rep) = if blob_exists(&l.digest)? {
+                    progress(PushProgress::Exists { digest: l.digest.clone() });
+                    (l.clone(), None)
                 } else {
-                    upload_blob(&out.layer.digest, out.layer.size, &out.path)?;
-                }
-                pushed_layers.push(out.layer.clone());
+                    let out = crate::compress::outgoing_packed_gzip(store, &l.digest, pack_fn)?;
+                    if blob_exists(&out.layer.digest)? {
+                        progress(PushProgress::Exists { digest: out.layer.digest.clone() });
+                    } else {
+                        upload_blob(&out.layer.digest, out.layer.size, BlobSource::File(&out.path))?;
+                    }
+                    (out.layer.clone(), out.layer.diff_id.clone())
+                };
+                evicted_done.insert(l.digest.clone(), (pushed_layer.clone(), diff_rep.clone()));
+                pushed_layers.push(pushed_layer);
+                diff_id_replacements.push(diff_rep);
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("not found: blob {} of {}", l.digest, image.name),
+                )
+                .into());
             }
         }
-        if blob_exists(&image.config_digest)? {
-            progress(PushProgress::Exists { digest: image.config_digest.clone() });
+        let rewritten = if diff_id_replacements.iter().any(Option::is_some) {
+            let orig_cfg = store.read_config(&image.config_digest)?;
+            crate::diffid::rewrite_config_if_changed(&orig_cfg, &diff_id_replacements)?
         } else {
-            upload_blob(&image.config_digest, config_size, &config_path)?;
-        }
+            None
+        };
+        let (cfg_digest, cfg_size) = if let Some((new_digest, new_bytes)) = rewritten {
+            let new_size = new_bytes.len() as u64;
+            if blob_exists(&new_digest)? {
+                progress(PushProgress::Exists { digest: new_digest.clone() });
+            } else {
+                upload_blob(&new_digest, new_size, BlobSource::Bytes(&new_bytes))?;
+            }
+            (new_digest, new_size)
+        } else {
+            if blob_exists(&image.config_digest)? {
+                progress(PushProgress::Exists { digest: image.config_digest.clone() });
+            } else {
+                upload_blob(&image.config_digest, config_size, BlobSource::File(&config_path))?;
+            }
+            (image.config_digest.clone(), config_size)
+        };
         let manifest = serde_json::json!({
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST,
-            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": image.config_digest, "size": config_size},
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_size},
             "layers": pushed_layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
         });
         let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?;
@@ -2340,12 +2452,40 @@ struct ImageConfig {
     architecture: Option<String>,
 }
 
+/// Handle returned by [`LayerTee::has_unpacked`] holding a live guest-layer pin
+/// until the newly pulled image is written to `images.json`.
+pub struct UnpackedLayer {
+    pub diff_id: String,
+    pub unpacked_bytes: u64,
+    pub pin: Box<dyn Send + Sync>,
+}
+
+impl fmt::Debug for UnpackedLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnpackedLayer")
+            .field("diff_id", &self.diff_id)
+            .field("unpacked_bytes", &self.unpacked_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where a pull also sends each layer's blob as it arrives: an engine that
 /// unpacks layers during the pull rather than at their first use, so the
 /// unpack overlaps the download instead of following it.
 pub trait LayerTee: Sync {
     /// A sink for this layer's bytes; None to leave this one to its first use.
     fn open(&self, layer: &Layer) -> Option<Box<dyn LayerSink>>;
+
+    /// Returns `Some(UnpackedLayer)` when `layer` is already durably unpacked
+    /// in the guest VM despite its host blob having been evicted.
+    fn has_unpacked(&self, _layer: &Layer) -> Option<UnpackedLayer> {
+        None
+    }
+
+    /// Invoked after `store.put_image` records the pulled image and releases
+    /// host pins, letting the engine record `diff_id` / `unpacked_bytes` and
+    /// evict newly unpacked host blobs.
+    fn finish_pull(&self, _image: &mut Image) {}
 }
 
 /// One layer's bytes on their way to an unpack. Dropped without
@@ -2956,7 +3096,7 @@ mod tests {
         let (layer, size) = put(b"\x1f\x8bnot really gzip");
         let config = serde_json::json!({"os": "linux", "architecture": "amd64", "config": {}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
-        let image = crate::archive::from_config("gone:1".into(), &cfg, &config, vec![Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let image = crate::archive::from_config("gone:1".into(), &cfg, &config, vec![Layer::new(layer.clone(), size, "application/vnd.oci.image.layer.v1.tar+gzip".into())]);
         store.put_image(image.clone()).unwrap();
         let (host, served) = push_server();
         let target = Reference::parse(&format!("{host}/t:1")).unwrap();
@@ -2988,7 +3128,7 @@ mod tests {
         let (layer, size) = put(b"\x1f\x8bnot really gzip");
         let config = serde_json::json!({"os": "linux", "architecture": "amd64", "config": {}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
-        let image = crate::archive::from_config(format!("{name}:1"), &cfg, &config, vec![Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let image = crate::archive::from_config(format!("{name}:1"), &cfg, &config, vec![Layer::new(layer, size, "application/vnd.oci.image.layer.v1.tar+gzip".into())]);
         store.put_image(image.clone()).unwrap();
         (root, store, image)
     }
@@ -3170,7 +3310,7 @@ mod tests {
         let (layer, size) = put(&tar);
         let config = serde_json::json!({"os": "linux", "architecture": "amd64", "config": {}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
-        let image = crate::archive::from_config("built:1".into(), &cfg, &config, vec![Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }]);
+        let image = crate::archive::from_config("built:1".into(), &cfg, &config, vec![Layer::new(layer.clone(), size, "application/vnd.oci.image.layer.v1.tar".into())]);
         let (host, served) = push_server_with_manifest();
         let target = Reference::parse(&format!("{host}/t:1")).unwrap();
         test_client().push(&store, &image, &target, &|_| {}).unwrap();
@@ -3276,14 +3416,14 @@ mod tests {
         let base_tar = crate::diffid::testing::layer_tar("bin/sh", b"pulled-base\n");
         let base_gz = crate::diffid::testing::gzip(&base_tar);
         let (base_digest, base_sz) = put(&store, &base_gz);
-        let l_pulled = Layer { digest: base_digest.clone(), size: base_sz, media_type: crate::compress::GZIP_LAYER.into() };
+        let l_pulled = Layer::new(base_digest.clone(), base_sz, crate::compress::GZIP_LAYER.into());
 
         let plain1_bytes = crate::diffid::testing::layer_tar("opt/deps1", &"pip-wheel-data\n".repeat(4000).into_bytes());
         let plain2_bytes = crate::diffid::testing::layer_tar("opt/deps2", &"npm-module-data\n".repeat(4000).into_bytes());
         let (p1_digest, p1_sz) = put(&store, &plain1_bytes);
         let (p2_digest, p2_sz) = put(&store, &plain2_bytes);
-        let l_plain1 = Layer { digest: p1_digest.clone(), size: p1_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
-        let l_plain2 = Layer { digest: p2_digest.clone(), size: p2_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let l_plain1 = Layer::new(p1_digest.clone(), p1_sz, "application/vnd.oci.image.layer.v1.tar".into());
+        let l_plain2 = Layer::new(p2_digest.clone(), p2_sz, "application/vnd.oci.image.layer.v1.tar".into());
 
         let cfg_v1_val = serde_json::json!({
             "os": "linux",
@@ -3313,7 +3453,7 @@ mod tests {
 
         let top_bytes = crate::diffid::testing::layer_tar("stamp.txt", b"2026-12-01\n");
         let (top_digest, top_sz) = put(&store2, &top_bytes);
-        let l_top = Layer { digest: top_digest.clone(), size: top_sz, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let l_top = Layer::new(top_digest.clone(), top_sz, "application/vnd.oci.image.layer.v1.tar".into());
         let cfg_v2_val = serde_json::json!({
             "os": "linux",
             "architecture": "amd64",
@@ -4260,6 +4400,13 @@ mod tests {
                     if head.is_empty() {
                         return;
                     }
+                    if let Some(len) = head.lines().find_map(|l| {
+                        let (name, val) = l.split_once(':')?;
+                        name.trim().eq_ignore_ascii_case("content-length").then(|| val.trim().parse::<u64>().ok()).flatten()
+                    }) && len > 0
+                    {
+                        let _ = std::io::copy(&mut (&mut stream).take(len), &mut std::io::sink());
+                    }
                     log.lock().unwrap().push(head.clone());
                     let _ = stream.write_all(reply(&head).as_bytes());
                     let _ = stream.flush();
@@ -4344,7 +4491,7 @@ mod tests {
         let mut w = store.ingest().unwrap();
         w.write_all(&serde_json::to_vec(&config).unwrap()).unwrap();
         let (cfg, _) = w.finish().unwrap();
-        let image = crate::archive::from_config("up:1".into(), &cfg, &config, vec![Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let image = crate::archive::from_config("up:1".into(), &cfg, &config, vec![Layer::new(layer.clone(), size, "application/vnd.oci.image.layer.v1.tar+gzip".into())]);
         store.put_image(image.clone()).unwrap();
         let (b, b_seen) = recording_server(|_| "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
         let (a, a_seen) = recording_server(move |head| {
@@ -4381,7 +4528,7 @@ mod tests {
         let mut w = store.ingest().unwrap();
         w.write_all(&serde_json::to_vec(&config).unwrap()).unwrap();
         let (cfg, _) = w.finish().unwrap();
-        let image = crate::archive::from_config("up:1".into(), &cfg, &config, vec![Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let image = crate::archive::from_config("up:1".into(), &cfg, &config, vec![Layer::new(layer, size, "application/vnd.oci.image.layer.v1.tar+gzip".into())]);
         store.put_image(image.clone()).unwrap();
         for (storage_status, uploads) in [("404 Not Found", true), ("200 OK", false)] {
             let (storage, storage_seen) = recording_server(move |_| format!("HTTP/1.1 {storage_status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
@@ -4597,7 +4744,7 @@ mod tests {
         let mut w = store.ingest().unwrap();
         w.write_all(&serde_json::to_vec(&config).unwrap()).unwrap();
         let (cfg, _) = w.finish().unwrap();
-        let image = crate::archive::from_config("up:1".into(), &cfg, &config, vec![Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let image = crate::archive::from_config("up:1".into(), &cfg, &config, vec![Layer::new(layer, size, "application/vnd.oci.image.layer.v1.tar+gzip".into())]);
         store.put_image(image.clone()).unwrap();
         let evil_host = Arc::new(Mutex::new(String::new()));
         let h = evil_host.clone();
@@ -5034,10 +5181,11 @@ mod tests {
     /// bounded, and remembers a host that answered nothing for a while.
     #[test]
     fn the_scheme_cache_is_bounded_and_remembers_failures() {
+        let mut bounded = HashMap::new();
         for i in 0..(MAX_SCHEMES + 50) {
-            remember_scheme(format!("bound-{i}.test:5000"), "https", SCHEME_TTL);
+            remember_scheme_in(&mut bounded, format!("bound-{i}.test:5000"), "https", SCHEME_TTL);
         }
-        assert!(SCHEMES.lock().unwrap().len() <= MAX_SCHEMES);
+        assert!(bounded.len() <= MAX_SCHEMES);
         // A port nothing listens on: refused at once, both ways, and then
         // not asked again until the short wait is over.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -5047,6 +5195,7 @@ mod tests {
         let until = SCHEMES.lock().unwrap().get(&key).map(|(_, u)| *u);
         let until = until.expect("the failure is remembered, under the lowercase name");
         assert!(until <= Instant::now() + SCHEME_FAILED_TTL);
+        SCHEMES.lock().unwrap().remove(&key);
     }
 
     /// A registry that serves one image under any repository name: an index
@@ -5404,5 +5553,368 @@ mod tests {
         assert_eq!(media_type, "application/vnd.oci.image.manifest.v2+json");
         assert!(got.starts_with(b"{\"schemaVersion\":2"));
         assert_eq!(server.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn failed_pull_cleans_up_partially_downloaded_blobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": ["sha256:0000000000000000000000000000000000000000000000000000000000000000"]},
+        }))
+        .unwrap();
+        let cfg_digest = sha256_digest(&cfg_bytes);
+        let missing_layer = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v2+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_bytes.len()},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": missing_layer, "size": 123}],
+        }))
+        .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let cfg_path_suffix = format!("/blobs/{cfg_digest}");
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut c = stream;
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                if path == "/v2/" {
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if path.contains("/manifests/") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v2+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        manifest_bytes.len()
+                    );
+                    let _ = c.write_all(hdr.as_bytes());
+                    let _ = c.write_all(&manifest_bytes);
+                } else if path.ends_with(&cfg_path_suffix) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        cfg_bytes.len()
+                    );
+                    let _ = c.write_all(hdr.as_bytes());
+                    let _ = c.write_all(&cfg_bytes);
+                } else {
+                    let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                let _ = c.flush();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kiri-pull-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let name = Reference::parse(&format!("{host}/team/app:1")).unwrap();
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let res = test_client().pull_from(&store, &name, &[(name.clone(), None)], &platform, &|_| {}, &Cancel::new());
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(std::fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0, "failed pull left config blob behind");
+
+        // Mirror platform mismatch (Error::NoPlatform after fetch_config) cleans up config blob too.
+        let canonical = Reference::parse("alpine:3.22").unwrap();
+        let wrong_platform = Platform { os: "linux".into(), architecture: "arm64".into() };
+        let mirror_res = test_client().pull_from(
+            &store,
+            &canonical,
+            &[(canonical.via(&host, None), None)],
+            &wrong_platform,
+            &|_| {},
+            &Cancel::new(),
+        );
+        assert!(matches!(mirror_res, Err(Error::NoPlatform { .. })), "{mirror_res:?}");
+        assert_eq!(std::fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0, "mirror mismatch left config blob behind");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn push_with_pack_handles_evicted_layer_head_fast_path_and_404_repack() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!("kiri-push-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let orig_tar = crate::diffid::testing::layer_tar("app/bin", b"orig");
+        let orig_diff = sha256_digest(&orig_tar);
+        let orig_gz = gzip(&orig_tar);
+        let mut w = store.ingest().unwrap();
+        w.write_all(&orig_gz).unwrap();
+        let (orig_digest, orig_size) = w.finish().unwrap();
+
+        let cfg_val = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&orig_diff]},
+        });
+        let mut cw = store.ingest().unwrap();
+        cw.write_all(&serde_json::to_vec(&cfg_val).unwrap()).unwrap();
+        let (cfg_digest, _) = cw.finish().unwrap();
+
+        let mut layer = Layer::new(orig_digest.clone(), orig_size, crate::compress::GZIP_LAYER.into());
+        layer.diff_id = Some(orig_diff.clone());
+        layer.unpacked_bytes = Some(orig_tar.len() as u64);
+        let image = crate::archive::from_config("evicted-push:1".into(), &cfg_digest, &cfg_val, vec![layer]);
+        store.put_image(image.clone()).unwrap();
+        assert!(store.evict_unpacked_blob(&orig_digest) >= orig_size);
+
+        let server = |has_orig_layer: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+            if has_orig_layer {
+                blobs.lock().unwrap().insert(orig_digest.clone(), orig_gz.clone());
+            }
+            let manifest: Arc<Mutex<Vec<u8>>> = Arc::default();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (b2, m2, st2) = (blobs.clone(), manifest.clone(), stop.clone());
+            let h = std::thread::spawn(move || {
+                'conns: for c in listener.incoming().flatten() {
+                    if st2.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut first = [0u8; 1];
+                    if c.peek(&mut first).unwrap_or(0) == 1 && first[0] == 0x16 {
+                        let _ = std::io::Write::write_all(
+                            &mut &c,
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    let mut c = std::io::BufReader::new(c);
+                    loop {
+                        let mut head = String::new();
+                        let mut line = String::new();
+                        while line != "\r\n" {
+                            line.clear();
+                            if std::io::BufRead::read_line(&mut c, &mut line).unwrap_or(0) == 0 {
+                                continue 'conns;
+                            }
+                            head.push_str(&line);
+                        }
+                        let first = head.lines().next().unwrap_or_default().to_owned();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        let mut body = vec![0u8; len];
+                        c.read_exact(&mut body).unwrap();
+                        let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+                        if first.starts_with("GET /v2/ ") {
+                            let _ = c.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                            continue 'conns;
+                        }
+                        let reply = if first.starts_with("HEAD ") {
+                            let d = path.rsplit('/').next().unwrap_or_default();
+                            if let Some(existing) = b2.lock().unwrap().get(d) {
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", existing.len())
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
+                            }
+                        } else if first.starts_with("POST ") {
+                            "HTTP/1.1 202 Accepted\r\nLocation: /v2/t/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        } else if path.contains("/manifests/") {
+                            *m2.lock().unwrap() = body;
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        } else {
+                            let d = path.split("digest=").nth(1).unwrap_or_default().to_owned();
+                            b2.lock().unwrap().insert(d, body);
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        };
+                        c.get_mut().write_all(reply.as_bytes()).unwrap();
+                    }
+                }
+            });
+            (host, blobs, manifest, stop, h)
+        };
+
+        // 1. HEAD 200 fast path: never invokes `pack` callback and keeps original config & layer digest.
+        let pack_calls = AtomicUsize::new(0);
+        let repacked_tar = crate::diffid::testing::layer_tar("app/bin", b"repacked");
+        let repacked_diff = sha256_digest(&repacked_tar);
+        let pack = |_: &str, out: &mut dyn Write| -> io::Result<u64> {
+            pack_calls.fetch_add(1, Ordering::Relaxed);
+            out.write_all(&repacked_tar)?;
+            Ok(repacked_tar.len() as u64)
+        };
+        let (h1, _, m1, s1, j1) = server(true);
+        test_client()
+            .push_with_pack(&store, &image, &Reference::parse(&format!("{h1}/t:1")).unwrap(), &|_| {}, Some(&pack))
+            .unwrap();
+        s1.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(&h1);
+        j1.join().unwrap();
+        assert_eq!(pack_calls.load(Ordering::Relaxed), 0);
+        let sent_m1: serde_json::Value = serde_json::from_slice(&m1.lock().unwrap()).unwrap();
+        assert_eq!(sent_m1["config"]["digest"], cfg_digest);
+        assert_eq!(sent_m1["layers"][0]["digest"], orig_digest);
+
+        // 2. HEAD 404 repack path: calls `pack`, gzips, rewrites config diff_ids, and uploads coherently.
+        let (h2, b2, m2, s2, j2) = server(false);
+        test_client()
+            .push_with_pack(&store, &image, &Reference::parse(&format!("{h2}/t:1")).unwrap(), &|_| {}, Some(&pack))
+            .unwrap();
+        s2.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(&h2);
+        j2.join().unwrap();
+        assert_eq!(pack_calls.load(Ordering::Relaxed), 1);
+        let sent_m2: serde_json::Value = serde_json::from_slice(&m2.lock().unwrap()).unwrap();
+        let sent_layer_digest = sent_m2["layers"][0]["digest"].as_str().unwrap();
+        let sent_cfg_digest = sent_m2["config"]["digest"].as_str().unwrap();
+        assert_ne!(sent_cfg_digest, cfg_digest);
+        let sent_cfg: serde_json::Value = serde_json::from_slice(&b2.lock().unwrap()[sent_cfg_digest]).unwrap();
+        assert_eq!(sent_cfg["rootfs"]["diff_ids"], serde_json::json!([repacked_diff]));
+        let mut unpacked = Vec::new();
+        flate2::read::MultiGzDecoder::new(&b2.lock().unwrap()[sent_layer_digest][..])
+            .read_to_end(&mut unpacked)
+            .unwrap();
+        assert_eq!(unpacked, repacked_tar);
+        assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_evicted_layer_is_not_redownloaded_during_pull() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!("kiri-pull-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        store.use_native_checks();
+
+        let tar1 = crate::diffid::testing::layer_tar("base", b"base-layer");
+        let diff1 = sha256_digest(&tar1);
+        let gz1 = gzip(&tar1);
+        let d1 = sha256_digest(&gz1);
+
+        let tar2 = crate::diffid::testing::layer_tar("app", b"app-layer");
+        let diff2 = sha256_digest(&tar2);
+        let gz2 = gzip(&tar2);
+        let d2 = sha256_digest(&gz2);
+
+        // Pretend image:A already unpacked `d1` and evicted its compressed host blob.
+        let cfg_a = serde_json::json!({"os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [&diff1]}});
+        let mut cw = store.ingest().unwrap();
+        cw.write_all(&serde_json::to_vec(&cfg_a).unwrap()).unwrap();
+        let (cfg_a_digest, _) = cw.finish().unwrap();
+        let mut l1 = Layer::new(d1.clone(), gz1.len() as u64, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+        l1.diff_id = Some(diff1.clone());
+        l1.unpacked_bytes = Some(tar1.len() as u64);
+        store
+            .put_image(crate::archive::from_config("base:a".into(), &cfg_a_digest, &cfg_a, vec![l1]))
+            .unwrap();
+        assert!(!store.blob_path(&d1).unwrap().exists());
+
+        // Serve image:B sharing `d1` and adding new `d2`.
+        let cfg_b_bytes = serde_json::to_vec(&serde_json::json!({
+            "os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [&diff1, &diff2]}
+        })).unwrap();
+        let cfg_b_digest = sha256_digest(&cfg_b_bytes);
+        let man_b = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_b_digest, "size": cfg_b_bytes.len()},
+            "layers": [
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": d1, "size": gz1.len()},
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": d2, "size": gz2.len()},
+            ]
+        })).unwrap();
+
+        let d1_fetches = Arc::new(AtomicUsize::new(0));
+        let d2_fetches = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (f1, f2, st2) = (d1_fetches.clone(), d2_fetches.clone(), stop.clone());
+        let srv = std::thread::spawn(move || {
+            for c in listener.incoming().flatten() {
+                if st2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut c = c;
+                let mut first = [0u8; 1];
+                if c.peek(&mut first).unwrap_or(0) == 1 && first[0] == 0x16 {
+                    let _ = c.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let (ct, body) = if path == "/v2/" {
+                    ("application/json", b"{}".as_slice())
+                } else if path.contains("/manifests/") {
+                    (OCI_MANIFEST, man_b.as_slice())
+                } else if path.ends_with(&cfg_b_digest) {
+                    ("application/octet-stream", cfg_b_bytes.as_slice())
+                } else if path.ends_with(&d1) {
+                    f1.fetch_add(1, Ordering::Relaxed);
+                    ("application/octet-stream", gz1.as_slice())
+                } else if path.ends_with(&d2) {
+                    f2.fetch_add(1, Ordering::Relaxed);
+                    ("application/octet-stream", gz2.as_slice())
+                } else {
+                    let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = c.write_all(hdr.as_bytes());
+                let _ = c.write_all(body);
+                let _ = c.flush();
+            }
+        });
+
+        struct DedupTee<'a>(&'a Store, AtomicBool);
+        impl LayerTee for DedupTee<'_> {
+            fn open(&self, _layer: &Layer) -> Option<Box<dyn LayerSink>> {
+                None
+            }
+            fn has_unpacked(&self, layer: &Layer) -> Option<UnpackedLayer> {
+                let entry = self.0.verified_layer_entry(&layer.digest)?;
+                let diff_id = entry.diff_id?;
+                (entry.size == layer.size).then(|| UnpackedLayer {
+                    diff_id,
+                    unpacked_bytes: entry.unpacked_bytes.unwrap_or(entry.size),
+                    pin: Box::new(()),
+                })
+            }
+            fn finish_pull(&self, _image: &mut Image) {
+                self.1.store(true, Ordering::Relaxed);
+            }
+        }
+        let tee = DedupTee(&store, AtomicBool::new(false));
+        let r = Reference::parse(&format!("{host}/app:b")).unwrap();
+        let pulled = test_client()
+            .pull_from_tee(&store, &r, &[(r.clone(), None)], &Platform { os: "linux".into(), architecture: "amd64".into() }, &|_| {}, &Cancel::new(), Some(&tee))
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(&host);
+        srv.join().unwrap();
+
+        assert_eq!(d1_fetches.load(Ordering::Relaxed), 0, "evicted shared layer must not be re-downloaded");
+        assert_eq!(d2_fetches.load(Ordering::Relaxed), 1, "new layer must download once");
+        assert!(tee.1.load(Ordering::Relaxed), "finish_pull must be called");
+        assert_eq!(pulled.layers[0].diff_id.as_deref(), Some(diff1.as_str()));
+        assert_eq!(pulled.layers[0].unpacked_bytes, Some(tar1.len() as u64));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

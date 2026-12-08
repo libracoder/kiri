@@ -105,6 +105,11 @@ mod wslconfig;
 #[cfg(any(windows, test))]
 #[path = "../../kiri/src/weburl.rs"]
 mod weburl;
+// The window's ask for a GitHub star, shared with the Mac and Linux window.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../kiri/src/star.rs"]
+mod star;
 // Kiri Dev's names (the window on Windows is always Kiri) and Share, the
 // Mac's own files: crates/kiri/src/flavor.rs and share.rs. Share's roots
 // come from crates/kiri-image/src/roots.rs, mounted here directly as
@@ -127,6 +132,14 @@ mod announce;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../kiri/src/update_err.rs"]
+mod update_err;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../kiri/src/version.rs"]
+mod version;
 // The engine's files put into WSL, and what a docker client is told when
 // the engine there cannot be reached: plain code, tested on any host.
 #[cfg(any(windows, test))]
@@ -247,6 +260,8 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     client::set_pipe(&cfg.pipe);
+    update::clean_stale();
+    setup::clean_stale_downloads();
     if !setup {
         engine::heal_docker_config(&cfg.pipe);
     }
@@ -283,6 +298,7 @@ fn main() -> std::process::ExitCode {
     if background && !setup {
         engine::send(engine::Cmd::Launch);
     }
+    engine::seed_last_seen();
     let result = app::run(
         !background || setup,
         setup,
