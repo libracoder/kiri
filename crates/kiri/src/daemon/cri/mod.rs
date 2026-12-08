@@ -39,6 +39,7 @@ mod ws;
 pub use image::Images;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiri_api_proto::runtime::v1 as pb;
@@ -318,6 +319,36 @@ fn cni_ready(cni: &super::cni::Cni, net: &Result<Arc<super::cni::Network>, Strin
     Ok(())
 }
 
+/// Sets `flag` (and optionally wakes task waiters) if tonic drops the RPC
+/// future due to gRPC client disconnect or deadline expiry.
+struct RpcCancelGuard {
+    flag: Arc<AtomicBool>,
+    done: bool,
+    wake_tasks: bool,
+}
+
+impl RpcCancelGuard {
+    fn new(wake_tasks: bool) -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (Self { flag: flag.clone(), done: false, wake_tasks }, flag)
+    }
+
+    fn finish(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for RpcCancelGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.flag.store(true, Ordering::Release);
+            if self.wake_tasks {
+                super::containerd::tasks::notify_changed();
+            }
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl runtime_service_server::RuntimeService for Runtime {
     async fn version(&self, _: Request<VersionRequest>) -> Result<Response<VersionResponse>, Status> {
@@ -390,7 +421,10 @@ impl runtime_service_server::RuntimeService for Runtime {
 
     async fn run_pod_sandbox(&self, req: Request<pb::RunPodSandboxRequest>) -> Result<Response<pb::RunPodSandboxResponse>, Status> {
         let r = req.into_inner();
-        run(&self.0, move |ctx| pods::run(ctx, r).map(|pod_sandbox_id| pb::RunPodSandboxResponse { pod_sandbox_id })).await
+        let (guard, cancel) = RpcCancelGuard::new(false);
+        let res = run(&self.0, move |ctx| pods::run(ctx, r, Some(&cancel)).map(|pod_sandbox_id| pb::RunPodSandboxResponse { pod_sandbox_id })).await;
+        guard.finish();
+        res
     }
 
     async fn stop_pod_sandbox(&self, req: Request<pb::StopPodSandboxRequest>) -> Result<Response<pb::StopPodSandboxResponse>, Status> {
@@ -472,8 +506,13 @@ impl runtime_service_server::RuntimeService for Runtime {
     async fn exec_sync(&self, req: Request<pb::ExecSyncRequest>) -> Result<Response<pb::ExecSyncResponse>, Status> {
         let r = req.into_inner();
         // It lasts as long as the command: off the pool other calls share.
+        // If tonic drops the future on client cancel/deadline, RpcCancelGuard
+        // wakes wait_until_cancel so the exec is SIGKILLed and reaped.
+        let (guard, cancel) = RpcCancelGuard::new(true);
         let ctx = self.0.clone();
-        super::containerd::long_blocking(move || containers::exec_sync(&ctx, r)).await?.map(Response::new)
+        let res = super::containerd::long_blocking(move || containers::exec_sync(&ctx, r, Some(&cancel))).await?.map(Response::new);
+        guard.finish();
+        res
     }
 
     async fn exec(&self, req: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
@@ -603,6 +642,18 @@ mod tests {
         let c = conditions(false, bridge_ready(true));
         assert_eq!(c.iter().map(|c| (c.r#type.as_str(), c.status)).collect::<Vec<_>>(), [("RuntimeReady", true), ("NetworkReady", true)]);
         assert!(c.iter().all(|c| c.reason.is_empty() && c.message.is_empty()));
+    }
+
+    #[test]
+    fn rpc_cancel_guard_sets_flag_only_when_dropped_unfinished() {
+        let (guard, flag) = RpcCancelGuard::new(false);
+        assert!(!flag.load(Ordering::Acquire));
+        drop(guard);
+        assert!(flag.load(Ordering::Acquire), "dropping an unfinished RPC guard must signal cancellation");
+
+        let (guard, flag) = RpcCancelGuard::new(false);
+        guard.finish();
+        assert!(!flag.load(Ordering::Acquire), "finished RPC guard must not signal cancellation");
     }
 
     #[test]

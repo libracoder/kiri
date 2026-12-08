@@ -42,6 +42,10 @@ impl VerbError {
     pub fn is_try_again_later(&self) -> bool {
         matches!(self, VerbError::Plugin { try_again_later: true, .. })
     }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, VerbError::Exec(ExecError::Cancelled))
+    }
 }
 
 impl fmt::Display for VerbError {
@@ -236,6 +240,7 @@ fn plugin_failure(plugin: &str, out: &Output) -> VerbError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_one(
     runner: &Runner,
     plugin: &Plugin,
@@ -247,6 +252,7 @@ fn run_one(
     bin_dirs: &[PathBuf],
     stdin: &[u8],
     on_spawn: Option<&dyn Fn(u32)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Output, VerbError> {
     let inv = Invocation {
         plugin_type: &plugin.kind,
@@ -260,6 +266,7 @@ fn run_one(
         stdin,
         timeout_override: None,
         on_spawn,
+        cancel,
     };
     Ok(runner.run(&inv)?)
 }
@@ -273,11 +280,28 @@ pub fn add(
     req: &AddRequest,
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<RawResult, VerbError> {
+    add_cancellable(runner, net, bin_dirs, req, on_spawn, None)
+}
+
+/// Cancellable variant of [`add`]: if `cancel` becomes true between or during
+/// plugin invocations, the running plugin's process group is SIGKILLed and
+/// `VerbError::Exec(ExecError::Cancelled)` is returned.
+pub fn add_cancellable(
+    runner: &Runner,
+    net: &Network,
+    bin_dirs: &[PathBuf],
+    req: &AddRequest,
+    on_spawn: Option<&dyn Fn(u32)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<RawResult, VerbError> {
     if net.conf.plugins.len() != net.plugins.len() || net.plugins.is_empty() {
         return Err(VerbError::Config("network plugin list mismatch or empty".into()));
     }
     let mut prev: Option<RawResult> = None;
     for (pconf, pbin) in net.conf.plugins.iter().zip(&net.plugins) {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(VerbError::Exec(ExecError::Cancelled));
+        }
         let stdin = build_plugin_stdin(
             &net.conf.name,
             net.conf.version,
@@ -297,6 +321,7 @@ pub fn add(
             bin_dirs,
             &stdin,
             on_spawn,
+            cancel,
         )?;
         if out.exit_code != Some(0) {
             return Err(plugin_failure(&pbin.kind, &out));
@@ -344,6 +369,7 @@ pub fn del(
             &req.cni_args,
             bin_dirs,
             &stdin,
+            None,
             None,
         ) {
             Ok(out) if out.exit_code == Some(0) => {}
@@ -430,6 +456,7 @@ pub fn check(
             bin_dirs,
             &stdin,
             None,
+            None,
         )?;
         if out.exit_code != Some(0) {
             return Err(plugin_failure(&pbin.kind, &out));
@@ -449,7 +476,7 @@ pub fn status(runner: &Runner, net: &Network, bin_dirs: &[PathBuf]) -> Result<St
     }
     for (pconf, pbin) in net.conf.plugins.iter().zip(&net.plugins) {
         let stdin = build_plugin_stdin(&net.conf.name, net.conf.version, &pconf.conf, &Value::Null, None, None)?;
-        let out = run_one(runner, pbin, Command::Status, "", "", "", "", bin_dirs, &stdin, None)?;
+        let out = run_one(runner, pbin, Command::Status, "", "", "", "", bin_dirs, &stdin, None, None)?;
         match out.exit_code {
             Some(0) => {}
             Some(code @ (STATUS_NOT_READY | STATUS_NOT_READY_LIMITED)) => {
@@ -491,7 +518,7 @@ pub fn gc(
             None,
             Some(valid_attachments),
         )?;
-        let out = run_one(runner, pbin, Command::Gc, "", "", "", "", bin_dirs, &stdin, None)?;
+        let out = run_one(runner, pbin, Command::Gc, "", "", "", "", bin_dirs, &stdin, None, None)?;
         if out.exit_code != Some(0) {
             return Err(plugin_failure(&pbin.kind, &out));
         }
@@ -501,7 +528,7 @@ pub fn gc(
 
 /// Run CNI `VERSION` on one plugin and parse its supported versions.
 pub fn version(runner: &Runner, plugin: &Plugin, bin_dirs: &[PathBuf]) -> Result<PluginVersion, VerbError> {
-    let out = run_one(runner, plugin, Command::Version, "", "", "", "", bin_dirs, b"", None)?;
+    let out = run_one(runner, plugin, Command::Version, "", "", "", "", bin_dirs, b"", None, None)?;
     if out.exit_code != Some(0) {
         return Err(plugin_failure(&plugin.kind, &out));
     }

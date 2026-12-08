@@ -5883,12 +5883,18 @@ fn resolve_user(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
         return Ok((0, 0));
     }
     let (u, g) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
-    // A number is an id, never a name to look up: one too large for an id
-    // is refused (CVE-2024-40635, GHSA-fqw6-gf59-qr4w), not read as a user
-    // the image's /etc/passwd might name.
+    // A number is an id, never a name to look up: one that is signed (`-1`,
+    // `+1000`), equals `u32::MAX` (Linux INVALID_UID), or overflows `u32` is
+    // refused (CVE-2024-40635, CVE-2026-46680, GHSA-fqw6-gf59-qr4w), never
+    // looked up as a username in the image's /etc/passwd.
     for id in [Some(u), g].into_iter().flatten() {
-        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u32>().is_err() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("user {user}: {id} is out of range for an id")));
+        let rest = id.strip_prefix(['+', '-']).unwrap_or(id);
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            let valid = id.bytes().all(|b| b.is_ascii_digit())
+                && id.parse::<u32>().is_ok_and(|v| v < u32::MAX);
+            if !valid {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("user {user}: {id} is out of range for an id")));
+            }
         }
     }
     for file in ["/etc/passwd", "/etc/group"] {
@@ -7546,6 +7552,14 @@ mod tests {
             assert_eq!(super::resolve_user("48213").unwrap(), (48_213, 0));
         }
         assert_eq!(super::resolve_user("48213:7").unwrap(), (48_213, 7), "a group given is kept");
+    }
+
+    #[test]
+    fn resolve_user_rejects_signed_and_out_of_range_ids() {
+        for bad in ["-1", "+0", "+1000", "4294967295", "4294967296", "99999999999999999999", "1000:-1", "1000:4294967295", "1000:4294967296"] {
+            let err = super::resolve_user(bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "user {bad:?} must fail with InvalidInput, got {err:?}");
+        }
     }
 
     /// runc's /dev links, /dev/core with them when the host has /proc/kcore

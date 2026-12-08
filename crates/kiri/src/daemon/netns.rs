@@ -17,7 +17,7 @@ mod imp {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Linux `NSFS_MAGIC` (`linux/magic.h`).
     pub const NSFS_MAGIC: i64 = 0x6e736673;
@@ -130,13 +130,36 @@ mod imp {
         Ok(OwnedFd::from(stream))
     }
 
+    fn should_fallback_to_ipv6(err: &io::Error) -> bool {
+        matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::Unsupported
+        ) || matches!(
+            err.raw_os_error(),
+            Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL | libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EPROTONOSUPPORT)
+        )
+    }
+
     fn dial_loopback(port: u16, timeout: Duration) -> io::Result<TcpStream> {
+        let deadline = Instant::now() + timeout;
         let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         match TcpStream::connect_timeout(&v4, timeout) {
             Ok(s) => Ok(s),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            Err(e) if should_fallback_to_ipv6(&e) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(e);
+                }
                 let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-                TcpStream::connect_timeout(&v6, timeout).or(Err(e))
+                match TcpStream::connect_timeout(&v6, left) {
+                    Ok(s) => Ok(s),
+                    Err(e6) if e.kind() == io::ErrorKind::ConnectionRefused => Err(e),
+                    Err(e6) => Err(e6),
+                }
             }
             Err(e) => Err(e),
         }
@@ -188,6 +211,37 @@ mod imp {
                 f.read_exact(&mut buf).unwrap();
                 assert_eq!(&buf, b"pong");
             }
+            srv.join().unwrap();
+        }
+
+        #[test]
+        fn should_fallback_to_ipv6_covers_ipv6_only_errors() {
+            for kind in [
+                io::ErrorKind::ConnectionRefused,
+                io::ErrorKind::AddrNotAvailable,
+                io::ErrorKind::NetworkUnreachable,
+                io::ErrorKind::HostUnreachable,
+                io::ErrorKind::Unsupported,
+            ] {
+                assert!(should_fallback_to_ipv6(&io::Error::from(kind)), "expected IPv6 fallback for {kind:?}");
+            }
+            assert!(!should_fallback_to_ipv6(&io::Error::from(io::ErrorKind::TimedOut)));
+        }
+
+        #[test]
+        fn dial_tcp_host_reaches_ipv6_only_listener() {
+            let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else { return };
+            let port = listener.local_addr().unwrap().port();
+            let srv = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = s.write_all(b"v6ok");
+                }
+            });
+            let fd = dial_tcp_host(port, Duration::from_secs(2)).unwrap();
+            let mut f = File::from(fd);
+            let mut buf = [0u8; 4];
+            f.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"v6ok");
             srv.join().unwrap();
         }
     }

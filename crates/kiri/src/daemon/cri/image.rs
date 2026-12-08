@@ -78,16 +78,23 @@ pub(super) fn find(ctx: &Ctx, spec: &str) -> Option<Found> {
     None
 }
 
-/// The image's user, as the CRI reports it: a numeric uid, or a name.
+/// The image's user, as the CRI reports it: a valid Linux numeric uid
+/// (`0..u32::MAX`, ASCII digits only), or a name. Signed values (`-1`, `+1000`)
+/// and out-of-range numbers (`u32::MAX`, `> u32::MAX`) are never reported as a
+/// numeric uid so kubelet's `runAsNonRoot` cannot treat them as verified non-root
+/// IDs (CVE-2024-40635 / CVE-2026-46680).
 fn user(u: &str) -> (Option<Int64Value>, String) {
     let first = u.split(':').next().unwrap_or_default();
     if first.is_empty() {
         return (None, String::new());
     }
-    match first.parse::<i64>() {
-        Ok(uid) => (Some(Int64Value { value: uid }), String::new()),
-        Err(_) => (None, first.to_owned()),
+    if first.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(uid) = first.parse::<u32>()
+        && uid < u32::MAX
+    {
+        return (Some(Int64Value { value: i64::from(uid) }), String::new());
     }
+    (None, first.to_owned())
 }
 
 fn to_pb(f: &Found) -> Image {
@@ -293,9 +300,15 @@ mod tests {
     #[test]
     fn users_as_the_cri_reports_them() {
         assert_eq!(super::user(""), (None, String::new()));
+        assert_eq!(super::user("0").0.map(|u| u.value), Some(0));
         assert_eq!(super::user("1002").0.map(|u| u.value), Some(1002));
         assert_eq!(super::user("1002:1002").0.map(|u| u.value), Some(1002));
         assert_eq!(super::user("www-data:staff"), (None, "www-data".to_owned()));
+        // Signed and out-of-range numeric strings must never be reported as a
+        // verified non-root numeric uid (CVE-2024-40635 / CVE-2026-46680).
+        for bad in ["-1", "+0", "+1000", "4294967295", "4294967296", "99999999999999999999"] {
+            assert_eq!(super::user(bad), (None, bad.to_owned()), "user {bad:?} must not parse as numeric uid");
+        }
     }
 
     #[test]

@@ -187,9 +187,25 @@ impl Cni {
         req: &verbs::AddRequest,
         on_spawn: Option<&dyn Fn(u32)>,
     ) -> Result<(Arc<Network>, result::RawResult), verbs::VerbError> {
+        self.add_pod_cancellable(req, on_spawn, None)
+    }
+
+    /// Cancellable variant of [`add_pod`]: aborts plugin execution if `cancel`
+    /// is triggered (e.g. kubelet gRPC deadline exceeded during RunPodSandbox).
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    #[allow(dead_code)]
+    pub fn add_pod_cancellable(
+        &self,
+        req: &verbs::AddRequest,
+        on_spawn: Option<&dyn Fn(u32)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Arc<Network>, result::RawResult), verbs::VerbError> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(verbs::VerbError::Exec(exec::ExecError::Cancelled));
+        }
         let net = self.network().map_err(verbs::VerbError::Config)?;
         let raw = self.coord.with_pod(&req.container_id, || {
-            verbs::add(&self.runner, &net, &self.settings.bin_dirs, req, on_spawn)
+            verbs::add_cancellable(&self.runner, &net, &self.settings.bin_dirs, req, on_spawn, cancel)
         })?;
         Ok((net, raw))
     }

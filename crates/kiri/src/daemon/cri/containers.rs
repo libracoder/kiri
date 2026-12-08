@@ -87,6 +87,33 @@ fn capabilities(c: Option<&pb::Capability>, privileged: bool) -> Result<Vec<Stri
     Ok(set)
 }
 
+/// Whether `s` looks like a numeric ID (optional leading `+`/`-` + ASCII digits).
+fn looks_numeric_id(s: &str) -> bool {
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validates a numeric-looking user/group token from `image_user` or
+/// `run_as_username`: rejects signed (`-1`, `+1000`) and out-of-range
+/// (`>= u32::MAX`) IDs instead of letting them fall back to `/etc/passwd`
+/// lookups (CVE-2024-40635 / CVE-2026-46680).
+#[allow(clippy::result_large_err)]
+fn check_user_token(tok: &str, what: &str) -> Result<Option<i64>, Status> {
+    if tok.is_empty() {
+        return Ok(None);
+    }
+    if !looks_numeric_id(tok) {
+        return Ok(None);
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(v) = tok.parse::<u32>()
+        && v < u32::MAX
+    {
+        return Ok(Some(i64::from(v)));
+    }
+    Err(invalid(format!("{what} {tok:?} is out of range for an id")))
+}
+
 /// The user a container runs as, for the engine (`uid[:gid]`, or a name
 /// the guest looks up in the image), and its numbers where known.
 fn user(sc: Option<&pb::LinuxContainerSecurityContext>, image_user: &str) -> Result<(String, i64, i64), Status> {
@@ -98,7 +125,10 @@ fn user(sc: Option<&pb::LinuxContainerSecurityContext>, image_user: &str) -> Res
             let u = id_ok(u.value, "run_as_user")?;
             (u.to_string(), u)
         }
-        None if !by_name.is_empty() => (by_name, 0),
+        None if !by_name.is_empty() => {
+            let uid = check_user_token(&by_name, "run_as_username")?.unwrap_or(0);
+            (by_name, uid)
+        }
         None => {
             if group.is_some() {
                 return Err(invalid("run_as_group is specified without run_as_user or run_as_username"));
@@ -106,10 +136,12 @@ fn user(sc: Option<&pb::LinuxContainerSecurityContext>, image_user: &str) -> Res
             let mut parts = image_user.splitn(2, ':');
             let u = parts.next().unwrap_or_default();
             let g = parts.next().unwrap_or_default();
+            let gid = check_user_token(g, "image group")?.unwrap_or(0);
             if u.is_empty() {
-                return Ok((String::new(), 0, g.parse().unwrap_or(0)));
+                return Ok((String::new(), 0, gid));
             }
-            return Ok((image_user.to_owned(), u.parse().unwrap_or(0), g.parse().unwrap_or(0)));
+            let uid = check_user_token(u, "image user")?.unwrap_or(0);
+            return Ok((image_user.to_owned(), uid, gid));
         }
     };
     Ok(match group {
@@ -1628,14 +1660,23 @@ pub fn exec(ctx: &Ctx, id: &str, cmd: Vec<String>, io: ExecIo) -> Result<(String
 }
 
 /// ExecSync: output capped at 16 MiB a stream, the timeout honoured; a
-/// non-zero exit is the response's code, never an error.
+/// non-zero exit is the response's code, never an error. If `cancel` fires
+/// (e.g. gRPC client disconnect or deadline), the exec process is SIGKILLed
+/// and dropped so no worker thread or FD leaks (CVE-2026-53495).
 #[allow(clippy::result_large_err)]
-pub fn exec_sync(ctx: &Ctx, r: pb::ExecSyncRequest) -> Result<pb::ExecSyncResponse, Status> {
+pub fn exec_sync(
+    ctx: &Ctx,
+    r: pb::ExecSyncRequest,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<pb::ExecSyncResponse, Status> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(Status::cancelled("ExecSync cancelled"));
+    }
     let cap = Arc::new(Capture::default());
     let io = ExecIo { out: Some(cap.clone()), err: Some(cap.clone()), stdin: false, tty: false };
     let (cid, xid, _) = exec(ctx, &r.container_id, r.cmd, io)?;
     let deadline = Instant::now() + if r.timeout > 0 { Duration::from_secs(r.timeout.min(86_400) as u64) } else { Duration::from_secs(86_400 * 365) };
-    let res = tasks::wait_until(NS, &cid, &xid, deadline);
+    let res = tasks::wait_until_cancel(NS, &cid, &xid, deadline, cancel);
     let out = match res {
         Ok(Some((code, _))) => {
             let o = std::mem::take(&mut *cap.out.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1644,6 +1685,10 @@ pub fn exec_sync(ctx: &Ctx, r: pb::ExecSyncRequest) -> Result<pb::ExecSyncRespon
         Ok(None) => {
             let _ = tasks::signal(ctx, NS, &cid, &xid, 9);
             Err(Status::deadline_exceeded(format!("command {:?} timed out after {}s", cid, r.timeout)))
+        }
+        Err(e) if e.code() == tonic::Code::Cancelled => {
+            let _ = tasks::signal(ctx, NS, &cid, &xid, 9);
+            Err(Status::cancelled("ExecSync cancelled"))
         }
         Err(e) => Err(e),
     };
@@ -1662,6 +1707,26 @@ mod tests {
         assert!(!plain_container_path("/a\nb"));
         assert!(!plain_container_path("/a\0"));
         assert!(!plain_container_path("rel"));
+    }
+
+    #[test]
+    fn user_rejects_signed_and_overflow_numeric_ids() {
+        // Valid forms still work.
+        assert_eq!(user(None, "").unwrap(), (String::new(), 0, 0));
+        assert_eq!(user(None, "1000:1001").unwrap(), ("1000:1001".to_owned(), 1000, 1001));
+        assert_eq!(user(None, "www-data:staff").unwrap(), ("www-data:staff".to_owned(), 0, 0));
+        let sc_num_name = pb::LinuxContainerSecurityContext { run_as_username: "1002".into(), ..Default::default() };
+        assert_eq!(user(Some(&sc_num_name), "").unwrap(), ("1002".to_owned(), 1002, 0));
+
+        // Signed / u32::MAX / overflow numeric IDs must fail closed rather than
+        // falling back to /etc/passwd lookup (CVE-2024-40635 / CVE-2026-46680).
+        for bad in ["-1", "+0", "+1000", "4294967295", "4294967296", "99999999999999999999", "1000:-1", "1000:4294967296"] {
+            assert!(user(None, bad).is_err(), "image user {bad:?} must be refused");
+        }
+        for bad in ["-1", "+1000", "4294967295", "4294967296", "99999999999999999999"] {
+            let sc = pb::LinuxContainerSecurityContext { run_as_username: bad.into(), ..Default::default() };
+            assert!(user(Some(&sc), "").is_err(), "run_as_username {bad:?} must be refused");
+        }
     }
 
     #[test]

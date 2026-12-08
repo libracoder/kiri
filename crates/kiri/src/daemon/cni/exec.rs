@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -94,6 +95,7 @@ pub struct Invocation<'a> {
     pub stdin: &'a [u8],
     pub timeout_override: Option<Duration>,
     pub on_spawn: Option<&'a dyn Fn(u32)>,
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> Invocation<'a> {
@@ -129,6 +131,7 @@ pub struct Output {
 pub enum ExecError {
     Io(io::Error),
     TimedOut(Duration),
+    Cancelled,
     InvalidArg(String),
     #[cfg(not(target_os = "linux"))]
     Unsupported,
@@ -139,6 +142,7 @@ impl fmt::Display for ExecError {
         match self {
             ExecError::Io(e) => write!(f, "CNI exec I/O error: {e}"),
             ExecError::TimedOut(d) => write!(f, "CNI plugin timed out after {} ms", d.as_millis()),
+            ExecError::Cancelled => write!(f, "CNI plugin invocation cancelled"),
             ExecError::InvalidArg(m) => write!(f, "invalid CNI exec argument: {m}"),
             #[cfg(not(target_os = "linux"))]
             ExecError::Unsupported => write!(f, "CNI plugin execution is Linux-only"),
@@ -170,7 +174,13 @@ impl Runner {
         if inv.plugin_type.is_empty() || inv.plugin_type.contains('\0') {
             return Err(ExecError::InvalidArg("plugin_type must be non-empty".into()));
         }
+        if inv.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ExecError::Cancelled);
+        }
         let _permit = self.sem.acquire();
+        if inv.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ExecError::Cancelled);
+        }
         run_impl(inv)
     }
 }
@@ -263,13 +273,21 @@ fn run_impl(inv: &Invocation<'_>) -> Result<Output, ExecError> {
     let mut scratch = [0u8; 4096];
 
     while stdin.is_some() || stdout.is_some() || stderr.is_some() {
+        if inv.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            drop((stdin, stdout, stderr));
+            guard.kill_and_reap();
+            return Err(ExecError::Cancelled);
+        }
         let now = Instant::now();
         if now >= deadline {
             drop((stdin, stdout, stderr));
             guard.kill_and_reap();
             return Err(ExecError::TimedOut(timeout));
         }
-        let wait_ms = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as i32;
+        let mut wait_ms = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as i32;
+        if inv.cancel.is_some() {
+            wait_ms = wait_ms.min(25);
+        }
         let mut fds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 3];
         let mut n = 0;
         let (mut idx_in, mut idx_out, mut idx_err) = (None, None, None);
@@ -345,6 +363,10 @@ fn run_impl(inv: &Invocation<'_>) -> Result<Output, ExecError> {
         if let Some(st) = guard.child_mut().try_wait()? {
             guard.disarm();
             break st;
+        }
+        if inv.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            guard.kill_and_reap();
+            return Err(ExecError::Cancelled);
         }
         if Instant::now() >= deadline {
             guard.kill_and_reap();
@@ -472,6 +494,7 @@ mod tests {
             stdin: b"{}",
             timeout_override: None,
             on_spawn: None,
+            cancel: None,
         };
         let env: std::collections::BTreeMap<_, _> = inv.env_pairs().into_iter().collect();
         assert_eq!(env.len(), 7);
@@ -557,6 +580,7 @@ mod tests {
                 stdin: b"{\"cniVersion\":\"1.0.0\",\"type\":\"my-plugin\"}",
                 timeout_override: None,
                 on_spawn: None,
+                cancel: None,
             };
             // Run twice on the SAME File descriptor to prove /proc/self/fd re-opens at offset 0.
             for _ in 0..2 {
@@ -602,6 +626,7 @@ mod tests {
                 stdin: b"",
                 timeout_override: None,
                 on_spawn: None,
+                cancel: None,
             };
             let out = runner.run(&inv).expect("run original fd");
             assert_eq!(out.exit_code, Some(0));
@@ -634,6 +659,7 @@ mod tests {
                 stdin: b"",
                 timeout_override: Some(Duration::from_millis(250)),
                 on_spawn: Some(&cb),
+                cancel: None,
             };
             let err = runner.run(&inv).unwrap_err();
             assert!(matches!(err, ExecError::TimedOut(_)), "got {err:?}");
@@ -677,6 +703,7 @@ mod tests {
                 stdin: b"hello",
                 timeout_override: Some(Duration::from_secs(10)),
                 on_spawn: None,
+                cancel: None,
             };
             let out = runner.run(&inv).expect("flooder exits cleanly");
             assert_eq!(out.exit_code, Some(0));
@@ -705,6 +732,7 @@ mod tests {
                 stdin: b"echo ARG0=$0\n",
                 timeout_override: Some(Duration::from_secs(5)),
                 on_spawn: None,
+                cancel: None,
             };
             let out = runner.run(&inv).expect("run /bin/sh with custom arg0");
             assert_eq!(out.exit_code, Some(0));
@@ -761,6 +789,7 @@ mod tests {
                             stdin: b"",
                             timeout_override: Some(Duration::from_secs(10)),
                             on_spawn: None,
+                            cancel: None,
                         };
                         let out = r.run(&inv).expect("run /bin/true");
                         assert_eq!(out.exit_code, Some(0));
@@ -775,6 +804,61 @@ mod tests {
                     n.join().unwrap();
                 }
             });
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn cancellation_kills_plugin_and_grandchild_promptly() {
+            let dir = mk_dir("cancel");
+            let pid_file = dir.join("grandchild.pid");
+            let (_, file) = write_exec_script(
+                &dir,
+                "hanger",
+                &format!(
+                    "#!/bin/sh\nsleep 30 &\necho $! > {}\nexec sleep 30\n",
+                    pid_file.display()
+                ),
+            );
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel2 = Arc::clone(&cancel);
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                cancel2.store(true, Ordering::Release);
+            });
+            let runner = Runner::new(2);
+            let t0 = std::time::Instant::now();
+            let inv = Invocation {
+                plugin_type: "hanger",
+                file: &file,
+                command: Command::Add,
+                container_id: "pod-cancel",
+                netns: "/run/netns/p",
+                ifname: "eth0",
+                cni_args: "",
+                bin_dirs: &[dir.clone()],
+                stdin: b"",
+                timeout_override: Some(Duration::from_secs(30)),
+                on_spawn: None,
+                cancel: Some(&cancel),
+            };
+            let err = runner.run(&inv).unwrap_err();
+            let elapsed = t0.elapsed();
+            killer.join().unwrap();
+            assert!(matches!(err, ExecError::Cancelled), "expected Cancelled, got {err:?}");
+            assert!(elapsed < Duration::from_secs(2), "cancel took too long: {elapsed:?}");
+            if let Ok(s) = fs::read_to_string(&pid_file) {
+                if let Ok(gpid) = s.trim().parse::<libc::pid_t>() {
+                    let mut dead = false;
+                    for _ in 0..40 {
+                        if unsafe { libc::kill(gpid, 0) } != 0 {
+                            dead = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(dead, "grandchild {gpid} survived cancellation kill");
+                }
+            }
             let _ = fs::remove_dir_all(&dir);
         }
     }

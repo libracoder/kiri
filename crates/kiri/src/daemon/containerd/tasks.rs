@@ -173,9 +173,28 @@ pub fn engine_id(ns: &str, cid: &str, xid: &str) -> Option<String> {
 
 /// Waits for a process's exit until `deadline`: None if it has not.
 #[allow(clippy::result_large_err)]
+/// Wakes any waiters blocked in [`wait_until`] / [`wait_until_cancel`] (e.g.
+/// when a gRPC caller cancels an in-flight `ExecSync`).
+pub fn notify_changed() {
+    registry().changed.notify_all();
+}
+
 pub fn wait_until(ns: &str, cid: &str, xid: &str, deadline: std::time::Instant) -> Result<Option<(u32, Nanos)>, Status> {
+    wait_until_cancel(ns, cid, xid, deadline, None)
+}
+
+pub fn wait_until_cancel(
+    ns: &str,
+    cid: &str,
+    xid: &str,
+    deadline: std::time::Instant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<(u32, Nanos)>, Status> {
     let mut t = lock();
     loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(Status::cancelled("wait cancelled"));
+        }
         let task = t.get(&(ns.to_owned(), cid.to_owned())).ok_or_else(|| not_found(cid))?;
         let p = if xid.is_empty() { Some(&task.init) } else { task.execs.get(xid) };
         match p {
@@ -186,7 +205,8 @@ pub fn wait_until(ns: &str, cid: &str, xid: &str, deadline: std::time::Instant) 
                 if left.is_zero() {
                     return Ok(None);
                 }
-                t = registry().changed.wait_timeout(t, left).unwrap_or_else(|e| e.into_inner()).0;
+                let slice = if cancel.is_some() { left.min(std::time::Duration::from_millis(50)) } else { left };
+                t = registry().changed.wait_timeout(t, slice).unwrap_or_else(|e| e.into_inner()).0;
             }
         }
     }

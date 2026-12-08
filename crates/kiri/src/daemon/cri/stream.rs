@@ -6,12 +6,12 @@
 //! or to SPDY/3.1 (remotecommand `v4.channel.k8s.io`..., and
 //! `portforward.k8s.io`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use kiri_api_proto::runtime::v1 as pb;
@@ -697,6 +697,121 @@ fn error_stream_fits(errors: &HashMap<String, u32>, rid: &str) -> bool {
     rid.len() <= MAX_REQUEST_ID && (errors.contains_key(rid) || errors.len() < MAX_PENDING_ERRORS)
 }
 
+/// Per-stream outbound write buffer cap for port-forward (4 MiB): large enough
+/// for fast localhost bursts without false drops, bounded so a stalled backend
+/// never grows memory without bound or blocks other SPDY streams.
+const MAX_FORWARD_WRITE_BYTES: usize = 4 * 1024 * 1024;
+
+enum ForwardChunk {
+    Data(Vec<u8>),
+    Fin,
+}
+
+#[derive(Default)]
+struct ForwardQueue {
+    chunks: VecDeque<ForwardChunk>,
+    queued_bytes: usize,
+    closed: bool,
+}
+
+/// Non-blocking outbound writer for one port-forward stream: the SPDY reader
+/// thread only enqueues chunks in memory, while a per-stream writer thread
+/// drains them to the pod socket so a stalled backend cannot head-of-line block
+/// sibling streams or SPDY pings.
+struct ForwardWriter {
+    file: Arc<std::fs::File>,
+    queue: Arc<(Mutex<ForwardQueue>, Condvar)>,
+}
+
+impl ForwardWriter {
+    fn spawn(file: std::fs::File) -> io::Result<Self> {
+        let file = Arc::new(file);
+        let queue = Arc::new((Mutex::new(ForwardQueue::default()), Condvar::new()));
+        let (f2, q2) = (file.clone(), queue.clone());
+        std::thread::Builder::new().name("kiri-cri-fwd-w".into()).spawn(move || {
+            let (lock, cv) = &*q2;
+            loop {
+                let item = {
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(c) = q.chunks.pop_front() {
+                            if let ForwardChunk::Data(ref d) = c {
+                                q.queued_bytes = q.queued_bytes.saturating_sub(d.len());
+                            }
+                            break Some(c);
+                        }
+                        if q.closed {
+                            break None;
+                        }
+                        q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                match item {
+                    None => break,
+                    Some(ForwardChunk::Data(data)) => {
+                        if (&*f2).write_all(&data).is_err() {
+                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            q.closed = true;
+                            q.chunks.clear();
+                            q.queued_bytes = 0;
+                            // SAFETY: shutdown on a socket kept alive by `f2`.
+                            unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&*f2), libc::SHUT_RDWR) };
+                            break;
+                        }
+                    }
+                    Some(ForwardChunk::Fin) => {
+                        // SAFETY: shutdown on a socket kept alive by `f2`.
+                        unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&*f2), libc::SHUT_WR) };
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        q.closed = true;
+                        break;
+                    }
+                }
+            }
+        })?;
+        Ok(Self { file, queue })
+    }
+
+    fn enqueue(&self, data: Vec<u8>, fin: bool) -> Result<(), ()> {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return Err(());
+        }
+        if !data.is_empty() {
+            if q.queued_bytes.saturating_add(data.len()) > MAX_FORWARD_WRITE_BYTES {
+                q.closed = true;
+                q.chunks.clear();
+                q.queued_bytes = 0;
+                cv.notify_one();
+                drop(q);
+                // SAFETY: shutdown on a socket kept alive by `self.file`.
+                unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&*self.file), libc::SHUT_RDWR) };
+                return Err(());
+            }
+            q.queued_bytes += data.len();
+            q.chunks.push_back(ForwardChunk::Data(data));
+        }
+        if fin {
+            q.chunks.push_back(ForwardChunk::Fin);
+        }
+        cv.notify_one();
+        Ok(())
+    }
+
+    fn abort(&self) {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.chunks.clear();
+        q.queued_bytes = 0;
+        cv.notify_one();
+        drop(q);
+        // SAFETY: shutdown on a socket kept alive by `self.file`.
+        unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&*self.file), libc::SHUT_RDWR) };
+    }
+}
+
 /// Port-forward over SPDY: a pair of streams (error, data) per request,
 /// each data stream a TCP connection to the pod's port, through the
 /// guest's relay (`Engine::relay_to`).
@@ -714,9 +829,9 @@ fn spdy_forward(ctx: &Arc<Ctx>, pod: &str, ports: &[i32], mut r: Box<dyn Read + 
     };
     let out = Arc::new(SpdyOut(Mutex::new(spdy::Writer::new(w))));
     let mut inf = spdy::Inflater::default();
-    // requestID → error stream id; data stream id → its connection.
+    // requestID → error stream id; data stream id → its non-blocking writer.
     let mut errors: HashMap<String, u32> = HashMap::new();
-    let conns: Arc<Mutex<HashMap<u32, std::fs::File>>> = Arc::default();
+    let conns: Arc<Mutex<HashMap<u32, ForwardWriter>>> = Arc::default();
     let live = Arc::new(AtomicUsize::new(0));
     while let Ok(f) = spdy::read_frame(&mut *r, &mut inf) {
         match f {
@@ -782,8 +897,12 @@ fn spdy_forward(ctx: &Arc<Ctx>, pod: &str, ports: &[i32], mut r: Box<dyn Read + 
                                 continue;
                             }
                         };
-                        let Ok(writer) = file.try_clone() else { continue };
-                        conns.lock().unwrap_or_else(|e| e.into_inner()).insert(stream, writer);
+                        let Ok(writer_file) = file.try_clone() else { continue };
+                        let Ok(fw) = ForwardWriter::spawn(writer_file) else {
+                            fail_forward(&out, err_id, stream, "cannot spawn port-forward writer");
+                            continue;
+                        };
+                        conns.lock().unwrap_or_else(|e| e.into_inner()).insert(stream, fw);
                         live.fetch_add(1, Ordering::Relaxed);
                         let (out2, conns2, live2) = (out.clone(), conns.clone(), live.clone());
                         let _ = std::thread::Builder::new().name("kiri-cri-forward".into()).spawn(move || {
@@ -804,7 +923,9 @@ fn spdy_forward(ctx: &Arc<Ctx>, pod: &str, ports: &[i32], mut r: Box<dyn Read + 
                             if let Some(e) = err_id {
                                 let _ = out2.with(|w| w.data(e, &[], true));
                             }
-                            conns2.lock().unwrap_or_else(|e| e.into_inner()).remove(&stream);
+                            if let Some(fw) = conns2.lock().unwrap_or_else(|e| e.into_inner()).remove(&stream) {
+                                fw.abort();
+                            }
                             live2.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
@@ -814,22 +935,26 @@ fn spdy_forward(ctx: &Arc<Ctx>, pod: &str, ports: &[i32], mut r: Box<dyn Read + 
                 }
             }
             Frame::Data { stream, fin, data } => {
-                let mut c = conns.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(f) = c.get_mut(&stream) {
-                    if !data.is_empty() && f.write_all(&data).is_err() {
-                        c.remove(&stream);
-                        continue;
+                let overflow = {
+                    let mut c = conns.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(fw) = c.get(&stream) {
+                        if fw.enqueue(data, fin).is_err() {
+                            c.remove(&stream);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
-                    if fin {
-                        // SAFETY: shutdown on a socket we hold.
-                        unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&*f), libc::SHUT_WR) };
-                    }
+                };
+                if overflow {
+                    let _ = out.with(|w| w.rst(stream, 1));
                 }
             }
             Frame::Rst { stream } => {
-                if let Some(f) = conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&stream) {
-                    // SAFETY: shutdown on a socket we hold.
-                    unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&f), libc::SHUT_RDWR) };
+                if let Some(fw) = conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&stream) {
+                    fw.abort();
                 }
             }
             Frame::Ping(id) => out.with(|w| w.ping(id))?,
@@ -837,9 +962,8 @@ fn spdy_forward(ctx: &Arc<Ctx>, pod: &str, ports: &[i32], mut r: Box<dyn Read + 
             Frame::Other => {}
         }
     }
-    for (_, f) in conns.lock().unwrap_or_else(|e| e.into_inner()).drain() {
-        // SAFETY: shutdown on a socket we hold.
-        unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&f), libc::SHUT_RDWR) };
+    for (_, fw) in conns.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+        fw.abort();
     }
     close();
     Ok(())
@@ -998,5 +1122,31 @@ mod tests {
     fn resize_json() {
         assert_eq!(parse_resize(br#"{"Width":80,"Height":24}"#), Some((24, 80)));
         assert_eq!(parse_resize(b"x"), None);
+    }
+
+    #[test]
+    fn forward_writer_does_not_block_on_stalled_peer_and_caps_buffer() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        // Hold the peer socket open without ever reading from it so the kernel
+        // send buffer fills and blocks the writer thread.
+        let _stalled_peer = l.accept().unwrap().0;
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(client));
+        let fw = ForwardWriter::spawn(file).unwrap();
+
+        let t0 = Instant::now();
+        let mut overflowed = false;
+        // Blast 64 KiB chunks well past TCP buffer + MAX_FORWARD_WRITE_BYTES:
+        // enqueue must stay non-blocking and return Err(()) once capped.
+        for _ in 0..256 {
+            if fw.enqueue(vec![0x55; 64 * 1024], false).is_err() {
+                overflowed = true;
+                break;
+            }
+        }
+        assert!(overflowed, "stalled ForwardWriter must fail closed once its queue cap is exceeded");
+        assert!(t0.elapsed() < Duration::from_secs(2), "enqueue blocked on stalled socket: {:?}", t0.elapsed());
+        fw.abort();
     }
 }

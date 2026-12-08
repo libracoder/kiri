@@ -200,16 +200,32 @@ fn pod_rec(id: String, runtime_handler: String, c: &pb::PodSandboxConfig, md: &p
 
 #[cfg(target_os = "linux")]
 fn cni_status_err(op: &str, e: crate::daemon::cni::verbs::VerbError) -> Status {
-    if e.is_try_again_later() {
+    if e.is_cancelled() {
+        Status::cancelled(format!("CNI {op}: {e}"))
+    } else if e.is_try_again_later() {
         Status::unavailable(format!("CNI {op}: {e}"))
     } else {
         Status::failed_precondition(format!("CNI {op}: {e}"))
     }
 }
 
-/// RunPodSandbox.
+fn is_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// RunPodSandbox with cooperative gRPC cancellation: if `cancel` fires while
+/// CNI ADD or holder startup is in flight, Kiri aborts, runs CNI DEL / keeper
+/// teardown, and releases the reserved sandbox name so kubelet's retry never
+/// deadlocks with `AlreadyExists ("is reserved")`.
 #[allow(clippy::result_large_err)]
-pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
+pub fn run(
+    ctx: &Ctx,
+    r: pb::RunPodSandboxRequest,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String, Status> {
+    if is_cancelled(cancel) {
+        return Err(Status::cancelled("RunPodSandbox cancelled"));
+    }
     if !matches!(r.runtime_handler.as_str(), "" | "runc") {
         return Err(Status::not_found(format!("no runtime for {:?} is configured", r.runtime_handler)));
     }
@@ -305,6 +321,14 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
     })?;
     let holder_cg = crate::daemon::cgroups::container_cgroup_path(&cg_parent, &id);
     ctx.cgroups.register(&id, &holder_cg);
+    if is_cancelled(cancel) {
+        ctx.cgroups.unregister(&id);
+        let _ = ctx.cri.store.mutate(|recs| {
+            recs.pods.remove(&id);
+            Ok(())
+        });
+        return Err(Status::cancelled("RunPodSandbox cancelled"));
+    }
 
     #[cfg(target_os = "linux")]
     let (link_id, keeper_started, cni_ips) = if is_node {
@@ -362,7 +386,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
                     Ok(())
                 });
             };
-            let add_res = cni.add_pod(&add_req, Some(&on_spawn));
+            let add_res = cni.add_pod_cancellable(&add_req, Some(&on_spawn), cancel);
             // Clear pgid once ADD finishes.
             let _ = ctx.cri.store.mutate(|recs| {
                 if let Some(p) = recs.pods.get_mut(&id) {
@@ -440,15 +464,7 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
 
     // Step 6: Persist holder Spec & cgroup for restart adoption (Piece 3r-1),
     // then start the holder on its link (inside the pinned netns for CNI pods).
-    let _ = ctx.cri.store.mutate(|recs| {
-        if let Some(p) = recs.pods.get_mut(&id) {
-            p.holder_spec = Some(spec.clone());
-            p.holder_cgroup = holder_cg.clone();
-        }
-        Ok(())
-    });
-    let started = ctx.engine.create_owned_on_link(&id, spec, Vec::new(), link_id).and_then(|()| ctx.engine.start_owned(&id));
-    if let Err(e) = started {
+    let rollback_after_cni = || {
         let _ = ctx.engine.kill(&key(&id), 9);
         let _ = ctx.engine.forget_owned(&id);
         ctx.cgroups.unregister(&id);
@@ -473,10 +489,29 @@ pub fn run(ctx: &Ctx, r: pb::RunPodSandboxRequest) -> Result<String, Status> {
             recs.pods.remove(&id);
             Ok(())
         });
+    };
+    if is_cancelled(cancel) {
+        rollback_after_cni();
+        return Err(Status::cancelled("RunPodSandbox cancelled"));
+    }
+    let _ = ctx.cri.store.mutate(|recs| {
+        if let Some(p) = recs.pods.get_mut(&id) {
+            p.holder_spec = Some(spec.clone());
+            p.holder_cgroup = holder_cg.clone();
+        }
+        Ok(())
+    });
+    let started = ctx.engine.create_owned_on_link(&id, spec, Vec::new(), link_id).and_then(|()| ctx.engine.start_owned(&id));
+    if let Err(e) = started {
+        rollback_after_cni();
         return Err(match e {
             engine::Error::Io(e) => Status::failed_precondition(format!("pod sandbox: {e}")),
             e => engine_err(e),
         });
+    }
+    if is_cancelled(cancel) {
+        rollback_after_cni();
+        return Err(Status::cancelled("RunPodSandbox cancelled"));
     }
 
     // Step 7 & 8: Record IPs and mark ready.
