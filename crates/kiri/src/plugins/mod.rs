@@ -774,10 +774,18 @@ impl Plugins {
     /// Dispatch a daemon event asynchronously to all enabled plugins that subscribed to it.
     /// Skips events originating from Kiri's own plugin containers to prevent self-restart loops.
     pub fn notify_event(self: &Arc<Self>, event: &str, data: Value) {
-        if let Some(name) = data.get("name").and_then(Value::as_str) {
-            if runtime::is_plugin_container(name) {
-                return;
-            }
+        let name = data
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| data.get("attributes").and_then(|a| a.get("name")).and_then(Value::as_str));
+        if name.is_some_and(runtime::is_plugin_container)
+            || data
+                .get("attributes")
+                .and_then(|a| a.get("kiri.plugin"))
+                .and_then(Value::as_str)
+                .is_some()
+        {
+            return;
         }
         let targets: Vec<String> = {
             let Ok(g) = self.inner.lock() else { return };

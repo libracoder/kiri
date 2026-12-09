@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 pub const FILE: &str = "kiri-plugin.toml";
 pub const API: &str = "1";
 /// `kiri plugin`'s own verbs: a plugin can't take one as its name.
-pub const VERBS: &[&str] = &["ls", "install", "rm", "on", "off", "show", "set", "activity", "check", "new", "help"];
+pub const VERBS: &[&str] = &[
+    "ls", "list", "search", "install", "rm", "remove", "on", "off", "show", "set",
+    "activity", "check", "new", "keygen", "sign", "sign-index", "pack", "help",
+];
 /// The events a plugin may list in `[needs] events`.
 pub const EVENTS: &[&str] = &["container.created", "container.started", "container.stopped", "container.removed", "image.pulled", "image.removed"];
 pub const TONES: &[&str] = &["plain", "good", "warning", "bad", "info"];

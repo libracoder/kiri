@@ -210,7 +210,8 @@ document.head.append(css);
 function plMark(p, size = 16) {
   const m = p?.mark || {};
   const col = /^#[0-9a-f]{6}$/i.test(String(m.colour || "")) ? m.colour : "#5E6773";
-  const inner = m.svg
+  const safeSvg = typeof m.svg === "string" && /^<path d="[MmLlHhVvCcSsQqTtAaZz0-9.,\-+eE ]+"\/>$/.test(m.svg);
+  const inner = safeSvg
     ? `<svg viewBox="${plEsc(m.vb || "0 0 24 24")}" aria-hidden="true">${m.svg}</svg>`
     : m.icon && PH[m.icon]
       ? `<svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[m.icon]}"/></svg>`

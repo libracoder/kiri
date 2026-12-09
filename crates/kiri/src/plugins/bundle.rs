@@ -323,6 +323,7 @@ pub fn pack_dir(dir: &Path, out_path: Option<&Path>, key_path: Option<&Path>) ->
         .map_err(|e| format!("can't create {}: {e}", dest.display()))?;
     let gz = GzEncoder::new(file, Compression::default());
     let mut tar = tar::Builder::new(gz);
+    tar.mode(tar::HeaderMode::Deterministic);
     for (rel, full) in &files {
         tar.append_path_with_name(full, rel)
             .map_err(|e| format!("failed to add {rel} to bundle: {e}"))?;
