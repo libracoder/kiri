@@ -217,14 +217,25 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
             let body = json!({ "lines": plugins.activity(req.query("id")) }).to_string();
             http::json(w, 200, &body).map(|()| true)
         }
+        ("GET", "/kiri/plugins/directory") => match super::bundle::fetch_verified_directory() {
+            Ok((directory, verified_by)) => {
+                let body = json!({ "ok": true, "verified_by": verified_by, "directory": directory }).to_string();
+                http::json(w, 200, &body).map(|()| true)
+            }
+            Err(msg) => http::error(w, 502, &msg).map(|()| true),
+        },
         ("GET", "/kiri/plugins/catalog") => {
             let mut items = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             if let Ok(dir) = std::env::var("KIRI_PLUGIN_CATALOG") {
                 if let Ok(rd) = std::fs::read_dir(&dir) {
                     let mut paths: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
                     paths.sort();
                     for path in paths {
                         if let Ok(mut p) = plugins.prompt(&path) {
+                            if let Some(id) = p["id"].as_str() {
+                                seen.insert(id.to_owned());
+                            }
                             if let Some(obj) = p.as_object_mut() {
                                 obj.insert("path".into(), json!(path.to_string_lossy()));
                             }
@@ -233,7 +244,37 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                     }
                 }
             }
-            let body = json!({ "plugins": items }).to_string();
+            let mut verified_by = String::new();
+            if let Ok((dir_json, root_pk)) = super::bundle::fetch_verified_directory() {
+                verified_by = root_pk;
+                if let Some(arr) = dir_json["plugins"].as_array() {
+                    for entry in arr {
+                        let Some(id) = entry["id"].as_str() else { continue };
+                        if !seen.insert(id.to_owned()) {
+                            continue;
+                        }
+                        items.push(json!({
+                            "id": id,
+                            "name": entry["title"].as_str().unwrap_or(id),
+                            "publisher": entry["publisher"].as_str().unwrap_or("kiri"),
+                            "verified": entry["verified"].as_bool().unwrap_or(true),
+                            "status": entry["status"].as_str().unwrap_or("available"),
+                            "category": entry["category"].as_str().unwrap_or(""),
+                            "version": entry["version"].as_str().unwrap_or("0.1.0"),
+                            "description": entry["description"].as_str().unwrap_or(""),
+                            "runs": entry["runtime"].as_str().unwrap_or("wasm"),
+                            "mark": entry["mark"],
+                            "perms": entry["perms"],
+                            "sites": entry["sites"],
+                            "bundle": entry["bundle"],
+                            "cliSlot": entry["cliSlot"],
+                            "homepage": entry["docsUrl"].as_str().unwrap_or("https://runkiri.com/plugins/"),
+                            "source": "directory",
+                        }));
+                    }
+                }
+            }
+            let body = json!({ "plugins": items, "verified_by": verified_by }).to_string();
             http::json(w, 200, &body).map(|()| true)
         }
         ("POST", "/kiri/plugins/prompt") => {

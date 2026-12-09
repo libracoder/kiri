@@ -247,6 +247,59 @@ pub fn verify_index_bytes(index_bytes: &[u8], sig_json: &str, trusted_pubkeys: &
     Ok(pub_norm)
 }
 
+/// Fetch `https://runkiri.com/plugins/index.json` and `.sig`, verify the Ed25519 signature
+/// strictly against `DIRECTORY_ROOT_PUBKEYS` pinned in this binary, and return `(json, root_pubkey)`.
+pub fn fetch_verified_directory() -> Result<(serde_json::Value, String), String> {
+    const MAX_INDEX_BYTES: u64 = 2 << 20;
+    const MAX_SIG_RESP_BYTES: u64 = 4096;
+
+    let tls = kiri_image::tls_config(&kiri_image::roots::trusted());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .max_redirects(3)
+        .build()
+        .into();
+
+    let mut idx_resp = agent
+        .get(DIRECTORY_INDEX_URL)
+        .call()
+        .map_err(|e| format!("failed to fetch plugin directory: {e}"))?;
+    let mut idx_bytes = Vec::new();
+    idx_resp
+        .body_mut()
+        .as_reader()
+        .take(MAX_INDEX_BYTES + 1)
+        .read_to_end(&mut idx_bytes)
+        .map_err(|e| format!("failed to read plugin directory: {e}"))?;
+    if idx_bytes.len() as u64 > MAX_INDEX_BYTES {
+        return Err("plugin directory index exceeds 2 MB limit".into());
+    }
+
+    let sig_url = format!("{DIRECTORY_INDEX_URL}.sig");
+    let mut sig_resp = agent
+        .get(&sig_url)
+        .call()
+        .map_err(|e| format!("failed to fetch directory signature: {e}"))?;
+    let mut sig_bytes = Vec::new();
+    sig_resp
+        .body_mut()
+        .as_reader()
+        .take(MAX_SIG_RESP_BYTES + 1)
+        .read_to_end(&mut sig_bytes)
+        .map_err(|e| format!("failed to read directory signature: {e}"))?;
+    if sig_bytes.len() as u64 > MAX_SIG_RESP_BYTES {
+        return Err("directory signature exceeds size limit".into());
+    }
+    let sig_str = std::str::from_utf8(&sig_bytes)
+        .map_err(|_| "directory signature is not valid UTF-8".to_owned())?;
+
+    let verified_by = verify_index_bytes(&idx_bytes, sig_str, DIRECTORY_ROOT_PUBKEYS)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&idx_bytes)
+        .map_err(|e| format!("invalid plugin directory JSON: {e}"))?;
+    Ok((parsed, verified_by))
+}
+
 /// Pack a validated plugin directory into a `.kpkg` (`.tar.gz`) archive.
 /// If `key_path` is provided, signs the directory before packing.
 pub fn pack_dir(dir: &Path, out_path: Option<&Path>, key_path: Option<&Path>) -> Result<PackedResult, String> {

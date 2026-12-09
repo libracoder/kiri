@@ -12,6 +12,7 @@ use super::{bundle, load_manifest, manifest};
 
 const USAGE: &str = "\
 usage: kiri plugin ls                      installed plugins, their state and places
+       kiri plugin search [QUERY]          search the signed Kiri Plugin Directory
        kiri plugin install PATH [--yes]    installs a plugin folder or .kpkg bundle
        kiri plugin rm NAME
        kiri plugin on NAME | off NAME
@@ -38,6 +39,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "ls" | "list" => cmd_ls(),
+        "search" => cmd_search(rest),
         "check" => cmd_check(rest.first().map(String::as_str)),
         "new" => cmd_new(rest),
         "keygen" => cmd_keygen(rest),
@@ -662,6 +664,51 @@ fn cmd_sign_index(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn cmd_search(args: &[String]) -> i32 {
+    let query = args.join(" ").trim().to_ascii_lowercase();
+    let (dir, verified_by) = match bundle::fetch_verified_directory() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("kiri: {e}");
+            return 1;
+        }
+    };
+    let list = dir["plugins"].as_array().cloned().unwrap_or_default();
+    let mut matches = Vec::new();
+    for p in list {
+        if !query.is_empty() {
+            let hay = format!(
+                "{} {} {} {} {}",
+                p["id"].as_str().unwrap_or(""),
+                p["title"].as_str().unwrap_or(""),
+                p["category"].as_str().unwrap_or(""),
+                p["description"].as_str().unwrap_or(""),
+                p["publisher"].as_str().unwrap_or(""),
+            )
+            .to_ascii_lowercase();
+            if !hay.contains(&query) {
+                continue;
+            }
+        }
+        matches.push(p);
+    }
+    if matches.is_empty() {
+        println!("No plugins found in Kiri Plugin Directory.");
+        return 0;
+    }
+    println!("Kiri Plugin Directory (verified by {verified_by})");
+    println!("{:<20} {:<16} {:<8} {:<10} {}", "ID", "CATEGORY", "RUNTIME", "NETWORK", "DESCRIPTION");
+    for p in matches {
+        let id = p["id"].as_str().unwrap_or("");
+        let cat = p["category"].as_str().unwrap_or("");
+        let rt = p["runtime"].as_str().unwrap_or("wasm");
+        let net = if p["sites"].as_array().is_none_or(Vec::is_empty) { "offline" } else { "https" };
+        let desc = p["description"].as_str().unwrap_or("");
+        println!("{id:<20} {cat:<16} {rt:<8} {net:<10} {desc}");
+    }
+    0
 }
 
 fn cmd_pack(args: &[String]) -> i32 {
