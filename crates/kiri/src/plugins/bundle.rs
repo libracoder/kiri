@@ -30,6 +30,14 @@ pub const SIG_FILE: &str = "kiri-plugin.sig";
 /// File extension for distributed Kiri plugin bundles.
 pub const KPKG_EXT: &str = "kpkg";
 
+/// Canonical Plugin Directory feed and hosted root public key URLs.
+pub const DIRECTORY_INDEX_URL: &str = "https://runkiri.com/plugins/index.json";
+pub const DIRECTORY_PUBKEY_URL: &str = "https://runkiri.com/.well-known/kiri-plugins.pub";
+
+/// Kiri Directory root Ed25519 public keys pinned in the binary (active + standby).
+/// Populated once the release root keypair is generated (`kiri plugin keygen`).
+pub const DIRECTORY_ROOT_PUBKEYS: &[&str] = &[];
+
 const MAX_SIG_BYTES: u64 = 4096;
 const MAX_KPKG_COMPRESSED_BYTES: u64 = 32 << 20;
 const MAX_KPKG_EXTRACTED_BYTES: u64 = 64 << 20;
@@ -180,6 +188,62 @@ pub fn verify_dir(dir: &Path, id: &str, version: &str, digest: &str) -> Result<O
         .verify(payload.as_bytes(), &sig_bytes)
         .map_err(|_| "invalid Ed25519 plugin signature (files were modified or key does not match)".to_owned())?;
     Ok(Some(format!("ed25519:{}", pub_hex.to_ascii_lowercase())))
+}
+
+/// Sign a Plugin Directory `index.json` file with Kiri's root Ed25519 private key,
+/// writing `<index_path>.sig` beside it.
+pub fn sign_index(index_path: &Path, key_path: &Path) -> Result<(PathBuf, String), String> {
+    let kp = load_keypair(key_path)?;
+    let bytes = fs::read(index_path)
+        .map_err(|e| format!("can't read {}: {e}", index_path.display()))?;
+    let mut msg = Vec::with_capacity(18 + bytes.len());
+    msg.extend_from_slice(b"kiri-directory-v1\n");
+    msg.extend_from_slice(&bytes);
+    let sig = kp.sign(&msg);
+    let pubkey = format!("ed25519:{}", hex_encode(kp.public_key().as_ref()));
+    let sig_file = SignatureFile {
+        v: 1,
+        pubkey: pubkey.clone(),
+        sig: hex_encode(sig.as_ref()),
+    };
+    let sig_path = PathBuf::from(format!("{}.sig", index_path.display()));
+    let json = serde_json::to_string_pretty(&sig_file)
+        .map_err(|e| format!("failed to serialize index signature: {e}"))?;
+    fs::write(&sig_path, format!("{json}\n"))
+        .map_err(|e| format!("can't write {}: {e}", sig_path.display()))?;
+    Ok((sig_path, pubkey))
+}
+
+/// Verify `index.json` bytes and its `.sig` JSON strictly against `trusted_pubkeys`
+/// (pinned root keys). Fails closed if the key is not pinned or bytes were modified.
+pub fn verify_index_bytes(index_bytes: &[u8], sig_json: &str, trusted_pubkeys: &[&str]) -> Result<String, String> {
+    if trusted_pubkeys.is_empty() {
+        return Err("no pinned directory root public keys configured".into());
+    }
+    let parsed: SignatureFile = serde_json::from_str(sig_json)
+        .map_err(|e| format!("invalid index signature JSON: {e}"))?;
+    if parsed.v != 1 {
+        return Err(format!("unsupported index signature version {}", parsed.v));
+    }
+    let pub_norm = parsed.pubkey.to_ascii_lowercase();
+    if !trusted_pubkeys.iter().any(|k| k.eq_ignore_ascii_case(&pub_norm)) {
+        return Err("index signed by untrusted key (not in pinned directory root keys)".into());
+    }
+    let pub_hex = pub_norm
+        .strip_prefix("ed25519:")
+        .ok_or_else(|| "invalid pubkey format".to_owned())?;
+    let pk_bytes = hex_decode(pub_hex)?;
+    let sig_bytes = hex_decode(&parsed.sig)?;
+    if pk_bytes.len() != 32 || sig_bytes.len() != 64 {
+        return Err("invalid Ed25519 key or signature length".into());
+    }
+    let mut msg = Vec::with_capacity(18 + index_bytes.len());
+    msg.extend_from_slice(b"kiri-directory-v1\n");
+    msg.extend_from_slice(index_bytes);
+    UnparsedPublicKey::new(&ED25519, &pk_bytes)
+        .verify(&msg, &sig_bytes)
+        .map_err(|_| "invalid directory index signature".to_owned())?;
+    Ok(pub_norm)
 }
 
 /// Pack a validated plugin directory into a `.kpkg` (`.tar.gz`) archive.
@@ -500,6 +564,41 @@ mod tests {
         }
         let evil_dst = root.join("evil-out");
         assert!(extract_kpkg(&evil_kpkg, &evil_dst).is_err(), "symlink in .kpkg must be rejected");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boundary3_directory_index_sign_and_root_pin_verification() {
+        let root = std::env::temp_dir().join(format!("kiri-b3-idx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let root_key = root.join("root.key");
+        let attacker_key = root.join("attacker.key");
+        let root_pub = keygen(&root_key).unwrap();
+        let _attacker_pub = keygen(&attacker_key).unwrap();
+
+        let idx_path = root.join("index.json");
+        let idx_bytes = br#"{"schema":1,"plugins":[]}"#;
+        fs::write(&idx_path, idx_bytes).unwrap();
+
+        // Signed with pinned root key -> verifies
+        let (sig_path, signed_pub) = sign_index(&idx_path, &root_key).unwrap();
+        assert_eq!(signed_pub, root_pub);
+        let sig_json = fs::read_to_string(&sig_path).unwrap();
+        assert_eq!(
+            verify_index_bytes(idx_bytes, &sig_json, &[root_pub.as_str()]).unwrap(),
+            root_pub
+        );
+
+        // Tampered index.json -> fails closed
+        assert!(verify_index_bytes(br#"{"schema":1,"plugins":["evil"]}"#, &sig_json, &[root_pub.as_str()]).is_err());
+
+        // Signed with attacker's key (valid Ed25519, NOT pinned) -> fails closed
+        let (bad_sig_path, _) = sign_index(&idx_path, &attacker_key).unwrap();
+        let bad_sig_json = fs::read_to_string(&bad_sig_path).unwrap();
+        assert!(verify_index_bytes(idx_bytes, &bad_sig_json, &[root_pub.as_str()]).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

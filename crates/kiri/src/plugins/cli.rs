@@ -22,6 +22,7 @@ usage: kiri plugin ls                      installed plugins, their state and pl
        kiri plugin new NAME [--container]  a starter folder: manifest and program
        kiri plugin keygen [--out PATH]     generate an Ed25519 publisher signing keypair
        kiri plugin sign [DIR] [--key PATH] sign a plugin folder (writes kiri-plugin.sig)
+       kiri plugin sign-index FILE [--key PATH]  sign a directory index.json (writes .sig)
        kiri plugin pack [DIR] [--out FILE] [--key PATH]  pack a .kpkg bundle
        kiri plugin NAME COMMAND [ARGS...]  a plugin's own command";
 
@@ -41,6 +42,7 @@ pub fn run(args: &[String]) -> i32 {
         "new" => cmd_new(rest),
         "keygen" => cmd_keygen(rest),
         "sign" => cmd_sign(rest),
+        "sign-index" => cmd_sign_index(rest),
         "pack" => cmd_pack(rest),
         "install" => cmd_install(rest),
         "rm" | "remove" => cmd_simple_id(rest, "DELETE", ""),
@@ -616,6 +618,43 @@ fn cmd_sign(args: &[String]) -> i32 {
             println!("Signed {} {} -> {}", res.id, res.version, res.sig_path.display());
             println!("  digest: {}", res.digest);
             println!("  pubkey: {}", res.pubkey);
+            0
+        }
+        Err(e) => {
+            eprintln!("kiri: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_sign_index(args: &[String]) -> i32 {
+    let mut index_path: Option<PathBuf> = None;
+    let mut key = bundle::default_key_path();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--key" || args[i] == "-k" {
+            let Some(p) = args.get(i + 1) else {
+                eprintln!("usage: kiri plugin sign-index FILE [--key PATH]");
+                return 2;
+            };
+            key = PathBuf::from(p);
+            i += 2;
+        } else if index_path.is_none() && !args[i].starts_with('-') {
+            index_path = Some(PathBuf::from(&args[i]));
+            i += 1;
+        } else {
+            eprintln!("usage: kiri plugin sign-index FILE [--key PATH]");
+            return 2;
+        }
+    }
+    let Some(idx) = index_path else {
+        eprintln!("usage: kiri plugin sign-index FILE [--key PATH]");
+        return 2;
+    };
+    match bundle::sign_index(&idx, &key) {
+        Ok((sig_path, pubkey)) => {
+            println!("Signed {} -> {}", idx.display(), sig_path.display());
+            println!("  pubkey: {pubkey}");
             0
         }
         Err(e) => {
