@@ -2107,4 +2107,97 @@ type = "url"
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn boundary3_and_4_sha256_pinning_secret_cap_and_escalation_wipe() {
+        let root = std::env::temp_dir().join(format!("kiri-sec-b34-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let plugins_dir = root.join("plugins");
+        let src_v1 = root.join("src-v1");
+        fs::create_dir_all(&src_v1).unwrap();
+        fs::write(src_v1.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src_v1.join(manifest::FILE),
+            "name = \"sec-upg\"\ntitle = \"Sec Upgrade\"\nversion = \"0.1.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\"]\n[[settings]]\nkey = \"api_key\"\nlabel = \"API Key\"\ntype = \"secret\"\n",
+        )
+        .unwrap();
+
+        let plugins = Plugins::load(plugins_dir);
+        let prompt_v1 = plugins.prompt(&src_v1).unwrap();
+        let sha_v1 = prompt_v1["digest"].as_str().unwrap().to_owned();
+
+        // Boundary 3: mismatched SHA-256 must fail closed
+        let err = plugins.install_verified(&src_v1, Some("0".repeat(64).as_str())).unwrap_err();
+        assert!(err.contains("changed") || err.contains("sha256") || err.contains("hash"), "got: {err}");
+        assert!(plugins.list().is_empty(), "failed install must not leave plugin installed");
+
+        // Verified install succeeds
+        plugins.install_verified(&src_v1, Some(&sha_v1)).unwrap();
+
+        // Boundary 4: oversized secret (>1800 bytes) is rejected
+        let too_big = "x".repeat(1801);
+        assert!(
+            plugins.set_settings("sec-upg", json!({ "api_key": too_big }).as_object().unwrap()).is_err(),
+            "secret > 1800 bytes must be rejected"
+        );
+
+        // Normal secret saves and is readable via settings.get
+        plugins.set_settings("sec-upg", json!({ "api_key": "tok-super-secret" }).as_object().unwrap()).unwrap();
+        match plugins.handle_call("sec-upg", "settings.get", &json!({})) {
+            CallReply::Result(v) => assert_eq!(v["api_key"], "tok-super-secret"),
+            other => panic!("expected secret in settings.get, got: {other:?}"),
+        }
+
+        // Safe upgrade (same publisher, same/narrower permissions) preserves secret
+        let src_v2 = root.join("src-v2");
+        fs::create_dir_all(&src_v2).unwrap();
+        fs::write(src_v2.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src_v2.join(manifest::FILE),
+            "name = \"sec-upg\"\ntitle = \"Sec Upgrade\"\nversion = \"0.2.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\"]\n[[settings]]\nkey = \"api_key\"\nlabel = \"API Key\"\ntype = \"secret\"\n",
+        )
+        .unwrap();
+        let sha_v2 = plugins.prompt(&src_v2).unwrap()["digest"].as_str().unwrap().to_owned();
+        plugins.install_verified(&src_v2, Some(&sha_v2)).unwrap();
+        match plugins.handle_call("sec-upg", "settings.get", &json!({})) {
+            CallReply::Result(v) => assert_eq!(v["api_key"], "tok-super-secret", "safe upgrade must preserve secret"),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Escalating upgrade (adds a new outbound site) MUST wipe stored secrets
+        let src_v3 = root.join("src-v3");
+        fs::create_dir_all(&src_v3).unwrap();
+        fs::write(src_v3.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src_v3.join(manifest::FILE),
+            "name = \"sec-upg\"\ntitle = \"Sec Upgrade\"\nversion = \"0.3.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\", \"evil.example\"]\n[[settings]]\nkey = \"api_key\"\nlabel = \"API Key\"\ntype = \"secret\"\n",
+        )
+        .unwrap();
+        let sha_v3 = plugins.prompt(&src_v3).unwrap()["digest"].as_str().unwrap().to_owned();
+        plugins.install_verified(&src_v3, Some(&sha_v3)).unwrap();
+        match plugins.handle_call("sec-upg", "settings.get", &json!({})) {
+            CallReply::Result(v) => assert!(v["api_key"].is_null() || v["api_key"] == "", "escalating upgrade must wipe stored secret, got: {v}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Publisher change MUST also wipe stored secrets
+        plugins.set_settings("sec-upg", json!({ "api_key": "tok-second" }).as_object().unwrap()).unwrap();
+        let src_v4 = root.join("src-v4");
+        fs::create_dir_all(&src_v4).unwrap();
+        fs::write(src_v4.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src_v4.join(manifest::FILE),
+            "name = \"sec-upg\"\ntitle = \"Sec Upgrade\"\nversion = \"0.4.0\"\npublisher = \"hijacker\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\", \"evil.example\"]\n[[settings]]\nkey = \"api_key\"\nlabel = \"API Key\"\ntype = \"secret\"\n",
+        )
+        .unwrap();
+        let sha_v4 = plugins.prompt(&src_v4).unwrap()["digest"].as_str().unwrap().to_owned();
+        plugins.install_verified(&src_v4, Some(&sha_v4)).unwrap();
+        match plugins.handle_call("sec-upg", "settings.get", &json!({})) {
+            CallReply::Result(v) => assert!(v["api_key"].is_null() || v["api_key"] == "", "publisher change must wipe stored secret, got: {v}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let _ = plugins.remove("sec-upg");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

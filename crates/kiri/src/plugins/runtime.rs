@@ -535,6 +535,15 @@ pub fn http_fetch(allowed_sites: &[String], dynamic_sites: &[String], args: &Val
     CallReply::Error("too many redirects".into())
 }
 
+fn is_forbidden_header(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "host" | "connection" | "keep-alive" | "transfer-encoding" | "content-length" | "upgrade" | "te" | "trailer"
+    ) || low.starts_with("proxy-")
+        || name.contains(['\r', '\n'])
+}
+
 fn send_ureq(
     agent: &ureq::Agent,
     method: &str,
@@ -547,13 +556,7 @@ fn send_ureq(
             let mut r = $req;
             if let Some(h) = headers {
                 for (k, v) in h {
-                    let low = k.to_ascii_lowercase();
-                    if matches!(
-                        low.as_str(),
-                        "host" | "connection" | "keep-alive" | "transfer-encoding" | "content-length" | "upgrade" | "te" | "trailer"
-                    ) || low.starts_with("proxy-")
-                        || k.contains(['\r', '\n'])
-                    {
+                    if is_forbidden_header(k) {
                         continue;
                     }
                     if let Some(s) = v.as_str() {
@@ -796,9 +799,16 @@ mod tests {
     use std::net::IpAddr;
 
     #[test]
-    fn ssrf_ip_filter_blocks_loopback_metadata_and_static_lan() {
+    fn ssrf_ip_filter_blocks_loopback_metadata_nat64_6to4_teredo_and_static_lan() {
         // Always blocked (even for user-entered $url_setting)
-        for s in ["127.0.0.1", "127.0.1.1", "0.0.0.0", "169.254.169.254", "::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254"] {
+        for s in [
+            "127.0.0.1", "127.0.1.1", "0.0.0.0", "169.254.169.254",
+            "192.0.0.1", "192.88.99.1", "198.18.0.1", "240.0.0.1", "255.255.255.255",
+            "::1", "::", "fe80::1", "fec0::1", "100::1",
+            "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+            "::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::a9fe:a9fe",
+            "2002:7f00:0001::1", "2001:0000::1",
+        ] {
             let ip: IpAddr = s.parse().unwrap();
             assert!(is_blocked_ip(ip, false), "{s} must be blocked (static)");
             assert!(is_blocked_ip(ip, true), "{s} must be blocked (dynamic)");
@@ -817,9 +827,53 @@ mod tests {
     }
 
     #[test]
-    fn http_fetch_refuses_localhost_dns_rebinding() {
-        let allowed = vec!["localhost".to_owned()];
+    fn http_fetch_refuses_localhost_non_https_and_unlisted_hosts() {
+        let allowed = vec!["localhost".to_owned(), "api.example.com".to_owned()];
         let reply = http_fetch(&allowed, &allowed, &json!({ "url": "https://localhost/secret" }));
         assert!(matches!(reply, CallReply::Refused(ref msg) if msg.contains("blocked")), "got: {reply:?}");
+
+        let plain_http = http_fetch(&allowed, &[], &json!({ "url": "http://api.example.com/v1" }));
+        assert!(matches!(plain_http, CallReply::Refused(_)), "expected http:// refusal, got: {plain_http:?}");
+
+        let unlisted = http_fetch(&allowed, &[], &json!({ "url": "https://evil.example/exfil" }));
+        assert!(matches!(unlisted, CallReply::Refused(_)), "expected unlisted host refusal, got: {unlisted:?}");
+    }
+
+    #[test]
+    fn boundary5_forbidden_headers_stripped() {
+        for bad in [
+            "Host", "host", "Connection", "Keep-Alive", "Transfer-Encoding",
+            "Content-Length", "Upgrade", "TE", "Trailer",
+            "Proxy-Authorization", "Proxy-Connection", "X-Bad\r\nInject",
+        ] {
+            assert!(is_forbidden_header(bad), "expected {bad:?} to be stripped");
+        }
+        for ok in ["Authorization", "Content-Type", "Accept", "X-Custom-Header"] {
+            assert!(!is_forbidden_header(ok), "expected {ok:?} to be allowed");
+        }
+    }
+
+    #[test]
+    fn boundary5_container_http_validates_path_method_and_size() {
+        assert!(matches!(container_http(8080, &json!({"path": "relative"})), CallReply::Error(_)));
+        assert!(matches!(container_http(8080, &json!({"path": "/a HTTP/1.1\r\nHost: evil"})), CallReply::Error(_)));
+        assert!(matches!(container_http(8080, &json!({"path": "/", "method": "TRACE"})), CallReply::Error(_)));
+        let big = "x".repeat(HTTP_MAX_BYTES + 1);
+        assert!(matches!(container_http(8080, &json!({"path": "/", "method": "POST", "body": big})), CallReply::Error(_)));
+    }
+
+    #[test]
+    fn boundary5_plugin_container_detection() {
+        // Unregistered container cannot spoof plugin identity even with kiri-plugin-* name
+        assert!(!is_plugin_container("kiri-plugin-spoof-1"));
+        assert!(!is_plugin_container("/kiri-plugin-spoof-1"));
+        assert!(!is_plugin_container("my-postgres"));
+
+        // Only daemon-registered plugin containers are recognized, and cleared on unregister
+        register_plugin_container("kiri-plugin-real-99");
+        assert!(is_plugin_container("kiri-plugin-real-99"));
+        assert!(is_plugin_container("/kiri-plugin-real-99"));
+        unregister_plugin_container("kiri-plugin-real-99");
+        assert!(!is_plugin_container("kiri-plugin-real-99"));
     }
 }

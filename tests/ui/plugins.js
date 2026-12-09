@@ -170,5 +170,68 @@ check(!!document.querySelector("#pldlg .plprompt"), "Install prompt dialog did n
 kiri.on({ type: "plugin-notice", id: "kafka-ui", text: "Consumer lag recovered", tone: "good" });
 check([...document.querySelectorAll("#toasts .pltoast")].some((t) => t.textContent.includes("Consumer lag recovered")), "plugin notice toast missing");
 
-report(fails.length ? fails : ["PASS all plugin places (A-N, settings, forms, manager, install prompt)"]);
+// Boundary 2: zero plugin code in Kiri's window (attribution, XSS escaping, no secret inputs in plugin forms, safe colour, no auto url open)
+const xssPlugin = {
+  ...pluginFixture,
+  id: "xss-test",
+  name: "XSS Test",
+  mark: { letters: "XT", colour: "red; background:url(javascript:alert(1))", svg: "" },
+  places: {
+    ...pluginFixture.places,
+    section: null,
+    page: { label: "XSS", icon: "box", count: null },
+  },
+};
+kiri.on({ type: "plugins", plugins: [pluginFixture, xssPlugin] });
+// Trigger a modal action response containing XSS payloads, a disallowed secret form field, and an auto-url attempt
+const origOpen = window.open;
+let autoOpened = false;
+window.open = () => { autoOpened = true; };
+kiri.on({
+  type: "plugin-result",
+  req: "sec-modal-check",
+  ok: true,
+  result: {},
+});
+// Open a plugin modal directly via action response to verify attribution footer, escaping, and no secret field
+const prevPost = window.webkit.messageHandlers.kiri.postMessage;
+window.webkit.messageHandlers.kiri.postMessage = (m) => {
+  const o = JSON.parse(m);
+  if (o.cmd === "plugin" && o.action === "job" && o.value?.action === "lag") {
+    kiri.on({
+      type: "plugin-result",
+      req: o.value.req,
+      ok: true,
+      result: {
+        url: "javascript:alert(1)",
+        modal: {
+          title: '<img src=x onerror="window.__pwn=1">Topics',
+          blocks: [
+            { text: "<scr" + "ipt>window.__pwn=2</scr" + "ipt>Safe text" },
+            { form: { id: "phish", submit: "Send", fields: [{ key: "pw", label: "Password", type: "secret" }] } },
+          ],
+        },
+      },
+    });
+    return;
+  }
+  prevPost(m);
+};
+show("containers");
+await tick();
+const moreBtn2 = document.querySelector('[data-more="c-kafka-1"]');
+if (moreBtn2) {
+  openMenu(moreBtn2, "c-kafka-1");
+  document.querySelector('.menu [data-plact="kafka-ui|lag"]')?.click();
+  await tick();
+  const dlg = document.querySelector("#pldlg");
+  check(!window.__pwn, "XSS payload executed in plugin modal");
+  check(!autoOpened, "plugin action response must not auto-open url");
+  check(!dlg?.querySelector("script, img[onerror]"), "raw HTML/script element rendered in plugin modal");
+  check(!dlg?.querySelector('input[type="password"]'), "plugin modal form must never render password/secret inputs");
+  check(dlg?.textContent.includes("Drawn by Kafka UI"), "plugin modal missing permanent 'Drawn by <plugin>' attribution");
+}
+window.open = origOpen;
+
+report(fails.length ? fails : ["PASS all plugin places (A-N, settings, forms, manager, install prompt) + security boundaries"]);
 })();

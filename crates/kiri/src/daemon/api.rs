@@ -11765,4 +11765,32 @@ mod ps_port_filter_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn boundary1_and_5_caller_and_label_isolation_for_plugins() {
+        // Containers with the Docker socket can NEVER read or mutate /kiri/plugins/*
+        for method in ["GET", "HEAD", "POST", "PUT", "DELETE"] {
+            for path in [
+                "/kiri/plugins",
+                "/kiri/plugins/install",
+                "/kiri/plugins/prompt",
+                "/kiri/plugins/acme/settings",
+                "/kiri/plugins/acme/job",
+            ] {
+                assert!(!container_may(method, path), "container_may({method}, {path}) must be false");
+            }
+        }
+        // Integrated WSL distros may read GET/HEAD but never mutate /kiri/plugins/*
+        assert!(wsl_may("GET", "/kiri/plugins"));
+        for method in ["POST", "PUT", "DELETE"] {
+            for path in ["/kiri/plugins/install", "/kiri/plugins/acme/settings", "/kiri/plugins/acme"] {
+                assert!(!wsl_may(method, path), "wsl_may({method}, {path}) must be false");
+            }
+        }
+        // Container images and untrusted callers cannot spoof kiri.plugin* control labels
+        for label in ["kiri.plugin", "kiri.plugin.id", "kiri.plugin.token"] {
+            assert!(is_image_reserved_label(label), "{label} must be image-reserved");
+            assert!(is_host_only_control_label(label), "{label} must be host-only control label");
+        }
+    }
 }

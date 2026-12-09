@@ -224,3 +224,108 @@ fn map_trap(err: wasmtime::Error, timeout: Duration) -> String {
         format!("wasm plugin trapped: {err}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn boundary6_wasm_rejects_symlinks_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("kiri-wasm-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("real.wasm");
+        std::fs::write(&real, b"\0asm\x01\0\0\0").unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.wasm");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = WasmPlugin::load(&link, 16 << 20).err().expect("symlink must be rejected");
+            assert!(err.contains("symlink"), "got: {err}");
+        }
+
+        let big = dir.join("big.wasm");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len((MAX_WASM_BYTES + 1) as u64).unwrap();
+        let err = WasmPlugin::load(&big, 16 << 20).err().expect("oversized wasm must be rejected");
+        assert!(err.contains("16 MB"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boundary6_wasm_epoch_interrupts_infinite_loop() {
+        // Minimal valid Wasm module:
+        //   (memory (export "memory") 1)
+        //   (func (export "kiri_alloc") (param i32) (result i32) (i32.const 64))
+        //   (func (export "kiri_handle") (param i32 i32) (result i64) (loop (br 0)) (i64.const 0))
+        #[rustfmt::skip]
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + v1
+            // Type section: 0: (i32)->(i32), 1: (i32,i32)->(i64)
+            0x01, 0x0c, 0x02,
+                0x60, 0x01, 0x7f, 0x01, 0x7f,
+                0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e,
+            // Function section: func 0 -> type 0, func 1 -> type 1
+            0x03, 0x03, 0x02, 0x00, 0x01,
+            // Memory section: 1 memory, min 1 page
+            0x05, 0x03, 0x01, 0x00, 0x01,
+            // Export section: memory, kiri_alloc, kiri_handle
+            0x07, 0x25, 0x03,
+                0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+                0x0a, b'k', b'i', b'r', b'i', b'_', b'a', b'l', b'l', b'o', b'c', 0x00, 0x00,
+                0x0b, b'k', b'i', b'r', b'i', b'_', b'h', b'a', b'n', b'd', b'l', b'e', 0x00, 0x01,
+            // Code section:
+            //   func 0: i32.const 32; end
+            //   func 1: loop (void); br 0; end; i64.const 0; end
+            0x0a, 0x10, 0x02,
+                0x04, 0x00, 0x41, 0x20, 0x0b,
+                0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x00, 0x0b,
+        ];
+        let dir = std::env::temp_dir().join(format!("kiri-wasm-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("loop.wasm");
+        std::fs::write(&path, wasm).unwrap();
+
+        let plugin = WasmPlugin::load(&path, 8 << 20).expect("valid wasm should load");
+        let start = std::time::Instant::now();
+        let res = plugin.run_job(
+            &json!({"kind": "page"}),
+            Duration::from_millis(150),
+            Arc::new(|_, _| CallReply::Result(json!({}))),
+        );
+        let elapsed = start.elapsed();
+        let err = res.expect_err("infinite loop must time out");
+        assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+        assert!(elapsed < Duration::from_secs(3), "epoch interrupt took too long: {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boundary6_wasm_memory_cap_traps_oversized_allocation() {
+        // Minimal valid Wasm module requesting 1024 pages (64 MB) while cap is 1 MB
+        #[rustfmt::skip]
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x05, 0x04, 0x01, 0x00, 0x80, 0x08, // min = 1024 pages (LEB128: 0x80 0x08)
+            0x07, 0x0a, 0x01, 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+        ];
+        let dir = std::env::temp_dir().join(format!("kiri-wasm-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bigmem.wasm");
+        std::fs::write(&path, wasm).unwrap();
+
+        let plugin = WasmPlugin::load(&path, 1 << 20).expect("module compiles");
+        let err = plugin
+            .run_job(&json!({}), Duration::from_secs(1), Arc::new(|_, _| CallReply::Result(json!({}))))
+            .expect_err("64 MB memory under 1 MB cap must fail instantiation");
+        assert!(err.contains("instantiate") || err.contains("memory"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

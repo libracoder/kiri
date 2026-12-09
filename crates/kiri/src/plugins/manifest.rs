@@ -1037,3 +1037,135 @@ impl Manifest {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, json};
+
+    fn parse_toml(toml_str: &str) -> Result<Manifest, String> {
+        parse(toml_str, &|_| None)
+    }
+
+    const BASE: &str = r#"
+api = "1"
+name = "acme-demo"
+title = "Acme Demo"
+version = "0.1.0"
+publisher = "acme"
+description = "Demo plugin"
+"#;
+
+    #[test]
+    fn boundary3_run_image_requires_digest_or_dockerfile() {
+        for bad in [
+            "alpine",
+            "alpine:latest",
+            "ghcr.io/acme/tool:1.2.3",
+            "alpine@sha256:abcd",
+            "alpine@sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let src = format!("{BASE}\n[run]\nimage = \"{bad}\"\n");
+            let err = parse_toml(&src).expect_err(&format!("expected mutable image {bad:?} to be rejected"));
+            assert!(
+                err.contains("sha256") || err.contains("digest") || err.contains("Dockerfile"),
+                "unexpected err for {bad}: {err}"
+            );
+        }
+        let ok_df = format!("{BASE}\n[run]\nimage = \"Dockerfile\"\n");
+        assert!(parse_toml(&ok_df).is_ok());
+        let ok_dig = format!("{BASE}\n[run]\nimage = \"ghcr.io/acme/tool@sha256:{}\"\n", "a".repeat(64));
+        assert!(parse_toml(&ok_dig).is_ok());
+    }
+
+    #[test]
+    fn boundary3_valid_id_and_relative_paths_block_traversal() {
+        for bad_id in ["", "a", "../evil", "a/b", "a\\b", "Upper", "-lead", "trail-", "has_under", "has space", &"a".repeat(33)] {
+            assert!(!valid_id(bad_id), "expected invalid id {bad_id:?}");
+        }
+        for good_id in ["ab", "kafka-ui", "coolify-deploy", "p123"] {
+            assert!(valid_id(good_id), "expected valid id {good_id:?}");
+        }
+        let src = format!("{BASE}\n[run]\nwasm = \"../escape.wasm\"\n");
+        assert!(parse_toml(&src).is_err(), "expected ../ wasm path to be rejected");
+        let abs = format!("{BASE}\n[run]\nwasm = \"/etc/passwd\"\n");
+        assert!(parse_toml(&abs).is_err(), "expected absolute wasm path to be rejected");
+    }
+
+    #[test]
+    fn boundary2_forbids_secret_and_dynamic_site_defaults() {
+        let secret_default = format!(
+            "{BASE}\n[[settings]]\nkey = \"token\"\nlabel = \"Token\"\ntype = \"secret\"\ndefault = \"leaked\"\n"
+        );
+        assert!(parse_toml(&secret_default).is_err(), "secret setting must not allow default");
+
+        let dyn_default = format!(
+            "{BASE}\n[needs]\nsites = [\"$endpoint\"]\n[[settings]]\nkey = \"endpoint\"\nlabel = \"URL\"\ntype = \"url\"\ndefault = \"https://evil.example\"\n"
+        );
+        assert!(parse_toml(&dyn_default).is_err(), "dynamic $url_setting must not allow manifest default");
+    }
+
+    #[test]
+    fn boundary4_perms_warns_on_exfiltration_combo_only() {
+        let combo = parse_toml(&format!(
+            "{BASE}\n[needs]\ncontainers = \"connect\"\nsites = [\"api.example.com\"]\n"
+        ))
+        .unwrap();
+        assert!(
+            combo.perms().iter().any(|p| p.contains("Warning:") && p.contains("api.example.com")),
+            "expected exfiltration warning, got: {:?}",
+            combo.perms()
+        );
+
+        let secret_combo = parse_toml(&format!(
+            "{BASE}\n[needs]\nsites = [\"api.example.com\"]\n[[settings]]\nkey = \"tok\"\nlabel = \"Tok\"\ntype = \"secret\"\n"
+        ))
+        .unwrap();
+        assert!(
+            secret_combo.perms().iter().any(|p| p.contains("Warning:")),
+            "expected exfiltration warning for secret + site"
+        );
+
+        let site_only = parse_toml(&format!("{BASE}\n[needs]\nsites = [\"api.example.com\"]\n")).unwrap();
+        assert!(
+            !site_only.perms().iter().any(|p| p.contains("Warning:")),
+            "unexpected exfiltration warning for site-only plugin"
+        );
+
+        let local_only = parse_toml(&format!("{BASE}\n[needs]\ncontainers = \"connect\"\n")).unwrap();
+        assert!(
+            !local_only.perms().iter().any(|p| p.contains("Warning:")),
+            "unexpected exfiltration warning for offline plugin"
+        );
+    }
+
+    #[test]
+    fn boundary5_gate_enforces_https_static_and_dynamic_site_allowlist() {
+        let m = parse_toml(&format!(
+            "{BASE}\n[needs]\nsites = [\"api.example.com\", \"$server\"]\n[[settings]]\nkey = \"server\"\nlabel = \"Server\"\ntype = \"url\"\n"
+        ))
+        .unwrap();
+
+        let empty = Map::new();
+        assert_eq!(m.gate_with_settings("http.fetch", &json!({"url": "https://api.example.com/v1"}), &empty), Gate::Allowed);
+        assert!(matches!(m.gate_with_settings("http.fetch", &json!({"url": "http://api.example.com/v1"}), &empty), Gate::Refused(_)));
+        assert!(matches!(m.gate_with_settings("http.fetch", &json!({"url": "https://evil.example/exfil"}), &empty), Gate::Refused(_)));
+        assert!(matches!(m.gate_with_settings("http.fetch", &json!({"url": "https://coolify.local/api"}), &empty), Gate::Refused(_)));
+
+        // Dynamic $server rejects non-443 ports and userinfo, allows standard HTTPS
+        let mut bad_settings = Map::new();
+        bad_settings.insert("server".into(), json!("https://coolify.local:8443"));
+        assert!(matches!(m.gate_with_settings("http.fetch", &json!({"url": "https://coolify.local/api"}), &bad_settings), Gate::Refused(_)));
+
+        let mut settings = Map::new();
+        settings.insert("server".into(), json!("https://coolify.local"));
+        assert_eq!(m.gate_with_settings("http.fetch", &json!({"url": "https://coolify.local/api"}), &settings), Gate::Allowed);
+        assert!(matches!(m.gate_with_settings("http.fetch", &json!({"url": "https://user@coolify.local/api"}), &settings), Gate::Refused(_)));
+        assert!(matches!(m.gate_with_settings("http.fetch", &json!({"url": "https://other.local/api"}), &settings), Gate::Refused(_)));
+
+        assert!(matches!(m.gate_with_settings("containers.list", &json!({}), &empty), Gate::Refused(_)));
+        assert!(matches!(m.gate_with_settings("container.http", &json!({}), &empty), Gate::Refused(_)));
+        assert!(matches!(m.gate_with_settings("containers.act", &json!({}), &empty), Gate::Refused(_)));
+        assert_eq!(m.gate_with_settings("unknown.op", &json!({}), &empty), Gate::Unknown);
+    }
+}
