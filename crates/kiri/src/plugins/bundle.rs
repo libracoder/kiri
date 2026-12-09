@@ -35,8 +35,9 @@ pub const DIRECTORY_INDEX_URL: &str = "https://runkiri.com/plugins/index.json";
 pub const DIRECTORY_PUBKEY_URL: &str = "https://runkiri.com/.well-known/kiri-plugins.pub";
 
 /// Kiri Directory root Ed25519 public keys pinned in the binary (active + standby).
-/// Populated once the release root keypair is generated (`kiri plugin keygen`).
-pub const DIRECTORY_ROOT_PUBKEYS: &[&str] = &[];
+pub const DIRECTORY_ROOT_PUBKEYS: &[&str] = &[
+    "ed25519:9829e6a25619a11157452d990d504710362043b61be81cd8a2e7efb5903e3daa",
+];
 
 const MAX_SIG_BYTES: u64 = 4096;
 const MAX_KPKG_COMPRESSED_BYTES: u64 = 32 << 20;
