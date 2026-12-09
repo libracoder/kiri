@@ -284,8 +284,16 @@ impl Opener {
                 if windows_peer(&self.peer) {
                     return Err(fail("file:// logs from Windows are not supported yet; use --null-io or pipes".into()));
                 }
-                let f = as_peer(&self.peer, || open_flags(path, libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT, 0o640)).map_err(|e| fail(e.to_string()))?;
+                let f = as_peer(&self.peer, || open_flags(path, libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_NONBLOCK, 0o640)).map_err(|e| fail(e.to_string()))?;
                 must_be(&f, false).map_err(|e| fail(e.to_string()))?;
+                // Clear O_NONBLOCK now that we confirmed `f` is a regular file.
+                // SAFETY: fcntl on a descriptor we own.
+                unsafe {
+                    let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+                    if fl >= 0 {
+                        libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK);
+                    }
+                }
                 Ok(Endpoint { file: f, _vsock: None })
             }
         }

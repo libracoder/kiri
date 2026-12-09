@@ -243,10 +243,17 @@ pub fn run(
     if nso.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32) {
         return Err(invalid("user namespaces are not supported by Kiri"));
     }
+    if !c.log_directory.is_empty() {
+        super::containers::validate_cri_log_dir(&c.log_directory)?;
+    }
+    let mut selinux_opts = Vec::new();
     if let Some(se) = &sc.selinux_options {
         for (field, val) in [("user", &se.user), ("role", &se.role), ("type", &se.r#type), ("level", &se.level)] {
             if val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                 return Err(invalid(format!("selinux options: invalid {field} {val:?}")));
+            }
+            if !val.is_empty() {
+                selinux_opts.push(format!("label={field}:{val}"));
             }
         }
     }
@@ -263,6 +270,7 @@ pub fn run(
     let cg_parent = effective_cgroup_parent(&linux.cgroup_parent)?;
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let (mut spec, cni_ports) = holder_spec(&id, &c, host_network, host_pid, host_ipc, use_cni)?;
+    spec.security_opt.extend(selinux_opts);
     #[cfg(not(target_os = "linux"))]
     let _ = &cni_ports;
 

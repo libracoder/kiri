@@ -70,13 +70,16 @@ const CAP_SYS_TIME: u32 = 25;
 const CAP_PERFMON: u32 = 38;
 const CAP_BPF: u32 = 39;
 
+const CLONE_NEWTIME: libc::c_int = 0x0000_0080;
+
 const NS_FLAGS: u32 = (libc::CLONE_NEWNS
     | libc::CLONE_NEWUTS
     | libc::CLONE_NEWIPC
     | libc::CLONE_NEWUSER
     | libc::CLONE_NEWPID
     | libc::CLONE_NEWNET
-    | libc::CLONE_NEWCGROUP) as u32;
+    | libc::CLONE_NEWCGROUP
+    | CLONE_NEWTIME) as u32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -133,6 +136,7 @@ mod i386 {
     pub const SYS_SOCKET: u32 = 1;
     pub const SYS_SOCKETPAIR: u32 = 8;
     pub const IOPL: u32 = 110;
+    pub const MODIFY_LDT: u32 = 123;
     pub const VHANGUP: u32 = 111;
     pub const SWAPOFF: u32 = 115;
     pub const CLONE: u32 = 120;
@@ -279,6 +283,8 @@ fn denied() -> Vec<DeniedRule> {
         rule!(SYS_ioperm, [i386::IOPERM], Some(CAP_SYS_RAWIO)),
         #[cfg(target_arch = "x86_64")]
         rule!(SYS_iopl, [i386::IOPL], Some(CAP_SYS_RAWIO)),
+        #[cfg(target_arch = "x86_64")]
+        rule!(SYS_modify_ldt, [i386::MODIFY_LDT], None),
     ]
 }
 

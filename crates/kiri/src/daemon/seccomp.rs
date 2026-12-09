@@ -476,7 +476,12 @@ fn compile_with(arch: Arch, json: &str, caps: u64, kernel: &dyn Fn() -> Result<(
         ret: u32,
         rank: usize,
     }
+    // Cap expanded (syscall x condition-group) entries before cloning to
+    // prevent CPU/memory amplification from a small JSON profile with many
+    // syscall names multiplied by many same-index argument conditions.
+    const MAX_RAW_GROUPS: usize = 8192;
     let mut raws: Vec<Raw> = Vec::new();
+    let mut total_groups: usize = 0;
     for rule in &profile.syscalls {
         let ret = action(rule.action.as_deref().ok_or("invalid seccomp profile: a syscall rule has no action")?, rule.errno_ret)?;
         // runc: a rule with the default's own action is redundant and is
@@ -513,10 +518,17 @@ fn compile_with(arch: Arch, json: &str, caps: u64, kernel: &dyn Fn() -> Result<(
             per_index[c.index as usize] += 1;
         }
         let groups: Vec<Vec<Cond>> = if per_index.iter().any(|&n| n > 1) { conds.iter().map(|c| vec![*c]).collect() } else { vec![conds] };
+        if groups.len() > MAX_RAW_GROUPS {
+            return Err(too_large(None));
+        }
         let mut seen = HashSet::new();
         for (nr, name) in names {
             if !seen.insert(nr) {
                 continue;
+            }
+            total_groups = total_groups.saturating_add(groups.len());
+            if total_groups > MAX_RAW_GROUPS {
+                return Err(too_large(None));
             }
             let rank = HOT.iter().position(|h| h == name).unwrap_or(HOT.len());
             raws.push(Raw { nr, groups: groups.clone(), ret, rank });

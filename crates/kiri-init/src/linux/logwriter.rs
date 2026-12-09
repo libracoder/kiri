@@ -810,7 +810,7 @@ fn open_beneath_root(
         return Err(libc::EACCES);
     }
     let how = OpenHow {
-        flags: (libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC) as u64,
+        flags: (libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY) as u64,
         mode: 0o640,
         resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
     };
@@ -826,7 +826,27 @@ fn open_beneath_root(
     };
     let err = if fd < 0 { unsafe { *libc::__errno_location() } } else { 0 };
     unsafe { libc::close(root_fd) };
-    if fd < 0 { Err(err) } else { Ok(fd) }
+    if fd < 0 {
+        return Err(err);
+    }
+    // Reject FIFOs, devices, sockets, and directories so a planted FIFO at the
+    // log path cannot stall the pod's single logwriter thread (H9).
+    let mut fst: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut fst) } != 0 {
+        let e = unsafe { *libc::__errno_location() };
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    if (fst.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        unsafe { libc::close(fd) };
+        return Err(libc::EACCES);
+    }
+    // Clear O_NONBLOCK now that we confirmed a regular file.
+    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl >= 0 {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+    }
+    Ok(fd)
 }
 
 fn make_eventfd() -> io::Result<OwnedFd> {
@@ -965,6 +985,46 @@ mod tests {
         }
 
         drop(lw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_beneath_root_rejects_fifo_without_blocking() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!("kiri-logwriter-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pod1")).unwrap();
+        let fifo = dir.join("pod1/0.log");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let root_md = std::fs::metadata(&dir).unwrap();
+        let target = ContainerLogTarget::new(&dir, root_md.dev(), root_md.ino(), "pod1/0.log").unwrap();
+        // Without a reader: O_WRONLY|O_NONBLOCK returns ENXIO immediately instead of blocking.
+        let err = open_beneath_root(
+            target.root_c,
+            target.root_dev,
+            target.root_ino,
+            target.rel_c,
+            unsafe { libc::geteuid() },
+        )
+        .unwrap_err();
+        assert_eq!(err, libc::ENXIO, "readerless FIFO must return ENXIO immediately, got {err}");
+        // With an open reader: openat2 succeeds non-blocking and S_ISREG check rejects with EPERM.
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let err2 = open_beneath_root(
+            target.root_c,
+            target.root_dev,
+            target.root_ino,
+            target.rel_c,
+            unsafe { libc::geteuid() },
+        )
+        .unwrap_err();
+        assert_eq!(err2, libc::EACCES, "FIFO with reader must be rejected with EACCES, got {err2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

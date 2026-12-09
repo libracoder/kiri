@@ -6485,13 +6485,40 @@ impl Engine {
     /// Records a containerd/CRI task's container on a specific [`LinkId`]
     /// (`LinkId::AGENT` outside node mode, or the pod's keeper link in node
     /// mode; Pieces 3b-2b, 3b-2c).
-    pub fn create_owned_on_link(&self, id: &str, spec: Spec, layers: Vec<String>, link: LinkId) -> Result<(), Error> {
+    pub fn create_owned_on_link(&self, id: &str, mut spec: Spec, layers: Vec<String>, link: LinkId) -> Result<(), Error> {
         if spec.owner.is_none() || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::BadRequest("not a task's container".into()));
         }
         let mut st = self.lock();
         if st.containers.contains_key(id) {
             return Err(Error::Conflict(format!("{id} is in use")));
+        }
+        // Apply SELinux labels on enforcing hosts (matching `Engine::create`)
+        // so CRI pods/containers and containerd tasks are confined instead of
+        // running unlabeled (H5). On non-SELinux hosts `labels_for` is a no-op.
+        if spec.process_label.is_empty() && spec.mount_label.is_empty() {
+            let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
+            let unconfined_by_mode = spec.privileged || ipc_mode == "host" || spec.pid_mode == "host";
+            let label_opts = super::selinux::parse_label_opts(&spec.security_opt).map_err(Error::BadRequest)?;
+            let donor_id = spec.pod_id.as_deref().filter(|pid| *pid != id);
+            if let Some(donor_id) = donor_id
+                && !label_opts.disabled
+                && !label_opts.has_process_override()
+                && label_opts.filetype.is_none()
+                && !unconfined_by_mode
+                && let Some(donor) = st.containers.get(donor_id)
+                && (!donor.spec.process_label.is_empty() || !donor.spec.mount_label.is_empty())
+            {
+                spec.process_label = donor.spec.process_label.clone();
+                spec.mount_label = donor.spec.mount_label.clone();
+                super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+            } else {
+                let (proc_lbl, mnt_lbl) = super::selinux::labels_for(&spec.security_opt, unconfined_by_mode).map_err(Error::BadRequest)?;
+                spec.process_label = proc_lbl.unwrap_or_default();
+                spec.mount_label = mnt_lbl.unwrap_or_default();
+            }
+        } else {
+            super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
         }
         let log_dir = super::logfile::dir(self.store.root(), id);
         let log = Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() })));

@@ -300,13 +300,35 @@ fn kvm_module_for_cpuinfo(cpuinfo: &str) -> Option<&'static str> {
     None
 }
 
+/// Strict Linux UID/GID parser for `/etc/passwd` and `/etc/group` columns:
+/// ASCII digits only, strictly `< u32::MAX` (rejects `+0`, `-1`, `u32::MAX`).
+pub(super) fn parse_strict_id(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&v| v < u32::MAX)
+}
+
 /// The nodes `--device` asks for and the rules that let the container use
-/// them. A directory adds every device below it, as Docker does.
-pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
+/// them. When `privileged` is false, directories, symlinks escaping `/dev`,
+/// paths outside `/dev`, and block devices are refused so unprivileged
+/// containers cannot escalate into host disks or `/dev/` walks.
+pub fn resolve_devices(opts: &HostOpts, privileged: bool) -> io::Result<(Vec<Node>, Vec<Rule>)> {
     let mut nodes = Vec::new();
     let mut rules = opts.rules.clone();
     for d in &opts.devices {
-        let access = devices::access_bits(&d.perms).unwrap_or(devices::MKNOD | devices::READ | devices::WRITE);
+        let access = devices::access_bits(&d.perms).ok_or_else(|| gather_error(&d.host, "invalid device permissions"))?;
+        if !privileged {
+            let hp = Path::new(&d.host);
+            if !d.host.starts_with("/dev/") || d.host == "/dev/" || hp.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(gather_error(&d.host, "unprivileged device path must be under /dev"));
+            }
+            if let Ok(canon) = fs::canonicalize(hp) {
+                if !canon.starts_with("/dev/") {
+                    return Err(gather_error(&d.host, "device symlink escapes /dev"));
+                }
+            }
+        }
         if d.host == "/dev/kvm"
             && fs::metadata(&d.host).is_err()
             && let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
@@ -317,13 +339,22 @@ pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
         let meta = fs::metadata(&d.host).map_err(|e| gather_error(&d.host, errno_text(&e)))?;
         let mut found = Vec::new();
         if meta.is_dir() {
+            if !privileged {
+                return Err(gather_error(&d.host, "device directory passthrough requires a privileged container"));
+            }
             walk(Path::new(&d.host), Path::new(&d.container), &mut found)?;
         } else if meta.file_type().is_char_device() || meta.file_type().is_block_device() {
+            if !privileged && meta.file_type().is_block_device() {
+                return Err(gather_error(&d.host, "block device passthrough requires a privileged container"));
+            }
             found.push((d.container.clone(), meta));
         } else {
             return Err(gather_error(&d.host, "not a device node"));
         }
         for (target, m) in found {
+            if !privileged && m.file_type().is_block_device() {
+                return Err(gather_error(&d.host, "block device passthrough requires a privileged container"));
+            }
             let (major, minor) = (libc::major(m.rdev()) as u32, libc::minor(m.rdev()) as u32);
             let kind = if m.file_type().is_block_device() { 1 } else { 2 };
             rules.push(Rule { kind, major: Some(major), minor: Some(minor), access });
@@ -526,11 +557,11 @@ fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<S
     let mut out = vec![gid];
     let (name, group) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
     if group.is_none() {
-        let name = if name.is_empty() || name.parse::<u32>().is_ok() { uid_name() } else { Some(name.to_owned()) };
+        let name = if name.is_empty() || parse_strict_id(name).is_some() { uid_name() } else { Some(name.to_owned()) };
         if let Some(name) = name {
             for f in &groups {
                 if f.get(3).is_some_and(|members| members.split(',').any(|m| m.trim() == name)) {
-                    if let Ok(gid) = f[2].parse() {
+                    if let Some(gid) = parse_strict_id(f[2]) {
                         out.push(gid);
                     }
                 }
@@ -538,18 +569,16 @@ fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<S
         }
     }
     for g in add {
-        let gid = match g.parse::<u32>() {
-            Ok(id) => id,
-            // All digits but not a gid: an error, never a name to look up
-            // (as `resolve_user` does for users).
-            Err(_) if !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()) => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("group {g}: out of range")));
-            }
-            Err(_) => groups
+        let rest = g.strip_prefix(['+', '-']).unwrap_or(g);
+        let looks_num = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+        let gid = if looks_num {
+            parse_strict_id(g).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("group {g}: out of range")))?
+        } else {
+            let entry = groups
                 .iter()
                 .find(|f| f[0] == g)
-                .and_then(|f| f[2].parse().ok())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unable to find group {g}: no matching entries in group file")))?,
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unable to find group {g}: no matching entries in group file")))?;
+            parse_strict_id(entry[2]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("group {g}: invalid gid in group file")))?
         };
         out.push(gid);
     }
@@ -788,5 +817,47 @@ mod tests {
         .unwrap();
         assert!(script.contains("modprobe -q kvm_intel 9>&- 2>/dev/null || true"));
         assert!(script.contains("modprobe -q kvm_amd 9>&- 2>/dev/null || true"));
+    }
+
+    #[test]
+    fn security_audit_hostopts_regressions() {
+        // M5: strict numeric ID parsing rejects signed/overflow/non-digit inputs.
+        assert_eq!(parse_strict_id("0"), Some(0));
+        assert_eq!(parse_strict_id("1000"), Some(1000));
+        for bad in ["", "+0", "-1", "4294967296", "100abc", " 0"] {
+            assert_eq!(parse_strict_id(bad), None, "{bad:?} must be rejected");
+        }
+
+        // C1: unprivileged resolve_devices rejects non-/dev paths, /dev/ directory,
+        // traversal, and invalid permissions.
+        for (hp, cp, perms) in [
+            ("/etc/passwd", "/dev/x", "r"),
+            ("/dev/", "/dev/x", "rwm"),
+            ("/dev/../etc/passwd", "/dev/x", "r"),
+            ("/dev/null", "/dev/null", "rwmx"),
+            ("/dev/null", "/dev/null", ""),
+        ] {
+            let mut opts = HostOpts::default();
+            opts.devices.push(Device {
+                host: hp.into(),
+                container: cp.into(),
+                perms: perms.into(),
+            });
+            assert!(
+                resolve_devices(&opts, false).is_err(),
+                "unprivileged device {hp}->{cp} ({perms}) must be rejected"
+            );
+        }
+
+        // Valid unprivileged char device /dev/null succeeds.
+        let mut ok_opts = HostOpts::default();
+        ok_opts.devices.push(Device {
+            host: "/dev/null".into(),
+            container: "/dev/mynull".into(),
+            perms: "rw".into(),
+        });
+        let (nodes, rules) = resolve_devices(&ok_opts, false).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(rules.len(), 1);
     }
 }

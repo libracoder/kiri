@@ -82,8 +82,12 @@ pub enum Msg {
 /// Reads one whole message (continuations joined). Control frames come
 /// as they are.
 pub fn read_msg(r: &mut dyn Read) -> io::Result<Msg> {
+    const MAX_PONG_BURST: usize = 64;
+    const MAX_CONTINUATIONS: usize = 1024;
     let mut whole: Vec<u8> = Vec::new();
     let mut kind = None;
+    let mut pongs = 0usize;
+    let mut frames = 0usize;
     loop {
         let mut h = [0u8; 2];
         r.read_exact(&mut h)?;
@@ -103,12 +107,18 @@ pub fn read_msg(r: &mut dyn Read) -> io::Result<Msg> {
         if !masked {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket: a client frame must be masked"));
         }
-        if len as usize > MAX_MESSAGE || whole.len() + len as usize > MAX_MESSAGE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket: message too large"));
+        // RFC 6455 section 5.5: control frames MUST NOT be fragmented and
+        // MUST have a payload length of 125 bytes or less.
+        if op >= 0x8 && (!fin || len > 125) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket: invalid control frame"));
         }
+        let n = usize::try_from(len)
+            .ok()
+            .filter(|&n| n <= MAX_MESSAGE && whole.len().checked_add(n).is_some_and(|total| total <= MAX_MESSAGE))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "websocket: message too large"))?;
         let mut mask = [0u8; 4];
         r.read_exact(&mut mask)?;
-        let mut data = vec![0u8; len as usize];
+        let mut data = vec![0u8; n];
         r.read_exact(&mut data)?;
         for (i, b) in data.iter_mut().enumerate() {
             *b ^= mask[i % 4];
@@ -116,8 +126,20 @@ pub fn read_msg(r: &mut dyn Read) -> io::Result<Msg> {
         match op {
             0x8 => return Ok(Msg::Close),
             0x9 => return Ok(Msg::Ping(data)),
-            0xA => continue,
-            0x0 if kind.is_some() => whole.extend(data),
+            0xA => {
+                pongs += 1;
+                if pongs > MAX_PONG_BURST {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket: too many consecutive pong frames"));
+                }
+                continue;
+            }
+            0x0 if kind.is_some() => {
+                frames += 1;
+                if frames > MAX_CONTINUATIONS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket: too many continuation frames"));
+                }
+                whole.extend(data);
+            }
             0x1 | 0x2 if kind.is_none() => {
                 kind = Some(op);
                 whole = data;
@@ -216,5 +238,23 @@ mod tests {
     fn unmasked_is_refused() {
         let b = frame(0x2, b"x");
         assert!(read_msg(&mut &b[..]).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_control_frames_and_pong_flood() {
+        // Fragmented ping control frame is invalid per RFC 6455.
+        let frag_ping = masked(0x9, false, b"hi");
+        assert!(read_msg(&mut &frag_ping[..]).is_err());
+
+        // Control frame > 125 bytes is invalid.
+        let big_ping = masked(0x9, true, &vec![b'p'; 126]);
+        assert!(read_msg(&mut &big_ping[..]).is_err());
+
+        // Consecutive Pong flood is bounded and rejected.
+        let mut flood = Vec::new();
+        for _ in 0..70 {
+            flood.extend(masked(0xA, true, b""));
+        }
+        assert!(read_msg(&mut &flood[..]).is_err());
     }
 }

@@ -2013,7 +2013,7 @@ impl Client {
         if status != 200 {
             return Err(Error::Status { url: realm.clone(), status, body: String::new() });
         }
-        let t: Token = serde_json::from_slice(&resp.body_mut().read_to_vec()?).map_err(|e| Error::Http(e.to_string()))?;
+        let t: Token = serde_json::from_slice(&resp.body_mut().with_config().limit(4 << 20).read_to_vec()?).map_err(|e| Error::Http(e.to_string()))?;
         // The distribution spec: 60 seconds when the server does not say.
         let ttl = Duration::from_secs(t.expires_in.filter(|&s| s > 0).unwrap_or(60));
         Ok((t.token.or(t.access_token).ok_or_else(|| Error::Http("token response had no token".into()))?, ttl))

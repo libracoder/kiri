@@ -120,12 +120,21 @@ fn user(sc: Option<&pb::LinuxContainerSecurityContext>, image_user: &str) -> Res
     let id_ok = |v: i64, what: &str| if (0..=u32::MAX as i64 - 1).contains(&v) { Ok(v) } else { Err(invalid(format!("{what} {v} is out of range"))) };
     let group = sc.and_then(|s| s.run_as_group.as_ref()).map(|g| id_ok(g.value, "run_as_group")).transpose()?;
     let by_name = sc.map(|s| s.run_as_username.clone()).unwrap_or_default();
+    let has_uid = sc.and_then(|s| s.run_as_user.as_ref()).is_some();
+    if has_uid && !by_name.is_empty() {
+        return Err(invalid("run_as_user and run_as_username cannot both be set"));
+    }
     let (name, uid) = match sc.and_then(|s| s.run_as_user.as_ref()) {
         Some(u) => {
             let u = id_ok(u.value, "run_as_user")?;
             (u.to_string(), u)
         }
         None if !by_name.is_empty() => {
+            // Reject ':' (which would smuggle a `:gid` into `kiri-init`'s
+            // `resolve_user`), whitespace, and control bytes (M4).
+            if by_name.contains(':') || by_name.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return Err(invalid(format!("run_as_username {by_name:?} contains invalid characters")));
+            }
             let uid = check_user_token(&by_name, "run_as_username")?.unwrap_or(0);
             (by_name, uid)
         }
@@ -138,7 +147,11 @@ fn user(sc: Option<&pb::LinuxContainerSecurityContext>, image_user: &str) -> Res
             let g = parts.next().unwrap_or_default();
             let gid = check_user_token(g, "image group")?.unwrap_or(0);
             if u.is_empty() {
-                return Ok((String::new(), 0, gid));
+                if g.is_empty() {
+                    return Ok((String::new(), 0, 0));
+                }
+                // Preserve `USER :nogroup` (uid 0 + named/numeric group).
+                return Ok((format!("0:{g}"), 0, gid));
             }
             let uid = check_user_token(u, "image user")?.unwrap_or(0);
             return Ok((image_user.to_owned(), uid, gid));
@@ -304,12 +317,39 @@ pub struct Made {
     pub rec: CtrRec,
 }
 
+/// Returns true on Linux if the host has pre-allocated any hugepages in
+/// `/sys/kernel/mm/hugepages/*/nr_hugepages`. Standard Kubernetes nodes have 0
+/// hugepages allocated, yet kubelet still sends `hugepage_limits` entries with
+/// `limit == 0` on every container.
+fn host_has_allocated_hugepages() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(rd) = std::fs::read_dir("/sys/kernel/mm/hugepages") else {
+            return false;
+        };
+        for entry in rd.flatten() {
+            if let Ok(s) = std::fs::read_to_string(entry.path().join("nr_hugepages"))
+                && s.trim().parse::<u64>().unwrap_or(0) > 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn resources(r: Option<&pb::LinuxContainerResources>) -> Result<(Value, Resources), Status> {
     let Some(r) = r else { return Ok((json!({}), Resources::default())) };
     if !r.cpuset_cpus.is_empty() || !r.cpuset_mems.is_empty() {
         return Err(invalid("cpuset_cpus and cpuset_mems are not supported by Kiri"));
     }
-    if r.hugepage_limits.iter().any(|h| h.limit > 0) {
+    if r.hugepage_limits.iter().any(|h| h.limit > 0)
+        || (!r.hugepage_limits.is_empty() && host_has_allocated_hugepages())
+    {
         return Err(invalid("hugepage limits are not supported by Kiri"));
     }
     let mut out = json!({});
@@ -369,16 +409,23 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     let linux = c.linux.clone().unwrap_or_default();
     let sc = linux.security_context.as_ref();
     let privileged = sc.is_some_and(|s| s.privileged);
+    let mut selinux_opts = Vec::new();
     if let Some(s) = sc {
         if let Some(se) = &s.selinux_options {
-            // Validate field characters; on hosts without active SELinux,
-            // match containerd/CRI-O (`WithSelinuxLabels` no-op) so workloads
-            // such as Cilium that set `spc_t` run on Ubuntu/Debian nodes too.
+            // Validate field characters and convert to `label=...` options so
+            // enforcing SELinux hosts apply them while non-SELinux hosts keep
+            // `labels_for` as a no-op (H5).
             for (field, val) in [("user", &se.user), ("role", &se.role), ("type", &se.r#type), ("level", &se.level)] {
                 if val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                     return Err(invalid(format!("selinux options: invalid {field} {val:?}")));
                 }
+                if !val.is_empty() {
+                    selinux_opts.push(format!("label={field}:{val}"));
+                }
             }
+        }
+        if s.supplemental_groups_policy != pb::SupplementalGroupsPolicy::Merge as i32 {
+            return Err(invalid("supplemental_groups_policy Strict is not supported by Kiri"));
         }
         if let Some(n) = &s.namespace_options
             && n.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32)
@@ -496,23 +543,34 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
                 return Err(invalid(format!("mount {}: unknown mount propagation mode {other}", m.container_path)));
             }
         };
-        let ro = m.readonly || m.recursive_read_only;
-        let mut opts = vec!["rbind", if m.recursive_read_only { "rro" } else if m.readonly { "ro" } else { "rw" }, prop_opt];
-        if m.readonly && !m.recursive_read_only {
+        if m.recursive_read_only {
+            return Err(invalid(format!("mount {}: recursive read-only mounts are not supported by Kiri", m.container_path)));
+        }
+        let ro = m.readonly;
+        let mut opts = vec!["rbind", if ro { "ro" } else { "rw" }, prop_opt];
+        if ro {
             opts.push("nro");
         }
         mounts.push(json!({"destination": m.container_path, "type": "bind", "source": m.host_path, "options": opts}));
         mount_recs.push(MountRec { container_path: m.container_path.clone(), host_path: m.host_path.clone(), readonly: ro, propagation: m.propagation, ..Default::default() });
     }
     let mut devices = Vec::new();
+    let mut device_perms = Vec::new();
     for d in &c.devices {
         if d.host_path != d.container_path {
             return Err(invalid(format!("device {}: a container path other than the host path is not supported by Kiri", d.host_path)));
         }
-        if d.host_path.is_empty() || !d.host_path.starts_with("/dev/") {
-            return Err(invalid(format!("device {:?}: must be under /dev", d.host_path)));
+        if d.host_path.is_empty()
+            || !d.host_path.starts_with("/dev/")
+            || d.host_path == "/dev/"
+            || d.host_path.contains(['\t', '\n', '\r', '\0'])
+            || std::path::Path::new(&d.host_path).components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(invalid(format!("device {:?}: must be a clean path under /dev", d.host_path)));
         }
+        let perms = check_device_permissions(&d.permissions)?;
         devices.push(json!({"path": d.host_path, "type": "c"}));
+        device_perms.push((d.host_path.clone(), perms));
     }
     let mut process = json!({
         "terminal": c.tty,
@@ -530,6 +588,10 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     // containers never inherit a pod keeper's -999 score (design.md K7, 3f-2).
     process["oomScoreAdj"] = json!(res_rec.oom_score_adj.clamp(-999, 1000));
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
+    let mut res = res;
+    if privileged {
+        res["devices"] = json!([{"allow": true, "type": "a", "access": "rwm"}]);
+    }
     let mut linux_v = json!({
         "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "network"}],
         "cgroupsPath": format!("{cg_parent}/{id}"),
@@ -564,6 +626,12 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         "mounts": mounts,
         "linux": linux_v,
     });
+    if !c.log_path.is_empty() {
+        validate_cri_rel_log_path(&c.log_path)?;
+    }
+    if !pod.log_dir.is_empty() {
+        validate_cri_log_dir(&pod.log_dir)?;
+    }
     let rec = CtrRec {
         id: id.to_owned(),
         pod: pod.id.clone(),
@@ -590,6 +658,8 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         ipc_pod: ns.ipc == pb::NamespaceMode::Pod as i32,
         ipc_host: ns.ipc == pb::NamespaceMode::Node as i32,
         apparmor,
+        device_perms,
+        selinux_opts,
         ..Default::default()
     };
     Ok(Made { oci, rec })
@@ -693,13 +763,75 @@ fn ensure_mount_propagation_in_mountinfo(resolved_path: &str, mountinfo: &str, r
     Ok(())
 }
 
-/// An image volume's sub path: relative, no `..`, and nothing the guest's
-/// mount list uses as a separator.
+/// Validates CRI `Device.permissions`: empty defaults to `"rwm"`, otherwise
+/// 1–3 unique characters from `{r, w, m}` (C1).
 #[allow(clippy::result_large_err)]
+fn check_device_permissions(raw: &str) -> Result<String, Status> {
+    if raw.is_empty() {
+        return Ok("rwm".to_owned());
+    }
+    let (mut r, mut w, mut m) = (false, false, false);
+    for ch in raw.chars() {
+        match ch {
+            'r' if !r => r = true,
+            'w' if !w => w = true,
+            'm' if !m => m = true,
+            _ => return Err(invalid(format!("device permissions {raw:?}: must be a non-empty subset of rwm"))),
+        }
+    }
+    Ok(raw.to_owned())
+}
+
+/// Validates a CRI `ContainerConfig.log_path` (must be relative, non-empty,
+/// no leading `/`, no `.` or `..` segments, no NULs; H8).
+#[allow(clippy::result_large_err)]
+fn validate_cri_rel_log_path(raw: &str) -> Result<(), Status> {
+    if raw.starts_with('/') || raw.contains('\0') {
+        return Err(invalid(format!("log_path {raw:?}: must be a relative path")));
+    }
+    let p = std::path::Path::new(raw);
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir | std::path::Component::RootDir)) {
+        return Err(invalid(format!("log_path {raw:?}: . and .. segments are refused")));
+    }
+    Ok(())
+}
+
+/// Validates a CRI `PodSandboxConfig.log_directory` (absolute, no `..`, no NULs; H8).
+#[allow(clippy::result_large_err)]
+pub(super) fn validate_cri_log_dir(raw: &str) -> Result<(), Status> {
+    if !raw.starts_with('/') || raw.contains('\0') {
+        return Err(invalid(format!("log_directory {raw:?}: must be absolute")));
+    }
+    if std::path::Path::new(raw).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(invalid(format!("log_directory {raw:?}: .. segments are refused")));
+    }
+    Ok(())
+}
+
+/// Lexically normalizes an absolute container path (collapsing `//` and `/./`),
+/// returning `None` if it contains `..`, control chars, or resolves to `/`.
+fn clean_volume_path(p: &str) -> Option<String> {
+    if !plain_container_path(p) || p.contains('\r') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return None,
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
 /// A mount's destination: absolute, and nothing that re-shapes the guest's
 /// tab-separated mount lines.
 fn plain_container_path(p: &str) -> bool {
-    p.starts_with('/') && !p.contains(['\t', '\n', '\0']) && p.len() <= 4096
+    p.starts_with('/') && !p.contains(['\t', '\n', '\r', '\0']) && p.len() <= 4096
 }
 
 fn check_sub_path(p: &str) -> Result<String, Status> {
@@ -727,15 +859,30 @@ fn image_volumes(ctx: &Ctx, mounts: &[MountRec]) -> Result<(Vec<String>, Vec<Str
     Ok((entries, all))
 }
 
-/// The image config's VOLUME paths that no CRI mount covers.
+/// The image config's VOLUME paths that no CRI mount covers. Normalizes paths
+/// lexically and rejects `/`, `/proc`, `/sys`, and `/dev` (and their subpaths)
+/// so an untrusted image cannot shadow hardened pseudo-filesystems or CRI RO
+/// mounts (H2).
 fn config_volumes(ctx: &Ctx, c: &CtrRec) -> serde_json::Map<String, Value> {
     let Ok(bytes) = ctx.engine.store.read_config(&c.image_id) else { return Default::default() };
     let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) else { return Default::default() };
-    let trim = |p: &str| p.trim_end_matches('/').to_owned();
+    filter_config_volumes(&cfg, &c.mounts)
+}
+
+fn filter_config_volumes(cfg: &Value, mounts: &[MountRec]) -> serde_json::Map<String, Value> {
+    let cri_targets: Vec<String> = mounts.iter().filter_map(|m| clean_volume_path(&m.container_path)).collect();
     let mut out = serde_json::Map::new();
     for p in cfg["config"]["Volumes"].as_object().into_iter().flat_map(|m| m.keys()) {
-        if plain_container_path(p) && !c.mounts.iter().any(|m| trim(&m.container_path) == trim(p)) && out.len() < 64 {
-            out.insert(p.clone(), json!({}));
+        let Some(norm) = clean_volume_path(p) else { continue };
+        if matches!(norm.as_str(), "/proc" | "/sys" | "/dev")
+            || norm.starts_with("/proc/")
+            || norm.starts_with("/sys/")
+            || norm.starts_with("/dev/")
+        {
+            continue;
+        }
+        if !cri_targets.iter().any(|m| m == &norm) && !out.contains_key(&norm) && out.len() < 64 {
+            out.insert(norm, json!({}));
         }
     }
     out
@@ -992,8 +1139,11 @@ fn resolve_cri_log_target(pod_log_dir: &str, log_path: &str, peer: Option<&Peer>
     use std::path::{Component, Path, PathBuf};
 
     let lp = Path::new(log_path);
-    if !lp.is_absolute() {
-        return Err(invalid(format!("log_path {log_path:?} must be absolute")));
+    if !lp.is_absolute()
+        || lp.components().any(|c| matches!(c, Component::ParentDir))
+        || Path::new(pod_log_dir).components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(invalid(format!("log_path {log_path:?} must be a clean absolute path")));
     }
     let root_candidate: PathBuf = if !pod_log_dir.is_empty() {
         let pdir = Path::new(pod_log_dir);
@@ -1118,6 +1268,8 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let stop_signal = signal_number(c.stop_signal).filter(|s| *s != 0);
     let tty = c.tty;
     let apparmor = c.apparmor.clone();
+    let device_perms = c.device_perms.clone();
+    let selinux_opts = c.selinux_opts.clone();
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let cg_parent_saved = cg_parent.clone();
     let id = c.id.clone();
@@ -1157,24 +1309,36 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
             if ipc_host {
                 spec.host_opts["IpcMode"] = json!("host");
             }
+            if !device_perms.is_empty() {
+                spec.host_opts["Devices"] = json!(
+                    device_perms
+                        .iter()
+                        .map(|(path, perms)| json!({"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": perms}))
+                        .collect::<Vec<_>>()
+                );
+            }
+            // The image's VOLUMEs go BEFORE explicit CRI mounts and image
+            // volumes (matching containerd and CRI-O) so explicit kubelet
+            // read-only mounts always take precedence even through symlinks (H2).
+            if !config_volumes.is_empty() {
+                match crate::daemon::api::spec_mounts(&json!({"HostConfig": {}, "Volumes": config_volumes}), &engine) {
+                    Ok(mut m) => {
+                        m.guest.extend(std::mem::take(&mut spec.mounts));
+                        spec.mounts = m.guest;
+                        m.info.extend(std::mem::take(&mut spec.mount_info));
+                        spec.mount_info = m.info;
+                        spec.anon_volumes.extend(m.anon);
+                    }
+                    Err(e) => crate::diag::warn!("CRI container: image volumes not mounted", error = format!("{e:?}")),
+                }
+            }
             spec.mounts.extend(image_mounts);
             spec.volume_layers = volume_layers;
             // The AppArmor profile, for the start and every exec.
             if !apparmor.is_empty() {
                 spec.security_opt.push(format!("apparmor={apparmor}"));
             }
-            // The image's VOLUMEs: anonymous volumes filled from the
-            // image, as containerd's CRI makes them; they go with the task.
-            if !config_volumes.is_empty() {
-                match crate::daemon::api::spec_mounts(&json!({"HostConfig": {}, "Volumes": config_volumes}), &engine) {
-                    Ok(m) => {
-                        spec.mounts.extend(m.guest);
-                        spec.mount_info.extend(m.info);
-                        spec.anon_volumes.extend(m.anon);
-                    }
-                    Err(e) => crate::diag::warn!("CRI container: image volumes not mounted", error = format!("{e:?}")),
-                }
-            }
+            spec.security_opt.extend(selinux_opts);
         }),
         user: None,
         link_id,
@@ -1212,13 +1376,21 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
 }
 
 /// The PID namespace a container joins: the pod's holder, a target
-/// container's, or its own (None).
+/// container's (strictly within the same pod, exact ID match; H4), or its own (None).
 #[allow(clippy::result_large_err)]
 fn pid_target(ctx: &Ctx, c: &CtrRec) -> Result<Option<String>, Status> {
     match Some(c.pid_ns.as_str()) {
         Some("pod") => Ok(Some(c.pod.clone())),
         Some(t) if t.starts_with("target:") => {
-            let target = get(ctx, &t["target:".len()..])?;
+            let tid = &t["target:".len()..];
+            let target = {
+                let recs = ctx.cri.store.lock();
+                recs.containers
+                    .get(tid)
+                    .filter(|cand| cand.pod == c.pod)
+                    .cloned()
+                    .ok_or_else(|| Status::not_found(format!("target container {tid:?} not found in pod {}", c.pod)))?
+            };
             let eid = tasks::engine_id(NS, &target.id, "").filter(|_| tasks::info(NS, &target.id, "").is_some_and(|i| i.running));
             eid.map(Some).ok_or_else(|| Status::failed_precondition(format!("target container {} is not running", target.id)))
         }
@@ -1628,8 +1800,11 @@ pub fn exec(ctx: &Ctx, id: &str, cmd: Vec<String>, io: ExecIo) -> Result<(String
         return Err(invalid("cmd must not be empty"));
     }
     let (c, _) = running(ctx, id)?;
-    let oci = ctx.meta.read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()));
-    let mut process = oci.map(|o| o["process"].clone()).unwrap_or_else(|| json!({}));
+    let oci = ctx
+        .meta
+        .read(NS, |s| s.containers.get(&c.id).and_then(|r| crate::daemon::containerd::containers::spec_json(r).ok()))
+        .ok_or_else(|| Status::not_found(format!("container {}: no OCI spec metadata", c.id)))?;
+    let mut process = oci["process"].clone();
     process["args"] = json!(cmd);
     process["terminal"] = json!(io.tty);
     let xid = format!("cri-{}", engine::random_hex(8));
@@ -2071,6 +2246,188 @@ mod tests {
             assert_eq!(made.oci["linux"]["rootfsPropagation"], json!("rslave"));
             let opts = made.oci["mounts"][0]["options"].as_array().unwrap();
             assert!(opts.iter().any(|o| o == "rslave"), "{opts:?}");
+        }
+    }
+
+    #[test]
+    fn security_audit_cri_container_regressions() {
+        let mut image = kiri_image::Image {
+            name: "test:latest".into(),
+            digest: "sha256:00".into(),
+            index_digest: None,
+            config_digest: "sha256:11".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: String::new(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            mirror: None,
+        };
+        let pod = PodRec { id: "p".into(), log_dir: "/var/log/pods/ns_p_uid".into(), ..Default::default() };
+        let no_lh = |_: &str| Err("unused".into());
+        let base_cfg = || pb::ContainerConfig {
+            metadata: Some(pb::ContainerMetadata { name: "c".into(), attempt: 0 }),
+            command: vec!["/bin/true".into()],
+            ..Default::default()
+        };
+
+        // C1: unprivileged device path / permission validation.
+        for (hp, perms) in [
+            ("/dev/", "rwm"),
+            ("/etc/passwd", "r"),
+            ("/dev/../etc/shadow", "r"),
+            ("/dev/null", ""),
+            ("/dev/null", "rwmx"),
+        ] {
+            let mut cfg = base_cfg();
+            cfg.devices = vec![pb::Device {
+                container_path: "/dev/x".into(),
+                host_path: hp.into(),
+                permissions: perms.into(),
+            }];
+            assert!(make("c1", &pod, &cfg, &image, &no_lh).is_err(), "device {hp} {perms} must be rejected");
+        }
+        let mut ok_dev = base_cfg();
+        ok_dev.devices = vec![pb::Device {
+            container_path: "/dev/null".into(),
+            host_path: "/dev/null".into(),
+            permissions: "rw".into(),
+        }];
+        let made = make("c_dev", &pod, &ok_dev, &image, &no_lh).unwrap();
+        assert_eq!(made.rec.device_perms, vec![("/dev/null".into(), "rw".into())]);
+
+        // H2: image VOLUME cannot target /, /proc, /sys, /dev, or shadow CRI mounts
+        // even with unnormalized paths like //mnt/ro or /mnt/./ro.
+        let img_cfg = json!({
+            "config": {
+                "Volumes": {
+                    "/": {},
+                    "/proc": {},
+                    "/sys/fs": {},
+                    "/dev/shm": {},
+                    "/../etc": {},
+                    "//mnt/ro": {},
+                    "/mnt/./ro": {},
+                    "/data/": {}
+                }
+            }
+        });
+        let cri_mounts = vec![MountRec {
+            container_path: "/mnt/ro".into(),
+            host_path: "/tmp".into(),
+            readonly: true,
+            ..Default::default()
+        }];
+        let vols = filter_config_volumes(&img_cfg, &cri_mounts);
+        let keys: Vec<&str> = vols.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["/data"], "unexpected filtered image volumes: {keys:?}");
+
+        // H5: SELinux options are recorded on CtrRec.
+        let mut cfg_se = base_cfg();
+        cfg_se.linux = Some(pb::LinuxContainerConfig {
+            security_context: Some(pb::LinuxContainerSecurityContext {
+                selinux_options: Some(pb::SeLinuxOption {
+                    user: "system_u".into(),
+                    role: "system_r".into(),
+                    r#type: "container_t".into(),
+                    level: "s0:c1,c2".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let made = make("c_se", &pod, &cfg_se, &image, &no_lh).unwrap();
+        assert!(made.rec.selinux_opts.contains(&"label=type:container_t".to_owned()));
+        assert!(made.rec.selinux_opts.contains(&"label=level:s0:c1,c2".to_owned()));
+
+        // H6: privileged container emits allow-all device cgroup rule.
+        let mut cfg_priv = base_cfg();
+        cfg_priv.linux = Some(pb::LinuxContainerConfig {
+            security_context: Some(pb::LinuxContainerSecurityContext { privileged: true, ..Default::default() }),
+            ..Default::default()
+        });
+        let made = make("c_priv", &pod, &cfg_priv, &image, &no_lh).unwrap();
+        assert_eq!(made.oci["linux"]["resources"]["devices"], json!([{"allow": true, "type": "a", "access": "rwm"}]));
+
+        // H8: log_path traversal is refused.
+        for bad_log in ["../escape.log", "/etc/passwd", "a/../../b.log"] {
+            let mut cfg_log = base_cfg();
+            cfg_log.log_path = bad_log.into();
+            assert!(make("c_log", &pod, &cfg_log, &image, &no_lh).is_err(), "log_path {bad_log:?} must fail");
+        }
+
+        // M4: run_as_username injection and image USER :nogroup handling.
+        for bad_user in ["root:0", "a b", "root\n"] {
+            let mut cfg_u = base_cfg();
+            cfg_u.linux = Some(pb::LinuxContainerConfig {
+                security_context: Some(pb::LinuxContainerSecurityContext {
+                    run_as_username: bad_user.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            assert!(make("c_u", &pod, &cfg_u, &image, &no_lh).is_err(), "username {bad_user:?} must fail");
+        }
+        let mut cfg_both = base_cfg();
+        cfg_both.linux = Some(pb::LinuxContainerConfig {
+            security_context: Some(pb::LinuxContainerSecurityContext {
+                run_as_user: Some(pb::Int64Value { value: 1000 }),
+                run_as_username: "nobody".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(make("c_both", &pod, &cfg_both, &image, &no_lh).is_err());
+        image.config.user = ":nogroup".into();
+        let made = make("c_grp", &pod, &base_cfg(), &image, &no_lh).unwrap();
+        assert_eq!(made.rec.user, "0:nogroup");
+        image.config.user.clear();
+
+        // M6: recursive_read_only mount is refused cleanly.
+        let mut cfg_rro = base_cfg();
+        cfg_rro.mounts = vec![pb::Mount {
+            container_path: "/mnt".into(),
+            host_path: "/tmp".into(),
+            readonly: true,
+            recursive_read_only: true,
+            ..Default::default()
+        }];
+        assert!(make("c_rro", &pod, &cfg_rro, &image, &no_lh).is_err());
+
+        // M7: Strict supplemental groups policy and hugepage limits (including 0) refused.
+        let mut cfg_sg = base_cfg();
+        cfg_sg.linux = Some(pb::LinuxContainerConfig {
+            security_context: Some(pb::LinuxContainerSecurityContext {
+                supplemental_groups_policy: pb::SupplementalGroupsPolicy::Strict as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(make("c_sg", &pod, &cfg_sg, &image, &no_lh).is_err());
+
+        let mut cfg_hp = base_cfg();
+        cfg_hp.linux = Some(pb::LinuxContainerConfig {
+            resources: Some(pb::LinuxContainerResources {
+                hugepage_limits: vec![pb::HugepageLimit { page_size: "2MB".into(), limit: 2 << 20 }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(make("c_hp", &pod, &cfg_hp, &image, &no_lh).is_err());
+
+        // Kubelet sends limit == 0 on every pod when /sys/kernel/mm/hugepages exists
+        // with 0 allocated hugepages; must be accepted when host has no hugepages.
+        let mut cfg_hp0 = base_cfg();
+        cfg_hp0.linux = Some(pb::LinuxContainerConfig {
+            resources: Some(pb::LinuxContainerResources {
+                hugepage_limits: vec![pb::HugepageLimit { page_size: "2MB".into(), limit: 0 }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        if !host_has_allocated_hugepages() {
+            assert!(make("c_hp0", &pod, &cfg_hp0, &image, &no_lh).is_ok());
         }
     }
 }

@@ -9,7 +9,7 @@
 //! here: a layer is stored as it came, and only unpacked in the engine,
 //! where the agent's expansion cap applies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 
 use crate::oci::{self, Descriptor, Manifest};
@@ -24,6 +24,9 @@ pub const REF_NAME: &str = "org.opencontainers.image.ref.name";
 const MAX_JSON: u64 = 4 << 20;
 /// Most files an archive may hold: a few per layer of a few images.
 const MAX_ENTRIES: usize = 100_000;
+/// Total descriptor visits allowed across an archive's manifest/index DAG
+/// during import verification, preventing exponential DAG amplification.
+const MAX_VERIFY_STEPS: usize = 1024;
 
 fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
@@ -95,11 +98,13 @@ pub fn import(store: &Store, archive: impl Read) -> io::Result<Imported> {
     }
     if let Some(bytes) = index {
         let idx = Manifest::parse(&bytes)?;
+        let mut steps = 0usize;
+        let mut seen = HashSet::new();
         for d in idx.manifests {
             if !store.has_blob(&d.digest, d.size as u64) {
                 return Err(bad(format!("index.json names {} which the archive does not hold", d.digest)));
             }
-            verify(store, &d, 0)?;
+            verify(store, &d, 0, &mut steps, &mut seen)?;
             out.images.push(d);
         }
         let digest = store.put_blob(&bytes)?;
@@ -150,12 +155,19 @@ pub fn import(store: &Store, archive: impl Read) -> io::Result<Imported> {
 /// store at their declared sizes, within the limits [`Manifest::parse`]
 /// keeps; an index's children whole if present (other platforms may be
 /// left out of an archive, as `ctr images export` does).
-fn verify(store: &Store, d: &Descriptor, depth: usize) -> io::Result<()> {
+fn verify(store: &Store, d: &Descriptor, depth: usize, steps: &mut usize, seen: &mut HashSet<(String, i64)>) -> io::Result<()> {
+    *steps = steps.saturating_add(1);
+    if *steps > MAX_VERIFY_STEPS {
+        return Err(bad(format!("archive index graph exceeds {MAX_VERIFY_STEPS} descriptor verifications")));
+    }
     if depth > 4 {
         return Err(bad("indexes nested more than 4 deep"));
     }
-    if !store.has_blob(&d.digest, d.size as u64) {
+    if d.size < 0 || !store.has_blob(&d.digest, d.size as u64) {
         return Err(bad(format!("{} is not in the archive at {} bytes", d.digest, d.size)));
+    }
+    if !seen.insert((d.digest.clone(), d.size)) {
+        return Ok(());
     }
     if !(oci::is_manifest(&d.media_type) || oci::is_index(&d.media_type)) {
         return Ok(());
@@ -164,13 +176,13 @@ fn verify(store: &Store, d: &Descriptor, depth: usize) -> io::Result<()> {
     if m.is_index() {
         let mut found = 0;
         for c in m.manifests.iter().filter(|c| store.blob_size(&c.digest).is_some()) {
-            verify(store, c, depth + 1)?;
+            verify(store, c, depth + 1, steps, seen)?;
             found += 1;
         }
         return if found > 0 { Ok(()) } else { Err(bad(format!("index {} holds none of its manifests", d.digest))) };
     }
     for c in m.config.iter().chain(m.layers.iter()) {
-        if !store.has_blob(&c.digest, c.size as u64) {
+        if c.size < 0 || !store.has_blob(&c.digest, c.size as u64) {
             return Err(bad(format!("manifest {} names {} which the archive does not hold", d.digest, c.digest)));
         }
     }
@@ -405,5 +417,88 @@ mod tests {
         assert_eq!(import_name(&d, "other", false), None, "a full name outside the prefix");
         assert_eq!(import_name(&d, "other", true).as_deref(), Some("docker.io/library/n:1"));
         assert_eq!(import_name(&d, "docker.io/library/n", false).as_deref(), Some("docker.io/library/n:1"));
+    }
+
+    #[test]
+    fn caps_exponential_index_dag_verification() {
+        let dir = scratch("dag");
+        let store = Store::open(&dir).unwrap();
+        let cfg_bytes = br#"{"os":"linux","architecture":"arm64","config":{}}"#;
+        let cfg_d = sha256_digest(cfg_bytes);
+        let leaf_json = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{}","config":{{"mediaType":"{}","digest":"{}","size":{}}},"layers":[]}}"#,
+            oci::OCI_MANIFEST,
+            oci::OCI_CONFIG,
+            cfg_d,
+            cfg_bytes.len()
+        );
+        let leaf_bytes = leaf_json.into_bytes();
+        let leaf_d = sha256_digest(&leaf_bytes);
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            (format!("blobs/sha256/{}", cfg_d.strip_prefix("sha256:").unwrap()), cfg_bytes.to_vec()),
+            (format!("blobs/sha256/{}", leaf_d.strip_prefix("sha256:").unwrap()), leaf_bytes.clone()),
+        ];
+        // 1. 3-level 20-way diamond DAG (20^3 = 8000 logical paths) finishes
+        // instantaneously because `seen` memoizes each visited node once.
+        let mut child_d = leaf_d.clone();
+        let mut child_sz = leaf_bytes.len();
+        let mut child_mt = oci::OCI_MANIFEST;
+        for _ in 0..3 {
+            let entry = format!(r#"{{"mediaType":"{child_mt}","digest":"{child_d}","size":{child_sz}}}"#);
+            let list = std::iter::repeat_n(entry, 20).collect::<Vec<_>>().join(",");
+            let idx_bytes = format!(r#"{{"schemaVersion":2,"mediaType":"{}","manifests":[{list}]}}"#, oci::OCI_INDEX).into_bytes();
+            let idx_d = sha256_digest(&idx_bytes);
+            files.push((format!("blobs/sha256/{}", idx_d.strip_prefix("sha256:").unwrap()), idx_bytes.clone()));
+            child_d = idx_d;
+            child_sz = idx_bytes.len();
+            child_mt = oci::OCI_INDEX;
+        }
+        let top = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"mediaType":"{}","digest":"{child_d}","size":{child_sz}}}]}}"#,
+            oci::OCI_INDEX
+        );
+        files.push(("index.json".into(), top.into_bytes()));
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        let t = tar_of(&refs);
+        let t0 = std::time::Instant::now();
+        assert!(import(&store, t.as_slice()).is_ok());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "diamond DAG took {:?}", t0.elapsed());
+
+        // 2. An index whose edge visits exceed MAX_VERIFY_STEPS is rejected.
+        let store2 = Store::open(dir.join("cap")).unwrap();
+        let entry = format!(r#"{{"mediaType":"{}","digest":"{}","size":{}}}"#, oci::OCI_MANIFEST, leaf_d, leaf_bytes.len());
+        let list = std::iter::repeat_n(entry, 600).collect::<Vec<_>>().join(",");
+        let mid_bytes = format!(r#"{{"schemaVersion":2,"mediaType":"{}","manifests":[{list}]}}"#, oci::OCI_INDEX).into_bytes();
+        let mid_d = sha256_digest(&mid_bytes);
+        let mid_entry = format!(r#"{{"mediaType":"{}","digest":"{mid_d}","size":{}}}"#, oci::OCI_INDEX, mid_bytes.len());
+        let top2 = format!(r#"{{"schemaVersion":2,"manifests":[{mid_entry},{mid_entry}]}}"#);
+        let mut files2: Vec<(String, Vec<u8>)> = vec![
+            (format!("blobs/sha256/{}", cfg_d.strip_prefix("sha256:").unwrap()), cfg_bytes.to_vec()),
+            (format!("blobs/sha256/{}", leaf_d.strip_prefix("sha256:").unwrap()), leaf_bytes.clone()),
+            (format!("blobs/sha256/{}", mid_d.strip_prefix("sha256:").unwrap()), mid_bytes.clone()),
+        ];
+        // Build 3 distinct mid indexes each with 400 entries -> 1200 edge visits > MAX_VERIFY_STEPS.
+        let mut top_entries = Vec::new();
+        for i in 0..3 {
+            let e = format!(
+                r#"{{"mediaType":"{}","digest":"{}","size":{},"annotations":{{"k":"{i}"}}}}"#,
+                oci::OCI_MANIFEST,
+                leaf_d,
+                leaf_bytes.len()
+            );
+            let l = std::iter::repeat_n(e, 400).collect::<Vec<_>>().join(",");
+            let mb = format!(r#"{{"schemaVersion":2,"mediaType":"{}","manifests":[{l}]}}"#, oci::OCI_INDEX).into_bytes();
+            let md = sha256_digest(&mb);
+            top_entries.push(format!(r#"{{"mediaType":"{}","digest":"{md}","size":{}}}"#, oci::OCI_INDEX, mb.len()));
+            files2.push((format!("blobs/sha256/{}", md.strip_prefix("sha256:").unwrap()), mb));
+        }
+        let _ = top2;
+        let top_cap = format!(r#"{{"schemaVersion":2,"manifests":[{}]}}"#, top_entries.join(","));
+        files2.push(("index.json".into(), top_cap.into_bytes()));
+        let refs2: Vec<(&str, &[u8])> = files2.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        let t2 = tar_of(&refs2);
+        let err = import(&store2, t2.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

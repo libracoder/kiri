@@ -106,6 +106,9 @@ impl Inflater {
             let (status, _, made) = decompress(&mut self.st, &[], &mut self.window, self.pos, TINFL_FLAG_HAS_MORE_INPUT);
             out.extend_from_slice(&self.window[self.pos..self.pos + made]);
             self.pos = (self.pos + made) & (WINDOW - 1);
+            if out.len() > MAX_HEADERS {
+                return Err(bad("too large"));
+            }
             if made == 0 || !matches!(status, TINFLStatus::HasMoreOutput | TINFLStatus::NeedsMoreInput) {
                 break;
             }
@@ -372,5 +375,18 @@ mod tests {
             Frame::Data { stream: 3, fin: true, data } => assert_eq!(data.len(), 8 * 1024),
             f => panic!("{f:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_oversized_header_block_inflation() {
+        use flate2::{Compress, Compression, FlushCompress};
+        let payload = vec![b'A'; MAX_HEADERS + 16 * 1024];
+        let mut c = Compress::new(Compression::best(), true);
+        let mut out = vec![0u8; 4096];
+        c.compress(&payload, &mut out, FlushCompress::Sync).unwrap();
+        out.truncate(c.total_out() as usize);
+        let mut inf = Inflater::default();
+        let err = inf.inflate(&out).unwrap_err();
+        assert!(err.to_string().contains("too large"), "unexpected error: {err}");
     }
 }

@@ -138,6 +138,9 @@ impl Rule {
 
 #[cfg(target_os = "linux")]
 fn socket_group() -> Option<(u32, Vec<String>)> {
+    if crate::node::node_mode() {
+        return None;
+    }
     let name = std::env::var("KIRI_SOCKET_GROUP").ok().filter(|g| !g.is_empty())?;
     let c = std::ffi::CString::new(name.clone()).ok()?;
     // SAFETY: getgrnam with a valid C string; the gid is read at once.

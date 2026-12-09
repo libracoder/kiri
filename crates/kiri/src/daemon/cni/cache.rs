@@ -5,8 +5,8 @@
 //! power loss never corrupts an existing cache entry.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_CACHE_DIR: &str = "/var/lib/kiri/cni";
+/// Maximum size of one cached CNI result file (4 MiB).
+const MAX_CACHE_BYTES: u64 = 4 << 20;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cached CNI ADD state for one pod, used by DEL (including after reboot).
@@ -59,6 +61,20 @@ fn ensure_cache_dir(dir: &Path) -> io::Result<()> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("CNI cache dir {} is not a real directory", dir.display()),
+            ));
+        }
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("CNI cache dir {} is not owned by uid {euid}", dir.display()),
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("CNI cache dir {} is writable by group or others", dir.display()),
             ));
         }
         return Ok(());
@@ -119,17 +135,24 @@ fn write_inner(
 /// Read `<dir>/<pod-id>.json` without following symlinks; returns `Ok(None)` if absent.
 pub fn read(dir: &Path, pod_id: &str) -> io::Result<Option<CacheEntry>> {
     let path = entry_path(dir, pod_id)?;
-    let mut f = match OpenOptions::new()
+    let f = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY)
         .open(&path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "CNI cache entry is not a regular file"));
+    }
     let mut buf = Vec::new();
-    io::Read::read_to_end(&mut f, &mut buf)?;
+    f.take(MAX_CACHE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_CACHE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CNI cache entry exceeds {MAX_CACHE_BYTES} bytes")));
+    }
     let entry: CacheEntry = serde_json::from_slice(&buf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("decode CNI cache: {e}")))?;
     Ok(Some(entry))
@@ -255,5 +278,22 @@ mod tests {
         assert!(validate_pod_id("").is_err());
         assert!(validate_pod_id(".hidden").is_err());
         assert!(read(&dir, "../escape").is_err());
+    }
+
+    #[test]
+    fn rejects_world_writable_cache_dir_and_oversized_entry() {
+        let dir = mk_dir("perms");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let entry = sample_031_entry(r#"{"cniVersion":"0.3.1"}"#);
+        let err = write(&dir, "pod1", &entry).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "unexpected error: {err}");
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let big_path = entry_path(&dir, "pod_big").unwrap();
+        fs::write(&big_path, vec![b' '; (MAX_CACHE_BYTES as usize) + 16]).unwrap();
+        let err = read(&dir, "pod_big").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

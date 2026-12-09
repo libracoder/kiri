@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +28,11 @@ const MAX_TOKENS: usize = 1000;
 const TOKEN_TTL: Duration = Duration::from_secs(60);
 /// Connections at once, and port-forward streams in one connection.
 const MAX_SESSIONS: usize = 256;
+/// Unauthenticated connections allowed in HTTP head parsing at once, so local
+/// or hostNetwork peers cannot starve authenticated streaming sessions.
+const MAX_PREAUTH_SESSIONS: usize = 32;
+/// Idle timeout for port-forward connections (prevents half-open leaks).
+const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_FORWARDS: usize = 128;
 /// Port-forward streams in all connections together: each is a thread and
 /// about three descriptors, and sessions × MAX_FORWARDS would run the
@@ -70,6 +75,7 @@ struct Inner {
 pub struct Server {
     inner: Mutex<Inner>,
     sessions: Arc<AtomicUsize>,
+    preauth: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -98,7 +104,8 @@ fn url(ctx: &Ctx, kind: &str, req: Req) -> Result<String, Status> {
         let l = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| Status::internal(format!("streaming server: {e}")))?;
         i.port = l.local_addr().map_err(|e| Status::internal(e.to_string()))?.port();
         let sessions = srv.sessions.clone();
-        std::thread::Builder::new().name("kiri-cri-stream".into()).spawn(move || listen(l, sessions)).map_err(|e| Status::internal(e.to_string()))?;
+        let preauth = srv.preauth.clone();
+        std::thread::Builder::new().name("kiri-cri-stream".into()).spawn(move || listen(l, sessions, preauth)).map_err(|e| Status::internal(e.to_string()))?;
     }
     let token = crate::daemon::engine::random_hex(16);
     i.tokens.insert(token.clone(), (req, Instant::now()));
@@ -157,25 +164,56 @@ pub fn port_forward(ctx: &Ctx, r: pb::PortForwardRequest) -> Result<String, Stat
     url(ctx, "portforward", Req::Forward { pod, ports: r.port })
 }
 
-fn listen(l: TcpListener, sessions: Arc<AtomicUsize>) {
+struct PreAuthGuard {
+    counter: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl PreAuthGuard {
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PreAuthGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn listen(l: TcpListener, sessions: Arc<AtomicUsize>, preauth: Arc<AtomicUsize>) {
     for s in l.incoming() {
         let Ok(s) = s else { continue };
-        if sessions.load(Ordering::Relaxed) >= MAX_SESSIONS {
+        let preauth_taken = preauth
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_PREAUTH_SESSIONS).then_some(n + 1))
+            .is_ok();
+        if !preauth_taken {
             let _ = (&s).write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             continue;
         }
-        sessions.fetch_add(1, Ordering::Relaxed);
+        let session_taken = sessions
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_SESSIONS).then_some(n + 1))
+            .is_ok();
+        if !session_taken {
+            preauth.fetch_sub(1, Ordering::AcqRel);
+            let _ = (&s).write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
         let sessions2 = sessions.clone();
+        let guard = PreAuthGuard { counter: preauth.clone(), released: false };
         let r = std::thread::Builder::new().name("kiri-cri-session".into()).spawn(move || {
             if let Some(ctx) = crate::daemon::containerd::context()
-                && let Err(e) = session(&ctx, s)
+                && let Err(e) = session(&ctx, s, guard)
             {
                 crate::diag::warn!("CRI streaming session failed", error = e);
             }
-            sessions2.fetch_sub(1, Ordering::Relaxed);
+            sessions2.fetch_sub(1, Ordering::AcqRel);
         });
         if r.is_err() {
-            sessions.fetch_sub(1, Ordering::Relaxed);
+            sessions.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -185,9 +223,9 @@ struct Head {
     headers: HashMap<String, String>,
 }
 
-/// The whole request head, from the first byte: a client that sends it a
-/// byte at a time no longer holds a session for days.
-const HEAD_DEADLINE: Duration = Duration::from_secs(10);
+/// The whole request head, from the first byte: kept short so unauthenticated
+/// local peers cannot tie up pre-auth slots for long.
+const HEAD_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_HEAD: usize = 8 * 1024;
 
 /// One line of the head, by `deadline`: the socket's read timeout is what
@@ -268,7 +306,7 @@ fn offered(v: Option<&String>) -> Vec<String> {
     v.map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
 }
 
-fn session(ctx: &Arc<Ctx>, s: TcpStream) -> io::Result<()> {
+fn session(ctx: &Arc<Ctx>, s: TcpStream, mut preauth: PreAuthGuard) -> io::Result<()> {
     s.set_read_timeout(Some(SETUP))?;
     // A client that stops reading its output loses the session, not a
     // thread for ever.
@@ -283,6 +321,7 @@ fn session(ctx: &Arc<Ctx>, s: TcpStream) -> io::Result<()> {
         respond(&mut w, "404 Not Found", "unknown or expired streaming token\n");
         return Ok(());
     };
+    preauth.release();
     let kind_ok = matches!((&req, kind), (Req::Exec { .. }, "exec") | (Req::Attach { .. }, "attach") | (Req::Forward { .. }, "portforward"));
     if !kind_ok {
         respond(&mut w, "404 Not Found", "unknown streaming request\n");
@@ -299,15 +338,18 @@ fn session(ctx: &Arc<Ctx>, s: TcpStream) -> io::Result<()> {
         };
         write!(w, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: {proto}\r\n\r\n", ws::accept(&key))?;
         w.flush()?;
-        r.get_ref().set_read_timeout(None)?;
         return match req {
             Req::Forward { pod, ports } => {
+                r.get_ref().set_read_timeout(Some(FORWARD_IDLE_TIMEOUT))?;
                 let (wr, rd) = ws_tunnel(r, w.try_clone()?);
                 spdy_forward(ctx, &pod, &ports, Box::new(rd), Box::new(wr), Box::new(move || {
                     let _ = w.shutdown(Shutdown::Both);
                 }))
             }
-            req => ws_remote(ctx, req, r, w, proto == "v5.channel.k8s.io"),
+            req => {
+                r.get_ref().set_read_timeout(None)?;
+                ws_remote(ctx, req, r, w, proto == "v5.channel.k8s.io")
+            }
         };
     }
     if upgrade == "spdy/3.1" {
@@ -325,7 +367,7 @@ fn session(ctx: &Arc<Ctx>, s: TcpStream) -> io::Result<()> {
         });
         return match req {
             Req::Forward { pod, ports } => {
-                r.get_ref().set_read_timeout(None)?;
+                r.get_ref().set_read_timeout(Some(FORWARD_IDLE_TIMEOUT))?;
                 spdy_forward(ctx, &pod, &ports, Box::new(r), Box::new(w), close)
             }
             req => {
@@ -396,7 +438,7 @@ fn exit_status(cmd: &[String], code: u32) -> serde_json::Value {
 }
 
 /// Runs an exec or attach for a client that is connected.
-fn remote(ctx: &Arc<Ctx>, req: Req, wire: Arc<dyn Wire>, input: Receiver<In>) {
+fn remote(ctx: &Arc<Ctx>, req: Req, wire: Arc<dyn Wire>, input: Receiver<In>, client_gone: Arc<AtomicBool>) {
     type Output = Receiver<(Stream, Vec<u8>)>;
     type ExecIds = Option<(String, String, Vec<String>)>;
     let (rx, eid, exec): (Output, String, ExecIds) = match &req {
@@ -436,12 +478,19 @@ fn remote(ctx: &Arc<Ctx>, req: Req, wire: Arc<dyn Wire>, input: Receiver<In>) {
     let is_exec = exec.is_some();
     let ctx2 = ctx.clone();
     let eid2 = eid.clone();
+    let gone2 = client_gone.clone();
     let input_thread = std::thread::Builder::new().name("kiri-cri-stdin".into()).spawn(move || {
         let key = if is_exec { eid2.clone() } else { format!("{}{eid2}", crate::daemon::engine::OWNED_KEY) };
         for m in input {
             match m {
                 In::Stdin(d) => {
                     if ctx2.engine.input(&eid2, &d).is_err() {
+                        break;
+                    }
+                    if gone2.load(Ordering::Acquire) {
+                        if is_exec || stdin_once {
+                            let _ = ctx2.engine.close_stdin(&eid2);
+                        }
                         break;
                     }
                 }
@@ -456,6 +505,9 @@ fn remote(ctx: &Arc<Ctx>, req: Req, wire: Arc<dyn Wire>, input: Receiver<In>) {
                 }
                 In::Gone => break,
             }
+        }
+        if gone2.load(Ordering::Acquire) && (is_exec || stdin_once) {
+            let _ = ctx2.engine.close_stdin(&eid2);
         }
     });
     // Output, until the process's output ends.
@@ -517,6 +569,8 @@ impl Wire for WsWire {
 fn ws_remote(ctx: &Arc<Ctx>, req: Req, mut r: io::BufReader<TcpStream>, w: TcpStream, v5: bool) -> io::Result<()> {
     let wire = Arc::new(WsWire { w: Mutex::new(w.try_clone()?) });
     let (tx, rx) = input_queue();
+    let client_gone = Arc::new(AtomicBool::new(false));
+    let gone_w = client_gone.clone();
     let pong = wire.clone();
     let reader = std::thread::Builder::new().name("kiri-cri-ws".into()).spawn(move || {
         loop {
@@ -540,14 +594,15 @@ fn ws_remote(ctx: &Arc<Ctx>, req: Req, mut r: io::BufReader<TcpStream>, w: TcpSt
                     let _ = ws::write_pong(&mut *pong.w.lock().unwrap_or_else(|e| e.into_inner()), &p);
                 }
                 Ok(ws::Msg::Close) | Err(_) => {
-                    let _ = tx.send(In::StdinEnd);
-                    let _ = tx.send(In::Gone);
+                    gone_w.store(true, Ordering::Release);
+                    let _ = tx.try_send(In::StdinEnd);
+                    let _ = tx.try_send(In::Gone);
                     return;
                 }
             }
         }
     })?;
-    remote(ctx, req, wire, rx);
+    remote(ctx, req, wire, rx, client_gone);
     let _ = w.shutdown(Shutdown::Both);
     let _ = reader.join();
     Ok(())
@@ -635,11 +690,14 @@ fn spdy_remote(ctx: &Arc<Ctx>, req: Req, mut r: Box<dyn Read + Send>, w: Box<dyn
     let resize_id = ids.get("resize").copied();
     let wire = Arc::new(SpdyWire { out: out.clone(), stdout: ids.get("stdout").copied(), stderr: ids.get("stderr").copied(), error: ids.get("error").copied(), close });
     let (tx, rx) = input_queue();
+    let client_gone = Arc::new(AtomicBool::new(false));
+    let gone_s = client_gone.clone();
     let reader = std::thread::Builder::new().name("kiri-cri-spdy".into()).spawn(move || {
         let mut resize_buf: Vec<u8> = Vec::new();
         let gone = |tx: &SyncSender<In>| {
-            let _ = tx.send(In::StdinEnd);
-            let _ = tx.send(In::Gone);
+            gone_s.store(true, Ordering::Release);
+            let _ = tx.try_send(In::StdinEnd);
+            let _ = tx.try_send(In::Gone);
         };
         loop {
             match spdy::read_frame(&mut *r, &mut inf) {
@@ -649,7 +707,7 @@ fn spdy_remote(ctx: &Arc<Ctx>, req: Req, mut r: Box<dyn Read + Send>, w: Box<dyn
                             return;
                         }
                         if fin {
-                            let _ = tx.send(In::StdinEnd);
+                            let _ = tx.try_send(In::StdinEnd);
                         }
                     } else if Some(stream) == resize_id {
                         resize_buf.extend_from_slice(&data);
@@ -657,7 +715,7 @@ fn spdy_remote(ctx: &Arc<Ctx>, req: Req, mut r: Box<dyn Read + Send>, w: Box<dyn
                         while let Some(i) = resize_buf.iter().position(|&b| b == b'\n') {
                             let line: Vec<u8> = resize_buf.drain(..=i).collect();
                             if let Some((h, w)) = parse_resize(&line) {
-                                let _ = tx.send(In::Resize(h, w));
+                                let _ = tx.try_send(In::Resize(h, w));
                             }
                         }
                         if resize_buf.len() > 4096 {
@@ -666,7 +724,7 @@ fn spdy_remote(ctx: &Arc<Ctx>, req: Req, mut r: Box<dyn Read + Send>, w: Box<dyn
                     }
                 }
                 Ok(Frame::Rst { stream }) if Some(stream) == stdin_id => {
-                    let _ = tx.send(In::StdinEnd);
+                    let _ = tx.try_send(In::StdinEnd);
                 }
                 Ok(Frame::Ping(id)) => {
                     let _ = out.with(|w| w.ping(id));
@@ -682,7 +740,7 @@ fn spdy_remote(ctx: &Arc<Ctx>, req: Req, mut r: Box<dyn Read + Send>, w: Box<dyn
             }
         }
     })?;
-    remote(ctx, req, wire, rx);
+    remote(ctx, req, wire, rx, client_gone);
     let _ = reader.join();
     Ok(())
 }

@@ -893,11 +893,12 @@ pub fn spawn_with_rootfs(
     if host.uts_host && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Uts) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "UTS sysctls are not allowed in the host UTS namespace")));
     }
+    let privileged = spec.flags & run_flags::PRIVILEGED != 0;
     // `--device` nodes are looked up now, so a missing one fails the start.
-    let (nodes, device_rules) = super::hostopts::resolve_devices(&host).map_err(cleanup)?;
+    let (nodes, device_rules) = super::hostopts::resolve_devices(&host, privileged).map_err(cleanup)?;
     // Deny block-device read/write (Docker's default device cgroup). If the
     // kernel cannot attach the filter, CAP_MKNOD is dropped below instead.
-    let device_filtered = spec.flags & run_flags::PRIVILEGED != 0
+    let device_filtered = privileged
         || match super::devices::restrict(cgroup_fd.as_raw_fd(), &device_rules) {
             Ok(()) => true,
             Err(e) => {
@@ -3161,7 +3162,10 @@ fn parse_mount_lines_opts<'a>(
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount target {given_target}")));
             }
             let rel = given_target.trim_start_matches('/');
-            let target = CString::new(if rel.is_empty() { "." } else { rel })?;
+            if rel.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount target {given_target}: cannot mount on /")));
+            }
+            let target = CString::new(rel)?;
             let ro = flags.contains(&"ro");
             let ro_nonrecursive = ro && flags.contains(&"nro");
             let mut relabel = None;
@@ -3521,9 +3525,13 @@ fn mount_image_volume(at: &CStr, iv: &ImageVolume) -> io::Result<()> {
         sys::mount(c"overlay", &iv.staging, c"overlay", libc::MS_RDONLY, Some(opts))?;
     }
     let image_root = inroot::open_root(Path::new(std::ffi::OsStr::from_bytes(iv.staging.to_bytes())))?;
-    let dir = if iv.sub == Path::new(".") || iv.sub.as_os_str().is_empty() { None } else { Some(inroot::open(image_root.as_fd(), &iv.sub, Last::Exists)?) };
+    let dir = if iv.sub == Path::new(".") || iv.sub.as_os_str().is_empty() {
+        None
+    } else {
+        Some(inroot::lookup(image_root.as_fd(), &iv.sub)?)
+    };
     let src = match &dir {
-        Some(d) => d.proc_path(),
+        Some(d) => sys::cstr(Path::new(&format!("/proc/self/fd/{}", d.as_raw_fd())))?,
         None => sys::cstr(Path::new(&format!("/proc/self/fd/{}", image_root.as_raw_fd())))?,
     };
     sys::mount(&src, at, c"none", libc::MS_BIND | libc::MS_REC, None)?;
@@ -3807,14 +3815,15 @@ fn harden_cgroup_mounts_proc(proc_path: &CStr) -> io::Result<()> {
 /// target is looked up inside `root`, so an image's symlink cannot point
 /// the mount, the copy-up or the new directory outside the container.
 pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount, privileged: bool) -> io::Result<()> {
-    apply_mount_labeled(root, image, m, privileged, None, None, None)
+    apply_mount_labeled(root, image, m, privileged, None, None, None, false)
 }
 
 #[cfg(test)]
 fn apply_mount_with_prop(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount, privileged: bool, rootfs_prop: Option<Propagation>) -> io::Result<()> {
-    apply_mount_labeled(root, image, m, privileged, None, None, rootfs_prop)
+    apply_mount_labeled(root, image, m, privileged, None, None, rootfs_prop, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_mount_labeled(
     root: BorrowedFd<'_>,
     image: Option<BorrowedFd<'_>>,
@@ -3823,8 +3832,10 @@ pub(super) fn apply_mount_labeled(
     selinux_mount: Option<&str>,
     selinux_shared: Option<&str>,
     rootfs_prop: Option<Propagation>,
+    nodev_mounts: bool,
 ) -> io::Result<()> {
     let t = Path::new(std::ffi::OsStr::from_bytes(m.target.to_bytes()));
+    let force_nodev = nodev_mounts && !privileged && t != Path::new("dev") && !t.starts_with("dev/");
     if let Some(opts) = &m.tmpfs_opts {
         let at = inroot::open(root, t, Last::Dir)?;
         let opts_with_ctx;
@@ -3835,13 +3846,19 @@ pub(super) fn apply_mount_labeled(
             }
             None => opts,
         };
-        return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(data));
+        let mut flags = m.tmpfs_flags;
+        if force_nodev {
+            flags |= libc::MS_NODEV;
+        }
+        return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", flags, Some(data));
     }
     if let Some(iv) = &m.image {
         let at = inroot::open(root, t, Last::Dir)?;
         mount_image_volume(&at.proc_path(), iv)?;
         let at = inroot::open(root, t, Last::Exists)?;
-        return remount_ro_recursive(&at.proc_path(), sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY);
+        let attrs = sys::MOUNT_ATTR_RDONLY | if force_nodev { sys::MOUNT_ATTR_NODEV } else { 0 };
+        let flags = libc::MS_RDONLY | if force_nodev { libc::MS_NODEV } else { 0 };
+        return remount_ro_recursive(&at.proc_path(), attrs, flags);
     }
     let src = m.source.as_ref().expect("bind mounts have a source");
     let src_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
@@ -3923,29 +3940,33 @@ pub(super) fn apply_mount_labeled(
         None => src_path,
     };
     let cgroup_src = !privileged && is_cgroup_source(check_src);
-    let ro_recursive = cgroup_src || !m.ro_nonrecursive;
+    let mount_hardening = if cgroup_src {
+        Some((CGROUP_RO_ATTRS, CGROUP_RO_FLAGS, true))
+    } else if m.ro && m.ro_nonrecursive {
+        let attrs = sys::MOUNT_ATTR_RDONLY | if force_nodev { sys::MOUNT_ATTR_NODEV } else { 0 };
+        let flags = libc::MS_RDONLY | if force_nodev { libc::MS_NODEV } else { 0 };
+        Some((attrs, flags, false))
+    } else if m.ro {
+        let attrs = sys::MOUNT_ATTR_RDONLY | if force_nodev { sys::MOUNT_ATTR_NODEV } else { 0 };
+        let flags = libc::MS_RDONLY | if force_nodev { libc::MS_NODEV } else { 0 };
+        Some((attrs, flags, true))
+    } else if force_nodev {
+        Some((sys::MOUNT_ATTR_NODEV, libc::MS_NODEV, true))
+    } else {
+        None
+    };
     let placed = if let Some(prop) = m.propagation {
         // Explicit propagation (rslave/rshared/...) must inherit src's peer
         // group; open_tree(OPEN_TREE_CLONE) always creates a CL_PRIVATE clone.
         sys::mount(mount_src, &at.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
         let placed_at = inroot::open(root, t, Last::Exists)?;
         sys::remount(&placed_at.proc_path(), prop.mount_flags())?;
-        if m.ro || cgroup_src {
-            let (attrs, flags) = if cgroup_src {
-                (CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)
-            } else {
-                (sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY)
-            };
-            read_only_by_path_opts(root, t, mount_src, attrs, flags, ro_recursive)?;
+        if let Some((attrs, flags, recursive)) = mount_hardening {
+            read_only_by_path_opts(root, t, mount_src, attrs, flags, recursive)?;
         }
         None
-    } else if m.ro || cgroup_src {
-        let (attrs, flags) = if cgroup_src {
-            (CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)
-        } else {
-            (sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY)
-        };
-        bind_read_only_opts(root, t, mount_src, &at, attrs, flags, ro_recursive)?
+    } else if let Some((attrs, flags, recursive)) = mount_hardening {
+        bind_read_only_opts(root, t, mount_src, &at, attrs, flags, recursive)?
     } else {
         bind_read_write(mount_src, &at)?
     };
@@ -4132,7 +4153,7 @@ fn read_only_by_descriptor_opts(
     if recursive {
         remount_ro_recursive(&path, attr_set, remount_flags)
     } else {
-        remount_single(&path, 0, None)
+        remount_single(&path, remount_flags & !libc::MS_RDONLY, None)
     }
 }
 
@@ -4173,7 +4194,7 @@ fn read_only_by_path_opts(
     if recursive {
         remount_ro_recursive(&at.proc_path(), attr_set, remount_flags)
     } else {
-        remount_single(&at.proc_path(), 0, None)
+        remount_single(&at.proc_path(), remount_flags & !libc::MS_RDONLY, None)
     }
 }
 
@@ -4692,11 +4713,9 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
     // place, as BuildKit's dedupMounts gives the later mount a destination.
     let replaced = |d: &CStr| p.step && p.mounts.iter().any(|m| m.target.as_c_str() == d);
     mount_container_filesystems(p.privileged, p.shm_size, &p.shm, &p.host, &replaced, !shared_pid).unwrap_or_else(|e| fail("mount", e));
-    // Taken before user mounts can cover /dev, as the source for MaskedPaths.
-    let null = (!p.privileged)
-        .then(|| p.host.masked.as_ref().filter(|m| !m.is_empty()))
-        .flatten()
-        .map(|_| dev_null().unwrap_or_else(|e| fail("masked paths", e)));
+    // Taken before user mounts can cover /dev, as the verified source (1:3) for
+    // both default `mask_proc` (shared PID ns) and API `MaskedPaths` (M3).
+    let null = (!p.privileged).then(|| dev_null().unwrap_or_else(|e| fail("masked paths", e)));
     super::hostopts::make_nodes(root, &p.host.nodes).unwrap_or_else(|e| fail("devices", e));
     for (src, target) in &p.etc_files {
         bind_file(root, src, target, p.step).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
@@ -4729,6 +4748,7 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             p.host.selinux_mount.as_deref(),
             p.host.selinux_shared.as_deref(),
             rootfs_prop,
+            p.nodev_root,
         )
         .unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
     }
@@ -4821,7 +4841,8 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             harden_proc().unwrap_or_else(|e| fail("mount", e));
         }
         if !p.privileged && p.host.masked.is_none() {
-            mask_proc(p.host.selinux_mount.as_deref());
+            let null_fd = null.as_ref().unwrap_or_else(|| fail("masked paths", io::Error::other("missing verified /dev/null")));
+            mask_proc(null_fd, p.host.selinux_mount.as_deref()).unwrap_or_else(|e| fail("masked paths", e));
         }
         api_paths(
             root,
@@ -4901,7 +4922,18 @@ fn exec_setup(p: &Prepared, s: &ExecSetup<'_>, io: &ChildStdio) -> ! {
         };
     }
     match cloned {
-        Ok(c) if c.pid == 0 => {}
+        Ok(c) if c.pid == 0 => {
+            // Immediately close host cgroupfs directory descriptors in the
+            // child inside the container's PID namespace before waiting on
+            // `cgroup_ready`, closing the Leaky Vessels `/proc/<pid>/fd` race (M1).
+            // SAFETY: closing inherited host cgroup FDs no longer needed after CLONE_INTO_CGROUP.
+            unsafe {
+                libc::close(s.cgroup.as_raw_fd());
+                if let Some(fd) = s.init_cgroup {
+                    libc::close(fd.as_raw_fd());
+                }
+            }
+        }
         Ok(c) => send_pid(p.pid_out.unwrap_or(-1), c.pid),
         Err(e) => child_fail(err, "join container", e),
     }
@@ -5013,12 +5045,23 @@ fn enter_cwd(cwd: &CStr) -> io::Result<()> {
 /// Binds the container's terminal over /dev/console; neither a privileged
 /// nor an unprivileged container's /dev has one of its own.
 fn bind_console(slave: &OwnedFd) {
-    let Ok(pts) = fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd())) else { return };
-    let Ok(pts) = CString::new(pts.into_os_string().into_encoded_bytes()) else { return };
-    if fs::symlink_metadata("/dev/console").is_err() {
-        let _ = fs::File::create("/dev/console");
+    use std::os::unix::fs::OpenOptionsExt;
+    let src = match CString::new(format!("/proc/self/fd/{}", slave.as_raw_fd())) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    match fs::symlink_metadata("/dev/console") {
+        Ok(md) if md.file_type().is_symlink() => return,
+        Ok(_) => {}
+        Err(_) => {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY)
+                .open("/dev/console");
+        }
     }
-    let _ = sys::mount(&pts, c"/dev/console", c"", libc::MS_BIND, None);
+    let _ = sys::mount(&src, c"/dev/console", c"", libc::MS_BIND, None);
 }
 
 /// The part containers and execs share: standard streams, capabilities,
@@ -5065,7 +5108,21 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
                 libc::setsid();
                 let input = match stdin {
                     Some(fd) => fd.as_raw_fd(),
-                    None => libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY),
+                    None => {
+                        let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+                        if fd < 0 {
+                            fail("stdio", io::Error::last_os_error());
+                        }
+                        let mut st: libc::stat = std::mem::zeroed();
+                        if libc::fstat(fd, &mut st) != 0
+                            || (st.st_mode & libc::S_IFMT) != libc::S_IFCHR
+                            || st.st_rdev != libc::makedev(1, 3)
+                        {
+                            libc::close(fd);
+                            fail("stdio", io::Error::other("/dev/null is not the null device"));
+                        }
+                        fd
+                    }
                 };
                 if input < 0 || libc::dup2(input, 0) < 0 || libc::dup2(stdout.as_raw_fd(), 1) < 0 || libc::dup2(stderr.as_raw_fd(), 2) < 0 {
                     fail("stdio", io::Error::last_os_error());
@@ -5097,8 +5154,10 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         apply_timer_slack(ns);
     }
 
-    for cap in 0..=LAST_CAP {
-        if !p.privileged && p.caps & (1 << cap) == 0 {
+    let last_cap = kernel_last_cap();
+    let cap_mask = if p.pause { 0 } else { p.caps };
+    for cap in 0..=last_cap {
+        if (!p.privileged || p.pause) && (cap >= 64 || cap_mask & (1u64 << cap) == 0) {
             // SAFETY: PR_CAPBSET_DROP takes a capability number; EINVAL for
             // capabilities this kernel does not know is fine to ignore.
             unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) };
@@ -5126,21 +5185,9 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             fail("no-new-privileges", io::Error::last_os_error());
         }
     }
-    // As runc: a container's own profile is installed while still root with
-    // CAP_SYS_ADMIN, which installing a filter needs, unless the container has
-    // no-new-privileges. Then it is installed as late as possible, right
-    // before execve, after the user switch and the capability drop. The host
-    // boundary always goes first: vsock is not namespaced, and privileges
-    // inside the VM are no reason to reach the host.
-    let late_profile = p.no_new_privs && !p.profile.is_empty();
-    if p.profile.is_empty() {
-        super::seccomp::install(p.seccomp.then_some(p.caps))
-    } else if late_profile {
-        super::seccomp::install_boundary()
-    } else {
-        super::seccomp::install_profile(&p.profile, p.profile_spec_allow)
-    }
-    .unwrap_or_else(|e| fail("seccomp", e));
+    // Resolve user & groups, assign stdio, and close ALL extra descriptors
+    // BEFORE installing any custom seccomp profile so a hostile profile without
+    // no-new-privileges cannot spoof `close_range` returning 0 (L4).
     let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| {
         if p.step {
             sys::step_start_fail(2, &user_error(&p.user, &e))
@@ -5166,6 +5213,21 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         keep.extend([r.as_raw_fd(), *w]);
     }
     close_fds_except(&keep);
+    // As runc: a container's own profile is installed while still root with
+    // CAP_SYS_ADMIN, which installing a filter needs, unless the container has
+    // no-new-privileges. Then it is installed as late as possible, right
+    // before execve, after the user switch and the capability drop. The host
+    // boundary always goes first: vsock is not namespaced, and privileges
+    // inside the VM are no reason to reach the host.
+    let late_profile = p.no_new_privs && !p.profile.is_empty();
+    if p.profile.is_empty() {
+        super::seccomp::install(p.seccomp.then_some(p.caps))
+    } else if late_profile {
+        super::seccomp::install_boundary()
+    } else {
+        super::seccomp::install_profile(&p.profile, p.profile_spec_allow)
+    }
+    .unwrap_or_else(|e| fail("seccomp", e));
     // Enter the working directory while still root (as runc does) so images
     // whose WorkingDir is 0700 for another uid (e.g. distroless /home/nonroot
     // overridden with runAsUser: 1000) succeed; if root itself gets EACCES
@@ -5178,6 +5240,11 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         }
     }
     switched_to(uid, gid, &groups).unwrap_or_else(|e| fail("switch user", e));
+    // Apply effective/permitted/inheritable capability sets via `capset` and
+    // clear ambient caps so root processes that never `execve` (`--init` and
+    // CRI pod holders) never retain host capabilities, and no `CapInh` leaks
+    // across `execve` (H1 / CVE-2022-24769).
+    apply_capset(uid, cap_mask, p.privileged && !p.pause).unwrap_or_else(|e| fail("capabilities", e));
     // Whatever the route, a working directory outside the container's root
     // fails the start, as runc 1.1.12 does.
     if let Err(e) = cwd_res {
@@ -5455,7 +5522,8 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
         harden_proc()?;
     }
     if !privileged && with_proc && host.masked.is_none() {
-        mask_proc(mount_lbl);
+        let null = dev_null()?;
+        mask_proc(&null, mount_lbl)?;
     }
     Ok(())
 }
@@ -5657,18 +5725,81 @@ fn harden_proc() -> io::Result<()> {
     Ok(())
 }
 
-/// Hides what Docker's default `maskedPaths` does, relative to the container root.
-fn mask_proc(mount_label: Option<&str>) {
+/// Hides what Docker's default `maskedPaths` does, relative to the container root,
+/// binding the verified `/dev/null` (1:3) descriptor via `/proc/self/fd/N` (M3).
+fn mask_proc(null: &OwnedFd, mount_label: Option<&str>) -> io::Result<()> {
+    let null_src = CString::new(format!("/proc/self/fd/{}", null.as_raw_fd()))?;
     // Hide files that leak host memory or kernel addresses, by covering them
-    // with /dev/null (already created above).
+    // with the verified /dev/null descriptor.
     for p in [c"proc/kcore", c"proc/keys", c"proc/latency_stats", c"proc/timer_list", c"proc/timer_stats", c"proc/sched_debug", c"proc/interrupts"] {
-        let _ = sys::mount(c"dev/null", p, c"none", libc::MS_BIND, None);
+        match sys::mount(&null_src, p, c"none", libc::MS_BIND, None) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     // Directories to hide, covered with an empty read-only tmpfs.
     let mask_opts = CString::new(super::selinux::append_context("size=0k", mount_label)).expect("no NUL");
     for p in [c"proc/scsi", c"proc/acpi", c"proc/asound", c"sys/firmware", c"sys/devices/virtual/powercap"] {
-        let _ = sys::mount(c"tmpfs", p, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(&mask_opts));
+        match sys::mount(c"tmpfs", p, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(&mask_opts)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
+}
+
+fn kernel_last_cap() -> u32 {
+    fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n <= 127)
+        .unwrap_or(LAST_CAP)
+}
+
+/// Applies `capset` (setting `effective = permitted`, `inheritable = 0`) and
+/// clears ambient capabilities so `--init`, CRI pod holders, and `execve`
+/// children never retain unwanted host capabilities (H1 / CVE-2022-24769).
+fn apply_capset(uid: libc::uid_t, caps: u64, keep_all: bool) -> io::Result<()> {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    // SAFETY: plain prctl clearing ambient capabilities (ignore EINVAL on old kernels).
+    unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+    let hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let mut cur = [CapData::default(); 2];
+    // SAFETY: capget reads current thread capabilities into `cur`.
+    if unsafe { libc::syscall(libc::SYS_capget, &hdr as *const CapHeader, cur.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let cur_perm = (cur[0].permitted as u64) | ((cur[1].permitted as u64) << 32);
+    let want = if uid != 0 {
+        0
+    } else if keep_all {
+        cur_perm
+    } else {
+        caps & cur_perm
+    };
+    let next = [
+        CapData { effective: want as u32, permitted: want as u32, inheritable: 0 },
+        CapData { effective: (want >> 32) as u32, permitted: (want >> 32) as u32, inheritable: 0 },
+    ];
+    // SAFETY: capset applies reduced capability masks to this thread.
+    if unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, next.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Looks up an existing `path` inside `root` without creating anything,
@@ -5900,30 +6031,48 @@ fn resolve_user(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
     for file in ["/etc/passwd", "/etc/group"] {
         super::hostopts::user_db(file)?;
     }
-    let lookup = |file: &str, name: &str| -> Option<(u32, u32)> {
-        let text = super::hostopts::user_db(file).ok()??;
-        text.lines().find_map(|l| {
+    let lookup_passwd = |name: &str| -> io::Result<Option<(u32, u32)>> {
+        let Some(text) = super::hostopts::user_db("/etc/passwd")? else { return Ok(None) };
+        for l in text.lines() {
             let mut f = l.split(':');
-            if f.next()? != name {
-                return None;
+            if f.next() != Some(name) {
+                continue;
             }
-            let id = f.nth(1)?.parse().ok()?;
-            let gid = f.next().and_then(|g| g.parse().ok()).unwrap_or(id);
-            Some((id, gid))
-        })
+            // Stop on the first matching username entry and fail closed if its
+            // UID/GID columns are malformed or out of range (M5).
+            let id = f.nth(1).and_then(super::hostopts::parse_strict_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("user {user}: invalid uid in /etc/passwd")))?;
+            let gid = f.next().and_then(super::hostopts::parse_strict_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("user {user}: invalid gid in /etc/passwd")))?;
+            return Ok(Some((id, gid)));
+        }
+        Ok(None)
+    };
+    let lookup_group = |name: &str| -> io::Result<Option<u32>> {
+        let Some(text) = super::hostopts::user_db("/etc/group")? else { return Ok(None) };
+        for l in text.lines() {
+            let mut f = l.split(':');
+            if f.next() != Some(name) {
+                continue;
+            }
+            let gid = f.nth(1).and_then(super::hostopts::parse_strict_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("group {name}: invalid gid in /etc/group")))?;
+            return Ok(Some(gid));
+        }
+        Ok(None)
     };
     let not_found = |what: &str| io::Error::new(io::ErrorKind::NotFound, format!("unknown {what} {user}"));
-    let (uid, primary_gid) = match u.parse::<u32>() {
+    let (uid, primary_gid) = match super::hostopts::parse_strict_id(u) {
         // A uid /etc/passwd does not list runs with group 0, as Docker and
         // BuildKit give it (moby/sys/user's default gid).
-        Ok(id) => (id, lookup_gid_for_uid(id).unwrap_or(0)),
-        Err(_) => lookup("/etc/passwd", u).ok_or_else(|| not_found("user"))?,
+        Some(id) => (id, lookup_gid_for_uid(id).unwrap_or(0)),
+        None => lookup_passwd(u)?.ok_or_else(|| not_found("user"))?,
     };
     let gid = match g {
         None => primary_gid,
-        Some(g) => match g.parse::<u32>() {
-            Ok(id) => id,
-            Err(_) => lookup("/etc/group", g).map(|(id, _)| id).ok_or_else(|| not_found("group"))?,
+        Some(g) => match super::hostopts::parse_strict_id(g) {
+            Some(id) => id,
+            None => lookup_group(g)?.ok_or_else(|| not_found("group"))?,
         },
     };
     Ok((uid, gid))
@@ -5931,10 +6080,13 @@ fn resolve_user(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
 
 fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
     let text = super::hostopts::user_db("/etc/passwd").ok()??;
-    text.lines().find_map(|l| {
+    for l in text.lines() {
         let f: Vec<&str> = l.split(':').collect();
-        (f.get(2)?.parse::<u32>().ok()? == uid).then(|| f.get(3)?.parse().ok()).flatten()
-    })
+        if f.get(2).and_then(|s| super::hostopts::parse_strict_id(s)) == Some(uid) {
+            return f.get(3).and_then(|s| super::hostopts::parse_strict_id(s));
+        }
+    }
+    None
 }
 
 /// Docker's error for a command that names no program on `$PATH`.

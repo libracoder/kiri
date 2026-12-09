@@ -17,17 +17,25 @@ fn expansion_cap(compressed: u64) -> u64 {
 
 /// The largest /etc/passwd or /etc/group a view takes.
 const MAX_ETC_FILE: u64 = 1 << 20;
+/// Cumulative uncompressed byte budget across all uncached layers scanned for
+/// an image's `/etc/{passwd,group}` view.
+pub const MAX_IMAGE_ETC_SCAN_BYTES: u64 = 16 << 30;
+/// Cap tar entries scanned in a single layer during `/etc` extraction.
+const MAX_ETC_TAR_ENTRIES: usize = 500_000;
 
-/// A reader that fails once more than `left` bytes have come through.
+/// A reader that fails once more than `left` bytes have come through, and
+/// tracks total bytes read in a shared counter.
 struct Capped<R> {
     inner: R,
     left: u64,
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.left = self.left.checked_sub(n as u64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "layer expands too far"))?;
+        self.read.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(n)
     }
 }
@@ -36,12 +44,17 @@ impl<R: Read> Read for Capped<R> {
 /// zstd, or none), capped. The engine's own decoders, as the guest's: every
 /// zstd frame and gzip member, with their checks.
 pub fn open(blob: &Path) -> io::Result<Box<dyn Read>> {
+    open_with_budget(blob, u64::MAX).map(|(r, _)| r)
+}
+
+fn open_with_budget(blob: &Path, stack_budget: u64) -> io::Result<(Box<dyn Read>, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
     let format = kiri_image::diffid::sniff(blob)?;
     let file = fs::File::open(blob)?;
     let size = file.metadata()?.len();
     let r = BufReader::with_capacity(256 * 1024, file);
-    let left = expansion_cap(size);
-    Ok(Box::new(Capped { inner: kiri_zstd::tar_reader(format, r), left }))
+    let left = expansion_cap(size).min(stack_budget);
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    Ok((Box::new(Capped { inner: kiri_zstd::tar_reader(format, r), left, read: read.clone() }), read))
 }
 
 /// `sha256:<hex>` of the blob's uncompressed tar (the store's
@@ -110,52 +123,72 @@ fn parts(p: &Path) -> Option<Vec<String>> {
 }
 
 /// Reads one layer's /etc/passwd and /etc/group story.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn etc_layer(blob: &Path) -> io::Result<EtcLayer> {
+    let mut budget = u64::MAX;
+    etc_layer_bounded(blob, &mut budget)
+}
+
+/// Reads one layer's /etc/passwd and /etc/group story while deducting decoded
+/// bytes from a cumulative per-image `budget` and capping tar entry count.
+pub fn etc_layer_bounded(blob: &Path, budget: &mut u64) -> io::Result<EtcLayer> {
     let mut out = EtcLayer::default();
-    let mut archive = tar::Archive::new(open(blob)?);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let Some(p) = parts(&entry.path()?) else { continue };
-        let names: Vec<&str> = p.iter().map(String::as_str).collect();
-        let kind = entry.header().entry_type();
-        match names.as_slice() {
-            // An opaque root or /etc, or /etc whited out: the lower ones go.
-            [".wh..wh..opq"] | ["etc", ".wh..wh..opq"] | [".wh.etc"] => {
-                out.hides_passwd = true;
-                out.hides_group = true;
+    let (reader, read_counter) = open_with_budget(blob, *budget)?;
+    let mut archive = tar::Archive::new(reader);
+    let mut entries = 0usize;
+    let res = (|| -> io::Result<()> {
+        for entry in archive.entries()? {
+            entries += 1;
+            if entries > MAX_ETC_TAR_ENTRIES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "layer exceeds maximum tar entry count"));
             }
-            // /etc made something other than a directory.
-            ["etc"] if !kind.is_dir() => {
-                out.hides_passwd = true;
-                out.hides_group = true;
-                out.passwd = None;
-                out.group = None;
-                out.passwd_size = 0;
-                out.group_size = 0;
-            }
-            ["etc", ".wh.passwd"] => (out.hides_passwd, out.passwd_size) = (true, 0),
-            ["etc", ".wh.group"] => (out.hides_group, out.group_size) = (true, 0),
-            ["etc", f @ ("passwd" | "group")] => {
-                let size = if kind.is_file() { entry.size() } else { 0 };
-                *(if *f == "passwd" { &mut out.passwd_size } else { &mut out.group_size }) = size;
-                let slot = if *f == "passwd" { &mut out.passwd } else { &mut out.group };
-                if kind.is_file() && entry.size() <= MAX_ETC_FILE {
-                    let mut data = Vec::with_capacity(entry.size() as usize);
-                    (&mut entry).take(MAX_ETC_FILE).read_to_end(&mut data)?;
-                    *slot = Some(data);
-                } else {
-                    // A link or something huge: not a file a view can hold.
-                    *slot = None;
-                }
-                if *f == "passwd" {
+            let mut entry = entry?;
+            let Some(p) = parts(&entry.path()?) else { continue };
+            let names: Vec<&str> = p.iter().map(String::as_str).collect();
+            let kind = entry.header().entry_type();
+            match names.as_slice() {
+                // An opaque root or /etc, or /etc whited out: the lower ones go.
+                [".wh..wh..opq"] | ["etc", ".wh..wh..opq"] | [".wh.etc"] => {
                     out.hides_passwd = true;
-                } else {
                     out.hides_group = true;
                 }
+                // /etc made something other than a directory.
+                ["etc"] if !kind.is_dir() => {
+                    out.hides_passwd = true;
+                    out.hides_group = true;
+                    out.passwd = None;
+                    out.group = None;
+                    out.passwd_size = 0;
+                    out.group_size = 0;
+                }
+                ["etc", ".wh.passwd"] => (out.hides_passwd, out.passwd_size) = (true, 0),
+                ["etc", ".wh.group"] => (out.hides_group, out.group_size) = (true, 0),
+                ["etc", f @ ("passwd" | "group")] => {
+                    let size = if kind.is_file() { entry.size() } else { 0 };
+                    *(if *f == "passwd" { &mut out.passwd_size } else { &mut out.group_size }) = size;
+                    let slot = if *f == "passwd" { &mut out.passwd } else { &mut out.group };
+                    if kind.is_file() && entry.size() <= MAX_ETC_FILE {
+                        let mut data = Vec::with_capacity(entry.size() as usize);
+                        (&mut entry).take(MAX_ETC_FILE).read_to_end(&mut data)?;
+                        *slot = Some(data);
+                    } else {
+                        // A link or something huge: not a file a view can hold.
+                        *slot = None;
+                    }
+                    if *f == "passwd" {
+                        out.hides_passwd = true;
+                    } else {
+                        out.hides_group = true;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
+        Ok(())
+    })();
+    let spent = read_counter.load(std::sync::atomic::Ordering::Relaxed);
+    *budget = budget.saturating_sub(spent);
+    res?;
     Ok(out)
 }
 

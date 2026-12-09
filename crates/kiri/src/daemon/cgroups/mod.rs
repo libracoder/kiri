@@ -67,12 +67,18 @@ pub fn slice_to_cgroup_path(slice: &str) -> Result<String, String> {
     }
     if !stem
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'\\'))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'\\'))
     {
         return Err(format!("invalid characters in systemd slice {slice:?}"));
     }
     if stem.contains("..") {
         return Err(format!("invalid systemd slice {slice:?}"));
+    }
+    // Reject reserved host system/user/init slices so a CRI client cannot
+    // place pod scopes directly into host daemon or user session slices.
+    let root_part = stem.split('-').next().unwrap_or("");
+    if matches!(root_part, "system" | "user" | "init") {
+        return Err(format!("reserved systemd slice {slice:?} is not allowed"));
     }
     let mut path = String::new();
     let mut prefix = String::new();
@@ -127,6 +133,9 @@ pub fn parse_systemd_slice(raw: &str) -> Result<(String, String), String> {
         && last.ends_with(".slice")
     {
         let expected = slice_to_cgroup_path(last)?;
+        if norm != expected {
+            return Err(format!("invalid systemd slice path {raw:?}: expected {expected}"));
+        }
         return Ok((last.to_owned(), expected));
     }
     // Valid non-slice cgroupfs path (e.g. `/kiri-pods/restart-test`): place under
@@ -370,5 +379,21 @@ mod tests {
             "kubepods-burstable-pod1.slice"
         );
         assert_eq!(slice_for_container("custom.slice", false), "custom.slice");
+    }
+
+    #[test]
+    fn rejects_reserved_and_mismatched_systemd_slices() {
+        for bad in [
+            "system.slice",
+            "system-sshd.slice",
+            "user.slice",
+            "user-1000.slice",
+            "init.slice",
+            "foo@bar.slice",
+            "/system.slice",
+            "/wrong/kubepods.slice",
+        ] {
+            assert!(parse_systemd_slice(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 }

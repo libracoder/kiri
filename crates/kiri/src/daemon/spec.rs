@@ -405,7 +405,16 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
 
     // Devices and their cgroup rules.
     let masked_empty = !set(&l["maskedPaths"]);
-    let privileged = masked_empty && keep & cap_bit("SYS_ADMIN")? != 0 && (s.is_null() || allow_all);
+    let readonly_empty = !set(&l["readonlyPaths"]);
+    let has_allow_all_dev = l["resources"]["devices"].as_array().is_some_and(|ds| {
+        ds.iter()
+            .any(|d| d["allow"].as_bool() == Some(true) && d["type"].as_str().unwrap_or("a") == "a")
+    });
+    let privileged = masked_empty
+        && readonly_empty
+        && has_allow_all_dev
+        && keep & cap_bit("SYS_ADMIN")? != 0
+        && (s.is_null() || allow_all);
     if masked_empty && !privileged {
         return no("linux.maskedPaths: Kiri's hardening is a floor; an empty list is accepted only for a privileged container");
     }
@@ -419,6 +428,14 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     for d in l["devices"].as_array().into_iter().flatten() {
         only(d, &["path", "type", "major", "minor", "fileMode", "uid", "gid"], "linux.devices[]")?;
         let path = d["path"].as_str().unwrap_or_default();
+        if !privileged
+            && (!path.starts_with("/dev/")
+                || path == "/dev/"
+                || path.contains(['\t', '\n', '\r', '\0'])
+                || std::path::Path::new(path).components().any(|c| matches!(c, std::path::Component::ParentDir)))
+        {
+            return no(format!("linux.devices: path {path:?} must be a clean device path under /dev"));
+        }
         match d["type"].as_str().unwrap_or_default() {
             "c" | "u" => devices.push(json!({"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rwm"})),
             "b" if privileged => {}
@@ -446,6 +463,9 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
             "a" | "b" if privileged => continue,
             "a" => return no("linux.resources.devices: allowing every device needs a privileged container"),
             "b" => return no("linux.resources.devices: block devices need a privileged container"),
+            "c" if !privileged && major.is_none() => {
+                return no("linux.resources.devices: wildcard character device rule needs a privileged container");
+            }
             "c" => {}
             other => return no(format!("linux.resources.devices: unknown type {other:?}")),
         }
@@ -761,6 +781,7 @@ mod tests {
         let mut p = ctr_default();
         p["linux"]["maskedPaths"] = json!([]);
         p["linux"]["readonlyPaths"] = json!([]);
+        p["linux"]["resources"]["devices"] = json!([{"allow": true, "type": "a", "access": "rwm"}]);
         p["linux"]["rootfsPropagation"] = json!("rshared");
         for set in ["bounding", "effective", "permitted"] {
             p["process"]["capabilities"][set] = json!(["CAP_SYS_ADMIN"]);
@@ -821,5 +842,37 @@ mod tests {
         assert!(refused(|s| s["linux"]["resources"]["unified"] = json!({"memory.oom.group": "2"})).contains("memory.oom.group"));
         assert!(refused(|s| s["linux"]["resources"]["unified"] = json!({"memory.low": "-5"})).contains("memory.low"));
         assert!(refused(|s| s["linux"]["resources"]["unified"] = json!({"io.max": "8:0 rbps=1048576"})).contains("not supported"));
+    }
+
+    #[test]
+    fn security_audit_spec_regressions() {
+        // H6: partial privileged (no allow-all device rule) must NOT promote to privileged
+        // and therefore refuses empty maskedPaths.
+        let mut partial = ctr_default();
+        partial["linux"]["maskedPaths"] = json!([]);
+        partial["linux"]["readonlyPaths"] = json!([]);
+        partial["linux"]["seccomp"] = serde_json::Value::Null;
+        for set in ["bounding", "effective", "permitted"] {
+            partial["process"]["capabilities"][set] = json!(["CAP_SYS_ADMIN"]);
+        }
+        let err = lower(&partial, owner(), "x").unwrap_err();
+        assert!(err.to_string().contains("maskedPaths"), "unexpected error: {err}");
+
+        // H7: wildcard char device rule refused for unprivileged container.
+        assert!(refused(|s| {
+            s["linux"]["resources"]["devices"] = json!([{"allow": true, "type": "c", "access": "rwm"}]);
+        })
+        .contains("wildcard"));
+
+        // C1: unprivileged linux.devices path must be clean and strictly beneath /dev/.
+        for bad in ["/dev/", "/etc/shadow", "/dev/../etc/passwd"] {
+            assert!(
+                refused(|s| {
+                    s["linux"]["devices"] = json!([{"path": bad, "type": "c", "major": 1, "minor": 3}]);
+                })
+                .contains("under /dev"),
+                "device path {bad:?} must fail"
+            );
+        }
     }
 }

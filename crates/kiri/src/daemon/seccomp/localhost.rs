@@ -192,15 +192,58 @@ fn uids(v: &str) -> Option<Vec<u32>> {
 /// The roots in `cri.toml`, read now; no file gives the defaults.
 #[cfg(target_os = "linux")]
 pub fn config() -> Result<Vec<Root>, String> {
-    config_at(std::path::Path::new(CONFIG))
+    config_at_checked(std::path::Path::new(CONFIG), true)
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn config_at(path: &std::path::Path) -> Result<Vec<Root>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => config_from(Some(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => config_from(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    #[cfg(target_os = "linux")]
+    {
+        config_at_checked(path, false)
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match std::fs::read_to_string(path) {
+            Ok(text) => config_from(Some(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => config_from(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn config_at_checked(path: &std::path::Path, require_root: bool) -> Result<Vec<Root>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return config_from(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let md = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !md.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if require_root && md.uid() != 0 {
+        return Err(format!("{}: must be owned by root (uid {})", path.display(), md.uid()));
+    }
+    if md.mode() & 0o022 != 0 {
+        return Err(format!("{}: writable by group or others", path.display()));
+    }
+    let mut text = String::new();
+    f.by_ref()
+        .take(MAX_PROFILE + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_PROFILE {
+        return Err(format!("{}: larger than {MAX_PROFILE} bytes", path.display()));
+    }
+    config_from(Some(&text))
 }
 
 /// A reference's text: an absolute path without `.` or `..`.
@@ -325,19 +368,21 @@ mod walk {
     pub fn load(top: &str, above: &[u32], roots: &[Root], reference: &str) -> Result<Value, String> {
         check_reference(reference)?;
         let name = || format!("seccomp profile {reference:?}");
-        // Where the reference leads, its links followed: nothing is read.
-        let target = open_path(libc::AT_FDCWD, reference, 0, RESOLVE_NO_MAGICLINKS).map_err(|e| match e.raw_os_error() {
-            Some(libc::ENOENT) => format!("{}: no such file", name()),
-            Some(libc::ELOOP) => format!("{}: too many links, or a magic link, on its path", name()),
-            Some(libc::ENOSYS) => format!("{}: reading it needs openat2 (Linux 5.6 or later)", name()),
-            _ => format!("{}: {e}", name()),
-        })?;
-        let led_to = stat(&target).map_err(|e| format!("{}: {e}", name()))?;
-        let resolved = path_of(&target).map_err(|e| format!("{}: {e}", name()))?;
+        let outside_err = || {
+            let first = roots.first().map_or(super::DEFAULT_ROOT, |r| r.path.as_str());
+            let others = if roots.len() > 1 { " and every trusted root" } else { "" };
+            format!("{} is outside the seccomp root {first}{others} (seccomp_root and [[{}]] in {CONFIG})", name(), super::TRUSTED)
+        };
 
-        // The root it lies beneath, each root as it is reached now.
-        let mut found: Option<(&Root, String, OwnedFd)> = None;
+        // Resolve configured roots first so invalid roots (like `/` -> "leads to /")
+        // are always caught and so we can distinguish in-root missing files from
+        // out-of-root paths without exposing a host-wide path-existence oracle.
+        let mut resolved_roots: Vec<(&Root, String, OwnedFd)> = Vec::new();
+        let mut syntax_in_root = false;
         for r in roots {
+            if below(&r.path, reference).is_some() {
+                syntax_in_root = true;
+            }
             let fd = match open_path(libc::AT_FDCWD, &r.path, libc::O_DIRECTORY, RESOLVE_NO_MAGICLINKS) {
                 Ok(fd) => fd,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
@@ -347,14 +392,33 @@ mod walk {
             if real == "/" {
                 return Err(format!("seccomp root {} leads to /: profiles are read only from a directory kept for them", r.path));
             }
+            if below(&real, reference).is_some() {
+                syntax_in_root = true;
+            }
+            resolved_roots.push((r, real, fd));
+        }
+
+        // Where the reference leads, its links followed: nothing is read.
+        let target = open_path(libc::AT_FDCWD, reference, 0, RESOLVE_NO_MAGICLINKS).map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOENT) if !syntax_in_root => outside_err(),
+            Some(libc::ENOENT) => format!("{}: no such file", name()),
+            Some(libc::ELOOP) => format!("{}: too many links, or a magic link, on its path", name()),
+            Some(libc::ENOSYS) => format!("{}: reading it needs openat2 (Linux 5.6 or later)", name()),
+            _ if !syntax_in_root => outside_err(),
+            _ => format!("{}: {e}", name()),
+        })?;
+        let led_to = stat(&target).map_err(|e| format!("{}: {e}", name()))?;
+        let resolved = path_of(&target).map_err(|e| format!("{}: {e}", name()))?;
+
+        // The longest root the resolved target lies beneath.
+        let mut found: Option<(&Root, String, OwnedFd)> = None;
+        for (r, real, fd) in resolved_roots {
             if below(&real, &resolved).is_some() && found.as_ref().is_none_or(|(_, f, _)| real.len() > f.len()) {
                 found = Some((r, real, fd));
             }
         }
         let Some((root, real, root_fd)) = found else {
-            let first = roots.first().map_or(super::DEFAULT_ROOT, |r| r.path.as_str());
-            let others = if roots.len() > 1 { " and every trusted root" } else { "" };
-            return Err(format!("{} is outside the seccomp root {first}{others} (seccomp_root and [[{}]] in {CONFIG})", name(), super::TRUSTED));
+            return Err(outside_err());
         };
 
         // From the top down to the root, one name at a time.
@@ -477,6 +541,11 @@ mod tests {
         std::fs::remove_dir(&at).unwrap();
         assert_eq!(config_at(&at).unwrap(), [root(DEFAULT_ROOT, &[0])]);
         std::fs::write(&at, "seccomp_root = \"/srv/k\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         assert_eq!(config_at(&at).unwrap(), [root("/srv/k", &[0])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -695,5 +764,26 @@ mod tests {
         assert!(walk::load("/", &[0], &proc, "/proc/self/status").unwrap_err().contains("procfs"));
         let sys = [root("/sys/kernel", &[0])];
         assert!(walk::load("/", &[0], &sys, "/sys/kernel/uevent_seqnum").unwrap_err().contains("sysfs"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn outside_root_does_not_leak_path_existence_and_config_rejects_writable() {
+        let t = Tree::new("oracle");
+        t.dir("k");
+        let roots = [root(&t.at("k"), &[t.me])];
+        // Non-existent path outside root must return the exact same "outside the seccomp root"
+        // error as an existing path outside root (no arbitrary host path existence oracle).
+        let err_missing = t.load(&roots, &t.at("definitely-missing.json")).unwrap_err();
+        assert!(err_missing.contains("outside the seccomp root"), "{err_missing}");
+        assert!(!err_missing.contains("no such file"), "{err_missing}");
+
+        // Group/world-writable cri.toml must be refused.
+        let cfg = std::path::PathBuf::from(t.at("cri.toml"));
+        std::fs::write(&cfg, "seccomp_root = \"/srv/k\"\n").unwrap();
+        t.mode("cri.toml", 0o664);
+        assert!(config_at_checked(&cfg, false).unwrap_err().contains("writable"));
+        t.mode("cri.toml", 0o644);
+        assert_eq!(config_at_checked(&cfg, false).unwrap(), [root("/srv/k", &[0])]);
     }
 }

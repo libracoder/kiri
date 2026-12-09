@@ -124,11 +124,20 @@ impl CriLog {
 
 #[allow(clippy::result_large_err)]
 fn open_log(o: &Opener, path: &str) -> Result<Endpoint, tonic::Status> {
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(tonic::Status::invalid_argument(format!("invalid log path {path:?}")));
+    }
     // The kubelet makes the pod's log directory; crictl's users often do
     // not: made as the client, in its own file system.
     if matches!(o.peer.kind, crate::daemon::peer::Kind::HostOtherKernel | crate::daemon::peer::Kind::HostSameKernel)
-        && let Some(dir) = std::path::Path::new(path).parent()
+        && let Some(dir) = p.parent()
     {
+        if let Ok(md) = std::fs::symlink_metadata(dir)
+            && (md.file_type().is_symlink() || !md.is_dir())
+        {
+            return Err(tonic::Status::permission_denied(format!("log directory {} is not a real directory", dir.display())));
+        }
         let _ = crate::daemon::containerd::taskio::as_peer(&o.peer, || std::fs::create_dir_all(dir));
     }
     o.log(path)

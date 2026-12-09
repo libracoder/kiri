@@ -368,13 +368,14 @@ pub fn mounts(ctx: &Ctx, ns: &str, key: &str, peer: Option<&Peer>) -> Result<Vec
 /// Each layer's /etc story, bottom first, from the cache or by reading it.
 fn etc_stack(ctx: &Ctx, layers: &[String]) -> Result<Vec<layerfs::EtcLayer>, Error> {
     let mut stack = Vec::new();
+    let mut budget = layerfs::MAX_IMAGE_ETC_SCAN_BYTES;
     for d in layers {
         let cached = etc_cache().lock().unwrap_or_else(|e| e.into_inner()).get(d).cloned();
         let l = match cached {
             Some(l) => l,
             None => {
                 let path = ctx.engine.store.blob_path(d)?;
-                let l = layerfs::etc_layer(&path).map_err(|e| Error::Io(format!("layer {d}: {e}")))?;
+                let l = layerfs::etc_layer_bounded(&path, &mut budget).map_err(|e| Error::Io(format!("layer {d}: {e}")))?;
                 let mut c = etc_cache().lock().unwrap_or_else(|e| e.into_inner());
                 if c.len() > 4096 {
                     c.clear();

@@ -193,6 +193,13 @@ pub struct CtrRec {
     pub ipc_pod: bool,
     #[serde(default)]
     pub ipc_host: bool,
+    /// Per-device validated cgroup permissions (`(host_path, perms)`), propagated
+    /// to `HostConfig.Devices` at start so CRI `"r"` never escalates to `"rwm"` (C1).
+    #[serde(default)]
+    pub device_perms: Vec<(String, String)>,
+    /// Validated SELinux `label=...` security_opt entries from CRI `selinux_options` (H5).
+    #[serde(default)]
+    pub selinux_opts: Vec<String>,
     /// Engine state persisted at create for restart adoption and layer
     /// retention (Piece 3r-1, design.md K13).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -217,8 +224,23 @@ pub struct Store {
     recs: Mutex<Records>,
 }
 
+fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 fn load_or_quarantine(path: &Path) -> Option<Records> {
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_nofollow(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return None,
@@ -283,11 +305,29 @@ impl Store {
         let bytes = serde_json::to_vec(r).map_err(|e| Status::internal(format!("serialize cri store: {e}")))?;
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Status::internal(format!("create cri store dir: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let tmp = file.with_extension("json.tmp");
         let prev = file.with_extension("json.prev");
         let write_tmp = (|| -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
+            let _ = std::fs::remove_file(&tmp);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
             f.write_all(&bytes)?;
             f.sync_all()?;
             Ok(())
