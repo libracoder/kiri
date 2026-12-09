@@ -9318,7 +9318,20 @@ fn seed_durable_unpacked_map(
 /// `name:tag@digest` by the platform manifest's digest or the index's it was
 /// pulled by.
 fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
+    // Digest-addressed lookups must never match a spoofed `i.name` tag:
+    // - `sha256:<hex>` resolves strictly by image config/manifest/index digest.
+    // - `repo@sha256:<hex>` resolves strictly via `Image::matches` (verified digest).
+    if name.starts_with("sha256:") {
+        return images
+            .into_iter()
+            .find(|i| i.config_digest == name || i.digest == name || i.index_digest.as_deref() == Some(name));
+    }
     let reference = kiri_image::Reference::parse(name).ok();
+    if name.contains("@sha256:") {
+        return images
+            .into_iter()
+            .find(|i| reference.as_ref().is_some_and(|r| i.matches(r)));
+    }
     let short = reference.as_ref().map(|r| r.short()).unwrap_or_else(|| name.to_owned());
     images.into_iter().find(|i| {
         i.name == short

@@ -938,13 +938,21 @@ impl Plugins {
 
         match PluginProc::start(&manifest, &dir, &settings, spawner.as_ref(), on_call, on_log) {
             Ok(proc) => {
+                let mut still_on = false;
                 if let Ok(mut g) = self.inner.lock() {
                     if let Some(inst) = g.installed.get_mut(id) {
-                        inst.state = "ready".into();
-                        inst.error.clear();
+                        if inst.on {
+                            still_on = true;
+                            inst.state = "ready".into();
+                            inst.error.clear();
+                            g.procs.insert(id.to_owned(), Arc::clone(&proc));
+                            broadcast_plugins_locked(&mut g);
+                        }
                     }
-                    g.procs.insert(id.to_owned(), Arc::clone(&proc));
-                    broadcast_plugins_locked(&mut g);
+                }
+                if !still_on {
+                    proc.stop();
+                    return Err("plugin was disabled or removed while starting".into());
                 }
                 Ok(proc)
             }
@@ -1407,12 +1415,15 @@ fn keychain_get(plugin_id: &str, key: &str) -> Option<String> {
 pub fn folder_sha256(dir: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
-    fn walk(cur: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    fn walk(cur: &Path, is_root: bool, files: &mut Vec<PathBuf>) -> io::Result<()> {
         let mut ents: Vec<_> = fs::read_dir(cur)?.flatten().collect();
         ents.sort_by_key(|e| e.file_name());
         for ent in ents {
             let name = ent.file_name();
-            if name.to_str().is_some_and(|s| PLUGIN_SKIP_NAMES.contains(&s) || s == bundle::SIG_FILE) {
+            if name
+                .to_str()
+                .is_some_and(|s| PLUGIN_SKIP_NAMES.contains(&s) || (is_root && s == bundle::SIG_FILE))
+            {
                 continue;
             }
             let p = ent.path();
@@ -1421,7 +1432,7 @@ pub fn folder_sha256(dir: &Path) -> Result<String, String> {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("symlink not allowed: {}", p.display())));
             }
             if ft.is_dir() {
-                walk(&p, files)?;
+                walk(&p, false, files)?;
             } else if ft.is_file() {
                 if files.len() >= MAX_PLUGIN_FILES {
                     return Err(io::Error::other("plugin folder exceeds file count limit"));
@@ -1433,7 +1444,7 @@ pub fn folder_sha256(dir: &Path) -> Result<String, String> {
     }
 
     let mut files = Vec::new();
-    walk(dir, &mut files).map_err(|e| format!("failed to hash {}: {e}", dir.display()))?;
+    walk(dir, true, &mut files).map_err(|e| format!("failed to hash {}: {e}", dir.display()))?;
     files.sort();
     let mut h = Sha256::new();
     let mut total = 0u64;

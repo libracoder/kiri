@@ -138,6 +138,75 @@ fn status_of(e: Error) -> (u16, String) {
 /// Docker's API has nothing that changes the engine's own settings.
 const CONTAINER_MAY: &[(&str, &str)] = &[("POST", "/kiri/wake")];
 
+/// Returns `true` if `id` resolves to an active or labeled Kiri plugin container.
+/// Checked by both the in-memory registry and the immutable host-only `kiri.plugin` label
+/// so renaming a container can never bypass isolation.
+fn is_protected_plugin_container(engine: &Engine, id: &str) -> bool {
+    let clean = id.trim();
+    !clean.is_empty()
+        && engine
+            .with(clean, |c| {
+                crate::plugins::runtime::is_plugin_container(&c.name)
+                    || c.spec.labels.get("kiri.plugin").is_some()
+            })
+            .unwrap_or(false)
+}
+
+/// Returns `true` if a non-host caller (`Caller::Container` or `Caller::Wsl`) is trying
+/// to inspect, mutate, rename, export, commit, attach networks to, or join namespaces of
+/// a Kiri plugin container. Runs before `ops::route` so no route can bypass it.
+fn targets_protected_plugin_container(req: &Request, engine: &Engine, m: &str, p: &str) -> bool {
+    if let Some(rest) = p.strip_prefix("/containers/") {
+        let (id, _) = rest.split_once('/').unwrap_or((rest, ""));
+        if !matches!(id, "" | "json" | "create" | "prune") && is_protected_plugin_container(engine, id) {
+            return true;
+        }
+    }
+    if let Some(rest) = p.strip_prefix("/kiri/containers/") {
+        let (id, _) = rest.split_once('/').unwrap_or((rest, ""));
+        if !id.is_empty() && is_protected_plugin_container(engine, id) {
+            return true;
+        }
+    }
+    if m == "POST" && p == "/commit" {
+        if let Some(id) = req.query("container") {
+            if is_protected_plugin_container(engine, id) {
+                return true;
+            }
+        }
+    }
+    if m == "POST" && p.starts_with("/networks/") && (p.ends_with("/connect") || p.ends_with("/disconnect")) {
+        if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+            if let Some(id) = v["Container"].as_str() {
+                if is_protected_plugin_container(engine, id) {
+                    return true;
+                }
+            }
+        }
+    }
+    if m == "POST" && p == "/containers/create" {
+        if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+            let hc = &v["HostConfig"];
+            for field in ["PidMode", "NetworkMode", "IpcMode", "UTSMode"] {
+                if let Some(target) = hc[field].as_str().and_then(|s| s.strip_prefix("container:")) {
+                    if is_protected_plugin_container(engine, target) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(arr) = hc["VolumesFrom"].as_array() {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    let target = item.split(':').next().unwrap_or(item);
+                    if is_protected_plugin_container(engine, target) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether a container's connection may make this request.
 fn container_may(method: &str, path: &str) -> bool {
     if path == "/kiri/plugins" || path.starts_with("/kiri/plugins/") {
@@ -194,6 +263,13 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
     if super::storage::moving() && !matches!(m, "GET" | "HEAD") {
         super::storage::refuse_while_moving(w)?;
         return Ok(Next::Close);
+    }
+    // Enforce plugin container isolation before ops::route and all other routes so
+    // non-host callers can never rename, export, commit, attach networks to, exec into,
+    // or join namespaces of a Kiri plugin container.
+    if !matches!(caller, Caller::Host) && targets_protected_plugin_container(req, engine, m, p) {
+        http::error(w, 403, "plugin containers cannot be accessed from containers or WSL")?;
+        return Ok(Next::KeepAlive);
     }
     if let Some(done) = super::ops::route(req, engine, caller, w) {
         return done;
@@ -1049,8 +1125,15 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<(), Error> 
         return Err(Error::BadRequest("repository name must have at least one component".into()));
     }
     let tag = req.query("tag").filter(|t| !t.is_empty()).unwrap_or("latest");
+    if tag.contains('@') || repo.contains('@') {
+        return Err(Error::BadRequest("image tag cannot contain '@'".into()));
+    }
     let full = format!("{repo}:{tag}");
-    let name = Reference::parse(&full).map(|r| r.short()).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?;
+    let parsed = Reference::parse(&full).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?;
+    let name = parsed.short();
+    if name.starts_with("sha256:") || name.contains('@') || name == "kiri-plugin" || name.starts_with("kiri-plugin/") {
+        return Err(Error::BadRequest(format!("cannot tag image into reserved reference `{name}`")));
+    }
     engine.store.put_image(i.tagged(name.clone()))?;
     engine.prune_layers();
     engine.emit_image("tag", &i.config_digest, &name);
