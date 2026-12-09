@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 
 use crate::client;
 
-use super::{load_manifest, manifest};
+use super::{bundle, load_manifest, manifest};
 
 const USAGE: &str = "\
 usage: kiri plugin ls                      installed plugins, their state and places
-       kiri plugin install PATH [--yes]    shows the prompt, asks, installs
+       kiri plugin install PATH [--yes]    installs a plugin folder or .kpkg bundle
        kiri plugin rm NAME
        kiri plugin on NAME | off NAME
        kiri plugin show NAME               the manifest's places and permission lines
@@ -20,6 +20,9 @@ usage: kiri plugin ls                      installed plugins, their state and pl
        kiri plugin activity [NAME]
        kiri plugin check [PATH]            reads kiri-plugin.toml and says what is wrong
        kiri plugin new NAME [--container]  a starter folder: manifest and program
+       kiri plugin keygen [--out PATH]     generate an Ed25519 publisher signing keypair
+       kiri plugin sign [DIR] [--key PATH] sign a plugin folder (writes kiri-plugin.sig)
+       kiri plugin pack [DIR] [--out FILE] [--key PATH]  pack a .kpkg bundle
        kiri plugin NAME COMMAND [ARGS...]  a plugin's own command";
 
 pub fn run(args: &[String]) -> i32 {
@@ -36,6 +39,9 @@ pub fn run(args: &[String]) -> i32 {
         "ls" | "list" => cmd_ls(),
         "check" => cmd_check(rest.first().map(String::as_str)),
         "new" => cmd_new(rest),
+        "keygen" => cmd_keygen(rest),
+        "sign" => cmd_sign(rest),
+        "pack" => cmd_pack(rest),
         "install" => cmd_install(rest),
         "rm" | "remove" => cmd_simple_id(rest, "DELETE", ""),
         "on" => cmd_simple_id(rest, "POST", "/on"),
@@ -150,6 +156,12 @@ fn cmd_install(args: &[String]) -> i32 {
         p["version"].as_str().unwrap_or(""),
         p["runs"].as_str().unwrap_or("wasm")
     );
+    let pk = p["pubkey"].as_str().unwrap_or("");
+    if pk.is_empty() {
+        println!("Signature: Unsigned (local)");
+    } else {
+        println!("Signature: Signed ({pk})");
+    }
     println!("It will be able to:");
     if let Some(perms) = p["perms"].as_array() {
         for line in perms {
@@ -545,4 +557,118 @@ pub extern "C" fn kiri_handle(ptr: i32, len: i32) -> i64 {
         )?;
     }
     Ok(())
+}
+
+fn cmd_keygen(args: &[String]) -> i32 {
+    let mut out = bundle::default_key_path();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--out" || args[i] == "-o" {
+            let Some(p) = args.get(i + 1) else {
+                eprintln!("usage: kiri plugin keygen [--out PATH]");
+                return 2;
+            };
+            out = PathBuf::from(p);
+            i += 2;
+        } else {
+            eprintln!("usage: kiri plugin keygen [--out PATH]");
+            return 2;
+        }
+    }
+    match bundle::keygen(&out) {
+        Ok(pubkey) => {
+            println!("Private key written to {} (mode 0600)", out.display());
+            println!("Public key: {pubkey}");
+            println!("Keep the private key secret. Submit the public key to register your publisher ID.");
+            0
+        }
+        Err(e) => {
+            eprintln!("kiri: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_sign(args: &[String]) -> i32 {
+    let mut dir = PathBuf::from(".");
+    let mut key = bundle::default_key_path();
+    let mut i = 0;
+    let mut saw_dir = false;
+    while i < args.len() {
+        if args[i] == "--key" || args[i] == "-k" {
+            let Some(p) = args.get(i + 1) else {
+                eprintln!("usage: kiri plugin sign [DIR] [--key PATH]");
+                return 2;
+            };
+            key = PathBuf::from(p);
+            i += 2;
+        } else if !saw_dir && !args[i].starts_with('-') {
+            dir = PathBuf::from(&args[i]);
+            saw_dir = true;
+            i += 1;
+        } else {
+            eprintln!("usage: kiri plugin sign [DIR] [--key PATH]");
+            return 2;
+        }
+    }
+    match bundle::sign_dir(&dir, &key) {
+        Ok(res) => {
+            println!("Signed {} {} -> {}", res.id, res.version, res.sig_path.display());
+            println!("  digest: {}", res.digest);
+            println!("  pubkey: {}", res.pubkey);
+            0
+        }
+        Err(e) => {
+            eprintln!("kiri: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_pack(args: &[String]) -> i32 {
+    let mut dir = PathBuf::from(".");
+    let mut out: Option<PathBuf> = None;
+    let mut key: Option<PathBuf> = None;
+    let mut i = 0;
+    let mut saw_dir = false;
+    while i < args.len() {
+        if args[i] == "--out" || args[i] == "-o" {
+            let Some(p) = args.get(i + 1) else {
+                eprintln!("usage: kiri plugin pack [DIR] [--out FILE.kpkg] [--key PATH]");
+                return 2;
+            };
+            out = Some(PathBuf::from(p));
+            i += 2;
+        } else if args[i] == "--key" || args[i] == "-k" {
+            let Some(p) = args.get(i + 1) else {
+                eprintln!("usage: kiri plugin pack [DIR] [--out FILE.kpkg] [--key PATH]");
+                return 2;
+            };
+            key = Some(PathBuf::from(p));
+            i += 2;
+        } else if !saw_dir && !args[i].starts_with('-') {
+            dir = PathBuf::from(&args[i]);
+            saw_dir = true;
+            i += 1;
+        } else {
+            eprintln!("usage: kiri plugin pack [DIR] [--out FILE.kpkg] [--key PATH]");
+            return 2;
+        }
+    }
+    match bundle::pack_dir(&dir, out.as_deref(), key.as_deref()) {
+        Ok(res) => {
+            println!("Packed {} {} -> {} ({} bytes)", res.id, res.version, res.out_path.display(), res.bytes);
+            println!("  digest: {}", res.digest);
+            if let Some(pk) = res.pubkey {
+                println!("  pubkey: {pk}");
+            } else {
+                println!("  pubkey: unsigned (pass --key PATH to sign)");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("kiri: {e}");
+            1
+        }
+    }
 }

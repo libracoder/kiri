@@ -4,6 +4,7 @@
 
 #[cfg(unix)]
 pub mod api;
+pub mod bundle;
 pub mod cli;
 pub mod manifest;
 pub mod runtime;
@@ -90,6 +91,8 @@ struct PersistedPlugin {
     shares: BTreeMap<String, Value>,
     #[serde(default)]
     digest: String,
+    #[serde(default)]
+    pubkey: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -110,6 +113,7 @@ struct Installed {
     status: Option<Value>,
     shares: BTreeMap<String, Value>,
     digest: String,
+    pubkey: String,
     screenshots: Vec<String>,
 }
 
@@ -215,6 +219,11 @@ impl Plugins {
                 "off"
             };
             let digest = if p.digest.is_empty() { folder_sha256(&dir).unwrap_or_default() } else { p.digest };
+            let pubkey = if p.pubkey.is_empty() {
+                bundle::verify_dir(&dir, &m.id, &m.version, &digest).ok().flatten().unwrap_or_default()
+            } else {
+                p.pubkey
+            };
             let screenshots = load_screenshots(&dir, &m.screenshots);
             installed.insert(
                 p.id.clone(),
@@ -230,6 +239,7 @@ impl Plugins {
                     status: if p.on { p.status } else { None },
                     shares: if p.on { p.shares } else { BTreeMap::new() },
                     digest,
+                    pubkey,
                     screenshots,
                 },
             );
@@ -277,28 +287,51 @@ impl Plugins {
         }
     }
 
-    /// Preview a plugin folder without installing it (for the install prompt).
+    /// Preview a plugin folder or `.kpkg` bundle without installing it (for the install prompt).
     pub fn prompt(&self, path: &Path) -> Result<Value, String> {
-        let m = load_manifest(path)?;
-        let defaults = default_settings(&m);
-        let state = if m.run.is_none() { "static" } else { "off" };
-        let digest = folder_sha256(path)?;
-        let screenshots = load_screenshots(path, &m.screenshots);
-        let fake = Installed {
-            manifest: m,
-            dir: path.to_path_buf(),
-            on: false,
-            state: state.into(),
-            error: String::new(),
-            settings: defaults,
-            store: Map::new(),
-            counts: BTreeMap::new(),
-            status: None,
-            shares: BTreeMap::new(),
-            digest,
-            screenshots,
+        static PROMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut temp_dir: Option<PathBuf> = None;
+        let inspect_dir = if bundle::is_kpkg_path(path) {
+            let seq = PROMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = std::env::temp_dir().join(format!("kiri-kpkg-prompt-{}-{}-{seq}", std::process::id(), now_ms()));
+            let _ = fs::remove_dir_all(&tmp);
+            if let Err(e) = bundle::extract_kpkg(path, &tmp) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            temp_dir = Some(tmp.clone());
+            tmp
+        } else {
+            path.to_path_buf()
         };
-        Ok(plugin_json(&fake, None))
+        let res = (|| {
+            let m = load_manifest(&inspect_dir)?;
+            let defaults = default_settings(&m);
+            let state = if m.run.is_none() { "static" } else { "off" };
+            let digest = folder_sha256(&inspect_dir)?;
+            let pubkey = bundle::verify_dir(&inspect_dir, &m.id, &m.version, &digest)?.unwrap_or_default();
+            let screenshots = load_screenshots(&inspect_dir, &m.screenshots);
+            let fake = Installed {
+                manifest: m,
+                dir: inspect_dir.clone(),
+                on: false,
+                state: state.into(),
+                error: String::new(),
+                settings: defaults,
+                store: Map::new(),
+                counts: BTreeMap::new(),
+                status: None,
+                shares: BTreeMap::new(),
+                digest,
+                pubkey,
+                screenshots,
+            };
+            Ok(plugin_json(&fake, None))
+        })();
+        if let Some(tmp) = temp_dir {
+            let _ = fs::remove_dir_all(tmp);
+        }
+        res
     }
 
     /// Install (or update) a plugin from `path`.
@@ -306,9 +339,10 @@ impl Plugins {
         self.install_verified(path, None)
     }
 
-    /// Install (or update) a plugin from `path`, optionally verifying its SHA-256 digest.
-    /// Copies into an isolated staging directory first, then parses and hashes the staged
-    /// copy so the source cannot be swapped between verification and placement (no TOCTOU).
+    /// Install (or update) a plugin from `path` (folder or `.kpkg` bundle), optionally verifying
+    /// its SHA-256 digest and always verifying its Ed25519 signature when `kiri-plugin.sig` is present.
+    /// Copies/extracts into an isolated staging directory first, then parses, hashes, and verifies
+    /// the staged copy so the source cannot be swapped between verification and placement (no TOCTOU).
     pub fn install_verified(self: &Arc<Self>, path: &Path, expected_sha256: Option<&str>) -> Result<Value, String> {
         static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let t0 = Instant::now();
@@ -318,11 +352,18 @@ impl Plugins {
             .join("installed")
             .join(format!(".staging-{}-{}-{seq}", std::process::id(), now_ms()));
         let _ = fs::remove_dir_all(&stage);
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        if let Err(e) = copy_dir_all(path, &stage, &mut files, &mut bytes) {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(format!("failed to copy plugin folder: {e}"));
+        if bundle::is_kpkg_path(path) {
+            if let Err(e) = bundle::extract_kpkg(path, &stage) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("failed to extract .kpkg bundle: {e}"));
+            }
+        } else {
+            let mut files = 0usize;
+            let mut bytes = 0u64;
+            if let Err(e) = copy_dir_all(path, &stage, &mut files, &mut bytes) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("failed to copy plugin folder: {e}"));
+            }
         }
 
         let m = match load_manifest(&stage) {
@@ -334,6 +375,13 @@ impl Plugins {
         };
         let digest = match folder_sha256(&stage) {
             Ok(d) => d,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+        };
+        let pubkey = match bundle::verify_dir(&stage, &m.id, &m.version, &digest) {
+            Ok(pk) => pk.unwrap_or_default(),
             Err(e) => {
                 let _ = fs::remove_dir_all(&stage);
                 return Err(e);
@@ -384,6 +432,7 @@ impl Plugins {
                 let nn = &m.needs;
                 !prev.manifest.publisher.is_empty()
                     && prev.manifest.publisher == m.publisher
+                    && prev.pubkey == pubkey
                     && !(prev.manifest.run.is_none() && m.run.is_some())
                     && nn.sites.iter().all(|s| pn.sites.contains(s))
                     && ctr_rank(nn.containers.as_deref()) <= ctr_rank(pn.containers.as_deref())
@@ -433,6 +482,7 @@ impl Plugins {
                 status: None,
                 shares: BTreeMap::new(),
                 digest,
+                pubkey,
                 screenshots,
             };
             let v = plugin_json(&entry, g.secrets.get(&id));
@@ -1228,6 +1278,7 @@ impl Plugins {
                     status: i.status.clone(),
                     shares: i.shares.clone(),
                     digest: i.digest.clone(),
+                    pubkey: i.pubkey.clone(),
                 })
                 .collect(),
         };
@@ -1349,7 +1400,7 @@ pub fn folder_sha256(dir: &Path) -> Result<String, String> {
         ents.sort_by_key(|e| e.file_name());
         for ent in ents {
             let name = ent.file_name();
-            if name.to_str().is_some_and(|s| PLUGIN_SKIP_NAMES.contains(&s)) {
+            if name.to_str().is_some_and(|s| PLUGIN_SKIP_NAMES.contains(&s) || s == bundle::SIG_FILE) {
                 continue;
             }
             let p = ent.path();
@@ -1537,6 +1588,8 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
         "status": inst.status,
         "shares": inst.shares,
         "digest": inst.digest,
+        "pubkey": inst.pubkey,
+        "signed": !inst.pubkey.is_empty(),
     })
 }
 
@@ -2198,6 +2251,68 @@ type = "url"
         }
 
         let _ = plugins.remove("sec-upg");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boundary3_and_4_signed_kpkg_install_and_key_change_wipes_secrets() {
+        let root = std::env::temp_dir().join(format!("kiri-kpkg-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let plugins_dir = root.join("plugins");
+        let key_a = root.join("key-a.key");
+        let key_b = root.join("key-b.key");
+        let pub_a = bundle::keygen(&key_a).unwrap();
+        let pub_b = bundle::keygen(&key_b).unwrap();
+        assert_ne!(pub_a, pub_b);
+
+        let src_v1 = root.join("src-v1");
+        fs::create_dir_all(&src_v1).unwrap();
+        fs::write(src_v1.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src_v1.join(manifest::FILE),
+            "name = \"kpkg-sec\"\ntitle = \"Kpkg Sec\"\nversion = \"1.0.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\"]\n[[settings]]\nkey = \"tok\"\nlabel = \"Token\"\ntype = \"secret\"\n",
+        )
+        .unwrap();
+
+        let kpkg_v1 = root.join("kpkg-sec-1.0.0.kpkg");
+        let packed_v1 = bundle::pack_dir(&src_v1, Some(&kpkg_v1), Some(&key_a)).unwrap();
+
+        let plugins = Plugins::load(plugins_dir);
+        let prompt_v1 = plugins.prompt(&kpkg_v1).unwrap();
+        assert_eq!(prompt_v1["signed"], true);
+        assert_eq!(prompt_v1["pubkey"], pub_a);
+        assert_eq!(prompt_v1["digest"], packed_v1.digest);
+
+        plugins.install_verified(&kpkg_v1, Some(&packed_v1.digest)).unwrap();
+        plugins.set_settings("kpkg-sec", json!({ "tok": "secret-v1" }).as_object().unwrap()).unwrap();
+
+        // Same key upgrade preserves secret
+        let src_v2 = root.join("src-v2");
+        fs::create_dir_all(&src_v2).unwrap();
+        fs::write(src_v2.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src_v2.join(manifest::FILE),
+            "name = \"kpkg-sec\"\ntitle = \"Kpkg Sec\"\nversion = \"1.1.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\"]\n[[settings]]\nkey = \"tok\"\nlabel = \"Token\"\ntype = \"secret\"\n",
+        )
+        .unwrap();
+        let kpkg_v2 = root.join("kpkg-sec-1.1.0.kpkg");
+        let packed_v2 = bundle::pack_dir(&src_v2, Some(&kpkg_v2), Some(&key_a)).unwrap();
+        plugins.install_verified(&kpkg_v2, Some(&packed_v2.digest)).unwrap();
+        match plugins.handle_call("kpkg-sec", "settings.get", &json!({})) {
+            CallReply::Result(v) => assert_eq!(v["tok"], "secret-v1", "same-key upgrade must preserve secret"),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Different signing key (same publisher text & same perms!) MUST wipe secret
+        let kpkg_v3 = root.join("kpkg-sec-1.2.0.kpkg");
+        let packed_v3 = bundle::pack_dir(&src_v2, Some(&kpkg_v3), Some(&key_b)).unwrap();
+        plugins.install_verified(&kpkg_v3, Some(&packed_v3.digest)).unwrap();
+        match plugins.handle_call("kpkg-sec", "settings.get", &json!({})) {
+            CallReply::Result(v) => assert!(v["tok"].is_null() || v["tok"] == "", "signing key change must wipe secret, got: {v}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let _ = plugins.remove("kpkg-sec");
         let _ = fs::remove_dir_all(&root);
     }
 }

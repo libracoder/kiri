@@ -22,8 +22,9 @@ kiri-share-proto = { path = "../kiri-share-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-# gzip uploads to PUT /containers/{id}/archive (DDEV sends them).
+# gzip uploads to PUT /containers/{id}/archive (DDEV sends them) and .kpkg plugin bundles.
 flate2 = "1"
+tar = "0.4"
 # zstd uploads to the same endpoints: the decoder the guest unpacks layers with.
 ruzstd = "0.9"
 # HTTP(S) client of the update check, and of the native builder's `ADD <url>`
@@ -49,7 +50,6 @@ libc = "0.2"
 [target.'cfg(unix)'.dependencies]
 kiri-vmm = { path = "../kiri-vmm" }
 kiri-zstd = { path = "../kiri-zstd" }
-tar = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
