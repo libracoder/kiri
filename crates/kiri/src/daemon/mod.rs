@@ -33,7 +33,7 @@ mod hostopts;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod localtime;
 pub(crate) mod mirror;
-mod http;
+pub(crate) mod http;
 mod logfile;
 mod names;
 mod nativebuild;

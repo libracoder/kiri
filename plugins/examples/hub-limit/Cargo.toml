@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "hub-limit"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kiri-plugin-sdk = { path = "../../../sdk/rust/kiri-plugin-sdk" }
+serde_json = "1"

@@ -10127,6 +10127,8 @@ window.kiri = {
       case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": cmpEvent(e); break;
       case "usb": usbList(e); break;
       case "usbdone": usbDone(e); break;
+      case "plugins": case "plugin-result": case "plugin-notice": case "plugin-refresh": case "plugin-prompt": case "plugin-activity": case "plugin-settings-error": case "plugin-catalog":
+        window.KIRI_PLUGINS?.onEvent(e); break;
       case "buildpruned": ui.bwPruning = false; send("diskusage"); toast(e.error ? "error" : "ok", e.error ? tr("Couldn't clear the build cache: {error}", { error: e.error }) : e.freed ? tr("Build cache cleared: freed {size}", { size: size(e.freed) }) : tr("Build cache cleared")); if (ui.view === "settings") render(); break;
       case "hub":
         (e.kind === "search" ? pp.search : pp.tags).set(e.key, e.error ? { error: e.error } : { items: e.items || [] });
@@ -14779,11 +14781,14 @@ htApply();
 // Shells from before a reload have nothing on screen any more.
 send("term", { name: "closeall" });
 
+/*PLUGINS_JS*/
 document.querySelectorAll("svg[data-ph]").forEach((el) => (el.innerHTML = `<path d="${PH[el.dataset.ph]}"/>`));
 render();
 send("ready");
 send("shares");
 send("logins");
+send("plugin", { action: "list" });
+send("plugin", { action: "catalog" });
 </script>
 </body>
 </html>

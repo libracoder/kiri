@@ -1,0 +1,46 @@
+name = "container-radar"
+title = "Container Radar"
+version = "0.1.0"
+publisher = "kiri"
+description = "Tracks running containers, blocks :latest pulls, and adds a Radar section."
+api = "1"
+homepage = "https://runkiri.com/plugins/container-radar"
+screenshots = ["preview.svg"]
+mark = { letters = "CR", colour = "#0EA5E9" , icon = "mark.svg" }
+
+[run]
+wasm = "plugin.wasm"
+memory = "64MB"
+
+[adds]
+commands = [{ name = "summary", help = "Print container counts" }]
+actions = [{ id = "ping-note", on = "container", label = "Highlight in Radar" }]
+checks = [{ on = "before-pull", timeout = "2s" }]
+
+[window]
+status = true
+notices = true
+tabs = [{ id = "radar", on = "container", label = "Radar" }]
+facts = [{ id = "health", on = "container", label = "Radar" }]
+columns = [{ id = "radar", on = "containers", label = "Radar" }]
+section = { name = "Radar", settings = true, pages = [
+  { id = "overview", label = "Overview", icon = "cube" },
+  { id = "rules", label = "Pull Rules", icon = "shieldcheck" }
+] }
+
+[needs]
+containers = "read"
+events = ["container.started", "container.stopped", "image.pulled"]
+
+[[settings]]
+key = "block_latest"
+label = "Block :latest pulls"
+help = "Stop pulls that omit an explicit version tag."
+type = "switch"
+default = true
+
+[[settings]]
+key = "webhook_token"
+label = "Webhook secret"
+help = "Optional secret stored locally and never shown in the UI."
+type = "secret"

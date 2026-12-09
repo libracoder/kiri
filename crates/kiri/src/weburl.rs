@@ -41,6 +41,9 @@ pub fn allowed(url: &str) -> bool {
     if let Some(rest) = url.strip_prefix("https://docs.docker.com/go/") {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-/".contains(&b));
     }
+    if let Some(rest) = url.strip_prefix("https://runkiri.com/plugins/") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_/".contains(&b));
+    }
     local(url)
 }
 

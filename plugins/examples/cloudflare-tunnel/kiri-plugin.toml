@@ -1,0 +1,37 @@
+name = "cloudflare-tunnel"
+title = "Cloudflare Tunnel"
+version = "0.1.0"
+publisher = "cloudflare"
+description = "Adds Cloudflare Tunnel to Share with and manages active tunnels."
+api = "1"
+homepage = "https://runkiri.com/plugins/cloudflare-tunnel"
+screenshots = ["preview.svg"]
+mark = { letters = "CF", colour = "#F38020" , icon = "mark.svg" }
+
+[run]
+wasm = "plugin.wasm"
+memory = "64MB"
+
+[adds]
+share = [{ name = "tunnel", label = "Cloudflare Tunnel" }]
+actions = [{ id = "tunnel-port", on = "container", label = "Open Cloudflare Tunnel" }]
+
+[window]
+status = true
+notices = true
+
+[needs]
+containers = "read"
+
+[[settings]]
+key = "account_id"
+label = "Account ID"
+help = "Your Cloudflare account identifier."
+type = "text"
+default = "demo-account"
+
+[[settings]]
+key = "api_token"
+label = "API Token"
+help = "Cloudflare Tunnel API token."
+type = "secret"

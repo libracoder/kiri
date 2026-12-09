@@ -140,13 +140,19 @@ const CONTAINER_MAY: &[(&str, &str)] = &[("POST", "/kiri/wake")];
 
 /// Whether a container's connection may make this request.
 fn container_may(method: &str, path: &str) -> bool {
+    if path == "/kiri/plugins" || path.starts_with("/kiri/plugins/") {
+        return false;
+    }
     let kiri = path == "/kiri" || path.starts_with("/kiri/");
     !kiri || matches!(method, "GET" | "HEAD") || CONTAINER_MAY.contains(&(method, path))
 }
 
 /// Whether an integrated WSL distro (`Caller::Wsl`) may make this request.
-/// Refuses host-level engine administration and store-migration endpoints.
+/// Refuses host-level engine administration, store-migration, and mutating plugin endpoints.
 fn wsl_may(method: &str, path: &str) -> bool {
+    if (path == "/kiri/plugins" || path.starts_with("/kiri/plugins/")) && !matches!(method, "GET" | "HEAD") {
+        return false;
+    }
     !matches!(
         (method, path),
         ("POST", "/kiri/storage" | "/kiri/storage/check" | "/kiri/storage/reset" | "/kiri/storage/retry")
@@ -191,6 +197,9 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
     }
     if let Some(done) = super::ops::route(req, engine, caller, w) {
         return done;
+    }
+    if let Some(done) = crate::plugins::api::route(req, engine, w) {
+        return done.map(|keep| if keep { Next::KeepAlive } else { Next::Close });
     }
     match (m, p) {
         ("GET" | "HEAD", "/_ping") => {
@@ -335,7 +344,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/kiri/win-ports") => return reply(w, sync_win_ports(req, engine), 200),
         ("GET", "/images/json") => return reply(w, images(req, engine), 200),
         ("POST", "/images/create") if req.query("fromSrc").is_some_and(|s| !s.is_empty()) => return image_import(req, engine, w, r),
-        ("POST", "/images/create") => return pull(req, engine, w),
+        ("POST", "/images/create") => return pull(req, engine, caller, w),
         ("POST", "/images/load") => return image_load(req, engine, w, r),
         ("GET", "/images/get") => {
             let names: Vec<String> = req.queries("names").map(str::to_owned).collect();
@@ -398,6 +407,20 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
                     Err(e) => return reply(w, Err(e), 204),
                     _ => {}
                 }
+                let allow_anyway = req.header("x-kiri-anyway").is_some() && matches!(caller, Caller::Host);
+                if !allow_anyway {
+                    if let Ok((img, is_plugin)) = engine.with(id, |c| {
+                        (c.spec.image.clone(), crate::plugins::runtime::is_plugin_container(&c.name))
+                    }) {
+                        if !is_plugin {
+                            let checks = engine.plugins.run_checks("before-run", &img);
+                            if let Some(b) = checks.iter().find(|c| c.answer == "block") {
+                                http::error(w, 403, &format!("{} blocked starting {}: {}", b.plugin_name, img, b.reason))?;
+                                return Ok(Next::KeepAlive);
+                            }
+                        }
+                    }
+                }
                 let started = super::builder::start(engine, id).unwrap_or_else(|| engine.start(id));
                 return reply(w, started.map(|()| Value::Null), 204);
             }
@@ -414,6 +437,20 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
                 };
             }
             ("POST", "restart") => {
+                let allow_anyway = req.header("x-kiri-anyway").is_some() && matches!(caller, Caller::Host);
+                if !allow_anyway {
+                    if let Ok((img, is_plugin)) = engine.with(id, |c| {
+                        (c.spec.image.clone(), crate::plugins::runtime::is_plugin_container(&c.name))
+                    }) {
+                        if !is_plugin {
+                            let checks = engine.plugins.run_checks("before-run", &img);
+                            if let Some(b) = checks.iter().find(|c| c.answer == "block") {
+                                http::error(w, 403, &format!("{} blocked restarting {}: {}", b.plugin_name, img, b.reason))?;
+                                return Ok(Next::KeepAlive);
+                            }
+                        }
+                    }
+                }
                 let t = stop_timeout(req, engine, id);
                 let r = engine.stop(id, t).and_then(|_| {
                     // Wait for the exit to be recorded before starting again.
@@ -777,16 +814,19 @@ fn is_image_reserved_label(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "dev.kiri"
         || lower.starts_with("dev.kiri.")
+        || lower == "kiri.plugin"
+        || lower.starts_with("kiri.plugin.")
         || lower == "com.docker.compose"
         || lower.starts_with("com.docker.compose.")
 }
 
 fn is_host_only_control_label(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    matches!(lower.as_str(), "dev.kiri.k8s" | "dev.kiri.machine" | "dev.kiri.builder")
+    matches!(lower.as_str(), "dev.kiri.k8s" | "dev.kiri.machine" | "dev.kiri.builder" | "kiri.plugin")
         || lower.starts_with("dev.kiri.k8s.")
         || lower.starts_with("dev.kiri.machine.")
         || lower.starts_with("dev.kiri.builder.")
+        || lower.starts_with("kiri.plugin.")
 }
 
 fn sanitize_request_labels(body_labels: &Value, caller: &Caller) -> Value {
@@ -1706,7 +1746,7 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
 /// pull of the same image already under way is followed rather than
 /// started again, and one whose every client hangs up stops
 /// (super::pulls).
-fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
+fn pull(req: &Request, engine: &Engine, caller: &Caller, w: &mut UnixStream) -> io::Result<Next> {
     let from = req.query("fromImage").unwrap_or_default();
     let tag = req.query("tag").unwrap_or_default();
     let name = match tag {
@@ -1721,6 +1761,14 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
             return Ok(Next::KeepAlive);
         }
     };
+    let allow_anyway = req.header("x-kiri-anyway").is_some() && matches!(caller, Caller::Host);
+    if !allow_anyway {
+        let checks = engine.plugins.run_checks("before-pull", &reference.short());
+        if let Some(b) = checks.iter().find(|c| c.answer == "block") {
+            http::error(w, 403, &format!("{} blocked pulling {}: {}", b.plugin_name, reference.short(), b.reason))?;
+            return Ok(Next::KeepAlive);
+        }
+    }
     http::begin_stream(w, 200, "application/json")?;
     let key = super::pulls::key(&reference.short(), req.query("platform").unwrap_or_default(), req.header("x-registry-auth").unwrap_or_default());
     let (follower, lead) = super::pulls::join(&key);

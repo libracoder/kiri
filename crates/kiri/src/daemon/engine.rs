@@ -2536,6 +2536,7 @@ type AttachedNet = (super::network::Network, [u8; 4], Option<[u8; 16]>);
 
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
+    pub plugins: Arc<crate::plugins::Plugins>,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
     /// memory) when idle, and boots again on the next request.
     link: Mutex<Option<Arc<VmLink>>>,
@@ -2822,8 +2823,10 @@ impl Engine {
         let loaded_volumes = super::volumes::Volumes::load(store.root())?;
         let volume_sizes_cache = Mutex::new(VolumeSizesCache::load(store.root(), loaded_volumes.all()));
         let volumes = Mutex::new(loaded_volumes);
+        let plugins = crate::plugins::Plugins::load(store.root().join("plugins"));
         let engine = Arc::new(Engine {
             volumes,
+            plugins,
             link: Mutex::new(None),
             waking: Mutex::new(()),
             #[cfg(test)]
@@ -2893,6 +2896,7 @@ impl Engine {
             retained_layers_known: Mutex::new(None),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
+        engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::clone(&engine))));
         engine.start_syncer();
         engine.load()?;
         *engine.retained_layers_known.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -6413,6 +6417,17 @@ impl Engine {
             ev["id"] = id.into();
             ev["from"] = from.into();
         }
+        if let Some(pe) = match (typ, action) {
+            ("container", "create") => Some("container.created"),
+            ("container", "start") => Some("container.started"),
+            ("container", "stop" | "die") => Some("container.stopped"),
+            ("container", "destroy") => Some("container.removed"),
+            ("image", "pull") => Some("image.pulled"),
+            ("image", "delete") => Some("image.removed"),
+            _ => None,
+        } {
+            self.plugins.notify_event(pe, serde_json::json!({ "id": actor, "attributes": ev["Actor"]["Attributes"] }));
+        }
         let mut e = self.events.lock().unwrap_or_else(|e| e.into_inner());
         e.recent.push_back(ev.clone());
         while e.recent.len() > RECENT_EVENTS {
@@ -8957,6 +8972,7 @@ impl Engine {
     /// them back when the daemon next starts.
     pub fn shutdown(&self) {
         crate::diag::info!("VM stopping for shutdown");
+        self.plugins.shutdown();
         SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
         // A boot under way finishes first, so its VM is stopped below too;
         // none starts after this (vm_inner checks SHUTTING_DOWN under it).

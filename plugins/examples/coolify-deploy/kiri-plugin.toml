@@ -1,0 +1,42 @@
+name = "coolify-deploy"
+title = "Coolify"
+version = "0.1.0"
+publisher = "coollabs"
+description = "Deploy Compose projects to Coolify and manage apps and servers."
+api = "1"
+homepage = "https://runkiri.com/plugins/coolify-deploy"
+screenshots = ["preview.svg"]
+mark = { letters = "CO", colour = "#6B16ED" , icon = "mark.svg" }
+
+[run]
+wasm = "plugin.wasm"
+memory = "64MB"
+
+[adds]
+deploy = [{ name = "coolify", label = "Coolify" }]
+commands = [{ name = "apps", help = "List Coolify apps" }]
+
+[window]
+notices = true
+tabs = [{ id = "deploys", on = "compose-project", label = "Coolify" }]
+facts = [{ id = "env", on = "compose-project", label = "Coolify" }]
+section = { name = "Coolify", settings = true, pages = [
+  { id = "apps", label = "Apps", icon = "cube" },
+  { id = "servers", label = "Servers", icon = "database" }
+] }
+
+[needs]
+containers = "read"
+
+[[settings]]
+key = "server_url"
+label = "Coolify URL"
+help = "Address of your Coolify instance."
+type = "url"
+default = "https://coolify.local"
+
+[[settings]]
+key = "api_key"
+label = "API Key"
+help = "Coolify API token."
+type = "secret"

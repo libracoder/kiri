@@ -104,6 +104,7 @@ mod run;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod scan;
+mod plugins;
 // `kiri scan`: vulnerability scanning from the terminal (Windows: in WSL).
 #[cfg(unix)]
 mod scan_cli;
@@ -169,6 +170,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri storage [status | reclaim]   storage location, disk usage, and reclaiming VM disk space",
     "       kiri registry [insecure|mirror] [list | add X... | remove X...]   daemon.json's insecure registries and Docker Hub mirrors",
     "       kiri scan [--json] [--history] <image>   known vulnerabilities in an image, found by Grype",
+    "       kiri plugin ls | install PATH | rm | on | off | show | set | activity | check | new | NAME CMD",
     #[cfg(target_os = "macos")]
     "       kiri update [--check] [--forge] [-y|--yes]   update Kiri or Forge (with a container: docker's update)",
     #[cfg(any(target_os = "linux", windows))]
@@ -289,6 +291,7 @@ enum Command<'a> {
     Registry(&'a [String]),
     #[cfg(unix)]
     Scan(&'a [String]),
+    Plugin(&'a [String]),
     #[cfg(unix)]
     K8s(&'a [String]),
     #[cfg(unix)]
@@ -374,6 +377,7 @@ impl<'a> Command<'a> {
             Some("registry") => Some(Command::Registry(&args[1..])),
             #[cfg(unix)]
             Some("scan") => Some(Command::Scan(&args[1..])),
+            Some("plugin") => Some(Command::Plugin(&args[1..])),
             #[cfg(unix)]
             Some("k8s") => Some(Command::K8s(&args[1..])),
             #[cfg(unix)]
@@ -603,6 +607,7 @@ fn main() -> ExitCode {
         Some(Command::Registry(rest)) => registry_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Scan(rest)) => scan_cli::run(rest),
+        Some(Command::Plugin(rest)) => std::process::exit(plugins::cli::run(rest)),
         #[cfg(unix)]
         Some(Command::K8s(rest)) => k8s::run(rest),
         #[cfg(unix)]

@@ -1,0 +1,31 @@
+name = "hub-limit"
+title = "Docker Hub Limit"
+version = "0.1.0"
+publisher = "kiri"
+description = "Shows remaining Docker Hub pull quota in the status bar."
+api = "1"
+homepage = "https://runkiri.com/plugins/hub-limit"
+screenshots = ["preview.svg"]
+mark = { letters = "HL", colour = "#2496ED" , icon = "mark.svg" }
+
+[run]
+wasm = "plugin.wasm"
+memory = "64MB"
+
+[adds]
+commands = [{ name = "quota", help = "Show current pull quota" }]
+
+[window]
+status = true
+notices = true
+
+[needs]
+images = "read"
+events = ["image.pulled"]
+
+[[settings]]
+key = "warn_below"
+label = "Warn below"
+help = "Turn the status note amber when fewer pulls remain."
+type = "number"
+default = 20

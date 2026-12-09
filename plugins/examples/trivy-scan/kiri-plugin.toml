@@ -1,0 +1,43 @@
+name = "trivy-scan"
+title = "Trivy Security"
+version = "0.1.0"
+publisher = "aquasecurity"
+description = "Scans images for CVEs, adds an Images column, and checks before run."
+api = "1"
+homepage = "https://runkiri.com/plugins/trivy-scan"
+screenshots = ["preview.svg"]
+mark = { letters = "TV", colour = "#1904DA" , icon = "mark.svg" }
+
+[run]
+wasm = "plugin.wasm"
+memory = "64MB"
+
+[adds]
+scan = [{ name = "trivy", label = "Trivy" }]
+checks = [{ on = "before-run", timeout = "2s" }]
+commands = [{ name = "report", help = "Summary of image findings" }]
+
+[window]
+notices = true
+tabs = [{ id = "vulns", on = "image", label = "Vulnerabilities" }]
+facts = [{ id = "cve", on = "image", label = "CVEs" }]
+columns = [{ id = "vulns", on = "images", label = "Vulns" }]
+page = { label = "Security", icon = "shieldcheck" }
+
+[needs]
+images = "read"
+
+[[settings]]
+key = "severity"
+label = "Minimum severity"
+help = "Only report vulnerabilities at or above this level."
+type = "choice"
+default = "HIGH"
+choices = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+
+[[settings]]
+key = "block_critical"
+label = "Block critical CVEs"
+help = "Prevent starting images flagged with critical vulnerabilities."
+type = "switch"
+default = false
