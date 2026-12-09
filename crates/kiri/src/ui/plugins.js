@@ -46,9 +46,10 @@ const cname = (c) => (c?.Names?.[0] || c?.Id?.slice(0, 12) || "").replace(/^\//,
 /* ---------- CSS for plugin places (uses Kiri's design tokens) ---------- */
 const css = document.createElement("style");
 css.textContent = `
-.plmark{display:inline-grid;place-items:center;width:var(--ps);height:var(--ps);border-radius:calc(var(--ps)*.26);background:var(--pc);flex:none;box-shadow:inset 0 0 0 1px rgb(255 255 255 / .1)}
-.plmark svg{width:66%;height:66%;fill:#fff}
-.plmark b{font:800 calc(var(--ps)*.46)/1 var(--ui-font);color:#fff;letter-spacing:-.02em}
+.plmark{display:inline-grid;place-items:center;width:var(--ps);height:var(--ps);border-radius:calc(var(--ps)*.28);background:color-mix(in srgb,var(--pc) 18%,transparent);color:var(--pc);flex:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--pc) 38%,transparent)}
+.plmark svg{width:64%;height:64%;fill:currentColor}
+.plmark svg.stroke{fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}
+.plmark b{font:700 calc(var(--ps)*.46)/1 var(--ui-font);color:var(--pc);letter-spacing:-.02em}
 nav button .plmark{margin-inline:0}
 .navlabel .plmark{margin-inline-end:7px}
 .navlabel.plsec{display:flex;align-items:center}
@@ -59,15 +60,18 @@ nav.plside[hidden]{display:none}
 #statusbar .plnote i.t.good{background:var(--moss)} #statusbar .plnote i.t.warning{background:var(--sun)} #statusbar .plnote i.t.bad{background:var(--red)} #statusbar .plnote i.t.info{background:var(--blue)}
 #statusbar .plnote.warning span{color:var(--sun-text)} #statusbar .plnote.bad span{color:var(--red-text)}
 #statusbar .plmore{font-weight:600}
-.plpanel{position:fixed;z-index:9;width:300px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 40px rgba(0,0,0,.35);padding:12px 12px 10px;display:grid;gap:8px}
+.plpanel{position:fixed;z-index:9;width:300px;max-width:calc(100vw - 16px);background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 40px rgba(0,0,0,.35);padding:12px 12px 10px;display:grid;gap:8px}
 .plpanel .ph{display:flex;align-items:center;gap:8px;font-weight:600}
-.plpanel .ph small{margin-inline-start:auto;color:var(--faint);font-weight:500;font-size:var(--fs-small)}
+.plpanel .ph small{margin-inline-start:auto;color:var(--faint);font-weight:500;font-size:var(--fs-small);background:color-mix(in srgb,var(--text) 6%,transparent);padding:1px 6px;border-radius:4px}
 .plpanel ul{list-style:none;padding:0;margin:0;display:grid;gap:5px}
-.plpanel li{display:flex;gap:8px;align-items:baseline;color:var(--text)}
+.plpanel li{display:flex;gap:8px;align-items:baseline;color:var(--text);word-break:break-word;overflow-wrap:anywhere}
 .plpanel li::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--faint);flex:none;transform:translateY(-2px)}
 .plpanel li.good::before{background:var(--moss)} .plpanel li.warning::before{background:var(--sun)} .plpanel li.bad::before{background:var(--red)} .plpanel li.info::before{background:var(--blue)}
 .plpanel .pb{display:flex;gap:6px;justify-content:flex-end;padding-top:2px}
-.plpanel .pfoot{font-size:var(--fs-small);color:var(--faint);border-top:1px solid var(--line);padding-top:7px}
+.plpanel .pfoot{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:var(--fs-small);color:var(--faint);border-top:1px solid var(--line);padding-top:7px}
+.plpanel .pfoot .pa{display:inline-flex;gap:10px}
+.plpanel .pfoot button{background:none;border:0;padding:0;color:var(--muted);font:500 var(--fs-small) var(--ui-font);cursor:pointer}
+.plpanel .pfoot button:hover{color:var(--text)}
 .menu .plsep{height:1px;background:var(--line);margin:4px 6px}
 .menu button.plitem,.menu button.plsub{display:flex;align-items:center;gap:8px}
 .menu button.plsub::after{content:"›";margin-inline-start:auto;color:var(--faint);padding-inline-start:16px}
@@ -207,15 +211,26 @@ th.plcol .plth{display:inline-flex;align-items:center;gap:5px}
 document.head.append(css);
 
 /* ---------- Marks & wildcards ---------- */
+const PL_ICONS = {
+  "shield-ban": `<path d="M12 2 4 5v6c0 5 3.5 9.4 8 11 4.5-1.6 8-6 8-11V5l-8-3Z"/><path d="m9 9 6 6"/>`,
+  pulse: `<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>`,
+  database: `<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>`,
+  globe: `<circle cx="12" cy="12" r="9"/><path d="M2 12h20"/><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18"/>`,
+  bolt: `<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>`,
+  plug: `<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>`,
+};
+
 function plMark(p, size = 16) {
   const m = p?.mark || {};
   const col = /^#[0-9a-f]{6}$/i.test(String(m.colour || "")) ? m.colour : "#5E6773";
   const safeSvg = typeof m.svg === "string" && /^<path d="[MmLlHhVvCcSsQqTtAaZz0-9.,\-+eE ]+"\/>$/.test(m.svg);
   const inner = safeSvg
     ? `<svg viewBox="${plEsc(m.vb || "0 0 24 24")}" aria-hidden="true">${m.svg}</svg>`
-    : m.icon && PH[m.icon]
-      ? `<svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[m.icon]}"/></svg>`
-      : `<b>${plEsc((m.letters || (p?.name || "P").slice(0, 2)).slice(0, 2))}</b>`;
+    : m.icon && PL_ICONS[m.icon]
+      ? `<svg class="stroke" viewBox="0 0 24 24" aria-hidden="true">${PL_ICONS[m.icon]}</svg>`
+      : m.icon && PH[m.icon]
+        ? `<svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[m.icon]}"/></svg>`
+        : `<b>${plEsc((m.letters || (p?.name || "P").slice(0, 2)).slice(0, 2))}</b>`;
   return `<span class="plmark" style="--pc:${col};--ps:${size}px" title="${plEsc(p?.name || "")}">${inner}</span>`;
 }
 
@@ -419,7 +434,7 @@ function renderStatusNotes() {
   const shown = notes.slice(0, notes.length > 3 ? 2 : 3), more = notes.length - shown.length;
   const html = shown.map((p) => {
     const s = p.status;
-    return `<button class="item plnote ${TONE[s.tone] || ""}" data-plnote="${plEsc(p.id)}" title="${plEsc(p.name)}: ${plEsc(s.text)}">${plMark(p, 13)}<span>${plEsc(s.text.slice(0, 24))}</span>${s.tone && s.tone !== "plain" ? `<i class="t ${TONE[s.tone]}"></i>` : ""}</button><span class="sep plnsep">·</span>`;
+    return `<button class="item plnote ${TONE[s.tone] || ""}" data-plnote="${plEsc(p.id)}" title="${plEsc(p.name)}: ${plEsc(s.text)}">${plMark(p, 15)}<span>${plEsc(s.text.slice(0, 24))}</span></button><span class="sep plnsep">·</span>`;
   }).join("") + (more ? `<button class="item plmore" data-plnotemore title="${more} more plugin notes">+${more}</button><span class="sep plnsep">·</span>` : "");
   const tmp = document.createElement("template");
   tmp.innerHTML = html;
@@ -434,14 +449,18 @@ function openNotePanel(anchor, plugins) {
   el.innerHTML = plugins.map((p) => {
     const s = p.status || {};
     const lines = s.lines?.length ? s.lines.slice(0, 5) : [{ text: s.text || "", tone: s.tone || "plain" }];
-    return `<div class="ph">${plMark(p, 16)}<span>${plEsc(p.name)}</span><small>${plEsc(p.publisher || "")}</small></div>
+    return `<div class="ph">${plMark(p, 18)}<span>${plEsc(p.name)}</span><small>${plEsc(p.publisher || "local")}</small></div>
       <ul>${lines.map((l) => `<li class="${TONE[l.tone] || ""}">${plEsc(l.text || "")}</li>`).join("")}</ul>
       ${s.buttons?.length ? `<div class="pb">${s.buttons.slice(0, 2).map((b, i) => `<button class="btn sm ${i === s.buttons.length - 1 ? "primary" : ""}" data-plgo="${plEsc(b.go)}" data-plowner="${plEsc(p.id)}">${plEsc(b.label)}</button>`).join("")}</div>` : ""}`;
-  }).join(`<div class="plsep" style="height:1px;background:var(--line)"></div>`) + `<div class="pfoot">Right-click a note to hide it.</div>`;
+  }).join(`<div class="plsep" style="height:1px;background:var(--line)"></div>`) + (plugins.length === 1
+    ? `<div class="pfoot"><span>${plEsc(plugins[0].status?.text || "")}</span><div class="pa"><button type="button" data-plhide="${plEsc(plugins[0].id)}:note" data-plclose>Hide</button><button type="button" data-plopen="${plEsc(plugins[0].id)}" data-plclose>Settings</button></div></div>`
+    : `<div class="pfoot"><span>Right-click a note to hide it.</span></div>`);
   document.body.append(el);
   const r = anchor.getBoundingClientRect();
-  el.style.left = `${Math.max(8, Math.min(r.left - 20, innerWidth - el.offsetWidth - 8))}px`;
-  el.style.top = `${Math.max(8, r.top - el.offsetHeight - 8)}px`;
+  const w = el.offsetWidth || 300;
+  const h = el.offsetHeight || 120;
+  el.style.left = `${Math.max(8, Math.min(r.right - w, innerWidth - w - 8))}px`;
+  el.style.top = `${Math.max(8, r.top - h - 8)}px`;
   P.panel = el;
 }
 
@@ -1371,7 +1390,7 @@ document.addEventListener("click", (ev) => {
     showMenu0?.(el, [
       ["Install from folder…", "data-plpick"],
       ["Create a plugin…", "data-plcreatehelp"],
-      ["Developer docs ↗", 'data-plmore="https://runkiri.com"'],
+      ["Developer docs ↗", 'data-plmore="https://developer.runkiri.com/plugins/"'],
     ]);
     return;
   }

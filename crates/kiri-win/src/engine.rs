@@ -421,6 +421,34 @@ fn watch_plugins() {
     });
 }
 
+fn valid_plugin_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (2..=32).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[b.len() - 1] != b'-'
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn safe_plugin_url_host(url: &str) -> Option<String> {
+    if url.len() > 2048 || url.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let auth = rest.split(['/', '?', '#']).next()?;
+    if auth.is_empty() || auth.contains('@') || auth.contains('\\') {
+        return None;
+    }
+    let host = match auth.rsplit_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return None,
+        None => auth,
+    };
+    if host.is_empty() || host.starts_with('[') {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
 fn handle_plugin_cmd(action: String, id: String, value: Value) {
     if action == "pick" {
         crate::app::pick_folder(&tr("Choose a plugin folder"), |path| {
@@ -447,6 +475,10 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
         }
         "job" => {
             let req = value["req"].as_str().unwrap_or("").to_owned();
+            if !valid_plugin_id(&id) {
+                emit(json!({ "type": "plugin-result", "req": req, "ok": false, "error": "invalid plugin id" }).to_string());
+                return;
+            }
             let ev = match client::request("POST", &format!("/kiri/plugins/{id}/job"), Some(&value)) {
                 Ok(r) if r.ok() => {
                     let v = r.json();
@@ -462,12 +494,19 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
             emit(ev.to_string());
         }
         "on" | "off" => {
-            let _ = client::request("POST", &format!("/kiri/plugins/{id}/{action}"), None);
+            if valid_plugin_id(&id) {
+                let _ = client::request("POST", &format!("/kiri/plugins/{id}/{action}"), None);
+            }
         }
         "remove" => {
-            let _ = client::request("DELETE", &format!("/kiri/plugins/{id}"), None);
+            if valid_plugin_id(&id) {
+                let _ = client::request("DELETE", &format!("/kiri/plugins/{id}"), None);
+            }
         }
         "set" => {
+            if !valid_plugin_id(&id) {
+                return;
+            }
             if let Ok(r) = client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) && !r.ok() {
                 let v = r.json();
                 if let Some(errs) = v.get("errors") {
@@ -494,19 +533,32 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
         }
         "open" => {
             let url = value["url"].as_str().unwrap_or("");
-            if let Some(host) = url.strip_prefix("https://").and_then(|s| s.split('/').next()).map(|h| h.strip_suffix(":443").unwrap_or(h).to_ascii_lowercase()) {
-                if let Ok(r) = client::request("GET", "/kiri/plugins", None) && r.ok() {
-                    let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
-                        arr.iter().any(|p| p["id"] == id && p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &host)))
-                    });
-                    if allowed {
-                        crate::app::open_url(url);
-                    }
+            if valid_plugin_id(&id)
+                && let Some(host) = safe_plugin_url_host(url)
+                && let Ok(r) = client::request("GET", "/kiri/plugins", None)
+                && r.ok()
+            {
+                let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
+                    arr.iter().any(|p| {
+                        p["id"] == id
+                            && p["on"] == true
+                            && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &host))
+                                || p["homepage"].as_str().and_then(safe_plugin_url_host).is_some_and(|home| home == host))
+                    })
+                });
+                if allowed {
+                    crate::app::open_url(url);
                 }
             }
         }
         "activity" => {
-            let path = if id.is_empty() { "/kiri/plugins/activity".to_owned() } else { format!("/kiri/plugins/activity?id={id}") };
+            let path = if id.is_empty() {
+                "/kiri/plugins/activity".to_owned()
+            } else if valid_plugin_id(&id) {
+                format!("/kiri/plugins/activity?id={id}")
+            } else {
+                return;
+            };
             if let Ok(r) = client::request("GET", &path, None) && r.ok() {
                 emit(json!({ "type": "plugin-activity", "lines": r.json()["lines"] }).to_string());
             }
