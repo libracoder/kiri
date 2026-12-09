@@ -60,7 +60,7 @@ impl EngineBridge for DaemonBridge {
                     || super::runtime::is_plugin_container(&c.name);
                 (internal, c.spec.image.clone())
             })
-            .unwrap_or((false, String::new()));
+            .map_err(|e| format!("container `{id}` unavailable: {e:?}"))?;
         if is_internal {
             return Err("cannot act on internal Kiri or plugin containers".into());
         }
@@ -192,7 +192,6 @@ impl EngineBridge for DaemonBridge {
             "created_ns": v.created_ns,
             "labels": v.labels,
             "anonymous": v.anonymous,
-            "options": v.options,
         }))
     }
 }
@@ -253,17 +252,29 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                         if !seen.insert(id.to_owned()) {
                             continue;
                         }
+                        // M3: sanitize directory mark fields (never pass raw SVG/HTML through to the window).
+                        let letters: String = entry["mark"]["letters"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(2)
+                            .collect();
+                        let colour = entry["mark"]["colour"]
+                            .as_str()
+                            .filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+                            .unwrap_or("#64748B");
                         items.push(json!({
                             "id": id,
                             "name": entry["title"].as_str().unwrap_or(id),
                             "publisher": entry["publisher"].as_str().unwrap_or("kiri"),
-                            "verified": entry["verified"].as_bool().unwrap_or(true),
+                            "verified": entry["verified"].as_bool().unwrap_or(false),
                             "status": entry["status"].as_str().unwrap_or("available"),
                             "category": entry["category"].as_str().unwrap_or(""),
                             "version": entry["version"].as_str().unwrap_or("0.1.0"),
                             "description": entry["description"].as_str().unwrap_or(""),
                             "runs": entry["runtime"].as_str().unwrap_or("wasm"),
-                            "mark": entry["mark"],
+                            "mark": { "letters": letters, "colour": colour, "svg": "" },
                             "perms": entry["perms"],
                             "sites": entry["sites"],
                             "bundle": entry["bundle"],

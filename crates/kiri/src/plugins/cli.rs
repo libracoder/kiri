@@ -80,15 +80,15 @@ fn cmd_ls() -> i32 {
     }
     println!("{:<20} {:<10} {:<10} {:<10} {}", "NAME", "STATE", "RUNS", "VERSION", "DESCRIPTION");
     for p in list {
-        let id = p["id"].as_str().unwrap_or("");
-        let state = if p["on"].as_bool().unwrap_or(false) {
+        let id = sanitize_terminal(p["id"].as_str().unwrap_or(""));
+        let state = sanitize_terminal(if p["on"].as_bool().unwrap_or(false) {
             p["state"].as_str().unwrap_or("ready")
         } else {
             "off"
-        };
-        let runs = p["runs"].as_str().unwrap_or("static");
-        let ver = p["version"].as_str().unwrap_or("");
-        let desc = p["description"].as_str().unwrap_or("");
+        });
+        let runs = sanitize_terminal(p["runs"].as_str().unwrap_or("static"));
+        let ver = sanitize_terminal(p["version"].as_str().unwrap_or(""));
+        let desc = sanitize_terminal(p["description"].as_str().unwrap_or(""));
         println!("{id:<20} {state:<10} {runs:<10} {ver:<10} {desc}");
     }
     0
@@ -275,7 +275,10 @@ fn cmd_show(id: Option<&str>) -> i32 {
 
 fn sanitize_terminal(s: &str) -> String {
     s.chars()
-        .filter(|&c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter(|&c| {
+            (!c.is_control() || matches!(c, '\n' | '\t'))
+                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
         .collect()
 }
 
@@ -701,11 +704,11 @@ fn cmd_search(args: &[String]) -> i32 {
     println!("Kiri Plugin Directory (verified by {verified_by})");
     println!("{:<20} {:<16} {:<8} {:<10} {}", "ID", "CATEGORY", "RUNTIME", "NETWORK", "DESCRIPTION");
     for p in matches {
-        let id = p["id"].as_str().unwrap_or("");
-        let cat = p["category"].as_str().unwrap_or("");
-        let rt = p["runtime"].as_str().unwrap_or("wasm");
+        let id = sanitize_terminal(p["id"].as_str().unwrap_or(""));
+        let cat = sanitize_terminal(p["category"].as_str().unwrap_or(""));
+        let rt = sanitize_terminal(p["runtime"].as_str().unwrap_or("wasm"));
         let net = if p["sites"].as_array().is_none_or(Vec::is_empty) { "offline" } else { "https" };
-        let desc = p["description"].as_str().unwrap_or("");
+        let desc = sanitize_terminal(p["description"].as_str().unwrap_or(""));
         println!("{id:<20} {cat:<16} {rt:<8} {net:<10} {desc}");
     }
     0

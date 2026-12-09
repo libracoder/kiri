@@ -293,7 +293,10 @@ impl Plugins {
         let mut temp_dir: Option<PathBuf> = None;
         let inspect_dir = if bundle::is_kpkg_path(path) {
             let seq = PROMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = std::env::temp_dir().join(format!("kiri-kpkg-prompt-{}-{}-{seq}", std::process::id(), now_ms()));
+            // M4: stage previews under Kiri's own 0700 state dir, never shared /tmp.
+            let base = self.root.join("installed");
+            let _ = fs::create_dir_all(&base);
+            let tmp = base.join(format!(".prompt-{}-{}-{seq}", std::process::id(), now_ms()));
             let _ = fs::remove_dir_all(&tmp);
             if let Err(e) = bundle::extract_kpkg(path, &tmp) {
                 let _ = fs::remove_dir_all(&tmp);
@@ -433,7 +436,8 @@ impl Plugins {
                 !prev.manifest.publisher.is_empty()
                     && prev.manifest.publisher == m.publisher
                     && prev.pubkey == pubkey
-                    && !(prev.manifest.run.is_none() && m.run.is_some())
+                    && prev.manifest.run.as_ref().map(|r| r.kind()) == m.run.as_ref().map(|r| r.kind())
+                    && m.adds.checks.iter().all(|c| prev.manifest.adds.checks.iter().any(|pc| pc.on == c.on))
                     && nn.sites.iter().all(|s| pn.sites.contains(s))
                     && ctr_rank(nn.containers.as_deref()) <= ctr_rank(pn.containers.as_deref())
                     && (nn.images.is_none() || pn.images.is_some())
@@ -771,7 +775,7 @@ impl Plugins {
     /// Skips events originating from Kiri's own plugin containers to prevent self-restart loops.
     pub fn notify_event(self: &Arc<Self>, event: &str, data: Value) {
         if let Some(name) = data.get("name").and_then(Value::as_str) {
-            if name.trim_start_matches('/').starts_with("kiri-plugin-") || runtime::is_plugin_container(name) {
+            if runtime::is_plugin_container(name) {
                 return;
             }
         }

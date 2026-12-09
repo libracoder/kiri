@@ -80,18 +80,28 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Build the plugin's Dockerfile into a local image `kiri-plugin/<id>:<version>`.
-pub fn build_image(manifest: &Manifest, dir: &Path) -> Result<String, String> {
-    let tag = format!("kiri-plugin/{}:{}", manifest.id, manifest.version);
+/// Build the plugin's Dockerfile and return the immutable image ID (`sha256:...`),
+/// never a mutable tag that another socket client could retag between build and run (H3).
+pub fn build_image(_manifest: &Manifest, dir: &Path) -> Result<String, String> {
     let mut cmd = docker_command()?;
-    cmd.args(["build", "--network=none", "-q", "-t", &tag, "."]).current_dir(dir);
+    cmd.args(["build", "--network=none", "-q", "."]).current_dir(dir);
     let out = cmd.output().map_err(|e| format!("failed to run docker build: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = stderr.trim();
         return Err(if msg.is_empty() { format!("docker build exited with {}", out.status) } else { msg.to_owned() });
     }
-    Ok(tag)
+    let image_id = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    if image_id.is_empty() {
+        return Err("docker build -q returned no image ID".into());
+    }
+    Ok(image_id)
 }
 
 /// Default production spawner: runs the plugin in a locked-down container on Kiri's engine.
@@ -127,6 +137,10 @@ fn spawn_docker_run(id: &str, cname: &str, image: &str, run: &Run) -> io::Result
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        "--log-driver=none",
+        "--ipc=none",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
         "--pids-limit=64",
         "--cpus=1",
         "--memory",

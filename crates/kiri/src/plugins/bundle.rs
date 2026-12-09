@@ -366,6 +366,7 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
 
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
+    let mut seen_paths = std::collections::HashSet::new();
     let entries = archive
         .entries()
         .map_err(|e| format!("invalid .kpkg archive: {e}"))?;
@@ -379,6 +380,20 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
             .into_owned();
         let rel = sanitize_tar_rel(&raw_path)?;
 
+        // H1: refuse any path component that folder_sha256 skips (.git, target, node_modules, .DS_Store)
+        // and refuse nested kiri-plugin.sig files so unsigned files can never ride inside a signed .kpkg.
+        for comp in rel.components() {
+            if let Component::Normal(part) = comp {
+                let s = part.to_string_lossy();
+                if PLUGIN_SKIP_NAMES.contains(&s.as_ref()) {
+                    return Err(format!("refusing disallowed entry {} in .kpkg", rel.display()));
+                }
+            }
+        }
+        if rel.file_name().is_some_and(|n| n == SIG_FILE) && rel != Path::new(SIG_FILE) {
+            return Err(format!("refusing nested {SIG_FILE} at {}", rel.display()));
+        }
+
         if etype.is_dir() {
             if !rel.as_os_str().is_empty() {
                 fs::create_dir_all(dst_dir.join(&rel))
@@ -391,6 +406,9 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
                 "refusing non-regular entry {} in .kpkg (symlinks and special files are not allowed)",
                 raw_path.display()
             ));
+        }
+        if !seen_paths.insert(rel.clone()) {
+            return Err(format!("duplicate entry {} in .kpkg", rel.display()));
         }
 
         file_count += 1;
@@ -416,9 +434,25 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
         if (buf.len() as u64) > MAX_KPKG_EXTRACTED_BYTES {
             return Err(".kpkg exceeds 64 MB extracted size limit".into());
         }
-        fs::write(&out_path, &buf)
-            .map_err(|e| format!("can't write extracted file {}: {e}", rel.display()))?;
+        write_new_file_nofollow(&out_path, &buf)?;
     }
+    Ok(())
+}
+
+fn write_new_file_nofollow(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("can't create extracted file {}: {e}", path.display()))?;
+    f.write_all(data)
+        .map_err(|e| format!("can't write extracted file {}: {e}", path.display()))?;
     Ok(())
 }
 
