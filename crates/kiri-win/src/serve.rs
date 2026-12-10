@@ -2600,7 +2600,12 @@ fn to_client(
                     crate::ports::after_container_op();
                 }
                 pipe.flush();
-                return !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                let ok = !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                if let Some((_, w)) = credit {
+                    w.close();
+                }
+                pipe.cancel();
+                return ok;
             }
             // Closed before a word: the bridge could not reach the engine
             // (and says why), the daemon closed it unanswered (no reason),
@@ -4369,5 +4374,56 @@ mod tests {
         assert!(!gate.is_stopped() && !marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (#1325): when the engine closes its side (`EOF`) while a
+    /// byte-mode client (such as Node.js `net.connect`) keeps its sending side
+    /// open, `serve_shared` must end the pipe so the client receives EOF instead
+    /// of hanging forever.
+    #[test]
+    fn eof_from_bridge_closes_pipe_when_client_keeps_write_open() {
+        let (output, mut out) = std::io::pipe().unwrap();
+        let (mut input, to_bridge) = std::io::pipe().unwrap();
+        let killed = Arc::new(AtomicBool::new(false));
+        let held = out.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut say = |kind, id, data: &[u8]| {
+                let _ = out.write_all(&header(kind, id, data.len()));
+                let _ = out.write_all(data);
+            };
+            say(ACK, 0, &[1]);
+            while let Ok(Some((kind, id, _))) = read_frame(&mut input) {
+                if kind == DATA {
+                    say(DATA, id, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                    say(EOF, id, &[]);
+                }
+            }
+        });
+        let b = Bridge::over(Box::new(to_bridge), output, Box::new(Stub { killed, output: Some(held) }));
+        let (hub, _) = hub(move |_| b.clone());
+        let name = format!(r"\\.\pipe\kiri-test-1325-eof-{}", std::process::id());
+        let server = Pipe::create(&name, true).unwrap();
+        let h = hub.clone();
+        let srv = thread::spawn(move || {
+            server.connect().unwrap();
+            super::serve(&h, server);
+        });
+        // Open in default byte mode (no PIPE_READMODE_MESSAGE) and keep the
+        // write side open, matching Node.js `net.connect` / Testcontainers.
+        let mut client = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+        client.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut reply = Vec::new();
+            let res = client.read_to_end(&mut reply).map(|_| reply);
+            let _ = done_tx.send(res);
+        });
+        let reply = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("client hung waiting for EOF after bridge sent EOF (#1325)")
+            .expect("client read failed");
+        assert_eq!(String::from_utf8_lossy(&reply), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+        // Drop the hub bridge so `srv` isn't waiting on anything else and finishes.
+        srv.join().unwrap();
     }
 }
