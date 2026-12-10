@@ -15,7 +15,7 @@ fi
 export HOME="$SANDBOX/home"
 export KIRI_SOCKET="$SANDBOX/kiri.sock"
 export KIRI_NO_FINDER=1
-export KIRI_PLUGIN_CATALOG="$ROOT/plugins/examples"
+export KIRI_PLUGIN_CATALOG="${KIRI_PLUGIN_CATALOG:-$ROOT/../kiri-plugins}"
 mkdir -p "$HOME/.kiri"
 
 # Start isolated daemon if not already running on this sandbox socket.

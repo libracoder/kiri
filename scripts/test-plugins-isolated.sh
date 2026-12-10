@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KIRI="$ROOT/target/debug/kiri"
-PLUGIN="$ROOT/plugins/examples/container-radar"
+PLUGIN="${KIRI_TEST_PLUGIN:-$ROOT/../kiri-plugins/container-radar}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/kiri-plugins-iso.XXXXXX")"
 
 cleanup() {
