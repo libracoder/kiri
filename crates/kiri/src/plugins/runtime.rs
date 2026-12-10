@@ -153,11 +153,17 @@ fn spawn_docker_run(id: &str, cname: &str, image: &str, run: &Run) -> io::Result
     cmd.spawn()
 }
 
+#[cfg(unix)]
 fn docker_command() -> Result<Command, String> {
     let sock = crate::client::socket().map_err(|e| format!("kiri socket unavailable: {e}"))?;
     let mut cmd = Command::new("docker");
     cmd.env("DOCKER_HOST", format!("unix://{}", sock.display()));
     Ok(cmd)
+}
+
+#[cfg(not(unix))]
+fn docker_command() -> Result<Command, String> {
+    Err("container plugins run inside the Linux daemon".into())
 }
 
 const MAX_STDOUT_LINE_BYTES: usize = 16 << 20;
