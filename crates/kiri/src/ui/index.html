@@ -1441,6 +1441,7 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 .dialog.alert > :not(.ico) { grid-column: 2; }
 .dialog.alert > .ico { grid-row: 1 / span 2; width: 28px; height: 28px; margin-top: -2px; fill: var(--ink); --ink: var(--blue-light); }
 .dialog.alert h3 { line-height: 20px; }
+.dialog.alert > h3, .dialog.alert > p { overflow-wrap: anywhere; }
 .dialog.alert > .row-end { margin-top: 12px; }
 .dialog.alert > .ico.error, .dialog.alert > .ico.remove { --ink: var(--red-text); }
 .dialog.alert > .ico.warn { --ink: var(--sun-text); transform: scale(.9); }
