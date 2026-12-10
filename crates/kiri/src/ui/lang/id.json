@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Pengunjung memerlukan kode ini untuk membuka tautan.",
   "Password protected · Visitors need your passcode to open this link.": "Dilindungi sandi · Pengunjung memerlukan kode Anda untuk membuka tautan ini.",
   "Enter new passcode or user:password": "Masukkan kode baru atau pengguna:sandi",
-  "Share {name} with a password": "Bagikan {name} dengan sandi"
+  "Share {name} with a password": "Bagikan {name} dengan sandi",
+  "Choose a plugin folder": "Pilih folder plugin"
 }

@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Les visiteurs auront besoin de ce code pour ouvrir le lien.",
   "Password protected · Visitors need your passcode to open this link.": "Protégé · Les visiteurs ont besoin de votre code pour ouvrir ce lien.",
   "Enter new passcode or user:password": "Saisissez un nouveau code ou utilisateur:mot_de_passe",
-  "Share {name} with a password": "Partager {name} avec un mot de passe"
+  "Share {name} with a password": "Partager {name} avec un mot de passe",
+  "Choose a plugin folder": "Choisir un dossier de plugin"
 }

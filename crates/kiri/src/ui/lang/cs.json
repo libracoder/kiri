@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Návštěvníci budou tento kód potřebovat k otevření odkazu.",
   "Password protected · Visitors need your passcode to open this link.": "Chráněno heslem · Návštěvníci potřebují váš kód k otevření tohoto odkazu.",
   "Enter new passcode or user:password": "Zadejte nový kód nebo uživatel:heslo",
-  "Share {name} with a password": "Sdílet {name} s heslem"
+  "Share {name} with a password": "Sdílet {name} s heslem",
+  "Choose a plugin folder": "Vyberte složku zásuvného modulu"
 }

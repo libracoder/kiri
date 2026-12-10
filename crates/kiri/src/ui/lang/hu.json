@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "A látogatóknak erre a kódra lesz szükségük a hivatkozás megnyitásához.",
   "Password protected · Visitors need your passcode to open this link.": "Jelszóval védett · A látogatóknak szükségük van a kódra a hivatkozás megnyitásához.",
   "Enter new passcode or user:password": "Adjon meg új kódot vagy felhasználó:jelszót",
-  "Share {name} with a password": "{name} megosztása jelszóval"
+  "Share {name} with a password": "{name} megosztása jelszóval",
+  "Choose a plugin folder": "Válasszon bővítménymappát"
 }

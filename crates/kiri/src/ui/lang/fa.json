@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "بازدیدکنندگان برای باز کردن این پیوند به این رمز نیاز دارند.",
   "Password protected · Visitors need your passcode to open this link.": "دارای گذرواژه · بازدیدکنندگان برای باز کردن این پیوند به رمز شما نیاز دارند.",
   "Enter new passcode or user:password": "رمز جدید یا کاربر:گذرواژه را وارد کنید",
-  "Share {name} with a password": "اشتراک‌گذاری {name} با گذرواژه"
+  "Share {name} with a password": "اشتراک‌گذاری {name} با گذرواژه",
+  "Choose a plugin folder": "پوشه افزونه را انتخاب کنید"
 }

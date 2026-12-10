@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Ziyaretçilerin bağlantıyı açmak için bu koda ihtiyacı olacak.",
   "Password protected · Visitors need your passcode to open this link.": "Parola korumalı · Ziyaretçilerin bu bağlantıyı açmak için kodunuza ihtiyacı var.",
   "Enter new passcode or user:password": "Yeni kod veya kullanıcı:parola girin",
-  "Share {name} with a password": "{name} konteynerini parola ile paylaş"
+  "Share {name} with a password": "{name} konteynerini parola ile paylaş",
+  "Choose a plugin folder": "Bir eklenti klasörü seçin"
 }

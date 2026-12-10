@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Els visitants necessitaran aquest codi per obrir l'enllaç.",
   "Password protected · Visitors need your passcode to open this link.": "Protegit amb contrasenya · Els visitants necessiten el vostre codi per obrir aquest enllaç.",
   "Enter new passcode or user:password": "Introduïu un codi nou o usuari:contrasenya",
-  "Share {name} with a password": "Comparteix {name} amb contrasenya"
+  "Share {name} with a password": "Comparteix {name} amb contrasenya",
+  "Choose a plugin folder": "Tria una carpeta de connector"
 }

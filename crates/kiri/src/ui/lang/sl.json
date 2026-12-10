@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Obiskovalci bodo za odprtje povezave potrebovali to kodo.",
   "Password protected · Visitors need your passcode to open this link.": "Zaščiteno z geslom · Obiskovalci za to povezavo potrebujejo vašo kodo.",
   "Enter new passcode or user:password": "Vnesite novo kodo ali uporabnik:geslo",
-  "Share {name} with a password": "Deli {name} z geslom"
+  "Share {name} with a password": "Deli {name} z geslom",
+  "Choose a plugin folder": "Izberite mapo vtičnika"
 }

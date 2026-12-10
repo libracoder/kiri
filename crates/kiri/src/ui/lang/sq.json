@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Vizitorëve do t’u duhet ky kod për të hapur lidhjen.",
   "Password protected · Visitors need your passcode to open this link.": "Me fjalëkalim · Vizitorët kanë nevojë për kodin tuaj për këtë lidhje.",
   "Enter new passcode or user:password": "Shkruaj kod të ri ose përdorues:fjalëkalim",
-  "Share {name} with a password": "Ndaj {name} me fjalëkalim"
+  "Share {name} with a password": "Ndaj {name} me fjalëkalim",
+  "Choose a plugin folder": "Zgjidhni një dosje shtojce"
 }

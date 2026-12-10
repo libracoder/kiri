@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Посетителям понадобится этот код, чтобы открыть ссылку.",
   "Password protected · Visitors need your passcode to open this link.": "С паролем · Для открытия ссылки посетителям понадобится ваш код.",
   "Enter new passcode or user:password": "Введите новый код или логин:пароль",
-  "Share {name} with a password": "Открыть доступ к {name} с паролем"
+  "Share {name} with a password": "Открыть доступ к {name} с паролем",
+  "Choose a plugin folder": "Выберите папку плагина"
 }

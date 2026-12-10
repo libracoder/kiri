@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Lankytojams reikės šio kodo norint atidaryti nuorodą.",
   "Password protected · Visitors need your passcode to open this link.": "Apsaugota slaptažodžiu · Lankytojams šiai nuorodai reikės jūsų kodo.",
   "Enter new passcode or user:password": "Įveskite naują kodą arba naudotojas:slaptažodis",
-  "Share {name} with a password": "Bendrinti {name} su slaptažodžiu"
+  "Share {name} with a password": "Bendrinti {name} su slaptažodžiu",
+  "Choose a plugin folder": "Pasirinkite papildinio aplanką"
 }

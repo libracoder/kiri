@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "ຜູ້ເຂົ້າຊົມຈະຕ້ອງໃຊ້ລະຫັດນີ້ເພື່ອເປີດລິ້ງ.",
   "Password protected · Visitors need your passcode to open this link.": "ປ້ອງກັນດ້ວຍລະຫັດ · ຜູ້ເຂົ້າຊົມຕ້ອງໃຊ້ລະຫັດຂອງທ່ານເພື່ອເປີດລິ້ງນີ້.",
   "Enter new passcode or user:password": "ໃສ່ລະຫັດໃໝ່ ຫຼື ຜູ້ໃຊ້:ລະຫັດຜ່ານ",
-  "Share {name} with a password": "ແບ່ງປັນ {name} ດ້ວຍລະຫັດຜ່ານ"
+  "Share {name} with a password": "ແບ່ງປັນ {name} ດ້ວຍລະຫັດຜ່ານ",
+  "Choose a plugin folder": "ເລືອກໂຟນເດີປລັກອິນ"
 }

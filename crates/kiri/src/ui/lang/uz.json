@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Havolani ochish uchun tashrif buyuruvchilarga ushbu kod kerak bo‘ladi.",
   "Password protected · Visitors need your passcode to open this link.": "Parol bilan himoyalangan · Havolani ochish uchun tashrif buyuruvchilarga kodingiz kerak.",
   "Enter new passcode or user:password": "Yangi kod yoki foydalanuvchi:parol kiriting",
-  "Share {name} with a password": "{name} konteynerini parol bilan ulashish"
+  "Share {name} with a password": "{name} konteynerini parol bilan ulashish",
+  "Choose a plugin folder": "Plagin jildini tanlang"
 }

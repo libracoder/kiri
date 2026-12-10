@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "سەردانیکەران بۆ کردنەوەی بەستەرەکە پێویستیان بەم کۆدە دەبێت.",
   "Password protected · Visitors need your passcode to open this link.": "پارێزراو بە وشەی نهێنی · سەردانیکەران بۆ کردنەوەی ئەم بەستەرە پێویستیان بە کۆدەکەت هەیە.",
   "Enter new passcode or user:password": "کۆدی نوێ یان بەکارهێنەر:وشەی_نهێنی بنووسە",
-  "Share {name} with a password": "هاوبەشکردنی {name} بە وشەی نهێنی"
+  "Share {name} with a password": "هاوبەشکردنی {name} بە وشەی نهێنی",
+  "Choose a plugin folder": "فۆڵدەرێکی پێوەکراو هەڵبژێرە"
 }

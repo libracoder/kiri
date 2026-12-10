@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Vizitatorii vor avea nevoie de acest cod pentru a deschide linkul.",
   "Password protected · Visitors need your passcode to open this link.": "Protejat cu parolă · Vizitatorii au nevoie de cod pentru acest link.",
   "Enter new passcode or user:password": "Introduceți un cod nou sau utilizator:parolă",
-  "Share {name} with a password": "Partajează {name} cu parolă"
+  "Share {name} with a password": "Partajează {name} cu parolă",
+  "Choose a plugin folder": "Alegeți un dosar de plugin"
 }

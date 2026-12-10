@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Ziyarətçilər keçidi açmaq üçün bu koda ehtiyac duyacaqlar.",
   "Password protected · Visitors need your passcode to open this link.": "Şifrə ilə qorunur · Ziyarətçilərə bu keçidi açmaq üçün kodunuz lazımdır.",
   "Enter new passcode or user:password": "Yeni keçid kodu və ya istifadəçi:şifrə daxil edin",
-  "Share {name} with a password": "{name} konteynerini şifrə ilə paylaş"
+  "Share {name} with a password": "{name} konteynerini şifrə ilə paylaş",
+  "Choose a plugin folder": "Plagin qovluğunu seçin"
 }
