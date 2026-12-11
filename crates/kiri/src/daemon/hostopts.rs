@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 15] = [
+const KEYS: [&str; 17] = [
     "Ulimits",
     "Sysctls",
     "Devices",
@@ -23,6 +23,8 @@ const KEYS: [&str; 15] = [
     "OomScoreAdj",
     "CgroupUnified",
     "SupplementalGroupsPolicy",
+    "UsernsMap",
+    "UsernsJoin",
 ];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
@@ -370,6 +372,47 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
             out.push(format!("groups_policy\t{p}"));
         }
         other => return Err(format!("invalid SupplementalGroupsPolicy: {other}")),
+    }
+    match &opts["UsernsJoin"] {
+        Value::Null | Value::Bool(false) => {}
+        Value::Bool(true) => {
+            #[cfg(target_os = "linux")]
+            out.push("userns_join\t1".to_owned());
+        }
+        other => return Err(format!("invalid UsernsJoin: {other}")),
+    }
+    match &opts["UsernsMap"] {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (field, tag) in [("uids", "userns_uid"), ("gids", "userns_gid")] {
+                let Some(arr) = map.get(field).and_then(Value::as_array) else {
+                    return Err(format!("invalid UsernsMap.{field}: expected array"));
+                };
+                if arr.is_empty() || arr.len() > 340 {
+                    return Err(format!("invalid UsernsMap.{field}: length out of range"));
+                }
+                for entry in arr {
+                    let Some(triple) = entry.as_array().filter(|t| t.len() == 3) else {
+                        return Err(format!("invalid UsernsMap.{field} entry: {entry}"));
+                    };
+                    let (Some(c), Some(h), Some(l)) = (
+                        triple[0].as_u64().and_then(|v| u32::try_from(v).ok()),
+                        triple[1].as_u64().and_then(|v| u32::try_from(v).ok()),
+                        triple[2].as_u64().and_then(|v| u32::try_from(v).ok()),
+                    ) else {
+                        return Err(format!("invalid UsernsMap.{field} entry: {entry}"));
+                    };
+                    if l == 0 || c.checked_add(l).is_none() || h.checked_add(l).is_none() {
+                        return Err(format!("invalid UsernsMap.{field} range: {entry}"));
+                    }
+                    #[cfg(target_os = "linux")]
+                    out.push(format!("{tag}\t{c}\t{h}\t{l}"));
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = tag;
+                }
+            }
+        }
+        other => return Err(format!("invalid UsernsMap: {other}")),
     }
     match &opts["CgroupUnified"] {
         Value::Null => {}
@@ -837,5 +880,25 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let _ = lines;
         assert!(guest_lines(&from_host(&json!({"SupplementalGroupsPolicy": "bogus"})), false).is_err());
+
+        // UsernsMap and UsernsJoin validation and Linux guest lines.
+        let un_opts = from_host(&json!({
+            "UsernsMap": {
+                "uids": [[0, 65536, 65536]],
+                "gids": [[0, 65536, 65536]]
+            },
+            "UsernsJoin": true
+        }));
+        let lines = guest_lines(&un_opts, false).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(lines.contains(&"userns_uid\t0\t65536\t65536".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"userns_gid\t0\t65536\t65536".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"userns_join\t1".to_owned()), "{lines:?}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = lines;
+        assert!(guest_lines(&from_host(&json!({"UsernsMap": {"uids": [], "gids": []}})), false).is_err());
+        assert!(guest_lines(&from_host(&json!({"UsernsJoin": "yes"})), false).is_err());
     }
 }

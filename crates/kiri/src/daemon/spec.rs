@@ -544,6 +544,7 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
         let nro = ro && !rro && opts.iter().any(|o| *o == "nro");
         let has_z = opts.iter().any(|o| *o == "z");
         let has_big_z = opts.iter().any(|o| *o == "Z");
+        let idmap = opts.iter().any(|o| *o == "idmap");
         if has_z && has_big_z {
             return no(format!("mounts: {dst}: cannot set both z and Z SELinux relabel options"));
         }
@@ -559,6 +560,9 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
                     bind_opts.insert("ReadOnlyForceRecursive".into(), json!(true));
                 } else if nro {
                     bind_opts.insert("ReadOnlyNonRecursive".into(), json!(true));
+                }
+                if idmap {
+                    bind_opts.insert("IdMap".into(), json!(true));
                 }
                 if has_big_z {
                     bind_opts.insert("SELinuxRelabel".into(), json!("Z"));

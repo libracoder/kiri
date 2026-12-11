@@ -3484,7 +3484,9 @@ fn mounts_for_selinux(
             .split(',')
             .find(|x| matches!(*x, "rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared"))
             .unwrap_or("");
-        let nro = ro && extra.split(',').any(|x| x == "nro");
+        let rro = ro && extra.split(',').any(|x| x == "rro");
+        let nro = ro && !rro && extra.split(',').any(|x| x == "nro");
+        let idmap = extra.split(',').any(|x| x == "idmap");
         let info_prop = if prop.is_empty() { "rprivate" } else { prop };
         let bind_extra = |create: bool| -> String {
             let mut parts = Vec::new();
@@ -3497,8 +3499,13 @@ fn mounts_for_selinux(
             if !prop.is_empty() && prop != "rprivate" {
                 parts.push(prop);
             }
-            if nro {
+            if rro {
+                parts.push("rro");
+            } else if nro {
                 parts.push("nro");
+            }
+            if idmap {
+                parts.push("idmap");
             }
             parts.join(",")
         };
@@ -3682,6 +3689,9 @@ fn mounts_for_selinux(
                     parts.push("rro");
                 } else if ro && m["BindOptions"]["ReadOnlyNonRecursive"].as_bool() == Some(true) {
                     parts.push("nro");
+                }
+                if m["BindOptions"]["IdMap"].as_bool() == Some(true) {
+                    parts.push("idmap");
                 }
                 match m["BindOptions"]["SELinuxRelabel"].as_str().unwrap_or("") {
                     "" => {}

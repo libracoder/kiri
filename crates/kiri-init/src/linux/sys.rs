@@ -230,6 +230,74 @@ pub const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
 pub const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
 pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
 pub const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+
+const OPEN_TREE_CLONE: libc::c_uint = 1;
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+const MOVE_MOUNT_T_SYMLINKS: libc::c_uint = 0x0000_0010;
+const AT_EMPTY_PATH: libc::c_uint = 0x1000;
+
+/// Creates an ID-mapped bind mount of `source` onto `target` attached to
+/// `userns_fd` using `open_tree(OPEN_TREE_CLONE)` + `mount_setattr(MOUNT_ATTR_IDMAP)`
+/// + `move_mount(2)` (Linux 5.12+).
+pub fn mount_idmap(source: &CStr, target: &CStr, userns_fd: RawFd, recursive: bool) -> io::Result<()> {
+    let ot_flags = OPEN_TREE_CLONE
+        | (libc::O_CLOEXEC as libc::c_uint)
+        | if recursive { libc::AT_RECURSIVE as libc::c_uint } else { 0 };
+    // SAFETY: `source` is a valid NUL-terminated path.
+    let tree_fd = unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, source.as_ptr(), ot_flags) };
+    let tree_fd = check(tree_fd as _, &format!("open_tree {}", source.to_string_lossy()))?;
+    // SAFETY: `tree_fd` is a freshly opened detached mount tree fd.
+    let tree = unsafe { OwnedFd::from_raw_fd(tree_fd as RawFd) };
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_IDMAP,
+        userns_fd: userns_fd as u64,
+        ..Default::default()
+    };
+    let sa_flags = AT_EMPTY_PATH | if recursive { libc::AT_RECURSIVE as libc::c_uint } else { 0 };
+    // SAFETY: `tree` is an open mount tree fd and `attr` is a valid `mount_attr`.
+    let mut ret = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            sa_flags,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if ret != 0 && recursive {
+        let e = io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
+            // Fall back to non-recursive ID-mapping when a nested submount does
+            // not support `MOUNT_ATTR_IDMAP`.
+            // SAFETY: same valid arguments without `AT_RECURSIVE`.
+            ret = unsafe {
+                libc::syscall(
+                    libc::SYS_mount_setattr,
+                    tree.as_raw_fd(),
+                    c"".as_ptr(),
+                    AT_EMPTY_PATH,
+                    &attr as *const MountAttr,
+                    std::mem::size_of::<MountAttr>(),
+                )
+            };
+        }
+    }
+    check(ret as _, &format!("mount_setattr(IDMAP) {}", source.to_string_lossy()))?;
+    // SAFETY: `tree` is a valid detached mount tree fd and `target` is a valid CStr.
+    let mret = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_SYMLINKS,
+        )
+    };
+    check(mret as _, &format!("move_mount {}", target.to_string_lossy())).map(drop)
+}
 
 /// Recursively sets `attr_set` mount attributes on `target` and every mount
 /// beneath it via `mount_setattr(2)`.

@@ -137,6 +137,21 @@ fn holder_spec(
     if host_ipc {
         host_cfg["IpcMode"] = json!("host");
     }
+    let userns_pod = if let Some(u) = c
+        .linux
+        .as_ref()
+        .and_then(|l| l.security_context.as_ref())
+        .and_then(|sc| sc.namespace_options.as_ref())
+        .and_then(|n| n.userns_options.as_ref())
+    {
+        let (is_pod, uids, gids) = validate_userns_options(u, host_pid, host_ipc)?;
+        if is_pod {
+            host_cfg["UsernsMap"] = userns_map_json(&uids, &gids);
+        }
+        is_pod
+    } else {
+        false
+    };
     // Pod sandbox holders get oom_score_adj = -998 (containerd's sandbox value,
     // design.md K7 / Piece 3f-2) so the pod anchor dies after its containers.
     #[cfg(target_os = "linux")]
@@ -145,7 +160,10 @@ fn holder_spec(
     }
     let spec = Spec {
         cmd: vec!["/pause".into()],
-        user: "65535:65535".into(),
+        // In a POD user namespace, uid/gid 0 is always mapped to an unprivileged
+        // host UID and runs with 0 capabilities, whereas 65535 may lie outside
+        // a narrower mapping length.
+        user: if userns_pod { "0:0" } else { "65535:65535" }.into(),
         cwd: "/".into(),
         network_mode: if host_network { "host" } else if use_cni { "none" } else { "bridge" }.into(),
         pid_mode: if host_pid { "host" } else { "" }.into(),
@@ -195,6 +213,9 @@ fn pod_rec(id: String, runtime_handler: String, c: &pb::PodSandboxConfig, md: &p
         resources: linux.resources.as_ref().map(super::containers::record),
         holder_spec: None,
         holder_cgroup: String::new(),
+        userns_pod: false,
+        userns_uids: Vec::new(),
+        userns_gids: Vec::new(),
     }
 }
 
@@ -240,9 +261,19 @@ pub fn run(
     let linux = c.linux.clone().unwrap_or_default();
     let sc = linux.security_context.clone().unwrap_or_default();
     let nso = sc.namespace_options.clone().unwrap_or_default();
-    if nso.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32) {
-        return Err(invalid("user namespaces are not supported by Kiri"));
-    }
+    let host_network = nso.network == pb::NamespaceMode::Node as i32;
+    let host_pid = nso.pid == pb::NamespaceMode::Node as i32;
+    let host_ipc = nso.ipc == pb::NamespaceMode::Node as i32;
+    let (userns_pod, userns_uids, userns_gids) = match &nso.userns_options {
+        Some(u) => {
+            let parsed = validate_userns_options(u, host_pid, host_ipc)?;
+            if parsed.0 && !super::supports_user_namespaces() {
+                return Err(invalid("user namespaces are not supported on this host"));
+            }
+            parsed
+        }
+        None => (false, Vec::new(), Vec::new()),
+    };
     if !c.log_directory.is_empty() {
         super::containers::validate_cri_log_dir(&c.log_directory)?;
     }
@@ -261,9 +292,6 @@ pub fn run(
             selinux_opts.push(format!("label=level:{}", se.level));
         }
     }
-    let host_network = nso.network == pb::NamespaceMode::Node as i32;
-    let host_pid = nso.pid == pb::NamespaceMode::Node as i32;
-    let host_ipc = nso.ipc == pb::NamespaceMode::Node as i32;
     #[cfg(target_os = "linux")]
     let is_node = crate::node::node_mode();
     #[cfg(not(target_os = "linux"))]
@@ -312,6 +340,9 @@ pub fn run(
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut rec = pod_rec(id.clone(), r.runtime_handler.clone(), &c, &md, &linux, &nso);
+    rec.userns_pod = userns_pod;
+    rec.userns_uids = userns_uids;
+    rec.userns_gids = userns_gids;
     #[cfg(target_os = "linux")]
     if is_node {
         rec.creating = true;
@@ -698,12 +729,112 @@ pub fn status_pb(ctx: &Ctx, p: &PodRec) -> pb::PodSandboxStatus {
             },
         }),
         linux: Some(pb::LinuxPodSandboxStatus {
-            namespaces: Some(pb::Namespace { options: Some(pb::NamespaceOption { network: p.ns[0], pid: p.ns[1], ipc: p.ns[2], target_id: p.target_id.clone(), userns_options: None }) }),
+            namespaces: Some(pb::Namespace {
+                options: Some(pb::NamespaceOption {
+                    network: p.ns[0],
+                    pid: p.ns[1],
+                    ipc: p.ns[2],
+                    target_id: p.target_id.clone(),
+                    userns_options: p.userns_pod.then(|| pb::UserNamespace {
+                        mode: pb::NamespaceMode::Pod as i32,
+                        uids: p
+                            .userns_uids
+                            .iter()
+                            .map(|m| pb::IdMapping { container_id: m.container_id, host_id: m.host_id, length: m.length })
+                            .collect(),
+                        gids: p
+                            .userns_gids
+                            .iter()
+                            .map(|m| pb::IdMapping { container_id: m.container_id, host_id: m.host_id, length: m.length })
+                            .collect(),
+                    }),
+                }),
+            }),
         }),
         labels: p.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         annotations: p.annotations.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         runtime_handler: p.runtime_handler.clone(),
     }
+}
+
+/// Validates CRI `UserNamespace` options (`mode`, `uids`, `gids`) per KEP-127.
+#[allow(clippy::result_large_err)]
+pub(super) fn validate_userns_options(
+    u: &pb::UserNamespace,
+    host_pid: bool,
+    host_ipc: bool,
+) -> Result<(bool, Vec<store::IdMapping>, Vec<store::IdMapping>), Status> {
+    match pb::NamespaceMode::try_from(u.mode) {
+        Ok(pb::NamespaceMode::Node) => {
+            if !u.uids.is_empty() || !u.gids.is_empty() {
+                return Err(invalid("userns_options: uids/gids must be empty when mode is NODE"));
+            }
+            Ok((false, Vec::new(), Vec::new()))
+        }
+        Ok(pb::NamespaceMode::Pod) => {
+            if host_pid || host_ipc {
+                return Err(invalid("userns_options: POD user namespace cannot be combined with hostPID or hostIPC"));
+            }
+            let uids = validate_id_mappings(&u.uids, "uids")?;
+            let gids = validate_id_mappings(&u.gids, "gids")?;
+            Ok((true, uids, gids))
+        }
+        _ => Err(invalid("userns_options: mode must be POD or NODE")),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn validate_id_mappings(raw: &[pb::IdMapping], what: &str) -> Result<Vec<store::IdMapping>, Status> {
+    if raw.is_empty() {
+        return Err(invalid(format!("userns_options.{what}: at least one mapping is required")));
+    }
+    if raw.len() > 340 {
+        return Err(invalid(format!("userns_options.{what}: too many mappings")));
+    }
+    let mut out: Vec<store::IdMapping> = Vec::with_capacity(raw.len());
+    let mut covers_zero = false;
+    for m in raw {
+        if m.length == 0 {
+            return Err(invalid(format!("userns_options.{what}: mapping length must be > 0")));
+        }
+        let Some(c_end) = m.container_id.checked_add(m.length) else {
+            return Err(invalid(format!("userns_options.{what}: container_id + length overflows u32")));
+        };
+        let Some(h_end) = m.host_id.checked_add(m.length) else {
+            return Err(invalid(format!("userns_options.{what}: host_id + length overflows u32")));
+        };
+        if m.container_id == 0 {
+            covers_zero = true;
+        }
+        for prev in &out {
+            let p_c_end = prev.container_id + prev.length;
+            let p_h_end = prev.host_id + prev.length;
+            if m.container_id < p_c_end && prev.container_id < c_end {
+                return Err(invalid(format!("userns_options.{what}: overlapping container_id ranges")));
+            }
+            if m.host_id < p_h_end && prev.host_id < h_end {
+                return Err(invalid(format!("userns_options.{what}: overlapping host_id ranges")));
+            }
+        }
+        out.push(store::IdMapping {
+            container_id: m.container_id,
+            host_id: m.host_id,
+            length: m.length,
+        });
+    }
+    if !covers_zero {
+        return Err(invalid(format!("userns_options.{what}: mappings must include container_id 0")));
+    }
+    Ok(out)
+}
+
+pub(super) fn userns_map_json(uids: &[store::IdMapping], gids: &[store::IdMapping]) -> serde_json::Value {
+    let enc = |list: &[store::IdMapping]| {
+        list.iter()
+            .map(|m| json!([m.container_id, m.host_id, m.length]))
+            .collect::<Vec<_>>()
+    };
+    json!({"uids": enc(uids), "gids": enc(gids)})
 }
 
 /// CRI `LinuxContainerResources` as containerd's verbose PodSandboxStatus
@@ -1116,5 +1247,85 @@ mod tests {
             assert!(s.contains(&format!("K8S_POD_INFRA_CONTAINER_ID={}", "a".repeat(64))));
             assert!(s.contains("K8S_POD_UID=u1"));
         }
+    }
+
+    #[test]
+    fn userns_validation_and_holder_spec() {
+        let pod_ns = pb::UserNamespace {
+            mode: pb::NamespaceMode::Pod as i32,
+            uids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            gids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+        };
+        let (is_pod, uids, gids) = validate_userns_options(&pod_ns, false, false).unwrap();
+        assert!(is_pod);
+        assert_eq!(uids, [store::IdMapping { container_id: 0, host_id: 65536, length: 65536 }]);
+        assert_eq!(gids, [store::IdMapping { container_id: 0, host_id: 65536, length: 65536 }]);
+
+        // hostPID or hostIPC cannot be combined with POD userns.
+        assert!(validate_userns_options(&pod_ns, true, false).is_err());
+        assert!(validate_userns_options(&pod_ns, false, true).is_err());
+
+        // NODE mode with empty mappings is normal host-user pod.
+        let node_ns = pb::UserNamespace { mode: pb::NamespaceMode::Node as i32, ..Default::default() };
+        let (is_pod, uids, gids) = validate_userns_options(&node_ns, false, false).unwrap();
+        assert!(!is_pod && uids.is_empty() && gids.is_empty());
+
+        // NODE mode with non-empty mappings is rejected.
+        let bad_node = pb::UserNamespace {
+            mode: pb::NamespaceMode::Node as i32,
+            uids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            gids: Vec::new(),
+        };
+        assert!(validate_userns_options(&bad_node, false, false).is_err());
+
+        // POD mode missing uid 0, zero length, or overlapping ranges is rejected.
+        let no_root = pb::UserNamespace {
+            mode: pb::NamespaceMode::Pod as i32,
+            uids: vec![pb::IdMapping { container_id: 1000, host_id: 65536, length: 1000 }],
+            gids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+        };
+        assert!(validate_userns_options(&no_root, false, false).is_err());
+        let zero_len = pb::UserNamespace {
+            mode: pb::NamespaceMode::Pod as i32,
+            uids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 0 }],
+            gids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+        };
+        assert!(validate_userns_options(&zero_len, false, false).is_err());
+        let overlap = pb::UserNamespace {
+            mode: pb::NamespaceMode::Pod as i32,
+            uids: vec![
+                pb::IdMapping { container_id: 0, host_id: 65536, length: 1000 },
+                pb::IdMapping { container_id: 500, host_id: 70000, length: 1000 },
+            ],
+            gids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+        };
+        assert!(validate_userns_options(&overlap, false, false).is_err());
+
+        // CONTAINER and TARGET modes are refused for user namespaces.
+        let bad_mode = pb::UserNamespace { mode: pb::NamespaceMode::Container as i32, ..Default::default() };
+        assert!(validate_userns_options(&bad_mode, false, false).is_err());
+
+        // holder_spec emits UsernsMap when POD userns is set.
+        let cfg = pb::PodSandboxConfig {
+            linux: Some(pb::LinuxPodSandboxConfig {
+                security_context: Some(pb::LinuxSandboxSecurityContext {
+                    namespace_options: Some(pb::NamespaceOption {
+                        userns_options: Some(pod_ns),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (spec, _) = holder_spec("pod-userns", &cfg, false, false, false, false).unwrap();
+        assert_eq!(
+            spec.host_opts["UsernsMap"],
+            serde_json::json!({
+                "uids": [[0, 65536, 65536]],
+                "gids": [[0, 65536, 65536]],
+            })
+        );
     }
 }

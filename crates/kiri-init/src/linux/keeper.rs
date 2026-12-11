@@ -1416,9 +1416,10 @@ fn start_mount_for_run(
     log_slot: Option<usize>,
     p: &Paths,
     rec: &KeeperRecord,
+    procs: &HashMap<libc::pid_t, KeeperProc>,
     root_jobs: &mut Vec<PendingRootJob>,
 ) -> Result<(), String> {
-    let (id_c, base, rootfs, layers_owned, writable_rootfs, volatile_rootfs, selinux_mount, need_mount) = {
+    let (id_c, base, rootfs, layers_owned, writable_rootfs, volatile_rootfs, selinux_mount, userns_mount, need_mount) = {
         let Ok(Msg::Run(spec)) = kiri_proto::decode(&raw_frame) else {
             return Err("internal error: invalid Run frame".to_owned());
         };
@@ -1430,8 +1431,21 @@ fn start_mount_for_run(
         let writable_rootfs = spec.flags & kiri_proto::run_flags::READONLY_ROOTFS == 0;
         let volatile_rootfs = writable_rootfs && (spec.flags & kiri_proto::run_flags::STEP != 0);
         let selinux_mount = host.selinux_mount.clone();
+        let userns_mount = if host.userns_join {
+            let Some((uid0, gid0)) = host.mapped_root() else {
+                return Err(format!("run {}: userns_join requires uid/gid mapping for 0", spec.id));
+            };
+            let holder_id = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::UTSNS)
+                .next()
+                .ok_or_else(|| format!("run {}: userns_join missing pod holder id", spec.id))?;
+            let holder_pid = netns_pid(procs, holder_id)
+                .ok_or_else(|| format!("run {}: pod holder {holder_id} is not running", spec.id))?;
+            Some((holder_pid, uid0, gid0))
+        } else {
+            None
+        };
         let need_mount = super::roots::reserve(&base, &layer_refs, selinux_mount.as_deref());
-        (spec.id.to_owned(), base, rootfs, layers_owned, writable_rootfs, volatile_rootfs, selinux_mount, need_mount)
+        (spec.id.to_owned(), base, rootfs, layers_owned, writable_rootfs, volatile_rootfs, selinux_mount, userns_mount, need_mount)
     };
     let paths_c = p.clone();
     let pod_id_c = rec.pod_id.clone();
@@ -1446,13 +1460,22 @@ fn start_mount_for_run(
         }
         if need_mount {
             let lrefs: Vec<&str> = layers_owned.iter().map(String::as_str).collect();
-            container::mount_rootfs_opts_labeled(
+            let userns_opened = match userns_mount {
+                Some((holder_pid, u, g)) => {
+                    let f = std::fs::File::open(format!("/proc/{holder_pid}/ns/user"))?;
+                    Some((f, u, g))
+                }
+                None => None,
+            };
+            let uns = userns_opened.as_ref().map(|(f, u, g)| (f.as_raw_fd(), *u, *g));
+            container::mount_rootfs_opts_userns(
                 &paths_c,
                 &id_c,
                 &lrefs,
                 writable_rootfs,
                 volatile_rootfs,
                 selinux_mount.as_deref(),
+                uns,
             )?;
         } else if writable_rootfs {
             container::ensure_writable_rootfs(&base_c, &rootfs_c)?;
@@ -1974,6 +1997,7 @@ fn serve_ctl_inner(
                                     Some(slot),
                                     p,
                                     rec,
+                                    procs,
                                     &mut root_jobs,
                                 ) {
                                     log_writer.retire_container(slot);
@@ -2487,6 +2511,7 @@ fn serve_ctl_inner(
                                                         None,
                                                         p,
                                                         rec,
+                                                        procs,
                                                         &mut root_jobs,
                                                     ) {
                                                         immediate_err = Some(err);

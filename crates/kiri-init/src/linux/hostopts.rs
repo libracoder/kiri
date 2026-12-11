@@ -80,6 +80,14 @@ pub enum GroupsPolicy {
     Strict,
 }
 
+/// One Linux user-namespace UID or GID mapping (`<container_id> <host_id> <length>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdMap {
+    pub container_id: u32,
+    pub host_id: u32,
+    pub length: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct HostOpts {
     /// (RLIMIT_* resource, soft, hard); u64::MAX is unlimited.
@@ -129,6 +137,35 @@ pub struct HostOpts {
     /// Additional allowlisted cgroup v2 unified control files (`memory.oom.group`,
     /// `memory.min`, `memory.low`, `memory.high`, `memory.swap.max`, `cpu.weight`).
     pub cgroup_unified: Vec<(String, String)>,
+    /// User-namespace UID/GID mappings for Kubernetes `hostUsers: false` pods.
+    pub userns_uids: Vec<IdMap>,
+    pub userns_gids: Vec<IdMap>,
+    /// Join the pod holder's user namespace (resolved via `net.uts_join_pid`)
+    /// instead of creating a new user namespace.
+    pub userns_join: bool,
+}
+
+impl HostOpts {
+    /// Returns the host `(uid, gid)` mapped to container `0:0` when a valid
+    /// user-namespace mapping is configured.
+    pub fn mapped_root(&self) -> Option<(u32, u32)> {
+        let uid0 = self.userns_uids.iter().find_map(|m| {
+            (m.container_id == 0 && m.length > 0).then_some(m.host_id)
+        })?;
+        let gid0 = self.userns_gids.iter().find_map(|m| {
+            (m.container_id == 0 && m.length > 0).then_some(m.host_id)
+        })?;
+        Some((uid0, gid0))
+    }
+
+    /// Formats `/proc/<pid>/uid_map` or `gid_map` contents.
+    pub fn format_id_map(maps: &[IdMap]) -> String {
+        let mut out = String::new();
+        for m in maps {
+            out.push_str(&format!("{} {} {}\n", m.container_id, m.host_id, m.length));
+        }
+        out
+    }
 }
 
 /// Validated CRI log file specification passed in `RunSpec.opts` as
@@ -248,6 +285,22 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             }
             ["groups_policy", "merge"] => o.groups_policy = GroupsPolicy::Merge,
             ["groups_policy", "strict"] => o.groups_policy = GroupsPolicy::Strict,
+            ["userns_join", "1"] => o.userns_join = true,
+            ["userns_uid", c, h, l] | ["userns_gid", c, h, l] => {
+                let is_uid = line.starts_with("userns_uid\t");
+                let (Some(cid), Some(hid), Some(len)) = (parse_strict_id(c), parse_strict_id(h), parse_strict_id(l)) else {
+                    return Err(bad(line));
+                };
+                if len == 0 || cid.checked_add(len).is_none() || hid.checked_add(len).is_none() {
+                    return Err(bad(line));
+                }
+                let entry = IdMap { container_id: cid, host_id: hid, length: len };
+                let list = if is_uid { &mut o.userns_uids } else { &mut o.userns_gids };
+                if list.len() >= 340 {
+                    return Err(bad(line));
+                }
+                list.push(entry);
+            }
             ["cgroup_unified", key, val] => {
                 let ok = is_allowed_unified(key, val);
                 if !ok {
@@ -995,6 +1048,28 @@ mod tests {
             "cgroup_unified\tcpuset.cpus\t3-1",
             "cgroup_unified\thugetlb.0MB.max\t0",
             "cgroup_unified\thugetlb.2MB.max\t-5",
+        ] {
+            let buf = list(&[bad_line]);
+            let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+            assert!(parse(l).is_err(), "{bad_line:?} must be refused");
+        }
+
+        // User namespace mappings and join flag parse and validate.
+        let buf = list(&[
+            "userns_uid\t0\t65536\t65536",
+            "userns_gid\t0\t65536\t65536",
+            "userns_join\t1",
+        ]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        let parsed = parse(l).unwrap();
+        assert!(parsed.userns_join);
+        assert_eq!(parsed.mapped_root(), Some((65536, 65536)));
+        assert_eq!(HostOpts::format_id_map(&parsed.userns_uids), "0 65536 65536\n");
+        for bad_line in [
+            "userns_uid\t0\t65536\t0",
+            "userns_uid\t0\t4294967295\t2",
+            "userns_gid\tabc\t65536\t1",
+            "userns_join\t2",
         ] {
             let buf = list(&[bad_line]);
             let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };

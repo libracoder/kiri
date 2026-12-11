@@ -418,9 +418,9 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     if c.windows.is_some() {
         return Err(invalid("Kiri runs Linux containers: windows settings are not accepted"));
     }
-    if !c.cdi_devices.is_empty() {
-        return Err(invalid("CDI devices are not supported by Kiri"));
-    }
+    let cdi_names: Vec<String> = c.cdi_devices.iter().map(|d| d.name.clone()).collect();
+    let cdi_requested = super::cdi::collect_requested(&cdi_names, &c.annotations);
+    let cdi_edits = super::cdi::resolve(&cdi_requested).map_err(invalid)?;
     let linux = c.linux.clone().unwrap_or_default();
     let sc = linux.security_context.as_ref();
     let privileged = sc.is_some_and(|s| s.privileged);
@@ -452,12 +452,25 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
             }
         };
         if let Some(n) = &s.namespace_options
-            && n.userns_options.as_ref().is_some_and(|u| u.mode != pb::NamespaceMode::Node as i32)
+            && let Some(u) = &n.userns_options
         {
-            return Err(invalid("user namespaces are not supported by Kiri"));
+            let (ctr_pod, ctr_uids, ctr_gids) = super::pods::validate_userns_options(
+                u,
+                n.pid == pb::NamespaceMode::Node as i32,
+                n.ipc == pb::NamespaceMode::Node as i32,
+            )?;
+            if ctr_pod != pod.userns_pod {
+                return Err(invalid("container userns_options mode must match pod sandbox userns_options"));
+            }
+            if ctr_pod && (ctr_uids != pod.userns_uids || ctr_gids != pod.userns_gids) {
+                return Err(invalid("container userns_options mappings must match pod sandbox mappings"));
+            }
         }
         #[allow(deprecated)]
         apparmor(s.apparmor.as_ref(), &s.apparmor_profile)?;
+    }
+    if privileged && pod.userns_pod {
+        return Err(invalid("privileged containers are not allowed in a pod with user namespaces"));
     }
     let apparmor = super::apparmor::container_opt(sc, privileged)?;
     let ns = sc.and_then(|s| s.namespace_options.clone()).unwrap_or_default();
@@ -490,10 +503,15 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         "/".into()
     };
     let (user_s, uid, gid) = user(sc, &image.config.user)?;
-    let groups: Vec<i64> = sc.map(|s| s.supplemental_groups.clone()).unwrap_or_default();
+    let mut groups: Vec<i64> = sc.map(|s| s.supplemental_groups.clone()).unwrap_or_default();
     for g in &groups {
         if !(0..u32::MAX as i64).contains(g) {
             return Err(invalid(format!("supplemental group {g} is out of range")));
+        }
+    }
+    for &g in &cdi_edits.additional_gids {
+        if !groups.contains(&g) {
+            groups.push(g);
         }
     }
     let caps = capabilities(sc.and_then(|s| s.capabilities.as_ref()), privileged)?;
@@ -549,8 +567,22 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         if !m.image_sub_path.is_empty() {
             return Err(invalid(format!("mount {}: image_sub_path needs an image", m.container_path)));
         }
-        if !m.uid_mappings.is_empty() || !m.gid_mappings.is_empty() {
-            return Err(invalid("id-mapped mounts are not supported by Kiri"));
+        let has_idmap = !m.uid_mappings.is_empty() || !m.gid_mappings.is_empty();
+        if has_idmap {
+            if !pod.userns_pod {
+                return Err(invalid(format!(
+                    "mount {}: id-mapped mounts require a pod user namespace",
+                    m.container_path
+                )));
+            }
+            let mu = super::pods::validate_id_mappings(&m.uid_mappings, "mount.uid_mappings")?;
+            let mg = super::pods::validate_id_mappings(&m.gid_mappings, "mount.gid_mappings")?;
+            if mu != pod.userns_uids || mg != pod.userns_gids {
+                return Err(invalid(format!(
+                    "mount {}: uid/gid mappings must match pod user namespace mappings",
+                    m.container_path
+                )));
+            }
         }
         if m.host_path.is_empty() {
             return Err(invalid(format!("mount {}: a host path is required", m.container_path)));
@@ -611,6 +643,9 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         if m.selinux_relabel && (!privileged || !selinux_opts.is_empty()) {
             opts.push("Z");
         }
+        if has_idmap {
+            opts.push("idmap");
+        }
         mounts.push(json!({"destination": m.container_path, "type": "bind", "source": m.host_path, "options": opts}));
         mount_recs.push(MountRec {
             container_path: m.container_path.clone(),
@@ -647,11 +682,92 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         devices.push(json!({"path": container_path, "type": "c"}));
         device_specs.push((d.host_path.clone(), container_path.to_owned(), perms));
     }
+    for cd in &cdi_edits.devices {
+        devices.push(json!({"path": cd.container_path, "type": "c"}));
+        let spec_entry = (cd.host_path.clone(), cd.container_path.clone(), cd.permissions.clone());
+        if !device_specs.contains(&spec_entry) {
+            device_specs.push(spec_entry);
+        }
+    }
+    for cm in &cdi_edits.mounts {
+        if cm.kind == "tmpfs" {
+            mounts.push(json!({
+                "destination": cm.container_path,
+                "type": "tmpfs",
+                "source": "tmpfs",
+                "options": cm.options,
+            }));
+        } else {
+            let mut opts: Vec<String> = cm.options.clone();
+            if !opts.iter().any(|o| o == "bind" || o == "rbind") {
+                opts.push("rbind".into());
+            }
+            let ro = opts.iter().any(|o| o == "ro" || o == "rro");
+            let rro = opts.iter().any(|o| o == "rro");
+            let prop = opts
+                .iter()
+                .rev()
+                .find(|o| matches!(o.as_str(), "private" | "rprivate" | "slave" | "rslave" | "shared" | "rshared"))
+                .cloned();
+            if matches!(prop.as_deref(), Some("shared" | "rshared")) && !privileged {
+                return Err(invalid(format!(
+                    "CDI mount {}: shared propagation requires a privileged container",
+                    cm.container_path
+                )));
+            }
+            if matches!(prop.as_deref(), Some("shared" | "rshared")) {
+                check_host_mount_propagation(&cm.host_path, true)
+                    .map_err(|e| invalid(format!("CDI mount {}: {e}", cm.container_path)))?;
+                rootfs_prop = Some("rshared");
+            } else if matches!(prop.as_deref(), Some("slave" | "rslave")) {
+                check_host_mount_propagation(&cm.host_path, false)
+                    .map_err(|e| invalid(format!("CDI mount {}: {e}", cm.container_path)))?;
+                if rootfs_prop != Some("rshared") {
+                    rootfs_prop = Some("rslave");
+                }
+            } else if prop.is_none() {
+                opts.push("rprivate".into());
+            }
+            if ro && !rro && !opts.iter().any(|o| o == "nro") {
+                opts.push("nro".into());
+            }
+            let propagation = match prop.as_deref() {
+                Some("shared" | "rshared") => pb::MountPropagation::PropagationBidirectional as i32,
+                Some("slave" | "rslave") => pb::MountPropagation::PropagationHostToContainer as i32,
+                _ => pb::MountPropagation::PropagationPrivate as i32,
+            };
+            mounts.push(json!({
+                "destination": cm.container_path,
+                "type": "bind",
+                "source": cm.host_path,
+                "options": opts,
+            }));
+            mount_recs.push(MountRec {
+                container_path: cm.container_path.clone(),
+                host_path: cm.host_path.clone(),
+                readonly: ro,
+                propagation,
+                recursive_read_only: rro,
+                ..Default::default()
+            });
+        }
+    }
+    let mut env_list = env(c, &image.config, &pod.hostname);
+    for kv_str in &cdi_edits.env {
+        if let Some((k, _)) = kv_str.split_once('=') {
+            let prefix = format!("{k}=");
+            if let Some(pos) = env_list.iter().position(|e| e.starts_with(&prefix)) {
+                env_list[pos] = kv_str.clone();
+            } else {
+                env_list.push(kv_str.clone());
+            }
+        }
+    }
     let mut process = json!({
         "terminal": c.tty,
         "user": {"uid": uid, "gid": gid},
         "args": args,
-        "env": env(c, &image.config, &pod.hostname),
+        "env": env_list,
         "cwd": cwd,
         "capabilities": {"bounding": caps, "effective": caps, "permitted": caps},
         "noNewPrivileges": sc.is_some_and(|s| s.no_new_privs),
@@ -1464,6 +1580,9 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     };
     let supplemental_groups_strict = c.supplemental_groups_strict;
     let selinux_opts = c.selinux_opts.clone();
+    let userns_map = pod
+        .userns_pod
+        .then(|| super::pods::userns_map_json(&pod.userns_uids, &pod.userns_gids));
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let cg_parent_saved = cg_parent.clone();
     let id = c.id.clone();
@@ -1504,6 +1623,10 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
                 spec.host_opts["IpcMode"] = json!("host");
             }
             spec.host_opts["SupplementalGroupsPolicy"] = json!(if supplemental_groups_strict { "strict" } else { "merge" });
+            if let Some(umap) = userns_map {
+                spec.host_opts["UsernsJoin"] = json!(true);
+                spec.host_opts["UsernsMap"] = umap;
+            }
             if !device_specs.is_empty() {
                 spec.host_opts["Devices"] = json!(
                     device_specs
@@ -2813,6 +2936,130 @@ mod tests {
             }),
             ..Default::default()
         });
-        assert!(make("c_hp0", &pod, &cfg_hp0, &image, &no_lh).is_ok());
+        let made_hp0 = make("c_hp0", &pod, &cfg_hp0, &image, &no_lh);
+        assert!(made_hp0.is_ok());
+
+        // User namespaces (`hostUsers: false`): matching POD userns and ID-mapped mounts.
+        let userns_pod = PodRec {
+            id: "pod-userns".into(),
+            userns_pod: true,
+            userns_uids: vec![store::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            userns_gids: vec![store::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            ..Default::default()
+        };
+        let mut cfg_un = base_cfg();
+        cfg_un.mounts.push(pb::Mount {
+            container_path: "/data".into(),
+            host_path: "/var/lib/kubelet/pods/p1/volumes/v1".into(),
+            readonly: false,
+            uid_mappings: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            gid_mappings: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            ..Default::default()
+        });
+        cfg_un.linux = Some(pb::LinuxContainerConfig {
+            security_context: Some(pb::LinuxContainerSecurityContext {
+                namespace_options: Some(pb::NamespaceOption {
+                    userns_options: Some(pb::UserNamespace {
+                        mode: pb::NamespaceMode::Pod as i32,
+                        uids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+                        gids: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let made_un = make("c_un", &userns_pod, &cfg_un, &image, &no_lh).unwrap();
+        let data_mount = made_un.oci["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["destination"] == "/data")
+            .unwrap();
+        assert!(data_mount["options"].as_array().unwrap().contains(&json!("idmap")));
+        let lowered_un = lower_for_create(&made_un.oci, "c_un", "alpine").unwrap();
+        assert!(lowered_un.mounts.iter().any(|m| m["Target"] == "/data" && m["BindOptions"]["IdMap"] == true));
+
+        // Privileged container inside a userns pod is refused.
+        let mut cfg_un_priv = cfg_un.clone();
+        cfg_un_priv.linux.as_mut().unwrap().security_context.as_mut().unwrap().privileged = true;
+        assert!(make("c_un_priv", &userns_pod, &cfg_un_priv, &image, &no_lh).is_err());
+
+        // Mismatched container userns mapping vs pod userns is refused.
+        let mut cfg_un_mismatch = cfg_un.clone();
+        cfg_un_mismatch.linux.as_mut().unwrap().security_context.as_mut().unwrap().namespace_options.as_mut().unwrap().userns_options.as_mut().unwrap().uids[0].host_id = 131072;
+        assert!(make("c_un_mismatch", &userns_pod, &cfg_un_mismatch, &image, &no_lh).is_err());
+
+        // Mount ID mapping that differs from the pod's userns mapping is refused.
+        let mut cfg_un_bad_mnt = cfg_un.clone();
+        cfg_un_bad_mnt.mounts[0].uid_mappings[0].host_id = 131072;
+        assert!(make("c_un_bad_mnt", &userns_pod, &cfg_un_bad_mnt, &image, &no_lh).is_err());
+
+        // Mount ID mapping on a non-userns pod is refused.
+        let mut cfg_non_un_mnt = base_cfg();
+        cfg_non_un_mnt.mounts.push(pb::Mount {
+            container_path: "/data".into(),
+            host_path: "/tmp/x".into(),
+            uid_mappings: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            gid_mappings: vec![pb::IdMapping { container_id: 0, host_id: 65536, length: 65536 }],
+            ..Default::default()
+        });
+        assert!(make("c_non_un_mnt", &pod, &cfg_non_un_mnt, &image, &no_lh).is_err());
+
+        // CDI (`cdi_devices`) injects env, deviceNodes, mounts, and additionalGids.
+        let cdi_dir = std::env::temp_dir().join(format!("kiri-cri-cdi-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cdi_dir);
+        std::fs::create_dir_all(&cdi_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cdi_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let spec_path = cdi_dir.join("gpu.json");
+        std::fs::write(
+            &spec_path,
+            r#"{
+                "cdiVersion": "0.6.0",
+                "kind": "vendor.com/gpu",
+                "containerEdits": {
+                    "env": ["CDI_GLOBAL=1"],
+                    "additionalGids": [44]
+                },
+                "devices": [{
+                    "name": "gpu0",
+                    "containerEdits": {
+                        "env": ["NVIDIA_VISIBLE_DEVICES=0"],
+                        "deviceNodes": [{"path": "/dev/null", "hostPath": "/dev/null", "permissions": "rw"}],
+                        "mounts": [{"hostPath": "/tmp/cdi-lib", "containerPath": "/usr/lib/cdi", "options": ["ro", "bind"]}]
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let prev_cdi = std::env::var_os("KIRI_CDI_SPEC_DIRS");
+        // SAFETY: serialized within this unit test.
+        unsafe { std::env::set_var("KIRI_CDI_SPEC_DIRS", &cdi_dir) };
+        let mut cfg_cdi = base_cfg();
+        cfg_cdi.cdi_devices = vec![pb::CdiDevice { name: "vendor.com/gpu=gpu0".into() }];
+        let made_cdi = make("c_cdi", &pod, &cfg_cdi, &image, &no_lh);
+        match prev_cdi {
+            Some(v) => unsafe { std::env::set_var("KIRI_CDI_SPEC_DIRS", v) },
+            None => unsafe { std::env::remove_var("KIRI_CDI_SPEC_DIRS") },
+        }
+        let _ = std::fs::remove_dir_all(&cdi_dir);
+        let made_cdi = made_cdi.unwrap();
+        let env: Vec<&str> = made_cdi.oci["process"]["env"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(env.contains(&"CDI_GLOBAL=1"), "{env:?}");
+        assert!(env.contains(&"NVIDIA_VISIBLE_DEVICES=0"), "{env:?}");
+        assert!(made_cdi.rec.device_specs.contains(&("/dev/null".into(), "/dev/null".into(), "rw".into())));
+        assert!(made_cdi.oci["mounts"].as_array().unwrap().iter().any(|m| m["destination"] == "/usr/lib/cdi"));
+        let gids: Vec<i64> = made_cdi.oci["process"]["user"]["additionalGids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        assert!(gids.contains(&44), "{gids:?}");
     }
 }

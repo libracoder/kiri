@@ -347,6 +347,7 @@ fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir:
     if sync {
         sync_fs(tmp)?;
     }
+    super::selinux::ensure_ro_layer_label(tmp);
     let mark = if sync { marker(root, digest)? } else { staging_marker(root, digest)? };
     let _ = fs::remove_file(&mark);
     if final_dir.exists() {

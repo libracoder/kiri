@@ -115,16 +115,54 @@ pub fn append_context(opts: &str, label: Option<&str>) -> String {
     }
 }
 
-/// Whether SELinux is currently mounted and in enforcing mode (`1`) on `/sys/fs/selinux`.
-pub fn is_enforcing() -> bool {
+/// Whether SELinux selinuxfs is mounted on `/sys/fs/selinux`.
+pub fn is_mounted() -> bool {
     let Ok(c) = CString::new("/sys/fs/selinux") else { return false };
     // SAFETY: `st` is zeroed plain data and `c` is a valid C string.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: statfs writes into `st`.
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 || st.f_type as i64 != SELINUX_MAGIC {
+    unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type as i64 == SELINUX_MAGIC }
+}
+
+/// Whether SELinux is currently mounted and in enforcing mode (`1`) on `/sys/fs/selinux`.
+pub fn is_enforcing() -> bool {
+    if !is_mounted() {
         return false;
     }
     fs::read_to_string("/sys/fs/selinux/enforce").is_ok_and(|s| s.trim() == "1")
+}
+
+/// Default read-only container image layer label from `container-selinux`.
+pub const RO_LAYER_LABEL: &str = "system_u:object_r:container_ro_file_t:s0";
+
+/// Ensures an unpacked overlayfs lower-layer directory carries `container_ro_file_t`
+/// when SELinux is active, so confined `container_t` processes can read and map
+/// shared libraries from `/var/lib/kiri/layers` even when `container-selinux`
+/// does not ship an fcontext rule for `/var/lib/kiri`. Fast-paths with a single
+/// `lgetxattr` when the directory already holds the label.
+pub fn ensure_ro_layer_label(path: &Path) {
+    if !is_mounted() {
+        return;
+    }
+    let Ok(path_c) = sys::cstr(path) else { return };
+    let mut buf = [0u8; 256];
+    // SAFETY: valid C strings and writable stack buffer.
+    let n = unsafe {
+        libc::lgetxattr(
+            path_c.as_ptr(),
+            XATTR_SELINUX.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n > 0 {
+        let end = (n as usize).min(buf.len());
+        let cur = std::str::from_utf8(&buf[..end]).unwrap_or("").trim_end_matches('\0');
+        if cur == RO_LAYER_LABEL {
+            return;
+        }
+    }
+    let _ = relabel_tree(path, RO_LAYER_LABEL);
 }
 
 /// Which procfs attribute file to write, and the context payload.

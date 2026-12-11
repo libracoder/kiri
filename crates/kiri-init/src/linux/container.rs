@@ -494,6 +494,15 @@ struct Prepared {
     cgroupns_host: bool,
     /// `--uts host`: no UTS namespace of its own.
     uts_host: bool,
+    /// `--ipc host`: no IPC namespace of its own.
+    ipc_host: bool,
+    /// Pod holder creating a new user namespace: `(req_w, go_r)` pipes to sync
+    /// `uid_map`/`gid_map` writes with the parent (`kiri-keeper`).
+    userns_create: Option<(OwnedFd, OwnedFd)>,
+    /// Container joining a pod holder's user namespace (`/proc/<holder>/ns/user`).
+    userns_join: Option<fs::File>,
+    /// Mapped root `(host_uid_0, host_gid_0)` when running in a user namespace.
+    userns_root: Option<(u32, u32)>,
     /// Timer slack in nanoseconds for the container's PID 1 (`timerslack_ns`).
     timer_slack_ns: Option<u64>,
     /// Ulimits, groups and device nodes from the `opts` lines.
@@ -804,6 +813,22 @@ pub fn spawn_with_rootfs(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
     let mut host = super::hostopts::parse(spec.opts)?;
+    let creating_userns = !host.userns_uids.is_empty() && !host.userns_join;
+    let joining_userns = host.userns_join;
+    if (creating_userns || joining_userns) && host.mapped_root().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "user namespace requires uid and gid mapping covering 0",
+        ));
+    }
+    let userns_join_file = if joining_userns {
+        let holder_pid = net
+            .uts_join_pid
+            .ok_or_else(|| io::Error::other("cannot join user namespace: pod holder is not running"))?;
+        Some(fs::File::open(format!("/proc/{holder_pid}/ns/user"))?)
+    } else {
+        None
+    };
     let defer_root_release = pre_mounted_rootfs.is_some();
     let rootfs = match pre_mounted_rootfs {
         Some(r) => r,
@@ -811,13 +836,18 @@ pub fn spawn_with_rootfs(
             let layers: Vec<&str> = spec.layers.iter().collect();
             let writable_rootfs = spec.flags & run_flags::READONLY_ROOTFS == 0;
             let volatile_rootfs = writable_rootfs && (spec.flags & run_flags::STEP != 0);
-            super::roots::acquire_opts_labeled(
+            let uns = userns_join_file
+                .as_ref()
+                .zip(host.mapped_root())
+                .map(|(f, (u, g))| (f.as_raw_fd(), u, g));
+            super::roots::acquire_opts_userns(
                 paths,
                 spec.id,
                 &layers,
                 writable_rootfs,
                 volatile_rootfs,
                 host.selinux_mount.as_deref(),
+                uns,
             )?
         }
     };
@@ -977,6 +1007,15 @@ pub fn spawn_with_rootfs(
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
     let nameserver = embedded_dns.then(|| embedded_address(spec)).or_else(|| host_network_resolver(spec, net.bridges, net.dns));
     prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver).map_err(cleanup)?;
+    prepared.ipc_host = matches!(host.ipc, super::hostopts::IpcMode::Host);
+    prepared.userns_join = userns_join_file;
+    prepared.userns_root = host.mapped_root();
+    if let Some((uid0, gid0)) = prepared.userns_root {
+        for (src, _) in &prepared.etc_files {
+            // SAFETY: valid NUL-terminated path; chowns private per-container /etc file to mapped root.
+            unsafe { libc::lchown(src.as_ptr(), uid0, gid0) };
+        }
+    }
     if let Some(shared) = host.selinux_shared.as_deref().or(host.selinux_mount.as_deref()) {
         for (src, _) in &prepared.etc_files {
             super::selinux::set_file_label(src, shared).map_err(cleanup)?;
@@ -1101,14 +1140,22 @@ pub fn spawn_with_rootfs(
         hold = Some(w);
     }
     let mut start_report = report_pipe(&mut prepared, spec.flags).map_err(cleanup)?;
-    // A shared PID namespace: the setup child says the real process's pid here.
-    let pid_pipe = match prepared.pid_join {
-        Some(_) => {
-            let (r, w) = sys::pipe().map_err(cleanup)?;
-            prepared.pid_out = Some(w.as_raw_fd());
-            Some((r, w))
-        }
-        None => None,
+    // A shared PID namespace or user namespace: the setup child says the real process's pid here.
+    let need_pid_pipe = prepared.pid_join.is_some() || creating_userns || joining_userns;
+    let pid_pipe = if need_pid_pipe {
+        let (r, w) = sys::pipe().map_err(cleanup)?;
+        prepared.pid_out = Some(w.as_raw_fd());
+        Some((r, w))
+    } else {
+        None
+    };
+    let userns_parent_sync = if creating_userns {
+        let (req_r, req_w) = sys::pipe().map_err(cleanup)?;
+        let (go_r, go_w) = sys::pipe().map_err(cleanup)?;
+        prepared.userns_create = Some((req_w, go_r));
+        Some((req_r, go_w))
+    } else {
+        None
     };
     // The child waits here until the agent has moved it into its cgroup, for
     // a start that clone3 could not place there itself. Once `clone3` with
@@ -1132,31 +1179,48 @@ pub fn spawn_with_rootfs(
             eprintln!("kiri: Rosetta mark of {}: {e}", spec.id);
         }
     }
-    let mut flags = CLONE_INTO_CGROUP;
-    if prepared.net_volumes.is_empty() {
-        flags |= libc::CLONE_NEWNS as u64;
-    }
-    if !prepared.uts_host && prepared.uts_join.is_none() {
-        flags |= libc::CLONE_NEWUTS as u64;
-    }
-    if !matches!(host.ipc, super::hostopts::IpcMode::Host) && prepared.ipc_join.is_none() {
-        flags |= libc::CLONE_NEWIPC as u64;
-    }
-    if !prepared.cgroupns_host {
-        flags |= libc::CLONE_NEWCGROUP as u64;
-    }
-    if spec.flags & run_flags::NET_HOST == 0 && prepared.net_join.is_none() {
-        flags |= libc::CLONE_NEWNET as u64;
-        if !prepared.net_volumes.is_empty() {
-            prepared.agent_net_ns = Some(fs::File::open("/proc/self/ns/net").map_err(cleanup)?);
-        }
-    }
-    // `--pid host` keeps the agent's PID namespace, `--pid container:` (and
-    // a CRI pod's container) takes the other container's; otherwise the
-    // container gets its own.
     let shared_pid = prepared.pid_join.is_some();
-    if spec.flags & run_flags::PID_HOST == 0 && !shared_pid {
-        flags |= libc::CLONE_NEWPID as u64;
+    let mut flags = CLONE_INTO_CGROUP;
+    if creating_userns {
+        flags |= libc::CLONE_NEWNS as u64;
+        if spec.flags & run_flags::NET_HOST == 0 && prepared.net_join.is_none() {
+            flags |= libc::CLONE_NEWNET as u64;
+        }
+    } else if joining_userns {
+        if prepared.net_volumes.is_empty() {
+            flags |= libc::CLONE_NEWNS as u64;
+        }
+        if spec.flags & run_flags::NET_HOST == 0 && prepared.net_join.is_none() {
+            flags |= libc::CLONE_NEWNET as u64;
+            if !prepared.net_volumes.is_empty() {
+                prepared.agent_net_ns = Some(fs::File::open("/proc/self/ns/net").map_err(cleanup)?);
+            }
+        }
+    } else {
+        if prepared.net_volumes.is_empty() {
+            flags |= libc::CLONE_NEWNS as u64;
+        }
+        if !prepared.uts_host && prepared.uts_join.is_none() {
+            flags |= libc::CLONE_NEWUTS as u64;
+        }
+        if !matches!(host.ipc, super::hostopts::IpcMode::Host) && prepared.ipc_join.is_none() {
+            flags |= libc::CLONE_NEWIPC as u64;
+        }
+        if !prepared.cgroupns_host {
+            flags |= libc::CLONE_NEWCGROUP as u64;
+        }
+        if spec.flags & run_flags::NET_HOST == 0 && prepared.net_join.is_none() {
+            flags |= libc::CLONE_NEWNET as u64;
+            if !prepared.net_volumes.is_empty() {
+                prepared.agent_net_ns = Some(fs::File::open("/proc/self/ns/net").map_err(cleanup)?);
+            }
+        }
+        // `--pid host` keeps the agent's PID namespace, `--pid container:` (and
+        // a CRI pod's container) takes the other container's; otherwise the
+        // container gets its own.
+        if spec.flags & run_flags::PID_HOST == 0 && !shared_pid {
+            flags |= libc::CLONE_NEWPID as u64;
+        }
     }
     let mut args = CloneArgs { flags, exit_signal: libc::SIGCHLD as u64, cgroup: cgroup_fd.as_raw_fd() as u64, ..Default::default() };
 
@@ -1185,6 +1249,7 @@ pub fn spawn_with_rootfs(
     drop(prepared.root_ready.take());
     drop(prepared.cgroup_ready.take());
     drop(prepared.exec_ready.take());
+    drop(prepared.userns_create.take());
     // The child makes its mounts before it waits for its network, and a
     // mount that fails ends it with a message of its own. A step here then
     // fails on a child that is already gone ("dns: No such file or
@@ -1244,6 +1309,25 @@ pub fn spawn_with_rootfs(
         }
     }
     drop(cgroup_go);
+    if let Some((req_r, go_w)) = userns_parent_sync {
+        // Wait for the holder setup child to call `unshare(CLONE_NEWUSER)`,
+        // then write its uid_map and gid_map from init_user_ns root.
+        let mut b = [0u8; 1];
+        // SAFETY: reading 1 sync byte from a pipe we own.
+        if unsafe { libc::read(req_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) } != 1 {
+            return Err(kill_child(io::Error::other("user namespace setup failed before id map")));
+        }
+        let uid_text = super::hostopts::HostOpts::format_id_map(&host.userns_uids);
+        let gid_text = super::hostopts::HostOpts::format_id_map(&host.userns_gids);
+        fs::write(format!("/proc/{}/uid_map", cloned.pid), &uid_text)
+            .map_err(|e| kill_child(io::Error::new(e.kind(), format!("uid_map: {e}"))))?;
+        fs::write(format!("/proc/{}/gid_map", cloned.pid), &gid_text)
+            .map_err(|e| kill_child(io::Error::new(e.kind(), format!("gid_map: {e}"))))?;
+        // SAFETY: writing 1 sync byte to release child.
+        if unsafe { libc::write(go_w.as_raw_fd(), b"g".as_ptr().cast(), 1) } != 1 {
+            return Err(kill_child(io::Error::last_os_error()));
+        }
+    }
     if let Some((r, w)) = pid_pipe {
         // The setup child makes the container's root, then the container's
         // process in the shared PID namespace, as the agent's own child.
@@ -1681,6 +1765,18 @@ pub(super) fn mount_rootfs_opts_labeled(
     volatile: bool,
     mount_label: Option<&str>,
 ) -> io::Result<PathBuf> {
+    mount_rootfs_opts_userns(paths, id, image_layers, writable, volatile, mount_label, None)
+}
+
+pub(super) fn mount_rootfs_opts_userns(
+    paths: &Paths,
+    id: &str,
+    image_layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+    userns: Option<(RawFd, u32, u32)>,
+) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
     let fresh_base = !base.exists();
@@ -1697,14 +1793,36 @@ pub(super) fn mount_rootfs_opts_labeled(
         }
     } else {
         let _ = sys::umount_lazy(&rootfs);
+        let _ = sys::umount_lazy(&base.join("id-layers"));
         for d in [&upper, &work, &rootfs] {
             if !d.is_dir() {
                 fs::create_dir_all(d).map_err(|e| map_rofs_error(&base, writable, e))?;
             }
         }
     }
+    let id_layers_prefix = if let Some((ufd, uid0, gid0)) = userns {
+        let id_layers = base.join("id-layers");
+        fs::create_dir_all(&id_layers).map_err(|e| map_rofs_error(&base, writable, e))?;
+        let src_c = sys::cstr(&paths.layers)?;
+        let dst_c = sys::cstr(&id_layers)?;
+        sys::mount_idmap(&src_c, &dst_c, ufd, false)?;
+        if fresh_base {
+            for d in [&upper, &work] {
+                if let Ok(dc) = sys::cstr(d) {
+                    // SAFETY: valid NUL-terminated path; chowns empty container upper/work to mapped root.
+                    unsafe { libc::lchown(dc.as_ptr(), uid0, gid0) };
+                }
+            }
+        }
+        Some(id_layers)
+    } else {
+        None
+    };
     // Lower dirs are relative to the agent's working directory (the layer
     // store), which keeps the option string short enough for many layers.
+    // For user-namespace containers, lower dirs go through the ID-mapped
+    // `id-layers` mount so shared image files appear owned by the pod's
+    // mapped UIDs/GIDs without copying or chowning layers.
     let mut lower = Vec::with_capacity(image_layers.len());
     let mut seen = Vec::new();
     for digest in image_layers.iter() {
@@ -1719,7 +1837,15 @@ pub(super) fn mount_rootfs_opts_labeled(
             continue;
         }
         seen.push(digest);
-        lower.push(layers::hex(digest)?.to_owned());
+        let h = layers::hex(digest)?;
+        if mount_label.is_some() {
+            super::selinux::ensure_ro_layer_label(&paths.layers.join(h));
+        }
+        if let Some(ref prefix) = id_layers_prefix {
+            lower.push(prefix.join(h).to_string_lossy().into_owned());
+        } else {
+            lower.push(h.to_owned());
+        }
     }
     // An image with no layers (FROM scratch and only settings): an empty
     // folder stands in, as an overlay needs a lower; the container then
@@ -1751,7 +1877,7 @@ pub(super) fn mount_rootfs_opts_labeled(
             Ok(()) => Ok(()),
             Err(e)
                 if mount_label.is_some()
-                    && e.raw_os_error() == Some(libc::EINVAL)
+                    && (e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EINVAL))
                     && !super::selinux::is_enforcing() =>
             {
                 reset_work()?;
@@ -1764,7 +1890,7 @@ pub(super) fn mount_rootfs_opts_labeled(
     if use_volatile {
         let vrest = format!("{rest},volatile");
         if let Err(e) = sys::mount_overlay(&rootfs, &lower, &vrest, 0) {
-            if e.raw_os_error() == Some(libc::EINVAL) && mount_label.is_none() {
+            if (e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EINVAL)) && mount_label.is_none() {
                 VOLATILE_SUPPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             reset_work()?;
@@ -1801,11 +1927,24 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
     valid_id(spec.exec_id)?;
     let ns = |name: &str| fs::File::open(format!("/proc/{target_pid}/ns/{name}"));
     let target_pid_ns = ns("pid")?;
+    let target_user_ns = {
+        use std::os::unix::fs::MetadataExt;
+        let self_u = fs::metadata("/proc/self/ns/user").ok().map(|m| (m.dev(), m.ino()));
+        let tgt_f = ns("user")?;
+        let tgt_u = tgt_f.metadata().ok().map(|m| (m.dev(), m.ino()));
+        if self_u.is_some() && tgt_u.is_some() && self_u != tgt_u {
+            Some(tgt_f)
+        } else {
+            None
+        }
+    };
+    let in_userns = target_user_ns.is_some();
     // Entered by the setup child, in this order (the PID namespace only
-    // for its child). The cgroup namespace is entered by the process
-    // itself: clone into a cgroup outside one's cgroup namespace fails.
+    // for its child). When the target container runs in a user namespace,
+    // `net` is entered before `user` (since CNI netns is owned by init_user_ns),
+    // and `uts`/`ipc`/`mnt` are entered after `user`.
+    let target_net_ns = ns("net")?;
     let namespaces = [
-        (ns("net")?, libc::CLONE_NEWNET),
         (ns("uts")?, libc::CLONE_NEWUTS),
         (ns("ipc")?, libc::CLONE_NEWIPC),
         // Last: entering the mount namespace also moves the root.
@@ -1853,8 +1992,9 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         ParentStdio::Pipes { stderr, .. } => stderr.as_raw_fd(),
     };
     // The exec waits here until the agent has moved it into its cgroup, for
-    // a start that clone3 could not place there itself.
-    let cgroup_go = if sys::clone3_works() {
+    // a start that clone3 could not place there itself (or when entering a user
+    // namespace, where the parent moves the exec into the cgroup from init_user_ns).
+    let cgroup_go = if sys::clone3_works() && !in_userns {
         None
     } else {
         let (child_cgroup_ready, go_fd) = sys::pipe()?;
@@ -1862,6 +2002,8 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         Some(go_fd)
     };
     let setup = ExecSetup {
+        net_ns: &target_net_ns,
+        user_ns: target_user_ns.as_ref(),
         namespaces: &namespaces,
         pid_ns: &target_pid_ns,
         cgroup_ns: &cgroup_ns,
@@ -2373,6 +2515,10 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         init: flags & run_flags::INIT != 0,
         cgroupns_host: false,
         uts_host: false,
+        ipc_host: false,
+        userns_create: None,
+        userns_join: None,
+        userns_root: None,
         timer_slack_ns: None,
         step: flags & run_flags::STEP != 0,
         host: HostApplied::default(),
@@ -2740,6 +2886,9 @@ pub(super) struct Mount {
     /// `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` without fallback
     /// (CRI `readonly=true, recursive_read_only=true`).
     ro_recursive_strict: bool,
+    /// ID-mapped bind mount (`idmap`): attach mount to the container's user
+    /// namespace via `open_tree` + `mount_setattr(MOUNT_ATTR_IDMAP)` + `move_mount`.
+    idmap: bool,
     dir: bool,
     /// Fill an empty volume from the image's files at the target, as
     /// Docker does the first time a volume is used.
@@ -3176,6 +3325,7 @@ fn parse_mount_lines_opts<'a>(
             let ro = flags.contains(&"ro");
             let ro_recursive_strict = ro && flags.contains(&"rro");
             let ro_nonrecursive = ro && !ro_recursive_strict && flags.contains(&"nro");
+            let idmap = flags.contains(&"idmap");
             let mut relabel = None;
             for w in &flags {
                 match *w {
@@ -3213,7 +3363,7 @@ fn parse_mount_lines_opts<'a>(
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, ro_nonrecursive: false, ro_recursive_strict: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None, image: None, propagation: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None, image: None, propagation: None });
                 continue;
             }
             if flags.contains(&"image") {
@@ -3223,7 +3373,7 @@ fn parse_mount_lines_opts<'a>(
                 let Some((layer_root, etc_dir)) = images else { continue };
                 let sub = flags.iter().find_map(|f| f.strip_prefix("sub=")).unwrap_or(".");
                 let image = image_volume(src, sub, layer_root, &etc_dir.join(format!("iv{i}")))?;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro: true, ro_nonrecursive: false, ro_recursive_strict: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: Some(image), propagation: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro: true, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: Some(image), propagation: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -3296,6 +3446,7 @@ fn parse_mount_lines_opts<'a>(
                 ro,
                 ro_nonrecursive,
                 ro_recursive_strict,
+                idmap,
                 dir,
                 copy_up,
                 relabel,
@@ -3830,12 +3981,12 @@ fn harden_cgroup_mounts_proc(proc_path: &CStr) -> io::Result<()> {
 /// target is looked up inside `root`, so an image's symlink cannot point
 /// the mount, the copy-up or the new directory outside the container.
 pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount, privileged: bool) -> io::Result<()> {
-    apply_mount_labeled(root, image, m, privileged, None, None, None, false)
+    apply_mount_labeled(root, image, m, privileged, None, None, None, false, None)
 }
 
 #[cfg(test)]
 fn apply_mount_with_prop(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount, privileged: bool, rootfs_prop: Option<Propagation>) -> io::Result<()> {
-    apply_mount_labeled(root, image, m, privileged, None, None, rootfs_prop, false)
+    apply_mount_labeled(root, image, m, privileged, None, None, rootfs_prop, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3848,6 +3999,7 @@ pub(super) fn apply_mount_labeled(
     selinux_shared: Option<&str>,
     rootfs_prop: Option<Propagation>,
     nodev_mounts: bool,
+    userns_fd: Option<RawFd>,
 ) -> io::Result<()> {
     let t = Path::new(std::ffi::OsStr::from_bytes(m.target.to_bytes()));
     let force_nodev = nodev_mounts && !privileged && t != Path::new("dev") && !t.starts_with("dev/");
@@ -3974,7 +4126,19 @@ pub(super) fn apply_mount_labeled(
     } else {
         None
     };
-    let placed = if let Some(prop) = m.propagation {
+    let placed = if m.idmap
+        && let Some(ufd) = userns_fd
+    {
+        sys::mount_idmap(mount_src, &at.proc_path(), ufd, m.dir)?;
+        if let Some(prop) = m.propagation {
+            let placed_at = inroot::open(root, t, Last::Exists)?;
+            sys::remount(&placed_at.proc_path(), prop.mount_flags())?;
+        }
+        if let Some((attrs, flags, mode)) = mount_hardening {
+            read_only_by_path_opts(root, t, mount_src, attrs, flags, mode)?;
+        }
+        None
+    } else if let Some(prop) = m.propagation {
         // Explicit propagation (rslave/rshared/...) must inherit src's peer
         // group; open_tree(OPEN_TREE_CLONE) always creates a CL_PRIVATE clone.
         sys::mount(mount_src, &at.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
@@ -4609,6 +4773,10 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         init: _,
         cgroupns_host: _,
         uts_host: _,
+        ipc_host: _,
+        userns_create,
+        userns_join,
+        userns_root: _,
         timer_slack_ns: _,
         // Paths, numbers and names only.
         host: HostApplied {
@@ -4653,6 +4821,10 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
     fds.extend(exec_ready.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(uts_join.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(pid_join.as_ref().map(AsRawFd::as_raw_fd));
+    fds.extend(userns_join.as_ref().map(AsRawFd::as_raw_fd));
+    if let Some((req_w, go_r)) = userns_create {
+        fds.extend([req_w.as_raw_fd(), go_r.as_raw_fd()]);
+    }
     fds.extend(*pid_out);
     if let Some((r, w)) = hold {
         fds.extend([r.as_raw_fd(), *w]);
@@ -4687,6 +4859,7 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
     // proc mount shows the mounter's PID namespace, and this child is not
     // in the other container's yet.
     let shared_pid = p.pid_join.is_some();
+    let joining_userns = p.userns_join.is_some();
 
     if fallback {
         // The agent moves us into the container's cgroup, then unshares a
@@ -4699,9 +4872,108 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
                 fail("cgroup", io::Error::other("the agent could not move this container into its cgroup"));
             }
         }
-        if !p.cgroupns_host {
+        if !p.cgroupns_host && !joining_userns && p.userns_create.is_none() {
             sys::unshare(libc::CLONE_NEWCGROUP).unwrap_or_else(|e| fail("cgroup namespace", e));
         }
+    }
+
+    // Pod holder creating a fresh pod user namespace (`hostUsers: false`):
+    // isolate its rootfs and apply rlimits in init_user_ns first (so
+    // `/proc/<holder_pid>/root` is never the host root, even with
+    // `shareProcessNamespace: true`), join the CNI network namespace in
+    // init_user_ns, then unshare CLONE_NEWUSER, sync uid_map/gid_map with the
+    // parent, and create the pod's IPC/UTS/MNT/CGROUP/PID namespaces owned by
+    // that user namespace.
+    if let Some((req_w, go_r)) = p.userns_create.take() {
+        apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+        sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE).unwrap_or_else(|e| fail("make mounts private", e));
+        // SAFETY: `rootfs` is a valid NUL-terminated path.
+        if unsafe { libc::chdir(rootfs.as_ptr()) } != 0 {
+            fail("enter rootfs", io::Error::last_os_error());
+        }
+        mount_container_filesystems(false, p.shm_size, &p.shm, &p.host, &|_| false, false, p.userns_root)
+            .unwrap_or_else(|e| fail("mount", e));
+        // Stage rootfs at /tmp inside our private mount namespace so the
+        // user-namespace child can re-bind it (even when `/var/lib/kiri/pods`
+        // is 0700) and mount /proc while host /proc is still visible before
+        // pivot_root.
+        sys::mount(rootfs, c"/tmp", c"", libc::MS_BIND | libc::MS_REC, None)
+            .unwrap_or_else(|e| fail("stage rootfs", e));
+        if let Some(ns) = p.net_join.take() {
+            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| fail("join network container", e));
+        }
+        sys::unshare(libc::CLONE_NEWUSER).unwrap_or_else(|e| fail("user namespace", e));
+        // SAFETY: 1-byte sync write to pipe we own.
+        if unsafe { libc::write(req_w.as_raw_fd(), b"u".as_ptr().cast(), 1) } != 1 {
+            fail("user namespace sync", io::Error::last_os_error());
+        }
+        drop(req_w);
+        let mut b = [0u8; 1];
+        // SAFETY: 1-byte sync read from pipe we own.
+        if unsafe { libc::read(go_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) } != 1 {
+            fail("user namespace map", io::Error::other("the agent could not write uid_map/gid_map"));
+        }
+        drop(go_r);
+        // SAFETY: single-threaded setup child transitioning to mapped root 0:0 inside userns.
+        unsafe {
+            if libc::setresgid(0, 0, 0) != 0 {
+                fail("userns setresgid", io::Error::last_os_error());
+            }
+            libc::setgroups(0, std::ptr::null());
+            if libc::setresuid(0, 0, 0) != 0 {
+                fail("userns setresuid", io::Error::last_os_error());
+            }
+        }
+        let mut ns_flags = libc::CLONE_NEWNS | libc::CLONE_NEWPID;
+        if !p.ipc_host {
+            ns_flags |= libc::CLONE_NEWIPC;
+        }
+        if !p.uts_host {
+            ns_flags |= libc::CLONE_NEWUTS;
+        }
+        if !p.cgroupns_host {
+            ns_flags |= libc::CLONE_NEWCGROUP;
+        }
+        sys::unshare(ns_flags).unwrap_or_else(|e| fail("userns pod namespaces", e));
+        if let Some(h) = &p.hostname {
+            sys::sethostname(h).unwrap_or_else(|e| fail("hostname", e));
+        }
+        if let Some(d) = &p.domainname {
+            sys::setdomainname(d).unwrap_or_else(|e| fail("domainname", e));
+        }
+        let out = p.pid_out.unwrap_or_else(|| fail("pid pipe", io::Error::other("missing pid pipe")));
+        let args = CloneArgs { flags: libc::CLONE_PARENT as u64, ..Default::default() };
+        // SAFETY: single-threaded setup child cloning holder into pod PID namespace.
+        match unsafe { sys::clone3(&args) } {
+            Ok(c) if c.pid == 0 => {}
+            Ok(c) => send_pid(out, c.pid),
+            Err(e) => fail("clone into userns PID namespace", e),
+        }
+        // SAFETY: closing child's copy of pid pipe.
+        unsafe { libc::close(out) };
+        sys::mount(c"/tmp", c"/tmp", c"", libc::MS_BIND | libc::MS_REC, None)
+            .unwrap_or_else(|e| fail("rebind rootfs", e));
+        // SAFETY: valid NUL-terminated path.
+        if unsafe { libc::chdir(c"/tmp".as_ptr()) } != 0 {
+            fail("enter rootfs", io::Error::last_os_error());
+        }
+        sys::mount(c"proc", c"proc", c"proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None)
+            .unwrap_or_else(|e| fail("mount /proc", e));
+        pivot_with_propagation(c"/tmp", None).unwrap_or_else(|(what, e)| fail(what, e));
+        if let Some(done) = &p.root_ready {
+            // SAFETY: 1-byte write to pipe we own.
+            if unsafe { libc::write(done.as_raw_fd(), [READY].as_ptr().cast(), 1) } != 1 {
+                fail("ready", io::Error::last_os_error());
+            }
+        }
+        if let Some(ready) = &p.net_ready {
+            let mut b = [0u8; 1];
+            // SAFETY: 1-byte read from pipe we own.
+            if unsafe { libc::read(ready.as_raw_fd(), b.as_mut_ptr().cast(), 1) } != 1 {
+                fail("network", io::Error::other("the agent could not set up this container's network"));
+            }
+        }
+        finish_child(p, io, true, true)
     }
 
     // Mount deferred network volumes (`nfs`, `nfs4`, `cifs`, `smb3`) in the
@@ -4736,11 +5008,13 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
     if let Some(ns) = &p.net_join {
         sys::setns(ns.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| fail("join network container", e));
     }
-    if let Some(ns) = &p.ipc_join {
-        sys::setns(ns.as_raw_fd(), libc::CLONE_NEWIPC).unwrap_or_else(|e| fail("join IPC container", e));
-    }
-    if let Some(ns) = &p.uts_join {
-        sys::setns(ns.as_raw_fd(), libc::CLONE_NEWUTS).unwrap_or_else(|e| fail("join the pod's UTS namespace", e));
+    if !joining_userns {
+        if let Some(ns) = &p.ipc_join {
+            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWIPC).unwrap_or_else(|e| fail("join IPC container", e));
+        }
+        if let Some(ns) = &p.uts_join {
+            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWUTS).unwrap_or_else(|e| fail("join the pod's UTS namespace", e));
+        }
     }
     // SAFETY: `rootfs` is a valid NUL-terminated path.
     if unsafe { libc::chdir(rootfs.as_ptr()) } != 0 {
@@ -4756,7 +5030,8 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
     // A step's own mount on /dev/shm or /dev/mqueue takes the default's
     // place, as BuildKit's dedupMounts gives the later mount a destination.
     let replaced = |d: &CStr| p.step && p.mounts.iter().any(|m| m.target.as_c_str() == d);
-    mount_container_filesystems(p.privileged, p.shm_size, &p.shm, &p.host, &replaced, !shared_pid).unwrap_or_else(|e| fail("mount", e));
+    mount_container_filesystems(p.privileged, p.shm_size, &p.shm, &p.host, &replaced, !shared_pid && !joining_userns, p.userns_root)
+        .unwrap_or_else(|e| fail("mount", e));
     // Taken before user mounts can cover /dev, as the verified source (1:3) for
     // both default `mask_proc` (shared PID ns) and API `MaskedPaths` (M3).
     let null = (!p.privileged).then(|| dev_null().unwrap_or_else(|e| fail("masked paths", e)));
@@ -4783,6 +5058,7 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             fail("ready", io::Error::last_os_error());
         }
     }
+    let mount_userns_fd = p.userns_join.as_ref().map(AsRawFd::as_raw_fd);
     for m in &p.mounts {
         apply_mount_labeled(
             root,
@@ -4793,47 +5069,52 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             p.host.selinux_shared.as_deref(),
             rootfs_prop,
             p.nodev_root,
+            mount_userns_fd,
         )
         .unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
     }
     drop(image);
 
-    pivot_with_propagation(rootfs, rootfs_prop).unwrap_or_else(|(what, e)| fail(what, e));
-    // Docker creates a missing working directory (mkdir -p) as root, 0755,
-    // before it switches user and before the root goes read-only, so both
-    // `-u 1000 -w /missing` and `--read-only -w /missing` start (#370).
-    // A step's missing working directory is the step user's, as runc makes
-    // it in BuildKit: after the switch to the user, with the step's
-    // capabilities (edge/ec-own-005).
-    let missing = if p.step { missing_dirs(&p.cwd) } else { Vec::new() };
-    make_workdir(root, &p.cwd);
-    if let (false, Ok((uid, gid))) = (missing.is_empty(), resolve_user(&p.user)) {
-        for d in &missing {
-            // SAFETY: valid NUL-terminated path; the root is the container's.
-            unsafe { libc::lchown(d.as_ptr(), uid, gid) };
+    if !joining_userns {
+        pivot_with_propagation(rootfs, rootfs_prop).unwrap_or_else(|(what, e)| fail(what, e));
+        // Docker creates a missing working directory (mkdir -p) as root, 0755,
+        // before it switches user and before the root goes read-only, so both
+        // `-u 1000 -w /missing` and `--read-only -w /missing` start (#370).
+        // A step's missing working directory is the step user's, as runc makes
+        // it in BuildKit: after the switch to the user, with the step's
+        // capabilities (edge/ec-own-005).
+        let missing = if p.step { missing_dirs(&p.cwd) } else { Vec::new() };
+        make_workdir(root, &p.cwd);
+        if !missing.is_empty()
+            && let Ok((uid, gid)) = resolve_user(&p.user)
+        {
+            for d in &missing {
+                // SAFETY: valid NUL-terminated path; the root is the container's.
+                unsafe { libc::lchown(d.as_ptr(), uid, gid) };
+            }
         }
-    }
-    // In a shared PID namespace, once its /proc is there (see below).
-    if !shared_pid {
-        api_paths(
-            root,
-            p.privileged,
-            p.host.readonly.as_deref().unwrap_or_default(),
-            p.host.masked.as_deref().unwrap_or_default(),
-            null.as_ref(),
-            p.host.selinux_mount.as_deref(),
-        )
-        .unwrap_or_else(|e| fail("masked paths", e));
-    }
-    if let Some(flags) = root_remount_flags(p.readonly_rootfs, p.nodev_root) {
-        // Only the root itself: volumes, tmpfs and /dev stay as they are.
-        sys::mount(c"none", c"/", c"none", flags, None).unwrap_or_else(|e| fail(if p.readonly_rootfs { "read-only root" } else { "nodev root" }, e));
-    }
-    if let Some(h) = &p.hostname {
-        sys::sethostname(h).unwrap_or_else(|e| fail("hostname", e));
-    }
-    if let Some(d) = &p.domainname {
-        sys::setdomainname(d).unwrap_or_else(|e| fail("domainname", e));
+        // In a shared PID namespace, once its /proc is there (see below).
+        if !shared_pid {
+            api_paths(
+                root,
+                p.privileged,
+                p.host.readonly.as_deref().unwrap_or_default(),
+                p.host.masked.as_deref().unwrap_or_default(),
+                null.as_ref(),
+                p.host.selinux_mount.as_deref(),
+            )
+            .unwrap_or_else(|e| fail("masked paths", e));
+        }
+        if let Some(flags) = root_remount_flags(p.readonly_rootfs, p.nodev_root) {
+            // Only the root itself: volumes, tmpfs and /dev stay as they are.
+            sys::mount(c"none", c"/", c"none", flags, None).unwrap_or_else(|e| fail(if p.readonly_rootfs { "read-only root" } else { "nodev root" }, e));
+        }
+        if let Some(h) = &p.hostname {
+            sys::sethostname(h).unwrap_or_else(|e| fail("hostname", e));
+        }
+        if let Some(d) = &p.domainname {
+            sys::setdomainname(d).unwrap_or_else(|e| fail("domainname", e));
+        }
     }
     if p.net_none {
         sys::loopback_up().unwrap_or_else(|e| fail("loopback", e));
@@ -4843,7 +5124,7 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
     // against the target user's uid/gid/groups before `root_ready` is written,
     // either ends the start as a failed start (see `Process::root`), not as a
     // run that wrote the reason and exited 126/127.
-    if !p.step {
+    if !p.step && !joining_userns {
         let (uid, gid) = match resolve_user(&p.user) {
             Ok(ids) => ids,
             Err(e) => sys::child_refuse(err, 127, &user_error(&p.user, &e), err),
@@ -4862,7 +5143,129 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             }
         }
     }
-    if let (Some(ns), Some(out)) = (p.pid_join.take(), p.pid_out) {
+    if let Some(uns) = p.userns_join.take() {
+        // Apply rlimits and stage rootfs at /tmp while still in init_user_ns
+        // (raising rlim_max needs CAP_SYS_RESOURCE in init_user_ns, and
+        // staging at /tmp keeps host /proc visible across the userns mountns
+        // so mounting the container's /proc passes Linux's mnt_already_visible
+        // check before pivot_root).
+        apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+        sys::mount(rootfs, c"/tmp", c"", libc::MS_BIND | libc::MS_REC, None)
+            .unwrap_or_else(|e| fail("stage rootfs", e));
+        // Enter the pod's user namespace now that rootfs, /dev, /sys, and
+        // ID-mapped mounts are in place, then create userns-owned mount/cgroup/PID
+        // namespaces, mount /proc, /dev/pts, and /sys/fs/cgroup, and pivot_root.
+        sys::setns(uns.as_raw_fd(), libc::CLONE_NEWUSER).unwrap_or_else(|e| fail("join user namespace", e));
+        drop(uns);
+        // SAFETY: single-threaded setup child switching to mapped root 0:0 inside userns.
+        unsafe {
+            if libc::setresgid(0, 0, 0) != 0 {
+                fail("userns setresgid", io::Error::last_os_error());
+            }
+            libc::setgroups(0, std::ptr::null());
+            if libc::setresuid(0, 0, 0) != 0 {
+                fail("userns setresuid", io::Error::last_os_error());
+            }
+        }
+        if let Some(ns) = p.ipc_join.take() {
+            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWIPC).unwrap_or_else(|e| fail("join IPC container", e));
+        } else if !p.ipc_host {
+            sys::unshare(libc::CLONE_NEWIPC).unwrap_or_else(|e| fail("ipc namespace", e));
+        }
+        if let Some(ns) = p.uts_join.take() {
+            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWUTS).unwrap_or_else(|e| fail("join the pod's UTS namespace", e));
+        } else if !p.uts_host {
+            sys::unshare(libc::CLONE_NEWUTS).unwrap_or_else(|e| fail("uts namespace", e));
+            if let Some(h) = &p.hostname {
+                sys::sethostname(h).unwrap_or_else(|e| fail("hostname", e));
+            }
+            if let Some(d) = &p.domainname {
+                sys::setdomainname(d).unwrap_or_else(|e| fail("domainname", e));
+            }
+        }
+        sys::unshare(libc::CLONE_NEWNS).unwrap_or_else(|e| fail("userns mount namespace", e));
+        if !p.cgroupns_host {
+            sys::unshare(libc::CLONE_NEWCGROUP).unwrap_or_else(|e| fail("cgroup namespace", e));
+        }
+        if let Some(ns) = p.pid_join.take() {
+            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| fail("join the PID namespace", e));
+            drop(ns);
+        } else {
+            sys::unshare(libc::CLONE_NEWPID).unwrap_or_else(|e| fail("pid namespace", e));
+        }
+        let out = p.pid_out.unwrap_or_else(|| fail("pid pipe", io::Error::other("missing pid pipe")));
+        let args = CloneArgs { flags: libc::CLONE_PARENT as u64, ..Default::default() };
+        // SAFETY: single-threaded setup child cloning PID 1 into userns PID namespace.
+        match unsafe { sys::clone3(&args) } {
+            Ok(c) if c.pid == 0 => {}
+            Ok(c) => send_pid(out, c.pid),
+            Err(e) => fail("clone into userns PID namespace", e),
+        }
+        // SAFETY: closing child's copy of pid pipe.
+        unsafe { libc::close(out) };
+        sys::mount(c"/tmp", c"/tmp", c"", libc::MS_BIND | libc::MS_REC, None)
+            .unwrap_or_else(|e| fail("rebind rootfs", e));
+        // SAFETY: valid NUL-terminated path.
+        if unsafe { libc::chdir(c"/tmp".as_ptr()) } != 0 {
+            fail("enter rootfs", io::Error::last_os_error());
+        }
+        sys::mount(c"proc", c"proc", c"proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None)
+            .unwrap_or_else(|e| fail("mount /proc", e));
+        let _ = sys::mount(
+            c"devpts",
+            c"dev/pts",
+            c"devpts",
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"),
+        );
+        let _ = sys::mount(
+            c"cgroup2",
+            c"sys/fs/cgroup",
+            c"cgroup2",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RDONLY,
+            None,
+        );
+        pivot_with_propagation(c"/tmp", rootfs_prop).unwrap_or_else(|(what, e)| fail(what, e));
+        // Re-open verified /dev/null in the new userns-owned mount namespace so
+        // bind-mounting `/proc/self/fd/N` over masked paths passes `check_mnt`.
+        let unull = (!p.privileged).then(|| dev_null().unwrap_or_else(|e| fail("masked paths", e)));
+        let uroot = inroot::open_root(Path::new("/")).unwrap_or_else(|e| fail("enter rootfs", e));
+        make_workdir(uroot.as_fd(), &p.cwd);
+        if !p.privileged && p.host.readonly.is_none() {
+            harden_proc().unwrap_or_else(|e| fail("mount", e));
+        }
+        if !p.privileged && p.host.masked.is_none() {
+            let null_fd = unull.as_ref().unwrap_or_else(|| fail("masked paths", io::Error::other("missing verified /dev/null")));
+            mask_proc(null_fd, p.host.selinux_mount.as_deref()).unwrap_or_else(|e| fail("masked paths", e));
+        }
+        api_paths(
+            uroot.as_fd(),
+            p.privileged,
+            p.host.readonly.as_deref().unwrap_or_default(),
+            p.host.masked.as_deref().unwrap_or_default(),
+            unull.as_ref(),
+            p.host.selinux_mount.as_deref(),
+        )
+        .unwrap_or_else(|e| fail("masked paths", e));
+        if let Some(flags) = root_remount_flags(p.readonly_rootfs, p.nodev_root) {
+            sys::mount(c"none", c"/", c"none", flags, None)
+                .unwrap_or_else(|e| fail(if p.readonly_rootfs { "read-only root" } else { "nodev root" }, e));
+        }
+        if !p.step {
+            let (uid, gid) = match resolve_user(&p.user) {
+                Ok(ids) => ids,
+                Err(e) => sys::child_refuse(err, 127, &user_error(&p.user, &e), err),
+            };
+            if !p.init && !p.pause && !uses_proc_cwd(p) {
+                let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups, p.host.groups_policy)
+                    .unwrap_or_else(|e| fail("groups", e));
+                match resolve_command(p, uid, gid, &groups) {
+                    Ok(exe) => p.resolved_exe = Some(exe),
+                    Err((code, why)) => sys::child_refuse(err, code, &why, err),
+                }
+            }
+        }
+    } else if let (Some(ns), Some(out)) = (p.pid_join.take(), p.pid_out) {
         // Only now, in the container's mounts with its root pivoted, does
         // a process appear in the shared PID namespace: one there with
         // CAP_SYS_PTRACE that opens its /proc/<pid>/root finds the
@@ -4912,11 +5315,13 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             fail("network", io::Error::other("the agent could not set up this container's network"));
         }
     }
-    finish_child(p, io, true)
+    finish_child(p, io, true, joining_userns)
 }
 
 /// What an exec's setup child joins and clones into.
 struct ExecSetup<'a> {
+    net_ns: &'a fs::File,
+    user_ns: Option<&'a fs::File>,
     namespaces: &'a [(fs::File, libc::c_int)],
     pid_ns: &'a fs::File,
     cgroup_ns: &'a fs::File,
@@ -4937,6 +5342,8 @@ fn exec_setup(p: &Prepared, s: &ExecSetup<'_>, io: &ChildStdio) -> ! {
     // agent stopped waiting finds no reader and goes to stderr instead (see
     // `sys::child_refuse`).
     let mut keep = child_fds(p, io);
+    keep.push(s.net_ns.as_raw_fd());
+    keep.extend(s.user_ns.map(AsRawFd::as_raw_fd));
     keep.extend(s.namespaces.iter().map(|(f, _)| f.as_raw_fd()));
     keep.extend([s.pid_ns.as_raw_fd(), s.cgroup_ns.as_raw_fd(), s.cgroup.as_raw_fd()]);
     keep.extend(s.init_cgroup.map(AsRawFd::as_raw_fd));
@@ -4944,21 +5351,44 @@ fn exec_setup(p: &Prepared, s: &ExecSetup<'_>, io: &ChildStdio) -> ! {
     close_fds_except(&keep);
     sys::REPORT_FD.store(p.report.unwrap_or(-1), std::sync::atomic::Ordering::Relaxed);
     let err = report_fd(io);
+    sys::setns(s.net_ns.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| child_fail(err, "join container", e));
+    if let Some(uns) = s.user_ns {
+        apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| child_fail(err, "ulimits", e));
+        sys::setns(uns.as_raw_fd(), libc::CLONE_NEWUSER).unwrap_or_else(|e| child_fail(err, "join user namespace", e));
+        // SAFETY: single-threaded exec setup child becoming mapped root 0:0 inside userns.
+        unsafe {
+            if libc::setresgid(0, 0, 0) != 0 {
+                child_fail(err, "userns setresgid", io::Error::last_os_error());
+            }
+            libc::setgroups(0, std::ptr::null());
+            if libc::setresuid(0, 0, 0) != 0 {
+                child_fail(err, "userns setresuid", io::Error::last_os_error());
+            }
+        }
+    }
     for (fd, kind) in s.namespaces {
         sys::setns(fd.as_raw_fd(), *kind).unwrap_or_else(|e| child_fail(err, "join container", e));
     }
     // SAFETY: valid NUL-terminated path.
     unsafe { libc::chdir(c"/".as_ptr()) };
     sys::setns(s.pid_ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| child_fail(err, "join container", e));
-    let args = CloneArgs { flags: libc::CLONE_PARENT as u64 | CLONE_INTO_CGROUP, cgroup: s.cgroup.as_raw_fd() as u64, ..Default::default() };
-    // SAFETY: this child is single-threaded, as clone3 without CLONE_VM needs.
-    let mut cloned = unsafe { sys::clone3(&args) };
+    let mut cloned = if s.user_ns.is_some() {
+        // Inside a user namespace, the parent moves the cloned exec child into
+        // the container's cgroup from init_user_ns via `cgroup_ready`.
+        let args = CloneArgs { flags: libc::CLONE_PARENT as u64, ..Default::default() };
+        // SAFETY: single-threaded setup child cloning exec into container PID namespace.
+        unsafe { sys::clone3(&args) }
+    } else {
+        let args = CloneArgs { flags: libc::CLONE_PARENT as u64 | CLONE_INTO_CGROUP, cgroup: s.cgroup.as_raw_fd() as u64, ..Default::default() };
+        // SAFETY: this child is single-threaded, as clone3 without CLONE_VM needs.
+        unsafe { sys::clone3(&args) }
+    };
     // A container that manages its own cgroups: the one its init lives in.
-    if cloned.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::ResourceBusy) {
+    if s.user_ns.is_none() && cloned.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::ResourceBusy) {
         let rel = s.init_rel;
         cloned = match s.init_cgroup {
             Some(fd) => {
-                let retry = CloneArgs { cgroup: fd.as_raw_fd() as u64, ..args };
+                let retry = CloneArgs { flags: libc::CLONE_PARENT as u64 | CLONE_INTO_CGROUP, cgroup: fd.as_raw_fd() as u64, ..Default::default() };
                 // SAFETY: as above.
                 unsafe { sys::clone3(&retry) }.map_err(|e| io::Error::new(e.kind(), format!("joining cgroup {rel}: {e}")))
             }
@@ -4993,7 +5423,7 @@ fn exec_setup(p: &Prepared, s: &ExecSetup<'_>, io: &ChildStdio) -> ! {
     keep.retain(|&fd| Some(fd) != p.pid_out);
     keep.extend(p.exec_status.as_ref().map(AsRawFd::as_raw_fd));
     close_fds_except(&keep);
-    finish_child(p, io, false)
+    finish_child(p, io, false, s.user_ns.is_some())
 }
 
 /// `PR_SET_DUMPABLE 0`, the child's first step, as runc's (CVE-2016-9962):
@@ -5111,7 +5541,7 @@ fn bind_console(slave: &OwnedFd) {
 /// The part containers and execs share: standard streams, capabilities,
 /// user, working directory, exec. `console`: a container's own start, whose
 /// terminal also becomes its /dev/console (an exec's doesn't).
-fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
+fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: bool) -> ! {
     let err = report_fd(io);
     let fail = |what: &str, e: io::Error| -> ! { child_fail(err, what, e) };
 
@@ -5190,8 +5620,10 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     }
 
     // While still root with every capability: raising a hard limit needs
-    // CAP_SYS_RESOURCE.
-    apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+    // CAP_SYS_RESOURCE (already applied in init_user_ns for userns processes).
+    if !rlimits_applied {
+        apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+    }
     if console
         && let Some(ns) = p.timer_slack_ns
     {
@@ -5456,7 +5888,15 @@ fn root_remount_flags(readonly: bool, nodev: bool) -> Option<libc::c_ulong> {
 /// container gets the VM's devices and writable /sys and cgroups instead.
 /// `with_proc`: false in a shared PID namespace, whose /proc the process in
 /// it mounts (a proc mount shows the mounter's PID namespace).
-fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMount, host: &HostApplied, replaced: &dyn Fn(&CStr) -> bool, with_proc: bool) -> io::Result<()> {
+fn mount_container_filesystems(
+    privileged: bool,
+    shm_size: u64,
+    shm_mode: &ShmMount,
+    host: &HostApplied,
+    replaced: &dyn Fn(&CStr) -> bool,
+    with_proc: bool,
+    userns_root: Option<(u32, u32)>,
+) -> io::Result<()> {
     let nosuid_nodev_noexec = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let ro = if privileged { 0 } else { libc::MS_RDONLY };
     for d in [c"proc", c"sys", c"dev"] {
@@ -5510,21 +5950,23 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
     for d in [c"dev/pts", c"dev/mqueue"] {
         sys::mkdir(d, 0o755);
     }
-    let pts_base = "newinstance,ptmxmode=0666,mode=0620,gid=5";
-    match mount_lbl {
-        Some(lbl) => {
-            let pts_opts = CString::new(super::selinux::append_context(pts_base, Some(lbl))).expect("no NUL");
-            match sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(&pts_opts)) {
-                Ok(()) => {}
-                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                    sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
-                    let _ = super::selinux::set_file_label(c"dev/pts", lbl);
-                    let _ = super::selinux::set_file_label(c"dev/pts/ptmx", lbl);
+    if userns_root.is_none() {
+        let pts_base = "newinstance,ptmxmode=0666,mode=0620,gid=5";
+        match mount_lbl {
+            Some(lbl) => {
+                let pts_opts = CString::new(super::selinux::append_context(pts_base, Some(lbl))).expect("no NUL");
+                match sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(&pts_opts)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EINVAL) => {
+                        sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
+                        let _ = super::selinux::set_file_label(c"dev/pts", lbl);
+                        let _ = super::selinux::set_file_label(c"dev/pts/ptmx", lbl);
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
+            None => sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?,
         }
-        None => sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?,
     }
     match shm_mode {
         ShmMount::Private => {
@@ -5543,13 +5985,21 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
             }
         }
     }
+    if let Some((uid0, gid0)) = userns_root {
+        // SAFETY: valid NUL-terminated relative paths inside the container rootfs.
+        unsafe {
+            libc::lchown(c"dev".as_ptr(), uid0, gid0);
+            libc::lchown(c"dev/pts".as_ptr(), uid0, gid0);
+            libc::lchown(c"dev/shm".as_ptr(), uid0, gid0);
+        }
+    }
     if !replaced(c"dev/mqueue") {
         match mount_lbl {
             Some(lbl) => {
                 let mq_opts = CString::new(super::selinux::append_context("", Some(lbl))).expect("no NUL");
                 match sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, Some(&mq_opts)) {
                     Ok(()) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EINVAL) => {
                         sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
                         let _ = super::selinux::set_file_label(c"dev/mqueue", lbl);
                     }
@@ -5560,7 +6010,9 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
         }
     }
     sys::mkdir(c"sys/fs/cgroup", 0o755);
-    sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | ro, None)?;
+    if userns_root.is_none() {
+        sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | ro, None)?;
+    }
     // An API list replaces Docker's default for that half (see `api_paths`).
     if !privileged && with_proc && host.readonly.is_none() {
         harden_proc()?;
@@ -7548,7 +8000,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, ro_nonrecursive: false, ro_recursive_strict: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: None, propagation: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: None, propagation: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -8573,6 +9025,7 @@ mod tests {
                 ro: true,
                 ro_nonrecursive: false,
                 ro_recursive_strict: false,
+                idmap: false,
                 dir: true,
                 copy_up: false,
                 tmpfs_opts: None,
@@ -8593,6 +9046,7 @@ mod tests {
                 ro: true,
                 ro_nonrecursive: false,
                 ro_recursive_strict: false,
+                idmap: false,
                 dir: false,
                 copy_up: false,
                 tmpfs_opts: None,

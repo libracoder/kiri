@@ -20,6 +20,13 @@ pub const MAX_CONTAINERS: usize = 8192;
 
 pub type Labels = BTreeMap<String, String>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdMapping {
+    pub container_id: u32,
+    pub host_id: u32,
+    pub length: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PodRec {
     pub id: String,
@@ -78,6 +85,13 @@ pub struct PodRec {
     pub holder_spec: Option<crate::daemon::engine::Spec>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub holder_cgroup: String,
+    /// Kubernetes pod user namespace (`hostUsers: false`, KEP-127).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub userns_pod: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub userns_uids: Vec<IdMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub userns_gids: Vec<IdMapping>,
 }
 
 impl PodRec {

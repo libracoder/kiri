@@ -27,6 +27,7 @@
 //!   are not the engine's, a Localhost profile is refused.
 
 mod apparmor;
+mod cdi;
 mod containers;
 mod image;
 mod logs;
@@ -380,6 +381,37 @@ pub(super) fn supports_recursive_read_only() -> bool {
     }
 }
 
+/// Returns whether the runtime supports Kubernetes pod user namespaces
+/// (`hostUsers: false`, KEP-127): requires Linux 5.12+ ID-mapped mounts
+/// (`open_tree`, `move_mount`, `mount_setattr`) and enabled user namespaces.
+pub(super) fn supports_user_namespaces() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            if !supports_recursive_read_only() || !std::path::Path::new("/proc/self/ns/user").exists() {
+                return false;
+            }
+            if let Ok(raw) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+                && raw.trim().parse::<u64>().unwrap_or(0) == 0
+            {
+                return false;
+            }
+            // Probe `open_tree` and `move_mount` (ENOSYS means kernel < 5.2).
+            let probe = |nr: libc::c_long| {
+                // SAFETY: invalid fd triggers immediate EBADF/EINVAL when syscall exists.
+                let ret = unsafe { libc::syscall(nr, -1 as libc::c_int, std::ptr::null::<libc::c_char>(), 0 as libc::c_uint) };
+                ret == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+            };
+            probe(libc::SYS_open_tree) && probe(libc::SYS_move_mount)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[tonic::async_trait]
 impl runtime_service_server::RuntimeService for Runtime {
     async fn version(&self, _: Request<VersionRequest>) -> Result<Response<VersionResponse>, Status> {
@@ -450,7 +482,7 @@ impl runtime_service_server::RuntimeService for Runtime {
                 name: String::new(),
                 features: Some(RuntimeHandlerFeatures {
                     recursive_read_only_mounts: supports_recursive_read_only(),
-                    user_namespaces: false,
+                    user_namespaces: supports_user_namespaces(),
                 }),
             }],
             features: Some(RuntimeFeatures {

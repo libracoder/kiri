@@ -137,6 +137,20 @@ pub fn acquire_opts_labeled(
     volatile: bool,
     mount_label: Option<&str>,
 ) -> io::Result<PathBuf> {
+    acquire_opts_userns(paths, id, layers, writable, volatile, mount_label, None)
+}
+
+/// As [`acquire_opts_labeled`], optionally ID-mapping lower layers and chowning
+/// `upper`/`work` for a pod user namespace `(userns_fd, host_uid_0, host_gid_0)`.
+pub fn acquire_opts_userns(
+    paths: &Paths,
+    id: &str,
+    layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+    userns: Option<(std::os::fd::RawFd, u32, u32)>,
+) -> io::Result<PathBuf> {
     container::valid_id(id)?;
     let base = paths.containers.join(id);
     if !TABLE.with_borrow_mut(|t| t.take(&base, layers, mount_label)) {
@@ -149,7 +163,7 @@ pub fn acquire_opts_labeled(
         }
         return Ok(rootfs);
     }
-    container::mount_rootfs_opts_labeled(paths, id, layers, writable, volatile, mount_label)
+    container::mount_rootfs_opts_userns(paths, id, layers, writable, volatile, mount_label, userns)
         .inspect_err(|_| TABLE.with_borrow_mut(|t| t.forget(&base)))
 }
 
@@ -228,6 +242,7 @@ pub fn remove(base: &Path) {
 pub fn remove_until(base: &Path, deadline: std::time::Instant) {
     if TABLE.with_borrow_mut(|t| t.doom(base)) {
         let _ = sys::umount_lazy(&base.join("rootfs"));
+        let _ = sys::umount_lazy(&base.join("id-layers"));
         // A build step's own mounts (overlays of layers, a secret's tmpfs).
         super::stepmounts::unmount_all(base);
         super::rmtree::remove_member_until(base, deadline);
@@ -241,6 +256,16 @@ pub(super) fn unmount(rootfs: &Path) {
     // SAFETY: `t` is a valid NUL-terminated string.
     if unsafe { libc::umount2(t.as_ptr(), 0) } != 0 {
         let _ = sys::umount_lazy(rootfs);
+    }
+    if let Some(base) = rootfs.parent() {
+        let id_layers = base.join("id-layers");
+        if id_layers.exists() {
+            if let Ok(c) = sys::cstr(&id_layers)
+                && unsafe { libc::umount2(c.as_ptr(), 0) } != 0
+            {
+                let _ = sys::umount_lazy(&id_layers);
+            }
+        }
     }
 }
 
