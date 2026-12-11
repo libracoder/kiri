@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1101 Guest kernel: renamed, deleted or replaced folders on a macOS bind mount leave the container's view at once (unreleased)
+- Fixes: #1044 (`/proc/kiri-fsnotify` dropped or expired the guest's cached name for a file the Mac changed but skipped directories, so a folder renamed, deleted or replaced on the Mac stayed visible under its old name until Apple's one-second cache timeout; the Mac's watcher also sent nothing when another folder took a folder's name)
+- Caused: none known
+- Caused by: -
+- Check: `bind-dir-rename`, `crates/kiri/src/daemon/watch.rs::a_folder_replaced_by_another_is_deleted_and_created`, `guest/kernel/patches/0013-fsnotify-expire-host-changed-directories.patch`
+
 ### #1187 Guest kernel: overwriting a file on an exFAT bind mount no longer empties it and fails with ESTALE (unreleased)
 - Fixes: #1185 (opening an existing file with `O_TRUNC` on a macOS bind mount of an exFAT volume truncated the file on `FUSE_OPEN(O_TRUNC)` and then failed with `ENOENT`/`ESTALE`; disables `FUSE_ATOMIC_O_TRUNC` on `caller_owner` mounts so the VFS truncates through the opened handle)
 - Caused: none known
