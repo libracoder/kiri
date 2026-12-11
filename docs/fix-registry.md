@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1096 Guest kernel: READDIRPLUS for every readdir batch on virtiofs bind mounts (unreleased)
+- Fixes: #1045 macOS bind mounts: READDIRPLUS only for the first batch, so stat after readdir costs a LOOKUP per entry
+- Caused: none known
+- Caused by: -
+- Check: `bind-readdirplus-every-batch`, `guest/kernel/patches/0014-virtiofs-readdirplus-every-batch.patch`
+
 ### #1101 Guest kernel: renamed, deleted or replaced folders on a macOS bind mount leave the container's view at once (unreleased)
 - Fixes: #1044 (`/proc/kiri-fsnotify` dropped or expired the guest's cached name for a file the Mac changed but skipped directories, so a folder renamed, deleted or replaced on the Mac stayed visible under its old name until Apple's one-second cache timeout; the Mac's watcher also sent nothing when another folder took a folder's name)
 - Caused: none known
