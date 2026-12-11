@@ -525,6 +525,9 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
                     if let Some(err) = v.get("error").and_then(serde_json::Value::as_str) {
                         serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": err })
                     } else {
+                        if value["kind"] == "share.preview" {
+                            note_preview_reply(&id, &v);
+                        }
                         serde_json::json!({ "type": "plugin-result", "req": req, "ok": true, "result": v["result"] })
                     }
                 }
@@ -587,6 +590,7 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
                                     && crate::plugins::manifest::url_host(url).is_some_and(|h| {
                                         p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
                                             || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
+                                            || plugin_share_host(p, &id, &h)
                                     })
                             })
                         });
@@ -798,6 +802,87 @@ pub(crate) fn set_linux_autostart_at(config_dir: &std::path::Path, on: bool) -> 
             Err(e) => Err(e),
         }
     }
+}
+
+const PREVIEW_MAX_PER_PLUGIN: usize = 32;
+const PREVIEW_MAX_TOTAL: usize = 256;
+const PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
+
+struct Previewed {
+    entries: std::collections::VecDeque<(String, String, std::time::Instant)>,
+}
+
+impl Previewed {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new() }
+    }
+
+    fn prune(&mut self, now: std::time::Instant) {
+        self.entries.retain(|(_, _, at)| now.checked_duration_since(*at).is_some_and(|age| age < PREVIEW_TTL));
+    }
+
+    fn record_at(&mut self, id: &str, host: String, now: std::time::Instant) {
+        self.prune(now);
+        self.entries.retain(|(i, h, _)| !(i == id && h == &host));
+        while self.entries.iter().filter(|(i, _, _)| i == id).count() >= PREVIEW_MAX_PER_PLUGIN {
+            if let Some(pos) = self.entries.iter().position(|(i, _, _)| i == id) {
+                self.entries.remove(pos);
+            }
+        }
+        while self.entries.len() >= PREVIEW_MAX_TOTAL {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((id.to_owned(), host, now));
+    }
+
+    fn contains_at(&mut self, id: &str, host: &str, now: std::time::Instant) -> bool {
+        self.prune(now);
+        self.entries.iter().any(|(i, h, _)| i == id && h == host)
+    }
+}
+
+/// Addresses a plugin showed as where a share opens (its `share.preview` replies
+/// in this window): with its live shares' addresses, the ones it may open in the
+/// browser besides its `sites` and homepage, when the person clicks one.
+static PREVIEWED: std::sync::Mutex<Previewed> = std::sync::Mutex::new(Previewed::new());
+
+fn note_preview_reply(id: &str, reply: &serde_json::Value) {
+    if reply.get("error").is_some_and(|e| !e.is_null()) {
+        return;
+    }
+    note_previewed(id, &reply["result"]);
+}
+
+fn note_previewed(id: &str, result: &serde_json::Value) {
+    if result["ok"].as_bool() == Some(false) {
+        return;
+    }
+    let Some(host) = result["url"]
+        .as_str()
+        .and_then(crate::plugins::manifest::url_host)
+        .filter(|h| crate::plugins::manifest::public_host(h))
+    else {
+        return;
+    };
+    if let Ok(mut seen) = PREVIEWED.lock() {
+        seen.record_at(id, host, std::time::Instant::now());
+    }
+}
+
+/// `host` is a public DNS host belonging to share-capable plugin `p`'s own live
+/// share or unexpired `share.preview` entry.
+fn plugin_share_host(p: &serde_json::Value, id: &str, host: &str) -> bool {
+    let adds_share = p["places"]["share"].as_array().is_some_and(|a| !a.is_empty());
+    if p["id"] != id || !adds_share || !crate::plugins::manifest::public_host(host) {
+        return false;
+    }
+    let live = p["shares"].as_object().is_some_and(|m| {
+        m.values().any(|s| {
+            s["state"] == "live"
+                && s["url"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|h| h == host)
+        })
+    });
+    live || PREVIEWED.lock().is_ok_and(|mut seen| seen.contains_at(id, host, std::time::Instant::now()))
 }
 
 fn quit_with(
@@ -2911,6 +2996,84 @@ mod tests {
         let events: Vec<serde_json::Value> = EMITTED.lock().unwrap().drain(..).map(|s| serde_json::from_str(&s).unwrap()).collect();
         assert_eq!(events.len(), 3);
         assert!(events.iter().all(|e| e["type"] == "updateerror"));
+    }
+
+    #[test]
+    fn a_plugin_may_open_its_own_share_addresses_only() {
+        use std::time::Duration;
+        let p = serde_json::json!({
+            "id": "example-share",
+            "places": { "share": [{ "name": "example", "label": "Example" }] },
+            "shares": {
+                "web": { "url": "https://web-8080.example.com", "state": "live" },
+                "boot": { "url": "https://boot-8080.example.com", "state": "starting" },
+                "loop": { "url": "https://127.0.0.1", "state": "live" },
+                "hex": { "url": "https://127.0x1", "state": "live" }
+            }
+        });
+        assert!(super::plugin_share_host(&p, "example-share", "web-8080.example.com"));
+        assert!(!super::plugin_share_host(&p, "example-share", "boot-8080.example.com"));
+        assert!(!super::plugin_share_host(&p, "example-share", "127.0.0.1"));
+        assert!(!super::plugin_share_host(&p, "example-share", "127.0x1"));
+        assert!(!super::plugin_share_host(&p, "example-share", "evil.example.net"));
+        super::note_preview_reply("example-share", &serde_json::json!({ "result": { "url": "https://api-3000.example.com" } }));
+        // Placeholder, non-public, IP literal, single-label, ok:false and error replies are never stored.
+        for bad in [
+            "https://….example.org",
+            "https://localhost",
+            "https://sub.localhost",
+            "https://box.local",
+            "https://svc.internal",
+            "https://home.arpa",
+            "https://sub.home.arpa",
+            "https://127.0.0.1",
+            "https://127.0x1",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://intranet",
+        ] {
+            super::note_previewed("example-share", &serde_json::json!({ "url": bad }));
+            let host = bad.trim_start_matches("https://");
+            assert!(!super::PREVIEWED.lock().unwrap().contains_at("example-share", host, std::time::Instant::now()), "stored {bad}");
+            assert!(!super::plugin_share_host(&p, "example-share", host), "rejected {bad}");
+        }
+        super::note_previewed("example-share", &serde_json::json!({ "ok": false, "url": "https://disabled.example.com" }));
+        assert!(!super::plugin_share_host(&p, "example-share", "disabled.example.com"));
+        super::note_preview_reply("example-share", &serde_json::json!({ "error": "failed", "result": { "url": "https://errored.example.com" } }));
+        assert!(!super::plugin_share_host(&p, "example-share", "errored.example.com"));
+        assert!(super::plugin_share_host(&p, "example-share", "api-3000.example.com"));
+        // A plugin with no share way cannot open live or previewed share hosts.
+        let no_share = serde_json::json!({
+            "id": "reader",
+            "places": { "share": [] },
+            "shares": { "web": { "url": "https://reader.example.com", "state": "live" } }
+        });
+        super::note_previewed("reader", &serde_json::json!({ "url": "https://reader-pv.example.com" }));
+        assert!(!super::plugin_share_host(&no_share, "reader", "reader.example.com"));
+        assert!(!super::plugin_share_host(&no_share, "reader", "reader-pv.example.com"));
+        // Another share plugin cannot reuse this plugin's preview or live share.
+        let other = serde_json::json!({ "id": "other", "places": { "share": [{ "name": "o", "label": "O" }] } });
+        assert!(!super::plugin_share_host(&other, "other", "api-3000.example.com"));
+        assert!(!super::plugin_share_host(&other, "other", "web-8080.example.com"));
+        // Per-plugin limit (32), global limit (256), and 10-minute expiry drop oldest entries first.
+        let t0 = std::time::Instant::now();
+        let mut store = super::Previewed::new();
+        store.record_at("keep", "stay.example.com".into(), t0);
+        for i in 0..33 {
+            store.record_at("p0", format!("h{i}.example.com"), t0 + Duration::from_secs(i));
+        }
+        assert!(!store.contains_at("p0", "h0.example.com", t0 + Duration::from_secs(33)));
+        assert!(store.contains_at("p0", "h1.example.com", t0 + Duration::from_secs(33)));
+        assert!(store.contains_at("keep", "stay.example.com", t0 + Duration::from_secs(33)));
+        for p_idx in 1..=8 {
+            for i in 0..32 {
+                let tick = Duration::from_secs((p_idx * 32 + i) as u64);
+                store.record_at(&format!("p{p_idx}"), format!("h{i}.p{p_idx}.example.com"), t0 + tick);
+            }
+        }
+        assert_eq!(store.entries.len(), super::PREVIEW_MAX_TOTAL);
+        assert!(!store.contains_at("keep", "stay.example.com", t0 + Duration::from_secs(300)));
+        assert!(!store.contains_at("p8", "h31.p8.example.com", t0 + Duration::from_secs(287) + super::PREVIEW_TTL));
     }
 
     #[test]
