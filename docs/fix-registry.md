@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1160 Guest kernel: a `chown` on a macOS bind mount outlives the file's guest inode (unreleased)
+- Fixes: #1105 (patch 0009 kept an explicit `chown` only on `struct fuse_inode`, which FUSE frees as soon as nothing references it: after `kiri_inject.c` dropped the file's dentry for a change the Mac reported, which `FSEvents` also sends for the container's own writes, or under memory pressure, the next lookup got a new node from Apple's server and so a new inode, owned by the caller: a file chowned and `chmod 600` became readable by other users; a chowned inode now holds a reference of its own until its file is deleted in the VM or the share unmounts)
+- Caused: none known
+- Caused by: -
+- Check: `bind-chown-after-evict`, `bind-chown-chmod`, `guest/kernel/patches/0015-virtiofs-chown-outlives-inode.patch`
+
 ### #1096 Guest kernel: READDIRPLUS for every readdir batch on virtiofs bind mounts (unreleased)
 - Fixes: #1045 macOS bind mounts: READDIRPLUS only for the first batch, so stat after readdir costs a LOOKUP per entry
 - Caused: none known

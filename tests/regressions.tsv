@@ -3,6 +3,8 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+bind-chown-after-evict	#1105	a chown on a macOS bind mount was kept only on the guest inode, so it was lost when that inode was freed: after a change the Mac reported (the container's own writes too) or under memory pressure, the file went back to the caller's owner
+guest/kernel/patches/0015-virtiofs-chown-outlives-inode.patch	#1105	a chowned virtiofs inode was freed once nothing referenced it, and the server's next node for the file made a new inode owned by the caller; it now holds a reference until its file is deleted in the VM or the share unmounts
 bind-readdirplus-every-batch	#1045	on a macOS virtiofs bind mount only a directory's first readdir batch brought each entry's attributes (READDIRPLUS auto mode), so a stat right after reading the whole directory cost one LOOKUP round trip per entry
 guest/kernel/patches/0014-virtiofs-readdirplus-every-batch.patch	#1045	virtiofs negotiated FUSE_READDIRPLUS_AUTO so batches past the first fell back to plain READDIR
 bind-dir-rename	#1044	a folder renamed, deleted or replaced on the Mac stayed visible in a container under its old name, with its old contents, until Apple's one-second cache timeout: /proc/kiri-fsnotify skipped directories
