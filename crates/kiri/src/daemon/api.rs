@@ -2397,9 +2397,9 @@ const MAC_ROOT: &str = "";
 /// Desktop and OrbStack: kind's `-v /lib/modules:/lib/modules:ro` must not
 /// try to make /lib/modules on the Mac's read-only root.
 ///
-/// Only the folders these resolve to are shared with the guest — see
-/// `crate::guest::mac_share_dirs` — so this list cannot widen the share.
-const MAC_SHARES: &[&str] = &["/Users", "/Volumes", "/private", "/tmp", "/var/folders"];
+/// Only the folders these resolve to are shared with the guest (see
+/// `crate::guest::mac_share_dirs`), so this list cannot widen the share.
+const MAC_SHARES: &[&str] = &["/Users", "/Volumes", "/private", "/tmp", "/var/folders", "/opt", "/usr/local"];
 
 fn mac_shared(src: &str) -> bool {
     let clean = lexical_path(src);
@@ -2534,7 +2534,7 @@ pub(super) fn guest_bind_source(src: &str) -> Result<String, Error> {
     if !cfg!(target_os = "macos") {
         return Ok(src.to_owned());
     }
-    Ok(mac_source(src)?.map_or_else(|| src.to_owned(), |real| format!("{MAC_ROOT}{real}")))
+    Ok(mac_source(src)?.map_or_else(|| src.to_owned(), |real| crate::guest::mac_guest_path(&real)))
 }
 
 #[cfg(test)]
@@ -8547,10 +8547,43 @@ mod tests {
 
     #[test]
     fn mac_shares_and_vm_paths() {
-        for p in ["/Users", "/Users/me/src", "/Volumes/ext", "/private/tmp/x", "/private/etc/hosts", "/tmp", "/tmp/kind", "/var/folders/ab/T"] {
+        for p in [
+            "/Users",
+            "/Users/me/src",
+            "/Volumes/ext",
+            "/private/tmp/x",
+            "/private/etc/hosts",
+            "/tmp",
+            "/tmp/kind",
+            "/var/folders/ab/T",
+            "/opt",
+            "/opt/my-code",
+            "/usr/local",
+            "/usr/local/share/app",
+        ] {
             assert!(mac_shared(p), "{p} should come from the Mac");
         }
-        for p in ["/lib/modules", "/etc/hostname", "/var/lib/x", "/var", "/run/foo", "/Users2", "/tmpx", "/privatefoo", "/var/folders2", "/", "/Users/..", "/tmp/..", "/Users/me/../.."] {
+        for p in [
+            "/lib/modules",
+            "/etc/hostname",
+            "/var/lib/x",
+            "/var",
+            "/run/foo",
+            "/Users2",
+            "/tmpx",
+            "/privatefoo",
+            "/var/folders2",
+            "/opt2",
+            "/usr",
+            "/usr/bin",
+            "/usr/local2",
+            "/",
+            "/Users/..",
+            "/tmp/..",
+            "/opt/..",
+            "/usr/local/..",
+            "/Users/me/../..",
+        ] {
             assert!(!mac_shared(p), "{p} should be the VM's");
         }
     }
@@ -8585,6 +8618,9 @@ mod tests {
         let real = std::fs::canonicalize(dir.join("real")).unwrap();
         assert_eq!(mac_source(dir.join("link").to_str().unwrap()).unwrap().as_deref(), real.to_str());
         assert_eq!(mac_source("/tmp/kiri-no-such-path").unwrap().as_deref(), Some("/private/tmp/kiri-no-such-path"));
+        assert_eq!(guest_bind_source("/opt/kiri-no-such-path").unwrap(), "/mnt/mac/opt/kiri-no-such-path");
+        assert_eq!(guest_bind_source("/usr/local/kiri-no-such-path").unwrap(), "/mnt/mac/usr-local/kiri-no-such-path");
+        assert_eq!(guest_bind_source("/usr/bin/env").unwrap(), "/usr/bin/env");
         assert!(matches!(mac_source(dir.join("escape_root").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_sys").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_dangling").to_str().unwrap()), Err(Error::BadRequest(_))));

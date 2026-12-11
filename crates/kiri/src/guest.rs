@@ -21,15 +21,51 @@ pub const MAC_TAG: &str = "kiri-mac";
 ///
 /// `/tmp` and `/var/folders` are not listed because they are links into
 /// `/private`, which the daemon resolves a bind source to before the guest
-/// sees it; `/` is not listed because sharing it would put the whole disk
-/// behind `/mnt/mac`, where any container that reaches the share — a bind of
-/// `/mnt/mac`, or `--cap-add SYS_ADMIN` and `mount -t virtiofs kiri-mac` —
-/// would have it.
+/// sees it; `/opt` and `/usr/local` are included when present on the Mac
+/// (`/usr/local` under the single-component name `usr-local` so `/usr` itself
+/// is never shared); `/` is never listed because sharing it would put the
+/// whole disk behind `/mnt/mac`, where any container that reaches the share
+/// (a bind of `/mnt/mac`, or `--cap-add SYS_ADMIN` and `mount -t virtiofs
+/// kiri-mac`) would have it.
 pub fn mac_share_dirs() -> Vec<kiri_vmm::ShareDir> {
-    ["Users", "Volumes", "private"]
+    mac_share_dirs_for(|p| p.is_dir())
+}
+
+fn mac_share_dirs_for(exists: impl Fn(&std::path::Path) -> bool) -> Vec<kiri_vmm::ShareDir> {
+    let mut out: Vec<kiri_vmm::ShareDir> = ["Users", "Volumes", "private"]
         .iter()
         .map(|name| kiri_vmm::ShareDir { name: (*name).to_owned(), dir: PathBuf::from("/").join(name) })
-        .collect()
+        .collect();
+    for (name, dir) in [("opt", "/opt"), ("usr-local", "/usr/local")] {
+        let p = std::path::Path::new(dir);
+        if exists(p) {
+            out.push(kiri_vmm::ShareDir { name: name.to_owned(), dir: p.to_path_buf() });
+        }
+    }
+    out
+}
+
+/// Translates a resolved Mac host path (already under `MAC_SHARES`) into the
+/// path the guest sees under `/mnt/mac`.
+pub fn mac_guest_path(host_real: &str) -> String {
+    if let Some(rest) = host_real.strip_prefix("/usr/local")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("/mnt/mac/usr-local{rest}");
+    }
+    format!("/mnt/mac{host_real}")
+}
+
+/// Translates a guest `/mnt/mac/...` bind source back to the Mac's host path
+/// (the inverse of [`mac_guest_path`]).
+pub fn mac_host_path(guest_path: &str) -> Option<String> {
+    let rest = guest_path.strip_prefix("/mnt/mac").filter(|p| p.starts_with('/'))?;
+    if let Some(tail) = rest.strip_prefix("/usr-local")
+        && (tail.is_empty() || tail.starts_with('/'))
+    {
+        return Some(format!("/usr/local{tail}"));
+    }
+    Some(rest.to_owned())
 }
 
 /// The share the guest is given: the Mac's folders under [`MAC_TAG`].
@@ -607,19 +643,38 @@ mod tests {
     /// on: a container that reaches the share gets only these.
     #[test]
     fn the_share_is_the_macs_folders_not_the_disk() {
-        let dirs = mac_share_dirs();
-        let names: Vec<&str> = dirs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["Users", "Volumes", "private"]);
-        for d in &dirs {
-            assert_eq!(d.dir, PathBuf::from("/").join(&d.name));
+        let base_only = mac_share_dirs_for(|_| false);
+        let base_names: Vec<&str> = base_only.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(base_names, ["Users", "Volumes", "private"]);
+
+        let all = mac_share_dirs_for(|_| true);
+        let all_names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(all_names, ["Users", "Volumes", "private", "opt", "usr-local"]);
+        assert_eq!(all[3].dir, PathBuf::from("/opt"));
+        assert_eq!(all[4].dir, PathBuf::from("/usr/local"));
+
+        for d in &all {
             assert_ne!(d.dir, PathBuf::from("/"), "the disk itself is never shared");
+            assert_ne!(d.dir, PathBuf::from("/usr"), "/usr itself is never shared");
             assert!(!d.name.contains('/'), "a share name is one path component");
             assert!(d.name != "." && d.name != "..");
         }
         assert_eq!(MAC_TAG, "kiri-mac");
         let share = mac_share();
         assert_eq!(share.tag, MAC_TAG);
-        assert_eq!(share.dirs.len(), 3);
+        assert_eq!(share.dirs.len(), mac_share_dirs().len());
+
+        // Round-trip translation for standard paths, /opt, and /usr/local.
+        assert_eq!(mac_guest_path("/Users/me/src"), "/mnt/mac/Users/me/src");
+        assert_eq!(mac_guest_path("/opt/my-code"), "/mnt/mac/opt/my-code");
+        assert_eq!(mac_guest_path("/usr/local"), "/mnt/mac/usr-local");
+        assert_eq!(mac_guest_path("/usr/local/share/app"), "/mnt/mac/usr-local/share/app");
+        assert_eq!(mac_host_path("/mnt/mac/Users/me/src").as_deref(), Some("/Users/me/src"));
+        assert_eq!(mac_host_path("/mnt/mac/opt/my-code").as_deref(), Some("/opt/my-code"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local").as_deref(), Some("/usr/local"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local/share/app").as_deref(), Some("/usr/local/share/app"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local2/x").as_deref(), Some("/usr-local2/x"));
+        assert_eq!(mac_host_path("/var/lib/kiri/volumes/v/_data"), None);
     }
 
     // A console log that can't be written (a full disk, a read-only file)
