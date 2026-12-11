@@ -86,6 +86,13 @@ impl From<ureq::Error> for Error {
     }
 }
 
+/// The operating systems containerd's `platforms.Parse` takes on their own
+/// (its `isKnownOS`).
+const KNOWN_OS: [&str; 17] = [
+    "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "nacl", "netbsd", "openbsd", "plan9", "solaris",
+    "windows", "zos",
+];
+
 /// The platform to pull, e.g. `linux/arm64`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Platform {
@@ -94,12 +101,19 @@ pub struct Platform {
 }
 
 impl Platform {
-    /// `linux/amd64`, `linux/arm64/v8`, `amd64`: the CLI's `--platform`.
+    /// `linux/amd64`, `linux/arm64/v8`, `amd64`, `linux`: the CLI's
+    /// `--platform`. A lone OS gets this machine's CPU and a lone
+    /// architecture gets Linux, as containerd's `platforms.Parse` does.
     pub fn parse(s: &str) -> Option<Platform> {
         let mut parts = s.split('/');
         let first = parts.next()?;
+        let host;
         let (os, arch) = match parts.next() {
             Some(arch) => (first, arch),
+            None if KNOWN_OS.contains(&first) => {
+                host = Platform::host_linux().architecture;
+                (first, host.as_str())
+            }
             None => ("linux", first),
         };
         let arch = match arch {
@@ -2565,6 +2579,19 @@ mod tests {
     /// unpadded like docker-java and the CLI.
     fn header(json: &str) -> String {
         crate::b64::encode(json.as_bytes()).replace('+', "-").replace('/', "_").trim_end_matches('=').to_owned()
+    }
+
+    /// A platform that names only an OS (`docker pull --platform linux`)
+    /// means that OS on the engine's own CPU, as containerd's
+    /// `platforms.Parse` reads it; a lone architecture still means Linux.
+    #[test]
+    fn platform_with_only_an_os_runs_on_the_host_cpu() {
+        let host = Platform::host_linux();
+        assert_eq!(Platform::parse("linux"), Some(host.clone()));
+        assert_eq!(Platform::parse("windows"), Some(Platform { os: "windows".into(), architecture: host.architecture.clone() }));
+        assert_eq!(Platform::parse("amd64"), Some(Platform { os: "linux".into(), architecture: "amd64".into() }));
+        assert_eq!(Platform::parse("aarch64"), Some(Platform { os: "linux".into(), architecture: "arm64".into() }));
+        assert_eq!(Platform::parse("linux/arm64/v8"), Some(Platform { os: "linux".into(), architecture: "arm64".into() }));
     }
 
     /// docker-java serialises every field of its AuthConfig, the ones it
