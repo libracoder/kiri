@@ -17,6 +17,12 @@ pub mod disk;
 /// The virtiofs tag the guest mounts the Mac's folders under: `/mnt/mac`.
 pub const MAC_TAG: &str = "kiri-mac";
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BOOT_SHARES_RECORDED: AtomicBool = AtomicBool::new(false);
+static BOOT_SHARED_OPT: AtomicBool = AtomicBool::new(false);
+static BOOT_SHARED_USR_LOCAL: AtomicBool = AtomicBool::new(false);
+
 /// The Mac's folders the guest is given: the ones a bind mount may name.
 ///
 /// `/tmp` and `/var/folders` are not listed because they are links into
@@ -28,7 +34,36 @@ pub const MAC_TAG: &str = "kiri-mac";
 /// (a bind of `/mnt/mac`, or `--cap-add SYS_ADMIN` and `mount -t virtiofs
 /// kiri-mac`) would have it.
 pub fn mac_share_dirs() -> Vec<kiri_vmm::ShareDir> {
-    mac_share_dirs_for(|p| p.is_dir())
+    let dirs = mac_share_dirs_for(|p| p.is_dir());
+    BOOT_SHARED_OPT.store(dirs.iter().any(|d| d.name == "opt"), Ordering::Relaxed);
+    BOOT_SHARED_USR_LOCAL.store(dirs.iter().any(|d| d.name == "usr-local"), Ordering::Relaxed);
+    BOOT_SHARES_RECORDED.store(true, Ordering::Relaxed);
+    dirs
+}
+
+/// Returns the optional Mac share root (`/opt` or `/usr/local`) if the VM has
+/// already booted without it (for example, the folder was created after Kiri
+/// started) so callers can ask the user to restart Kiri.
+pub fn mac_optional_share_missing_at_boot(host_real: &str) -> Option<&'static str> {
+    mac_optional_share_missing(
+        host_real,
+        BOOT_SHARES_RECORDED.load(Ordering::Relaxed),
+        BOOT_SHARED_OPT.load(Ordering::Relaxed),
+        BOOT_SHARED_USR_LOCAL.load(Ordering::Relaxed),
+    )
+}
+
+fn mac_optional_share_missing(host_real: &str, recorded: bool, opt: bool, usr_local: bool) -> Option<&'static str> {
+    if !recorded {
+        return None;
+    }
+    if !opt && (host_real == "/opt" || host_real.starts_with("/opt/")) {
+        return Some("/opt");
+    }
+    if !usr_local && (host_real == "/usr/local" || host_real.starts_with("/usr/local/")) {
+        return Some("/usr/local");
+    }
+    None
 }
 
 fn mac_share_dirs_for(exists: impl Fn(&std::path::Path) -> bool) -> Vec<kiri_vmm::ShareDir> {
@@ -683,6 +718,14 @@ mod tests {
         assert_eq!(mac_host_path("/mnt/mac"), None);
         assert_eq!(mac_host_path("/mnt/mac_other/opt"), None);
         assert_eq!(mac_host_path(""), None);
+
+        // Post-boot optional share detection.
+        assert_eq!(mac_optional_share_missing("/opt/app", false, false, false), None);
+        assert_eq!(mac_optional_share_missing("/opt/app", true, false, true), Some("/opt"));
+        assert_eq!(mac_optional_share_missing("/opt/app", true, true, false), None);
+        assert_eq!(mac_optional_share_missing("/usr/local/share", true, true, false), Some("/usr/local"));
+        assert_eq!(mac_optional_share_missing("/usr/local/share", true, false, true), None);
+        assert_eq!(mac_optional_share_missing("/Users/me", true, false, false), None);
     }
 
     // A console log that can't be written (a full disk, a read-only file)
