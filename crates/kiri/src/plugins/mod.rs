@@ -1113,6 +1113,41 @@ impl Plugins {
             }
             return reply;
         }
+        if op == "share.changed" {
+            let target = args["id"]
+                .as_str()
+                .or_else(|| args["container"].as_str())
+                .or_else(|| args["target"].as_str())
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return CallReply::Error("share.changed requires id or target".into());
+            }
+            let state = args["state"].as_str().unwrap_or("live").trim();
+            if !matches!(state, "starting" | "live" | "down") {
+                return CallReply::Error("share.changed state must be starting, live or down".into());
+            }
+            let why = args["why"].as_str().unwrap_or("").trim().chars().take(160).collect::<String>();
+            if let Ok(mut g) = self.inner.lock() {
+                if let Some(inst) = g.installed.get_mut(id) {
+                    if let Some(entry) = inst.shares.get_mut(target).and_then(Value::as_object_mut) {
+                        entry.insert("state".into(), json!(state));
+                        if why.is_empty() {
+                            entry.remove("why");
+                        } else {
+                            entry.insert("why".into(), json!(why));
+                        }
+                        if let Some(u) = args["url"].as_str().filter(|s| !s.is_empty()) {
+                            entry.insert("url".into(), json!(u.trim().chars().take(256).collect::<String>()));
+                        }
+                    }
+                }
+                self.save_locked(&g);
+                push_activity(&mut g, id, op, true, t0.elapsed(), &format!("{target}:{state}"));
+                broadcast_plugins_locked(&mut g);
+            }
+            return CallReply::Result(json!({ "ok": true }));
+        }
         if op == "tunnel.start" {
             let Some(cid) = args["container"].as_str().or_else(|| args["target"].as_str()) else {
                 return CallReply::Error("tunnel.start requires container".into());
@@ -1610,6 +1645,9 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "value": "",
                     "set": is_set,
                     "choices": s.choices,
+                    "group": s.group,
+                    "style": s.style,
+                    "when": s.when,
                 })
             } else {
                 let val = inst.settings.get(&s.key).cloned().unwrap_or_else(|| s.initial());
@@ -1620,6 +1658,9 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "type": s.kind,
                     "value": val,
                     "choices": s.choices,
+                    "group": s.group,
+                    "style": s.style,
+                    "when": s.when,
                 })
             }
         })
@@ -1646,6 +1687,8 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
         "perms": m.perms(),
         "sites": m.needs.sites,
         "places": m.places(&inst.counts),
+        "account": m.account,
+        "groups": m.groups,
         "settings": settings,
         "status": inst.status,
         "shares": inst.shares,

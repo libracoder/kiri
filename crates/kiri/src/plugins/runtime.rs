@@ -133,8 +133,13 @@ pub(crate) fn share_network_allowed(manifest: &Manifest) -> bool {
     !manifest.adds.share.is_empty() && matches!(manifest.needs.containers.as_deref(), Some("connect" | "manage"))
 }
 
+pub(crate) fn image_scan_allowed(manifest: &Manifest) -> bool {
+    manifest.needs.images.as_deref() == Some("scan")
+}
+
 pub(crate) fn docker_run_args(manifest: &Manifest, cname: &str, image: &str, run: &Run) -> Vec<String> {
     let share_net = share_network_allowed(manifest);
+    let scan_vol = image_scan_allowed(manifest);
     let mut args = vec![
         "run".to_owned(),
         "-i".to_owned(),
@@ -146,6 +151,10 @@ pub(crate) fn docker_run_args(manifest: &Manifest, cname: &str, image: &str, run
         args.push("--add-host=host.kiri.internal:host-gateway".to_owned());
     } else {
         args.push("--network=none".to_owned());
+    }
+    if scan_vol {
+        args.push("-v".to_owned());
+        args.push(format!("kiri-plugin-cache-{}:/var/cache/kiri-plugin", manifest.id));
     }
     args.extend([
         "--read-only".to_owned(),
@@ -499,7 +508,7 @@ pub fn http_fetch(allowed_sites: &[String], dynamic_sites: &[String], args: &Val
         let Some(host) = url_host(&url) else {
             return CallReply::Refused("Reach a site over https".into());
         };
-        if !allowed_sites.contains(&host) {
+        if !allowed_sites.iter().any(|p| super::manifest::site_matches(p, &host)) {
             return CallReply::Refused(format!("Reach {host}"));
         }
         let resolved = match resolve_checked_ips(&host, dynamic_sites.contains(&host)) {
