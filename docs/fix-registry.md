@@ -25,6 +25,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: #1013
 - Check: `crates/kiri-win/src/update.rs::unsigned_build_without_a_feed_key_does_not_demand_a_signature`
 
+### #1308 Enable cross-memory attach in the macOS guest kernel (unreleased)
+- Fixes: #1305 (`guest/kernel/kiri.config` omitted `CONFIG_CROSS_MEMORY_ATTACH=y`, so `process_vm_readv` and `process_vm_writev` returned `ENOSYS` in every container, breaking seccomp user-notify supervisors and debuggers)
+- Caused: none known
+- Caused by: -
+- Check: `cross-memory-attach`
+
 ### #1013 follow-up Networking: enforce `--internal` network isolation for published ports (unreleased)
 - Fixes: #1013 follow-up (prevents containers attached solely to `--internal` networks from publishing host ports or bypassing isolation over macOS NAT/vsock relays, matching Docker Engine semantics: replaces raw `port_forward_target` checks with `resolve_forwarding_target` and `prospective_forwarding_network` in `crates/kiri/src/daemon/engine.rs` so `--internal` endpoints are skipped while open endpoints take priority; updates `start_on_vm`, `connect`, `disconnect`, and `set_ports` so `--internal`-only containers keep `HostConfig.PortBindings` without binding host listeners, connecting a non-internal network to a running `--internal` container publishes onto it with conflict rollback, and disconnecting the last non-internal network tears down host listeners instead of rebinding to an `--internal` IP; adds `Networks::internal_subnets` in `crates/kiri/src/daemon/network.rs` synced via `INTERNAL_SUBNETS` into `crates/kiri/src/daemon/ports.rs` as defence-in-depth across `start_checked`, `publish_nat`, `open_udp_session`, `open_framed_relay`, `dial_relay_target_with`, and `relay` so `--internal` targets never trip `NAT_DOWN_UNTIL`, emit the NAT-unreachable warning, or fall back to vsock; teaches `crates/kiri-win/src/ports.rs::is_port_affecting_request` to refresh Windows port forwards on `POST /networks/{id}/connect` and `/disconnect`)
 - Caused: none known

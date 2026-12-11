@@ -2962,6 +2962,29 @@ except PermissionError:
 else:
     raise RuntimeError("Landlock did not deny file access")
 '
+# Kiri's bundled macOS kernel must have process_vm_readv/writev (#1305):
+# seccomp user-notify supervisors and debuggers read a process's memory with them.
+only mac t cross-memory-attach "cma-ok" $D run --rm --network none python:3.13-alpine python -c '
+import ctypes, os
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+class iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+def call(fn, local, remote):
+    l = iovec(ctypes.addressof(local), 5)
+    r = iovec(ctypes.addressof(remote), 5)
+    if fn(os.getpid(), ctypes.byref(l), 1, ctypes.byref(r), 1, 0) != 5:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+src, dst = ctypes.create_string_buffer(b"hello"), ctypes.create_string_buffer(5)
+call(libc.process_vm_readv, dst, src)
+call(libc.process_vm_writev, ctypes.create_string_buffer(b"world"), dst)
+assert dst.raw == b"world", dst.raw
+print("cma-ok")
+'
 t seccomp-unconfined-io-uring-blocked "-1 1" $D run --rm --security-opt seccomp=unconfined python:3.13-alpine python -c 'import ctypes; libc = ctypes.CDLL(None, use_errno=True); r = libc.syscall(425, 1, ctypes.create_string_buffer(120)); print(r, ctypes.get_errno())'
 t seccomp-privileged-boundary "Seccomp:	2" $D run --rm --privileged alpine grep Seccomp: /proc/self/status
 # 32-bit compat (`AUDIT_ARCH_I386`) on x86-64 Linux and WSL: `mmap2` and normal
