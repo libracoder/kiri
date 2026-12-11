@@ -721,3 +721,5 @@ crates/kiri/src/update.rs::tls_handshake_errors_name_host_while_non_tls_errors_p
 crates/kiri/src/forge_mgr.rs::fetch_latest_release_formats_blocked_tls_handshake_and_preserves_http_500	#1278	Forge update check failed with raw rustls errors instead of the plain-language blocked-host message
 crates/kiri-win/src/update.rs::formats_curl_tls_errors_and_preserves_other_failures	#1278	Windows update check surfaced raw curl exit 35 and SSL/TLS handshake errors instead of the plain-language blocked-host message
 tests/ui/update-tls-dedup.js	#1278	Settings -> About and error toasts repeated the same update check failure across Kiri, Forge, and duplicate toasts
+crates/kiri/src/daemon/pulls.rs::equivalent_platform_and_anonymous_auth_share_one_pull	#1331	concurrent pulls of the same image downloaded twice when requests differed only in raw platform string or equivalent anonymous X-Registry-Auth headers
+crates/kiri/src/daemon/api.rs::images_json_merges_by_id_and_keeps_digests_out_of_repo_tags	#1335	GET /images/json returned duplicate entries for the same image Id and placed @sha256: digest refs in RepoTags
