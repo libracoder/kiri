@@ -774,8 +774,14 @@ function decorateShareCells(tbl) {
       b.type = "button";
       b.dataset.plshare = p.id;
       b.dataset.plgo = `view:share:${p.id}`;
-      b.title = `${t.label} active — click to manage`;
-      b.innerHTML = `${plMark(p, 12)}<span>${plEsc(t.label)}</span>`;
+      const shortHost = t.url ? t.url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : "";
+      const text = shortHost || (t.state === "starting" ? `${t.label}…` : t.label);
+      b.title = t.url
+        ? `${t.label}: ${t.url} (click to manage)`
+        : t.state === "starting"
+          ? `${t.label} starting...`
+          : `${t.label} active (click to manage)`;
+      b.innerHTML = `${plMark(p, 12)}<span>${plEsc(text)}</span>`;
       wrap.append(b);
     }
     const add = document.createElement("button");
@@ -1224,9 +1230,12 @@ document.addEventListener("click", (ev) => {
       const items = [
         [`${ic("globe", "kiriown")}Kiri Share<small>${kiriActive ? "Active" : "Public link"}</small>`, `data-plshkiri="${plEsc(name)}"`],
         ...shareProviders.flatMap((p) => (p.places.share || []).map((s) => {
-          const on = activePl.some((x) => x.pluginId === p.id);
+          const active = activePl.find((x) => x.pluginId === p.id);
+          const hint = active
+            ? (active.url ? active.url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : active.state === "starting" ? "Starting..." : "Active")
+            : (p.publisher || "");
           return [
-            `${plMark(p, 14)}${plEsc(s.label)}<small>${on ? "Active" : plEsc(p.publisher || "")}</small>`,
+            `${plMark(p, 14)}${plEsc(s.label)}<small>${plEsc(hint)}</small>`,
             `data-plshplug="${plEsc(p.id)}|${plEsc(s.name)}|${plEsc(name)}"`,
           ];
         })),
@@ -1563,6 +1572,8 @@ function syncShareTunnels() {
         pluginId: p.id,
         label: (info?.label || p.places?.share?.[0]?.label || p.name).replace(/\s+Tunnel$/i, ""),
         url: info?.url || "",
+        state: info?.state || (info?.url ? "live" : "starting"),
+        hostPort: info?.host_port || 0,
       });
     }
   }
