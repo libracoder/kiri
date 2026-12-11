@@ -61,6 +61,11 @@ const EXEC_STDIN_CHUNK: usize = 32 * 1024;
 const FLOW_WAIT_SLICE: Duration = Duration::from_millis(200);
 
 const SOLVE_PATH: &str = "/moby.buildkit.v1.Control/Solve";
+const LIST_WORKERS_PATH: &str = "/moby.buildkit.v1.Control/ListWorkers";
+/// The worker label buildx's docker driver reads from `ListWorkers` to resolve
+/// `--add-host name:host-gateway` (Docker's own BuildKit sets it, stock
+/// buildkitd does not).
+const HOST_GATEWAY_LABEL: &str = "org.mobyproject.buildkit.worker.moby.host-gateway-ip";
 const SESSION_PATH: &str = "/moby.buildkit.v1.Control/Session";
 
 fn has_h2c_upgrade(req: &Request) -> bool {
@@ -93,13 +98,24 @@ pub fn grpc(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Buf
         }
     }
 
-    let (builder_id, _busy) = match builder::ensure_running(engine, &mut |_| {}) {
+    // grpc-go gives up on a connection whose server sends no HTTP/2 preface
+    // within ~20s, and the builder's first start (a BuildKit image pull, a
+    // container create, buildkitd coming up) can take longer. Our own empty
+    // SETTINGS goes out now: the client's ACK of it is dropped by
+    // `proxy_grpc`, which forwards buildctl's SETTINGS (a later one, as
+    // HTTP/2 allows) once the builder answers.
+    if send_early_settings(w).is_err() {
+        return Ok(Next::Close);
+    }
+
+    let (builder_id, _busy) = match builder::ensure_running(engine, &mut |step| crate::diag::info!("buildx builder", step = step)) {
         Ok(v) => v,
         Err(e) => {
             let _ = send_goaway(w, &format!("{e:?}"));
             return Ok(Next::Close);
         }
     };
+    let host_gateway = host_gateway_ip(engine);
     let host_net = builder::builder_host_net(engine, &builder_id);
     let argv = vec!["buildctl".to_owned(), "dial-stdio".to_owned()];
     let exec = match engine.exec_create(&builder_id, builder::internal_exec(&argv, true, Vec::new())) {
@@ -128,6 +144,7 @@ pub fn grpc(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Buf
         exec_writer,
         engine,
         host_net,
+        ProxyOpts { early_settings: true, host_gateway: Some(&host_gateway) },
         || {
             let _ = engine.close_stdin(&exec);
         },
@@ -139,6 +156,17 @@ pub fn grpc(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Buf
     let _ = engine.close_stdin(&exec);
     engine.forget_exec(&exec);
     Ok(Next::Close)
+}
+
+/// Where a build reaches this computer, as `--add-host name:host-gateway` in
+/// `POST /build` resolves it: the Windows host relay's address on WSL 2, else
+/// the one the mirror is reached at (198.19.248.254 on a Mac).
+fn host_gateway_ip(engine: &Engine) -> String {
+    if crate::hostrelay::wsl_host_active() {
+        crate::hostrelay::WSL_HOST_ADDR_STR.to_owned()
+    } else {
+        mirror::host_addr(engine)
+    }
 }
 
 /// `POST /session` (`Upgrade: h2c`): bridges BuildKit's reverse h2c session
@@ -415,6 +443,11 @@ fn send_goaway(w: &mut impl Write, debug: &str) -> io::Result<()> {
     write_frame(w, &Frame { ty: FRAME_GOAWAY, flags: 0, stream_id: 0, payload })
 }
 
+/// The server's HTTP/2 preface sent ahead of the builder: an empty SETTINGS.
+fn send_early_settings(w: &mut impl Write) -> io::Result<()> {
+    write_frame(w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() })
+}
+
 fn window_update_frame(stream_id: u32, inc: u32) -> Frame {
     Frame { ty: FRAME_WINDOW_UPDATE, flags: 0, stream_id, payload: (inc & 0x7fff_ffff).to_be_bytes().to_vec() }
 }
@@ -465,8 +498,22 @@ struct SolveRewrite {
     resp_rewritten: bool,
 }
 
+/// What `proxy_grpc` does beyond relaying frames.
+#[derive(Default, Clone, Copy)]
+struct ProxyOpts<'a> {
+    /// The caller already sent the client an empty SETTINGS (its server
+    /// preface) before the builder was up: drop the client's first SETTINGS
+    /// ACK, which answers that frame and not buildctl's.
+    early_settings: bool,
+    /// Added to `ListWorkers` responses as the worker's host-gateway label.
+    host_gateway: Option<&'a str>,
+}
+
 struct GrpcShared {
     solve_streams: HashMap<u32, Option<SolveRewrite>>,
+    /// `ListWorkers` streams, each with the response bytes held back until
+    /// its gRPC message is whole and rewritten (`None` once sent).
+    workers_streams: HashMap<u32, Option<Vec<u8>>>,
     c2s_open_streams: HashSet<u32>,
     peer_ended_streams: HashSet<u32>,
     goaway_last_sid: Option<u32>,
@@ -497,6 +544,7 @@ impl GrpcShared {
         let bound = self.goaway_last_sid.map_or(last_sid, |prev| prev.min(last_sid));
         self.goaway_last_sid = Some(bound);
         self.solve_streams.retain(|&sid, _| sid <= bound);
+        self.workers_streams.retain(|&sid, _| sid <= bound);
         self.peer_stream_windows.retain(|&sid, _| sid <= bound);
         self.absorb_stream_windows.retain(|&sid, _| sid <= bound);
         self.peer_ended_streams.retain(|&sid| sid <= bound);
@@ -522,6 +570,7 @@ fn proxy_grpc<CR, CW, SR, SW>(
     server_w: SW,
     engine: &Arc<Engine>,
     host_net: bool,
+    opts: ProxyOpts<'_>,
     on_client_done: impl Fn() + Send + Sync,
     on_server_done: impl Fn() + Send + Sync,
 ) -> io::Result<()>
@@ -554,6 +603,7 @@ where
     let shared = (
         Mutex::new(GrpcShared {
             solve_streams: HashMap::new(),
+            workers_streams: HashMap::new(),
             c2s_open_streams: HashSet::new(),
             peer_ended_streams: HashSet::new(),
             goaway_last_sid: None,
@@ -702,6 +752,7 @@ where
             let mut header_block = Vec::new();
             let mut solve_req_bufs: HashMap<u32, (Vec<u8>, usize, usize)> = HashMap::new();
             let mut total_solve_req_bytes = 0usize;
+            let mut swallow_early_ack = opts.early_settings;
 
             let res = (|| -> io::Result<()> {
                 while let Some(frame) = read_frame(&mut client_r)? {
@@ -748,6 +799,7 @@ where
                                             total_solve_req_bytes = total_solve_req_bytes.saturating_sub(buf.len());
                                         }
                                         st.solve_streams.remove(&frame.stream_id);
+                                        st.workers_streams.remove(&frame.stream_id);
                                         st.finish_c2s_stream(frame.stream_id);
                                     } else if ended_now {
                                         if let Some((buf, _, _)) = solve_req_bufs.remove(&frame.stream_id) {
@@ -767,6 +819,8 @@ where
                                         let init = st.peer_initial_window as i64;
                                         st.peer_stream_windows.entry(frame.stream_id).or_insert(init);
                                         st.solve_streams.insert(frame.stream_id, None);
+                                    } else if opts.host_gateway.is_some() && headers.iter().any(|(k, v)| k == b":path" && v == LIST_WORKERS_PATH.as_bytes()) {
+                                        st.workers_streams.insert(frame.stream_id, Some(Vec::new()));
                                     }
                                 }
                                 header_stream = None;
@@ -936,6 +990,7 @@ where
                                 let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                                 let ended = st.is_stream_ended(frame.stream_id);
                                 st.solve_streams.remove(&frame.stream_id);
+                                st.workers_streams.remove(&frame.stream_id);
                                 st.absorb_stream_windows.remove(&frame.stream_id);
                                 st.finish_c2s_stream(frame.stream_id);
                                 ended
@@ -943,6 +998,9 @@ where
                             if !already_ended {
                                 write_server_frame(&frame)?;
                             }
+                        }
+                        FRAME_SETTINGS if frame.flags & FLAG_ACK != 0 && swallow_early_ack => {
+                            swallow_early_ack = false;
                         }
                         _ => {
                             write_server_frame(&frame)?;
@@ -1031,6 +1089,55 @@ where
                                 }
                             }
                         }
+                        FRAME_DATA
+                            if mu
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .workers_streams
+                                .get(&frame.stream_id)
+                                .is_some_and(Option::is_some) =>
+                        {
+                            let sid = frame.stream_id;
+                            let end_stream = frame.flags & FLAG_END_STREAM != 0;
+                            // Held until the (whole) ListWorkers message is in, as
+                            // a SolveResponse is; the client is credited for the
+                            // rewritten bytes it gets.
+                            let ready = {
+                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                match st.workers_streams.get_mut(&sid) {
+                                    Some(slot @ Some(_)) => {
+                                        let buf = slot.as_mut().unwrap();
+                                        let data = unpad_data(frame.flags, &frame.payload)?;
+                                        if buf.len() + data.len() > MAX_SOLVE_BODY {
+                                            return Err(io::Error::new(io::ErrorKind::InvalidData, "ListWorkersResponse exceeds limit"));
+                                        }
+                                        buf.extend_from_slice(data);
+                                        if end_stream || grpc_frame_complete(buf) { slot.take() } else { None }
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(orig) = ready {
+                                let rewritten = match opts.host_gateway {
+                                    Some(ip) => rewrite_grpc_list_workers_response(&orig, ip).unwrap_or_else(|_| orig.clone()),
+                                    None => orig.clone(),
+                                };
+                                {
+                                    let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
+                                    write_data_frames(&mut *cw, sid, &rewritten, DEFAULT_MAX_FRAME_SIZE, end_stream)?;
+                                }
+                                if orig.len() > rewritten.len() {
+                                    let delta = (orig.len() - rewritten.len()).min(0x7fff_ffff) as u32;
+                                    let _ = write_server_frame(&window_update_frame(0, delta));
+                                }
+                                if end_stream {
+                                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.workers_streams.remove(&sid);
+                                    st.mark_peer_stream_ended(sid);
+                                    cv.notify_all();
+                                }
+                            }
+                        }
                         FRAME_DATA => {
                             let sid = frame.stream_id;
                             let end_stream = frame.flags & FLAG_END_STREAM != 0;
@@ -1081,6 +1188,7 @@ where
                                     if end_stream {
                                         let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                                         st.solve_streams.remove(&sid);
+                                        st.workers_streams.remove(&sid);
                                         st.mark_peer_stream_ended(sid);
                                         cv.notify_all();
                                     }
@@ -1098,7 +1206,8 @@ where
                                     .remove(&sid)
                                     .flatten()
                                     .filter(|rw| !rw.resp_buf.is_empty())
-                                    .map(|rw| rw.resp_buf);
+                                    .map(|rw| rw.resp_buf)
+                                    .or_else(|| st.workers_streams.remove(&sid).flatten().filter(|b| !b.is_empty()));
                                 cv.notify_all();
                                 left
                             };
@@ -1112,6 +1221,7 @@ where
                             {
                                 let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                                 st.solve_streams.remove(&frame.stream_id);
+                                st.workers_streams.remove(&frame.stream_id);
                                 st.mark_peer_stream_ended(frame.stream_id);
                                 cv.notify_all();
                             }
@@ -1488,7 +1598,10 @@ fn rewrite_grpc_solve_request(raw_grpc: &[u8], engine: &Arc<Engine>, host_net: b
     Ok((out, state))
 }
 
-fn rewrite_grpc_solve_response(raw_grpc: &[u8], orig_name: &str, committed_digest: Option<&str>) -> io::Result<Vec<u8>> {
+/// Applies `rewrite` to the one gRPC message at the start of `raw_grpc`
+/// (inflating and re-deflating it when compressed), keeping any bytes after it.
+/// `raw_grpc` that is not a whole message is returned as it is.
+fn rewrite_grpc_message(raw_grpc: &[u8], what: &str, rewrite: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
     if raw_grpc.len() < 5 || raw_grpc[0] > 1 {
         return Ok(raw_grpc.to_vec());
     }
@@ -1503,13 +1616,13 @@ fn rewrite_grpc_solve_response(raw_grpc: &[u8], orig_name: &str, committed_diges
             .take((MAX_SOLVE_REQ_BYTES + 1) as u64)
             .read_to_end(&mut decoded)?;
         if decoded.len() > MAX_SOLVE_REQ_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "decompressed SolveResponse exceeds limit"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("decompressed {what} exceeds limit")));
         }
         decoded
     } else {
         raw_grpc[5..end].to_vec()
     };
-    let rewritten = rewrite_solve_response(&payload, orig_name, committed_digest)?;
+    let rewritten = rewrite(&payload)?;
     let mut out = if flag == 1 {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&rewritten)?;
@@ -1518,6 +1631,44 @@ fn rewrite_grpc_solve_response(raw_grpc: &[u8], orig_name: &str, committed_diges
         wrap_grpc_message(&rewritten)
     };
     out.extend_from_slice(&raw_grpc[end..]);
+    Ok(out)
+}
+
+fn rewrite_grpc_solve_response(raw_grpc: &[u8], orig_name: &str, committed_digest: Option<&str>) -> io::Result<Vec<u8>> {
+    rewrite_grpc_message(raw_grpc, "SolveResponse", |msg| rewrite_solve_response(msg, orig_name, committed_digest))
+}
+
+fn rewrite_grpc_list_workers_response(raw_grpc: &[u8], host_gateway: &str) -> io::Result<Vec<u8>> {
+    rewrite_grpc_message(raw_grpc, "ListWorkersResponse", |msg| rewrite_list_workers_response(msg, host_gateway))
+}
+
+/// `ListWorkersResponse{ record = 1 (repeated WorkerRecord) }`: each worker
+/// without a [`HOST_GATEWAY_LABEL`] gets one; everything else is kept byte for byte.
+fn rewrite_list_workers_response(msg: &[u8], host_gateway: &str) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(msg.len() + 128);
+    for f in pb_split_fields(msg)? {
+        if f.num == 1 && f.wire == 2 {
+            pb_write_bytes(&mut out, 1, &rewrite_worker_record(f.val, host_gateway)?);
+        } else {
+            out.extend_from_slice(f.raw);
+        }
+    }
+    Ok(out)
+}
+
+/// `WorkerRecord{ ID = 1, Labels = 2 (map<string,string>), Platforms = 3, ... }`.
+fn rewrite_worker_record(rec: &[u8], host_gateway: &str) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(rec.len() + 96);
+    let mut has_label = false;
+    for f in pb_split_fields(rec)? {
+        if f.num == 2 && f.wire == 2 && pb_decode_map_entry(f.val)?.0 == HOST_GATEWAY_LABEL {
+            has_label = true;
+        }
+        out.extend_from_slice(f.raw);
+    }
+    if !has_label {
+        pb_write_map_entry(&mut out, 2, HOST_GATEWAY_LABEL, host_gateway);
+    }
     Ok(out)
 }
 
@@ -2385,6 +2536,7 @@ mod tests {
             fake_srv_w,
             &engine,
             false,
+            ProxyOpts::default(),
             move || {
                 let _ = fake_srv_w_done.shutdown(Shutdown::Write);
             },
@@ -2721,6 +2873,7 @@ mod tests {
                 srv_w,
                 &engine,
                 false,
+                ProxyOpts::default(),
                 || { let _ = reply_w.shutdown(Shutdown::Both); },
                 || {},
             )
@@ -2757,6 +2910,7 @@ mod tests {
                 srv_w,
                 &engine,
                 false,
+                ProxyOpts::default(),
                 || { let _ = reply_w.shutdown(Shutdown::Both); },
                 || {},
             )
@@ -2774,7 +2928,6 @@ mod tests {
     fn proxy_grpc_handles_many_parallel_solve_and_status_streams_without_draining() {
         const PARALLEL_SOLVES: usize = 32;
         const STATUS_PATH: &str = "/moby.buildkit.v1.Control/Status";
-        const LIST_WORKERS_PATH: &str = "/moby.buildkit.v1.Control/ListWorkers";
 
         let (engine, dir) = test_engine("parallel-32");
 
@@ -3063,6 +3216,7 @@ mod tests {
             fake_srv_w,
             &engine,
             false,
+            ProxyOpts::default(),
             move || {
                 let _ = fake_srv_w_done.shutdown(Shutdown::Write);
             },
@@ -3376,6 +3530,7 @@ mod tests {
             fake_srv_w,
             &engine,
             false,
+            ProxyOpts::default(),
             move || {
                 let _ = fake_srv_w_done.shutdown(Shutdown::Write);
             },
@@ -3487,6 +3642,7 @@ mod tests {
                     fake_srv_w,
                     &engine_run,
                     false,
+                    ProxyOpts::default(),
                     move || {
                         let _ = fake_srv_w_done.shutdown(Shutdown::Write);
                     },
@@ -3527,5 +3683,255 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs `proxy_grpc` between a scripted client and a scripted BuildKit:
+    /// the client sends `client_frames` after its preface; BuildKit sends its
+    /// SETTINGS after `server_delay`, reads until the client ends stream 1,
+    /// then runs `reply`. Returns the frames each side received.
+    fn drive_proxy(
+        opts: ProxyOpts<'static>,
+        server_delay: Duration,
+        client_frames: Vec<Frame>,
+        reply: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> (Vec<Frame>, Vec<Frame>) {
+        let (engine, dir) = test_engine("drive-proxy");
+        let (mut fake_srv_r, fake_srv_w) = UnixStream::pair().unwrap();
+        let (fake_reply_w, fake_reply_r) = UnixStream::pair().unwrap();
+        let (mut cli_send_req, cli_recv_req) = UnixStream::pair().unwrap();
+        let (mut cli_recv_resp, mut cli_send_resp) = UnixStream::pair().unwrap();
+
+        if opts.early_settings {
+            send_early_settings(&mut cli_send_resp).unwrap();
+        }
+        let fake_buildkit = std::thread::spawn(move || {
+            let mut pref = [0u8; 24];
+            fake_srv_r.read_exact(&mut pref).unwrap();
+            assert_eq!(&pref, H2_PREFACE);
+            std::thread::sleep(server_delay);
+            let mut w = fake_reply_w;
+            write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+            let mut seen = Vec::new();
+            while let Some(f) = read_frame(&mut fake_srv_r).unwrap() {
+                let done = f.stream_id == 1 && f.flags & FLAG_END_STREAM != 0 && (f.ty == FRAME_DATA || f.ty == FRAME_HEADERS);
+                seen.push(f);
+                if done {
+                    break;
+                }
+            }
+            write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: FLAG_ACK, stream_id: 0, payload: Vec::new() }).unwrap();
+            reply(&mut w);
+            let _ = w.shutdown(Shutdown::Write);
+            seen
+        });
+        let client_reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            while let Ok(Some(f)) = read_frame(&mut cli_recv_resp) {
+                got.push(f);
+            }
+            got
+        });
+        let client_writer = std::thread::spawn(move || {
+            cli_send_req.write_all(H2_PREFACE).unwrap();
+            for f in &client_frames {
+                write_frame(&mut cli_send_req, f).unwrap();
+            }
+            cli_send_req
+        });
+
+        let fake_srv_w_done = fake_srv_w.try_clone().unwrap();
+        let cli_send_resp_done = cli_send_resp.try_clone().unwrap();
+        let cli_recv_req_done = cli_recv_req.try_clone().unwrap();
+        proxy_grpc(
+            cli_recv_req,
+            cli_send_resp,
+            fake_reply_r,
+            fake_srv_w,
+            &engine,
+            false,
+            opts,
+            move || {
+                let _ = fake_srv_w_done.shutdown(Shutdown::Write);
+            },
+            move || {
+                let _ = cli_send_resp_done.shutdown(Shutdown::Write);
+                let _ = cli_recv_req_done.shutdown(Shutdown::Both);
+            },
+        )
+        .unwrap();
+        let _keep = client_writer.join().unwrap();
+        let server_saw = fake_buildkit.join().unwrap();
+        let client_got = client_reader.join().unwrap();
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+        (client_got, server_saw)
+    }
+
+    fn unary_request(sid: u32, path: &str, msg: &[u8]) -> Vec<Frame> {
+        let hdr = hpack_encode_literal(&[(":method", "POST"), (":path", path), ("content-type", "application/grpc")]);
+        vec![
+            Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() },
+            Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: sid, payload: hdr },
+            Frame { ty: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: sid, payload: wrap_grpc_message(msg) },
+        ]
+    }
+
+    fn response_headers(sid: u32) -> Frame {
+        let payload = hpack_encode_literal(&[(":status", "200"), ("content-type", "application/grpc")]);
+        Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: sid, payload }
+    }
+
+    fn trailers(sid: u32) -> Frame {
+        let payload = hpack_encode_literal(&[("grpc-status", "0")]);
+        Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: sid, payload }
+    }
+
+    fn worker_record(id: &str, labels: &[(&str, &str)]) -> Vec<u8> {
+        let mut rec = Vec::new();
+        pb_write_string(&mut rec, 1, id);
+        for (k, v) in labels {
+            pb_write_map_entry(&mut rec, 2, k, v);
+        }
+        pb_write_bytes(&mut rec, 3, b"\x0a\x05linux");
+        pb_write_string(&mut rec, 5, "v0.99");
+        rec
+    }
+
+    fn list_workers_response(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for r in records {
+            pb_write_bytes(&mut out, 1, r);
+        }
+        out
+    }
+
+    fn worker_labels(msg: &[u8]) -> Vec<Vec<(String, String)>> {
+        pb_split_fields(msg)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.num == 1)
+            .map(|f| {
+                pb_split_fields(f.val)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|r| r.num == 2)
+                    .map(|r| pb_decode_map_entry(r.val).unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_workers_response_gains_the_host_gateway_label_and_keeps_the_rest() {
+        let a = worker_record("w1", &[("org.mobyproject.buildkit.worker.executor", "oci"), ("k", "v")]);
+        let b = worker_record("w2", &[(HOST_GATEWAY_LABEL, "10.0.0.1")]);
+        let c = worker_record("w3", &[]);
+        let orig = list_workers_response(&[a.clone(), b.clone(), c]);
+        let out = rewrite_list_workers_response(&orig, "198.19.248.254").unwrap();
+        let labels = worker_labels(&out);
+        let gw = (HOST_GATEWAY_LABEL.to_owned(), "198.19.248.254".to_owned());
+        assert_eq!(
+            labels[0],
+            vec![("org.mobyproject.buildkit.worker.executor".to_owned(), "oci".to_owned()), ("k".to_owned(), "v".to_owned()), gw.clone()]
+        );
+        // A label buildkitd already set is never replaced or doubled.
+        assert_eq!(labels[1], vec![(HOST_GATEWAY_LABEL.to_owned(), "10.0.0.1".to_owned())]);
+        assert_eq!(labels[2], vec![gw]);
+        // Other fields (ID, platforms, version) are byte for byte.
+        let recs: Vec<_> = pb_split_fields(&out).unwrap();
+        assert!(recs[0].val.starts_with(&a));
+        assert_eq!(recs[1].val, &b[..]);
+        assert!(pb_split_fields(recs[2].val).unwrap().iter().any(|f| f.num == 5 && f.val == b"v0.99"));
+        // gzip-compressed messages and an empty response are handled too.
+        assert_eq!(rewrite_grpc_list_workers_response(&wrap_grpc_message(&[]), "1.2.3.4").unwrap(), wrap_grpc_message(&[]));
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&orig).unwrap();
+        let gz = wrap_grpc_frame(1, &enc.finish().unwrap());
+        let back = rewrite_grpc_list_workers_response(&gz, "1.2.3.4").unwrap();
+        assert_eq!(back[0], 1);
+        let mut inflated = Vec::new();
+        flate2::read::GzDecoder::new(&back[5..]).read_to_end(&mut inflated).unwrap();
+        assert!(worker_labels(&inflated).iter().all(|l| l.iter().any(|(k, v)| k == HOST_GATEWAY_LABEL && !v.is_empty())));
+    }
+
+    #[test]
+    fn proxy_adds_the_host_gateway_label_to_a_list_workers_response_split_across_frames() {
+        let orig = list_workers_response(&[worker_record("w1", &[("keep", "me")])]);
+        let wire = wrap_grpc_message(&orig);
+        let status_wire = wrap_grpc_message(b"untouched");
+        let reply_wire = wire.clone();
+        let opts = ProxyOpts { early_settings: false, host_gateway: Some("198.19.248.254") };
+        let mut frames = unary_request(1, LIST_WORKERS_PATH, &[]);
+        frames.extend(unary_request(3, "/moby.buildkit.v1.Control/Status", &[]).into_iter().skip(1));
+        let (client, _server) = drive_proxy(opts, Duration::ZERO, frames, move |w| {
+            write_frame(w, &response_headers(1)).unwrap();
+            // Split inside the 5-byte gRPC prefix, then mid-message, then the rest.
+            for chunk in [&reply_wire[..3], &reply_wire[3..9], &reply_wire[9..]] {
+                write_frame(w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: 1, payload: chunk.to_vec() }).unwrap();
+            }
+            write_frame(w, &trailers(1)).unwrap();
+            write_frame(w, &response_headers(3)).unwrap();
+            write_frame(w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: 3, payload: status_wire }).unwrap();
+            write_frame(w, &trailers(3)).unwrap();
+        });
+        let body = |sid: u32| -> Vec<u8> { client.iter().filter(|f| f.ty == FRAME_DATA && f.stream_id == sid).flat_map(|f| f.payload.clone()).collect() };
+        let got = body(1);
+        assert!(grpc_frame_complete(&got));
+        assert_eq!(u32::from_be_bytes([got[1], got[2], got[3], got[4]]) as usize, got.len() - 5, "one whole gRPC message");
+        let labels = worker_labels(&got[5..]);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0], vec![("keep".to_owned(), "me".to_owned()), (HOST_GATEWAY_LABEL.to_owned(), "198.19.248.254".to_owned())]);
+        assert_eq!(body(3), wrap_grpc_message(b"untouched"), "other methods pass through");
+        // Headers and trailers of the rewritten stream still reach the client in order.
+        let order: Vec<(u32, u8)> = client.iter().filter(|f| f.stream_id == 1).map(|f| (f.stream_id, f.ty)).collect();
+        assert_eq!(order.first(), Some(&(1, FRAME_HEADERS)));
+        assert_eq!(order.last(), Some(&(1, FRAME_HEADERS)));
+        assert!(client.iter().any(|f| f.stream_id == 1 && f.ty == FRAME_HEADERS && f.flags & FLAG_END_STREAM != 0));
+    }
+
+    #[test]
+    fn early_settings_come_first_and_the_proxied_exchange_has_no_unmatched_settings_ack() {
+        let opts = ProxyOpts { early_settings: true, host_gateway: None };
+        let mut frames = vec![
+            // The client's ACKs: of the early SETTINGS, then of buildctl's.
+            Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() },
+            Frame { ty: FRAME_SETTINGS, flags: FLAG_ACK, stream_id: 0, payload: Vec::new() },
+            Frame { ty: FRAME_SETTINGS, flags: FLAG_ACK, stream_id: 0, payload: Vec::new() },
+        ];
+        frames.extend(unary_request(1, "/moby.buildkit.v1.Control/Info", b"ping").into_iter().skip(1));
+        let (client, server) = drive_proxy(opts, Duration::from_millis(300), frames, |w| {
+            write_frame(w, &response_headers(1)).unwrap();
+            write_frame(w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: 1, payload: wrap_grpc_message(b"pong") }).unwrap();
+            write_frame(w, &trailers(1)).unwrap();
+        });
+        // The first frame the client gets is the early, empty SETTINGS: it
+        // does not wait for BuildKit's (300ms later).
+        assert_eq!(client[0], Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() });
+        // BuildKit's own SETTINGS follow (a later one), and its ACK of the client's.
+        let settings = |fs: &[Frame], ack: bool| fs.iter().filter(|f| f.ty == FRAME_SETTINGS && (f.flags & FLAG_ACK != 0) == ack).count();
+        assert_eq!(settings(&client, false), 2, "early + buildctl's");
+        assert_eq!(settings(&client, true), 1);
+        // BuildKit gets the client's SETTINGS and one ACK (for its own SETTINGS), not two.
+        assert_eq!(settings(&server, false), 1);
+        assert_eq!(settings(&server, true), 1, "the ACK of the early frame is dropped");
+        // The request still completes.
+        let body: Vec<u8> = client.iter().filter(|f| f.ty == FRAME_DATA).flat_map(|f| f.payload.clone()).collect();
+        assert_eq!(body, wrap_grpc_message(b"pong"));
+        assert!(client.iter().any(|f| f.stream_id == 1 && f.flags & FLAG_END_STREAM != 0));
+        assert!(server.iter().any(|f| f.ty == FRAME_DATA && f.payload == wrap_grpc_message(b"ping")));
+    }
+
+    #[test]
+    fn without_early_settings_every_client_settings_ack_reaches_buildkit() {
+        let mut frames = vec![
+            Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() },
+            Frame { ty: FRAME_SETTINGS, flags: FLAG_ACK, stream_id: 0, payload: Vec::new() },
+        ];
+        frames.extend(unary_request(1, "/moby.buildkit.v1.Control/Info", b"ping").into_iter().skip(1));
+        let (_client, server) = drive_proxy(ProxyOpts::default(), Duration::ZERO, frames, |w| {
+            write_frame(w, &response_headers(1)).unwrap();
+            write_frame(w, &trailers(1)).unwrap();
+        });
+        assert_eq!(server.iter().filter(|f| f.ty == FRAME_SETTINGS && f.flags & FLAG_ACK != 0).count(), 1);
     }
 }
