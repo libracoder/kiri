@@ -1298,6 +1298,9 @@ code bind-recreate 0 env D="$D" bash "$(dirname "$0")/bind-recreate.sh"
 # container's view at once, not after Apple's one-second cache timeout
 # (guest/kernel/patches/0013, #1044).
 only mac code bind-dir-rename 0 env D="$D" bash "$(dirname "$0")/bind-dir-rename.sh"
+# A listing returns every entry that stays put exactly once while others in the
+# directory change (Apple's virtiofs server numbers entries per open handle).
+only mac code bind-readdir-churn 0 env D="$D" bash "$(dirname "$0")/bind-readdir-churn.sh"
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and

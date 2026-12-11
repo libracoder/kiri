@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1339 Guest kernel: a virtiofs directory listing returns every entry that stays put exactly once while the directory changes (unreleased)
+- Fixes: #1152 (a listing of a bind-mounted Mac directory returned every entry twice and, found while reproducing it, lost entries that never changed while other entries in the directory were created, renamed or removed. Apple's virtiofs server numbers entries per open handle: it accepts the offset it handed out last, or 0, and starts over on any other offset; offsets also shift as entries come and go. Patch 0009's shared per-inode directory cache was spliced from replies read by different handles at different times, and a handle whose cached position a create/unlink/rename invalidated resumed with an offset the server does not know (the cause was found by phamduchien on #1152). Patch 0016 has a handle take a snapshot of the directory on its first `getdents` and on every `rewinddir`: it reads all of it from the server in one go, each request resuming at the offset the last reply ended with, and serves `getdents` from that copy with cookies of its own, so a listing is one consistent view and `seekdir`/`telldir` work. A snapshot never changes, so the directory's inode keeps the latest one, reference counted and stamped with the directory's mtime and iversion, and the next listing of a directory that has not changed shares it instead of asking the server again. A create, unlink or rename in the directory drops it, as does the inode's eviction and a warm `opendir` whose GETATTR fails; a new mtime from that GETATTR leaves the stamp stale, so the next listing reads the directory again. A handle keeps its own reference for as long as it lists. The snapshot is freed in `fuse_file_put`, not `fuse_file_free`, which only the failed-open paths reach. A snapshot over 4 MiB is served to its handle but not kept on the inode, and a directory over 64 MiB of entries and names (about 2 million entries) is streamed from the server on its handle instead, without the exactly-once guarantee under concurrent change. The read of the whole directory runs under the directory's shared `i_rwsem`, so creates and unlinks in a very large directory wait for it. The first request of a listing is READDIRPLUS and now asks for up to a request's worth of entries, so more of their attributes are primed than before)
+- Caused: none known
+- Caused by: #382, #415 (patch 0009's `FOPEN_CACHE_DIR`)
+- Check: `bind-readdir-churn`, `guest/kernel/patches/0016-virtiofs-readdir-snapshot.patch`
+
 ### #1160 Guest kernel: a `chown` on a macOS bind mount outlives the file's guest inode (unreleased)
 - Fixes: #1105 (patch 0009 kept an explicit `chown` only on `struct fuse_inode`, which FUSE frees as soon as nothing references it: after `kiri_inject.c` dropped the file's dentry for a change the Mac reported, which `FSEvents` also sends for the container's own writes, or under memory pressure, the next lookup got a new node from Apple's server and so a new inode, owned by the caller: a file chowned and `chmod 600` became readable by other users; a chowned inode now holds a reference of its own until its file is deleted in the VM or the share unmounts)
 - Caused: none known
@@ -704,7 +710,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #382, #415 Guest kernel: persist explicit `chown` ownership on virtiofs inodes and enable close-to-open page/dir caching with 1 MiB read-ahead (unreleased)
 - Fixes: #382 `chown` on macOS bind mounts returns 0 without updating file owner, breaking subsequent `chmod` (`initdb`, PostgreSQL, npm) as that user; #415 Slow small-file read throughput on macOS virtiofs bind mounts
-- Caused: none known
+- Caused: #1152 (patch 0009's `FOPEN_CACHE_DIR` on Apple's virtiofs server: a directory listing in a container lost entries that never changed, or returned them twice, while other entries in the directory were created, renamed or removed; fixed by patch 0016)
 - Caused by: -
 - Check: `bind-chown-chmod`
 

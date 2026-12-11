@@ -3,6 +3,8 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+bind-readdir-churn	#1152	a full listing of a bind-mounted Mac directory dropped entries that never changed, or returned them twice, while other entries in the directory were created, renamed or removed
+guest/kernel/patches/0016-virtiofs-readdir-snapshot.patch	#1152	Apple's virtiofs server numbers directory entries per open handle, so the guest's shared readdir cache and resumed listings lost or repeated entries under churn; a handle now serves a snapshot it read in one go, shared by the next listing while the directory is unchanged
 bind-chown-after-evict	#1105	a chown on a macOS bind mount was kept only on the guest inode, so it was lost when that inode was freed: after a change the Mac reported (the container's own writes too) or under memory pressure, the file went back to the caller's owner
 guest/kernel/patches/0015-virtiofs-chown-outlives-inode.patch	#1105	a chowned virtiofs inode was freed once nothing referenced it, and the server's next node for the file made a new inode owned by the caller; it now holds a reference until its file is deleted in the VM or the share unmounts
 bind-readdirplus-every-batch	#1045	on a macOS virtiofs bind mount only a directory's first readdir batch brought each entry's attributes (READDIRPLUS auto mode), so a stat right after reading the whole directory cost one LOOKUP round trip per entry
