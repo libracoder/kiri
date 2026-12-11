@@ -1009,7 +1009,7 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
             .filter_map(|first_idx| {
                 let first = &list[first_idx];
                 let (recs, labels) = groups.remove(first.config_digest.as_str())?;
-                let (mut repo_tags, repo_digests) = collect_image_refs(recs.iter().copied());
+                let (mut repo_tags, mut repo_digests) = collect_image_refs(recs.iter().copied());
                 let untagged = repo_tags.is_empty() && repo_digests.is_empty();
                 if dangling.is_some_and(|d| d != untagged) {
                     return None;
@@ -1020,8 +1020,8 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
                         None => f.any("reference", |p| reference_matches(p, name)),
                     };
                     repo_tags.retain(|t| matches_ref(t));
-                    let digest_match = repo_digests.iter().any(|d| matches_ref(d));
-                    if repo_tags.is_empty() && !digest_match {
+                    repo_digests.retain(|d| matches_ref(d));
+                    if repo_tags.is_empty() && repo_digests.is_empty() {
                         return None;
                     }
                 }
@@ -1103,13 +1103,9 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         Some(ids) => ids.clone(),
         None => i.layers.iter().map(|l| Value::String(l.digest.clone())).collect(),
     };
-    // Collect all tags and repo digests across every reference for this image ID.
-    let same_id: Vec<kiri_image::Image> = engine.store.images().unwrap_or_default().into_iter().filter(|o| o.config_digest == i.config_digest).collect();
-    let (repo_tags, repo_digests) = if same_id.is_empty() {
-        collect_image_refs([&i])
-    } else {
-        collect_image_refs(same_id.iter())
-    };
+    // Keep `image_inspect` scoped to the inspected record while ensuring bare
+    // `sha256:` IDs and `@sha256:` digest pins never appear in `RepoTags`.
+    let (repo_tags, repo_digests) = collect_image_refs([&i]);
     Ok(json!({
         "Id": i.config_digest,
         "RepoTags": repo_tags,
@@ -8793,13 +8789,26 @@ mod tests {
         assert_eq!(old_pin["RepoTags"], json!(["<none>:<none>"]));
         assert_eq!(old_pin["RepoDigests"], json!([format!("busybox@{pin_digest}")]));
 
-        // Reference filter narrows RepoTags on multi-tag images.
+        // Reference filter narrows both RepoTags and RepoDigests so unrelated
+        // repo digests do not cause `docker images` to print extra `<none>` rows.
         let filtered = super::images(&Request::internal("GET", "/images/json", &[("filters", r#"{"reference":["app:v2"]}"#)], Vec::new()), &engine).unwrap();
         let farr = filtered.as_array().unwrap();
         assert_eq!(farr.len(), 1);
         assert_eq!(farr[0]["RepoTags"], json!(["app:v2"]));
+        assert_eq!(farr[0]["RepoDigests"], json!([]));
 
-        // `image_inspect` matches `/images/json` even when queried by digest ref.
+        // Tagging a digest-bearing image into another repo and filtering by the
+        // new repo must omit the original repo's digest from RepoDigests.
+        let mut aliased = kiri_image::archive::from_config("kiri-ref-org/dozzle:v1".into(), &dozzle_id, &dozzle_cfg, Vec::new());
+        aliased.digest = dozzle_id.clone();
+        engine.store.put_image(aliased).unwrap();
+        let filtered_alias = super::images(&Request::internal("GET", "/images/json", &[("filters", r#"{"reference":["kiri-ref-org/*"]}"#)], Vec::new()), &engine).unwrap();
+        let fa = filtered_alias.as_array().unwrap();
+        assert_eq!(fa.len(), 1);
+        assert_eq!(fa[0]["RepoTags"], json!(["kiri-ref-org/dozzle:v1"]));
+        assert_eq!(fa[0]["RepoDigests"], json!([]));
+
+        // `image_inspect` keeps `@sha256:` digest pins out of `RepoTags`.
         let inspected_dozzle = super::image_inspect(&engine, &format!("amir20/dozzle@{dozzle_digest}")).unwrap();
         assert_eq!(inspected_dozzle["RepoTags"], json!(["amir20/dozzle:latest"]));
         assert_eq!(inspected_dozzle["RepoDigests"], json!([format!("amir20/dozzle@{dozzle_digest}")]));
