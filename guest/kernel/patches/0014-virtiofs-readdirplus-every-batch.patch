@@ -10,6 +10,11 @@
 # READDIRPLUS. On virtiofs, use READDIRPLUS for every batch. Without the
 # auto mode the first stat of each entry also stays in RCU path walk. Other
 # FUSE mounts keep the auto mode.
+# While entries of a directory are removed on the Mac, Apple's server can
+# fail a READDIRPLUS batch with ENOENT (or ESTALE), which musl and glibc
+# take from getdents for the end of the directory: listings stopped short,
+# or came back empty with 0016's snapshot. Such a batch is asked for again
+# as plain READDIR, at the same offset.
 --- a/fs/fuse/inode.c
 +++ b/fs/fuse/inode.c
 @@ -1375,7 +1375,14 @@
@@ -28,3 +33,24 @@
  					fc->readdirplus_auto = 1;
  			}
  			if (flags & FUSE_ASYNC_DIO)
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -401,6 +401,18 @@
+ 	}
+ 	locked = fuse_lock_inode(inode);
+ 	res = fuse_simple_request(fm, &ap->args);
++	if ((res == -ENOENT || res == -ESTALE) && plus && fc->caller_owner) {
++		/*
++		 * While entries of the directory are removed on the Mac,
++		 * Apple's server can fail a READDIRPLUS batch with ENOENT
++		 * (or ESTALE). musl and glibc take ENOENT from getdents for
++		 * the end of the directory, so the listing would stop there
++		 * silently. Ask for the same batch without attributes.
++		 */
++		plus = 0;
++		fuse_read_args_fill(&ia, file, ctx->pos, bufsize, FUSE_READDIR);
++		res = fuse_simple_request(fm, &ap->args);
++	}
+ 	fuse_unlock_inode(inode, locked);
+ 	if (res < 0)
+ 		goto out;

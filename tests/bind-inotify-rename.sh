@@ -109,6 +109,19 @@ hl_log=$($D exec "$container" cat /tmp/hl.log 2>/dev/null || true)
 echo "$hl_log" | grep -q "a.*/w/hl.ts" || fail "hard-linked safe-write missed ATTRIB: $hl_log"
 echo "$hl_log" | grep -q "D.*/w/hl.ts" && fail "hard-linked safe-write falsely emitted DELETE_SELF while another link existed: $hl_log"
 
+# 8. Edge case (READDIRPLUS path): listing the directory right after safe-write
+# before FSEvents arrives must still notify the old inode's watch via fuse_direntplus_link.
+echo "rd0" > "$bind/rd.ts"
+sleep 0.3
+$D exec -d "$container" sh -c 'inotifyd - "/w/rd.ts:cwaD" > /tmp/rd.log'
+sleep 0.3
+echo "rd1" > "$bind/.rd.ts.tmp"
+mv "$bind/.rd.ts.tmp" "$bind/rd.ts"
+$D exec "$container" ls -la /w >/dev/null
+sleep 0.5
+rd_log=$($D exec "$container" cat /tmp/rd.log 2>/dev/null || true)
+echo "$rd_log" | grep -q "D.*/w/rd.ts" || fail "safe-write discovered via READDIRPLUS missed DELETE_SELF: $rd_log"
+
 if [ "$failed" = 0 ]; then
   echo "PASS single-file inotify watches received ATTRIB+DELETE_SELF across editor safe-write renames"
 fi

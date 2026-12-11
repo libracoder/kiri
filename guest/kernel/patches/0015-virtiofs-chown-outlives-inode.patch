@@ -39,7 +39,7 @@
  
 --- a/fs/fuse/inode.c
 +++ b/fs/fuse/inode.c
-@@ -155,6 +155,59 @@
+@@ -155,6 +155,61 @@
  	kfree(sl);
  }
  
@@ -58,6 +58,8 @@
 + */
 +void fuse_chown_pin(struct inode *inode)
 +{
++	if (!inode->i_nlink)
++		return;
 +	if (!test_and_set_bit(FUSE_I_CHOWN_PINNED, &get_fuse_inode(inode)->state))
 +		ihold(inode);
 +}

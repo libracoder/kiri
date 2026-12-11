@@ -168,7 +168,7 @@ index d5a3a2d..4c7cbf5 100644
  }
  
  #define UNCACHED 1
-@@ -648,6 +653,294 @@ retry_locked:
+@@ -648,6 +653,297 @@ retry_locked:
  	return res == FOUND_SOME ? 0 : UNCACHED;
  }
  
@@ -337,6 +337,9 @@ index d5a3a2d..4c7cbf5 100644
 +			err = -ENOMEM;
 +		if (!err && sc.full)
 +			err = -EFBIG;
++		/* Never let a mid-snapshot ENOENT look like an empty dir to libc. */
++		if (err == -ENOENT && prev != 0)
++			err = -EIO;
 +		if (err) {
 +			fuse_dir_snap_put(sc.snap);
 +			return ERR_PTR(err);
