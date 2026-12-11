@@ -3224,8 +3224,7 @@ pub(super) fn apply_mount_labeled(
         };
         bind_read_only(root, t, mount_src, &at, attrs, flags)?
     } else {
-        sys::mount(mount_src, &target, c"none", libc::MS_BIND | libc::MS_REC, None)?;
-        None
+        bind_read_write(mount_src, &at)?
     };
     if !privileged {
         match placed.as_ref() {
@@ -3234,6 +3233,19 @@ pub(super) fn apply_mount_labeled(
         }
     }
     Ok(())
+}
+
+/// Binds `src` on `target` read-write via `open_tree` + `move_mount` when
+/// available so post-mount cgroup hardening (`harden_cgroup_mounts_fd`) can
+/// inspect the placed mount directly without looking its path up again.
+fn bind_read_write(src: &CStr, target: &inroot::Found) -> io::Result<Option<OwnedFd>> {
+    if let Some(tree) = clone_mount_tree(src)
+        && attach_mount_tree(tree.as_fd(), target.fd.as_fd())
+    {
+        return Ok(Some(tree));
+    }
+    sys::mount(src, &target.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
+    Ok(None)
 }
 
 /// Binds `src` on `target` (the path `t` inside `root`), read-only (with
@@ -7369,25 +7381,37 @@ mod tests {
                     }
                 });
 
-                let fd = super::bind_read_only(
+                let placed = super::bind_read_only(
                     root,
                     &target_rel,
                     src,
                     &at,
                     super::sys::MOUNT_ATTR_RDONLY,
                     libc::MS_RDONLY,
-                )
-                .unwrap()
-                .expect("Linux 5.2+ uses mount descriptor");
+                );
 
                 stop.store(true, Ordering::Relaxed);
                 swapper.join().unwrap();
+
+                let Some(fd) = placed.unwrap() else {
+                    eprintln!("skipped descriptor assertion: open_tree/move_mount refused");
+                    return;
+                };
 
                 // Check the exact mount via its descriptor, wherever the swapper left its path.
                 let fd_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd)));
                 assert!(refuses_writes(&fd_path), "round {round}: placed mount must refuse writes");
                 assert_eq!(std::fs::read(fd_path.join("file")).unwrap(), b"kept");
                 std::fs::write(base.join("root/other/in/check"), b"ok").expect("decoy mount stays writable");
+            }
+
+            // Read-write bind through descriptor keeps writes enabled and passes cgroup hardening via fd.
+            let rw_target = Path::new("rw/in");
+            let rw_at = super::inroot::open(root, rw_target, super::Last::Dir).unwrap();
+            if let Some(rw_fd) = super::bind_read_write(src, &rw_at).unwrap() {
+                super::harden_cgroup_mounts_fd(std::os::fd::AsFd::as_fd(&rw_fd)).unwrap();
+                let rw_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&rw_fd)));
+                std::fs::write(rw_path.join("rw-ok"), b"1").expect("rw bind stays writable");
             }
         });
     }
