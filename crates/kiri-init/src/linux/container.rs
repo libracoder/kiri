@@ -2675,6 +2675,12 @@ mod mount_and_etc_security_tests {
 
         // Symlink outside /mnt/mac pointing into /mnt/mac (indirect mount).
         symlink(vm.join("mnt/mac/Users/alice"), vm.join("opt/mac_link")).unwrap();
+        symlink(vm.join("mnt/mac/usr-local/share"), vm.join("opt/usr_local_link")).unwrap();
+        // Symlinks inside /mnt/mac/opt and /mnt/mac/usr-local escaping to VM or unshared dirs.
+        symlink("../../..", vm.join("mnt/mac/opt/my-code/to_mac")).unwrap();
+        symlink("../../../../var/lib/kiri", vm.join("mnt/mac/opt/my-code/to_vm")).unwrap();
+        symlink("../../unshared", vm.join("mnt/mac/usr-local/share/to_unshared")).unwrap();
+        symlink("../../../../var/lib/kiri", vm.join("mnt/mac/usr-local/share/to_vm")).unwrap();
         // Symlinks inside /mnt/mac/Users escaping to /, /mnt, /mnt/mac, or VM /var/lib/kiri.
         symlink("../../../..", vm.join("mnt/mac/Users/alice/proj/to_mac")).unwrap();
         symlink("../../../../..", vm.join("mnt/mac/Users/alice/proj/to_mnt")).unwrap();
@@ -2710,8 +2716,17 @@ mod mount_and_etc_security_tests {
             "/mnt/mac/unshared",
             "/mnt/mac/usr",
             "/mnt/mac/usr/bin",
+            "/mnt/mac/usr/local",
+            "/mnt/mac/usr-local2",
+            "/mnt/mac/opt/..",
+            "/mnt/mac/usr-local/..",
             "/opt/mac_link",
             "/opt/mac_link/proj",
+            "/opt/usr_local_link",
+            "/mnt/mac/opt/my-code/to_mac",
+            "/mnt/mac/opt/my-code/to_vm",
+            "/mnt/mac/usr-local/share/to_unshared",
+            "/mnt/mac/usr-local/share/to_vm",
             "/mnt/mac/Users/alice/proj/to_mac",
             "/mnt/mac/Users/alice/proj/to_mnt",
             "/mnt/mac/Users/alice/proj/to_root",

@@ -675,6 +675,14 @@ mod tests {
         assert_eq!(mac_host_path("/mnt/mac/usr-local/share/app").as_deref(), Some("/usr/local/share/app"));
         assert_eq!(mac_host_path("/mnt/mac/usr-local2/x").as_deref(), Some("/usr-local2/x"));
         assert_eq!(mac_host_path("/var/lib/kiri/volumes/v/_data"), None);
+
+        // Poison / prefix-confusion inputs never collapse onto /usr/local.
+        assert_eq!(mac_guest_path("/usr/local_evil/x"), "/mnt/mac/usr/local_evil/x");
+        assert_eq!(mac_guest_path("/usr/local2/x"), "/mnt/mac/usr/local2/x");
+        assert_eq!(mac_host_path("/mnt/mac/usr-local_evil/x").as_deref(), Some("/usr-local_evil/x"));
+        assert_eq!(mac_host_path("/mnt/mac"), None);
+        assert_eq!(mac_host_path("/mnt/mac_other/opt"), None);
+        assert_eq!(mac_host_path(""), None);
     }
 
     // A console log that can't be written (a full disk, a read-only file)

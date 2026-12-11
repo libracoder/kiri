@@ -8621,6 +8621,27 @@ mod tests {
         assert_eq!(guest_bind_source("/opt/kiri-no-such-path").unwrap(), "/mnt/mac/opt/kiri-no-such-path");
         assert_eq!(guest_bind_source("/usr/local/kiri-no-such-path").unwrap(), "/mnt/mac/usr-local/kiri-no-such-path");
         assert_eq!(guest_bind_source("/usr/bin/env").unwrap(), "/usr/bin/env");
+        // Poison / traversal paths out of /opt and /usr/local never map into /mnt/mac.
+        for poison in [
+            "/opt/../etc/passwd",
+            "/usr/local/../bin/sh",
+            "/usr/local/../../System/Library",
+            "/opt/./../var/run",
+            "/usr",
+            "/usr/bin",
+            "/opt2/proj",
+            "/usr/local2/proj",
+        ] {
+            assert!(!mac_shared(poison), "{poison} must not match MAC_SHARES");
+        }
+        // Symlink inside a shared folder escaping to /usr/bin (outside /usr/local) is refused.
+        std::os::unix::fs::symlink("/usr/bin", dir.join("escape_usr_bin")).unwrap();
+        assert!(matches!(mac_source(dir.join("escape_usr_bin").to_str().unwrap()), Err(Error::BadRequest(_))));
+        assert!(matches!(guest_bind_source(dir.join("escape_usr_bin").to_str().unwrap()), Err(Error::BadRequest(_))));
+        // Direct /mnt/mac/opt and /mnt/mac/usr-local host-supplied paths remain rejected.
+        assert!(super::guest_share_path("/mnt/mac/opt/proj", "/mnt/mac"));
+        assert!(super::guest_share_path("/mnt/mac/usr-local/share", "/mnt/mac"));
+        assert!(super::guest_share_path("/proc/self/root/mnt/mac/opt", "/mnt/mac"));
         assert!(matches!(mac_source(dir.join("escape_root").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_sys").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_dangling").to_str().unwrap()), Err(Error::BadRequest(_))));
