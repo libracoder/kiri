@@ -1793,8 +1793,10 @@ document.addEventListener("click", (ev) => {
       }
       return;
     }
-    if (t("[data-shmodal],[data-plgo]")) { closePop(); return; }
-    return;
+    if (t("[data-shmodal]")) { closePop(); return; }
+    // A way's "settings" button: the window closes, and the click goes on to open them.
+    if (!t("[data-plgo]")) return;
+    closePop();
   }
   if (PS.pop && !t(".shs .pick,[data-pllive]")) closePop();
   if ((el = t("[data-plshkiri]"))) {
@@ -1979,7 +1981,7 @@ document.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (typeof closeMenu === "function") closeMenu();
     showMenu0?.(el, [
-      ["Install from folder…", "data-plpick"],
+      ["Install from folder…", "data-plpickdir"],
       ["Create a plugin…", "data-plcreatehelp"],
       ["Developer docs ↗", 'data-plmore="https://developer.runkiri.com/plugins/"'],
     ]);
@@ -1993,12 +1995,19 @@ document.addEventListener("click", (ev) => {
       <div class="plbody" style="padding-bottom:0">
         <p class="pltext" style="margin:0">Scaffold a ready-to-build Rust WebAssembly plugin with one command:</p>
         <div class="pllog"><div>kiri plugin new my-plugin</div><div>cd my-plugin &amp;&amp; cargo build --target wasm32-unknown-unknown --release</div><div>cp target/wasm32-unknown-unknown/release/*.wasm plugin.wasm</div><div>kiri plugin install .</div></div>
-        <div class="plbtns"><button type="button" class="btn sm primary" data-plpick data-plclose>Install from folder…</button><button type="button" class="btn sm" data-plclose>Close</button></div>
+        <div class="plbtns"><button type="button" class="btn sm primary" data-plpickdir data-plclose>Install from folder…</button><button type="button" class="btn sm" data-plclose>Close</button></div>
       </div>
     </div>`);
     return;
   }
-  if ((el = t("[data-plpick]"))) { ev.stopPropagation(); return sendPlugin("pick", "", {}); }
+  // Its own name: "data-plpick" is the share picker's, whose handler comes first.
+  if ((el = t("[data-plpickdir]"))) {
+    ev.stopPropagation();
+    // The click stops here, so what it was in (the Add menu or the dialog) is closed by hand.
+    if (typeof closeMenu === "function") closeMenu();
+    $("pldlg")?.remove();
+    return sendPlugin("pick", "", {});
+  }
   if ((el = t("[data-plinstall]"))) {
     ev.stopPropagation();
     if (!el.dataset.plsha) return showNotice("kiri", "Missing plugin digest — reopen install prompt", "bad");

@@ -54,6 +54,16 @@ t("the share cell fits inside its table cell, start and end", () => {
   eq(getComputedStyle(cell.querySelector(".go .w")).textOverflow, "ellipsis", "long text ends in …, never cut at the start");
 });
 
+// The Live window's "<way> settings" button closes the window and opens that plugin's settings.
+document.querySelector(".shs.live .go").click(); await tick();
+const setBtn = document.querySelector('.plpop [data-plgo="settings"]');
+t("the Live window has the way's settings button", () => eq(!!setBtn, true, "button"));
+setBtn?.click(); await tick();
+t("that button closes the window and opens the plugin's settings", () => {
+  eq(!!document.querySelector(".plpop"), false, "window still open");
+  eq(window.KIRI_PLUGINS.state.set, "cloudflare-tunnel", "settings page");
+});
+
 show("settings");
 window.KIRI_PLUGINS.state.set = "cloudflare-tunnel";
 render(); await tick();
