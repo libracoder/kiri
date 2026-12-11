@@ -44,7 +44,7 @@ t("a plugin share shows Live in the Share cell, whole URL in the title", () => {
   const go = document.querySelector(".shs.live .go");
   eq(!!go, true, "cell");
   eq(go.querySelector(".w").textContent, "Live", "text");
-  eq(go.title.includes("https://shop-frontend-80.a-rather-long-team-domain.example.com"), true, "title");
+  eq(go.title, "https://shop-frontend-80.a-rather-long-team-domain.example.com", "title");
 });
 t("the share cell fits inside its table cell, start and end", () => {
   const cell = document.querySelector(".shs.live");
