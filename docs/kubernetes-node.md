@@ -12,7 +12,7 @@ Kiri runs natively on Linux hosts (`x86_64` and `arm64`, Debian/Ubuntu and Fedor
 sudo kiri node enable --yes
 ```
 
-`kiri node enable` writes the systemd drop-in (`/etc/systemd/system/kiri.service.d/node.conf`) setting `KillMode=process` and `KIRI_NODE=1` so per-pod `kiri-keeper` processes survive daemon upgrades and restarts without restarting running pods.
+`kiri node enable` writes `node = true` in `/etc/kiri/cri.toml` and installs the systemd drop-in (`/etc/systemd/system/kiri.service.d/node.conf`) setting `KillMode=process`, `RestartPreventExitStatus=78`, and `ManagedOOMPreference=omit`, so per-pod `kiri-keeper` processes survive daemon upgrades and restarts without restarting running pods.
 
 4. Point kubelet (`kubeadm`, `k3s`, or standalone kubelet) at Kiri's CRI socket:
 

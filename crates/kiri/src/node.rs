@@ -286,7 +286,13 @@ fn switch(on: bool, yes: bool) -> io::Result<()> {
     }
     sc(&["daemon-reload"])?;
     let _ = sc(&["reset-failed", "kiri"]);
-    sc(&["start", "kiri"])?;
+    if on {
+        // Fresh headless .deb/.rpm installs leave kiri.service disabled; enable
+        // it here so a Kubernetes node starts Kiri automatically across reboots.
+        sc(&["enable", "--now", "kiri"])?;
+    } else {
+        sc(&["start", "kiri"])?;
+    }
     wait_up(&systemctl)?;
     // Off, the unit's own KillMode, whatever it is, only not node.conf's.
     let kill_mode = show(&systemctl, "KillMode");
