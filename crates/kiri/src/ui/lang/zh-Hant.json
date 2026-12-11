@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "訪客需要此通行碼才能開啟連結。",
   "Password protected · Visitors need your passcode to open this link.": "已設密碼 · 訪客需要您的通行碼才能開啟此連結。",
   "Enter new passcode or user:password": "輸入新通行碼或 使用者:密碼",
-  "Share {name} with a password": "以密碼分享 {name}"
+  "Share {name} with a password": "以密碼分享 {name}",
+  "Choose a plugin folder": "選擇外掛資料夾"
 }

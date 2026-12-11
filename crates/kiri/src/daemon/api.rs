@@ -138,15 +138,90 @@ fn status_of(e: Error) -> (u16, String) {
 /// Docker's API has nothing that changes the engine's own settings.
 const CONTAINER_MAY: &[(&str, &str)] = &[("POST", "/kiri/wake")];
 
+/// Returns `true` if `id` resolves to an active or labeled Kiri plugin container.
+/// Checked by both the in-memory registry and the immutable host-only `kiri.plugin` label
+/// so renaming a container can never bypass isolation.
+fn is_protected_plugin_container(engine: &Engine, id: &str) -> bool {
+    let clean = id.trim();
+    !clean.is_empty()
+        && engine
+            .with(clean, |c| {
+                crate::plugins::runtime::is_plugin_container(&c.name)
+                    || c.spec.labels.get("kiri.plugin").is_some()
+            })
+            .unwrap_or(false)
+}
+
+/// Returns `true` if a non-host caller (`Caller::Container` or `Caller::Wsl`) is trying
+/// to inspect, mutate, rename, export, commit, attach networks to, or join namespaces of
+/// a Kiri plugin container. Runs before `ops::route` so no route can bypass it.
+fn targets_protected_plugin_container(req: &Request, engine: &Engine, m: &str, p: &str) -> bool {
+    if let Some(rest) = p.strip_prefix("/containers/") {
+        let (id, _) = rest.split_once('/').unwrap_or((rest, ""));
+        if !matches!(id, "" | "json" | "create" | "prune") && is_protected_plugin_container(engine, id) {
+            return true;
+        }
+    }
+    if let Some(rest) = p.strip_prefix("/kiri/containers/") {
+        let (id, _) = rest.split_once('/').unwrap_or((rest, ""));
+        if !id.is_empty() && is_protected_plugin_container(engine, id) {
+            return true;
+        }
+    }
+    if m == "POST" && p == "/commit" {
+        if let Some(id) = req.query("container") {
+            if is_protected_plugin_container(engine, id) {
+                return true;
+            }
+        }
+    }
+    if m == "POST" && p.starts_with("/networks/") && (p.ends_with("/connect") || p.ends_with("/disconnect")) {
+        if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+            if let Some(id) = v["Container"].as_str() {
+                if is_protected_plugin_container(engine, id) {
+                    return true;
+                }
+            }
+        }
+    }
+    if m == "POST" && p == "/containers/create" {
+        if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+            let hc = &v["HostConfig"];
+            for field in ["PidMode", "NetworkMode", "IpcMode", "UTSMode"] {
+                if let Some(target) = hc[field].as_str().and_then(|s| s.strip_prefix("container:")) {
+                    if is_protected_plugin_container(engine, target) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(arr) = hc["VolumesFrom"].as_array() {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    let target = item.split(':').next().unwrap_or(item);
+                    if is_protected_plugin_container(engine, target) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether a container's connection may make this request.
 fn container_may(method: &str, path: &str) -> bool {
+    if path == "/kiri/plugins" || path.starts_with("/kiri/plugins/") {
+        return false;
+    }
     let kiri = path == "/kiri" || path.starts_with("/kiri/");
     !kiri || matches!(method, "GET" | "HEAD") || CONTAINER_MAY.contains(&(method, path))
 }
 
 /// Whether an integrated WSL distro (`Caller::Wsl`) may make this request.
-/// Refuses host-level engine administration and store-migration endpoints.
+/// Refuses host-level engine administration, store-migration, and mutating plugin endpoints.
 fn wsl_may(method: &str, path: &str) -> bool {
+    if (path == "/kiri/plugins" || path.starts_with("/kiri/plugins/")) && !matches!(method, "GET" | "HEAD") {
+        return false;
+    }
     !matches!(
         (method, path),
         ("POST", "/kiri/storage" | "/kiri/storage/check" | "/kiri/storage/reset" | "/kiri/storage/retry")
@@ -189,8 +264,18 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         super::storage::refuse_while_moving(w)?;
         return Ok(Next::Close);
     }
+    // Enforce plugin container isolation before ops::route and all other routes so
+    // non-host callers can never rename, export, commit, attach networks to, exec into,
+    // or join namespaces of a Kiri plugin container.
+    if !matches!(caller, Caller::Host) && targets_protected_plugin_container(req, engine, m, p) {
+        http::error(w, 403, "plugin containers cannot be accessed from containers or WSL")?;
+        return Ok(Next::KeepAlive);
+    }
     if let Some(done) = super::ops::route(req, engine, caller, w) {
         return done;
+    }
+    if let Some(done) = crate::plugins::api::route(req, engine, w) {
+        return done.map(|keep| if keep { Next::KeepAlive } else { Next::Close });
     }
     match (m, p) {
         ("GET" | "HEAD", "/_ping") => {
@@ -335,7 +420,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/kiri/win-ports") => return reply(w, sync_win_ports(req, engine), 200),
         ("GET", "/images/json") => return reply(w, images(req, engine), 200),
         ("POST", "/images/create") if req.query("fromSrc").is_some_and(|s| !s.is_empty()) => return image_import(req, engine, w, r),
-        ("POST", "/images/create") => return pull(req, engine, w),
+        ("POST", "/images/create") => return pull(req, engine, caller, w),
         ("POST", "/images/load") => return image_load(req, engine, w, r),
         ("GET", "/images/get") => {
             let names: Vec<String> = req.queries("names").map(str::to_owned).collect();
@@ -376,6 +461,12 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             }
         } else if let Some(name) = rest.strip_suffix("/tag") {
             if m == "POST" {
+                if !matches!(caller, Caller::Host)
+                    && req.query("repo").is_some_and(|r| r == "kiri-plugin" || r.starts_with("kiri-plugin/"))
+                {
+                    http::error(w, 403, "cannot tag images into reserved kiri-plugin/ namespace")?;
+                    return Ok(Next::KeepAlive);
+                }
                 return reply(w, image_tag(req, engine, name).map(|()| Value::Null), 201);
             }
         } else if m == "DELETE" {
@@ -384,6 +475,16 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
     }
     if let Some(rest) = p.strip_prefix("/containers/") {
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+        // H2: non-host callers (containers with the Docker socket, WSL) can never inspect,
+        // exec, attach, logs, kill, archive, or remove Kiri's active plugin containers.
+        if !matches!(caller, Caller::Host)
+            && engine
+                .with(id, |c| crate::plugins::runtime::is_plugin_container(&c.name))
+                .unwrap_or(false)
+        {
+            http::error(w, 403, "plugin containers cannot be accessed from containers or WSL")?;
+            return Ok(Next::KeepAlive);
+        }
         match (m, action) {
             ("GET", "json") => return reply(w, container_inspect(engine, id), 200),
             ("POST", "start") => {
@@ -397,6 +498,20 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
                     }
                     Err(e) => return reply(w, Err(e), 204),
                     _ => {}
+                }
+                let allow_anyway = req.header("x-kiri-anyway").is_some() && matches!(caller, Caller::Host);
+                if !allow_anyway {
+                    if let Ok((img, is_plugin)) = engine.with(id, |c| {
+                        (c.spec.image.clone(), crate::plugins::runtime::is_plugin_container(&c.name))
+                    }) {
+                        if !is_plugin {
+                            let checks = engine.plugins.run_checks("before-run", &img);
+                            if let Some(b) = checks.iter().find(|c| c.answer == "block") {
+                                http::error(w, 403, &format!("{} blocked starting {}: {}", b.plugin_name, img, b.reason))?;
+                                return Ok(Next::KeepAlive);
+                            }
+                        }
+                    }
                 }
                 let started = super::builder::start(engine, id).unwrap_or_else(|| engine.start(id));
                 return reply(w, started.map(|()| Value::Null), 204);
@@ -414,6 +529,20 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
                 };
             }
             ("POST", "restart") => {
+                let allow_anyway = req.header("x-kiri-anyway").is_some() && matches!(caller, Caller::Host);
+                if !allow_anyway {
+                    if let Ok((img, is_plugin)) = engine.with(id, |c| {
+                        (c.spec.image.clone(), crate::plugins::runtime::is_plugin_container(&c.name))
+                    }) {
+                        if !is_plugin {
+                            let checks = engine.plugins.run_checks("before-run", &img);
+                            if let Some(b) = checks.iter().find(|c| c.answer == "block") {
+                                http::error(w, 403, &format!("{} blocked restarting {}: {}", b.plugin_name, img, b.reason))?;
+                                return Ok(Next::KeepAlive);
+                            }
+                        }
+                    }
+                }
                 let t = stop_timeout(req, engine, id);
                 let r = engine.stop(id, t).and_then(|_| {
                     // Wait for the exit to be recorded before starting again.
@@ -777,16 +906,19 @@ fn is_image_reserved_label(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "dev.kiri"
         || lower.starts_with("dev.kiri.")
+        || lower == "kiri.plugin"
+        || lower.starts_with("kiri.plugin.")
         || lower == "com.docker.compose"
         || lower.starts_with("com.docker.compose.")
 }
 
 fn is_host_only_control_label(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    matches!(lower.as_str(), "dev.kiri.k8s" | "dev.kiri.machine" | "dev.kiri.builder")
+    matches!(lower.as_str(), "dev.kiri.k8s" | "dev.kiri.machine" | "dev.kiri.builder" | "kiri.plugin")
         || lower.starts_with("dev.kiri.k8s.")
         || lower.starts_with("dev.kiri.machine.")
         || lower.starts_with("dev.kiri.builder.")
+        || lower.starts_with("kiri.plugin.")
 }
 
 fn sanitize_request_labels(body_labels: &Value, caller: &Caller) -> Value {
@@ -855,56 +987,99 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let legacy_filter = req.query("filter").filter(|s| !s.is_empty() && f.values("reference").is_none());
     let has_ref_filter = f.values("reference").is_some() || legacy_filter.is_some();
+    let old_api = req.api_version.is_some_and(|v| v < (1, 43));
     let labels = engine.image_labels(&list);
+    // Kiri stores one record per reference (tag, digest pin, or bare `sha256:`
+    // ID). Docker's `/images/json` returns one summary per image `Id` with all
+    // tags in `RepoTags` and all digest references in `RepoDigests`.
+    let mut group_order: Vec<usize> = Vec::new();
+    let mut groups: std::collections::HashMap<&str, (Vec<&kiri_image::Image>, Value)> = std::collections::HashMap::new();
+    for (idx, (i, lbl)) in list.iter().zip(labels).enumerate() {
+        groups
+            .entry(i.config_digest.as_str())
+            .and_modify(|(recs, _)| recs.push(i))
+            .or_insert_with(|| {
+                group_order.push(idx);
+                (vec![i], lbl)
+            });
+    }
     Ok(Value::Array(
-        list.iter()
-            .zip(labels)
-            .filter_map(|(i, labels)| {
-                // Kiri keeps an untagged image under its ID.
-                let untagged = i.name.starts_with("sha256:") && !list.iter().any(|o| o.config_digest == i.config_digest && !o.name.starts_with("sha256:"));
-                if i.name.starts_with("sha256:") && !untagged {
-                    return None;
-                }
+        group_order
+            .into_iter()
+            .filter_map(|first_idx| {
+                let first = &list[first_idx];
+                let (recs, labels) = groups.remove(first.config_digest.as_str())?;
+                let (mut repo_tags, mut repo_digests) = collect_image_refs(recs.iter().copied());
+                let untagged = repo_tags.is_empty() && repo_digests.is_empty();
                 if dangling.is_some_and(|d| d != untagged) {
                     return None;
                 }
-                let ref_ok = match legacy_filter {
-                    Some(p) => reference_matches(p, &i.name),
-                    None => f.any("reference", |p| reference_matches(p, &i.name)),
-                };
-                if (untagged && has_ref_filter) || (!untagged && !ref_ok) {
-                    return None;
+                if has_ref_filter {
+                    let matches_ref = |name: &str| match legacy_filter {
+                        Some(p) => reference_matches(p, name),
+                        None => f.any("reference", |p| reference_matches(p, name)),
+                    };
+                    repo_tags.retain(|t| matches_ref(t));
+                    repo_digests.retain(|d| matches_ref(d));
+                    if repo_tags.is_empty() && repo_digests.is_empty() {
+                        return None;
+                    }
                 }
                 if !f.labels(&labels) {
                     return None;
                 }
-                let t = created(i);
+                let t = created(first);
                 if before.is_some_and(|b| !t.is_some_and(|t| t < b)) || since.is_some_and(|s| !t.is_some_and(|t| t > s)) {
                     return None;
                 }
                 // Untagged: no names; before API 1.43 Docker wrote `<none>` ones.
-                let (tags, digests) = match (untagged, req.api_version.is_some_and(|v| v < (1, 43))) {
-                    (false, _) => (json!([i.name]), json!(i.repo_digest().into_iter().collect::<Vec<_>>())),
-                    (true, false) => (json!([]), json!([])),
-                    (true, true) => (json!(["<none>:<none>"]), json!(["<none>@<none>"])),
-                };
+                let tags = if repo_tags.is_empty() && old_api { vec!["<none>:<none>".to_owned()] } else { repo_tags };
+                let digests = if repo_digests.is_empty() && untagged && old_api { vec!["<none>@<none>".to_owned()] } else { repo_digests };
+                let pulled = recs.iter().map(|i| i.pulled_at).max().unwrap_or(first.pulled_at);
                 Some(json!({
-                    "Id": i.config_digest,
+                    "Id": first.config_digest,
                     "ParentId": "",
                     "RepoTags": tags,
                     "RepoDigests": digests,
-                    "Created": time::parse_unix(&i.created),
-                    "Size": i.size,
+                    "Created": time::parse_unix(&first.created),
+                    "Size": first.size,
                     "SharedSize": -1,
-                    "VirtualSize": i.size,
+                    "VirtualSize": first.size,
                     "Labels": labels,
                     "Containers": -1,
                     // Not Docker's: when this image arrived here, for the window.
-                    "Pulled": i.pulled_at,
+                    "Pulled": pulled,
                 }))
             })
             .collect(),
     ))
+}
+
+/// Splits Kiri's per-reference image records for one image ID into Docker's
+/// `RepoTags` (tags only, never `@digest` refs or bare `sha256:` IDs) and
+/// deduplicated `RepoDigests`.
+fn collect_image_refs<'a>(records: impl IntoIterator<Item = &'a kiri_image::Image>) -> (Vec<String>, Vec<String>) {
+    let mut tags = Vec::new();
+    let mut digests = Vec::new();
+    let push_unique = |out: &mut Vec<String>, s: String| {
+        if !out.iter().any(|existing| existing == &s) {
+            out.push(s);
+        }
+    };
+    for i in records {
+        if i.name.starts_with("sha256:") {
+            continue;
+        }
+        if i.name.contains('@') {
+            push_unique(&mut digests, i.name.clone());
+        } else {
+            push_unique(&mut tags, i.name.clone());
+        }
+        if let Some(rd) = i.repo_digest() {
+            push_unique(&mut digests, rd);
+        }
+    }
+    (tags, digests)
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
@@ -928,12 +1103,13 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         Some(ids) => ids.clone(),
         None => i.layers.iter().map(|l| Value::String(l.digest.clone())).collect(),
     };
-    // An untagged image (kept under its ID) has no names, as in Docker.
-    let untagged = i.name.starts_with("sha256:");
+    // Keep `image_inspect` scoped to the inspected record while ensuring bare
+    // `sha256:` IDs and `@sha256:` digest pins never appear in `RepoTags`.
+    let (repo_tags, repo_digests) = collect_image_refs([&i]);
     Ok(json!({
         "Id": i.config_digest,
-        "RepoTags": if untagged { json!([]) } else { json!([i.name]) },
-        "RepoDigests": if untagged { json!([]) } else { json!(i.repo_digest().into_iter().collect::<Vec<_>>()) },
+        "RepoTags": repo_tags,
+        "RepoDigests": repo_digests,
         "Created": i.created,
         "Size": i.size,
         "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
@@ -993,8 +1169,15 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<(), Error> 
         return Err(Error::BadRequest("repository name must have at least one component".into()));
     }
     let tag = req.query("tag").filter(|t| !t.is_empty()).unwrap_or("latest");
+    if tag.contains('@') || repo.contains('@') {
+        return Err(Error::BadRequest("image tag cannot contain '@'".into()));
+    }
     let full = format!("{repo}:{tag}");
-    let name = Reference::parse(&full).map(|r| r.short()).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?;
+    let parsed = Reference::parse(&full).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?;
+    let name = parsed.short();
+    if name.starts_with("sha256:") || name.contains('@') || name == "kiri-plugin" || name.starts_with("kiri-plugin/") {
+        return Err(Error::BadRequest(format!("cannot tag image into reserved reference `{name}`")));
+    }
     engine.store.put_image(i.tagged(name.clone()))?;
     engine.prune_layers();
     engine.emit_image("tag", &i.config_digest, &name);
@@ -1706,7 +1889,7 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
 /// pull of the same image already under way is followed rather than
 /// started again, and one whose every client hangs up stops
 /// (super::pulls).
-fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
+fn pull(req: &Request, engine: &Engine, caller: &Caller, w: &mut UnixStream) -> io::Result<Next> {
     let from = req.query("fromImage").unwrap_or_default();
     let tag = req.query("tag").unwrap_or_default();
     let name = match tag {
@@ -1721,11 +1904,22 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
             return Ok(Next::KeepAlive);
         }
     };
+    let allow_anyway = req.header("x-kiri-anyway").is_some() && matches!(caller, Caller::Host);
+    if !allow_anyway {
+        let checks = engine.plugins.run_checks("before-pull", &reference.short());
+        if let Some(b) = checks.iter().find(|c| c.answer == "block") {
+            http::error(w, 403, &format!("{} blocked pulling {}: {}", b.plugin_name, reference.short(), b.reason))?;
+            return Ok(Next::KeepAlive);
+        }
+    }
     http::begin_stream(w, 200, "application/json")?;
-    let key = super::pulls::key(&reference.short(), req.query("platform").unwrap_or_default(), req.header("x-registry-auth").unwrap_or_default());
+    let wanted = super::pulls::resolve_platform(req.query("platform"));
+    let auth = super::pulls::auth_key(req.header("x-registry-auth").unwrap_or_default());
+    let auth_label = super::pulls::auth_label(&auth);
+    let key = super::pulls::key(&reference.short(), &wanted, &auth);
     let (follower, lead) = super::pulls::join(&key);
     if !lead {
-        crate::diag::info!("image pull joined one under way", image = reference.short());
+        crate::diag::info!("image pull joined one under way", image = reference.short(), platform = wanted, auth = auth_label);
         return Ok(if follower.stream(w)? { Next::KeepAlive } else { Next::Close });
     }
     let job = follower.job.clone();
@@ -1733,7 +1927,7 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
     // the pull carries on for the rest when it hangs up.
     std::thread::scope(|s| {
         let following = s.spawn(move || follower.stream(w));
-        run_pull(req, engine, &reference, &job);
+        run_pull(req, engine, &reference, &wanted, auth_label, &job);
         job.finish();
         match following.join() {
             Ok(Ok(true)) => Ok(Next::KeepAlive),
@@ -1746,11 +1940,10 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
 
 /// The pull itself, its lines going to `job`'s followers; stops early when
 /// they have all gone.
-fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::pulls::Job) {
+fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Platform, auth_label: &str, job: &super::pulls::Job) {
     let line = |v: Value| job.send(v);
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference}));
-    let wanted = req.query("platform").filter(|p| !p.is_empty()).and_then(Platform::parse).unwrap_or_else(Platform::host_linux);
     let client = client_for(req);
     let on_progress = |p: Progress| match p {
         Progress::Resolved { .. } | Progress::Layer { cached: true, .. } => {}
@@ -1772,7 +1965,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         }
     };
     let began = std::time::Instant::now();
-    crate::diag::info!("image pull started", image = reference.short(), platform = wanted);
+    crate::diag::info!("image pull started", image = reference.short(), platform = wanted, auth = auth_label);
     // With the native builder in use, layers unpack in the guest as they
     // arrive, when the VM is up. On a Linux host the guest is a process of
     // this machine, cheap to start, so a pull starts it; a Mac's VM is not
@@ -1789,11 +1982,11 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     }
     let tee = engine.pull_tee(!loopback);
     let tee = tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
-    let mut result = client.pull_tee(&engine.store, reference, &wanted, &on_progress, &job.cancel, tee);
+    let mut result = client.pull_tee(&engine.store, reference, wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
     if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
         let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
-        if req.query("platform").is_none_or(str::is_empty) && wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && amd64_runs() {
+        if req.query("platform").is_none_or(str::is_empty) && *wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && amd64_runs() {
             line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
             result = client.pull_tee(&engine.store, reference, &amd64, &on_progress, &job.cancel, tee);
         }
@@ -8534,6 +8727,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Issue #1335: `/images/json` must return one entry per image `Id` and
+    /// never place `@sha256:` digest references in `RepoTags`.
+    #[test]
+    fn images_json_merges_by_id_and_keeps_digests_out_of_repo_tags() {
+        let root = std::env::temp_dir().join(format!("kiri-images-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        let put_cfg = |created: &str| {
+            let cfg = json!({"created": created, "architecture": "arm64", "os": "linux", "config": {}});
+            let mut w = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let (digest, _) = w.finish().unwrap();
+            (digest, cfg)
+        };
+
+        // 1. Same image stored both by tag and by digest (the Arcane / Compose case).
+        let (dozzle_id, dozzle_cfg) = put_cfg("2026-04-01T00:00:00Z");
+        let dozzle_digest = format!("sha256:{}", "9a".repeat(32));
+        let mut by_tag = kiri_image::archive::from_config("amir20/dozzle:latest".into(), &dozzle_id, &dozzle_cfg, Vec::new());
+        by_tag.index_digest = Some(dozzle_digest.clone());
+        let mut by_digest = kiri_image::archive::from_config(format!("amir20/dozzle@{dozzle_digest}"), &dozzle_id, &dozzle_cfg, Vec::new());
+        by_digest.digest = dozzle_digest.clone();
+        engine.store.put_image(by_tag).unwrap();
+        engine.store.put_image(by_digest).unwrap();
+
+        // 2. Same image with two tags.
+        let (multi_id, multi_cfg) = put_cfg("2026-04-02T00:00:00Z");
+        engine.store.put_image(kiri_image::archive::from_config("app:v1".into(), &multi_id, &multi_cfg, Vec::new())).unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("app:v2".into(), &multi_id, &multi_cfg, Vec::new())).unwrap();
+
+        // 3. Digest-only image (no tag).
+        let (pin_id, pin_cfg) = put_cfg("2026-04-03T00:00:00Z");
+        let pin_digest = format!("sha256:{}", "1b".repeat(32));
+        let mut pin = kiri_image::archive::from_config(format!("busybox@{pin_digest}"), &pin_id, &pin_cfg, Vec::new());
+        pin.digest = pin_digest.clone();
+        engine.store.put_image(pin).unwrap();
+
+        let all = super::images(&Request::internal("GET", "/images/json", &[], Vec::new()), &engine).unwrap();
+        let arr = all.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "expected one entry per unique Id, got: {all}");
+
+        let dozzle = arr.iter().find(|r| r["Id"] == dozzle_id).unwrap();
+        assert_eq!(dozzle["RepoTags"], json!(["amir20/dozzle:latest"]));
+        assert_eq!(dozzle["RepoDigests"], json!([format!("amir20/dozzle@{dozzle_digest}")]));
+
+        let multi = arr.iter().find(|r| r["Id"] == multi_id).unwrap();
+        assert_eq!(multi["RepoTags"], json!(["app:v1", "app:v2"]));
+
+        let pin_row = arr.iter().find(|r| r["Id"] == pin_id).unwrap();
+        assert_eq!(pin_row["RepoTags"], json!([]));
+        assert_eq!(pin_row["RepoDigests"], json!([format!("busybox@{pin_digest}")]));
+
+        // API < 1.43 uses `<none>:<none>` for empty RepoTags while keeping RepoDigests.
+        let mut old_req = Request::internal("GET", "/images/json", &[], Vec::new());
+        old_req.api_version = Some((1, 41));
+        let old_all = super::images(&old_req, &engine).unwrap();
+        let old_pin = old_all.as_array().unwrap().iter().find(|r| r["Id"] == pin_id).unwrap();
+        assert_eq!(old_pin["RepoTags"], json!(["<none>:<none>"]));
+        assert_eq!(old_pin["RepoDigests"], json!([format!("busybox@{pin_digest}")]));
+
+        // Reference filter narrows both RepoTags and RepoDigests so unrelated
+        // repo digests do not cause `docker images` to print extra `<none>` rows.
+        let filtered = super::images(&Request::internal("GET", "/images/json", &[("filters", r#"{"reference":["app:v2"]}"#)], Vec::new()), &engine).unwrap();
+        let farr = filtered.as_array().unwrap();
+        assert_eq!(farr.len(), 1);
+        assert_eq!(farr[0]["RepoTags"], json!(["app:v2"]));
+        assert_eq!(farr[0]["RepoDigests"], json!([]));
+
+        // Tagging a digest-bearing image into another repo and filtering by the
+        // new repo must omit the original repo's digest from RepoDigests.
+        let mut aliased = kiri_image::archive::from_config("kiri-ref-org/dozzle:v1".into(), &dozzle_id, &dozzle_cfg, Vec::new());
+        aliased.digest = dozzle_id.clone();
+        engine.store.put_image(aliased).unwrap();
+        let filtered_alias = super::images(&Request::internal("GET", "/images/json", &[("filters", r#"{"reference":["kiri-ref-org/*"]}"#)], Vec::new()), &engine).unwrap();
+        let fa = filtered_alias.as_array().unwrap();
+        assert_eq!(fa.len(), 1);
+        assert_eq!(fa[0]["RepoTags"], json!(["kiri-ref-org/dozzle:v1"]));
+        assert_eq!(fa[0]["RepoDigests"], json!([]));
+
+        // `image_inspect` keeps `@sha256:` digest pins out of `RepoTags`.
+        let inspected_dozzle = super::image_inspect(&engine, &format!("amir20/dozzle@{dozzle_digest}")).unwrap();
+        assert_eq!(inspected_dozzle["RepoTags"], json!(["amir20/dozzle:latest"]));
+        assert_eq!(inspected_dozzle["RepoDigests"], json!([format!("amir20/dozzle@{dozzle_digest}")]));
+
+        let inspected_pin = super::image_inspect(&engine, &format!("busybox@{pin_digest}")).unwrap();
+        assert_eq!(inspected_pin["RepoTags"], json!([]));
+        assert_eq!(inspected_pin["RepoDigests"], json!([format!("busybox@{pin_digest}")]));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// `docker images REPO` sends `{"reference":{"REPO":true}}`; a registry
     /// with a port must not have its port read as a tag.
     #[test]
@@ -11716,5 +12003,33 @@ mod ps_port_filter_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn boundary1_and_5_caller_and_label_isolation_for_plugins() {
+        // Containers with the Docker socket can NEVER read or mutate /kiri/plugins/*
+        for method in ["GET", "HEAD", "POST", "PUT", "DELETE"] {
+            for path in [
+                "/kiri/plugins",
+                "/kiri/plugins/install",
+                "/kiri/plugins/prompt",
+                "/kiri/plugins/acme/settings",
+                "/kiri/plugins/acme/job",
+            ] {
+                assert!(!container_may(method, path), "container_may({method}, {path}) must be false");
+            }
+        }
+        // Integrated WSL distros may read GET/HEAD but never mutate /kiri/plugins/*
+        assert!(wsl_may("GET", "/kiri/plugins"));
+        for method in ["POST", "PUT", "DELETE"] {
+            for path in ["/kiri/plugins/install", "/kiri/plugins/acme/settings", "/kiri/plugins/acme"] {
+                assert!(!wsl_may(method, path), "wsl_may({method}, {path}) must be false");
+            }
+        }
+        // Container images and untrusted callers cannot spoof kiri.plugin* control labels
+        for label in ["kiri.plugin", "kiri.plugin.id", "kiri.plugin.token"] {
+            assert!(is_image_reserved_label(label), "{label} must be image-reserved");
+            assert!(is_host_only_control_label(label), "{label} must be host-only control label");
+        }
     }
 }

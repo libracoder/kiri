@@ -257,6 +257,7 @@ pub(crate) fn on_external_stop(seq: u64) {
 
 fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
     watch(tx);
+    watch_plugins();
     // Windows' proxy and root certificates for the daemon, now and every
     // minute.
     crate::win::spawn_logged("kiri-host-sync", || loop {
@@ -408,6 +409,169 @@ fn event_changes_state(ev: &serde_json::Value) -> bool {
 
 /// Follows the daemon's event stream on its own thread; each state-changing
 /// event asks the engine for a refresh. Reconnects when the daemon comes back.
+fn watch_plugins() {
+    crate::win::spawn_logged("kiri-ui-plugins", move || loop {
+        if !crate::serve::is_stopped() && client::alive_quick() {
+            let _ = client::stream_json_lines("/kiri/plugins/events", |ev| {
+                emit(ev.to_string());
+                true
+            });
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    });
+}
+
+fn valid_plugin_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (2..=32).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[b.len() - 1] != b'-'
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn safe_plugin_url_host(url: &str) -> Option<String> {
+    if url.len() > 2048 || url.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let auth = rest.split(['/', '?', '#']).next()?;
+    if auth.is_empty() || auth.contains('@') || auth.contains('\\') {
+        return None;
+    }
+    let host = match auth.rsplit_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return None,
+        None => auth,
+    };
+    if host.is_empty() || host.starts_with('[') {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn handle_plugin_cmd(action: String, id: String, value: Value) {
+    if action == "pick" {
+        crate::app::pick_folder(&tr("Choose a plugin folder"), |path| {
+            if let Some(p) = path {
+                let p_str = p.to_string_lossy().into_owned();
+                crate::win::spawn_logged("kiri-plugin-prompt", move || {
+                    let body = json!({ "path": p_str });
+                    let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+                        Ok(r) if r.ok() => json!({ "type": "plugin-prompt", "plugin": r.json()["plugin"], "path": p_str }),
+                        Ok(r) => json!({ "type": "plugin-prompt", "error": r.error() }),
+                        Err(e) => json!({ "type": "plugin-prompt", "error": e.to_string() }),
+                    };
+                    emit(ev.to_string());
+                });
+            }
+        });
+        return;
+    }
+    crate::win::spawn_logged("kiri-plugin-cmd", move || match action.as_str() {
+        "list" => {
+            if let Ok(r) = client::request("GET", "/kiri/plugins", None) && r.ok() {
+                emit(json!({ "type": "plugins", "plugins": r.json()["plugins"] }).to_string());
+            }
+        }
+        "job" => {
+            let req = value["req"].as_str().unwrap_or("").to_owned();
+            if !valid_plugin_id(&id) {
+                emit(json!({ "type": "plugin-result", "req": req, "ok": false, "error": "invalid plugin id" }).to_string());
+                return;
+            }
+            let ev = match client::request("POST", &format!("/kiri/plugins/{id}/job"), Some(&value)) {
+                Ok(r) if r.ok() => {
+                    let v = r.json();
+                    if let Some(err) = v.get("error").and_then(Value::as_str) {
+                        json!({ "type": "plugin-result", "req": req, "ok": false, "error": err })
+                    } else {
+                        json!({ "type": "plugin-result", "req": req, "ok": true, "result": v["result"] })
+                    }
+                }
+                Ok(r) => json!({ "type": "plugin-result", "req": req, "ok": false, "error": r.error() }),
+                Err(e) => json!({ "type": "plugin-result", "req": req, "ok": false, "error": e.to_string() }),
+            };
+            emit(ev.to_string());
+        }
+        "on" | "off" => {
+            if valid_plugin_id(&id) {
+                let _ = client::request("POST", &format!("/kiri/plugins/{id}/{action}"), None);
+            }
+        }
+        "remove" => {
+            if valid_plugin_id(&id) {
+                let _ = client::request("DELETE", &format!("/kiri/plugins/{id}"), None);
+            }
+        }
+        "set" => {
+            if !valid_plugin_id(&id) {
+                return;
+            }
+            if let Ok(r) = client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) && !r.ok() {
+                let v = r.json();
+                if let Some(errs) = v.get("errors") {
+                    emit(json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
+                } else {
+                    emit(notice("error", &r.error()));
+                }
+            }
+        }
+        "prompt" => {
+            let req = value["req"].as_str().unwrap_or("").to_owned();
+            let path = value["path"].as_str().unwrap_or("").to_owned();
+            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&value)) {
+                Ok(r) if r.ok() => json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path }),
+                Ok(r) => json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
+                Err(e) => json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
+            };
+            emit(ev.to_string());
+        }
+        "install" => {
+            if let Ok(r) = client::request("POST", "/kiri/plugins/install", Some(&value)) && !r.ok() {
+                emit(notice("error", &r.error()));
+            }
+        }
+        "open" => {
+            let url = value["url"].as_str().unwrap_or("");
+            if valid_plugin_id(&id)
+                && let Some(host) = safe_plugin_url_host(url)
+                && let Ok(r) = client::request("GET", "/kiri/plugins", None)
+                && r.ok()
+            {
+                let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
+                    arr.iter().any(|p| {
+                        p["id"] == id
+                            && p["on"] == true
+                            && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &host))
+                                || p["homepage"].as_str().and_then(safe_plugin_url_host).is_some_and(|home| home == host))
+                    })
+                });
+                if allowed {
+                    crate::app::open_url(url);
+                }
+            }
+        }
+        "activity" => {
+            let path = if id.is_empty() {
+                "/kiri/plugins/activity".to_owned()
+            } else if valid_plugin_id(&id) {
+                format!("/kiri/plugins/activity?id={id}")
+            } else {
+                return;
+            };
+            if let Ok(r) = client::request("GET", &path, None) && r.ok() {
+                emit(json!({ "type": "plugin-activity", "lines": r.json()["lines"] }).to_string());
+            }
+        }
+        "catalog" => {
+            if let Ok(r) = client::request("GET", "/kiri/plugins/catalog", None) && r.ok() {
+                emit(json!({ "type": "plugin-catalog", "plugins": r.json()["plugins"] }).to_string());
+            }
+        }
+        _ => {}
+    });
+}
+
 fn watch(tx: Sender<Cmd>) {
     crate::win::spawn_logged("kiri-ui-events", move || loop {
         if !crate::serve::is_stopped() && client::alive_quick() {
@@ -2183,6 +2347,9 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
                 }
                 .to_string());
             });
+        }
+        "plugin" => {
+            handle_plugin_cmd(c.action, c.id, c.value);
         }
         // Security: scan an image (name or ID) with Grype, or show its last scan.
         "scan" => {

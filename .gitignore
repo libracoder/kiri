@@ -1,4 +1,7 @@
 /target
+/plugins/examples/*/target/
+/sdk/rust/*/target/
+.DS_Store
 /packaging/arch/src/
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar.zst
@@ -29,4 +32,7 @@ result-*
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+__pycache__/
+
+/sdk/python/dist/
 __pycache__/

@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "లింక్ తెరవడానికి సందర్శకులకు ఈ పాస్‌కోడ్ అవసరం అవుతుంది.",
   "Password protected · Visitors need your passcode to open this link.": "పాస్‌వర్డ్ రక్షణ · ఈ లింక్ తెరవడానికి సందర్శకులకు మీ పాస్‌కోడ్ అవసరం.",
   "Enter new passcode or user:password": "కొత్త పాస్‌కోడ్ లేదా యూజర్:పాస్‌వర్డ్ నమోదు చేయండి",
-  "Share {name} with a password": "{name}ను పాస్‌వర్డ్‌తో షేర్ చేయి"
+  "Share {name} with a password": "{name}ను పాస్‌వర్డ్‌తో షేర్ చేయి",
+  "Choose a plugin folder": "ప్లగ్ఇన్ ఫోల్డర్‌ను ఎంచుకోండి"
 }

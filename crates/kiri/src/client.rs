@@ -675,13 +675,19 @@ pub fn post_json_lines(path: &str, body: &Value, mut on_line: impl FnMut(Value))
 
 /// Calls `on_event` for each event until the connection ends or it returns false.
 #[cfg(unix)]
-pub fn events(mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
+pub fn events(on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
+    stream_json_lines("/events", on_event)
+}
+
+/// Streams newline-delimited JSON objects from a chunked GET route on Kiri's socket.
+#[cfg(unix)]
+pub fn stream_json_lines(path: &str, mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
     let mut s = connect(None)?;
-    s.write_all(b"GET /events HTTP/1.1\r\nHost: kiri\r\nX-Kiri-Background: 1\r\n\r\n")?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\nX-Kiri-Background: 1\r\n\r\n").as_bytes())?;
     let mut r = BufReader::new(s);
     let (status, _, chunked) = head(&mut r)?;
     if status != 200 || !chunked {
-        return Err(io::Error::other(format!("events: HTTP {status}")));
+        return Err(io::Error::other(format!("{path}: HTTP {status}")));
     }
     let mut pending = Vec::new();
     while let Some(c) = chunk(&mut r)? {

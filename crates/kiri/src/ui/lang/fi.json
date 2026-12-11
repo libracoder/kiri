@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Vierailijat tarvitsevat tämän koodin avatakseen linkin.",
   "Password protected · Visitors need your passcode to open this link.": "Suojattu · Vierailijat tarvitsevat koodisi tämän linkin avaamiseen.",
   "Enter new passcode or user:password": "Anna uusi koodi tai käyttäjä:salasana",
-  "Share {name} with a password": "Jaa {name} salasanalla"
+  "Share {name} with a password": "Jaa {name} salasanalla",
+  "Choose a plugin folder": "Valitse liitännäiskansio"
 }

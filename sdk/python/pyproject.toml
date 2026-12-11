@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kiri-plugin-sdk"
+version = "0.1.0a1"
+description = "Zero-dependency Python SDK for building Kiri plugins"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+keywords = ["kiri", "plugin", "docker", "containers"]
+authors = [{ name = "Kiri" }]
+
+[project.urls]
+Homepage = "https://developer.runkiri.com/plugins/wasm-sdk/"
+Repository = "https://github.com/libracoder/kiri"
+Documentation = "https://developer.runkiri.com/plugins/wasm-sdk/"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kiri_plugin_sdk"]

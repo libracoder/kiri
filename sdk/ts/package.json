@@ -1,0 +1,38 @@
+{
+  "name": "@runkiri/plugin-sdk",
+  "version": "0.1.0-alpha.1",
+  "description": "TypeScript and JavaScript SDK for building Kiri plugins",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "kiri",
+    "plugin",
+    "docker",
+    "containers"
+  ],
+  "homepage": "https://developer.runkiri.com/plugins/wasm-sdk/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/libracoder/kiri.git",
+    "directory": "sdk/ts"
+  },
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/index.test.mjs"
+  }
+}

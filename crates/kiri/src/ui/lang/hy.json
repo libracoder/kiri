@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Այցելուներին այս կոդը պետք կգա հղումը բացելու համար։",
   "Password protected · Visitors need your passcode to open this link.": "Պաշտպանված է գաղտնաբառով · Այցելուներին ձեր կոդն է պետք այս հղումը բացելու համար։",
   "Enter new passcode or user:password": "Մուտքագրեք նոր կոդ կամ օգտատեր:գաղտնաբառ",
-  "Share {name} with a password": "Կիսվել {name}-ով գաղտնաբառով"
+  "Share {name} with a password": "Կիսվել {name}-ով գաղտնաբառով",
+  "Choose a plugin folder": "Ընտրեք հավելման պանակը"
 }

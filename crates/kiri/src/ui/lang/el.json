@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Οι επισκέπτες θα χρειαστούν αυτόν τον κωδικό για να ανοίξουν τον σύνδεσμο.",
   "Password protected · Visitors need your passcode to open this link.": "Με κωδικό · Οι επισκέπτες χρειάζονται τον κωδικό σας για να ανοίξουν αυτόν τον σύνδεσμο.",
   "Enter new passcode or user:password": "Εισαγάγετε νέο κωδικό ή χρήστης:κωδικός",
-  "Share {name} with a password": "Κοινή χρήση του {name} με κωδικό"
+  "Share {name} with a password": "Κοινή χρήση του {name} με κωδικό",
+  "Choose a plugin folder": "Επιλέξτε φάκελο πρόσθετου"
 }

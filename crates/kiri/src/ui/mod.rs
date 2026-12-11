@@ -272,6 +272,7 @@ fn spawn_op(f: impl FnOnce() + Send + 'static) {
 /// changed, so the page never polls.
 fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
     watch(tx.clone());
+    watch_plugins();
     let mut connected = false;
     // A command that came while a burst of refreshes was being gathered: it's next.
     let mut next = None;
@@ -465,6 +466,159 @@ fn watch(tx: Sender<Cmd>) {
             let _ = client::events(|ev| !event_changes_state(&ev) || tx.send(Cmd::Refresh).is_ok());
         }
         std::thread::sleep(Duration::from_secs(1));
+    });
+}
+
+/// Streams `/kiri/plugins/events` from the engine and forwards every plugin
+/// event (`plugins`, `plugin-notice`, `plugin-refresh`) straight to the page.
+fn watch_plugins() {
+    let _ = std::thread::Builder::new().name("kiri-ui-plugins".into()).spawn(move || loop {
+        if client::alive() {
+            let _ = client::stream_json_lines("/kiri/plugins/events", |ev| {
+                emit(ev.to_string());
+                true
+            });
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    });
+}
+
+fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
+    if action == "pick" {
+        window::pick_folder(&tr("Choose a plugin folder"), |path| {
+            if let Some(p) = path {
+                let p_str = p.to_string_lossy().into_owned();
+                std::thread::spawn(move || {
+                    let body = serde_json::json!({ "path": p_str });
+                    let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+                        Ok(r) if r.ok() => {
+                            let v = r.json();
+                            serde_json::json!({ "type": "plugin-prompt", "plugin": v["plugin"], "path": p_str })
+                        }
+                        Ok(r) => serde_json::json!({ "type": "plugin-prompt", "error": r.error() }),
+                        Err(e) => serde_json::json!({ "type": "plugin-prompt", "error": e.to_string() }),
+                    };
+                    emit(ev.to_string());
+                });
+            }
+        });
+        return;
+    }
+    std::thread::spawn(move || match action.as_str() {
+        "list" => {
+            if let Ok(r) = client::request("GET", "/kiri/plugins", None) {
+                if r.ok() {
+                    let v = r.json();
+                    emit(serde_json::json!({ "type": "plugins", "plugins": v["plugins"] }).to_string());
+                }
+            }
+        }
+        "job" => {
+            let req = value["req"].as_str().unwrap_or("").to_owned();
+            if !crate::plugins::manifest::valid_id(&id) {
+                emit(serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": "invalid plugin id" }).to_string());
+                return;
+            }
+            let ev = match client::request("POST", &format!("/kiri/plugins/{id}/job"), Some(&value)) {
+                Ok(r) if r.ok() => {
+                    let v = r.json();
+                    if let Some(err) = v.get("error").and_then(serde_json::Value::as_str) {
+                        serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": err })
+                    } else {
+                        serde_json::json!({ "type": "plugin-result", "req": req, "ok": true, "result": v["result"] })
+                    }
+                }
+                Ok(r) => serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": r.error() }),
+                Err(e) => serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": e.to_string() }),
+            };
+            emit(ev.to_string());
+        }
+        "on" | "off" => {
+            if crate::plugins::manifest::valid_id(&id) {
+                let _ = client::request("POST", &format!("/kiri/plugins/{id}/{action}"), None);
+            }
+        }
+        "remove" => {
+            if crate::plugins::manifest::valid_id(&id) {
+                let _ = client::request("DELETE", &format!("/kiri/plugins/{id}"), None);
+            }
+        }
+        "set" => {
+            if !crate::plugins::manifest::valid_id(&id) {
+                return;
+            }
+            if let Ok(r) = client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
+                if !r.ok() {
+                    let v = r.json();
+                    if let Some(errs) = v.get("errors") {
+                        emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
+                    } else {
+                        emit(toast("error", &r.error()));
+                    }
+                }
+            }
+        }
+        "prompt" => {
+            let req = value["req"].as_str().unwrap_or("").to_owned();
+            let path = value["path"].as_str().unwrap_or("").to_owned();
+            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&value)) {
+                Ok(r) if r.ok() => serde_json::json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path }),
+                Ok(r) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
+                Err(e) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
+            };
+            emit(ev.to_string());
+        }
+        "install" => {
+            if let Ok(r) = client::request("POST", "/kiri/plugins/install", Some(&value)) {
+                if !r.ok() {
+                    emit(toast("error", &r.error()));
+                }
+            }
+        }
+        "open" => {
+            let url = value["url"].as_str().unwrap_or("");
+            if !url.is_empty() && crate::plugins::is_safe_url(url) {
+                if let Ok(r) = client::request("GET", "/kiri/plugins", None) {
+                    if r.ok() {
+                        let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
+                            arr.iter().any(|p| {
+                                p["id"] == id
+                                    && p["on"] == true
+                                    && crate::plugins::manifest::url_host(url).is_some_and(|h| {
+                                        p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
+                                            || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
+                                    })
+                            })
+                        });
+                        if allowed {
+                            open(url);
+                        }
+                    }
+                }
+            }
+        }
+        "activity" => {
+            let path = if id.is_empty() {
+                "/kiri/plugins/activity".to_owned()
+            } else if crate::plugins::manifest::valid_id(&id) {
+                format!("/kiri/plugins/activity?id={id}")
+            } else {
+                return;
+            };
+            if let Ok(r) = client::request("GET", &path, None) {
+                if r.ok() {
+                    emit(serde_json::json!({ "type": "plugin-activity", "lines": r.json()["lines"] }).to_string());
+                }
+            }
+        }
+        "catalog" => {
+            if let Ok(r) = client::request("GET", "/kiri/plugins/catalog", None) {
+                if r.ok() {
+                    emit(serde_json::json!({ "type": "plugin-catalog", "plugins": r.json()["plugins"] }).to_string());
+                }
+            }
+        }
+        _ => {}
     });
 }
 
@@ -3207,6 +3361,10 @@ fn handle_with(
                     Err(e) => serde_json::json!({"type": "build", "builder": builder, "source": source, "id": id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
                 }.to_string())
             });
+            Ok(())
+        }
+        "plugin" => {
+            handle_plugin_cmd(msg.action, msg.id, msg.value);
             Ok(())
         }
         // Security: scan an image (name or ID) with Grype, or show its last scan.

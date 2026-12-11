@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "سيحتاج الزوار إلى رمز المرور هذا لفتح الرابط.",
   "Password protected · Visitors need your passcode to open this link.": "محمي بكلمة مرور · يحتاج الزوار إلى رمز المرور لفتح هذا الرابط.",
   "Enter new passcode or user:password": "أدخل رمز مرور جديدًا أو مستخدم:كلمة_المرور",
-  "Share {name} with a password": "مشاركة {name} بكلمة مرور"
+  "Share {name} with a password": "مشاركة {name} بكلمة مرور",
+  "Choose a plugin folder": "اختر مجلد إضافة"
 }

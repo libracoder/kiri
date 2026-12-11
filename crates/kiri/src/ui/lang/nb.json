@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Besøkende må oppgi denne koden for å åpne lenken.",
   "Password protected · Visitors need your passcode to open this link.": "Passordbeskyttet · Besøkende trenger koden din for å åpne lenken.",
   "Enter new passcode or user:password": "Skriv inn ny kode eller bruker:passord",
-  "Share {name} with a password": "Del {name} med passord"
+  "Share {name} with a password": "Del {name} med passord",
+  "Choose a plugin folder": "Velg en plugin-mappe"
 }

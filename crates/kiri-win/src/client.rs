@@ -569,8 +569,12 @@ impl Stream {
 }
 
 /// Calls `on_event` for each event until the connection ends or it returns false.
-pub fn events(mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
-    let mut s = Stream::open_with("/events", true)?;
+pub fn events(on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
+    stream_json_lines("/events", on_event)
+}
+
+pub fn stream_json_lines(path: &str, mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
+    let mut s = Stream::open_with(path, true)?;
     let mut pending = Vec::new();
     while let Some(c) = s.next() {
         pending.extend_from_slice(&c);

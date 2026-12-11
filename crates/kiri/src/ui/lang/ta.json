@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "இணைப்பைத் திறக்க பார்வையாளர்களுக்கு இந்தக் குறியீடு தேவைப்படும்.",
   "Password protected · Visitors need your passcode to open this link.": "கடவுச்சொல் காப்பு · இந்த இணைப்பைத் திறக்க பார்வையாளர்களுக்கு உங்கள் குறியீடு தேவை.",
   "Enter new passcode or user:password": "புதிய குறியீடு அல்லது பயனர்:கடவுச்சொல்லை உள்ளிடவும்",
-  "Share {name} with a password": "{name}-ஐ கடவுச்சொல்லுடன் பகிர்"
+  "Share {name} with a password": "{name}-ஐ கடவுச்சொல்லுடன் பகிர்",
+  "Choose a plugin folder": "செருகுநிரல் கோப்புறையைத் தேர்ந்தெடுக்கவும்"
 }

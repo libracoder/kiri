@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "लिङ्क खोल्न आगन्तुकहरूलाई यो पासकोड चाहिनेछ।",
   "Password protected · Visitors need your passcode to open this link.": "पासवर्ड सुरक्षित · यो लिङ्क खोल्न आगन्तुकहरूलाई तपाईंको पासकोड चाहिन्छ।",
   "Enter new passcode or user:password": "नयाँ पासकोड वा प्रयोगकर्ता:पासवर्ड हाल्नुहोस्",
-  "Share {name} with a password": "पासवर्ड राखेर {name} सेयर गर्नुहोस्"
+  "Share {name} with a password": "पासवर्ड राखेर {name} सेयर गर्नुहोस्",
+  "Choose a plugin folder": "प्लगइन फोल्डर छान्नुहोस्"
 }

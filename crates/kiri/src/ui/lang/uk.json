@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "Відвідувачам знадобиться цей код, щоб відкрити посилання.",
   "Password protected · Visitors need your passcode to open this link.": "Із паролем · Щоб відкрити посилання, відвідувачам потрібен ваш код.",
   "Enter new passcode or user:password": "Введіть новий код або логін:пароль",
-  "Share {name} with a password": "Поділитися {name} з паролем"
+  "Share {name} with a password": "Поділитися {name} з паролем",
+  "Choose a plugin folder": "Виберіть папку плагіна"
 }

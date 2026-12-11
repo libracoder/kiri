@@ -13,8 +13,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use kiri_image::Cancel;
+use kiri_image::{Cancel, Credentials, Platform};
 
 use super::http;
 
@@ -51,10 +52,43 @@ pub struct Follower {
 
 static JOBS: LazyLock<Mutex<HashMap<String, Arc<Job>>>> = LazyLock::new(Default::default);
 
-/// Pulls that may be shared: the image, the platform asked for (as given,
-/// none meaning the host's) and the sign-in, so nobody follows a pull made
-/// with someone else's credentials.
-pub fn key(image: &str, platform: &str, auth: &str) -> String {
+/// Resolves a `?platform=` query parameter to the exact [`Platform`] a pull
+/// will fetch, so the dedup key and `run_pull` always agree.
+pub fn resolve_platform(platform: Option<&str>) -> Platform {
+    platform.filter(|p| !p.is_empty()).and_then(Platform::parse).unwrap_or_else(Platform::host_linux)
+}
+
+/// Normalizes an `X-Registry-Auth` header for pull deduplication: absent,
+/// empty, `{}`, null-only, and `serveraddress`-only headers all collapse to
+/// `"anonymous"`, while real credentials hash deterministically so nobody
+/// follows a pull made with someone else's credentials (and raw headers are
+/// never stored in keys or logged).
+pub fn auth_key(header: &str) -> String {
+    let Some(c) = Credentials::from_header(header) else {
+        return "anonymous".to_owned();
+    };
+    let mut h = Sha256::new();
+    for field in [&c.username, &c.password, &c.identity_token, &c.registry_token] {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("auth:{hex}")
+}
+
+/// Safe label for logs: `"anonymous"` or a short prefix of the hashed auth key.
+pub fn auth_label(auth: &str) -> &str {
+    if auth == "anonymous" {
+        "anonymous"
+    } else {
+        auth.get(..17).unwrap_or(auth)
+    }
+}
+
+/// Pulls that may be shared: the image, the resolved platform, and the
+/// normalized sign-in (anonymous headers collapse together; real credentials
+/// hash deterministically).
+pub fn key(image: &str, platform: &Platform, auth: &str) -> String {
     format!("{image}\n{platform}\n{auth}")
 }
 
@@ -183,9 +217,14 @@ mod tests {
         out
     }
 
+    fn b64(s: &str) -> String {
+        kiri_image::b64::encode(s.as_bytes())
+    }
+
     #[test]
     fn a_second_client_follows_the_pull_under_way() {
-        let k = key("test/share:1", "", "");
+        let p = resolve_platform(None);
+        let k = key("test/share:1", &p, "anonymous");
         let (a, lead) = join(&k);
         assert!(lead);
         a.job.send(json!({"status": "Pulling from test/share", "id": "1"}));
@@ -217,7 +256,8 @@ mod tests {
 
     #[test]
     fn the_last_client_leaving_cancels_it() {
-        let k = key("test/cancel:1", "", "");
+        let p = resolve_platform(None);
+        let k = key("test/cancel:1", &p, "anonymous");
         let (a, _) = join(&k);
         let (b, lead) = join(&k);
         assert!(!lead);
@@ -238,7 +278,8 @@ mod tests {
 
     #[test]
     fn a_client_hanging_up_mid_pull_stops_it() {
-        let (follower, _) = join(&key("test/hangup:1", "", ""));
+        let p = resolve_platform(None);
+        let (follower, _) = join(&key("test/hangup:1", &p, "anonymous"));
         let job = follower.job.clone();
         let (mut daemon_end, client_end) = UnixStream::pair().unwrap();
         // Quiet, then Ctrl-C: the check finds it gone.
@@ -249,7 +290,7 @@ mod tests {
         assert!(job.cancel.is_cancelled());
         job.finish();
         // Mid-stream: the write fails.
-        let (follower, _) = join(&key("test/hangup:2", "", ""));
+        let (follower, _) = join(&key("test/hangup:2", &p, "anonymous"));
         let job = follower.job.clone();
         let (mut daemon_end, client_end) = UnixStream::pair().unwrap();
         drop(client_end);
@@ -261,12 +302,57 @@ mod tests {
 
     #[test]
     fn pulls_differ_by_platform_and_sign_in() {
-        let (a, _) = join(&key("test/apart:1", "", ""));
-        let (b, lead_b) = join(&key("test/apart:1", "linux/amd64", ""));
-        let (c, lead_c) = join(&key("test/apart:1", "", "someone"));
-        assert!(lead_b && lead_c);
-        for f in [&a, &b, &c] {
+        let arm64 = resolve_platform(Some("linux/arm64"));
+        let amd64 = resolve_platform(Some("linux/amd64"));
+        let anon = auth_key("");
+        let user_a = auth_key(&b64(r#"{"username":"alice","password":"secret"}"#));
+        let user_b = auth_key(&b64(r#"{"username":"bob","password":"secret"}"#));
+        let (a, _) = join(&key("test/apart:1", &arm64, &anon));
+        let (b, lead_b) = join(&key("test/apart:1", &amd64, &anon));
+        let (c, lead_c) = join(&key("test/apart:1", &arm64, &user_a));
+        let (d, lead_d) = join(&key("test/apart:1", &arm64, &user_b));
+        assert!(lead_b && lead_c && lead_d);
+        for f in [&a, &b, &c, &d] {
             f.job.finish();
         }
+    }
+
+    #[test]
+    fn equivalent_platform_and_anonymous_auth_share_one_pull() {
+        let host = Platform::host_linux();
+        let host_str = host.to_string();
+        assert_eq!(resolve_platform(None), host);
+        assert_eq!(resolve_platform(Some("")), host);
+        assert_eq!(resolve_platform(Some(&host_str)), host);
+        assert_eq!(resolve_platform(Some("linux/arm64/v8")), resolve_platform(Some("linux/arm64")));
+        assert_eq!(resolve_platform(Some("aarch64")), resolve_platform(Some("linux/arm64")));
+        assert_eq!(resolve_platform(Some("x86_64")), resolve_platform(Some("linux/amd64")));
+
+        let empty_hdr = auth_key("");
+        let braces_hdr = auth_key(&b64("{}"));
+        let nulls_hdr = auth_key(&b64(r#"{"username":null,"password":null,"auth":null,"identitytoken":null}"#));
+        let server_only_hdr = auth_key(&b64(r#"{"serveraddress":"https://index.docker.io/v1/"}"#));
+        assert_eq!(empty_hdr, "anonymous");
+        assert_eq!(braces_hdr, "anonymous");
+        assert_eq!(nulls_hdr, "anonymous");
+        assert_eq!(server_only_hdr, "anonymous");
+        assert_eq!(auth_label(&empty_hdr), "anonymous");
+
+        let k1 = key("test/dedup:1", &resolve_platform(None), &empty_hdr);
+        let k2 = key("test/dedup:1", &resolve_platform(Some(&host_str)), &server_only_hdr);
+        assert_eq!(k1, k2);
+        let (a, lead_a) = join(&k1);
+        let (b, lead_b) = join(&k2);
+        assert!(lead_a && !lead_b && Arc::ptr_eq(&a.job, &b.job));
+        a.job.finish();
+
+        // Equivalent real credentials (user/pass vs base64 `auth`) share a key,
+        // and the key/label never contain the raw secret.
+        let up = auth_key(&b64(r#"{"username":"alice","password":"super-secret-password"}"#));
+        let basic = auth_key(&b64(&format!(r#"{{"auth":"{}"}}"#, b64("alice:super-secret-password"))));
+        assert_eq!(up, basic);
+        assert!(up.starts_with("auth:"));
+        assert!(!up.contains("super-secret-password") && !up.contains("alice"));
+        assert_eq!(auth_label(&up).len(), 17);
     }
 }

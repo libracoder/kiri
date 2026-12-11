@@ -22,8 +22,9 @@ kiri-share-proto = { path = "../kiri-share-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-# gzip uploads to PUT /containers/{id}/archive (DDEV sends them).
+# gzip uploads to PUT /containers/{id}/archive (DDEV sends them) and .kpkg plugin bundles.
 flate2 = "1"
+tar = "0.4"
 # zstd uploads to the same endpoints: the decoder the guest unpacks layers with.
 ruzstd = "0.9"
 # HTTP(S) client of the update check, and of the native builder's `ADD <url>`
@@ -38,6 +39,10 @@ ring = "0.17"
 # The `name` filter is a regular expression in Docker (k3d sends `^[/]?name$`).
 # regex-lite: RE2 syntax like Go's regexp, without the Unicode tables' size.
 regex-lite = "0.1"
+# kiri-plugin.toml, a plugin's manifest (plugins/manifest.rs): read only.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# WebAssembly sandbox for Kiri plugins (plugins/wasm.rs).
+wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 libc = "0.2"
@@ -45,7 +50,6 @@ libc = "0.2"
 [target.'cfg(unix)'.dependencies]
 kiri-vmm = { path = "../kiri-vmm" }
 kiri-zstd = { path = "../kiri-zstd" }
-tar = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"

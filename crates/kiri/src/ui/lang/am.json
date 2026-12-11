@@ -2113,5 +2113,6 @@
   "Visitors will need this passcode to open the link.": "ጎብኚዎች አገናኙን ለመክፈት ይህን የይለፍ ኮድ ያስፈልጋቸዋል።",
   "Password protected · Visitors need your passcode to open this link.": "በይለፍ ቃል የተጠበቀ · ጎብኚዎች ይህን አገናኝ ለመክፈት የይለፍ ኮድዎን ያስፈልጋቸዋል።",
   "Enter new passcode or user:password": "አዲስ የይለፍ ኮድ ወይም ተጠቃሚ:የይለፍ ቃል ያስገቡ",
-  "Share {name} with a password": "{name}ን በይለፍ ቃል አጋራ"
+  "Share {name} with a password": "{name}ን በይለፍ ቃል አጋራ",
+  "Choose a plugin folder": "የፕለጊን አቃፊ ይምረጡ"
 }
