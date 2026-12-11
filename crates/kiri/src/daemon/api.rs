@@ -696,7 +696,11 @@ fn info(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
-    let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
+    // Asleep, there is no guest to ask: report the memory it boots with (on
+    // Linux, the host's), not 0, which tools such as minikube refuse.
+    let mem_total = engine
+        .guest_memory()
+        .map_or_else(|| engine.memory().0, |(total, _)| total);
     let mem_status = engine.memory_status();
     let mut v = json!({
         "ID": "kiri",
@@ -10176,6 +10180,19 @@ mod network_option_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn docker_info_reports_memory_while_the_vm_sleeps() {
+        let dir = std::env::temp_dir().join(format!("kiri-info-mem-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(kiri_image::Store::open(&dir).unwrap()).unwrap();
+        assert!(!engine.is_awake());
+        let info = super::info(&engine);
+        assert_eq!(info["MemTotal"], json!(engine.memory().0));
+        assert!(info["MemTotal"].as_u64().unwrap() > 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

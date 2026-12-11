@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1215 Engine: `docker info` reports the VM's memory while it sleeps, not 0 (unreleased)
+- Fixes: no issue (`/info` read `MemTotal` only from an awake guest and reported 0 while the VM slept, before its first boot or after the idle sleep, so `docker info` said `Total Memory: 0B` and `minikube start --driver=docker` exited with `RSRC_DOCKER_MEMORY` ("only has 0MiB available"); it now reports the memory the VM boots with, or the host's on Linux)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::docker_info_reports_memory_while_the_vm_sleeps`
+
 ### #1013 follow-up Windows: an unsigned Kiri installs updates again (unreleased)
 - Fixes: #1013 follow-up (no issue; #1013 made the Windows updater refuse every update when `kiri-win.exe` carries no Authenticode signature and was built without `KIRI_UPDATE_PUBLIC_KEY`, with `cannot verify update authenticity on an unsigned Kiri build`. The Windows release is unsigned and built without that key, so Kiri 0.3.0 and 0.3.1 could not update themselves at all. `download` and `verify_msi_trust` in `crates/kiri-win/src/update.rs` and the `-Update` step of `contrib/windows/kiri.ps1` now ask for a signature only when there is one to hold the update to: a signed `kiri-win.exe` still takes only an MSI signed by the same certificate, and a build with a feed key still requires the feed's Ed25519 signature. A build with neither installs on the HTTPS feed's SHA-256 and the MSI's own properties, as 0.2.2 did. Only a file with no signature at all counts as unsigned: a signature that is present but does not verify, on `kiri-win.exe` or on the MSI, is refused by both the app and the script)
 - Caused: none known
