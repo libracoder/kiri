@@ -96,6 +96,19 @@ sleep 0.6
 pre_log=$($D exec "$container" cat /tmp/pre.log 2>/dev/null || true)
 echo "$pre_log" | grep -q "D.*/w/pre.ts" || fail "first-event safe-write on pre-existing file missed DELETE_SELF: $pre_log"
 
+# 7. Edge case: hard-linked file replaced by rename emits ATTRIB without false DELETE_SELF.
+echo "hl0" > "$bind/hl.ts"
+ln "$bind/hl.ts" "$bind/hl-link.ts"
+sleep 0.3
+$D exec -d "$container" sh -c 'inotifyd - "/w/hl.ts:cwaD" > /tmp/hl.log'
+sleep 0.3
+echo "hl1" > "$bind/.hl.ts.tmp"
+mv "$bind/.hl.ts.tmp" "$bind/hl.ts"
+sleep 0.6
+hl_log=$($D exec "$container" cat /tmp/hl.log 2>/dev/null || true)
+echo "$hl_log" | grep -q "a.*/w/hl.ts" || fail "hard-linked safe-write missed ATTRIB: $hl_log"
+echo "$hl_log" | grep -q "D.*/w/hl.ts" && fail "hard-linked safe-write falsely emitted DELETE_SELF while another link existed: $hl_log"
+
 if [ "$failed" = 0 ]; then
   echo "PASS single-file inotify watches received ATTRIB+DELETE_SELF across editor safe-write renames"
 fi

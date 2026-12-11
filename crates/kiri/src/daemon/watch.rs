@@ -745,6 +745,22 @@ mod tests {
     }
 
     #[test]
+    fn prefix_confusion_and_poison_paths_outside_roots_are_ignored() {
+        let roots = [root("/Users/a/app", false, 0), root("/opt/work", false, 0)];
+        // Exact prefix collision must never match.
+        assert_eq!(under("/Users/a/app2/file.ts", &roots), None);
+        assert_eq!(under("/opt/work2/file.ts", &roots), None);
+        assert_eq!(under("/opt/work_evil/file.ts", &roots), None);
+        // Paths outside roots are ignored.
+        assert_eq!(under("/etc/passwd", &roots), None);
+        assert_eq!(under("", &roots), None);
+        // Unicode, spaces, and dot-prefixed temp files inside a root stay scoped.
+        assert_eq!(under("/Users/a/app/.app.ts.tmp", &roots).as_deref(), Some("/Users/a/app/.app.ts.tmp"));
+        assert_eq!(under("/Users/a/app/dir with space/café.ts", &roots).as_deref(), Some("/Users/a/app/dir with space/café.ts"));
+        assert_eq!(under("/opt/work/..hidden", &roots).as_deref(), Some("/opt/work/..hidden"));
+    }
+
+    #[test]
     fn a_rescan_stays_silent_about_files_it_never_saw() {
         let dir = std::env::temp_dir().join(format!("kiri-watch-rescan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
