@@ -2,9 +2,9 @@
 //! port for the daemon's life, opened on first use. Exec, Attach and
 //! PortForward hand out a URL with a single-use random token (1-minute
 //! TTL, at most 1000 waiting); the client upgrades to WebSocket
-//! (`v5`/`v4.channel.k8s.io`, or SPDY tunnelled in it for port-forward)
-//! or to SPDY/3.1 (remotecommand `v4.channel.k8s.io`..., and
-//! `portforward.k8s.io`).
+//! (`v5`..`v2`/`channel.k8s.io`, `base64.channel.k8s.io`, or SPDY tunnelled
+//! in it for port-forward) or to SPDY/3.1 (remotecommand `v4.channel.k8s.io`...,
+//! and `portforward.k8s.io`).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read, Write};
@@ -331,7 +331,7 @@ fn session(ctx: &Arc<Ctx>, s: TcpStream, mut preauth: PreAuthGuard) -> io::Resul
     if upgrade == "websocket" {
         let key = head.headers.get("sec-websocket-key").cloned().unwrap_or_default();
         let protos = offered(head.headers.get("sec-websocket-protocol"));
-        let want: &[&str] = if matches!(req, Req::Forward { .. }) { &["SPDY/3.1+portforward.k8s.io"] } else { &["v5.channel.k8s.io", "v4.channel.k8s.io"] };
+        let want: &[&str] = if matches!(req, Req::Forward { .. }) { &["SPDY/3.1+portforward.k8s.io"] } else { WS_REMOTE_PROTOS };
         let Some(proto) = protos.iter().find(|p| want.contains(&p.as_str())).cloned() else {
             respond(&mut w, "400 Bad Request", &format!("no supported subprotocol; supported: {}\n", want.join(", ")));
             return Ok(());
@@ -348,7 +348,8 @@ fn session(ctx: &Arc<Ctx>, s: TcpStream, mut preauth: PreAuthGuard) -> io::Resul
             }
             req => {
                 r.get_ref().set_read_timeout(None)?;
-                ws_remote(ctx, req, r, w, proto == "v5.channel.k8s.io")
+                let ws_proto = WsProto::parse(&proto).expect("negotiated ws subprotocol");
+                ws_remote(ctx, req, r, w, ws_proto)
             }
         };
     }
@@ -538,36 +539,116 @@ fn remote(ctx: &Arc<Ctx>, req: Req, wire: Arc<dyn Wire>, input: Receiver<In>, cl
     drop(input_thread);
 }
 
+const WS_REMOTE_PROTOS: &[&str] = &[
+    "v5.channel.k8s.io",
+    "v4.channel.k8s.io",
+    "v3.channel.k8s.io",
+    "v2.channel.k8s.io",
+    "channel.k8s.io",
+    "v4.base64.channel.k8s.io",
+    "v3.base64.channel.k8s.io",
+    "v2.base64.channel.k8s.io",
+    "base64.channel.k8s.io",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WsProto {
+    base64: bool,
+    v4_status: bool,
+    v5_close: bool,
+}
+
+impl WsProto {
+    fn parse(proto: &str) -> Option<Self> {
+        match proto {
+            "v5.channel.k8s.io" => Some(Self { base64: false, v4_status: true, v5_close: true }),
+            "v4.channel.k8s.io" => Some(Self { base64: false, v4_status: true, v5_close: false }),
+            "v3.channel.k8s.io" | "v2.channel.k8s.io" | "channel.k8s.io" => {
+                Some(Self { base64: false, v4_status: false, v5_close: false })
+            }
+            "v4.base64.channel.k8s.io" => Some(Self { base64: true, v4_status: true, v5_close: false }),
+            "v3.base64.channel.k8s.io" | "v2.base64.channel.k8s.io" | "base64.channel.k8s.io" => {
+                Some(Self { base64: true, v4_status: false, v5_close: false })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn write_ws_channel(w: &mut dyn Write, proto: WsProto, ch: u8, data: &[u8]) -> io::Result<()> {
+    if proto.base64 {
+        let enc = ws::base64(data);
+        let mut m = Vec::with_capacity(enc.len() + 1);
+        m.push(b'0' + ch);
+        m.extend_from_slice(enc.as_bytes());
+        ws::write_text(w, &m)
+    } else {
+        let mut m = Vec::with_capacity(data.len() + 1);
+        m.push(ch);
+        m.extend_from_slice(data);
+        ws::write_binary(w, &m)
+    }
+}
+
+fn decode_ws_in(proto: WsProto, msg: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let (&ch, payload) = msg.split_first()?;
+    if proto.base64 {
+        if !(b'0'..=b'9').contains(&ch) {
+            return None;
+        }
+        let decoded = ws::base64_decode(payload)?;
+        Some((ch - b'0', decoded))
+    } else {
+        Some((ch, payload.to_vec()))
+    }
+}
+
+fn write_ws_status(w: &mut dyn Write, proto: WsProto, status: Option<&serde_json::Value>) -> io::Result<()> {
+    let Some(st) = status else { return Ok(()) };
+    if proto.v4_status {
+        write_ws_channel(w, proto, 3, st.to_string().as_bytes())
+    } else if st.get("status").and_then(|v| v.as_str()) == Some("Success") {
+        // Pre-v4 protocols (channel.k8s.io, v2, v3, and their base64 variants)
+        // omit channel 3 completely on success and send plain error text on failure.
+        Ok(())
+    } else {
+        let fallback;
+        let msg = match st.get("message").and_then(|v| v.as_str()) {
+            Some(s) if !s.is_empty() => s,
+            _ => {
+                fallback = st.to_string();
+                &fallback
+            }
+        };
+        write_ws_channel(w, proto, 3, msg.as_bytes())
+    }
+}
+
 /// WebSocket remotecommand: channels 0 stdin, 1 stdout, 2 stderr, 3
 /// error, 4 resize, 255 close (v5).
 struct WsWire {
     w: Mutex<TcpStream>,
+    proto: WsProto,
 }
 
 impl Wire for WsWire {
     fn out(&self, s: Stream, data: &[u8]) -> io::Result<()> {
-        let mut m = Vec::with_capacity(data.len() + 1);
-        m.push(if s == Stream::Stderr { 2 } else { 1 });
-        m.extend_from_slice(data);
-        ws::write_binary(&mut *self.w.lock().unwrap_or_else(|e| e.into_inner()), &m)
+        let mut w = self.w.lock().unwrap_or_else(|e| e.into_inner());
+        write_ws_channel(&mut *w, self.proto, if s == Stream::Stderr { 2 } else { 1 }, data)
     }
 
     fn end_output(&self) {}
 
     fn finish(&self, status: Option<&serde_json::Value>) {
         let mut w = self.w.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(st) = status {
-            let mut m = vec![3u8];
-            m.extend(st.to_string().into_bytes());
-            let _ = ws::write_binary(&mut *w, &m);
-        }
+        let _ = write_ws_status(&mut *w, self.proto, status);
         let _ = ws::write_close(&mut *w);
         let _ = w.shutdown(Shutdown::Write);
     }
 }
 
-fn ws_remote(ctx: &Arc<Ctx>, req: Req, mut r: io::BufReader<TcpStream>, w: TcpStream, v5: bool) -> io::Result<()> {
-    let wire = Arc::new(WsWire { w: Mutex::new(w.try_clone()?) });
+fn ws_remote(ctx: &Arc<Ctx>, req: Req, mut r: io::BufReader<TcpStream>, w: TcpStream, proto: WsProto) -> io::Result<()> {
+    let wire = Arc::new(WsWire { w: Mutex::new(w.try_clone()?), proto });
     let (tx, rx) = input_queue();
     let client_gone = Arc::new(AtomicBool::new(false));
     let gone_w = client_gone.clone();
@@ -576,14 +657,14 @@ fn ws_remote(ctx: &Arc<Ctx>, req: Req, mut r: io::BufReader<TcpStream>, w: TcpSt
         loop {
             match ws::read_msg(&mut r) {
                 Ok(ws::Msg::Binary(m)) | Ok(ws::Msg::Text(m)) => {
-                    let Some((&ch, d)) = m.split_first() else { continue };
+                    let Some((ch, d)) = decode_ws_in(proto, &m) else { continue };
                     let ev = match ch {
-                        0 if !d.is_empty() => In::Stdin(d.to_vec()),
-                        4 => match parse_resize(d) {
+                        0 if !d.is_empty() => In::Stdin(d),
+                        4 => match parse_resize(&d) {
                             Some((h, w)) => In::Resize(h, w),
                             None => continue,
                         },
-                        255 if v5 && d.first() == Some(&0) => In::StdinEnd,
+                        255 if proto.v5_close && d.first() == Some(&0) => In::StdinEnd,
                         _ => continue,
                     };
                     if tx.send(ev).is_err() {
@@ -1174,6 +1255,56 @@ mod tests {
             assert!(queued <= INPUT_QUEUE, "stdin queued without bound");
         }
         assert_eq!(queued, INPUT_QUEUE);
+    }
+
+    #[test]
+    fn ws_subprotocols_handle_pre_v4_and_base64() {
+        let v5 = WsProto::parse("v5.channel.k8s.io").unwrap();
+        assert!(!v5.base64 && v5.v4_status && v5.v5_close);
+        let v4 = WsProto::parse("v4.channel.k8s.io").unwrap();
+        assert!(!v4.base64 && v4.v4_status && !v4.v5_close);
+        let v1 = WsProto::parse("channel.k8s.io").unwrap();
+        assert!(!v1.base64 && !v1.v4_status && !v1.v5_close);
+        let b64_v1 = WsProto::parse("base64.channel.k8s.io").unwrap();
+        assert!(b64_v1.base64 && !b64_v1.v4_status && !b64_v1.v5_close);
+        let b64_v4 = WsProto::parse("v4.base64.channel.k8s.io").unwrap();
+        assert!(b64_v4.base64 && b64_v4.v4_status && !b64_v4.v5_close);
+        assert!(WsProto::parse("unknown.proto").is_none());
+
+        // Pre-v4 channel.k8s.io sends NO channel 3 frame on Success.
+        let mut buf = Vec::new();
+        write_ws_status(&mut buf, v1, Some(&success())).unwrap();
+        assert!(buf.is_empty(), "channel.k8s.io must not send a status frame on success");
+
+        // Pre-v4 channel.k8s.io sends plain message text on channel 3 on failure.
+        let mut buf = Vec::new();
+        let err = exit_status(&["false".into()], 2);
+        write_ws_status(&mut buf, v1, Some(&err)).unwrap();
+        // Server frame: 0x82 (FIN + binary), length, 0x03 (channel 3), message bytes.
+        assert_eq!(buf[0], 0x82);
+        let payload = &buf[2..];
+        assert_eq!(payload[0], 3);
+        let text = std::str::from_utf8(&payload[1..]).unwrap();
+        assert!(text.contains("exit code 2"), "unexpected error text: {text}");
+        assert!(!text.starts_with('{'), "pre-v4 error must be plain text, not JSON");
+
+        // v4.channel.k8s.io sends JSON status on channel 3 on Success.
+        let mut buf = Vec::new();
+        write_ws_status(&mut buf, v4, Some(&success())).unwrap();
+        assert_eq!(buf[0], 0x82);
+        let payload = &buf[2..];
+        assert_eq!(payload[0], 3);
+        let st: serde_json::Value = serde_json::from_slice(&payload[1..]).unwrap();
+        assert_eq!(st["status"], "Success");
+
+        // base64.channel.k8s.io encodes Text frames with ASCII channel digit + base64.
+        let mut buf = Vec::new();
+        write_ws_channel(&mut buf, b64_v1, 1, b"hello").unwrap();
+        assert_eq!(buf[0], 0x81);
+        assert_eq!(&buf[2..], b"1aGVsbG8=");
+        assert_eq!(decode_ws_in(b64_v1, b"0aGVsbG8="), Some((0, b"hello".to_vec())));
+        assert_eq!(decode_ws_in(b64_v1, b"4eyJXaWR0aCI6ODAsIkhlaWdodCI6MjR9"), Some((4, br#"{"Width":80,"Height":24}"#.to_vec())));
+        assert_eq!(decode_ws_in(b64_v1, b"x==="), None);
     }
 
     #[test]

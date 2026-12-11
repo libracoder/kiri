@@ -117,7 +117,7 @@ impl PendingLine {
 
     /// Appends `data` to the pending line buffer, formatting every complete or
     /// 16 KiB-split CRI line into `out` and passing filled slices to `emit`.
-    /// When `end` is `true`, flushes any remaining partial line as `F`.
+    /// When `end` is `true`, flushes any remaining unterminated partial line as `P`.
     ///
     /// `out` must be at least `ts.len() + 10 + MAX_LINE + 1` bytes (or at least
     /// [`MAX_FORMATTED_LINE`] for standard UTC RFC3339Nano timestamps).
@@ -175,12 +175,13 @@ impl PendingLine {
         if end && self.len > 0 {
             let text_len = self.len;
             let mut text = &self.buf[..text_len];
-            // Emit any >MAX_LINE prefix if somehow present, then final F line.
+            // Unterminated trailing bytes at EOF have no '\n', so emit them as P
+            // (matching containerd/CRI-O) so kubelet does not append a newline.
             while text.len() > MAX_LINE {
                 write_line(stream, ts, false, &text[..MAX_LINE], out, &mut out_len, &mut emit);
                 text = &text[MAX_LINE..];
             }
-            write_line(stream, ts, true, text, out, &mut out_len, &mut emit);
+            write_line(stream, ts, false, text, out, &mut out_len, &mut emit);
             self.len = 0;
         }
 
@@ -263,7 +264,7 @@ mod tests {
     #[test]
     fn lines_join_crlf_and_split_at_16k() {
         assert_eq!(run_enc(Stream::Stdout, &[b"a\nb", b"c\n"], "T"), "T stdout F a\nT stdout F bc\n");
-        assert_eq!(run_enc(Stream::Stderr, &[b"no newline"], "T"), "T stderr F no newline\n");
+        assert_eq!(run_enc(Stream::Stderr, &[b"no newline"], "T"), "T stderr P no newline\n");
         assert_eq!(run_enc(Stream::Stdout, &[b"crlf\r\n"], "T"), "T stdout F crlf\n");
         assert_eq!(run_enc(Stream::Stdout, &[b"\n"], "T"), "T stdout F \n");
 

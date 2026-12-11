@@ -1,6 +1,6 @@
 //! WebSocket (RFC 6455), server side, the part the Kubernetes streaming
-//! protocols use: binary messages, ping/pong, close. With SHA-1 and
-//! base64 for the handshake (nothing else in the daemon needs them).
+//! protocols use: binary/text messages, ping/pong, close. With SHA-1 and
+//! base64 for the handshake and `base64.channel.k8s.io`.
 
 use std::io::{self, Read, Write};
 
@@ -25,6 +25,50 @@ pub fn base64(b: &[u8]) -> String {
         out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
     }
     out
+}
+
+pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    if !s.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((s.len() / 4) * 3);
+    for (idx, chunk) in s.chunks_exact(4).enumerate() {
+        let last = idx + 1 == s.len() / 4;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !last {
+            return None;
+        }
+        if pad2 && !pad3 {
+            return None;
+        }
+        let c = if pad2 { 0 } else { val(chunk[2])? };
+        let d = if pad3 { 0 } else { val(chunk[3])? };
+        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        out.push((n >> 16) as u8);
+        if !pad2 {
+            out.push((n >> 8) as u8);
+        }
+        if !pad3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
@@ -171,6 +215,11 @@ pub fn frame(op: u8, data: &[u8]) -> Vec<u8> {
     f
 }
 
+pub fn write_text(w: &mut dyn Write, data: &[u8]) -> io::Result<()> {
+    w.write_all(&frame(0x1, data))?;
+    w.flush()
+}
+
 pub fn write_binary(w: &mut dyn Write, data: &[u8]) -> io::Result<()> {
     w.write_all(&frame(0x2, data))?;
     w.flush()
@@ -202,6 +251,14 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64_decode(b"").unwrap(), b"");
+        assert_eq!(base64_decode(b"Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode(b"Zm8=").unwrap(), b"fo");
+        assert_eq!(base64_decode(b"Zm9v").unwrap(), b"foo");
+        assert_eq!(base64_decode(base64(b"hello world\n").as_bytes()).unwrap(), b"hello world\n");
+        assert!(base64_decode(b"abc").is_none());
+        assert!(base64_decode(b"a=bc").is_none());
+        assert!(base64_decode(b"ab=c").is_none());
         let long = vec![b'a'; 1000];
         assert_eq!(sha1(&long).len(), 20);
     }

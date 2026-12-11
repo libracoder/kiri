@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn lines_are_full_and_joined_across_chunks() {
         assert_eq!(enc(&[b"a\nb", b"c\n"]), "T stdout F a\nT stdout F bc\n");
-        assert_eq!(enc(&[b"no newline"]), "T stdout F no newline\n");
+        assert_eq!(enc(&[b"no newline"]), "T stdout P no newline\n");
         assert_eq!(enc(&[b"crlf\r\n"]), "T stdout F crlf\n");
         assert_eq!(enc(&[b"\n"]), "T stdout F \n");
     }
