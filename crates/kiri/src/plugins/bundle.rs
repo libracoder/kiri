@@ -300,6 +300,27 @@ pub fn fetch_verified_directory() -> Result<(serde_json::Value, String), String>
     Ok((parsed, verified_by))
 }
 
+/// Resolve a directory entry's `bundle` / `url` field to an allowed HTTPS URL.
+/// Relative names (e.g. `cloudflare-tunnel-0.2.0.kpkg`) resolve under
+/// `https://runkiri.com/plugins/`; absolute URLs must use HTTPS on `runkiri.com`
+/// or `github.com`.
+pub(crate) fn resolve_catalog_bundle_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("bundle URL is empty".into());
+    }
+    if let Some(host) = super::manifest::url_host(raw) {
+        if matches!(host.as_str(), "runkiri.com" | "github.com") {
+            return Ok(raw.to_owned());
+        }
+        return Err(format!("refused bundle host \"{host}\": must be runkiri.com or github.com"));
+    }
+    if super::manifest::safe_file_name(raw) && raw.ends_with(&format!(".{KPKG_EXT}")) {
+        return Ok(format!("https://runkiri.com/plugins/{raw}"));
+    }
+    Err(format!("invalid bundle reference \"{raw}\""))
+}
+
 /// Download a `.kpkg` bundle by plugin id from the verified official directory
 /// into a temporary file, verifying its size and expected SHA-256 (when listed).
 pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
@@ -315,12 +336,12 @@ pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
         .iter()
         .find(|p| p.get("id").and_then(serde_json::Value::as_str) == Some(plugin_id))
         .ok_or_else(|| format!("plugin \"{plugin_id}\" not found in official directory"))?;
-    let url = entry
+    let raw_bundle = entry
         .get("bundle")
         .or_else(|| entry.get("url"))
         .and_then(serde_json::Value::as_str)
-        .filter(|u| u.starts_with("https://"))
         .ok_or_else(|| format!("plugin \"{plugin_id}\" has no downloadable bundle yet"))?;
+    let url = resolve_catalog_bundle_url(raw_bundle)?;
 
     let tls = kiri_image::tls_config(&kiri_image::roots::trusted());
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -331,7 +352,7 @@ pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
         .into();
 
     let mut resp = agent
-        .get(url)
+        .get(&url)
         .call()
         .map_err(|e| format!("failed to download {plugin_id} bundle: {e}"))?;
     let mut bytes = Vec::new();

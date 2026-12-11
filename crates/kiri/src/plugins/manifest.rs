@@ -1002,6 +1002,12 @@ impl Manifest {
                 n.sites.join(", ")
             ));
         }
+        if self.run.as_ref().is_some_and(|r| !r.is_wasm())
+            && !a.share.is_empty()
+            && matches!(n.containers.as_deref(), Some("connect" | "manage"))
+        {
+            out.push("Warning: runs as a networked container with direct outbound access and host.kiri.internal".into());
+        }
         out
     }
 
