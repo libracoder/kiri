@@ -4676,6 +4676,7 @@ function welcome() {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
   const draw = () => {
+    const startAtLogin = prefs.startAtLogin ?? !LINUX;
     scrim.innerHTML = `<div class="dialog" role="dialog" aria-labelledby="welcome-title" style="width:min(520px,calc(100% - 32px))">
       <h3 id="welcome-title">${tr("How should you reach your containers?")}</h3>
       <div class="choices">
@@ -4689,6 +4690,8 @@ function welcome() {
       ${pick === "local" && !WIN ? `<div class="admin-note"><span class="ico"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="2"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg></span>
         <span><b>${tr("macOS will ask for an administrator password next.")}</b> ${tr("To make names like {name} work, Kiri adds one small settings file to your Mac ({path}), and changing system settings always needs an administrator. Kiri uses the password only for that, once. It never sees the password: macOS handles it.", { name: '<span class="mono">myapp.kiri.local</span>', path: '<span class="mono">/etc/resolver/kiri.local</span>' })}</span></div>` : ""}
       <p>${tr("You can change this later in Settings → Domains.")}</p>
+      ${WIN || LINUX ? "" : `<div class="pref" style="margin-bottom:14px"><span class="t">${tr("Start Kiri at sign-in")}</span><span class="d">${tr("Start Kiri in the background when you sign in.")}</span>
+        <div class="seg" role="group" aria-label="${tr("Start Kiri at sign-in")}"><button data-startlogin="0" aria-pressed="${!startAtLogin}">${tr("Off")}</button><button data-startlogin="1" aria-pressed="${startAtLogin}">${tr("On")}</button></div></div>`}
       <div class="row-end"><span></span><button class="btn primary" id="welcome-go">${tr("Continue")}</button></div>
     </div>`;
   };
@@ -4697,6 +4700,9 @@ function welcome() {
   scrim.addEventListener("click", (ev) => {
     const c = ev.target.closest("[data-pick]");
     if (c) { pick = c.dataset.pick; draw(); return; }
+    // The same Off/On as Settings → Appearance; setPref saves it and this redraws with the new choice.
+    const sl = ev.target.closest("[data-startlogin]");
+    if (sl) { setPref("startAtLogin", sl.dataset.startlogin === "1"); draw(); return; }
     if (ev.target.id === "welcome-go") {
       if (pick === "local") send("domains", { value: true });
       scrim.remove();
