@@ -3606,6 +3606,13 @@ impl Engine {
             *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::json!({"mode": "host-egress"});
         }
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm.clone());
+        #[cfg(target_os = "linux")]
+        if crate::node::node_mode() {
+            crate::diag::info!("node agent ready", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20);
+        } else {
+            crate::diag::info!("VM booted", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20, shared_nat = shared_nat);
+        }
+        #[cfg(not(target_os = "linux"))]
         crate::diag::info!("VM booted", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20, shared_nat = shared_nat);
         drop(waking);
         self.recover_vm();
@@ -4446,6 +4453,13 @@ impl Engine {
         // Passed-through USB devices go back to the Mac, as containers stop.
         detach_usb();
         if self.sleep_if_idle() {
+            #[cfg(target_os = "linux")]
+            if crate::node::node_mode() {
+                crate::diag::info!("node agent stopped on request");
+            } else {
+                crate::diag::info!("VM stopped on request");
+            }
+            #[cfg(not(target_os = "linux"))]
             crate::diag::info!("VM stopped on request");
         }
         Ok(())
@@ -5353,10 +5367,24 @@ impl Engine {
                         // The daemon's own shutdown (`systemctl stop kiri`, quitting Kiri): asked for.
                         VmEnd::ShutDown => {
                             self.save();
+                            #[cfg(target_os = "linux")]
+                            if crate::node::node_mode() {
+                                crate::diag::info!("the node agent stopped");
+                            } else {
+                                crate::diag::info!("the VM stopped");
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             crate::diag::info!("the VM stopped");
                         }
                         VmEnd::Crashed => {
                             self.save();
+                            #[cfg(target_os = "linux")]
+                            if crate::node::node_mode() {
+                                crate::diag::error!("the node agent stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
+                            } else {
+                                crate::diag::error!("the VM stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             crate::diag::error!("the VM stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
                             // vm() releases this dead link after the reader has
                             // finished exit accounting. Never wait for it here.
@@ -6496,27 +6524,24 @@ impl Engine {
         // Apply SELinux labels on enforcing hosts (matching `Engine::create`)
         // so CRI pods/containers and containerd tasks are confined instead of
         // running unlabeled (H5). On non-SELinux hosts `labels_for` is a no-op.
+        // Containers in the same CRI pod inherit the pod holder's MCS label so
+        // they can share `:Z` / `selinux_relabel` pod volumes without AVC denials.
         if spec.process_label.is_empty() && spec.mount_label.is_empty() {
-            let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
-            let unconfined_by_mode = spec.privileged || ipc_mode == "host" || spec.pid_mode == "host";
-            let label_opts = super::selinux::parse_label_opts(&spec.security_opt).map_err(Error::BadRequest)?;
-            let donor_id = spec.pod_id.as_deref().filter(|pid| *pid != id);
-            if let Some(donor_id) = donor_id
-                && !label_opts.disabled
-                && !label_opts.has_process_override()
-                && label_opts.filetype.is_none()
-                && !unconfined_by_mode
-                && let Some(donor) = st.containers.get(donor_id)
-                && (!donor.spec.process_label.is_empty() || !donor.spec.mount_label.is_empty())
-            {
-                spec.process_label = donor.spec.process_label.clone();
-                spec.mount_label = donor.spec.mount_label.clone();
-                super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
-            } else {
-                let (proc_lbl, mnt_lbl) = super::selinux::labels_for(&spec.security_opt, unconfined_by_mode).map_err(Error::BadRequest)?;
-                spec.process_label = proc_lbl.unwrap_or_default();
-                spec.mount_label = mnt_lbl.unwrap_or_default();
-            }
+            let donor_raw = spec
+                .pod_id
+                .as_deref()
+                .or_else(|| spec.pod.as_ref().and_then(|p| p.uts.as_deref()));
+            let donor = donor_raw.and_then(|pid| {
+                st.containers
+                    .get(pid)
+                    .or_else(|| st.containers.get(&format!("{OWNED_KEY}{pid}")))
+                    .filter(|c| c.id != id)
+            });
+            let donor_labels = donor.map(|d| (d.spec.process_label.as_str(), d.spec.mount_label.as_str()));
+            let (proc_lbl, mnt_lbl) = resolve_owned_selinux_labels(&spec, donor_labels, super::selinux::host())
+                .map_err(Error::BadRequest)?;
+            spec.process_label = proc_lbl;
+            spec.mount_label = mnt_lbl;
         } else {
             super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
         }
@@ -16959,6 +16984,47 @@ fn machine_devsync_opt(name: &str, spec: &Spec) -> Option<String> {
 /// Whether a guest `Run` error reports that an image layer was missing under
 /// `/var/lib/kiri/layers` (`kiri-init`'s `roots::acquire` formats this as
 /// `"layer <digest> is not unpacked"`).
+/// Resolves `(process_label, mount_label)` for an owned (CRI / containerd)
+/// container, inheriting the pod holder's MCS label so containers in the same
+/// pod can share `:Z` (`selinux_relabel`) volumes while privileged / hostPID /
+/// hostIPC containers without explicit overrides remain unconfined.
+fn resolve_owned_selinux_labels(
+    spec: &Spec,
+    donor: Option<(&str, &str)>,
+    host: &super::selinux::Host,
+) -> Result<(String, String), String> {
+    let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
+    let unconfined_by_mode = spec.privileged || ipc_mode == "host" || spec.pid_mode == "host";
+    let label_opts = super::selinux::parse_label_opts(&spec.security_opt)?;
+    if let Some((donor_proc, donor_mnt)) = donor
+        && !label_opts.disabled
+        && !label_opts.has_process_override()
+        && label_opts.filetype.is_none()
+        && !unconfined_by_mode
+        && (!donor_proc.is_empty() || !donor_mnt.is_empty())
+    {
+        super::selinux::reserve_container_labels(donor_proc, donor_mnt);
+        return Ok((donor_proc.to_owned(), donor_mnt.to_owned()));
+    }
+    let mut effective_opts = Vec::new();
+    if label_opts.level.is_none()
+        && !label_opts.disabled
+        && (!unconfined_by_mode || label_opts.has_process_override())
+        && let Some((donor_proc, _)) = donor
+        && let Some(donor_level) = donor_proc.splitn(4, ':').nth(3).filter(|l| !l.is_empty())
+    {
+        effective_opts.push(format!("label=level:{donor_level}"));
+    }
+    effective_opts.extend(spec.security_opt.iter().cloned());
+    let (proc_lbl, mnt_lbl) = if std::ptr::eq(host, super::selinux::host()) {
+        super::selinux::labels_for(&effective_opts, unconfined_by_mode)?
+    } else {
+        let mut pool = super::selinux::McsPool::new();
+        super::selinux::labels_for_in(&effective_opts, unconfined_by_mode, host, &mut pool)?
+    };
+    Ok((proc_lbl.unwrap_or_default(), mnt_lbl.unwrap_or_default()))
+}
+
 fn is_missing_unpacked_layer_error(msg: &str) -> bool {
     msg.contains("layer sha256:") && msg.ends_with(" is not unpacked")
 }
@@ -17569,5 +17635,72 @@ mod random_tests {
         let a = random_hex(16);
         assert_eq!(a.len(), 32);
         assert_ne!(a, random_hex(16));
+    }
+
+    #[test]
+    fn cri_pod_selinux_label_inheritance_and_unconfined_modes() {
+        use super::{Spec, resolve_owned_selinux_labels};
+        use super::super::selinux::{Context, Host, Policy};
+        let host = Host::Loaded(Policy {
+            process: Context::parse("system_u:system_r:container_t:s0").unwrap(),
+            file: Context::parse("system_u:object_r:container_file_t:s0").unwrap(),
+            shared_file: "system_u:object_r:container_file_t:s0".into(),
+            enforcing: true,
+        });
+        let pod_proc = "system_u:system_r:container_t:s0:c10,c20";
+        let pod_mnt = "system_u:object_r:container_file_t:s0:c10,c20";
+
+        // 1. Default container in pod inherits exact pod MCS process + mount labels.
+        let c1 = Spec::default();
+        assert_eq!(
+            resolve_owned_selinux_labels(&c1, Some((pod_proc, pod_mnt)), &host).unwrap(),
+            (pod_proc.to_owned(), pod_mnt.to_owned())
+        );
+
+        // 2. Partial override (type without level) keeps pod MCS level so shared volumes stay accessible.
+        let c_type = Spec { security_opt: vec!["label=type:spc_t".into()], ..Default::default() };
+        assert_eq!(
+            resolve_owned_selinux_labels(&c_type, Some((pod_proc, pod_mnt)), &host).unwrap(),
+            (
+                "system_u:system_r:spc_t:s0:c10,c20".into(),
+                "system_u:object_r:container_file_t:s0:c10,c20".into(),
+            )
+        );
+
+        // 3. Explicit level override replaces the pod MCS level.
+        let c_lvl = Spec { security_opt: vec!["label=level:s0:c99,c100".into()], ..Default::default() };
+        assert_eq!(
+            resolve_owned_selinux_labels(&c_lvl, Some((pod_proc, pod_mnt)), &host).unwrap(),
+            (
+                "system_u:system_r:container_t:s0:c99,c100".into(),
+                "system_u:object_r:container_file_t:s0:c99,c100".into(),
+            )
+        );
+
+        // 4. Privileged / hostPID / hostIPC without explicit selinux_options stay unconfined.
+        let c_priv = Spec { privileged: true, ..Default::default() };
+        assert_eq!(
+            resolve_owned_selinux_labels(&c_priv, Some((pod_proc, pod_mnt)), &host).unwrap(),
+            (String::new(), String::new())
+        );
+        let c_hpid = Spec { pid_mode: "host".into(), ..Default::default() };
+        assert_eq!(
+            resolve_owned_selinux_labels(&c_hpid, Some((pod_proc, pod_mnt)), &host).unwrap(),
+            (String::new(), String::new())
+        );
+
+        // 5. Privileged WITH explicit selinux_options honors the explicit label.
+        let c_priv_lbl = Spec {
+            privileged: true,
+            security_opt: vec!["label=type:container_t".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_owned_selinux_labels(&c_priv_lbl, Some((pod_proc, pod_mnt)), &host).unwrap(),
+            (
+                "system_u:system_r:container_t:s0:c10,c20".into(),
+                "system_u:object_r:container_file_t:s0:c10,c20".into(),
+            )
+        );
     }
 }

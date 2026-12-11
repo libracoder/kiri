@@ -400,6 +400,20 @@ pub fn check_user_db(ctx: &Ctx, layers: &[String]) -> Result<(), Error> {
     }
 }
 
+/// Checks the 10 MiB cap on `/etc/passwd` and `/etc/group` and returns their
+/// merged bytes across `layers` (bottom first), used by CRI to compute the
+/// container's effective `ContainerStatus.User.Linux` (KEP-3619).
+pub fn read_user_db(ctx: &Ctx, layers: &[String]) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), Error> {
+    let stack = etc_stack(ctx, layers)?;
+    if let Some((file, size)) = layerfs::oversized_user_db(&stack) {
+        return Err(Error::Invalid(format!(
+            "the image's {file} is {size} bytes: user database files over {} bytes are refused",
+            layerfs::MAX_USER_DB
+        )));
+    }
+    Ok(layerfs::merge(&stack))
+}
+
 /// A view belongs to the peer that asked, so it can read it (a Linux
 /// daemon runs as root; a Mac one is the user already).
 fn chown_for(dir: &std::path::Path, peer: Option<&Peer>) {

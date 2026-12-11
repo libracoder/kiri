@@ -228,11 +228,30 @@ fn limit_fields(r: &Value) -> Result<(Map<String, Value>, Map<String, Value>), R
     let cpu = &r["cpu"];
     only(cpu, &["shares", "quota", "burst", "period", "realtimeRuntime", "realtimePeriod", "cpus", "mems", "idle"], "linux.resources.cpu")?;
     refuse_set(cpu, &["realtimeRuntime", "realtimePeriod"], "linux.resources.cpu", "real-time scheduling is not supported")?;
-    refuse_set(cpu, &["cpus", "mems", "burst", "idle"], "linux.resources.cpu", "not supported by Kiri")?;
+    refuse_set(cpu, &["burst", "idle"], "linux.resources.cpu", "not supported by Kiri")?;
     for (k, d) in [("shares", "CpuShares"), ("quota", "CpuQuota"), ("period", "CpuPeriod")] {
         if let Some(v) = cpu[k].as_i64() {
             host.insert(d.into(), json!(v));
         }
+    }
+    for (k, uk) in [("cpus", "cpuset.cpus"), ("mems", "cpuset.mems")] {
+        if let Some(v) = cpu[k].as_str().filter(|s| !s.is_empty()) {
+            if !super::hostopts::valid_cpuset(v) {
+                return no(format!("linux.resources.cpu.{k}: invalid cpuset {v:?}"));
+            }
+            unified.insert(uk.into(), json!(v));
+        }
+    }
+    for h in r["hugepageLimits"].as_array().into_iter().flatten() {
+        only(h, &["pageSize", "limit"], "linux.resources.hugepageLimits[]")?;
+        let ps = h["pageSize"].as_str().unwrap_or("");
+        if !super::hostopts::valid_hugetlb_page_size(ps) {
+            return no(format!("linux.resources.hugepageLimits: invalid pageSize {ps:?}"));
+        }
+        let Some(lim) = h["limit"].as_u64() else {
+            return no(format!("linux.resources.hugepageLimits.{ps}: invalid limit"));
+        };
+        unified.insert(format!("hugetlb.{ps}.max"), json!(lim.to_string()));
     }
     let pids = &r["pids"];
     only(pids, &["limit"], "linux.resources.pids")?;
@@ -295,6 +314,18 @@ fn limit_fields(r: &Value) -> Result<(Map<String, Value>, Map<String, Value>), R
                     }
                     unified.insert(k.clone(), json!(val));
                 }
+                "cpuset.cpus" | "cpuset.mems" => {
+                    if !super::hostopts::valid_cpuset(val) {
+                        return no(format!("linux.resources.unified.{k}: {val:?}"));
+                    }
+                    unified.insert(k.clone(), json!(val));
+                }
+                uk if super::hostopts::valid_hugetlb_key(uk) => {
+                    if val != "max" && val.parse::<u64>().is_err() {
+                        return no(format!("linux.resources.unified.{k}: {val:?}"));
+                    }
+                    unified.insert(k.clone(), json!(val));
+                }
                 _ => return no(format!("linux.resources.unified.{k}: not supported by Kiri")),
             }
         }
@@ -306,7 +337,7 @@ fn limit_fields(r: &Value) -> Result<(Map<String, Value>, Map<String, Value>), R
 /// `base`; devices and the rest are refused, as at create.
 pub fn update_limits(r: &Value, base: Limits) -> Result<Limits, Refusal> {
     only(r, &["devices", "memory", "cpu", "pids", "blockIO", "hugepageLimits", "network", "rdma", "unified"], "resources")?;
-    refuse_set(r, &["blockIO", "hugepageLimits", "network", "rdma"], "resources", "not supported by Kiri")?;
+    refuse_set(r, &["blockIO", "network", "rdma"], "resources", "not supported by Kiri")?;
     if r["devices"].as_array().is_some_and(|d| d.iter().any(|d| d["allow"].as_bool() == Some(true))) {
         return no("resources.devices: device rules cannot change after create");
     }
@@ -446,7 +477,7 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
     }
     let r = &l["resources"];
     only(r, &["devices", "memory", "cpu", "pids", "blockIO", "hugepageLimits", "network", "rdma", "unified"], "linux.resources")?;
-    refuse_set(r, &["blockIO", "hugepageLimits", "network", "rdma"], "linux.resources", "not supported by Kiri")?;
+    refuse_set(r, &["blockIO", "network", "rdma"], "linux.resources", "not supported by Kiri")?;
     let mut rules = Vec::new();
     for d in r["devices"].as_array().into_iter().flatten() {
         only(d, &["allow", "type", "major", "minor", "access"], "linux.resources.devices[]")?;
@@ -506,8 +537,16 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
         // `rro` (recursively read-only) makes the mount and all submounts read-only;
         // `nro` (CRI non-recursive read-only) remounts only the mount point itself read-only.
         let rro = opts.iter().any(|o| *o == "rro");
+        if rro && matches!(prop, Some("slave" | "rslave" | "shared" | "rshared")) {
+            return no(format!("mounts: {dst}: recursive read-only (rro) requires private propagation"));
+        }
         let ro = rro || opts.iter().any(|o| *o == "ro");
         let nro = ro && !rro && opts.iter().any(|o| *o == "nro");
+        let has_z = opts.iter().any(|o| *o == "z");
+        let has_big_z = opts.iter().any(|o| *o == "Z");
+        if has_z && has_big_z {
+            return no(format!("mounts: {dst}: cannot set both z and Z SELinux relabel options"));
+        }
         match t {
             "bind" | "rbind" | "none" if bind || t != "none" => {
                 let src = mt["source"].as_str().unwrap_or_default();
@@ -516,8 +555,15 @@ pub fn lower(oci: &Value, owner: Owner, image: &str) -> Result<Lowered, Refusal>
                 if let Some(p) = prop {
                     bind_opts.insert("Propagation".into(), json!(p));
                 }
-                if nro {
+                if rro {
+                    bind_opts.insert("ReadOnlyForceRecursive".into(), json!(true));
+                } else if nro {
                     bind_opts.insert("ReadOnlyNonRecursive".into(), json!(true));
+                }
+                if has_big_z {
+                    bind_opts.insert("SELinuxRelabel".into(), json!("Z"));
+                } else if has_z {
+                    bind_opts.insert("SELinuxRelabel".into(), json!("z"));
                 }
                 if !bind_opts.is_empty() {
                     m["BindOptions"] = Value::Object(bind_opts);
@@ -874,5 +920,43 @@ mod tests {
                 "device path {bad:?} must fail"
             );
         }
+
+        // rro + SELinux relabel + cpuset + hugepageLimits lowering.
+        let mut ext = ctr_default();
+        ext["mounts"].as_array_mut().unwrap().push(json!({
+            "destination": "/data",
+            "type": "bind",
+            "source": "/tmp/data",
+            "options": ["rbind", "ro", "rro", "rprivate", "Z"]
+        }));
+        ext["linux"]["resources"]["cpu"] = json!({"cpus": "0-1", "mems": "0"});
+        ext["linux"]["resources"]["hugepageLimits"] = json!([{"pageSize": "2MB", "limit": 2097152}]);
+        let l = lower(&ext, owner(), "x").unwrap();
+        assert_eq!(l.spec.host_opts["CgroupUnified"]["cpuset.cpus"], json!("0-1"));
+        assert_eq!(l.spec.host_opts["CgroupUnified"]["cpuset.mems"], json!("0"));
+        assert_eq!(l.spec.host_opts["CgroupUnified"]["hugetlb.2MB.max"], json!("2097152"));
+        let bind_opts = &mounts_body(&l.mounts)["HostConfig"]["Mounts"][0]["BindOptions"];
+        assert_eq!(bind_opts["ReadOnlyForceRecursive"], json!(true));
+        assert_eq!(bind_opts["SELinuxRelabel"], json!("Z"));
+
+        // rro with non-private propagation or conflicting z/Z is refused.
+        assert!(refused(|s| {
+            s["mounts"].as_array_mut().unwrap().push(json!({
+                "destination": "/data",
+                "type": "bind",
+                "source": "/tmp/data",
+                "options": ["rbind", "ro", "rro", "rslave"]
+            }));
+        })
+        .contains("private"));
+        assert!(refused(|s| {
+            s["mounts"].as_array_mut().unwrap().push(json!({
+                "destination": "/data",
+                "type": "bind",
+                "source": "/tmp/data",
+                "options": ["rbind", "rw", "z", "Z"]
+            }));
+        })
+        .contains("z and Z"));
     }
 }

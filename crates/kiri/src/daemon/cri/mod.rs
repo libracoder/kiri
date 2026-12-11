@@ -349,6 +349,37 @@ impl Drop for RpcCancelGuard {
     }
 }
 
+/// Returns whether the runtime supports strict recursive read-only mounts
+/// (`mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` on Linux 5.12+, or inside
+/// Kiri's Linux 6.x guest VM on non-Linux hosts).
+pub(super) fn supports_recursive_read_only() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            // Probe `mount_setattr` with invalid fd `-1`; a kernel that
+            // implements it returns EBADF/EINVAL/EFAULT rather than ENOSYS.
+            // SAFETY: passing invalid fd and null pointers triggers immediate
+            // kernel validation without accessing user memory.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_mount_setattr,
+                    -1 as libc::c_int,
+                    std::ptr::null::<libc::c_char>(),
+                    0 as libc::c_uint,
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::size_t,
+                )
+            };
+            ret == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[tonic::async_trait]
 impl runtime_service_server::RuntimeService for Runtime {
     async fn version(&self, _: Request<VersionRequest>) -> Result<Response<VersionResponse>, Status> {
@@ -412,10 +443,21 @@ impl runtime_service_server::RuntimeService for Runtime {
         Ok(Response::new(StatusResponse {
             status: Some(RuntimeStatus { conditions: conds }),
             info,
-            // The default handler only. No user namespaces and no recursive
-            // read-only mounts yet: said so, not implied.
-            runtime_handlers: vec![RuntimeHandler { name: String::new(), features: Some(RuntimeHandlerFeatures { recursive_read_only_mounts: false, user_namespaces: false }) }],
-            features: Some(RuntimeFeatures { supplemental_groups_policy: false, user_namespaces_host_network: false, mount_options: false }),
+            // Default runtime handler: recursive read-only mounts are advertised
+            // when the kernel supports `mount_setattr(AT_RECURSIVE)` (Linux 5.12+).
+            // SupplementalGroupsPolicy (Merge/Strict) is supported natively.
+            runtime_handlers: vec![RuntimeHandler {
+                name: String::new(),
+                features: Some(RuntimeHandlerFeatures {
+                    recursive_read_only_mounts: supports_recursive_read_only(),
+                    user_namespaces: false,
+                }),
+            }],
+            features: Some(RuntimeFeatures {
+                supplemental_groups_policy: true,
+                user_namespaces_host_network: false,
+                mount_options: false,
+            }),
         }))
     }
 

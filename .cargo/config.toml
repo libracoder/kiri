@@ -4,6 +4,9 @@ xtask = "run -q --package xtask --"
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
 
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
 # kiri-win.exe (and xtask on Windows): link the CRT statically so there is no
 # VCRUNTIME140.dll dependency to plant, and resolve the remaining static DLL
 # imports from System32 only (DEPENDENTLOADFLAG = LOAD_LIBRARY_SEARCH_SYSTEM32).

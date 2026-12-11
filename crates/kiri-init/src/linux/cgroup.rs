@@ -55,7 +55,8 @@ pub fn apply_limits(dir: &Path, l: &Limits) -> io::Result<()> {
 }
 
 /// Applies allowlisted extra cgroup v2 unified control files (`memory.oom.group`,
-/// `memory.min`, `memory.low`, `memory.high`, `memory.swap.max`, `cpu.weight`).
+/// `memory.min`, `memory.low`, `memory.high`, `memory.swap.max`, `cpu.weight`,
+/// `cpuset.cpus`, `cpuset.mems`, `hugetlb.<size>.max`).
 /// Missing or unsupported files on a given kernel/cgroup hierarchy are skipped
 /// gracefully rather than blocking container start.
 pub fn apply_unified(dir: &Path, entries: &[(String, String)]) -> io::Result<()> {
@@ -63,10 +64,7 @@ pub fn apply_unified(dir: &Path, entries: &[(String, String)]) -> io::Result<()>
         return Ok(());
     }
     for (key, val) in entries {
-        if !matches!(
-            key.as_str(),
-            "memory.oom.group" | "memory.min" | "memory.low" | "memory.high" | "memory.swap.max" | "cpu.weight"
-        ) {
+        if !super::hostopts::is_allowed_unified(key, val) {
             continue;
         }
         match OpenOptions::new().write(true).truncate(true).open(dir.join(key)) {

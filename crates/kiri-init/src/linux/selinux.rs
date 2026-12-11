@@ -349,7 +349,7 @@ fn fsetxattr_if_needed(fd: RawFd, attr: &CStr, label: &str) -> io::Result<()> {
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::EOPNOTSUPP | libc::ENOENT) => Ok(()),
+        Some(libc::EOPNOTSUPP | libc::ENOENT | libc::EROFS) => Ok(()),
         _ => Err(e),
     }
 }
@@ -368,7 +368,7 @@ fn lsetxattr_if_needed(path: &CStr, attr: &CStr, label: &str, is_symlink: bool) 
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::EOPNOTSUPP | libc::ENOENT) => Ok(()),
+        Some(libc::EOPNOTSUPP | libc::ENOENT | libc::EROFS) => Ok(()),
         Some(libc::EPERM) if is_symlink => Ok(()),
         _ => Err(e),
     }

@@ -640,12 +640,12 @@ pub fn ensure_cgroup_parent(cgroup_root: &std::path::Path, parent: &str) -> io::
             }
             Err(e) => return Err(e),
         }
-        for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
+        for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
             let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
         }
         cur = next;
     }
-    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
+    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
         let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
     }
     Ok(cur)
@@ -972,7 +972,7 @@ fn host_cgroup(node: bool) -> io::Result<(PathBuf, PathBuf)> {
 pub fn containers_cgroup(kiri: &std::path::Path) {
     let _ = std::fs::create_dir(kiri);
     let Some(base) = kiri.parent() else { return };
-    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
+    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
         let _ = std::fs::write(base.join("cgroup.subtree_control"), c);
         let _ = std::fs::write(kiri.join("cgroup.subtree_control"), c);
     }
@@ -1100,7 +1100,7 @@ fn data_dirs() -> io::Result<container::Paths> {
     // run their own containers (Kubernetes, Docker in Docker) find them.
     sys::write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory +pids")?;
     sys::write_file("/sys/fs/cgroup/kiri/cgroup.subtree_control", "+cpu +memory +pids")?;
-    for c in ["+cpuset", "+io"] {
+    for c in ["+cpuset", "+io", "+hugetlb"] {
         let _ = sys::write_file("/sys/fs/cgroup/cgroup.subtree_control", c);
         let _ = sys::write_file("/sys/fs/cgroup/kiri/cgroup.subtree_control", c);
     }

@@ -248,13 +248,17 @@ pub fn run(
     }
     let mut selinux_opts = Vec::new();
     if let Some(se) = &sc.selinux_options {
-        for (field, val) in [("user", &se.user), ("role", &se.role), ("type", &se.r#type), ("level", &se.level)] {
-            if val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-                return Err(invalid(format!("selinux options: invalid {field} {val:?}")));
-            }
+        for (field, val) in [("user", &se.user), ("role", &se.role), ("type", &se.r#type)] {
             if !val.is_empty() {
+                crate::daemon::selinux::validate_ident(field, val)
+                    .map_err(|e| invalid(format!("selinux options: {e}")))?;
                 selinux_opts.push(format!("label={field}:{val}"));
             }
+        }
+        if !se.level.is_empty() {
+            crate::daemon::selinux::validate_level(&se.level)
+                .map_err(|e| invalid(format!("selinux options: {e}")))?;
+            selinux_opts.push(format!("label=level:{}", se.level));
         }
     }
     let host_network = nso.network == pb::NamespaceMode::Node as i32;

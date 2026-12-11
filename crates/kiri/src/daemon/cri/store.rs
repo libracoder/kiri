@@ -92,6 +92,10 @@ pub struct MountRec {
     pub host_path: String,
     pub readonly: bool,
     pub propagation: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive_read_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub selinux_relabel: bool,
     /// An image volume: the image as asked for, its layers' blob digests
     /// (top first) and the directory inside it to mount.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -193,10 +197,18 @@ pub struct CtrRec {
     pub ipc_pod: bool,
     #[serde(default)]
     pub ipc_host: bool,
-    /// Per-device validated cgroup permissions (`(host_path, perms)`), propagated
-    /// to `HostConfig.Devices` at start so CRI `"r"` never escalates to `"rwm"` (C1).
+    /// Per-device validated cgroup permissions (`(host_path, perms)`), kept for
+    /// backwards compatibility with persisted records; new containers populate
+    /// `device_specs` with `(host_path, container_path, perms)`.
     #[serde(default)]
     pub device_perms: Vec<(String, String)>,
+    /// Per-device validated `(host_path, container_path, perms)` entries,
+    /// propagated to `HostConfig.Devices` at start (C1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_specs: Vec<(String, String, String)>,
+    /// Whether `SupplementalGroupsPolicy::Strict` was requested on this container.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supplemental_groups_strict: bool,
     /// Validated SELinux `label=...` security_opt entries from CRI `selinux_options` (H5).
     #[serde(default)]
     pub selinux_opts: Vec<String>,

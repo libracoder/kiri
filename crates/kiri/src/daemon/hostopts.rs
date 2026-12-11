@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 15] = [
     "Ulimits",
     "Sysctls",
     "Devices",
@@ -22,6 +22,7 @@ const KEYS: [&str; 14] = [
     "CriLog",
     "OomScoreAdj",
     "CgroupUnified",
+    "SupplementalGroupsPolicy",
 ];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
@@ -360,6 +361,16 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
         }
         other => return Err(format!("invalid OomScoreAdj: {other}")),
     }
+    match &opts["SupplementalGroupsPolicy"] {
+        Value::Null => {}
+        Value::String(p) if p == "merge" || p == "strict" => {
+            // Only Linux host nodes run the matching kiri-init directly;
+            // desktop VMs may boot an older prebuilt initrd.
+            #[cfg(target_os = "linux")]
+            out.push(format!("groups_policy\t{p}"));
+        }
+        other => return Err(format!("invalid SupplementalGroupsPolicy: {other}")),
+    }
     match &opts["CgroupUnified"] {
         Value::Null => {}
         Value::Object(map) => {
@@ -381,11 +392,68 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
-fn is_allowed_unified(key: &str, val: &str) -> bool {
+/// Validates a Linux cgroup v2 `cpuset.cpus` or `cpuset.mems` list such as
+/// `"0"`, `"0-3"`, or `"0,2-3"`.
+pub fn valid_cpuset(val: &str) -> bool {
+    if val.is_empty() || val.len() > 256 {
+        return false;
+    }
+    for part in val.split(',') {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if a.is_empty()
+                || b.is_empty()
+                || !a.bytes().all(|c| c.is_ascii_digit())
+                || !b.bytes().all(|c| c.is_ascii_digit())
+            {
+                return false;
+            }
+            let (Ok(start), Ok(end)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+                return false;
+            };
+            if start > end {
+                return false;
+            }
+        } else if !part.bytes().all(|c| c.is_ascii_digit()) || part.parse::<u32>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates a cgroup v2 hugetlb page size token such as `"64KB"`, `"2MB"`, or `"1GB"`.
+pub fn valid_hugetlb_page_size(size: &str) -> bool {
+    if size.is_empty() || size.len() > 16 {
+        return false;
+    }
+    let Some(digits) = size
+        .strip_suffix("KB")
+        .or_else(|| size.strip_suffix("MB"))
+        .or_else(|| size.strip_suffix("GB"))
+    else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+/// Validates a cgroup v2 `hugetlb.<page_size>.max` key.
+pub fn valid_hugetlb_key(key: &str) -> bool {
+    key.strip_prefix("hugetlb.")
+        .and_then(|rest| rest.strip_suffix(".max"))
+        .is_some_and(valid_hugetlb_page_size)
+}
+
+pub fn is_allowed_unified(key: &str, val: &str) -> bool {
     match key {
         "memory.oom.group" => matches!(val, "0" | "1"),
         "memory.min" | "memory.low" | "memory.high" | "memory.swap.max" => val == "max" || val.parse::<u64>().is_ok(),
         "cpu.weight" => val.parse::<u64>().is_ok_and(|w| (1..=10_000).contains(&w)),
+        "cpuset.cpus" | "cpuset.mems" => valid_cpuset(val),
+        k if valid_hugetlb_key(k) => val == "max" || val.parse::<u64>().is_ok(),
         _ => false,
     }
 }
@@ -732,5 +800,42 @@ mod tests {
         assert_eq!(guest_lines(&from_host(&json!({"CgroupParent": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
         assert!(guest_lines(&from_host(&json!({"CgroupParent": "../escape"})), false).is_err());
         assert!(guest_lines(&from_host(&json!({"CgroupParent": 42})), false).is_err());
+    }
+
+    #[test]
+    fn supplemental_groups_policy_cpuset_and_hugetlb() {
+        for ok in ["0", "0-3", "0,2-3,7"] {
+            assert!(valid_cpuset(ok), "{ok:?}");
+        }
+        for bad in ["", "3-1", "0,", ",0", "0-1-2", "abc", "0 1"] {
+            assert!(!valid_cpuset(bad), "{bad:?}");
+        }
+        for ok in ["hugetlb.64KB.max", "hugetlb.2MB.max", "hugetlb.1GB.max"] {
+            assert!(valid_hugetlb_key(ok), "{ok:?}");
+        }
+        for bad in ["hugetlb.2MB.current", "hugetlb.0MB.max", "hugetlb.2Mi.max", "hugetlb..max"] {
+            assert!(!valid_hugetlb_key(bad), "{bad:?}");
+        }
+        assert!(is_allowed_unified("cpuset.cpus", "0-1"));
+        assert!(is_allowed_unified("cpuset.mems", "0"));
+        assert!(is_allowed_unified("hugetlb.2MB.max", "2097152"));
+        assert!(is_allowed_unified("hugetlb.1GB.max", "max"));
+        assert!(!is_allowed_unified("cpuset.cpus", "2-1"));
+        assert!(!is_allowed_unified("hugetlb.2MB.max", "-1"));
+
+        let strict = from_host(&json!({
+            "SupplementalGroupsPolicy": "strict",
+            "CgroupUnified": {"cpuset.cpus": "0-1", "hugetlb.2MB.max": "0"}
+        }));
+        let lines = guest_lines(&strict, false).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(lines.contains(&"groups_policy\tstrict".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"cgroup_unified\tcpuset.cpus\t0-1".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"cgroup_unified\thugetlb.2MB.max\t0".to_owned()), "{lines:?}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = lines;
+        assert!(guest_lines(&from_host(&json!({"SupplementalGroupsPolicy": "bogus"})), false).is_err());
     }
 }

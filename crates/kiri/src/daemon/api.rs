@@ -3678,8 +3678,20 @@ fn mounts_for_selinux(
                         )));
                     }
                 }
-                if ro && m["BindOptions"]["ReadOnlyNonRecursive"].as_bool() == Some(true) {
+                if ro && m["BindOptions"]["ReadOnlyForceRecursive"].as_bool() == Some(true) {
+                    parts.push("rro");
+                } else if ro && m["BindOptions"]["ReadOnlyNonRecursive"].as_bool() == Some(true) {
                     parts.push("nro");
+                }
+                match m["BindOptions"]["SELinuxRelabel"].as_str().unwrap_or("") {
+                    "" => {}
+                    "z" => parts.push("relabel=z"),
+                    "Z" => parts.push("relabel=Z"),
+                    other => {
+                        return Err(Error::BadRequest(format!(
+                            "invalid mount config for type \"bind\": invalid SELinux relabel mode {other:?}"
+                        )));
+                    }
                 }
                 parts.join(",")
             }
