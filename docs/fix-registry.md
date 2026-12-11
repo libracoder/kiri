@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1187 Guest kernel: overwriting a file on an exFAT bind mount no longer empties it and fails with ESTALE (unreleased)
+- Fixes: #1185 (opening an existing file with `O_TRUNC` on a macOS bind mount of an exFAT volume truncated the file on `FUSE_OPEN(O_TRUNC)` and then failed with `ENOENT`/`ESTALE`; disables `FUSE_ATOMIC_O_TRUNC` on `caller_owner` mounts so the VFS truncates through the opened handle)
+- Caused: none known
+- Caused by: -
+- Check: `bind-exfat-otrunc`, `guest/kernel/patches/0012-virtiofs-no-atomic-o-trunc.patch`
+
 ### #1325 Windows: close named pipe on bridge EOF when client keeps write side open (unreleased)
 - Fixes: #1325 (byte-mode clients on `\\.\pipe\kiri` such as Node.js `net.connect` / Testcontainers hung waiting for EOF after `Connection: close` or `POST /exec/{id}/start` when the client kept its write side open, because `to_client` returned on `Reply::Eof` without cancelling the sibling `serve_shared` pipe reader and `Pipe::drop` called `DisconnectNamedPipe` even on normal close. Cancels the pipe reader with a `writer_done` atomic + bounded `read_within(100ms)` to close the edge-triggered `CancelIoEx` race, and restricts `DisconnectNamedPipe` in `Pipe::drop` to aborted handles so `CloseHandle` delivers all buffered bytes followed by clean EOF)
 - Caused: none known
