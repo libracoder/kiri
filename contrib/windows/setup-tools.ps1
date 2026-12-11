@@ -25,6 +25,17 @@ trap {
   "ERROR $why"
   exit 1
 }
+# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
+# hard link of its own source fails ("being used by another process" in
+# Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
+# failed" (#1293). Remove the destination first so the copy is always fresh.
+# BEGIN Copy-Multicall
+function Copy-Multicall([string]$Source, [string]$Destination) {
+  Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+  Copy-Item -LiteralPath $Source -Destination $Destination -Force
+}
+# END Copy-Multicall
 $dir = Join-Path $env:LOCALAPPDATA "Kiri"
 $bin = Join-Path $dir "bin"
 $plugins = Join-Path $bin "cli-plugins"
@@ -34,8 +45,8 @@ New-Item -ItemType Directory -Force $plugins | Out-Null
 $inPlace = (Resolve-Path $Bundle).Path.TrimEnd('\') -ieq $dir.TrimEnd('\')
 
 if (-not $inPlace) { Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force }
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe") -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe") -Force
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
 # Kiri's bin last on this user's PATH: a docker CLI already installed keeps
 # winning. Through the registry so the value keeps its kind (REG_EXPAND_SZ)
 # and its %USERPROFILE%-style entries; SetEnvironmentVariable would flatten

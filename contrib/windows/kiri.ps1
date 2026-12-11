@@ -364,9 +364,20 @@ if ([IO.Path]::GetFullPath($Bundle).TrimEnd('\') -ne [IO.Path]::GetFullPath($dir
     }
   }
 }
+# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
+# hard link of its own source fails ("being used by another process" in
+# Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
+# failed" (#1293). Remove the destination first so the copy is always fresh.
+# BEGIN Copy-Multicall
+function Copy-Multicall([string]$Source, [string]$Destination) {
+  Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+  Copy-Item -LiteralPath $Source -Destination $Destination -Force
+}
+# END Copy-Multicall
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe") -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe") -Force
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true
 Set-KiriPlugins $true
