@@ -153,7 +153,10 @@ fn run(init_start_ns: u64) -> io::Result<()> {
                     return Ok(());
                 }
             }
-            InitMode::Keeper { pod_id } => return keeper::run_keeper(&pod_id),
+            InitMode::Keeper { pod_id } => {
+                transport::mark_host_process();
+                return keeper::run_keeper(&pod_id);
+            }
             InitMode::Node => {
                 if !transport::is_host_process() {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "KIRI_AGENT_DIR must be set for host agent"));
