@@ -287,6 +287,7 @@ fn switch(on: bool, yes: bool) -> io::Result<()> {
     sc(&["daemon-reload"])?;
     let _ = sc(&["reset-failed", "kiri"]);
     if on {
+        ensure_selinux_runtime_exec_label();
         // Fresh headless .deb/.rpm installs leave kiri.service disabled; enable
         // it here so a Kubernetes node starts Kiri automatically across reboots.
         sc(&["enable", "--now", "kiri"])?;
@@ -312,6 +313,46 @@ fn switch(on: bool, yes: bool) -> io::Result<()> {
         }
     );
     Ok(())
+}
+
+/// On SELinux hosts with `container-selinux`, best-effort labels `kiri` and
+/// sibling `kiri-init` as `container_runtime_exec_t` so systemd launches
+/// `kiri.service` in `container_runtime_t` (matching containerd/crio/runc and
+/// permitting `spc_t` transitions for privileged pods). No-op when SELinux is
+/// absent or `container-selinux` is not installed.
+#[cfg(target_os = "linux")]
+fn ensure_selinux_runtime_exec_label() {
+    if !std::path::Path::new("/sys/fs/selinux/enforce").exists() {
+        return;
+    }
+    let Some(chcon) = crate::hostaccess::find_tool("chcon") else {
+        return;
+    };
+    let mut targets = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let init = dir.join("kiri-init");
+            if init.is_file() {
+                targets.push(init);
+            }
+        }
+        targets.push(exe);
+    }
+    for bin in ["/usr/bin/kiri", "/usr/bin/kiri-init"] {
+        let p = std::path::PathBuf::from(bin);
+        if p.is_file() && !targets.contains(&p) {
+            targets.push(p);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let mut cmd = crate::hostaccess::tool_cmd(&chcon);
+    cmd.args(["-t", "container_runtime_exec_t"]);
+    for t in &targets {
+        cmd.arg(t);
+    }
+    let _ = cmd.stdin(std::process::Stdio::null()).output();
 }
 
 /// Root, systemd and `kiri.service`; on WSL the engine is Kiri for

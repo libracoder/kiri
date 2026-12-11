@@ -5640,30 +5640,12 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
         }
     }
 
-    // The AppArmor profile (a Linux host with AppArmor only): asked for
-    // here, after every mount (the profile refuses mounts) and before
-    // no-new-privileges and seccomp. The kernel lets a process outside any
-    // profile change profile under no-new-privileges too, but a confined
-    // one only into a narrower one: asked first, it does not matter which
-    // the agent is. The program takes it on at its execve; the agent's own
-    // init (--init), which runs on as PID 1 without one, takes it at once,
-    // as docker-init runs under Docker's profile.
-    if let Some(profile) = &p.host.apparmor {
-        super::apparmor::apply(profile, console && p.init).unwrap_or_else(|e| fail("apparmor", e));
-    }
-    if let Some(label) = &p.host.selinux {
-        super::selinux::apply(label, console && p.init).unwrap_or_else(|e| fail("selinux", e));
-    }
-
-    if p.no_new_privs {
-        // SAFETY: a plain prctl.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-            fail("no-new-privileges", io::Error::last_os_error());
-        }
-    }
-    // Resolve user & groups, assign stdio, and close ALL extra descriptors
-    // BEFORE installing any custom seccomp profile so a hostile profile without
-    // no-new-privileges cannot spoof `close_range` returning 0 (L4).
+    // Resolve user & groups and chown stdio BEFORE applying AppArmor/SELinux
+    // (especially when `apply_now` is true for `--init` and CRI pod holders,
+    // because SELinux enforcing denies `container_t` `setattr` on pipefs fds
+    // created by `unconfined_service_t`) and BEFORE installing any custom
+    // seccomp profile so a hostile profile without no-new-privileges cannot
+    // spoof `close_range` returning 0 (L4).
     let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| {
         if p.step {
             sys::step_start_fail(2, &user_error(&p.user, &e))
@@ -5677,6 +5659,31 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // The user's group, /etc/group memberships and --group-add, as Docker gives them.
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups, p.host.groups_policy).unwrap_or_else(|e| fail("groups", e));
     give_stdio([0, 1, 2], uid).unwrap_or_else(|e| fail("stdio", e));
+
+    // The AppArmor profile (a Linux host with AppArmor only): asked for
+    // here, after every mount and stdio chown (the profile/SELinux refuses
+    // mounts and pipefs setattr) and before no-new-privileges and seccomp.
+    // The kernel lets a process outside any profile change profile under
+    // no-new-privileges too, but a confined one only into a narrower one:
+    // asked first, it does not matter which the agent is. The program takes
+    // it on at its execve; the agent's own init (--init) and CRI pod holder
+    // (p.pause), which run on as PID 1 without execve, take it at once so
+    // containers sharing the pod PID namespace match PID 1's security context
+    // under SELinux enforcing.
+    let apply_now = console && (p.init || p.pause);
+    if let Some(profile) = &p.host.apparmor {
+        super::apparmor::apply(profile, apply_now).unwrap_or_else(|e| fail("apparmor", e));
+    }
+    if let Some(label) = &p.host.selinux {
+        super::selinux::apply(label, apply_now).unwrap_or_else(|e| fail("selinux", e));
+    }
+
+    if p.no_new_privs {
+        // SAFETY: a plain prctl.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+            fail("no-new-privileges", io::Error::last_os_error());
+        }
+    }
     // The child holds a copy of every descriptor the agent had open, the
     // container's cgroup directory among them. Only stdio (and an exec's
     // close-on-exec status pipe, plus the report and hold pipes) stays open

@@ -345,8 +345,15 @@ fn host_has_allocated_hugepages() -> bool {
 fn resources(r: Option<&pb::LinuxContainerResources>) -> Result<(Value, Resources), Status> {
     let Some(r) = r else { return Ok((json!({}), Resources::default())) };
     let mut out = json!({});
+    let mut mem = serde_json::Map::new();
     if r.memory_limit_in_bytes > 0 {
-        out["memory"] = json!({"limit": r.memory_limit_in_bytes});
+        mem.insert("limit".into(), json!(r.memory_limit_in_bytes));
+    }
+    if r.memory_swap_limit_in_bytes != 0 {
+        mem.insert("swap".into(), json!(r.memory_swap_limit_in_bytes));
+    }
+    if !mem.is_empty() {
+        out["memory"] = Value::Object(mem);
     }
     let mut cpu = serde_json::Map::new();
     if r.cpu_shares > 0 {
@@ -443,6 +450,8 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
                     .map_err(|e| invalid(format!("selinux options: {e}")))?;
                 selinux_opts.push(format!("label=level:{}", se.level));
             }
+            crate::daemon::selinux::validate_cri_options(&se.user, &se.role, &se.r#type, &se.level)
+                .map_err(|e| invalid(format!("selinux options: {e}")))?;
         }
         supplemental_groups_strict = match pb::SupplementalGroupsPolicy::try_from(s.supplemental_groups_policy) {
             Ok(pb::SupplementalGroupsPolicy::Merge) => false,

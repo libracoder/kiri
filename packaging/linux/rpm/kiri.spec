@@ -95,6 +95,20 @@ getent group kiri >/dev/null || groupadd --system kiri
 exit 0
 
 %post
+# Label kiri and kiri-init as container_runtime_exec_t on SELinux hosts with
+# container-selinux so systemd launches kiri.service in container_runtime_t
+# (matching containerd, crio, runc, and podman and permitting spc_t transitions
+# for privileged pods). Guarded so installroots or hosts without container-selinux
+# never fail.
+if [ -e /sys/fs/selinux/enforce ]; then
+  if command -v semanage >/dev/null 2>&1; then
+    (semanage fcontext -a -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null \
+      || semanage fcontext -m -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null) || :
+    restorecon -F /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || :
+  elif command -v chcon >/dev/null 2>&1; then
+    chcon -t container_runtime_exec_t /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || :
+  fi
+fi
 # NetworkManager reads conf.d when it starts or is told to: without this,
 # kiri.conf there would wait for the next boot. Guarded so installroots and
 # containers without a live NetworkManager don't block on D-Bus.
@@ -248,6 +262,9 @@ if [ "$1" -eq 0 ]; then
   fi
 fi
 if [ "$1" -eq 0 ]; then
+  if [ -e /sys/fs/selinux/enforce ] && command -v semanage >/dev/null 2>&1; then
+    semanage fcontext -d '/usr/bin/kiri(-init)?' >/dev/null 2>&1 || :
+  fi
   echo "Kiri is removed; its images, containers and volumes stay in /var/lib/kiri"
 fi
 exit 0

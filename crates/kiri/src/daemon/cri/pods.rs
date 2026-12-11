@@ -291,6 +291,8 @@ pub fn run(
                 .map_err(|e| invalid(format!("selinux options: {e}")))?;
             selinux_opts.push(format!("label=level:{}", se.level));
         }
+        crate::daemon::selinux::validate_cri_options(&se.user, &se.role, &se.r#type, &se.level)
+            .map_err(|e| invalid(format!("selinux options: {e}")))?;
     }
     #[cfg(target_os = "linux")]
     let is_node = crate::node::node_mode();

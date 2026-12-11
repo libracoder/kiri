@@ -16996,6 +16996,20 @@ fn resolve_owned_selinux_labels(
     let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
     let unconfined_by_mode = spec.privileged || ipc_mode == "host" || spec.pid_mode == "host";
     let label_opts = super::selinux::parse_label_opts(&spec.security_opt)?;
+    if spec.privileged && !label_opts.disabled && !label_opts.has_process_override() {
+        let Some(spc) = super::selinux::spc_process_label(host) else {
+            return Ok((String::new(), String::new()));
+        };
+        let mnt = donor
+            .map(|(_, donor_mnt)| donor_mnt)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        if !mnt.is_empty() {
+            super::selinux::reserve_container_labels("", &mnt);
+        }
+        return Ok((spc, mnt));
+    }
     if let Some((donor_proc, donor_mnt)) = donor
         && !label_opts.disabled
         && !label_opts.has_process_override()
@@ -17677,11 +17691,12 @@ mod random_tests {
             )
         );
 
-        // 4. Privileged / hostPID / hostIPC without explicit selinux_options stay unconfined.
+        // 4. Privileged CRI containers without explicit selinux_options run under `spc_t:s0`
+        // (matching containerd/CRI-O) while hostPID / hostIPC without privileged stay unconfined.
         let c_priv = Spec { privileged: true, ..Default::default() };
         assert_eq!(
             resolve_owned_selinux_labels(&c_priv, Some((pod_proc, pod_mnt)), &host).unwrap(),
-            (String::new(), String::new())
+            ("system_u:system_r:spc_t:s0".into(), pod_mnt.to_owned())
         );
         let c_hpid = Spec { pid_mode: "host".into(), ..Default::default() };
         assert_eq!(

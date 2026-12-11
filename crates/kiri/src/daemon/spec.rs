@@ -225,6 +225,9 @@ fn limit_fields(r: &Value) -> Result<(Map<String, Value>, Map<String, Value>), R
     if let Some(v) = m["limit"].as_i64().filter(|v| *v > 0) {
         host.insert("Memory".into(), json!(v));
     }
+    if let Some(v) = m["swap"].as_i64().filter(|v| *v != 0) {
+        host.insert("MemorySwap".into(), json!(v));
+    }
     let cpu = &r["cpu"];
     only(cpu, &["shares", "quota", "burst", "period", "realtimeRuntime", "realtimePeriod", "cpus", "mems", "idle"], "linux.resources.cpu")?;
     refuse_set(cpu, &["realtimeRuntime", "realtimePeriod"], "linux.resources.cpu", "real-time scheduling is not supported")?;
@@ -887,6 +890,14 @@ mod tests {
         assert_eq!(l.spec.limits.cpu_period, 100_000);
         assert_eq!(l.spec.host_opts["CgroupUnified"]["memory.oom.group"], json!("1"));
         assert_eq!(l.spec.host_opts["CgroupUnified"]["memory.low"], json!("67108864"));
+
+        // CRI memory_swap_limit_in_bytes lowers via linux.resources.memory.swap so swap_max=0 on swap-enabled hosts.
+        let mut s_oom = ctr_default();
+        s_oom["linux"]["resources"]["memory"] = json!({"limit": 15_728_640, "swap": 15_728_640});
+        let l_oom = lower(&s_oom, owner(), "x").unwrap();
+        assert_eq!(l_oom.spec.limits.memory_max, 15_728_640);
+        assert_eq!(l_oom.spec.limits.memory_swap, 15_728_640);
+        assert_eq!(l_oom.spec.limits.wire().swap_max, 0);
 
         // Invalid values and unknown unified keys are still refused.
         assert!(refused(|s| s["linux"]["resources"]["unified"] = json!({"memory.oom.group": "2"})).contains("memory.oom.group"));

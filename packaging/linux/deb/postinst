@@ -56,6 +56,18 @@ case "$1" in
     ;;
   configure)
     getent group kiri >/dev/null || groupadd --system kiri
+    # On SELinux hosts with container-selinux, label kiri and kiri-init as
+    # container_runtime_exec_t so systemd starts kiri.service in
+    # container_runtime_t (matching containerd/crio/runc/podman).
+    if [ -e /sys/fs/selinux/enforce ]; then
+      if command -v semanage >/dev/null 2>&1; then
+        (semanage fcontext -a -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null \
+          || semanage fcontext -m -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null) || true
+        restorecon -F /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || true
+      elif command -v chcon >/dev/null 2>&1; then
+        chcon -t container_runtime_exec_t /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || true
+      fi
+    fi
     # NetworkManager reads conf.d when it starts or is told to: without this,
     # kiri.conf there would wait for the next boot. Guarded so chroots and
     # containers without a live NetworkManager don't block on D-Bus.

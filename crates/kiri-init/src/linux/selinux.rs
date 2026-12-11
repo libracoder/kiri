@@ -66,14 +66,48 @@ fn valid_ident(val: &str) -> bool {
         && val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn valid_cat(tok: &str) -> bool {
+    let parse_one = |s: &str| -> Option<u16> {
+        let digits = s.strip_prefix('c')?;
+        if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u16 = digits.parse().ok()?;
+        (n < 1024).then_some(n)
+    };
+    match tok.split_once('.') {
+        None => parse_one(tok).is_some(),
+        Some((a, b)) => match (parse_one(a), parse_one(b)) {
+            (Some(lo), Some(hi)) => lo <= hi,
+            _ => false,
+        },
+    }
+}
+
+fn valid_mls_half(half: &str) -> bool {
+    let (sens, cats) = match half.split_once(':') {
+        Some((s, c)) => (s, Some(c)),
+        None => (half, None),
+    };
+    let Some(s_digits) = sens.strip_prefix('s') else { return false };
+    if s_digits.is_empty() || s_digits.len() > 5 || !s_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match cats {
+        None => true,
+        Some(c) if c.is_empty() => false,
+        Some(c) => c.split(',').all(valid_cat),
+    }
+}
+
 fn valid_level(val: &str) -> bool {
-    !val.is_empty()
-        && val.len() <= 128
-        && val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b',' | b'-'))
-        && !val.starts_with([':', ',', '-'])
-        && !val.ends_with([':', ',', '-'])
-        && !val.split(':').any(str::is_empty)
-        && !val.split(',').any(str::is_empty)
+    if val.is_empty() || val.len() > 128 {
+        return false;
+    }
+    match val.split_once('-') {
+        None => valid_mls_half(val),
+        Some((lo, hi)) => !hi.contains('-') && valid_mls_half(lo) && valid_mls_half(hi),
+    }
 }
 
 /// Validates a full four-field SELinux context (`user:role:type:level`) before
@@ -460,7 +494,28 @@ pub fn relabel_tree_with(path: &Path, attr: &CStr, label: &str, root: &Path) -> 
     }
     check_relabel_path_in(path, root)?;
     let meta = fs::symlink_metadata(path)?;
-    let path_c = sys::cstr(path)?;
+    // When the top-level bind-mount source itself is a host symlink (e.g.
+    // `/tmp/link -> /tmp/dir`), resolve the mount source just as `mount(MS_BIND)`
+    // does and re-check the resolved target against forbidden roots, while still
+    // never following any symlinks *inside* the mounted tree.
+    let target_buf;
+    let (target, meta) = if meta.file_type().is_symlink() {
+        match fs::canonicalize(path) {
+            Ok(resolved) => {
+                check_relabel_path_in(&resolved, root)?;
+                let target_meta = fs::symlink_metadata(&resolved)?;
+                target_buf = resolved;
+                (target_buf.as_path(), target_meta)
+            }
+            Err(_) => {
+                let path_c = sys::cstr(path)?;
+                return lsetxattr_if_needed(&path_c, attr, label, true);
+            }
+        }
+    } else {
+        (path, meta)
+    };
+    let path_c = sys::cstr(target)?;
     if !meta.file_type().is_dir() {
         return lsetxattr_if_needed(&path_c, attr, label, meta.file_type().is_symlink());
     }
@@ -549,6 +604,9 @@ mod tests {
             "system_u:system_r:container t:s0",
             "system_u:system_r:container_t:s0\n",
             "system_u:system_r:container_t:s0,",
+            "system_u:system_r:svirt_lxc_net_t:s0,c4,c5",
+            "system_u:system_r:container_t:s0:c2000",
+            "system_u:system_r:container_t:s0:c10.c2",
         ] {
             assert!(!valid_context(bad), "{bad:?} must be rejected");
         }
@@ -694,7 +752,17 @@ mod tests {
             "symlink to outside directory must never be traversed during relabel_tree"
         );
 
-        // Top-level symlink pointing to a directory is not traversed either, and dangerous roots are refused.
+        // Top-level symlink pointing to an allowed directory relabels the target
+        // tree (matching `mount(MS_BIND)`), while symlinks to dangerous roots are refused.
+        let sym_target = fake_root.join("srv/sym_target");
+        fs::create_dir_all(&sym_target).unwrap();
+        fs::write(sym_target.join("flag.txt"), b"ok").unwrap();
+        let sym_mount = fake_root.join("srv/sym_mount");
+        symlink(&sym_target, &sym_mount).unwrap();
+        relabel_tree_with(&sym_mount, attr, container_lbl, &fake_root).unwrap();
+        assert_eq!(read_xattr(&sym_target, attr).as_deref(), Some(container_lbl));
+        assert_eq!(read_xattr(&sym_target.join("flag.txt"), attr).as_deref(), Some(container_lbl));
+
         fs::create_dir_all(fake_root.join("etc")).unwrap();
         symlink(fake_root.join("etc"), fake_root.join("srv/link_to_etc")).unwrap();
         assert_eq!(
