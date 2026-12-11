@@ -712,6 +712,39 @@ mod tests {
     }
 
     #[test]
+    fn a_file_replaced_by_safe_write_rename_is_reported_even_at_same_size() {
+        let dir = std::env::temp_dir().join(format!("kiri-watch-safewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("app.ts");
+        let tmp = dir.join(".app.ts.tmp");
+        let p = target.display().to_string();
+
+        std::fs::write(&target, "same").unwrap();
+        let mut k = Known::new();
+        assert_eq!(k.check(&p, flag::CREATED), ['C', 'M']);
+        assert!(k.check(&p, 0).is_empty());
+
+        // Safe-write rename with identical byte length: new inode must still emit 'M'.
+        std::fs::write(&tmp, "diff").unwrap();
+        std::fs::rename(&tmp, &target).unwrap();
+        assert_eq!(k.check(&p, flag::RENAMED), ['M']);
+        assert!(k.check(&p, 0).is_empty());
+
+        // Pre-existing file never seen by Known before its first safe-write rename.
+        let pre = dir.join("pre.ts");
+        let pre_p = pre.display().to_string();
+        std::fs::write(&pre, "v0").unwrap();
+        let mut k2 = Known::new();
+        k2.since += std::time::Duration::from_secs(3600);
+        std::fs::write(&tmp, "v1").unwrap();
+        std::fs::rename(&tmp, &pre).unwrap();
+        assert_eq!(k2.check(&pre_p, flag::RENAMED), ['C', 'M']);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_rescan_stays_silent_about_files_it_never_saw() {
         let dir = std::env::temp_dir().join(format!("kiri-watch-rescan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

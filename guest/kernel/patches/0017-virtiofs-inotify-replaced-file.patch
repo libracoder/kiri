@@ -1,0 +1,133 @@
+# Header: Replacing a watched file on a macOS bind mount by rename (editor
+# "safe write": write a temp file and rename it over the target, as JetBrains
+# IDEs and Vim do) left single-file inotify watches silent forever (#1073).
+# /proc/kiri-fsnotify expired the old dentry and looked up the path again,
+# which resolved to the replacement inode, and sent MODIFY/CLOSE_WRITE only to
+# that new inode; nothing told the old inode's watchers that it had been
+# replaced.
+#
+# When fuse_dentry_revalidate on a caller_owner (macOS bind mount) share sees
+# that a non-directory, non-mountpoint dentry now resolves to a different
+# nodeid (or a stale inode), raise IN_ATTRIB on the old inode and, when its
+# link count is <= 1, IN_DELETE_SELF (once, guarded by FUSE_I_REPLACED), and
+# drop any chown pin (#1105) so replaced chowned inodes do not leak. Handling
+# this in fuse_dentry_revalidate covers both /proc/kiri-fsnotify events and
+# guest lookups that race ahead of FSEvents delivery. Also unpin chowned file
+# inodes when /proc/kiri-fsnotify drops them on host delete, and invalidate
+# cached directory snapshots when /proc/kiri-fsnotify expires a directory.
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -251,6 +251,8 @@ enum {
+ 	FUSE_I_CHOWN_GID,
+ 	/* Holds a reference so the recorded uid/gid stay (#1105) */
+ 	FUSE_I_CHOWN_PINNED,
++	/* Host replaced this file by rename; DELETE_SELF already raised (#1073) */
++	FUSE_I_REPLACED,
+ };
+ 
+ struct fuse_conn;
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -11,6 +11,7 @@
+ #include <linux/pagemap.h>
+ #include <linux/file.h>
+ #include <linux/fs_context.h>
++#include <linux/fsnotify.h>
+ #include <linux/moduleparam.h>
+ #include <linux/sched.h>
+ #include <linux/namei.h>
+@@ -188,6 +189,32 @@ void fuse_lookup_init(struct fuse_conn *fc, struct fuse_args *args,
+ 	args->out_args[0].value = outarg;
+ }
+ 
++/*
++ * On a caller_owner (macOS bind mount) share, a file replaced on the host by
++ * rename (editor "safe write": write temp file, rename over target) resolves
++ * to a new nodeid on revalidation. Notify inotify watchers still attached to
++ * the old inode (IN_ATTRIB, and IN_DELETE_SELF when its last link is gone) so
++ * they re-watch the path instead of going silent forever (#1073), and drop
++ * any chown pin (#1105) so the replaced inode does not leak.
++ */
++static void fuse_notify_replaced(struct inode *inode, struct dentry *entry)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	if (!fc->caller_owner || S_ISDIR(inode->i_mode) || d_mountpoint(entry))
++		return;
++	if (inode->i_nlink <= 1) {
++		if (!test_and_set_bit(FUSE_I_REPLACED, &fi->state)) {
++			fsnotify_inode(inode, FS_ATTRIB);
++			fsnotify_inode(inode, FS_DELETE_SELF);
++			fuse_chown_unpin(inode);
++		}
++	} else {
++		fsnotify_inode(inode, FS_ATTRIB);
++	}
++}
++
+ /*
+  * Check whether the dentry is still valid
+  *
+@@ -250,6 +277,8 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 			    (bool) IS_AUTOMOUNT(inode) != (bool) (outarg.attr.flags & FUSE_ATTR_SUBMOUNT)) {
+ 				fuse_queue_forget(fm->fc, forget,
+ 						  outarg.nodeid, 1);
++				if (outarg.nodeid != get_node_id(inode))
++					fuse_notify_replaced(inode, entry);
+ 				goto invalid;
+ 			}
+ 			spin_lock(&fi->lock);
+@@ -259,9 +288,12 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		kfree(forget);
+ 		if (ret == -ENOMEM || ret == -EINTR)
+ 			goto out;
+-		if (ret || fuse_invalid_attr(&outarg.attr) ||
+-		    fuse_stale_inode(inode, outarg.generation, &outarg.attr))
++		if (ret || fuse_invalid_attr(&outarg.attr))
++			goto invalid;
++		if (fuse_stale_inode(inode, outarg.generation, &outarg.attr)) {
++			fuse_notify_replaced(inode, entry);
+ 			goto invalid;
++		}
+ 
+ 		forget_all_cached_acls(inode);
+ 		fuse_change_attributes(inode, &outarg.attr, NULL,
+--- a/fs/notify/kiri_inject.c
++++ b/fs/notify/kiri_inject.c
+@@ -58,12 +58,17 @@
+ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
+ {
+ 	struct inode *inode = NULL;
++	struct inode *unpin = NULL;
+ 
+ 	spin_lock(&dentry->d_lock);
+ 	if (!d_mountpoint(dentry)) {
+ 		if (d_really_is_negative(dentry) || (drop && !d_is_dir(dentry))) {
++			if (drop && d_really_is_positive(dentry)) {
++				unpin = d_inode(dentry);
++				ihold(unpin);
++			}
+ 			__d_drop(dentry);
+ 		} else {
+ 			inode = d_inode(dentry);
+ 			ihold(inode);
+ 		}
+@@ -72,10 +77,16 @@ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
+ 	if (inode) {
+ 		fuse_invalidate_entry_cache(dentry);
+ 		fuse_invalidate_attr(inode);
+-		if (inval_data && S_ISREG(inode->i_mode))
++		if (S_ISDIR(inode->i_mode))
++			fuse_invalidate_dir_cache(inode);
++		else if (inval_data && S_ISREG(inode->i_mode))
+ 			invalidate_inode_pages2(inode->i_mapping);
+ 		iput(inode);
+ 	}
++	if (unpin) {
++		fuse_chown_unpin(unpin);
++		iput(unpin);
++	}
+ }
+ 
+ /* Walk `rel` below `root` in the guest dcache only (no filesystem lookups or
