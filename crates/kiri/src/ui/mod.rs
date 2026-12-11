@@ -2413,9 +2413,15 @@ fn toast(kind: &str, text: &str) -> String {
 /// Compose in the window.
 fn compose_cli() -> io::Result<std::process::Command> {
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found"))?;
-    let mut cmd = std::process::Command::new(docker);
-    cmd.env("DOCKER_HOST", format!("unix://{}", client::socket()?.display())).env_remove("DOCKER_CONTEXT");
-    Ok(cmd)
+    let host = format!("unix://{}", client::socket()?.display());
+    #[cfg(unix)]
+    return crate::docker::compose_command(&docker, &host, crate::docker::resolve_compose(&docker, &host));
+    #[cfg(not(unix))]
+    {
+        let mut cmd = std::process::Command::new(docker);
+        cmd.env("DOCKER_HOST", host).env_remove("DOCKER_CONTEXT");
+        Ok(cmd)
+    }
 }
 
 /// The compose files opened in the window: ~/.kiri/compose.json.
