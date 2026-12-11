@@ -7302,4 +7302,93 @@ mod tests {
             assert_eq!(std::fs::read(base.join("root/app/file")).unwrap(), b"kept");
         });
     }
+
+    /// Poison / race test: another thread continuously swaps the parent folder
+    /// between `data` and a writable `decoy` mount while `bind_read_only`
+    /// runs. Every placed bind mount must stay read-only and the decoy mount
+    /// must never be accidentally remounted read-only.
+    #[test]
+    fn concurrent_parent_swap_never_leaves_ro_bind_writable() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        with_mounts("race", |base, root, src| {
+            if !has_mount_descriptors() {
+                eprintln!("skipped: kernel lacks open_tree/move_mount");
+                return;
+            }
+            std::fs::create_dir_all(base.join("decoy")).unwrap();
+            std::fs::create_dir_all(base.join("root/other")).unwrap();
+            bind_dir(&super::sys::cstr(base.join("decoy")).unwrap(), base.join("root/other/in"));
+
+            // Also verify same-filesystem (same dev, different ino) decoy is rejected in by-path fallback.
+            std::fs::create_dir_all(base.join("same-fs-decoy")).unwrap();
+            bind_dir(&super::sys::cstr(base.join("same-fs-decoy")).unwrap(), base.join("root/samedev/in"));
+            let err = super::read_only_by_path(
+                root,
+                Path::new("samedev/in"),
+                src,
+                super::sys::MOUNT_ATTR_RDONLY,
+                libc::MS_RDONLY,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("its mount point changed"), "same-dev decoy: {err}");
+            std::fs::write(base.join("root/samedev/in/ok"), b"1").expect("same-dev decoy untouched");
+
+            // Dangling symlink poison at the target path is rejected in by-path fallback.
+            std::fs::create_dir_all(base.join("root/poison")).unwrap();
+            std::os::unix::fs::symlink("/no/such/target", base.join("root/poison/in")).unwrap();
+            assert!(
+                super::read_only_by_path(
+                    root,
+                    Path::new("poison/in"),
+                    src,
+                    super::sys::MOUNT_ATTR_RDONLY,
+                    libc::MS_RDONLY,
+                )
+                .is_err()
+            );
+
+            // Live concurrent swap race: 30 rounds of descriptor-based bind_read_only.
+            for round in 0..30u32 {
+                let slot = format!("r{round}");
+                let dir_a = base.join("root").join(&slot);
+                let dir_b = base.join("root").join(format!("{slot}-moved"));
+                std::fs::create_dir_all(&dir_a).unwrap();
+                let target_rel = std::path::PathBuf::from(&slot).join("in");
+                let at = super::inroot::open(root, &target_rel, super::Last::Dir).unwrap();
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_t = Arc::clone(&stop);
+                let a_clone = dir_a.clone();
+                let b_clone = dir_b.clone();
+                let swapper = std::thread::spawn(move || {
+                    while !stop_t.load(Ordering::Relaxed) {
+                        let _ = std::fs::rename(&a_clone, &b_clone);
+                        let _ = std::fs::rename(&b_clone, &a_clone);
+                    }
+                });
+
+                let fd = super::bind_read_only(
+                    root,
+                    &target_rel,
+                    src,
+                    &at,
+                    super::sys::MOUNT_ATTR_RDONLY,
+                    libc::MS_RDONLY,
+                )
+                .unwrap()
+                .expect("Linux 5.2+ uses mount descriptor");
+
+                stop.store(true, Ordering::Relaxed);
+                swapper.join().unwrap();
+
+                // Check the exact mount via its descriptor, wherever the swapper left its path.
+                let fd_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd)));
+                assert!(refuses_writes(&fd_path), "round {round}: placed mount must refuse writes");
+                assert_eq!(std::fs::read(fd_path.join("file")).unwrap(), b"kept");
+                std::fs::write(base.join("root/other/in/check"), b"ok").expect("decoy mount stays writable");
+            }
+        });
+    }
 }
