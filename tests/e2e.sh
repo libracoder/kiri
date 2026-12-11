@@ -566,6 +566,10 @@ nginx_up web
 t logs "Configuration complete" $D logs web
 t exec "nginx version" $D exec web nginx -v
 code exec-exit 3 $D exec web sh -c 'exit 3'
+# A tty exec that closes its standard streams and goes on running (GNU
+# coreutils' close_stdout does this on the way out) ends with its own exit
+# code, not 129 from a SIGHUP when Kiri closed its terminal under it.
+code exec-tty-closed-stdio-exit 7 $D exec -t web sh -c 'exec 0<&- 1>&- 2>&-; sleep 1; exit 7'
 t exec-env "e-val" $D exec -e E=e-val web sh -c 'echo $E'
 t exec-user "nginx" $D exec -u nginx web id -un
 # An exec whose user names no entry is refused when it is made, as Docker

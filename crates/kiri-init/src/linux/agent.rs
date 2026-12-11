@@ -411,14 +411,15 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 conn.write_all(&out)?;
             } else if got < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EIO) {
                 // Output fds are read before `sigfd`: reap first so an exited
-                // child closes at once instead of waiting `TTY_HUP_WAIT`. Only
-                // a live container init (such as systemd reopening /dev/console)
-                // can reopen its terminal; an exec's unnamed pts slave cannot.
-                if p.run.tty && p.run.container.is_none() && p.exited.is_none() {
+                // child closes at once instead of waiting `TTY_HUP_WAIT`. One
+                // still running keeps its terminal: a container init (such as
+                // systemd) may reopen /dev/console, and an exec that closed its
+                // standard streams before exiting would die of SIGHUP.
+                if p.run.tty && p.exited.is_none() {
                     reap(procs);
                 }
                 let p = procs.get_mut(&pid).expect("owner found it");
-                if keep_hung_tty(p.run.tty, p.run.container.is_some(), p.exited.is_some()) {
+                if keep_hung_tty(p.run.tty, p.exited.is_some()) {
                     p.tty_hup = Some(std::time::Instant::now());
                 } else {
                     if stream == Stream::Stdout {
@@ -1542,10 +1543,15 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
     }
 }
 
-/// Whether a PTY returning `EIO` should stay open briefly (`TTY_HUP_WAIT`):
-/// only a live container PID 1 (`!is_exec && !exited`) can reopen `/dev/console`.
-fn keep_hung_tty(run_tty: bool, is_exec: bool, exited: bool) -> bool {
-    run_tty && !is_exec && !exited
+/// Whether a PTY returning `EIO` should stay open briefly (`TTY_HUP_WAIT`)
+/// rather than close: while its process has not been reaped. A live
+/// container PID 1 can reopen `/dev/console`; and an exec that closed its
+/// standard streams on the way out (GNU coreutils' `close_stdout`) is still
+/// running, so closing the master would hang its terminal up and kill it
+/// with SIGHUP (exit code 129). Once reaped it closes at once, so a finished
+/// exec never waits.
+fn keep_hung_tty(run_tty: bool, exited: bool) -> bool {
+    run_tty && !exited
 }
 
 /// Whether polling a process's PTY output should pause for `TTY_HUP_WAIT`.
@@ -2045,13 +2051,12 @@ mod veth_tests {
     }
 
     #[test]
-    fn tty_hup_only_pauses_live_container_init_never_execs_or_exited_procs() {
+    fn tty_hup_pauses_only_unreaped_ttys() {
         let recent = Some(std::time::Instant::now());
         let expired = Some(std::time::Instant::now() - super::TTY_HUP_WAIT - std::time::Duration::from_millis(5));
-        assert!(super::keep_hung_tty(true, false, false), "live container init may reopen /dev/console");
-        assert!(!super::keep_hung_tty(true, true, false), "exec pts cannot be reopened and must close on EIO");
-        assert!(!super::keep_hung_tty(true, false, true), "exited init must close immediately");
-        assert!(!super::keep_hung_tty(false, false, false), "pipes are not ttys");
+        assert!(super::keep_hung_tty(true, false), "a live process keeps its terminal: init may reopen /dev/console, an exec still exiting would die of SIGHUP");
+        assert!(!super::keep_hung_tty(true, true), "a reaped process closes at once");
+        assert!(!super::keep_hung_tty(false, false), "pipes are not ttys");
 
         assert!(super::polling_paused(false, recent));
         assert!(!super::polling_paused(true, recent), "exited process never waits TTY_HUP_WAIT");

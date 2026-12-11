@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1289 Engine: a tty exec that closes its standard streams before exiting ends with its own exit code, not SIGHUP (unreleased)
+- Fixes: no issue (a `docker exec -t` whose process closed its stdin, stdout and stderr and went on running, as GNU coreutils' `close_stdout` does on the way out of `rm`, `cp` and the like, ended at once with exit code 129: `crates/kiri-init/src/linux/agent.rs` closed an exec's PTY master on the first `EIO` from it, before the process was reaped, so the kernel hung its terminal up and SIGHUP killed it. Seen as `kiri k8s start` failing with an empty message when its `rm -rf` in the node died this way (17 of 285 runs). `keep_hung_tty` now keeps any unreaped TTY process's master for `TTY_HUP_WAIT`, exec or container init alike, and the reap before deciding runs for execs too, so one that has exited still closes at once with no wait)
+- Caused: none known
+- Caused by: #1022 (closed an exec's PTY on `EIO` at once to remove the 100 ms `TTY_HUP_WAIT` stall at the end of every TTY exec)
+- Check: `exec-tty-closed-stdio-exit`, `crates/kiri-init/src/linux/agent.rs::tty_hup_pauses_only_unreaped_ttys`
+
 ### #1013 follow-up Windows: an unsigned Kiri installs updates again (unreleased)
 - Fixes: #1013 follow-up (no issue; #1013 made the Windows updater refuse every update when `kiri-win.exe` carries no Authenticode signature and was built without `KIRI_UPDATE_PUBLIC_KEY`, with `cannot verify update authenticity on an unsigned Kiri build`. The Windows release is unsigned and built without that key, so Kiri 0.3.0 and 0.3.1 could not update themselves at all. `download` and `verify_msi_trust` in `crates/kiri-win/src/update.rs` and the `-Update` step of `contrib/windows/kiri.ps1` now ask for a signature only when there is one to hold the update to: a signed `kiri-win.exe` still takes only an MSI signed by the same certificate, and a build with a feed key still requires the feed's Ed25519 signature. A build with neither installs on the HTTPS feed's SHA-256 and the MSI's own properties, as 0.2.2 did. Only a file with no signature at all counts as unsigned: a signature that is present but does not verify, on `kiri-win.exe` or on the MSI, is refused by both the app and the script)
 - Caused: none known
