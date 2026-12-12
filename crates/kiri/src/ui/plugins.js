@@ -35,6 +35,7 @@ const P = {
   ptab: "overview",     // the plugin page's tab
   draft: {},            // id -> { key: value } typed and not saved
   resave: {},           // id -> true: something changed while a save was out
+  suggest: {},          // "id|key" -> { state, list } values the plugin offers for a setting
   acct: {},             // id -> { state, who, detail, error, at } from settings.check
   actf: "all",          // activity filter
   actPage: 1,           // page on screen when the window holds every line itself (actLocal)
@@ -453,6 +454,18 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .plx-acct{display:flex;align-items:center;gap:12px;padding:14px}
 .plx-acct .who{min-width:0;flex:1;display:grid;gap:3px}
 .plx-acct .d{display:flex;align-items:center;gap:6px}
+.plx-ways{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px}
+.plx-way{display:grid;gap:5px;align-content:start;text-align:start;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--raised);color:var(--muted);font:400 var(--fs)/1.45 var(--ui-font);cursor:pointer}
+.plx-way b{color:var(--text);font:600 var(--fs-head)/1.2 var(--ui-font)} .plx-way .st{display:flex;align-items:center;gap:6px;font-weight:500} .plx-way .st.ok{color:var(--moss)}
+.plx-way[aria-checked="true"]{border-color:var(--blue);background:color-mix(in srgb,var(--blue) 8%,var(--raised))}
+.plx-step{display:grid;grid-template-columns:26px minmax(0,1fr);gap:12px;padding:14px 16px;border-top:1px solid var(--line)} .plx-step:first-child{border-top:0}
+.plx-step .n{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;border:1px solid var(--line);color:var(--muted);font:600 var(--fs-small)/1 var(--ui-font)}
+.plx-step .n svg{width:12px;height:12px;fill:currentColor}
+.plx-step.done .n{background:var(--moss);border-color:var(--moss);color:var(--bg)} .plx-step.now .n{border-color:var(--blue);color:var(--blue-light)} .plx-step.wait{opacity:.5}
+.plx-step h6{margin:2px 0 3px;font:600 var(--fs)/1.3 var(--ui-font);color:var(--text)} .plx-step p{margin:0 0 9px;color:var(--muted);font:400 var(--fs)/1.5 var(--ui-font)} .plx-step p:last-child{margin-bottom:0}
+.plx-step .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap} .plx-step .row .field{width:300px;max-width:100%} .plx-step .ok{color:var(--moss);font-weight:500}
+.plx-ready{display:flex;align-items:center;gap:12px;padding:14px 16px} .plx-ready .t{flex:1;min-width:0;display:grid;gap:2px} .plx-ready .t b{color:var(--text);font:600 var(--fs)/1.3 var(--ui-font)} .plx-ready .t span{color:var(--muted)}
+.plx-box.off{opacity:.45;pointer-events:none}
 .plx-connect{display:flex;align-items:flex-start;gap:14px;padding:16px}
 .plx-connect>div{min-width:0;flex:1;display:grid;gap:8px}
 .plx-connect h6{font:600 var(--fs-head)/1.3 var(--ui-font);margin:0;color:var(--text)}
@@ -900,7 +913,13 @@ const actsOf = (p) => (placeOn(p, "menu") ? (p.places?.actions || []) : []);
 
 const fieldOf = (p, k) => (k ? (p.settings || []).find((f) => f.key === k) : null);
 const acctField = (p) => (p.account?.service ? fieldOf(p, p.account.secret) : null);
-const needsSetup = (p) => { const f = acctField(p); return !!f && !f.set; };
+// An account with a `when` is needed only while those settings hold (your own
+// domain needs one, a quick address doesn't). No `when`: always needed.
+const whenHolds = (w, vals) => !w || Object.entries(w).every(([k, want]) => String(vals[k] ?? "") === String(want ?? ""));
+const savedVals = (p) => Object.fromEntries((p.settings || []).filter((f) => f.type !== "secret").map((f) => [f.key, f.value]));
+const needsSetup = (p) => { const f = acctField(p); return !!f && !f.set && whenHolds(p.account?.when, savedVals(p)); };
+// The choice a plugin's setup turns on: a `style = "cards"` choice the account depends on.
+const setupPick = (p) => (p.settings || []).find((f) => f.type === "choice" && f.style === "cards" && p.account?.when && f.key in p.account.when) || null;
 function verNewer(a, b) {
   const n = (v) => String(v || "").split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
   const x = n(a), y = n(b);
@@ -1159,6 +1178,7 @@ function fieldRow(p, f, vals, d, errs) {
 function accountHTML(p, d, errs) {
   const a = p.account, f = acctField(p);
   if (!a?.service || !f) return "";
+  if (setupPick(p)) return "";
   const sites = (p.sites || []).map((s) => `<span class="mono">${plEsc(s)}</span>`).join(" and ");
   const label = (f.label || "key").toLowerCase();
   const link = f.link ? `<button type="button" class="lnk" data-plgo="url:${plEsc(f.link)}" data-plowner="${plEsc(p.id)}">Get one from ${plEsc(a.service)} ${ic("arrowupright")}</button>` : "";
@@ -1192,10 +1212,81 @@ function accountHTML(p, d, errs) {
   </div>`;
 }
 
+// Values a plugin offers for a setting (the domains in the account, say). Asked once the account is connected.
+function wantSuggest(p, f) {
+  const k = `${p.id}|${f.key}`;
+  if (P.suggest[k] || !p.on) return;
+  P.suggest[k] = { state: "loading", list: [] };
+  const done = (list) => {
+    P.suggest[k] = { state: "done", list };
+    const d = draftOf(p.id);
+    if (list.length && !(f.key in d) && !f.value && P.byId[p.id]) d[f.key] = list[0];
+    if (P.set === p.id) render();
+  };
+  callJob(p.id, { kind: "settings.choices", key: f.key }).then((res) => {
+    const list = Array.isArray(res?.choices) ? res.choices.filter((x) => typeof x === "string" && x && x.length <= 253).slice(0, 200) : [];
+    done(list);
+  }).catch(() => done([]));
+}
+// A plugin whose account is only needed for one of its ways: the ways as cards,
+// then numbered steps for the one that needs setting up, then "Ready".
+function setupHTML(p, pick, af, d, errs) {
+  const vals = valsOf(p), cur = vals[pick.key], a = p.account, saving = !!P.saving[p.id];
+  const deps = (p.settings || []).filter((f) => f !== af && f !== pick && f.when && pick.key in f.when);
+  const cards = (pick.choices || []).map((c) => {
+    const o = (pick.options || {})[c] || {};
+    const one = { ...vals, [pick.key]: c };
+    const todo = (whenHolds(a.when, one) && !af.set ? 1 : 0) + deps.filter((f) => whenHolds(f.when, one) && !f.value).length;
+    const st = todo ? `<span class="st">${todo === 1 ? "One step to set up" : `${todo} steps to set up`}</span>` : `<span class="st ok">${toneDot("good")}${whenHolds(a.when, one) ? "Set up" : "Ready now"}</span>`;
+    return `<button type="button" class="plx-way" role="radio" aria-checked="${c === cur}" data-plxset="${plEsc(pick.key)}" data-v="${plEsc(c)}"><b>${plEsc(o.label || choiceLabel(c))}</b>${o.help ? `<span>${plEsc(o.help)}</span>` : ""}${st}</button>`;
+  }).join("");
+  const steps = [];
+  if (whenHolds(a.when, vals)) {
+    const replacing = P.replacing === `${p.id}|${af.key}`;
+    const done = af.set && !replacing, label = (af.label || "key").trim();
+    const c = P.acct[p.id];
+    const who = c?.state === "ok" && c.who ? `Connected as ${c.who}` : c?.state === "bad" ? c.error || `${a.service} turned the ${label} down` : "Connected";
+    steps.push({ done, html: `<h6>Connect your ${plEsc(a.service)} account</h6>${done
+      ? `<p><span class="${c?.state === "bad" ? "" : "ok"}">${plEsc(who)}</span> <button type="button" class="lnk" data-plxreplace="${plEsc(af.key)}">Replace the ${plEsc(label)}</button></p>`
+      : `<p>Paste your ${plEsc(label)}. Kiri keeps it on this computer and gives it to this plugin only.${af.link ? ` <button type="button" class="lnk" data-plgo="url:${plEsc(af.link)}" data-plowner="${plEsc(p.id)}">Make one ${ic("arrowupright")}</button>` : ""}</p>
+        <div class="row"><input class="field mono" type="password" data-plfield="${plEsc(af.key)}" data-plsecret="1" autocomplete="off" spellcheck="false" placeholder="Paste your ${plEsc(label)}" ${saving ? "disabled" : ""}>
+        <button type="button" class="btn sm primary" data-plxsave="${plEsc(p.id)}" data-only="${plEsc(af.key)}" ${saving ? "disabled" : ""}>${saving ? `Checking with ${plEsc(a.service)}…` : "Connect"}</button>${replacing ? `<button type="button" class="btn sm" data-plxreplace="">Cancel</button>` : ""}</div>
+        ${errs[af.key] ? `<div class="plerr">${plEsc(errs[af.key])}</div>` : ""}`}` });
+  }
+  for (const f of deps.filter((x) => whenHolds(x.when, vals))) {
+    const open = !f.value || P.editing.has(`${p.id}|${f.key}`) || !!errs[f.key];
+    const wait = steps.some((x) => !x.done);
+    let body;
+    if (wait) body = `<p>${plEsc(f.help || "")}</p>`;
+    else if (!open) body = `<p><span class="mono">${plEsc(f.value)}</span> <button type="button" class="lnk" data-plxedit="${plEsc(f.key)}">Change</button></p>`;
+    else {
+      if (f.suggest) wantSuggest(p, f);
+      const sg = P.suggest[`${p.id}|${f.key}`], v = f.key in d ? d[f.key] : f.value || "";
+      const ctl = sg?.state === "loading" ? `<span class="plx-saving">Asking ${plEsc(a.service)}…</span>`
+        : sg?.list?.length ? `<select class="field" data-plfield="${plEsc(f.key)}" data-plhold="1">${sg.list.map((x) => `<option value="${plEsc(x)}" ${x === v ? "selected" : ""}>${plEsc(x)}</option>`).join("")}</select>`
+        : `<input class="field" type="text" data-plfield="${plEsc(f.key)}" value="${plEsc(v)}" spellcheck="false">`;
+      body = `<p>${plEsc(f.help || "")}</p><div class="row">${ctl}<button type="submit" class="btn sm primary" ${v && !saving ? "" : "disabled"}>${saving ? "Saving…" : "Save"}</button>${f.value ? `<button type="button" class="btn sm" data-plxeditx="${plEsc(f.key)}">Cancel</button>` : ""}</div>
+        ${errs[f.key] ? `<div class="plerr">${plEsc(errs[f.key])}</div>` : ""}`;
+    }
+    steps.push({ done: !open && !wait, wait, html: `<h6>${plEsc(f.label)}</h6>${body}` });
+  }
+  const ready = !steps.some((x) => !x.done) && !(pick.key in d);
+  let seenNow = false;
+  const stepsHTML = steps.length ? `<div class="plx-box">${steps.map((x, i) => {
+    const now = !x.done && !x.wait && !seenNow; if (now) seenNow = true;
+    return `<div class="plx-step ${x.done ? "done" : now ? "now" : "wait"}"><span class="n">${x.done ? ic("check") : i + 1}</span><div>${x.html}</div></div>`;
+  }).join("")}</div>` : "";
+  const readyHTML = ready ? `${steps.length ? `<div style="height:12px"></div>` : ""}<div class="plx-box"><div class="plx-ready">${toneDot("good")}<div class="t"><b>Ready to share</b><span>Click Share on any running container and choose ${plEsc(a.service)}.</span></div><button type="button" class="btn sm primary" data-plxcontainers="1">Share a container</button></div></div>` : "";
+  return { ready, html: `<div class="plx-gt"><h5>${plEsc(pick.label)}</h5><span>You can change this any time</span></div>
+    <div class="plx-ways" role="radiogroup" aria-label="${plEsc(pick.label)}">${cards}</div>${stepsHTML}${readyHTML}`, used: new Set([pick, ...deps]) };
+}
+
 function settingsTabHTML(p) {
   const d = P.draft[p.id] || {}, errs = P.setErrors[p.id] || {}, vals = valsOf(p);
   const af = acctField(p);
-  const fields = (p.settings || []).filter((f) => f !== af);
+  const pick = af ? setupPick(p) : null;
+  const setup = pick ? setupHTML(p, pick, af, d, errs) : null;
+  const fields = (p.settings || []).filter((f) => f !== af && !setup?.used.has(f));
   const groups = [{ id: "", title: "Settings", help: "" }, ...(p.groups || [])];
   const known = new Set((p.groups || []).map((g) => g.id));
   const boxes = groups.map((g) => {
@@ -1205,18 +1296,20 @@ function settingsTabHTML(p) {
       <div class="plx-box">${gf.map((f) => fieldRow(p, f, vals, d, errs)).join("")}</div>`;
   }).join("");
   const places = placeRows(p);
+  // Where it shows up can't be switched until the plugin is set up.
+  const locked = setup ? !setup.ready : needsSetup(p);
   const live = Object.keys(p.shares || {}).length;
   const secrets = (p.settings || []).filter((f) => f.type === "secret" && f.set).length;
   return `<div class="plx-set">
-    ${accountHTML(p, d, errs)}
+    ${setup ? setup.html : accountHTML(p, d, errs)}
     ${boxes}
     ${!af && !boxes ? `<div class="plx-box"><div class="plx-frow"><div class="lab"><div class="t">No settings</div><div class="d">${plEsc(p.name)} works as it is. What it can do is on Permissions.</div></div></div></div>` : ""}
-    ${places.length ? `<div class="plx-gt"><h5>In Kiri</h5><span>Where ${plEsc(p.name)} shows up. Turning one off hides it; the plugin isn't asked.</span></div>
-    <div class="plx-box">${places.map((x) => {
+    ${places.length ? `<div class="plx-gt"><h5>In Kiri</h5><span>${locked ? "Available once setup is done" : `Where ${plEsc(p.name)} shows up. Turning one off hides it; the plugin isn't asked.`}</span></div>
+    <div class="plx-box ${locked ? "off" : ""}">${places.map((x) => {
       const on = placeOn(p, x.key);
       return `<div class="plx-frow"><span class="plx-pico">${ic(x.icon)}</span>
         <div class="lab"><div class="t">${plEsc(x.t)}</div><div class="d">${plEsc(x.d)}</div></div>
-        <div class="ctl"><button type="button" class="plswitch" role="switch" aria-checked="${on ? "true" : "false"}" aria-label="${plEsc(x.t)}" data-plxplace="${x.key}"></button></div></div>`;
+        <div class="ctl"><button type="button" class="plswitch" role="switch" aria-checked="${on ? "true" : "false"}" aria-label="${plEsc(x.t)}" data-plxplace="${x.key}" ${locked ? "disabled" : ""}></button></div></div>`;
     }).join("")}</div>` : ""}
     <div class="plx-gt"><h5>Remove</h5></div>
     <div class="plx-box plx-danger"><div class="plx-frow"><div class="lab"><div class="t">Remove ${plEsc(p.name)}</div><div class="d">${live ? `Stops ${live} share${live === 1 ? "" : "s"}. ` : ""}Its settings${secrets ? " and saved secrets" : ""} are deleted.</div></div>
@@ -1334,8 +1427,10 @@ function saveSettings(id, only) {
     // A choice that brings up a setting still to be filled in (Named needs a Domain)
     // waits for it: the two are saved together with that setting's Save.
     const now = valsOf(p);
+    const af = acctField(p);
     const waits = (p.settings || []).some((f) => f.when && only.some((k) => k in f.when) && settingVisible(f, now)
-      && (f.type === "secret" ? !f.set : f.value == null || String(f.value) === ""));
+      && (f.type === "secret" ? !f.set : f.value == null || String(f.value) === ""))
+      || (!!af && !af.set && !only.includes(af.key) && !!p.account?.when && only.some((k) => k in p.account.when) && whenHolds(p.account.when, now));
     if (waits) return render();
     vals = Object.fromEntries(Object.entries(vals).filter(([k]) => only.includes(k)));
   }
@@ -2545,7 +2640,8 @@ document.addEventListener("click", (ev) => {
     if (k) document.querySelector(`form[data-plsettings] [data-plfield="${CSS.escape(k)}"]`)?.focus();
     return;
   }
-  if ((el = t("[data-plxsave]"))) { ev.stopPropagation(); return saveSettings(el.dataset.plxsave); }
+  if ((el = t("[data-plxsave]"))) { ev.stopPropagation(); return saveSettings(el.dataset.plxsave, el.dataset.only ? [el.dataset.only] : undefined); }
+  if (t("[data-plxcontainers]")) { ev.stopPropagation(); P.set = null; return show("containers"); }
   if (t("[data-stab]")) { P.set = null; dropSecretsExcept(""); }
   if ((el = t("[data-plfilter]"))) {
     ev.stopPropagation();
@@ -2679,7 +2775,7 @@ document.addEventListener("change", (ev) => {
   if (draftInput(ev)) {
     // A dropdown saves as it changes; typed text waits for its Save.
     const el = ev.target.closest("[data-plfield]");
-    if (el.tagName === "SELECT") return saveSettings(P.set, [el.dataset.plfield]);
+    if (el.tagName === "SELECT" && !el.dataset.plhold) return saveSettings(P.set, [el.dataset.plfield]);
     render();
   }
 }, true);
