@@ -321,6 +321,32 @@ pub(crate) fn resolve_catalog_bundle_url(raw: &str) -> Result<String, String> {
     Err(format!("invalid bundle reference \"{raw}\""))
 }
 
+/// The chip this Kiri runs on, as the directory names it. A plugin that runs
+/// as a container is built for one chip, and the engine's chip is this one.
+fn host_chip() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
+/// Which bundle of a directory entry to download on `chip`, and the SHA-256 it
+/// must have (when listed). An entry with a `bundles` map names one bundle for
+/// each chip (`{"arm64": {"file": …, "sha256": …}, "amd64": {…}}`) and only the
+/// one for this chip is taken: a bundle built for another chip can't run here.
+/// An entry without the map has one bundle for every chip (`bundle` or `url`).
+pub(crate) fn catalog_bundle_ref(entry: &serde_json::Value, chip: &str) -> Result<(String, Option<String>), String> {
+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(per_chip) = entry.get("bundles").and_then(serde_json::Value::as_object).filter(|m| !m.is_empty()) {
+        let b = per_chip.get(chip).ok_or_else(|| format!("has no bundle for this computer's chip ({chip})"))?;
+        let file = text(b, "file").or_else(|| text(b, "url")).ok_or_else(|| format!("has no bundle for this computer's chip ({chip})"))?;
+        return Ok((file, text(b, "sha256")));
+    }
+    let file = text(entry, "bundle").or_else(|| text(entry, "url")).ok_or_else(|| "has no downloadable bundle yet".to_owned())?;
+    Ok((file, text(entry, "sha256")))
+}
+
 /// Download a `.kpkg` bundle by plugin id from the verified official directory
 /// into a temporary file, verifying its size and expected SHA-256 (when listed).
 pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
@@ -336,12 +362,8 @@ pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
         .iter()
         .find(|p| p.get("id").and_then(serde_json::Value::as_str) == Some(plugin_id))
         .ok_or_else(|| format!("plugin \"{plugin_id}\" not found in official directory"))?;
-    let raw_bundle = entry
-        .get("bundle")
-        .or_else(|| entry.get("url"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| format!("plugin \"{plugin_id}\" has no downloadable bundle yet"))?;
-    let url = resolve_catalog_bundle_url(raw_bundle)?;
+    let (raw_bundle, want_sha) = catalog_bundle_ref(entry, host_chip()).map_err(|e| format!("plugin \"{plugin_id}\" {e}"))?;
+    let url = resolve_catalog_bundle_url(&raw_bundle)?;
 
     let tls = kiri_image::tls_config(&kiri_image::roots::trusted());
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -364,7 +386,7 @@ pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
     if bytes.len() as u64 > MAX_KPKG_COMPRESSED_BYTES {
         return Err(format!("{plugin_id} bundle exceeds maximum size limit"));
     }
-    if let Some(want) = entry.get("sha256").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(want) = want_sha.as_deref() {
         use sha2::{Digest as _, Sha256};
         let mut h = Sha256::new();
         h.update(&bytes);
@@ -655,6 +677,29 @@ fn from_hex(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_bundle_is_picked_for_this_chip() {
+        let entry = serde_json::json!({
+            "bundle": "p-1.0.0-arm64.kpkg", "sha256": "aa",
+            "bundles": {
+                "arm64": { "file": "p-1.0.0-arm64.kpkg", "sha256": "aa" },
+                "amd64": { "file": "p-1.0.0-amd64.kpkg", "sha256": "bb" }
+            }
+        });
+        assert_eq!(catalog_bundle_ref(&entry, "arm64").unwrap(), ("p-1.0.0-arm64.kpkg".to_owned(), Some("aa".to_owned())));
+        // The other chip gets its own file and its own digest, never the top-level pair.
+        assert_eq!(catalog_bundle_ref(&entry, "amd64").unwrap(), ("p-1.0.0-amd64.kpkg".to_owned(), Some("bb".to_owned())));
+        // A chip the plugin wasn't built for is refused, not handed another chip's bundle.
+        let err = catalog_bundle_ref(&entry, "riscv64").unwrap_err();
+        assert!(err.contains("riscv64"), "got: {err}");
+        // One bundle for every chip: an entry with no map.
+        let one = serde_json::json!({ "bundle": "w-1.0.0.kpkg", "sha256": "cc" });
+        assert_eq!(catalog_bundle_ref(&one, "amd64").unwrap(), ("w-1.0.0.kpkg".to_owned(), Some("cc".to_owned())));
+        assert_eq!(catalog_bundle_ref(&serde_json::json!({ "url": "https://runkiri.com/plugins/w.kpkg" }), "arm64").unwrap().1, None);
+        assert!(catalog_bundle_ref(&serde_json::json!({ "id": "x" }), "arm64").is_err());
+        assert!(catalog_bundle_ref(&serde_json::json!({ "bundles": { "arm64": {} } }), "arm64").is_err());
+    }
 
     fn make_sample_dir(root: &Path, name: &str) -> PathBuf {
         let d = root.join(name);
