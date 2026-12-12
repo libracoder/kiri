@@ -1,22 +1,44 @@
-//! Container domains: `http://<name>.kiri.local` reaches a running
-//! container's HTTP port, and Compose services answer at
-//! `<service>.<project>.kiri.local`. dns.rs points those names at loopback;
-//! `*.kiri.localhost` works too, with no setup, since macOS resolves
-//! `*.localhost` by itself. An unprivileged process may listen on port 80 on
-//! the wildcard address, so serving needs no root. Only connections from
-//! this Mac are served.
+//! HTTP and HTTPS for `<name>.kiri.local` and
+//! `<service>.<project>.kiri.local`. Legacy mode uses host listeners and
+//! loopback DNS; isolated macOS mode uses the VM uplink instead.
+//! The router is for local clients.
 
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::engine::Engine;
+use super::vmlink::VmLink;
 
 /// Largest request head read before routing.
 const MAX_HEAD: usize = 64 * 1024;
+const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+static DOMAIN_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct DomainPermit;
+
+impl DomainPermit {
+    fn take() -> Option<Self> {
+        if DOMAIN_SESSIONS.fetch_add(1, Ordering::Relaxed) < kiri_proto::MAX_DOMAIN_SESSIONS {
+            Some(Self)
+        } else {
+            DOMAIN_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+impl Drop for DomainPermit {
+    fn drop(&mut self) {
+        DOMAIN_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// How often a router that stepped aside tries its port again.
 const RECLAIM_EVERY: Duration = Duration::from_secs(3);
@@ -30,6 +52,186 @@ fn router_addrs(port: u16) -> [String; 2] {
     } else {
         [format!("127.0.0.1:{port}"), format!("[::1]:{port}")]
     }
+}
+
+/// Opt in on macOS without falling back to host listeners.
+pub fn isolated() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| cfg!(target_os = "macos") && settings_path().is_some_and(|p| isolated_at(&p)))
+}
+
+fn configured_mode_at(path: &std::path::Path) -> &'static str {
+    if read_settings(path)["mode"] == "isolated" { "isolated" } else { "legacy" }
+}
+
+fn mode_override() -> Option<&'static str> {
+    match std::env::var("KIRI_DOMAIN_MODE").as_deref() {
+        Ok("isolated") => Some("isolated"),
+        Ok("legacy") => Some("legacy"),
+        _ => None,
+    }
+}
+
+fn isolated_at(path: &std::path::Path) -> bool {
+    mode_override().unwrap_or_else(|| configured_mode_at(path)) == "isolated"
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    vm: Weak<VmLink>,
+    address: Option<([u8; 4], [u8; 4])>,
+    retry_at: Instant,
+    http: u16,
+    https: u16,
+}
+
+static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
+
+fn endpoint() -> Option<Endpoint> {
+    ENDPOINT.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        .filter(|e| e.vm.upgrade().is_some_and(|vm| !vm.is_disconnected()))
+        .cloned()
+}
+
+/// UDP connect selects a source without sending data. Refuse the endpoint
+/// if routing selects a source other than the VM gateway.
+fn vm_route_matches(ip: [u8; 4], gateway: [u8; 4]) -> bool {
+    std::net::UdpSocket::bind(("0.0.0.0", 0))
+        .and_then(|s| {
+            s.connect((std::net::Ipv4Addr::from(ip), 80))?;
+            s.local_addr()
+        })
+        .is_ok_and(|addr| addr.ip() == std::net::Ipv4Addr::from(gateway))
+}
+
+fn reachable_address(e: &Endpoint) -> Option<[u8; 4]> {
+    let (ip, gateway) = e.address?;
+    vm_route_matches(ip, gateway).then_some(ip)
+}
+
+pub fn dns_needs_work(engine: &Engine, name: &str) -> bool {
+    if !isolated() { return false; }
+    match endpoint() {
+        Some(e) => e.address.is_none() && Instant::now() >= e.retry_at,
+        None => super::dns::index_name(name) && !engine.has_awake_vm() && super::engine::shared_nat(),
+    }
+}
+
+pub fn prepare_dns(engine: &Engine) {
+    if !engine.has_awake_vm() {
+        let _ = engine.vm();
+        return;
+    }
+    let _move = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut e) = endpoint() else { return };
+    if e.address.is_some() {
+        return;
+    }
+    if Instant::now() < e.retry_at { return; }
+    let Some(vm) = e.vm.upgrade() else { return };
+    e.retry_at = Instant::now() + RECLAIM_EVERY;
+    *ENDPOINT.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.clone());
+    let _ = configure_endpoint(e, &vm, Kind::Http.port(), Kind::Https.port());
+}
+
+pub fn advertised_address() -> Option<[u8; 4]> {
+    endpoint().as_ref().and_then(reachable_address)
+}
+
+/// The lease stays fixed until the VM stops; no per-lookup control RPC.
+pub fn dns_address(engine: &Engine) -> Option<[u8; 4]> {
+    if !isolated() {
+        return Some([127, 0, 0, 1]);
+    }
+    let ip = advertised_address()?;
+    engine.touch();
+    Some(ip)
+}
+
+fn validate_vm_ports(http: u16, https: u16) -> Result<(), String> {
+    // The guest's published-port fast path owns 61000..=65535.
+    if http == 0 || https == 0 || super::ports::NAT_PORTS.contains(&http) || super::ports::NAT_PORTS.contains(&https) || http == https {
+        return Err("isolated domain ports must be distinct and between 1 and 60999".into());
+    }
+    Ok(())
+}
+
+/// Register the control listeners once per VM; guest ingress is host-only.
+pub fn attach_vm(vm: &Arc<VmLink>, engine: Weak<Engine>) -> io::Result<()> {
+    let _move = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if !super::ports::shared_nat_active() {
+        return Err(io::Error::other("isolated domains need the VM's shared NAT uplink"));
+    }
+    let (http, https) = (Kind::Http.port(), Kind::Https.port());
+    let config = super::tls::server_config()?;
+    let http_engine = engine.clone();
+    let http_vm = Arc::downgrade(vm);
+    let https_vm = http_vm.clone();
+    vm.listen(kiri_proto::DOMAIN_HTTP_PORT, Box::new(move |s| serve_relay(s, http_vm.clone(), http_engine.clone(), None)))?;
+    vm.listen(kiri_proto::DOMAIN_HTTPS_PORT, Box::new(move |s| serve_relay(s, https_vm.clone(), engine.clone(), Some(config.clone()))))?;
+    let endpoint = Endpoint {
+        vm: Arc::downgrade(vm), address: None,
+        retry_at: Instant::now(), http, https,
+    };
+    *ENDPOINT.lock().unwrap_or_else(PoisonError::into_inner) = Some(endpoint.clone());
+    configure_endpoint(endpoint, vm, http, https)
+}
+
+fn configure_endpoint(mut endpoint: Endpoint, vm: &VmLink, http: u16, https: u16) -> io::Result<()> {
+    validate_vm_ports(http, https).map_err(io::Error::other)?;
+    let (ip, gateway) = vm.uplink()?;
+    let bridge = super::vmnet::current_bridge().ok_or_else(|| io::Error::other("VM bridge unavailable"))?;
+    let mask = u32::MAX << (32 - bridge.prefix);
+    if gateway != bridge.gateway
+        || ip == gateway
+        || u32::from_be_bytes(ip) & mask != u32::from_be_bytes(gateway) & mask
+        || !vm_route_matches(ip, gateway)
+    {
+        return Err(io::Error::other("VM domain address is not reachable through its shared NAT bridge"));
+    }
+    super::ports::set_vm_subnet(gateway, bridge.prefix);
+    vm.domain_ingress(http, https)?;
+    endpoint.address = Some((ip, gateway));
+    endpoint.http = http;
+    endpoint.https = https;
+    *ENDPOINT.lock().unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
+    crate::diag::info!("isolated container domains on the VM", address = std::net::Ipv4Addr::from(ip), http = http, https = https);
+    Ok(())
+}
+
+fn serve_relay(stream: kiri_vmm::VsockStream, vm: Weak<VmLink>, engine: Weak<Engine>, tls: Option<Arc<rustls::ServerConfig>>) {
+    let Some(permit) = DomainPermit::take() else { return };
+    let _ = std::thread::Builder::new().name("kiri-domain-conn".into()).spawn(move || {
+        let _permit = permit;
+        let Some(engine) = engine.upgrade() else { return };
+        let Ok(client) = domain_callback(stream, &vm) else { return };
+        engine.touch();
+        let client = DomainStream::new(File::from(OwnedFd::from(client)), Some(Instant::now() + HEAD_TIMEOUT));
+        let _ = match tls {
+            Some(config) => serve_tls_stream(client, &engine, config, true),
+            None => serve_http_stream(client, &engine, true),
+        };
+    });
+}
+
+fn domain_callback(stream: kiri_vmm::VsockStream, vm: &Weak<VmLink>) -> io::Result<TcpStream> {
+    const TOKEN: usize = kiri_proto::DOMAIN_TOKEN_LEN;
+    let e = endpoint().filter(|e| e.vm.ptr_eq(vm)).ok_or_else(|| io::Error::other("stale domain relay"))?;
+    let mut control = DomainStream::new(File::from(stream.fd.try_clone()?), Some(Instant::now() + Duration::from_millis(500)));
+    let mut hello = [0; 2 + TOKEN * 2];
+    control.read_exact(&mut hello)?;
+    let port = u16::from_be_bytes([hello[0], hello[1]]);
+    let mut client = connect_domain_stream(&e, port, hello[2..].try_into().expect("two tokens"))?;
+    drop(control);
+    drop(stream);
+    let mut ready = [0];
+    client.read_exact(&mut ready)?;
+    if ready != [1] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "domain callback not ready"));
+    }
+    client.set_read_timeout(None)?;
+    super::ports::relayed_tcp(&client)?;
+    Ok(client)
 }
 
 /// One router: plain HTTP, or HTTPS with tls.rs's certificates.
@@ -262,9 +464,60 @@ fn offline_settings_path() -> io::Result<std::path::PathBuf> {
     Ok(super::state_dir()?.join("domains.json"))
 }
 
+fn read_settings(path: &std::path::Path) -> serde_json::Value {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn save_settings(path: &std::path::Path, settings: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, settings.to_string())
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| e.to_string())
+}
+
+fn save_ports(path: &std::path::Path, http: u16, https: u16) -> Result<(), String> {
+    let mut settings = read_settings(path);
+    settings["http"] = serde_json::json!(http);
+    settings["https"] = serde_json::json!(https);
+    save_settings(path, &settings)
+}
+
+fn reset_ports_at(path: &std::path::Path) -> Result<(), String> {
+    let mut settings = read_settings(path);
+    if let Some(settings) = settings.as_object_mut() {
+        settings.remove("http");
+        settings.remove("https");
+        if !settings.is_empty() {
+            return save_settings(path, &serde_json::Value::Object(settings.clone()));
+        }
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 fn saved_port_at(path: &std::path::Path, kind: Kind) -> Option<u16> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    v[kind.key()].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0)
+    read_settings(path)[kind.key()].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0)
+}
+
+fn save_mode_at(path: &std::path::Path, mode: &str, env: impl Fn(Kind) -> Option<u16>) -> Result<(), String> {
+    if !matches!(mode, "legacy" | "isolated") {
+        return Err("domain mode must be legacy or isolated".into());
+    }
+    if mode == "isolated" {
+        validate_vm_ports(
+            env(Kind::Http).or_else(|| saved_port_at(path, Kind::Http)).unwrap_or(80),
+            env(Kind::Https).or_else(|| saved_port_at(path, Kind::Https)).unwrap_or(443),
+        )?;
+    }
+    let mut settings = read_settings(path);
+    settings["mode"] = serde_json::json!(mode);
+    save_settings(path, &settings)
 }
 
 fn saved_port(kind: Kind) -> Option<u16> {
@@ -273,6 +526,11 @@ fn saved_port(kind: Kind) -> Option<u16> {
 
 fn offline_report_at(path: &std::path::Path, env: impl Fn(Kind) -> Option<u16>) -> serde_json::Value {
     let mut v = serde_json::json!({});
+    if cfg!(target_os = "macos") {
+        v["mode"] = serde_json::json!(if isolated_at(path) { "isolated" } else { "legacy" });
+        v["configured_mode"] = serde_json::json!(configured_mode_at(path));
+        v["mode_env"] = serde_json::json!(mode_override());
+    }
     for kind in [Kind::Http, Kind::Https] {
         let env_p = env(kind);
         let port = env_p.or_else(|| saved_port_at(path, kind)).unwrap_or(kind.default());
@@ -310,13 +568,10 @@ fn set_ports_offline_at(
             return Err(format!("{} sets this port to {p}; remove it to choose the port here", kind.var()));
         }
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if cfg!(target_os = "macos") && (isolated_at(path) || configured_mode_at(path) == "isolated") {
+        validate_vm_ports(http, https)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::json!({"http": http, "https": https}).to_string())
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| e.to_string())?;
+    save_ports(path, http, https)?;
     Ok(offline_report_at(path, env))
 }
 
@@ -324,11 +579,7 @@ fn reset_offline_at(
     path: &std::path::Path,
     env: impl Fn(Kind) -> Option<u16>,
 ) -> Result<serde_json::Value, String> {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(e.to_string());
-    }
+    reset_ports_at(path)?;
     Ok(offline_report_at(path, env))
 }
 
@@ -344,10 +595,29 @@ pub fn reset_offline() -> Result<serde_json::Value, String> {
     reset_offline_at(&path, |k| env_port(k.var()))
 }
 
+/// Save the mode for the next daemon start, without moving live listeners.
+pub fn set_mode(mode: &str, running: bool) -> Result<serde_json::Value, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("isolated domains are available only on macOS".into());
+    }
+    let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = if running {
+        let _ = isolated();
+        settings_path().ok_or("HOME is not set")?
+    } else {
+        offline_settings_path().map_err(|e| e.to_string())?
+    };
+    if mode_override().is_some_and(|m| m != mode) {
+        return Err("remove KIRI_DOMAIN_MODE to change the saved mode".into());
+    }
+    save_mode_at(&path, mode, |k| env_port(k.var()))?;
+    if running { Ok(report()) } else { Ok(offline_report_at(&path, |k| env_port(k.var()))) }
+}
+
 /// Whether this engine has router ports of its own: Kiri Dev starts its
 /// routers only then, leaving 80 and 443 to the installed Kiri.
 pub fn own_ports() -> bool {
-    env_port(Kind::Http.var()).is_some() || settings_path().is_some_and(|p| p.exists())
+    env_port(Kind::Http.var()).is_some() || saved_port(Kind::Http).is_some() || saved_port(Kind::Https).is_some()
 }
 
 /// Settings → Domains: the routers' ports, whether each runs and serves
@@ -355,6 +625,28 @@ pub fn own_ports() -> bool {
 /// variable fixes.
 pub fn report() -> serde_json::Value {
     let mut v = serde_json::json!({});
+    if cfg!(target_os = "macos") {
+        v["mode"] = serde_json::json!(if isolated() { "isolated" } else { "legacy" });
+        v["configured_mode"] = serde_json::json!(settings_path().as_deref().map_or("legacy", configured_mode_at));
+        v["mode_env"] = serde_json::json!(mode_override());
+    }
+    if isolated() {
+        let endpoint = endpoint();
+        let address = endpoint.as_ref().and_then(reachable_address);
+        let serving = address.is_some();
+        for kind in [Kind::Http, Kind::Https] {
+            let port = endpoint.as_ref().map_or(kind.port(), |e| if kind == Kind::Http { e.http } else { e.https });
+            v[kind.key()] = serde_json::json!({
+                "port": port,
+                "default": kind.default(),
+                "running": serving,
+                "serving": serving,
+                "env": env_port(kind.var()).map(|_| kind.var()),
+            });
+        }
+        v["address"] = serde_json::json!(address.map(|ip| std::net::Ipv4Addr::from(ip).to_string()));
+        return v;
+    }
     for kind in [Kind::Http, Kind::Https] {
         let r = kind.router();
         v[kind.key()] = serde_json::json!({
@@ -386,25 +678,40 @@ pub fn set_ports(engine: &Arc<Engine>, http: u16, https: u16) -> Result<serde_js
     if http == https {
         return Err("HTTP and HTTPS need different ports".into());
     }
-    move_routers(engine, http, https)?;
     let path = settings_path().ok_or("HOME is not set")?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::json!({"http": http, "https": https}).to_string())
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| e.to_string())?;
+    if cfg!(target_os = "macos") && configured_mode_at(&path) == "isolated" {
+        validate_vm_ports(http, https)?;
+    }
+    move_routers(engine, http, https)?;
+    save_ports(&path, http, https)?;
     Ok(report())
 }
 
 /// Moves the routers to `http` and `https` (starting one that isn't
 /// running); the caller holds `MOVING`.
 fn move_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<(), String> {
-    let mut moves: Vec<(Option<Arc<Router>>, Arc<Router>)> = Vec::new();
     for (kind, want) in [(Kind::Http, http), (Kind::Https, https)] {
         if let Some(p) = env_port(kind.var())
             && p != want
         {
             return Err(format!("{} sets this port to {p}; remove it to choose the port here", kind.var()));
         }
+    }
+    if isolated() {
+        validate_vm_ports(http, https)?;
+        if let Some(e) = endpoint() {
+            if (reachable_address(&e).is_none() || (e.http, e.https) != (http, https))
+                && let Some(vm) = e.vm.upgrade()
+            {
+                configure_endpoint(e, &vm, http, https).map_err(|e| e.to_string())?;
+            }
+        } else if engine.has_awake_vm() {
+            return Err("isolated domains need the VM's shared NAT uplink".into());
+        }
+        return Ok(());
+    }
+    let mut moves: Vec<(Option<Arc<Router>>, Arc<Router>)> = Vec::new();
+    for (kind, want) in [(Kind::Http, http), (Kind::Https, https)] {
         let old = kind.router();
         if old.as_ref().is_some_and(|r| r.port == want) {
             continue;
@@ -451,7 +758,7 @@ fn default_ports(dev: bool, env: impl Fn(Kind) -> Option<u16>) -> Option<(u16, u
 /// routers stop.
 pub fn reset(engine: &Arc<Engine>) -> Result<serde_json::Value, String> {
     let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
-    match default_ports(crate::flavor::dev(), |k| env_port(k.var())) {
+    match default_ports(crate::flavor::dev() && !isolated(), |k| env_port(k.var())) {
         Some((http, https)) => move_routers(engine, http, https)?,
         None => {
             let off = std::mem::take(&mut *ROUTERS.lock().unwrap_or_else(PoisonError::into_inner));
@@ -461,32 +768,156 @@ pub fn reset(engine: &Arc<Engine>) -> Result<serde_json::Value, String> {
             }
         }
     }
-    match settings_path().map(std::fs::remove_file) {
-        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-        _ => {}
+    if let Some(path) = settings_path() {
+        reset_ports_at(&path)?;
     }
     Ok(report())
 }
 
-fn serve(mut client: TcpStream, engine: &Engine) -> io::Result<()> {
+struct DomainStream {
+    file: File,
+    deadline: Option<Instant>,
+}
+
+impl DomainStream {
+    fn new(file: File, deadline: Option<Instant>) -> Self {
+        Self { file, deadline }
+    }
+
+    fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "domain request timed out"));
+                }
+                let mut fd = libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: polling one owned socket.
+                let r = unsafe { libc::poll(&mut fd, 1, remaining.as_millis().max(1) as _) };
+                if r > 0 {
+                    break;
+                }
+                if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        loop {
+            match self.file.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for DomainStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_bytes(buf)
+    }
+}
+
+impl Write for DomainStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl AsRawFd for DomainStream {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
+fn serve(client: TcpStream, engine: &Engine) -> io::Result<()> {
     // The listener faces the network; only this Mac may use it.
     if !client.peer_addr()?.ip().is_loopback() {
         return Ok(());
     }
     client.set_nodelay(true)?;
-    let Some((head, guest)) = route(&mut client, engine, "http")? else { return Ok(()) };
-    let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
+    serve_http_stream(DomainStream::new(File::from(OwnedFd::from(client)), None), engine, false)
+}
+
+enum Backend {
+    Vsock(kiri_vmm::VsockStream),
+    Tcp(TcpStream),
+}
+
+impl Backend {
+    fn file(&self) -> io::Result<File> {
+        match self {
+            Self::Vsock(stream) => stream.fd.try_clone().map(File::from),
+            Self::Tcp(stream) => stream.try_clone().map(|s| File::from(OwnedFd::from(s))),
+        }
+    }
+}
+
+fn open_domain_backend(ip: [u8; 4], port: u16) -> io::Result<Backend> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    const TOKEN: usize = kiri_proto::DOMAIN_TOKEN_LEN;
+    let e = endpoint().ok_or_else(|| io::Error::other("domain endpoint unavailable"))?;
+    let vm = e.vm.upgrade().ok_or_else(|| io::Error::other("domain VM stopped"))?;
+    let mut tokens = [0; TOKEN * 2];
+    SystemRandom::new().fill(&mut tokens).map_err(|_| io::Error::other("domain backend random token unavailable"))?;
+    let port = vm.domain_backend(ip, port, tokens)?;
+    let stream = connect_domain_stream(&e, port, &tokens)?;
+    stream.set_read_timeout(None)?;
+    super::ports::relayed_tcp(&stream)?;
+    Ok(Backend::Tcp(stream))
+}
+
+fn connect_domain_stream(e: &Endpoint, port: u16, tokens: &[u8; kiri_proto::DOMAIN_TOKEN_LEN * 2]) -> io::Result<TcpStream> {
+    const TOKEN: usize = kiri_proto::DOMAIN_TOKEN_LEN;
+    let ip = reachable_address(e).ok_or_else(|| io::Error::other("domain endpoint unreachable"))?;
+    if !(1024..61000).contains(&port) || [e.http, e.https].contains(&port) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid domain relay port"));
+    }
+    let timeout = Duration::from_millis(250);
+    let mut stream = TcpStream::connect_timeout(&std::net::SocketAddr::from((ip, port)), timeout)?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(timeout))?;
+    let deadline = Instant::now() + timeout;
+    let mut token = [0; TOKEN];
+    let mut have = 0;
+    while have < TOKEN {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "domain relay timed out"));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let n = stream.read(&mut token[have..])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "domain relay closed"));
+        }
+        have += n;
+    }
+    if token != tokens[..TOKEN] {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "domain relay authentication"));
+    }
+    stream.write_all(&tokens[TOKEN..])?;
+    stream.set_read_timeout(Some(timeout))?;
+    Ok(stream)
+}
+
+fn serve_http_stream(mut client: DomainStream, engine: &Engine, isolated: bool) -> io::Result<()> {
+    let Some((head, guest)) = route(&mut client, engine, "http", isolated)? else { return Ok(()) };
+    client.deadline = None;
+    let mut from_guest = DomainStream::new(guest.file()?, None);
+    let mut to_guest = from_guest.file.try_clone()?;
     // What the client sent so far goes first, unchanged.
     to_guest.write_all(&head)?;
-    let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
-    let mut client_read = client.try_clone()?;
+    let mut client_write = client.file.try_clone()?;
     let up = std::thread::Builder::new().name("kiri-domain-up".into()).spawn(move || {
-        let _ = io::copy(&mut client_read, &mut to_guest);
-        // SAFETY: half-closing a socket we own.
-        unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
+        let result = io::copy(&mut client, &mut to_guest);
+        // SAFETY: half-closing the socket, or waking the other direction on error.
+        unsafe { libc::shutdown(to_guest.as_raw_fd(), if isolated && result.is_err() { libc::SHUT_RDWR } else { libc::SHUT_WR }) };
     })?;
-    let _ = io::copy(&mut from_guest, &mut client);
-    let _ = client.shutdown(Shutdown::Write);
+    let down = io::copy(&mut from_guest, &mut client_write);
+    // SAFETY: half-closing the socket, or waking the other direction on error.
+    unsafe { libc::shutdown(client_write.as_raw_fd(), if isolated && down.is_err() { libc::SHUT_RDWR } else { libc::SHUT_WR }) };
     let _ = up.join();
     drop(guest);
     Ok(())
@@ -495,7 +926,7 @@ fn serve(mut client: TcpStream, engine: &Engine) -> io::Result<()> {
 /// Reads the request head, finds the container its Host names and connects
 /// to it. `None` once it has answered by itself (no such container, an
 /// unreachable one, or a client that went away).
-fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Result<Option<(Vec<u8>, kiri_vmm::VsockStream)>> {
+fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str, isolated: bool) -> io::Result<Option<(Vec<u8>, Backend)>> {
     let mut head = Vec::with_capacity(2048);
     let mut buf = [0u8; 4096];
     let end = loop {
@@ -504,7 +935,9 @@ fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Resu
             return Ok(None);
         }
         head.extend_from_slice(&buf[..n]);
-        if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n")
+            && i + 4 <= MAX_HEAD
+        {
             break i + 4;
         }
         if head.len() > MAX_HEAD {
@@ -522,8 +955,12 @@ fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Resu
         respond(client, 400, "Bad Request", "")?;
         return Ok(None);
     }
+    if isolated && !isolated_host(&host) {
+        respond(client, 404, "Not Found", &not_found_page(&host, &[], scheme, false))?;
+        return Ok(None);
+    }
     let Some(target) = engine.route(&host) else {
-        if index_host(&host) {
+        if index_host(&host) || isolated && parse_host_name(&host).as_deref() == Some(super::dns::INDEX_ALIAS) {
             respond(client, 200, "OK", &index_page(&engine.index(), scheme))?;
             return Ok(None);
         }
@@ -537,7 +974,12 @@ fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Resu
         return Ok(None);
     };
     let port = web_port(engine, &target);
-    match engine.relay_to(target.ip, port) {
+    let backend = if isolated {
+        open_domain_backend(target.ip, port)
+    } else {
+        engine.relay_to(target.ip, port).map(Backend::Vsock)
+    };
+    match backend {
         Ok(g) => Ok(Some((head, g))),
         Err(e) => {
             respond(client, 502, "Bad Gateway", &format!("Kiri could not reach the container: {}", escape(&e.to_string())))?;
@@ -643,10 +1085,9 @@ const INDEX_JS: &str = r##"  const q = document.getElementById("q"), none = docu
   groups.forEach(g => g.addEventListener("toggle", () => { if (!q.value.trim()) saved.set(g, g.open); }));
 "##;
 
-/// Whether the Host is this machine by address (`localhost`, `127.0.0.1`,
-/// `[::1]`) rather than a container's name: the request is for the index.
+/// The index is at `kiri.local` and, in the legacy mode, loopback names.
 fn index_host(host: &str) -> bool {
-    parse_host_name(host).is_some_and(|n| n == "localhost" || n.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+    parse_host_name(host).is_some_and(|n| n == "kiri.local" || n == "localhost" || n.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 /// The 404 page for an unknown host, including the index list styles when
@@ -765,14 +1206,19 @@ fn serve_tls(tcp: TcpStream, engine: &Engine, config: Arc<rustls::ServerConfig>)
         return Ok(());
     }
     tcp.set_nodelay(true)?;
+    serve_tls_stream(DomainStream::new(File::from(OwnedFd::from(tcp)), None), engine, config, false)
+}
+
+fn serve_tls_stream(client: DomainStream, engine: &Engine, config: Arc<rustls::ServerConfig>, isolated: bool) -> io::Result<()> {
     let conn = rustls::ServerConnection::new(config).map_err(|e| io::Error::other(e.to_string()))?;
-    let mut tls = rustls::StreamOwned::new(conn, tcp);
-    let Some((head, guest)) = route(&mut tls, engine, "https")? else {
+    let mut tls = rustls::StreamOwned::new(conn, client);
+    let Some((head, guest)) = route(&mut tls, engine, "https", isolated)? else {
         tls.conn.send_close_notify();
         let _ = tls.flush();
         return Ok(());
     };
-    let mut container = std::fs::File::from(guest.fd.try_clone()?);
+    tls.sock.deadline = None;
+    let mut container = DomainStream::new(guest.file()?, None);
     container.write_all(&head)?;
     let (conn, sock) = (&mut tls.conn, &mut tls.sock);
     let mut buf = vec![0u8; 64 * 1024];
@@ -801,7 +1247,7 @@ fn serve_tls(tcp: TcpStream, engine: &Engine, config: Arc<rustls::ServerConfig>)
             conn.write_tls(sock)?;
         }
         let mut fds = [
-            libc::pollfd { fd: sock.as_raw_fd(), events: if client_open { libc::POLLIN } else { 0 }, revents: 0 },
+            libc::pollfd { fd: if client_open { sock.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: container.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         // SAFETY: two valid pollfds, owned for the call.
@@ -883,6 +1329,10 @@ pub(super) fn parse_host_name(host: &str) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
+fn isolated_host(host: &str) -> bool {
+    parse_host_name(host).is_some_and(|n| n == "kiri.local" || n.ends_with(".kiri.local"))
+}
+
 /// Whether a request's Host is a name for this machine itself: `localhost`,
 /// anything under `.localhost` (which always resolves to loopback), a
 /// `.kiri.local` name, or a loopback address. Another site's domain is not,
@@ -899,6 +1349,28 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{index_host, index_html, index_page, IndexEntry, candidates, choose, default_ports, Kind, Target};
+
+    #[test]
+    fn domain_request_has_an_absolute_deadline() {
+        use std::io::{Read, Write};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+        let (client, mut agent) = UnixStream::pair().unwrap();
+        agent.write_all(b"x").unwrap();
+        let mut client = super::DomainStream::new(std::fs::File::from(OwnedFd::from(client)), Some(Instant::now() + Duration::from_millis(20)));
+        let mut buf = [0; 2];
+        assert_eq!(client.read(&mut buf).unwrap(), 1);
+        assert_eq!(client.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn isolated_domain_sessions_are_bounded() {
+        let permits: Vec<_> = (0..kiri_proto::MAX_DOMAIN_SESSIONS).map(|_| super::DomainPermit::take().unwrap()).collect();
+        assert!(super::DomainPermit::take().is_none());
+        drop(permits);
+        assert!(super::DomainPermit::take().is_some());
+    }
 
     /// Back to the start: Kiri's routers return to 80 and 443 (or the
     /// environment's ports); a test copy's stop, unless the environment
@@ -953,6 +1425,28 @@ mod tests {
 
     fn t(label: Option<u16>, published: &[u16], exposed: &[u16]) -> Target {
         Target { ip: [0; 4], id: String::new(), label, published: published.to_vec(), exposed: exposed.to_vec() }
+    }
+
+    #[test]
+    fn isolated_hosts_do_not_claim_localhost() {
+        for host in ["kiri.local", "kiri.local:80", "Web.Shop.kiri.local."] {
+            assert!(super::isolated_host(host), "{host}");
+        }
+        for host in ["localhost", "127.0.0.1", "[::1]", "web.kiri.localhost", "kiri.local.example.com"] {
+            assert!(!super::isolated_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn isolated_ports_leave_the_guest_nat_pool_free() {
+        assert!(super::validate_vm_ports(80, 443).is_ok());
+        assert!(super::validate_vm_ports(61000, 443).is_err());
+    }
+
+    #[test]
+    fn vm_route_requires_the_gateway_source() {
+        assert!(super::vm_route_matches([127, 0, 0, 1], [127, 0, 0, 1]));
+        assert!(!super::vm_route_matches([127, 0, 0, 1], [192, 0, 2, 1]));
     }
 
     #[test]
@@ -1024,6 +1518,14 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(reset["http"]["port"], 80);
         assert_eq!(reset["https"]["port"], 443);
+        super::save_mode_at(&path, "isolated", no_env).unwrap();
+        super::save_ports(&path, 8080, 8443).unwrap();
+        assert_eq!(super::configured_mode_at(&path), "isolated");
+        super::reset_ports_at(&path).unwrap();
+        assert_eq!(super::configured_mode_at(&path), "isolated");
+        assert!(super::saved_port_at(&path, Kind::Http).is_none());
+        super::save_mode_at(&path, "legacy", no_env).unwrap();
+        assert_eq!(super::configured_mode_at(&path), "legacy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1073,7 +1575,7 @@ mod tests {
 
     #[test]
     fn index_is_for_this_machine_by_address() {
-        for yes in ["localhost", "LOCALHOST:8080", "127.0.0.1", "[::1]:80"] {
+        for yes in ["kiri.local", "localhost", "LOCALHOST:8080", "127.0.0.1", "[::1]:80"] {
             assert!(index_host(yes), "{yes}");
         }
         for no in ["", "web.kiri.local", "foo.localhost", "rebind.example.com", "192.168.1.10", "localhost:0"] {

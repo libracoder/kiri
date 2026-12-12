@@ -11,6 +11,7 @@ use crate::client;
 const USAGE: &str = "usage: kiri domains                          the routers' ports, and whether each runs
        kiri domains set [--http N] [--https N]   move them (no restart)
        kiri domains reset                    back to the ports a start gives (a test copy's: off)
+       kiri domains mode legacy|isolated     macOS only; takes effect after restarting Kiri
        --json, with any of them, prints the engine's answer as one line of JSON";
 
 #[derive(Debug, PartialEq)]
@@ -19,6 +20,7 @@ enum Cmd {
     /// A port left out keeps its current one.
     Set { http: Option<u16>, https: Option<u16> },
     Reset,
+    Mode(String),
 }
 
 fn port(flag: &str, v: Option<&str>) -> Result<u16, String> {
@@ -47,6 +49,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
             }
             Ok(Cmd::Set { http, https })
         }
+        Some("mode") if args.len() == 2 && matches!(args[1].as_str(), "legacy" | "isolated") => Ok(Cmd::Mode(args[1].clone())),
         _ => Err(USAGE.into()),
     }
 }
@@ -54,6 +57,17 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
 /// One line per router: its port and state, and the variable that fixes it.
 fn format(v: &Value) -> String {
     let mut out = String::new();
+    if let Some(mode) = v["mode"].as_str() {
+        out += &format!("Mode: {mode}");
+        if v["mode_env"].as_str().is_some() {
+            out += " (set by KIRI_DOMAIN_MODE)\n";
+        } else {
+            out.push('\n');
+        }
+        if let Some(configured) = v["configured_mode"].as_str().filter(|m| *m != mode && v["mode_env"].is_null()) {
+            out += &format!("Restart Kiri to apply {configured} mode.\n");
+        }
+    }
     for (name, key) in [("HTTP", "http"), ("HTTPS", "https")] {
         let r = &v[key];
         let port = r["port"].as_u64().map_or_else(|| "?".into(), |p| p.to_string());
@@ -97,6 +111,7 @@ fn run_with(args: &[String], alive: impl FnOnce() -> bool) -> io::Result<()> {
             }
             Cmd::Set { http, https } => crate::daemon::domains::set_ports_offline(http, https).map_err(io::Error::other)?,
             Cmd::Reset => crate::daemon::domains::reset_offline().map_err(io::Error::other)?,
+            Cmd::Mode(mode) => crate::daemon::domains::set_mode(&mode, false).map_err(io::Error::other)?,
         }
     } else {
         match cmd {
@@ -108,6 +123,7 @@ fn run_with(args: &[String], alive: impl FnOnce() -> bool) -> io::Result<()> {
                 answer(client::request("POST", "/kiri/domains", Some(&body))?)?
             }
             Cmd::Reset => answer(client::request("DELETE", "/kiri/domains", None)?)?,
+            Cmd::Mode(mode) => answer(client::request("POST", "/kiri/domains/mode", Some(&json!({"mode": mode})))?)?,
         }
     };
     if json {
@@ -132,6 +148,8 @@ mod tests {
     fn parses_show_set_and_reset() {
         assert_eq!(parse(&[]), Ok(Cmd::Show));
         assert_eq!(parse(&args("reset")), Ok(Cmd::Reset));
+        assert_eq!(parse(&args("mode isolated")), Ok(Cmd::Mode("isolated".into())));
+        assert_eq!(parse(&args("mode legacy")), Ok(Cmd::Mode("legacy".into())));
         assert_eq!(parse(&args("set --http 8080 --https 8443")), Ok(Cmd::Set { http: Some(8080), https: Some(8443) }));
         assert_eq!(parse(&args("set --https=8443")), Ok(Cmd::Set { http: None, https: Some(8443) }));
         assert_eq!(parse(&args("set --http 8080")), Ok(Cmd::Set { http: Some(8080), https: None }));
@@ -142,7 +160,7 @@ mod tests {
         assert_eq!(parse(&args("set --http 0")).unwrap_err(), "--http: not a port from 1 to 65535: 0");
         assert_eq!(parse(&args("set --https 70000")).unwrap_err(), "--https: not a port from 1 to 65535: 70000");
         assert_eq!(parse(&args("set --http")).unwrap_err(), "--http needs a port");
-        for bad in ["set", "set --port 80", "reset now", "show", "list", "set 8080"] {
+        for bad in ["set", "set --port 80", "reset now", "show", "list", "set 8080", "mode", "mode other", "mode isolated now"] {
             assert!(parse(&args(bad)).unwrap_err().starts_with("usage:"), "{bad}");
         }
     }

@@ -3605,6 +3605,11 @@ impl Engine {
         } else {
             *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::json!({"mode": "host-egress"});
         }
+        if super::domains::isolated()
+            && let Err(e) = super::domains::attach_vm(&vm, self.me.get().cloned().unwrap_or_default())
+        {
+            crate::diag::warn!("isolated container domains unavailable", error = e);
+        }
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm.clone());
         #[cfg(target_os = "linux")]
         if crate::node::node_mode() {
@@ -8386,7 +8391,7 @@ impl Engine {
     /// and its Compose project. Earliest `(created, id)` wins a
     /// domain two containers claim, as `route` resolves it.
     pub fn index(&self) -> Vec<super::domains::IndexEntry> {
-        let suffix = if super::dns::installed() { "kiri.local" } else { "kiri.localhost" };
+        let suffix = if super::domains::isolated() || super::dns::installed() { "kiri.local" } else { "kiri.localhost" };
         let mut v = self.each(|c| {
             if c.status != Status::Running || (c.spec.network_mode != "host" && c.ip.is_none()) {
                 return None;

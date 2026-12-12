@@ -47,6 +47,17 @@ impl Pipe {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DomainSide {
+    Ingress,
+    Backend,
+}
+
+struct DomainSession {
+    side: DomainSide,
+    at: std::time::Instant,
+}
+
 pub struct Relay {
     host: OwnedFd,
     target: Option<OwnedFd>,
@@ -56,6 +67,7 @@ pub struct Relay {
     up: Pipe,
     down: Pipe,
     pub dead: bool,
+    domain: Option<DomainSession>,
     udp: bool,
     /// The container's bytes go to the host in frames (`FRAMED_PORT`).
     framed: bool,
@@ -87,7 +99,7 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let host = unsafe { OwnedFd::from_raw_fd(fd) };
-    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, domain: None, udp: false, framed: false })
 }
 
 fn read_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
@@ -148,7 +160,9 @@ impl Relay {
     pub fn interest(&self, out: &mut Vec<libc::pollfd>) {
         let host_ev = if self.target.is_none() || (!self.up.eof && self.up.buf.len() < BUF) { libc::POLLIN } else { 0 }
             | if self.down.buf.is_empty() { 0 } else { libc::POLLOUT };
-        out.push(libc::pollfd { fd: self.host.as_raw_fd(), events: host_ev, revents: 0 });
+        if host_ev != 0 || self.domain.is_none() {
+            out.push(libc::pollfd { fd: self.host.as_raw_fd(), events: host_ev, revents: 0 });
+        }
         if let (Some(t), true) = (&self.target, self.udp) {
             out.push(libc::pollfd { fd: t.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             return;
@@ -160,8 +174,19 @@ impl Relay {
                 (if !self.down.eof && self.down.buf.len() < BUF { libc::POLLIN } else { 0 })
                     | if self.up.buf.is_empty() { 0 } else { libc::POLLOUT }
             };
-            out.push(libc::pollfd { fd: t.as_raw_fd(), events: ev, revents: 0 });
+            if ev != 0 || self.domain.is_none() {
+                out.push(libc::pollfd { fd: t.as_raw_fd(), events: ev, revents: 0 });
+            }
         }
+    }
+
+    pub fn domain_deadline(&self) -> Option<std::time::Instant> {
+        self.domain.as_ref().filter(|_| self.up.eof || self.down.eof || !self.up.buf.is_empty() || !self.down.buf.is_empty())
+            .map(|session| session.at + std::time::Duration::from_secs(300))
+    }
+
+    pub fn is_domain(&self, side: DomainSide) -> bool {
+        self.domain.as_ref().is_some_and(|session| session.side == side)
     }
 
     pub fn owns(&self, fd: RawFd) -> bool {
@@ -236,26 +261,31 @@ impl Relay {
             self.connected = true;
         }
         let host = self.host.as_raw_fd();
-        pump(host, target, &mut self.up, false)?;
-        pump(target, host, &mut self.down, self.framed)?;
+        let up = pump(host, target, &mut self.up, false)?;
+        let down = pump(target, host, &mut self.down, self.framed)?;
+        if (up || down) && let Some(session) = &mut self.domain {
+            session.at = std::time::Instant::now();
+        }
         Ok(())
     }
 }
 
 /// Moves bytes from `from` to `to` through `pipe`, passing EOF on as a
 /// half-close once everything read has been written.
-fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()> {
+fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<bool> {
+    let mut progress = false;
     if !pipe.eof && pipe.buf.len() < BUF {
         let read = if framed { read_frame_into(from, &mut pipe.buf, BUF) } else { read_into(from, &mut pipe.buf, BUF) };
         match read {
-            Ok(0) => pipe.eof = true,
-            Ok(_) => {}
+            Ok(0) => { pipe.eof = true; progress = true; }
+            Ok(_) => progress = true,
             Err(e) if would_block(&e) => {}
             Err(e) => return Err(e),
         }
     }
+    let before = pipe.buf.len();
     match write_from(to, &mut pipe.buf) {
-        Ok(()) => {}
+        Ok(()) => progress |= pipe.buf.len() < before,
         Err(e) if would_block(&e) => {}
         Err(e) => return Err(e),
     }
@@ -263,8 +293,9 @@ fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()>
         // SAFETY: half-closing a socket we own.
         unsafe { libc::shutdown(to, libc::SHUT_WR) };
         pipe.shut = true;
+        progress = true;
     }
-    Ok(())
+    Ok(progress)
 }
 
 /// Frames from the host become datagrams; datagrams become frames. A full
@@ -388,6 +419,203 @@ pub fn listen_host_bound(port: u16) -> io::Result<OwnedFd> {
     }
 }
 
+/// Private listeners reached through host-scoped published-port DNAT.
+pub struct DomainIngress {
+    listeners: [std::net::TcpListener; 2],
+    mappings: [super::netlink::Dnat; 2],
+    gateway: [u8; 4],
+}
+
+impl DomainIngress {
+    pub fn new(ip: [u8; 4], gateway: [u8; 4], http: u16, https: u16) -> io::Result<Self> {
+        if http == 0 || https == 0 || http == https || http >= 61000 || https >= 61000 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid domain ports"));
+        }
+        let bind = |port| -> io::Result<_> {
+            let listener = domain_listener(ip, [http, https])?;
+            let to_port = listener.local_addr()?.port();
+            Ok((listener, super::netlink::Dnat { udp: false, host_ip: ip, host_port: port, to_ip: ip, to_port }))
+        };
+        let (http, http_map) = bind(http)?;
+        let (https, https_map) = bind(https)?;
+        Ok(Self { listeners: [http, https], mappings: [http_map, https_map], gateway })
+    }
+
+    pub fn mappings(&self) -> &[super::netlink::Dnat] {
+        &self.mappings
+    }
+
+    pub fn interest(&self, fds: &mut Vec<libc::pollfd>) {
+        for listener in &self.listeners {
+            fds.push(libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+    }
+
+    pub fn owns(&self, fd: RawFd) -> bool {
+        self.listeners.iter().any(|l| l.as_raw_fd() == fd)
+    }
+
+    pub fn accept(&self, fd: RawFd, admitted: bool) -> Option<Relay> {
+        let i = self.listeners.iter().position(|l| l.as_raw_fd() == fd)?;
+        let (client, peer) = self.listeners[i].accept().ok()?;
+        if !admitted || peer.ip() != std::net::Ipv4Addr::from(self.gateway)
+            || !domain_original_destination(client.as_raw_fd(), &self.mappings[i])
+        {
+            return None;
+        }
+        let _ = client.set_nodelay(true);
+        domain_keepalive(client.as_raw_fd()).ok()?;
+        let client = OwnedFd::from(client);
+        sys::set_nonblocking(client.as_raw_fd()).ok()?;
+        let host = self.dial_host(i).ok()?;
+        Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, domain: Some(DomainSession { side: DomainSide::Ingress, at: std::time::Instant::now() }), udp: false, framed: false })
+    }
+
+    // The vsock stream only negotiates a private TCP callback. Carrying
+    // both data legs over vsock can stall Virtualization.framework.
+    fn dial_host(&self, kind: usize) -> io::Result<OwnedFd> {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        const TOKEN: usize = kiri_proto::DOMAIN_TOKEN_LEN;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let listener = domain_listener(self.mappings[kind].host_ip, [self.mappings[0].host_port, self.mappings[1].host_port])?;
+        let mut hello = [0; 2 + TOKEN * 2];
+        hello[..2].copy_from_slice(&listener.local_addr()?.port().to_be_bytes());
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut hello[2..])?;
+        let port = [kiri_proto::DOMAIN_HTTP_PORT, kiri_proto::DOMAIN_HTTPS_PORT][kind];
+        let control = super::transport::dial_within(port, Duration::from_millis(250))?;
+        let mut control = std::fs::File::from(control);
+        control.write_all(&hello)?;
+        let mut fds = [
+            libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: control.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let ms = deadline.saturating_duration_since(Instant::now()).as_millis() as _;
+        // SAFETY: polling two descriptors owned by this callback.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } <= 0 || fds[0].revents & libc::POLLIN == 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "domain callback unavailable"));
+        }
+        let (mut stream, peer) = listener.accept()?;
+        if peer.ip() != std::net::Ipv4Addr::from(self.gateway) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "domain callback peer"));
+        }
+        authenticate_domain_stream(&mut stream, hello[2..].try_into().expect("two tokens"), deadline)?;
+        drop(control);
+        stream.write_all(&[1])?;
+        stream.set_nonblocking(true)?;
+        Ok(OwnedFd::from(stream))
+    }
+}
+
+fn domain_listener(ip: [u8; 4], exclude: [u16; 2]) -> io::Result<std::net::TcpListener> {
+    for _ in 0..8 {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::from(ip), 0))?;
+        let port = listener.local_addr()?.port();
+        if !exclude.contains(&port) && port < 61000 {
+            listener.set_nonblocking(true)?;
+            return Ok(listener);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AddrInUse, "no free private domain relay port"))
+}
+
+fn domain_keepalive(fd: RawFd) -> io::Result<()> {
+    for (level, name, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 9),
+    ] {
+        // SAFETY: setting an integer socket option on an owned descriptor.
+        if unsafe { libc::setsockopt(fd, level, name, (&value as *const libc::c_int).cast(), std::mem::size_of_val(&value) as _) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn authenticate_domain_stream(
+    stream: &mut std::net::TcpStream,
+    tokens: &[u8; kiri_proto::DOMAIN_TOKEN_LEN * 2],
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    const TOKEN: usize = kiri_proto::DOMAIN_TOKEN_LEN;
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    domain_keepalive(stream.as_raw_fd())?;
+    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+    stream.write_all(&tokens[..TOKEN])?;
+    let mut token = [0; TOKEN];
+    let mut have = 0;
+    while have < TOKEN {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "domain relay timed out"));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let n = stream.read(&mut token[have..])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "domain relay closed"));
+        }
+        have += n;
+    }
+    if token != tokens[TOKEN..] {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "domain relay authentication"));
+    }
+    Ok(())
+}
+
+pub struct PendingDomainBackend {
+    listener: std::net::TcpListener,
+    gateway: [u8; 4],
+    target: ([u8; 4], u16),
+    tokens: [u8; kiri_proto::DOMAIN_TOKEN_LEN * 2],
+    pub expires: std::time::Instant,
+}
+
+impl PendingDomainBackend {
+    pub fn fd(&self) -> RawFd { self.listener.as_raw_fd() }
+
+    pub fn port(&self) -> io::Result<u16> { Ok(self.listener.local_addr()?.port()) }
+
+    pub fn accept(&self) -> io::Result<Relay> {
+        use std::time::{Duration, Instant};
+        let (mut stream, peer) = self.listener.accept()?;
+        if peer.ip() != std::net::Ipv4Addr::from(self.gateway) || Instant::now() >= self.expires {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "domain backend peer"));
+        }
+        authenticate_domain_stream(&mut stream, &self.tokens, self.expires.min(Instant::now() + Duration::from_millis(250)))?;
+        stream.set_nonblocking(true)?;
+        let target = connect(self.target.0, self.target.1)?;
+        domain_keepalive(target.as_raw_fd())?;
+        Ok(Relay { host: OwnedFd::from(stream), target: Some(target), connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, domain: Some(DomainSession { side: DomainSide::Backend, at: std::time::Instant::now() }), udp: false, framed: false })
+    }
+}
+
+impl DomainIngress {
+    pub fn backend(&self, ip: [u8; 4], port: u16, tokens: [u8; kiri_proto::DOMAIN_TOKEN_LEN * 2]) -> io::Result<PendingDomainBackend> {
+        if port == 0 { return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid domain backend port")); }
+        let listener = domain_listener(self.mappings[0].host_ip, [self.mappings[0].host_port, self.mappings[1].host_port])?;
+        Ok(PendingDomainBackend { listener, gateway: self.gateway, target: (ip, port), tokens, expires: std::time::Instant::now() + std::time::Duration::from_secs(2) })
+    }
+}
+
+/// Require DNAT to the configured ingress, since the router can reach
+/// containers across networks.
+fn domain_original_destination(fd: RawFd, mapping: &super::netlink::Dnat) -> bool {
+    // SAFETY: SO_ORIGINAL_DST fills the sockaddr_in owned here.
+    unsafe {
+        let mut dst: libc::sockaddr_in = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        const SO_ORIGINAL_DST: libc::c_int = 80;
+        libc::getsockopt(fd, libc::SOL_IP, SO_ORIGINAL_DST, (&mut dst as *mut libc::sockaddr_in).cast(), &mut len) == 0
+            && dst.sin_addr.s_addr.to_ne_bytes() == mapping.host_ip
+            && u16::from_be(dst.sin_port) == mapping.host_port
+    }
+}
+
 /// The host side listens on this vsock port for host-bound connections.
 pub const HOST_VSOCK_PORT: u32 = 1026;
 /// The host side listens on this vsock port for outbound TCP connections
@@ -508,6 +736,7 @@ pub fn accept_egress_with(
         up: Pipe::new(),
         down: Pipe::new(),
         dead: false,
+        domain: None,
         udp: false,
         framed: false,
     })
@@ -555,6 +784,7 @@ pub fn accept_host_bound_with(
         up: Pipe::new(),
         down: Pipe::new(),
         dead: false,
+        domain: None,
         udp: false,
         framed: false,
     })
@@ -615,12 +845,12 @@ impl Relay {
         if sys::set_nonblocking(host.as_raw_fd()).is_err() {
             return Relay::dead_one(client);
         }
-        Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false }
+        Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, domain: None, udp: false, framed: false }
     }
 
     /// A relay that only exists to close `fd` on the next sweep.
     pub fn dead_one(fd: OwnedFd) -> Relay {
-        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false }
+        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, domain: None, udp: false, framed: false }
     }
 }
 
@@ -727,7 +957,7 @@ pub fn accept_ssh_agent(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, domain: None, udp: false, framed: false })
 }
 
 /// The engine's own API, for containers that mount the docker socket
@@ -777,7 +1007,7 @@ pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, domain: None, udp: false, framed: false })
 }
 
 static VM_RELAYS_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -995,6 +1225,45 @@ fn vm_relays_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_connections_are_not_domain_ingress() {
+        use std::os::fd::AsRawFd;
+        let ingress = super::DomainIngress::new([127, 0, 0, 1], [127, 0, 0, 1], 80, 443).unwrap();
+        let listener = &ingress.listeners[0];
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        assert!(!super::domain_original_destination(conn.as_raw_fd(), &ingress.mappings[0]));
+    }
+
+    #[test]
+    fn domain_backend_requires_its_session_token() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let ingress = super::DomainIngress::new([127, 0, 0, 1], [127, 0, 0, 1], 80, 443).unwrap();
+        let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut tokens = [1; kiri_proto::DOMAIN_TOKEN_LEN * 2];
+        tokens[kiri_proto::DOMAIN_TOKEN_LEN..].fill(2);
+        let backend = ingress.backend([127, 0, 0, 1], target.local_addr().unwrap().port(), tokens).unwrap();
+        let connect = |token| {
+            let mut client = TcpStream::connect(backend.listener.local_addr().unwrap()).unwrap();
+            std::thread::spawn(move || {
+                let mut server = [0; kiri_proto::DOMAIN_TOKEN_LEN];
+                client.read_exact(&mut server).unwrap();
+                assert_eq!(server, [1; kiri_proto::DOMAIN_TOKEN_LEN]);
+                client.write_all(&[token; kiri_proto::DOMAIN_TOKEN_LEN]).unwrap();
+                client
+            })
+        };
+        let wrong = connect(3);
+        assert!(matches!(backend.accept(), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        drop(wrong.join().unwrap());
+        let right = connect(2);
+        let relay = backend.accept().unwrap();
+        let _client = right.join().unwrap();
+        assert!(relay.is_domain(super::DomainSide::Backend));
+        drop(relay);
+    }
+
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     /// The host relay takes connections redirected from the host's address

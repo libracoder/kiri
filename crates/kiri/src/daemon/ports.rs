@@ -65,7 +65,7 @@ static REMOTE_SESSIONS: Mutex<BTreeMap<IpAddr, usize>> = Mutex::new(BTreeMap::ne
 /// Guest ports the VM's kernel forwards published TCP ports on, one per
 /// binding: above Linux's ephemeral range (32768-60999), so never a port
 /// the guest picks for a connection of its own.
-const NAT_PORTS: std::ops::RangeInclusive<u16> = 61000..=65535;
+pub(super) const NAT_PORTS: std::ops::RangeInclusive<u16> = 61000..=65535;
 static NAT_IN_USE: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 /// A connect over the NAT network answers in well under a millisecond, or
 /// not at all when something else has its route. A SYN the network dropped
@@ -2091,7 +2091,7 @@ fn pass_on(copied: io::Result<()>) -> Shutdown {
 
 /// Either end of a relayed TCP connection: no read deadline, a write one, and
 /// keepalive.
-fn relayed_tcp(s: &TcpStream) -> io::Result<()> {
+pub(super) fn relayed_tcp(s: &TcpStream) -> io::Result<()> {
     s.set_nodelay(true)?;
     s.set_write_timeout(Some(TCP_STALL))?;
     #[cfg(target_os = "macos")]

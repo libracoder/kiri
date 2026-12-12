@@ -463,15 +463,25 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // Kiri Dev leaves *.kiri.local and ports 80 and 443 to the installed
     // Kiri, unless given ports of its own (Settings → Domains, or
     // KIRI_HTTP_PORT and KIRI_HTTPS_PORT).
-    let routers = !crate::flavor::dev() || domains::own_ports();
+    let isolated = domains::isolated();
+    let routers = !crate::flavor::dev() || domains::own_ports() || isolated;
     if crate::flavor::dev() {
         if !routers {
             diag::info!(format!("{}: container domains off (ports in Settings → Domains turn them on)", crate::flavor::APP));
         }
-    } else if let Err(e) = dns::start() {
+        // Integration tests can exercise the real scoped DNS stub on a
+        // separate unprivileged port, without changing the Mac's resolver.
+        if isolated && let Some(port) = std::env::var("KIRI_TEST_DOMAIN_DNS_PORT").ok().and_then(|s| s.parse::<u16>().ok()).filter(|p| *p >= 1024 && *p != dns::PORT)
+            && let Err(e) = dns::start(engine.clone(), port)
+        {
+            diag::warn!("test domain resolver off", error = e);
+        }
+    } else if let Err(e) = dns::start(engine.clone(), dns::PORT) {
         diag::warn!("*.kiri.local off", error = e);
     }
-    if routers {
+    if isolated {
+        diag::info!("isolated container domains use the VM's private endpoint");
+    } else if routers {
         match domains::start_tls(engine.clone()) {
             Ok(port) => diag::info!("HTTPS for container domains", port = port, trusted = tls::trusted()),
             Err(e) => diag::warn!("HTTPS for container domains off", error = e),

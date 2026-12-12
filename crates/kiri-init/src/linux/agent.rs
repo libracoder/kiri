@@ -110,6 +110,8 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     // The published ports the kernel forwards, by container (on a Linux
     // host; in the VM, TCP ones reached over the NAT network).
     let mut published: Vec<(String, super::netlink::Dnat)> = Vec::new();
+    let mut domain_ingress: Option<super::relay::DomainIngress> = None;
+    let mut domain_backends: Vec<super::relay::PendingDomainBackend> = Vec::new();
     let mut host_dns = HostDns::default();
     if host_process {
         host_dns.get();
@@ -229,6 +231,12 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         fds.push(libc::pollfd { fd: netns_lock.unwrap_or(-1), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: measuring.as_ref().map_or(-1, super::usage::Job::fd), events: libc::POLLIN, revents: 0 });
         super::copy::interest(&mut fds);
+        if let Some(ingress) = &domain_ingress {
+            ingress.interest(&mut fds);
+        }
+        for backend in &domain_backends {
+            fds.push(libc::pollfd { fd: backend.fd(), events: libc::POLLIN, revents: 0 });
+        }
         for r in &relays {
             r.interest(&mut fds);
         }
@@ -262,6 +270,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         }
         let wait = dns.timeout_ms();
         if wait >= 0 {
+            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        }
+        if let Some(deadline) = domain_backends.iter().map(|b| b.expires).chain(relays.iter().filter_map(|r| r.domain_deadline())).min() {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
         // Changes from the Mac still to raise: a few now, the rest after
@@ -335,6 +347,20 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     out.clear();
                     kiri_proto::encode_usage(&mut out, &lines);
                     outbox.send_urgent(conn_fd, &out)?;
+                }
+                continue;
+            }
+            if let Some(ingress) = domain_ingress.as_ref().filter(|i| i.owns(pfd.fd)) {
+                let admitted = relays.iter().filter(|r| !r.dead && r.is_domain(super::relay::DomainSide::Ingress)).count() < kiri_proto::MAX_DOMAIN_SESSIONS;
+                if let Some(r) = ingress.accept(pfd.fd, admitted) {
+                    relays.push(r);
+                }
+                continue;
+            }
+            if let Some(i) = domain_backends.iter().position(|b| b.fd() == pfd.fd) {
+                if let Ok(r) = domain_backends[i].accept() {
+                    domain_backends.swap_remove(i);
+                    relays.push(r);
                 }
                 continue;
             }
@@ -470,7 +496,9 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             }
         }
 
-        relays.retain(|r| !r.dead);
+        let now = std::time::Instant::now();
+        relays.retain(|r| !r.dead && r.domain_deadline().is_none_or(|d| d > now));
+        domain_backends.retain(|b| b.expires > now);
 
         // After the replies that arrived with this wake-up were read, so one
         // that came in just as its wait ran out is not thrown away.
@@ -729,6 +757,36 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     }
                     continue;
                 }
+                Ok(Msg::DomainIngress { http, https }) => {
+                    let lease = dhcp.as_ref().and_then(|d| d.lease.as_ref());
+                    match lease.filter(|_| !host_process) {
+                        Some(lease) => match super::relay::DomainIngress::new(lease.ip, lease.gateway, http, https)
+                            .and_then(|ingress| {
+                                net::publish_vm(&publications(&published, Some(&ingress)), lease.gateway)?;
+                                Ok(ingress)
+                            }) {
+                            Ok(ingress) => {
+                                domain_ingress = Some(ingress);
+                                Msg::Ack.encode(&mut out)
+                            }
+                            Err(e) => Msg::Error(&format!("domain ingress: {e}")).encode(&mut out),
+                        },
+                        None => Msg::Error("domain ingress needs a VM uplink").encode(&mut out),
+                    }
+                }
+                Ok(Msg::DomainTarget { ip, port, tokens }) => {
+                    let admitted = relays.iter().filter(|r| !r.dead && r.is_domain(super::relay::DomainSide::Backend)).count() + domain_backends.len() < kiri_proto::MAX_DOMAIN_SESSIONS;
+                    match domain_ingress.as_ref().filter(|_| admitted) {
+                        Some(ingress) => match ingress.backend(ip, port, tokens).and_then(|b| Ok((b.port()?, b))) {
+                            Ok((port, backend)) => {
+                                domain_backends.push(backend);
+                                Msg::DomainBackend { port }.encode(&mut out)
+                            }
+                            Err(e) => Msg::Error(&format!("domain backend: {e}")).encode(&mut out),
+                        },
+                        None => Msg::Error("domain backend unavailable").encode(&mut out),
+                    }
+                }
                 Ok(Msg::Publish(p)) => {
                     // In the VM: from the Mac over the NAT network (TCP only),
                     // or on loopback (127.0.0.1) so `--network host` containers
@@ -740,7 +798,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     } else {
                         let d = super::netlink::Dnat { udp: p.udp, host_ip: p.host_ip, host_port: p.host_port, to_ip: p.to_ip, to_port: p.to_port };
                         published.push((p.id.to_owned(), d));
-                        let all = published.iter().map(|(_, d)| *d).collect::<Vec<_>>();
+                        let all = publications(&published, domain_ingress.as_ref());
                         match if host_process { net::publish(&all) } else { net::publish_vm(&all, gateway.unwrap_or([0; 4])) } {
                             Ok(()) => Msg::Ack.encode(&mut out),
                             Err(e) => {
@@ -754,7 +812,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     let before = published.len();
                     published.retain(|(i, _)| i != id);
                     if published.len() != before {
-                        let all = published.iter().map(|(_, d)| *d).collect::<Vec<_>>();
+                        let all = publications(&published, domain_ingress.as_ref());
                         let gateway = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or([0; 4], |l| l.gateway);
                         if let Err(e) = if host_process { net::unpublish(&all) } else { net::publish_vm(&all, gateway) } {
                             eprintln!("kiri-init: unpublish {id}: {e}");
@@ -1108,6 +1166,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             outbox.send_urgent(conn_fd, &out)?;
         }
     }
+}
+
+fn publications(published: &[(String, super::netlink::Dnat)], ingress: Option<&super::relay::DomainIngress>) -> Vec<super::netlink::Dnat> {
+    published.iter().map(|(_, d)| *d).chain(ingress.into_iter().flat_map(|i| i.mappings().iter().copied())).collect()
 }
 
 fn encode_layer_inventory(layers_dir: &Path, out: &mut Vec<u8>) -> io::Result<()> {

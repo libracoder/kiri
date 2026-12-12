@@ -749,3 +749,20 @@ crates/kiri-win/src/detail.rs::pause_streams_with_active_logs_and_stats_does_not
 crates/kiri-win/src/k8s.rs::pause_logs_with_active_pod_log_does_not_deadlock	#1363	closing the Windows window to the tray with live Kubernetes pod logs active deadlocked the UI thread because k8s::pause_logs held the ACTIVE_LOGS MutexGuard across stop_logs_inner
 crates/kiri/src/daemon/proxy.rs::proxy_json_validates_bom_problems_example_and_private_save	#1384	proxy.json silently ignored UTF-8 BOMs, malformed JSON, unknown keys, control characters, and missing parent directories, and GET /kiri/proxy omitted the daemon proxy.json path and validation problems
 crates/kiri/src/proxy_cli.rs::human_output_redacts_passwords_and_notes_ignored_home_proxy_json	#1384	headless Linux hosts (kiri-lite) had no kiri proxy CLI to inspect, import, or configure the daemon proxy.json under /var/lib/kiri-daemon/.kiri/proxy.json or warn when ~/.kiri/proxy.json is ignored by kiri.service
+isolated-domain-http	#1311	The VM-side domain router must answer on port 80 without reserving the Mac port
+isolated-domain-no-host-bind	#1311	Isolated mode must leave host TCP ports 80 and 443 to independent servers
+isolated-domain-tls-index	#1311	The index at kiri.local must have a valid Kiri TLS certificate
+isolated-domain-bridge-denied	#1311	A bridge container must not reach the host-only domain router
+isolated-domain-hostnet-denied	#1311	A host-network container must not reach the host-only domain router
+crates/kiri-init/src/linux/relay.rs::direct_connections_are_not_domain_ingress	#1311	A direct connection to the private guest relay port must not be accepted as domain ingress
+crates/kiri/src/daemon/dns.rs::isolated_dns_advertises_only_the_live_endpoint	#1311	The scoped resolver must advertise the isolated endpoint or fail closed, not answer localhost
+isolated-domain-http-transfer	#1311	Large HTTP uploads and downloads must complete without stalling the VM
+isolated-domain-tls-transfer	#1311	Large HTTPS uploads and downloads must complete with the original TLS behavior
+isolated-domain-published-port	#1311	An independent explicit host port must still publish normally
+isolated-domain-port-move	#1311	Moving and resetting private domain ports must preserve isolated mode and live routing
+isolated-domain-native-index	#1311	A local-only apex record must resolve through the native macOS system resolver
+isolated-domain-parallel	#1311	Concurrent HTTP and TLS requests must not stall the private relays
+isolated-domain-cold-index	#1311	The unclaimed index alias must wake an idle VM without taking host ports
+crates/kiri-init/src/linux/relay.rs::domain_backend_requires_its_session_token	#1311	A guest-side private backend must reject a connection without the correct session token
+isolated-domain-websocket-http	#1311	HTTP domain upgrades must relay WebSocket frames in both directions
+isolated-domain-websocket-tls	#1311	HTTPS domain upgrades must preserve TLS and WebSocket frames in both directions

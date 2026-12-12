@@ -324,6 +324,16 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         // Settings → Domains: the container-domain routers' ports.
         ("GET", "/kiri/domains") => return reply(w, Ok(super::domains::report()), 200),
         ("POST", "/kiri/domains") => return reply(w, set_domain_ports(req, engine), 200),
+        ("POST", "/kiri/domains/mode") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return reply(w, Err(Error::BadRequest(format!("invalid JSON: {e}"))), 200),
+            };
+            let Some(mode) = body["mode"].as_str().filter(|m| matches!(*m, "legacy" | "isolated")) else {
+                return reply(w, Err(Error::BadRequest("mode must be legacy or isolated".into())), 200);
+            };
+            return reply(w, super::domains::set_mode(mode, true).map_err(Error::Conflict), 200);
+        }
         // Back to the ports a start gives (a test copy's routers stop).
         ("DELETE", "/kiri/domains") => return reply(w, super::domains::reset(engine).map_err(Error::Conflict), 200),
         // Settings → Resources → WSL integration: per-distro sockets in /mnt/wsl/kiri.
