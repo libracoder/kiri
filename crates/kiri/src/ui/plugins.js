@@ -34,7 +34,7 @@ const P = {
   only: { verified: true, folders: true },
   ptab: "overview",     // the plugin page's tab
   draft: {},            // id -> { key: value } typed and not saved
-  draftOff: {},         // id -> { place: on } switched and not saved
+  resave: {},           // id -> true: something changed while a save was out
   acct: {},             // id -> { state, who, detail, error, at } from settings.check
   actf: "all",          // activity filter
   actPage: 1,           // page on screen when the window holds every line itself (actLocal)
@@ -462,10 +462,7 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .plx-connect .form .btn{height:32px}
 .plx-connect .foot{color:var(--muted);font:400 var(--fs-small) var(--ui-font)}
 .plx-danger .btn.danger svg{fill:currentColor}
-.plx-savebar{display:none;position:sticky;bottom:8px;z-index:2;align-items:center;gap:8px;margin-top:8px;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--raised);box-shadow:0 8px 24px rgba(0,0,0,.25)}
-.plx-savebar.show{display:flex}
-.plx-savebar .t{flex:1;min-width:0;display:flex;align-items:center;gap:7px;color:var(--muted);font:500 var(--fs) var(--ui-font)}
-.plx-savebar .t.bad{color:var(--red-text)} .plx-savebar .t svg{width:14px;height:14px;fill:currentColor}
+.plx-saving{color:var(--muted);font:500 11px var(--ui-font);margin-inline-start:7px}
 .plx-perm{display:flex;align-items:flex-start;gap:12px;padding:12px 14px}
 .plx-perm>.t{flex:1;min-height:26px}
 .plx-ov{display:grid;grid-template-columns:minmax(0,1fr) 200px;gap:28px}
@@ -1089,10 +1086,6 @@ function changedVals(p) {
   }
   return out;
 }
-function changedPlaces(p) {
-  const d = P.draftOff[p.id] || {};
-  return Object.keys(d).filter((k) => d[k] !== placeOn(p, k));
-}
 // A typed secret doesn't outlive the screen it was typed on.
 function dropSecrets(id) {
   const d = P.draft[id], p = P.byId[id];
@@ -1101,7 +1094,6 @@ function dropSecrets(id) {
 }
 function dropEditing(id) { for (const k of [...P.editing]) if (!id || k.startsWith(`${id}|`)) P.editing.delete(k); }
 function dropSecretsExcept(keep) { for (const id of Object.keys(P.draft)) if (id !== keep) dropSecrets(id); }
-const changeCount = (p) => Object.keys(changedVals(p)).length + changedPlaces(p).length;
 
 function placeRows(p) {
   const pl = p.places || {}, rows = [];
@@ -1129,10 +1121,14 @@ function addsOf(p) {
 }
 const runsIn = (p) => (p.runs === "container" ? "a container" : p.runs === "wasm" ? "WebAssembly" : "");
 
+// Text is saved with the Save beside its field (or Enter); switches and choices save as they change.
+function saveBtn(p, changed) {
+  return `<button type="submit" class="btn sm primary" ${changed && !P.saving[p.id] ? "" : "disabled"}>Save</button>`;
+}
 function secretCtl(p, f, d) {
   const k = plEsc(f.key);
   if (!f.set || P.replacing === `${p.id}|${f.key}`) {
-    return `<input class="field mono" type="password" data-plfield="${k}" data-plsecret="1" autocomplete="off" spellcheck="false" placeholder="${f.set ? `Paste the new ${plEsc((f.label || "secret").toLowerCase())}` : `Paste your ${plEsc((f.label || "secret").toLowerCase())}`}" style="width:210px">${f.set ? `<button type="button" class="btn sm" data-plxreplace="">Cancel</button>` : ""}`;
+    return `<input class="field mono" type="password" data-plfield="${k}" data-plsecret="1" autocomplete="off" spellcheck="false" placeholder="${f.set ? `Paste the new ${plEsc((f.label || "secret").toLowerCase())}` : `Paste your ${plEsc((f.label || "secret").toLowerCase())}`}" style="width:210px">${f.set ? `<button type="button" class="btn sm" data-plxreplace="">Cancel</button>` : ""}${saveBtn(p, f.key in d && !!d[f.key])}`;
   }
   return `<span class="plx-secret"><span aria-hidden="true">••••••••••</span><span class="kc">${ic("lock")}Saved</span></span><button type="button" class="btn sm" data-plxreplace="${k}">Replace</button>`;
 }
@@ -1147,14 +1143,15 @@ function fieldCtl(p, f, vals, d) {
   const open = !saved || P.editing.has(`${p.id}|${f.key}`) || f.key in d || !!(P.setErrors[p.id] || {})[f.key];
   if (!open) return `<span class="plx-val ${f.type === "number" ? "" : "m"}" title="${plEsc(f.value)}">${plEsc(f.value)}</span><button type="button" class="btn sm" data-plxedit="${k}" aria-label="Edit ${plEsc(f.label)}">Edit</button>`;
   const cancel = saved ? `<button type="button" class="btn sm" data-plxeditx="${k}">Cancel</button>` : "";
-  if (f.type === "number") return `<input class="field" type="text" inputmode="decimal" data-plnum="1" data-plfield="${k}" value="${plEsc(v ?? "")}" style="width:84px;text-align:end">${cancel}`;
-  return `<input class="field" type="${f.type === "url" ? "url" : "text"}" data-plfield="${k}" value="${plEsc(v ?? "")}" spellcheck="false" style="width:210px">${cancel}`;
+  const save = saveBtn(p, f.key in d);
+  if (f.type === "number") return `<input class="field" type="text" inputmode="decimal" data-plnum="1" data-plfield="${k}" value="${plEsc(v ?? "")}" style="width:84px;text-align:end">${cancel}${save}`;
+  return `<input class="field" type="${f.type === "url" ? "url" : "text"}" data-plfield="${k}" value="${plEsc(v ?? "")}" spellcheck="false" style="width:210px">${cancel}${save}`;
 }
 function fieldRow(p, f, vals, d, errs) {
   const changed = f.type !== "secret" && f.key in d && JSON.stringify(d[f.key]) !== JSON.stringify(f.value);
   const link = f.link ? ` <button type="button" class="lnk" data-plgo="url:${plEsc(f.link)}" data-plowner="${plEsc(p.id)}">Make one ${ic("arrowupright")}</button>` : "";
   return `<div class="plx-frow ${Object.keys(f.when || {}).length ? "sub" : ""}">
-    <div class="lab"><div class="t">${plEsc(f.label)}${changed ? `<span class="plx-dot info" title="Changed"></span>` : ""}</div>${f.help || link ? `<div class="d">${plEsc(f.help || "")}${link}</div>` : ""}
+    <div class="lab"><div class="t">${plEsc(f.label)}${f.key in (P.saving[p.id]?.vals || {}) ? `<span class="plx-saving">Saving…</span>` : changed ? `<span class="plx-dot info" title="Changed"></span>` : ""}</div>${f.help || link ? `<div class="d">${plEsc(f.help || "")}${link}</div>` : ""}
       ${errs[f.key] ? `<div class="plerr">${plEsc(errs[f.key])}</div>` : ""}</div>
     <div class="ctl">${fieldCtl(p, f, vals, d)}</div></div>`;
 }
@@ -1207,19 +1204,16 @@ function settingsTabHTML(p) {
     return `<div class="plx-gt"><h5>${plEsc(g.title)}</h5>${g.help ? `<span>${plEsc(g.help)}</span>` : ""}</div>
       <div class="plx-box">${gf.map((f) => fieldRow(p, f, vals, d, errs)).join("")}</div>`;
   }).join("");
-  const places = placeRows(p), off = P.draftOff[p.id] || {};
-  const n = changeCount(p), saving = !!P.saving[p.id], bad = Object.keys(errs).length > 0;
+  const places = placeRows(p);
   const live = Object.keys(p.shares || {}).length;
   const secrets = (p.settings || []).filter((f) => f.type === "secret" && f.set).length;
-  const connectOnly = needsSetup(p) && n === 1 && af && af.key in changedVals(p);
-  const service = p.account?.service || p.name;
   return `<div class="plx-set">
     ${accountHTML(p, d, errs)}
     ${boxes}
     ${!af && !boxes ? `<div class="plx-box"><div class="plx-frow"><div class="lab"><div class="t">No settings</div><div class="d">${plEsc(p.name)} works as it is. What it can do is on Permissions.</div></div></div></div>` : ""}
     ${places.length ? `<div class="plx-gt"><h5>In Kiri</h5><span>Where ${plEsc(p.name)} shows up. Turning one off hides it; the plugin isn't asked.</span></div>
     <div class="plx-box">${places.map((x) => {
-      const on = x.key in off ? off[x.key] : placeOn(p, x.key);
+      const on = placeOn(p, x.key);
       return `<div class="plx-frow"><span class="plx-pico">${ic(x.icon)}</span>
         <div class="lab"><div class="t">${plEsc(x.t)}</div><div class="d">${plEsc(x.d)}</div></div>
         <div class="ctl"><button type="button" class="plswitch" role="switch" aria-checked="${on ? "true" : "false"}" aria-label="${plEsc(x.t)}" data-plxplace="${x.key}"></button></div></div>`;
@@ -1227,11 +1221,6 @@ function settingsTabHTML(p) {
     <div class="plx-gt"><h5>Remove</h5></div>
     <div class="plx-box plx-danger"><div class="plx-frow"><div class="lab"><div class="t">Remove ${plEsc(p.name)}</div><div class="d">${live ? `Stops ${live} share${live === 1 ? "" : "s"}. ` : ""}Its settings${secrets ? " and saved secrets" : ""} are deleted.</div></div>
       <div class="ctl"><button type="button" class="btn sm danger" data-plrm="${plEsc(p.id)}">${ic("trash")}Remove</button></div></div></div>
-    <div class="plx-savebar ${(n && !connectOnly) || saving ? "show" : ""}" role="status">
-      <span class="t ${bad && !saving ? "bad" : ""}">${saving ? `Checking with ${plEsc(service)}…` : bad ? `${ic("warncircle")}${plEsc(service)} turned down ${Object.keys(errs).length === 1 ? "1 setting" : `${Object.keys(errs).length} settings`}` : `<span class="plx-dot info"></span>${n} change${n === 1 ? "" : "s"} not saved`}</span>
-      <button type="button" class="btn sm" data-plxdiscard="${plEsc(p.id)}" ${saving ? "disabled" : ""}>Discard</button>
-      <button type="submit" class="btn sm primary" ${saving ? "disabled" : ""}>Save</button>
-    </div>
   </div>`;
 }
 
@@ -1326,30 +1315,52 @@ function checkAccount(p, quiet) {
     done({ state: "bad", error: String(res?.error || errs[0] || "") });
   }).catch((e) => done({ state: "bad", error: String(e?.message || e) }));
 }
-function saveSettings(id) {
+function plToast(kind, text) { if (typeof toast === "function") toast(kind, text); }
+// Where a plugin shows up is Kiri's own setting: a switch takes effect at once.
+function setPlace(id, k, on) {
+  if (k === "pin") { if (on) P.pinned.add(id); else P.pinned.delete(id); } else if (on) P.hidden.delete(`${id}:${k}`); else P.hidden.add(`${id}:${k}`);
+  savePinned(); saveHidden(); renderSidebar(); renderStatusNotes();
+  plToast("ok", "Saved");
+  render();
+}
+// Send what changed to the plugin. `only` names the settings to send (a switch
+// or a choice saves itself and leaves half-typed text alone).
+function saveSettings(id, only) {
   const p = P.byId[id];
-  if (!p || P.saving[id]) return;
-  const vals = changedVals(p), places = changedPlaces(p), off = P.draftOff[id] || {};
+  if (!p) return;
+  if (P.saving[id]) { P.resave[id] = true; return render(); }
+  let vals = changedVals(p);
+  if (only) {
+    // A choice that brings up a setting still to be filled in (Named needs a Domain)
+    // waits for it: the two are saved together with that setting's Save.
+    const now = valsOf(p);
+    const waits = (p.settings || []).some((f) => f.when && only.some((k) => k in f.when) && settingVisible(f, now)
+      && (f.type === "secret" ? !f.set : f.value == null || String(f.value) === ""));
+    if (waits) return render();
+    vals = Object.fromEntries(Object.entries(vals).filter(([k]) => only.includes(k)));
+  }
   // A number field that doesn't hold a number is turned down here; nothing is sent.
   const notNum = Object.keys(vals).filter((k) => fieldOf(p, k)?.type === "number" && Number.isNaN(vals[k]));
   if (notNum.length) {
     P.setErrors[id] = Object.fromEntries(notNum.map((k) => [k, "Enter a number"]));
     return render();
   }
-  for (const k of places) {
-    if (k === "pin") { if (off[k]) P.pinned.add(id); else P.pinned.delete(id); } else if (off[k]) P.hidden.delete(`${id}:${k}`); else P.hidden.add(`${id}:${k}`);
-  }
-  if (places.length) { savePinned(); saveHidden(); renderSidebar(); renderStatusNotes(); }
-  delete P.draftOff[id];
-  if (!Object.keys(vals).length) dropEditing(id);
-  if (Object.keys(vals).length) {
-    P.setErrors[id] = {};
-    const mine = (P.saving[id] = { at: Date.now(), vals });
-    sendPlugin("set", id, vals);
-    // The app answers every save; this is for an answer that never comes.
-    setTimeout(() => { if (P.saving[id] === mine) { delete P.saving[id]; render(); } }, 90000);
-  }
+  if (!Object.keys(vals).length) { if (!only) dropEditing(id); return render(); }
+  P.setErrors[id] = {};
+  const mine = (P.saving[id] = { at: Date.now(), vals });
+  sendPlugin("set", id, vals);
+  // The app answers every save; this is for an answer that never comes.
+  setTimeout(() => { if (P.saving[id] === mine) { delete P.saving[id]; delete P.resave[id]; render(); } }, 90000);
   render();
+}
+// A switch or a choice that changed while a save was out is sent once that save is answered.
+function saveQueued(id) {
+  if (!P.resave[id]) return;
+  delete P.resave[id];
+  const p = P.byId[id], d = P.draft[id] || {};
+  if (!p) return;
+  const keys = Object.keys(d).filter((k) => { const f = fieldOf(p, k); return f && (f.type === "switch" || f.type === "choice"); });
+  if (keys.length) saveSettings(id, keys);
 }
 // After a save the account is checked again, once the plugin list shows the saved key.
 function recheckSaved() {
@@ -1359,14 +1370,6 @@ function recheckSaved() {
     delete P.recheck[id];
     if (p && P.set === id && P.ptab === "settings") checkAccount(p, false);
   }
-}
-function discardSettings(id) {
-  delete P.draft[id];
-  delete P.draftOff[id];
-  P.setErrors[id] = {};
-  P.replacing = "";
-  dropEditing(id);
-  render();
 }
 // The settings page is redrawn with the rest of the window: keep the field
 // being typed in, its caret and the scroll position across a redraw.
@@ -2497,18 +2500,19 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t("form[data-plsettings] [data-plxset]"))) {
     ev.stopPropagation();
-    draftOf(P.set)[el.dataset.plxset] = el.dataset.v;
-    return render();
+    const k = el.dataset.plxset, f = fieldOf(P.byId[P.set], k);
+    if (f && JSON.stringify(f.value) === JSON.stringify(el.dataset.v)) delete draftOf(P.set)[k]; else draftOf(P.set)[k] = el.dataset.v;
+    return saveSettings(P.set, [k]);
   }
   if ((el = t("form[data-plsettings] [data-plxsw]"))) {
     ev.stopPropagation();
-    draftOf(P.set)[el.dataset.plxsw] = el.getAttribute("aria-checked") !== "true";
-    return render();
+    const k = el.dataset.plxsw, f = fieldOf(P.byId[P.set], k), v = el.getAttribute("aria-checked") !== "true";
+    if (f && !!f.value === v) delete draftOf(P.set)[k]; else draftOf(P.set)[k] = v;
+    return saveSettings(P.set, [k]);
   }
   if ((el = t("form[data-plsettings] [data-plxplace]"))) {
     ev.stopPropagation();
-    (P.draftOff[P.set] ||= {})[el.dataset.plxplace] = el.getAttribute("aria-checked") !== "true";
-    return render();
+    return setPlace(P.set, el.dataset.plxplace, el.getAttribute("aria-checked") !== "true");
   }
   if ((el = t("[data-plxedit]"))) {
     ev.stopPropagation();
@@ -2542,7 +2546,6 @@ document.addEventListener("click", (ev) => {
     return;
   }
   if ((el = t("[data-plxsave]"))) { ev.stopPropagation(); return saveSettings(el.dataset.plxsave); }
-  if ((el = t("[data-plxdiscard]"))) { ev.stopPropagation(); return discardSettings(el.dataset.plxdiscard); }
   if (t("[data-stab]")) { P.set = null; dropSecretsExcept(""); }
   if ((el = t("[data-plfilter]"))) {
     ev.stopPropagation();
@@ -2673,7 +2676,12 @@ document.addEventListener("change", (ev) => {
     P.actSize = ACT_SIZES.includes(+size.value) ? +size.value : ACT_SIZES[0];
     return turnActivityPage(1);
   }
-  if (draftInput(ev)) render();
+  if (draftInput(ev)) {
+    // A dropdown saves as it changes; typed text waits for its Save.
+    const el = ev.target.closest("[data-plfield]");
+    if (el.tagName === "SELECT") return saveSettings(P.set, [el.dataset.plfield]);
+    render();
+  }
 }, true);
 document.addEventListener("input", (ev) => {
   if (draftInput(ev)) return render(); // the field, its caret and the scroll position are kept
@@ -2837,8 +2845,19 @@ function onEvent(e) {
       break;
     case "plugin-settings-error":
       if (!e.id) break;
+      const sent = P.saving[e.id]?.vals || {}, p = P.byId[e.id], d = P.draft[e.id] || {};
       delete P.saving[e.id];
-      P.setErrors[e.id] = e.errors && typeof e.errors === "object" ? e.errors : {};
+      const errs = (P.setErrors[e.id] = e.errors && typeof e.errors === "object" ? { ...e.errors } : {});
+      // A switch or a choice that wasn't saved goes back to what is saved; typed text stays to be fixed.
+      const back = [];
+      // (Kept when the plugin points at another setting that is on screen to be fixed.)
+      const isPick = (k) => { const f = p && fieldOf(p, k); return !!f && (f.type === "switch" || f.type === "choice"); };
+      const elsewhere = Object.keys(errs).some((k) => !isPick(k) && p && fieldOf(p, k) && settingVisible(fieldOf(p, k), valsOf(p)));
+      for (const k of Object.keys(sent)) if (isPick(k) && (errs[k] || !elsewhere)) { delete d[k]; back.push(k); }
+      const said = back.map((k) => errs[k]).find((x) => typeof x === "string") || Object.values(errs).find((x) => typeof x === "string");
+      for (const k of back) delete errs[k];
+      plToast("error", said ? `Not saved: ${said}` : `${p?.name || "The plugin"} didn't save that. Try again.`);
+      saveQueued(e.id);
       render();
       break;
     case "plugin-settings-saved": {
@@ -2853,6 +2872,8 @@ function onEvent(e) {
       delete P.acct[e.id];
       P.recheck[e.id] = true;
       recheckSaved();
+      plToast("ok", "Saved");
+      saveQueued(e.id);
       render();
       break;
     }
