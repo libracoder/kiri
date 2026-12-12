@@ -386,7 +386,7 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .plx .nm>span:first-child,.plx-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .plx-name{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;min-width:0;text-align:start}
 .plx-name:focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:3px}
-.plx-vf{display:inline-flex;flex:none} .plx-vf svg{width:13px;height:13px;fill:var(--blue-light)}
+.plx-vf{display:inline-flex;align-items:center;gap:4px;flex:none;white-space:nowrap;padding:3px 8px 3px 6px;border-radius:999px;color:var(--moss);background:color-mix(in srgb,var(--moss) 14%,transparent);font:500 var(--fs-small)/1 var(--ui-font)} .plx-vf svg{width:13px;height:13px;fill:currentColor;flex:none}
 .plx .sub{display:flex;align-items:center;gap:6px;min-width:0;color:var(--muted);font:400 var(--fs-small)/1.4 var(--ui-font);white-space:nowrap;overflow:hidden}
 .plx .sub i{font-style:normal;color:var(--faint)}
 .plx .sub>span{overflow:hidden;text-overflow:ellipsis}
@@ -411,7 +411,7 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .plx-dhead .hd{min-width:0;flex:1 1 180px;display:grid;gap:4px}
 .plx-dhead h3{display:flex;align-items:center;gap:6px;font:600 var(--fs-title)/1.2 var(--ui-font);margin:0;min-width:0}
 .plx-dhead h3>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.plx-dhead h3 .plx-vf svg{width:16px;height:16px}
+.plx-dhead h3 .plx-vf svg{width:15px;height:15px}
 .plx-dhead .r{display:flex;align-items:center;gap:10px;flex:none}
 .plx-pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:7px;color:var(--muted);font:500 var(--fs-small) var(--ui-font);white-space:nowrap}
 .plx-banner{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid color-mix(in srgb,var(--sun) 45%,var(--line));background:color-mix(in srgb,var(--sun) 8%,transparent);color:var(--text);font:400 var(--fs) var(--ui-font)}
@@ -885,7 +885,9 @@ function matchesFilter(p, filter, q) {
 
 /* ---------- Plugins page and plugin page (design: plugins-page-and-settings) ---------- */
 const SEARCH_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>`;
-const vfTick = (on) => (on ? `<span class="plx-vf" title="Signed and verified">${ic("checkcircle")}</span>` : "");
+// A seal and the word, for a plugin signed by its publisher and checked by Kiri.
+const VF_SEAL = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1l2 1.2 2.3-.1.9 2.1 1.9 1.3-.5 2.3.5 2.3-1.9 1.3-.9 2.1-2.3-.1L8 15l-2-1.3-2.3.1-.9-2.1L.9 10.4l.5-2.3-.5-2.3 1.9-1.3.9-2.1 2.3.1L8 1zm-.9 9.6l4-4-1-1-3 3-1.3-1.3-1 1 2.3 2.3z"/></svg>`;
+const vfTick = (on) => (on ? `<span class="plx-vf" title="Signed by its publisher and checked by Kiri">${VF_SEAL}Verified</span>` : "");
 const toneDot = (tone) => (tone && tone !== "plain" ? `<span class="plx-dot ${toneOf(tone)}"></span>` : "");
 const labelOf = (x) => x?.label || x?.name || x?.id || "";
 const toneOf = (t) => (Object.hasOwn(TONE, t) ? TONE[t] : "");
