@@ -24,12 +24,14 @@ if [ ! -x /opt/cni/bin/bridge ] || [ ! -x /opt/cni/bin/portmap ] || [ ! -x /opt/
   mkdir -p /opt/cni/bin
   tmp_cni=$(mktemp)
   curl -fsSL "https://github.com/containernetworking/plugins/releases/download/${CNI_VERSION}/cni-plugins-linux-${go_arch}-${CNI_VERSION}.tgz" -o "$tmp_cni"
-  tar -xzf "$tmp_cni" -C /opt/cni/bin
+  tar --no-same-owner -xzf "$tmp_cni" -C /opt/cni/bin
+  chmod -R go-w /opt/cni/bin
   rm -f "$tmp_cni"
 fi
 
 if [ ! -d /etc/cni/net.d ] || [ -z "$(ls -A /etc/cni/net.d 2>/dev/null)" ]; then
   mkdir -p /etc/cni/net.d
+  chmod 0755 /etc/cni/net.d
   cat > /etc/cni/net.d/10-kiri-bridge.conflist <<'EOF'
 {
   "cniVersion": "1.0.0",

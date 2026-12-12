@@ -243,8 +243,8 @@ pub fn write_view(dir: &Path, passwd: Option<&[u8]>, group: Option<&[u8]>) -> io
         }
     }
     set_mode(&etc, 0o500)?;
-    set_mode(&tmp, 0o500)?;
-    fs::rename(&tmp, dir)
+    fs::rename(&tmp, dir)?;
+    set_mode(dir, 0o500)
 }
 
 /// An empty writable directory: what an unpacker's extraction snapshot

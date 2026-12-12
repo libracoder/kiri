@@ -15046,10 +15046,28 @@ mod internal_port_isolation_tests {
         }
         assert_eq!(publish_calls.load(Ordering::SeqCst), 1, "must not rebind onto internal int-net");
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        TcpListener::bind(("127.0.0.1", bound_port)).expect("listener must be unbound on host");
+        bind_loopback_with_retry(bound_port).expect("listener must be unbound on host");
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Binds `127.0.0.1:<port>`, retrying briefly on `AddrInUse` when `port != 0`
+    /// because an unrelated parallel test using `libc::fork()` without `exec`
+    /// can momentarily hold a duplicate of a just-closed listener fd.
+    fn bind_loopback_with_retry(port: u16) -> io::Result<TcpListener> {
+        let mut last = TcpListener::bind(("127.0.0.1", port));
+        if port == 0 {
+            return last;
+        }
+        for _ in 0..25 {
+            if last.is_ok() {
+                return last;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            last = TcpListener::bind(("127.0.0.1", port));
+        }
+        last
     }
 
     #[test]
@@ -15068,7 +15086,7 @@ mod internal_port_isolation_tests {
                 attach: Box::new(|_, _, _, _| Ok(())),
                 detach: Box::new(|_, _, _, _| Ok(())),
                 publish: Box::new(move |_, ports, target_ip, default_ip| {
-                    let listener = TcpListener::bind(("127.0.0.1", ports[0].host_port))?;
+                    let listener = bind_loopback_with_retry(ports[0].host_port)?;
                     let bound_port = listener.local_addr()?.port();
                     recorded_c.lock().unwrap().push((target_ip, bound_port, default_ip));
                     let bound = ports.iter().map(|b| (b.clone(), "127.0.0.1".into(), bound_port)).collect();
@@ -15189,7 +15207,7 @@ mod internal_port_isolation_tests {
         engine.disconnect("open-net", &id).unwrap();
         assert!(engine.lock().containers[&id].forwards.is_none());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        TcpListener::bind(("127.0.0.1", bound_port)).expect("host port unbound after open-net disconnect");
+        bind_loopback_with_retry(bound_port).expect("host port unbound after open-net disconnect");
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
@@ -17628,6 +17646,12 @@ mod random_tests {
             // random_hex and _exit.
             let pid = unsafe { libc::fork() };
             if pid == 0 {
+                #[cfg(target_os = "linux")]
+                // SAFETY: drop inherited test sockets/pipes immediately so this
+                // short-lived child never holds another parallel test's port.
+                unsafe {
+                    libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+                }
                 let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
                 // SAFETY: on this (child) process only.
                 unsafe {

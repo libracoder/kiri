@@ -241,7 +241,7 @@ t "ctr t start --null-io -d" "" c3 t start --null-io -d "$p3-e"
 t "ctr t ls: running" "RUNNING" c3 t ls
 f "ctr c rm refused while the task runs" "non stopped" c3 c rm "$p3-e"
 t "ctr t kill" "" c3 t kill -s SIGKILL "$p3-e"
-for i in 1 2 3 4 5 6 7 8 9 10; do c3 t ls 2>/dev/null | grep -q STOPPED && break; sleep 0.5; done
+for _ in 1 2 3 4 5 6 7 8 9 10; do c3 t ls 2>/dev/null | grep -q STOPPED && break; sleep 0.5; done
 t "ctr t ls: stopped" "STOPPED" c3 t ls
 t "ctr t rm" "" c3 t rm "$p3-e"
 t "ctr c rm" "" c3 c rm "$p3-e"
@@ -325,7 +325,7 @@ t "ctr t metrics: memory" "memory.usage" c4 t metrics "$p4-e"
 t "ctr t metrics: pids" "pids.current" c4 t metrics "$p4-e"
 f "ctr t checkpoint: not supported" "not" c4 t checkpoint "$p4-e"
 t "ctr t kill" "" c4 t kill -s SIGKILL "$p4-e"
-for i in 1 2 3 4 5 6 7 8 9 10; do c4 t ls 2>/dev/null | grep -q STOPPED && break; sleep 0.5; done
+for _ in 1 2 3 4 5 6 7 8 9 10; do c4 t ls 2>/dev/null | grep -q STOPPED && break; sleep 0.5; done
 t "ctr t rm" "" c4 t rm "$p4-e"
 t "ctr c rm" "" c4 c rm "$p4-e"
 c4 images rm --sync "$SMALL" >/dev/null 2>&1
@@ -369,7 +369,7 @@ t "crictl stats" "c " crictl stats --id "$cid"
 port=$(( (RANDOM % 2000) + 42000 ))
 "$CRICTL" --runtime-endpoint "$CRI_ENDPOINT" port-forward "$pod" "$port:8080" >/dev/null 2>&1 &
 pf=$!
-for i in 1 2 3 4 5 6 7 8 9 10; do curl -s "http://127.0.0.1:$port/hostname" >/dev/null 2>&1 && break; sleep 0.5; done
+for _ in 1 2 3 4 5 6 7 8 9 10; do curl -s "http://127.0.0.1:$port/hostname" >/dev/null 2>&1 && break; sleep 0.5; done
 t "crictl port-forward (SPDY)" "smoke5" curl -s "http://127.0.0.1:$port/hostname"
 kill $pf 2>/dev/null; wait $pf 2>/dev/null
 t "host PID namespace pod starts and stops" "" sh -c "sed 's/\"linux\":{}/\"linux\":{\"security_context\":{\"namespace_options\":{\"pid\":2}}}/; s/kiri-smoke-/kiri-smoke-pid-/' '$tmp5/pod.json' > '$tmp5/pod2.json'; hp=\$('$CRICTL' --runtime-endpoint '$CRI_ENDPOINT' runp '$tmp5/pod2.json') && '$CRICTL' --runtime-endpoint '$CRI_ENDPOINT' stopp \"\$hp\" && '$CRICTL' --runtime-endpoint '$CRI_ENDPOINT' rmp \"\$hp\""
