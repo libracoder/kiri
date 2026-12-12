@@ -13,9 +13,15 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1073 (follow-up) Guest kernel: hold cached dentry across `kiri_event` lookup so `fuse_notify_replaced` fires (unreleased)
+- Fixes: #1073 (`kiri_drop_dentry` sets `DCACHE_OP_DELETE` via `fuse_invalidate_entry_cache` when `fc->delete_stale` is true on virtiofs; calling `dput(cached)` before `vfs_path_lookup` unhashed the dentry immediately because inotify pins the inode rather than the dentry, bypassing `fuse_dentry_revalidate` and preventing `fuse_notify_replaced` from raising `IN_ATTRIB`/`IN_DELETE_SELF` on single-file watches. Patch 0018 keeps `cached` referenced across `vfs_path_lookup` and releases it right after; `tests/bind-inotify-rename.sh` also switches BusyBox `inotifyd` from `a` (`IN_ACCESS`) to `e` (`IN_ATTRIB`) and terminates the old watcher on `DELETE_SELF` before re-watching)
+- Caused: none known
+- Caused by: #1349 (patch 0017 relied on `fuse_dentry_revalidate` running on the expired dentry during `kiri_event`, found by running `bind-inotify-rename` live against the rebuilt 6.18.58 arm64 kernel)
+- Check: `bind-inotify-rename`, `guest/kernel/patches/0018-fsnotify-hold-cached-dentry-across-lookup.patch`
+
 ### #1073 Guest kernel: replacing a watched file on a macOS bind mount by rename notifies its inotify watch (unreleased)
 - Fixes: #1073 (when an editor on the Mac saved by writing a temp file and renaming it over the target, `/proc/kiri-fsnotify` expired the old dentry and emitted `MODIFY`/`CLOSE_WRITE` only on the replacement inode, leaving single-file inotify watches stuck on the dead old inode forever. `fuse_notify_replaced()` now raises `IN_ATTRIB` and, for directories or `i_nlink <= 1`, `IN_DELETE_SELF` once per inode via `FUSE_I_REPLACED` on `caller_owner` mounts whenever `fuse_dentry_revalidate()` sees a different nodeid, stale inode, or `-ENOENT`, or `fuse_direntplus_link()` sees a replaced/stale entry during `READDIRPLUS`; clears `FUSE_I_REPLACED` on same-inode revalidation; deduplicates `FS_DELETE_SELF` in `kiri_deleted()`; unpins `FUSE_I_CHOWN_PINNED` from #1105 on replaced or Mac-deleted files and directories in both `fuse_notify_replaced()` and `kiri_drop_dentry()`; and invalidates the parent directory's cached readdir snapshot and attributes on host `C`/`D` events in `/proc/kiri-fsnotify`)
-- Caused: none known
+- Caused: `kiri_event` called `dput(cached)` before `vfs_path_lookup`, letting `DCACHE_OP_DELETE` unhash the expired dentry before `fuse_dentry_revalidate` could call `fuse_notify_replaced`, and `tests/bind-inotify-rename.sh` used BusyBox `inotifyd` letter `a` (`IN_ACCESS`) instead of `e` (`IN_ATTRIB`) (found by live macOS VM verification of `bind-inotify-rename` after #1349)
 - Caused by: -
 - Check: `bind-inotify-rename`, `crates/kiri/src/daemon/watch.rs::a_file_replaced_by_safe_write_rename_is_reported_even_at_same_size`, `guest/kernel/patches/0017-virtiofs-inotify-replaced-file.patch`
 

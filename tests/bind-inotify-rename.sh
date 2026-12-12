@@ -25,7 +25,7 @@ fail() {
 
 # Scenario 1: in-place write, then editor safe-write rename, then re-watch and
 # verify subsequent in-place write and second safe-write both deliver events.
-# BusyBox inotifyd event letters: c=MODIFY, w=CLOSE_WRITE, a=ATTRIB, D=DELETE_SELF.
+# BusyBox inotifyd event letters: c=MODIFY, w=CLOSE_WRITE, e=ATTRIB, D=DELETE_SELF.
 echo "v0" > "$bind/app.ts"
 echo "same" > "$bind/same.ts"
 echo "pre0" > "$bind/pre.ts"
@@ -35,18 +35,22 @@ $D run -d --name "$container" -v "$bind:/w" alpine sh -c '
   # (the pattern dev servers like ts-node-dev and chokidar use).
   (
     round=0
+    mkfifo /tmp/app.fifo
     while [ "$round" -lt 4 ]; do
       round=$((round + 1))
-      inotifyd - "/w/app.ts:cwaD" | while IFS= read -r line; do
+      inotifyd - "/w/app.ts:cweD" > /tmp/app.fifo &
+      ipid=$!
+      while IFS= read -r line; do
         printf "r%d:%s:%s\n" "$round" "$line" "$(cat /w/app.ts 2>/dev/null || echo missing)" >> /tmp/app.log
         case "$line" in
-          *D*) break ;;
+          *D*) kill "$ipid" 2>/dev/null; break ;;
         esac
-      done
+      done < /tmp/app.fifo
+      wait "$ipid" 2>/dev/null || true
     done
   ) &
-  inotifyd - "/w/same.ts:cwaD" > /tmp/same.log &
-  inotifyd - "/w/pre.ts:cwaD" > /tmp/pre.log &
+  inotifyd - "/w/same.ts:cweD" | while IFS= read -r line; do echo "$line" >> /tmp/same.log; done &
+  inotifyd - "/w/pre.ts:cweD" | while IFS= read -r line; do echo "$line" >> /tmp/pre.log; done &
   sleep 60
 ' >/dev/null
 
@@ -65,7 +69,7 @@ echo "v2" > "$bind/.app.ts.tmp"
 mv "$bind/.app.ts.tmp" "$bind/app.ts"
 sleep 0.6
 app_log=$($D exec "$container" cat /tmp/app.log 2>/dev/null || true)
-echo "$app_log" | grep -q "r1:.*a.*/w/app.ts" || fail "safe-write rename missed ATTRIB: $app_log"
+echo "$app_log" | grep -q "r1:.*e.*/w/app.ts" || fail "safe-write rename missed ATTRIB: $app_log"
 echo "$app_log" | grep -q "r1:.*D.*/w/app.ts" || fail "safe-write rename missed DELETE_SELF: $app_log"
 
 # 3. After re-watching (r2), another in-place write must be seen on the new inode.
@@ -100,20 +104,20 @@ echo "$pre_log" | grep -q "D.*/w/pre.ts" || fail "first-event safe-write on pre-
 echo "hl0" > "$bind/hl.ts"
 ln "$bind/hl.ts" "$bind/hl-link.ts"
 sleep 0.3
-$D exec -d "$container" sh -c 'inotifyd - "/w/hl.ts:cwaD" > /tmp/hl.log'
+$D exec -d "$container" sh -c 'inotifyd - "/w/hl.ts:cweD" | while IFS= read -r line; do echo "$line" >> /tmp/hl.log; done'
 sleep 0.3
 echo "hl1" > "$bind/.hl.ts.tmp"
 mv "$bind/.hl.ts.tmp" "$bind/hl.ts"
 sleep 0.6
 hl_log=$($D exec "$container" cat /tmp/hl.log 2>/dev/null || true)
-echo "$hl_log" | grep -q "a.*/w/hl.ts" || fail "hard-linked safe-write missed ATTRIB: $hl_log"
+echo "$hl_log" | grep -q "e.*/w/hl.ts" || fail "hard-linked safe-write missed ATTRIB: $hl_log"
 echo "$hl_log" | grep -q "D.*/w/hl.ts" && fail "hard-linked safe-write falsely emitted DELETE_SELF while another link existed: $hl_log"
 
 # 8. Edge case (READDIRPLUS path): listing the directory right after safe-write
 # before FSEvents arrives must still notify the old inode's watch via fuse_direntplus_link.
 echo "rd0" > "$bind/rd.ts"
 sleep 0.3
-$D exec -d "$container" sh -c 'inotifyd - "/w/rd.ts:cwaD" > /tmp/rd.log'
+$D exec -d "$container" sh -c 'inotifyd - "/w/rd.ts:cweD" | while IFS= read -r line; do echo "$line" >> /tmp/rd.log; done'
 sleep 0.3
 echo "rd1" > "$bind/.rd.ts.tmp"
 mv "$bind/.rd.ts.tmp" "$bind/rd.ts"
