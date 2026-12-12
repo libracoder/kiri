@@ -55,7 +55,12 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
   `*.kiri.localhost` (Settings → Domains → HTTPS asks macOS to trust it).
   The routers' ports from the terminal: `kiri domains` shows them,
   `kiri domains set --http 8080 --https 8443` moves them with no restart,
-  `kiri domains reset` puts back 80 and 443
+  `kiri domains reset` puts back 80 and 443.
+  On macOS, `kiri domains mode isolated` followed by a Kiri restart keeps
+  host web ports free. It needs shared NAT and Kiri's scoped DNS setup;
+  use `*.kiri.local` instead of `*.kiri.localhost`. The running index is at
+  `kiri.local`; an unclaimed `index.kiri.local` also wakes an idle VM. Use
+  `kiri domains mode legacy` and restart Kiri to return to host listeners.
 - **Storage**: named and anonymous volumes, bind mounts of Mac paths
   (virtiofs), `--tmpfs`, `--mount`, `volume` commands; local volumes that
   bind a folder (`driver_opts: {type: none, o: bind, device: /path}`);

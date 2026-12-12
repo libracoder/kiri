@@ -38,6 +38,7 @@ pub enum Reply {
     Listening(Vec<String>),
     UsbNodes(Vec<String>),
     Uplink([u8; 4], [u8; 4]),
+    DomainBackend(u16),
     DiskUsage { in_use: u64, capacity: u64 },
     DiskTrimmed { trimmed: u64, in_use: u64, capacity: u64 },
     KeeperStarted { pod_id: String, pid: u32, starttime: u64 },
@@ -441,6 +442,7 @@ impl Channel {
                     Ok(Msg::Listening(lines)) => Reply::Listening(lines.iter().map(str::to_owned).collect()),
                     Ok(Msg::UsbNodes(lines)) => Reply::UsbNodes(lines.iter().map(str::to_owned).collect()),
                     Ok(Msg::Uplink { ip, gateway }) => Reply::Uplink(ip, gateway),
+                    Ok(Msg::DomainBackend { port }) => Reply::DomainBackend(port),
                     Ok(Msg::DiskUsage { in_use, capacity }) => Reply::DiskUsage { in_use, capacity },
                     Ok(Msg::DiskTrimmed { trimmed, in_use, capacity }) => Reply::DiskTrimmed { trimmed, in_use, capacity },
                     Ok(Msg::KeeperStarted { pod_id, pid, starttime }) => Reply::KeeperStarted { pod_id: pod_id.to_owned(), pid, starttime },
@@ -1011,6 +1013,23 @@ impl VmLink {
             other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
         }
     }
+    /// Installs or moves the private domain ingress on the VM's uplink.
+    pub fn domain_ingress(&self, http: u16, https: u16) -> io::Result<()> {
+        match self.call(|o| Msg::DomainIngress { http, https }.encode(o), None)? {
+            Reply::Ack => Ok(()),
+            Reply::Error(e) => Err(io::Error::other(e)),
+            other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
+        }
+    }
+
+    pub fn domain_backend(&self, ip: [u8; 4], port: u16, tokens: [u8; kiri_proto::DOMAIN_TOKEN_LEN * 2]) -> io::Result<u16> {
+        match self.call(|o| Msg::DomainTarget { ip, port, tokens }.encode(o), None)? {
+            Reply::DomainBackend(port) => Ok(port),
+            Reply::Error(e) => Err(io::Error::other(e)),
+            other => Err(io::Error::other(format!("expected DomainBackend, got {other:?}"))),
+        }
+    }
+
     pub fn unpublish(&self, id: &str) -> io::Result<()> {
         // No reply: this runs when a container exits, on the link's own reader
         // thread, which could not wait for one.

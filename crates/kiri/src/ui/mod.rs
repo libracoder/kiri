@@ -179,7 +179,11 @@ fn menu_state() -> std::sync::MutexGuard<'static, MenuState> {
 /// names `tls::ours` refuses fall back to HTTP if the HTTP router serves,
 /// else None.
 fn local_url(c: &serde_json::Value, rports: Option<&serde_json::Value>) -> Option<String> {
-    let suffix = if crate::daemon::dns::installed() { "kiri.local" } else { "kiri.localhost" };
+    let installed = crate::daemon::dns::installed();
+    if !installed && rports.is_some_and(|r| r["mode"] == "isolated") {
+        return None;
+    }
+    let suffix = if installed { "kiri.local" } else { "kiri.localhost" };
     local_url_with(c, suffix, crate::daemon::tls::trusted(), rports)
 }
 
@@ -399,6 +403,7 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                     match result {
                         Err(e) if !e.to_string().contains("-128") => emit(notice("error", &trf("Could not change container names: {error}", &[("error", &e)]))),
                         _ if crate::daemon::dns::installed() => emit(notice("ok", &tr("Containers now answer at <name>.kiri.local"))),
+                        _ if !on && domains_isolated() => emit(notice("ok", &tr("Off"))),
                         _ if !on => emit(notice("ok", &tr("Containers answer at <name>.kiri.localhost"))),
                         _ => {}
                     }
@@ -2115,10 +2120,15 @@ fn emit_docker_state_if_changed() {
     }
 }
 
+fn domains_isolated() -> bool {
+    cfg!(target_os = "macos") && client::get("/kiri/domains").map_or_else(|_| crate::daemon::domains::isolated(), |r| r["mode"] == "isolated")
+}
+
 /// Which names containers answer at now.
 fn domains_event() -> String {
     let on = crate::daemon::dns::installed();
-    serde_json::json!({"type": "domains", "on": on, "suffix": if on { "kiri.local" } else { "kiri.localhost" }, "https": crate::daemon::tls::trusted()}).to_string()
+    let isolated = domains_isolated();
+    serde_json::json!({"type": "domains", "on": on, "isolated": isolated, "suffix": if on || isolated { "kiri.local" } else { "kiri.localhost" }, "https": crate::daemon::tls::trusted()}).to_string()
 }
 
 /// Settings → About: this build, and the engine as the daemon reports it.

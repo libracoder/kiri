@@ -4479,7 +4479,9 @@ function localUrl(c, name) {
   const host = (label ? label.split(",")[0].trim().toLowerCase().replace(/\.kiri\.local(host)?$/, "")
     : project && service ? `${service}.${project}` : String(name || "")).toLowerCase();
   if (!plainName(host)) return "";
-  const fqdn = `${host}.${ui.suffix}`;
+  const isolated = ui.domainIsolated || ui.rports?.mode === "isolated";
+  if (isolated && !ui.domainsOn) return "";
+  const fqdn = `${host}.${isolated ? "kiri.local" : ui.suffix}`;
   const scheme = ui.https && tlsHost(fqdn) ? "https" : "http", r = ui.rports?.[scheme];
   if (r && (r.running === false || r.serving === false)) return "";
   const pn = Number(r?.port), port = r && pn && r.port !== r.default ? `:${pn}` : "";
@@ -5257,16 +5259,20 @@ function routerPortsPref() {
   if (!r) return "";
   if (r.error) return `<div class="pref"><span class="t">${tr("Ports")}</span><span class="d">${tr("Start Kiri to change the ports names answer on.")}</span></div>`;
   const mono = (t) => `<span class="mono">${esc(String(t))}</span>`;
-  const field = (k, label) => `<label title="${label}"><span>${label}</span><input id="rp-${k}" type="number" min="1" max="65535" inputmode="numeric" aria-label="${label}" value="${esc(String(ui.rpDraft[k] ?? r[k].port))}"${r[k].env ? " disabled" : ""}></label>`;
+  const isolated = r.mode === "isolated";
+  const field = (k, label) => `<label title="${label}"><span>${label}</span><input id="rp-${k}" type="number" min="1" max="${isolated ? 60999 : 65535}" inputmode="numeric" aria-label="${label}" value="${esc(String(ui.rpDraft[k] ?? r[k].port))}"${r[k].env ? " disabled" : ""}></label>`;
   const notes = ["http", "https"].flatMap((k) => [
     r[k].env ? tr("{var} sets the {kind} port, so it can't be changed here.", { var: mono(r[k].env), kind: k.toUpperCase() }) : "",
-    r[k].running === false ? tr("{kind} names are off: port {port} is in use. Pick another.", { kind: k.toUpperCase(), port: mono(r[k].port) })
-      : !r[k].serving ? tr("{kind} names are paused: a container has port {port}.", { kind: k.toUpperCase(), port: mono(r[k].port) }) : "",
+    !isolated && r[k].running === false ? tr("{kind} names are off: port {port} is in use. Pick another.", { kind: k.toUpperCase(), port: mono(r[k].port) })
+      : !isolated && !r[k].serving ? tr("{kind} names are paused: a container has port {port}.", { kind: k.toUpperCase(), port: mono(r[k].port) }) : "",
   ]).filter(Boolean);
   const url = `http://web.${ui.suffix}:${r.http.port === 8080 ? 8081 : 8080}`;
-  return `<div class="pref"><span class="t">${tr("Ports")}</span><span class="d">${tr("Names answer on {http} and {https}. Pick other ports when another app needs these; links then carry the port, like {url}.", { http: mono(r.http.port), https: mono(r.https.port), url: mono(url) })}</span>
+  const description = isolated
+    ? `${mono("isolated")}: ${mono("http://web.kiri.local" + (r.http.port === 80 ? "" : ":" + r.http.port))}, ${mono("https://web.kiri.local" + (r.https.port === 443 ? "" : ":" + r.https.port))}`
+    : tr("Names answer on {http} and {https}. Pick other ports when another app needs these; links then carry the port, like {url}.", { http: mono(r.http.port), https: mono(r.https.port), url: mono(url) });
+  return `<div class="pref"><span class="t">${tr("Ports")}</span><span class="d">${description}</span>
       <div class="rports">${field("http", "HTTP")}${field("https", "HTTPS")}<button class="btn primary" data-saverp${rpChanged() ? "" : " disabled"}>${tr("Change ports")}</button></div></div>
-    <p class="muted rp-notes">${notes.length ? notes.join(" ") + " " : ""}${tr("A container that publishes one of these ports gets it; names on that port pause until it lets go.")}</p>`;
+    <p class="muted rp-notes">${notes.length ? notes.join(" ") + " " : ""}${isolated ? (!r.address ? tr("Not running") : mono(r.address)) : tr("A container that publishes one of these ports gets it; names on that port pause until it lets go.")}</p>`;
 }
 
 /* Settings → Resources: the most the Linux VM may use. */
@@ -5708,8 +5714,8 @@ function renderSettings() {
   </div>` : `<div class="pane"><h3>${tr("Domains")}</h3>
     <div class="pref"><span class="t">${tr("Local names")}</span><span class="d">${ui.domainsOn
       ? tr("On: running containers answer at <span class=mono>&lt;name&gt;.kiri.local</span>.")
-      : tr("Off: containers answer at <span class=mono>&lt;name&gt;.kiri.localhost</span>, which needs no setup.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Local names")}"><button data-domains="0" aria-pressed="${!ui.domainsOn}">kiri.localhost</button><button data-domains="1" aria-pressed="${!!ui.domainsOn}">kiri.local</button></div></div>
+      : ui.domainIsolated ? tr("Off") : tr("Off: containers answer at <span class=mono>&lt;name&gt;.kiri.localhost</span>, which needs no setup.")}</span>
+      <div class="seg" role="group" aria-label="${tr("Local names")}"><button data-domains="0" aria-pressed="${!ui.domainsOn}">${ui.domainIsolated ? tr("Off") : "kiri.localhost"}</button><button data-domains="1" aria-pressed="${!!ui.domainsOn}">kiri.local</button></div></div>
     <div class="pref"><span class="t">HTTPS</span><span class="d">${ui.https
       ? tr("On: containers open at <span class=mono>https://</span> with Kiri's own certificate, which only vouches for <span class=mono>.kiri.local</span> and <span class=mono>.kiri.localhost</span> names.")
       : tr("Trust Kiri's certificate so {url} works. macOS asks for your password. The certificate can only vouch for Kiri's own names.", { url: `<span class=mono>https://myapp.${ui.suffix}</span>` })}</span>
@@ -10140,7 +10146,7 @@ window.kiri = {
         break;
       case "lists":
         // Links need the routers' ports: ask once the engine answers.
-        if ((!ui.rports || ui.rports.error) && Date.now() - ui.rpAt > 5000) { ui.rpAt = Date.now(); send("routerports"); }
+        if ((!ui.rports || ui.rports.error || ui.rports.mode === "isolated" && !rpChanged()) && Date.now() - ui.rpAt > 5000) { ui.rpAt = Date.now(); send("routerports"); }
         // Run's look at an image's start script makes a container it never starts; and
         // docker build's BuildKit workers (buildx names them buildx_buildkit_<builder>N) are
         // the build machinery, not containers anyone ran: neither is listed. Nor is the
@@ -10215,7 +10221,7 @@ window.kiri = {
       case "view": if (empty[e.view] || e.view === "settings") show(e.view); break;
       case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
       case "star": if (e.ask) starAsked(e); else if ("starred" in e) starStarred(!!e.starred); break;
-      case "domains": ui.suffix = e.suffix; ui.domainsOn = e.on; ui.https = !!e.https; render(); break;
+      case "domains": ui.suffix = e.suffix; ui.domainIsolated = !!e.isolated; ui.domainsOn = e.on; ui.https = !!e.https; render(); break;
       case "langpick": langPick(); break;
       case "welcome": welcome(); break;
       case "onboarding": onboarding(e); break;
@@ -10359,7 +10365,10 @@ window.kiri = {
       case "inventory": ui.imp.inv = e; if (ui.view === "settings") render(); renderImportStrip(); drawImportModal(); break;
       case "importstep": ctxStep(e); ui.imp.steps[`${e.kind}/${e.name}`] = e; if (e.state !== "running") ui.imp.picked[e.kind].delete(e.name); if (ui.view === "settings") render(); drawImportModal(); break;
       case "importdone": if (ctx.card?.total) { ctx.card.finished = true; drawCtxCard(); } ui.imp.running = false; ui.imp.summary = e.failed ? tr("Imported {done}; {failed} failed (hover “Failed” for why).", { done: e.done, failed: e.failed }) : trn(e.done, "Imported {n} item.", "Imported {n} items."); send("inventory", { name: ui.imp.source }); toast(e.failed ? "error" : "ok", ui.imp.summary); drawImportModal(); break;
-      case "routerports": ui.rports = e; ui.rpDraft = {}; render(); break;
+      case "routerports":
+        ui.rports = e; ui.rpDraft = {};
+        if (e.mode) { ui.domainIsolated = e.mode === "isolated"; ui.suffix = ui.domainIsolated || ui.domainsOn ? "kiri.local" : "kiri.localhost"; }
+        render(); break;
       case "proxy": ui.proxy = e; ui.pxDraft = { ...(e.settings || {}) }; if (ui.view === "settings") render(); break;
       case "registryconfig": {
         // A list with edits not yet saved keeps them: saving the other list,
