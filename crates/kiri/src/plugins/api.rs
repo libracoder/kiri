@@ -213,7 +213,10 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
         }
         ("GET", "/kiri/plugins/events") => stream_events(plugins, w).map(|()| false),
         ("GET", "/kiri/plugins/activity") => {
-            let body = json!({ "lines": plugins.activity(req.query("id")) }).to_string();
+            let offset = req.query("offset").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let limit = req.query("limit").and_then(|s| s.parse::<usize>().ok());
+            let (lines, total, has_more) = plugins.activity_page(req.query("id"), req.query("filter"), offset, limit);
+            let body = json!({ "lines": lines, "total": total, "offset": offset, "has_more": has_more, "counts": plugins.activity_counts() }).to_string();
             http::json(w, 200, &body).map(|()| true)
         }
         ("GET", "/kiri/plugins/directory") => match super::bundle::fetch_verified_directory() {
@@ -271,6 +274,12 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                             "verified": entry["verified"].as_bool().unwrap_or(false),
                             "status": entry["status"].as_str().unwrap_or("available"),
                             "category": entry["category"].as_str().unwrap_or(""),
+                            // Which images the plugin is for ("*cp-kafka*"). The window matches
+                            // it against the containers on this computer; nothing is sent.
+                            "suggest": entry["suggest"]["image"]
+                                .as_str()
+                                .filter(|s| !s.is_empty() && s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"*-_./:".contains(&b)))
+                                .unwrap_or(""),
                             "version": entry["version"].as_str().unwrap_or("0.1.0"),
                             "description": entry["description"].as_str().unwrap_or(""),
                             "runs": entry["runtime"].as_str().unwrap_or("wasm"),

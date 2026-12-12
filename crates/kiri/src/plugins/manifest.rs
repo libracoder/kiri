@@ -278,6 +278,10 @@ pub struct Setting {
     pub style: String,
     #[serde(default)]
     pub when: std::collections::BTreeMap<String, Value>,
+    /// Where to get the value, shown as a link beside the setting (a page
+    /// to make an API token on, say). An https address with a public host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub link: String,
 }
 
 impl Setting {
@@ -925,6 +929,9 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
         if !s.group.is_empty() && !raw.groups.iter().any(|g| g.id == s.group) {
             p.add(format!("setting \"{}\" group \"{}\": not declared in [[groups]]", s.key, s.group));
         }
+        if !s.link.is_empty() && (url_host(&s.link).is_none_or(|h| !public_host(&h)) || s.link.len() > 200) {
+            p.add(format!("setting \"{}\" link: an https:// address with a public host name", s.key));
+        }
         if !s.style.is_empty() {
             if s.kind != "choice" {
                 p.add(format!("setting \"{}\" style: only for type = \"choice\"", s.key));
@@ -1470,6 +1477,14 @@ sites = ["api.cloudflare.com", "*.argotunnel.com"]
         let m = parse(cf, &|_| None).expect("valid share provider manifest");
         assert_eq!(m.account.as_ref().unwrap().service, "Cloudflare");
         assert_eq!(m.groups.len(), 1);
+        // A setting may say where its value is made: a public https page, nothing else.
+        let with_link = |link: &str| cf.replace("label = \"API Token\"", &format!("label = \"API Token\"\nlink = \"{link}\""));
+        let linked = parse(&with_link("https://dash.cloudflare.com/profile/api-tokens"), &|_| None).expect("a setting with a link");
+        assert_eq!(linked.settings[0].link, "https://dash.cloudflare.com/profile/api-tokens");
+        let long = format!("https://dash.cloudflare.com/{}", "a".repeat(200));
+        for bad in ["http://dash.cloudflare.com/", "javascript:alert(1)", "https://127.0.0.1/x", "https://user@dash.cloudflare.com/", "file:///etc/passwd", "https://*.cloudflare.com/", "https://router.lan/", "https://localhost/", long.as_str()] {
+            assert!(parse(&with_link(bad), &|_| None).is_err(), "link {bad} should be refused");
+        }
         assert_eq!(m.adds.share[0].protocols, vec!["http"]);
         assert_eq!(m.adds.share[0].options, vec!["kind"]);
         assert_eq!(m.gate("http.fetch", &json!({"url": "https://region1.v2.argotunnel.com/connect"})), Gate::Allowed);

@@ -6,12 +6,6 @@
 "use strict";
 
 const TONE = { good: "good", warning: "warning", bad: "bad", plain: "plain", info: "info" };
-const PLACE_NAMES = {
-  A: "Status bar note", B: "Menu items", C: "Tab or line on a page",
-  D: "A page in the sidebar", E: "Its own section",
-  F: "A choice in Share, Deploy or Scan", G: "Settings pane",
-  H: "Column in a list", K: "Checks before pull, build or run", N: "Notices",
-};
 
 const P = {
   list: [],
@@ -20,8 +14,7 @@ const P = {
   pinned: new Set((() => { try { return JSON.parse(localStorage.getItem("kiri.pl.pinned") || "[]"); } catch { return []; } })()),
   shareFilter: "", // "" = Kiri Share, or "<pluginId>"
   shareTunnels: {}, // containerName -> [{ pluginId, label }]
-  setFolded: false,
-  hidden: new Set(),
+  hidden: new Set((() => { try { return JSON.parse(localStorage.getItem("kiri.pl.hidden") || "[]"); } catch { return []; } })()),
   page: null,      // null | "plugins" | "plugins:activity" | "<id>" | "<id>:<pageId>"
   mgrTab: "installed",
   tab: null,       // null | "<id>|<tabId>"
@@ -33,8 +26,30 @@ const P = {
   activity: [],
   catalog: [],
   search: "",
-  filter: "all", // "all" | "providers" | "tools" | "activity"
+  filter: "all", // "all" | "providers" | "tools"
   setErrors: {},
+  mgrAll: false,        // every one of Your plugins shown
+  catOpen: new Set(),   // catalogue sections shown in full
+  sort: "name",         // "name" | "used"
+  only: { verified: true, folders: true },
+  ptab: "overview",     // the plugin page's tab
+  draft: {},            // id -> { key: value } typed and not saved
+  draftOff: {},         // id -> { place: on } switched and not saved
+  acct: {},             // id -> { state, who, detail, error, at } from settings.check
+  actf: "all",          // activity filter
+  actPage: 1,           // page on screen when the window holds every line itself (actLocal)
+  actSize: 15,          // lines a page
+  actSeq: 0,            // number of the last page asked of the engine; only its reply is shown
+  actWant: null,        // { pid, f, scope, page, size } of that request
+  actShown: null,       // { scope, offset, size, total } of the engine page in P.activity
+  actLocal: false,      // the last reply was every line, with no total: page and filter here
+  actCounts: {},        // id -> lines kept for that plugin, from the engine
+  actCopied: false,
+  logLimit: {},         // logKey -> visible line count for b.log blocks
+  saving: {},           // id -> { at, vals } while a plugin's settings are being saved
+  recheck: {},          // id -> true: check the account once the saved key shows
+  replacing: "",        // "<id>|<key>" of the secret being replaced
+  editing: new Set(),   // "<id>|<key>" of saved settings opened with Edit
 };
 
 const plEsc = (s) => esc(String(s ?? ""));
@@ -335,6 +350,151 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .menu button.pl-shitem{display:flex;align-items:center;gap:8px}
 .menu button.pl-shitem svg.i{width:14px;height:14px;fill:currentColor}
 .menu button.pl-shitem small{margin-inline-start:auto;color:var(--faint);font-size:var(--fs-small);padding-inline-start:14px}
+/* Plugins page and plugin page (design: plugins-page-and-settings) */
+.settings-body > .pane.plx{max-width:760px;gap:18px}
+.settings-body > .pane.plx.wide{max-width:900px}
+.plx-ph{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.plx-more{width:26px;height:26px;border:0;border-radius:6px;background:none;color:var(--faint);font:600 var(--fs-head)/1 var(--ui-font);cursor:pointer;flex:none}
+.plx-more:hover{background:var(--row-hover);color:var(--text)}
+.plx .pltop{margin:0}
+.plx .plsearch svg{fill:none;color:var(--faint)}
+.plx-seg{display:inline-flex;padding:2px;gap:2px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.plx-seg button{height:26px;padding:0 11px;border:0;border-radius:6px;background:none;color:var(--muted);font:500 var(--fs) var(--ui-font);cursor:pointer;white-space:nowrap}
+.plx-seg button:hover{color:var(--text)}
+.plx-seg button[aria-pressed=true]{background:var(--raised);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+.plx .btn svg.i{width:13px;height:13px;fill:currentColor;flex:none}
+.plx .btn{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.plx .btn[disabled]{opacity:.55;cursor:default}
+.plx .btn svg.dd{width:10px;height:10px;transform:rotate(90deg)}
+.plx-icon{width:32px;padding:0;justify-content:center;height:32px}
+.plx .pltop .btn.primary{height:32px}
+.plx-sec{display:grid;gap:8px}
+.plx-sech{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.plx-sech h4{font:600 var(--fs)/1.3 var(--ui-font);color:var(--text);display:flex;align-items:baseline;gap:7px}
+.plx-sech h4 span{color:var(--faint);font-weight:500}
+.plx-sech .all{display:inline-flex;align-items:center;gap:4px;border:0;background:none;padding:0;color:var(--muted);font:500 var(--fs-small) var(--ui-font);cursor:pointer}
+.plx-sech .all:hover{color:var(--text)}
+.plx svg.fwd{width:10px;height:10px;fill:currentColor}
+.plx svg.back{width:10px;height:10px;fill:currentColor;transform:rotate(180deg)}
+[dir=rtl] .plx svg.fwd{transform:rotate(180deg)} [dir=rtl] .plx svg.back{transform:none}
+.plx-yours{display:grid}
+.plx-row{display:flex;align-items:center;gap:12px;padding:9px 8px;margin-inline:-8px;border-radius:8px;cursor:pointer;min-width:0;position:relative}
+.plx-row + .plx-row::before{content:"";position:absolute;top:0;inset-inline:50px 8px;border-top:1px solid var(--line)}
+.plx-row:hover{background:var(--row-hover)}
+.plx-row .meta,.plx-cat .meta{min-width:0;flex:1;display:grid;gap:3px}
+.plx .nm{display:flex;align-items:center;gap:5px;font:600 var(--fs)/1.3 var(--ui-font);color:var(--text);min-width:0}
+.plx .nm>span:first-child,.plx-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plx-name{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;min-width:0;text-align:start}
+.plx-name:focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:3px}
+.plx-vf{display:inline-flex;flex:none} .plx-vf svg{width:13px;height:13px;fill:var(--blue-light)}
+.plx .sub{display:flex;align-items:center;gap:6px;min-width:0;color:var(--muted);font:400 var(--fs-small)/1.4 var(--ui-font);white-space:nowrap;overflow:hidden}
+.plx .sub i{font-style:normal;color:var(--faint)}
+.plx .sub>span{overflow:hidden;text-overflow:ellipsis}
+.plx-row .st{display:inline-flex;align-items:center;gap:6px;max-width:42%;color:var(--muted);font:400 var(--fs-small) var(--ui-font);white-space:nowrap;flex:none}
+.plx-row .st>span:last-child{overflow:hidden;text-overflow:ellipsis}
+.plx-row .st.warning{color:var(--sun-text)} .plx-row .st.bad{color:var(--red-text)}
+.plx-dot{width:7px;height:7px;border-radius:50%;background:var(--faint);display:inline-block;flex:none}
+.plx-dot.good{background:var(--moss)} .plx-dot.warning{background:var(--sun)} .plx-dot.bad{background:var(--red)} .plx-dot.info{background:var(--blue)}
+.plx-yfoot{padding-inline-start:42px}
+.plx-yfoot button{border:0;background:none;padding:0;color:var(--muted);font:400 var(--fs-small) var(--ui-font);cursor:pointer;text-align:start}
+.plx-yfoot button:hover{color:var(--text);text-decoration:underline}
+.plx-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 24px}
+.plx-cat{display:flex;align-items:flex-start;gap:12px;padding:10px 8px;margin-inline:-8px;border-radius:8px;cursor:pointer;min-width:0}
+.plx-cat:hover{background:var(--row-hover)}
+.plx-cat .ds{color:var(--muted);font:400 var(--fs-small)/1.4 var(--ui-font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plx-cat .why{display:inline-flex;align-items:center;gap:5px;color:var(--blue-light)}
+.plx-cat .why svg{width:12px;height:12px;fill:currentColor;flex:none}
+.plx-none{padding:32px 0;text-align:center;color:var(--muted);font:400 var(--fs) var(--ui-font)}
+@media (max-width:760px){.plx-grid{grid-template-columns:minmax(0,1fr)}}
+.plx .plback{margin-bottom:10px}
+.plx-dhead{display:flex;align-items:center;gap:14px;min-width:0;flex-wrap:wrap}
+.plx-dhead .hd{min-width:0;flex:1 1 180px;display:grid;gap:4px}
+.plx-dhead h3{display:flex;align-items:center;gap:6px;font:600 var(--fs-title)/1.2 var(--ui-font);margin:0;min-width:0}
+.plx-dhead h3>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plx-dhead h3 .plx-vf svg{width:16px;height:16px}
+.plx-dhead .r{display:flex;align-items:center;gap:10px;flex:none}
+.plx-pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:7px;color:var(--muted);font:500 var(--fs-small) var(--ui-font);white-space:nowrap}
+.plx-banner{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid color-mix(in srgb,var(--sun) 45%,var(--line));background:color-mix(in srgb,var(--sun) 8%,transparent);color:var(--text);font:400 var(--fs) var(--ui-font)}
+.plx-banner.bad{border-color:color-mix(in srgb,var(--red) 45%,var(--line));background:color-mix(in srgb,var(--red) 8%,transparent)}
+.plx-banner svg{width:15px;height:15px;fill:var(--sun-text);flex:none} .plx-banner.bad svg{fill:var(--red-text)}
+.plx-banner span{flex:1;min-width:0}
+.plx-tabs{display:flex;gap:20px;box-shadow:inset 0 -1px 0 var(--line);overflow-x:auto;overflow-y:hidden}
+.plx-tabs button{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0;border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);font:500 var(--fs) var(--ui-font);cursor:pointer}
+.plx-tabs button:hover{color:var(--text)}
+.plx-tabs button.on{color:var(--text);border-bottom-color:var(--blue)}
+.plx-tabs .n{color:var(--faint);font-variant-numeric:tabular-nums}
+.plx-tabs .wd{width:6px;height:6px;border-radius:50%;background:var(--sun)}
+.plx-set{display:grid;gap:8px;position:relative}
+.plx-gt{display:flex;align-items:baseline;gap:10px;margin-top:12px}
+.plx-set>.plx-gt:first-child,.plx-ov .plx-gt:first-child{margin-top:0}
+.plx-gt h5{font:600 var(--fs)/1.3 var(--ui-font);color:var(--text);margin:0}
+.plx-gt span{color:var(--faint);font:400 var(--fs-small) var(--ui-font)}
+.plx-box{border:1px solid var(--line);border-radius:10px;background:var(--panel);min-width:0}
+.plx-frow{display:flex;align-items:center;gap:10px 14px;padding:12px 14px;min-width:0;flex-wrap:wrap}
+.plx-frow + .plx-frow,.plx-acct + .plx-frow,.plx-perm + .plx-perm{border-top:1px solid var(--line)}
+.plx-frow.sub{padding-inline-start:28px}
+.plx-frow .lab{min-width:0;flex:1 1 200px;display:grid;gap:3px}
+.plx-perm>div{min-width:0;flex:1;display:grid;gap:3px}
+.plx-frow .t,.plx-perm .t,.plx-acct .t,.plx-adds .t{display:flex;align-items:center;gap:7px;font:500 var(--fs)/1.35 var(--ui-font);color:var(--text)}
+.plx-frow .d,.plx-perm .d,.plx-acct .d,.plx-adds .d{color:var(--muted);font:400 var(--fs-small)/1.45 var(--ui-font)}
+.plx-frow .ctl{display:flex;align-items:center;gap:8px;flex:none;max-width:100%;flex-wrap:wrap}
+.plx-frow .ctl .field{max-width:100%}
+.plx-val{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font:400 var(--fs) var(--ui-font)}
+.plx-val.m{font-family:var(--mono-font,ui-monospace,monospace);font-size:var(--fs-mono)}
+.plx select.field{height:32px;padding:0 8px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--text);font:400 var(--fs) var(--ui-font)}
+.plx .field.mono{font-family:var(--mono-font,ui-monospace,monospace);font-size:var(--fs-mono)}
+.plx-frow .lnk,.plx-connect .lnk,.plx-facts .lnk{display:inline-flex;align-items:center;gap:3px}
+.plx .lnk svg{width:11px;height:11px;fill:currentColor}
+.plx-pico{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;background:var(--raised);color:var(--muted);flex:none}
+.plx-pico svg{width:14px;height:14px;fill:currentColor}
+.plx-secret{display:inline-flex;align-items:center;gap:10px;height:32px;padding:0 11px;border:1px solid var(--line);border-radius:9px;color:var(--muted);letter-spacing:.12em}
+.plx-secret .kc{display:inline-flex;align-items:center;gap:4px;letter-spacing:0;color:var(--moss-text);font:500 var(--fs-small) var(--ui-font)}
+.plx-secret .kc svg{width:12px;height:12px;fill:currentColor}
+.plx-acct{display:flex;align-items:center;gap:12px;padding:14px}
+.plx-acct .who{min-width:0;flex:1;display:grid;gap:3px}
+.plx-acct .d{display:flex;align-items:center;gap:6px}
+.plx-connect{display:flex;align-items:flex-start;gap:14px;padding:16px}
+.plx-connect>div{min-width:0;flex:1;display:grid;gap:8px}
+.plx-connect h6{font:600 var(--fs-head)/1.3 var(--ui-font);margin:0;color:var(--text)}
+.plx-connect p{margin:0;color:var(--muted);font:400 var(--fs)/1.5 var(--ui-font)}
+.plx-connect .form{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.plx-connect .form .field{flex:1;min-width:0;max-width:320px}
+.plx-connect .form .btn{height:32px}
+.plx-connect .foot{color:var(--muted);font:400 var(--fs-small) var(--ui-font)}
+.plx-danger .btn.danger svg{fill:currentColor}
+.plx-savebar{display:none;position:sticky;bottom:8px;z-index:2;align-items:center;gap:8px;margin-top:8px;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--raised);box-shadow:0 8px 24px rgba(0,0,0,.25)}
+.plx-savebar.show{display:flex}
+.plx-savebar .t{flex:1;min-width:0;display:flex;align-items:center;gap:7px;color:var(--muted);font:500 var(--fs) var(--ui-font)}
+.plx-savebar .t.bad{color:var(--red-text)} .plx-savebar .t svg{width:14px;height:14px;fill:currentColor}
+.plx-perm{display:flex;align-items:flex-start;gap:12px;padding:12px 14px}
+.plx-perm>.t{flex:1;min-height:26px}
+.plx-ov{display:grid;grid-template-columns:minmax(0,1fr) 200px;gap:28px}
+.plx-ov>div:first-child{display:grid;gap:10px;align-content:start;min-width:0}
+.plx-ov .lead{margin:0;color:var(--text);font:400 var(--fs-head)/1.5 var(--ui-font)}
+.plx-adds{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.plx-adds .addc{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;min-width:0}
+.plx-adds .addc>div{min-width:0;display:grid;gap:2px}
+.plx-facts{display:grid;gap:14px;align-content:start}
+.plx-facts .k{color:var(--faint);font:500 var(--fs-small) var(--ui-font);margin-bottom:3px}
+.plx-facts .v{color:var(--text);font:400 var(--fs)/1.45 var(--ui-font);overflow-wrap:anywhere}
+.plx-facts small{display:block;color:var(--muted);font-size:var(--fs-small)}
+@media (max-width:820px){.plx-ov{grid-template-columns:minmax(0,1fr)}.plx-adds{grid-template-columns:minmax(0,1fr)}}
+.plx-atool{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.plx-atool .sp{flex:1} .plx-atool .hint{color:var(--faint);font:400 var(--fs-small) var(--ui-font)}
+.plx-actwrap{overflow-x:auto;min-width:0}
+.plx-act{width:100%;min-width:560px;border-collapse:collapse;table-layout:fixed}
+.plx-act th{text-align:start;padding:6px 8px;color:var(--faint);font:500 var(--fs-small) var(--ui-font);border-bottom:1px solid var(--line)}
+.plx-act td{padding:7px 8px;border-bottom:1px solid var(--line);color:var(--muted);font:400 var(--fs) var(--ui-font);vertical-align:top;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plx-act td.w{white-space:normal;overflow-wrap:anywhere}
+.plx-act .m{font-family:var(--mono-font,ui-monospace,monospace);font-size:var(--fs-mono)} .plx-act .k{color:var(--text)}
+.plx-actfoot{position:sticky;bottom:0;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 8px;background:var(--bg);border-top:1px solid var(--line);color:var(--faint);font:400 var(--fs-small) var(--ui-font)}
+.plx-actfoot .sp{flex:1} .plx-actfoot .pager{display:flex;align-items:center;gap:4px} .plx-actfoot .gap{padding:0 2px}
+.plx-actfoot .pg{min-width:26px;height:24px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:none;color:var(--muted);font:500 var(--fs-small) var(--ui-font);font-variant-numeric:tabular-nums;cursor:pointer}
+.plx-actfoot .pg:hover{background:var(--row-hover);color:var(--text)} .plx-actfoot .pg[aria-current]{border-color:var(--line);background:var(--row-hover);color:var(--text)}
+.plx-actfoot .size{display:flex;align-items:center;gap:6px}
+.plx-actfoot select{height:24px;padding:0 4px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--text);font:inherit;cursor:pointer}
+.pllog-more{justify-self:start;margin-bottom:4px}
+.plx-act .r{text-align:end}
 `;
 document.head.append(css);
 
@@ -421,21 +581,6 @@ function toTargetPayload(kind, target) {
   return null;
 }
 
-function lettersOf(p) {
-  const pl = p.places || {}, L = [];
-  if (pl.status) L.push("A");
-  if (pl.actions?.length) L.push("B");
-  if (pl.tabs?.length || pl.facts?.length) L.push("C");
-  if (pl.page) L.push("D");
-  if (pl.section) L.push("E");
-  if (pl.share?.length || pl.deploy?.length || pl.scan?.length) L.push("F");
-  if (p.settings?.length) L.push("G");
-  if (pl.columns?.length) L.push("H");
-  if (pl.checks?.length) L.push("K");
-  if (pl.notices) L.push("N");
-  return L;
-}
-
 /* ---------- Host bridge (send / job) ---------- */
 function sendPlugin(action, id = "", value = {}) {
   send("plugin", { action, id, value });
@@ -491,8 +636,8 @@ function settingVisible(f, vals) {
   return Object.entries(f.when).every(([k, want]) => String(vals[k] ?? "") === String(want ?? ""));
 }
 
-function renderField(f, errMsg, allowSecret = false, allVals = null) {
-  if (allVals && !settingVisible(f, allVals)) return "";
+// A field of a form a plugin draws on its page. Never a secret: a plugin can't ask for one there.
+function renderField(f, errMsg) {
   const k = plEsc(f.key);
   let ctl = "";
   if (f.type === "switch") {
@@ -501,36 +646,12 @@ function renderField(f, errMsg, allowSecret = false, allVals = null) {
     ctl = `<div class="seg" role="radiogroup" data-plseg="${k}"><input type="hidden" data-plfield="${k}" value="${plEsc(f.value ?? "")}">${(f.choices || []).map((c) => `<button type="button" class="${c === f.value ? "on" : ""}" data-plsegopt="${plEsc(c)}">${plEsc(c)}</button>`).join("")}</div>`;
   } else if (f.type === "choice") {
     ctl = `<select class="field" data-plfield="${k}" style="height:32px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:0 8px">${(f.choices || []).map((c) => `<option value="${plEsc(c)}" ${c === f.value ? "selected" : ""}>${plEsc(c)}</option>`).join("")}</select>`;
-  } else if (f.type === "secret" && allowSecret) {
-    ctl = `<span style="display:flex;gap:6px;align-items:center"><input class="field" type="password" data-plfield="${k}" data-plsecret="1" value="" placeholder="${f.set ? "Enter new secret to replace" : "Paste a token"}" style="width:220px"><span class="plbadge ${f.set ? "good" : ""}">${f.set ? "In Keychain" : "Not set"}</span></span>`;
   } else {
     const t = f.type === "number" ? "number" : f.type === "url" ? "url" : "text";
     ctl = `<input class="field" type="${t}" data-plfield="${k}" value="${plEsc(f.value ?? "")}" style="width:${f.type === "number" ? 96 : 260}px">`;
   }
   const whenAttr = f.when && Object.keys(f.when).length ? ` data-plwhen="${plEsc(JSON.stringify(f.when))}"` : "";
   return `<div class="pref"${whenAttr}><span class="t">${plEsc(f.label)}</span><span class="d">${plEsc(f.help || "")}${errMsg ? `<div class="plerr">${plEsc(errMsg)}</div>` : ""}</span>${ctl}</div>`;
-}
-
-function renderGroupedSettings(p, errs) {
-  const fields = p.settings || [];
-  if (!fields.length) return "";
-  const vals = Object.fromEntries(fields.map((f) => [f.key, f.value]));
-  const groups = p.groups || [];
-  let html = "";
-  if (p.account?.service) {
-    const secField = p.account.secret ? fields.find((f) => f.key === p.account.secret) : null;
-    const connected = secField ? !!secField.set : false;
-    html += `<div class="pref"><span class="t">${plEsc(p.account.service)} account</span><span class="d">${connected ? "Credentials stored in Keychain." : "Connect your account to enable named tunnels and zone sync."}</span><span style="display:inline-flex;align-items:center;gap:8px"><span class="plbadge ${connected ? "good" : ""}">${connected ? "Connected" : "Not connected"}</span>${p.account.check && p.on ? `<button type="button" class="btn sm" data-placctcheck="${plEsc(p.id)}">Check</button>` : ""}</span></div>`;
-  }
-  const ungrouped = fields.filter((f) => !f.group);
-  html += ungrouped.map((f) => renderField(f, errs[f.key], true, vals)).join("");
-  for (const g of groups) {
-    const gf = fields.filter((f) => f.group === g.id);
-    if (!gf.length) continue;
-    html += `<div style="margin-top:12px;font:600 var(--fs-small) var(--ui-font);color:var(--faint);text-transform:uppercase;letter-spacing:.05em">${plEsc(g.title)}</div>`;
-    html += gf.map((f) => renderField(f, errs[f.key], true, vals)).join("");
-  }
-  return html;
 }
 
 function renderBlocks(list, p) {
@@ -560,7 +681,12 @@ function renderBlocks(list, p) {
     }
     if (Array.isArray(b.log)) {
       const lines = b.log.slice(-2000);
-      return `<div class="pllog" role="log">${lines.map((l) => {
+      const lkey = `${p?.id || ""}:${lines.length}:${String(lines[lines.length - 1] || "").slice(0, 32)}`;
+      const cap = P.logLimit[lkey] || 50;
+      const hidden = Math.max(0, lines.length - cap);
+      const shown = hidden ? lines.slice(-cap) : lines;
+      const moreBtn = hidden ? `<button type="button" class="btn sm pllog-more" data-pllogmore="${plEsc(lkey)}">Show ${Math.min(50, hidden)} older lines (${hidden} hidden)</button>` : "";
+      return `<div class="pllog" role="log">${moreBtn}${shown.map((l) => {
         const s = String(l), cls = /ERROR|FATAL|panic/.test(s) ? "le" : /WARN/.test(s) ? "lw" : "";
         return `<div class="${cls}">${plEsc(s)}</div>`;
       }).join("")}${b.follow ? `<div class="follow">● Following</div>` : ""}</div>`;
@@ -637,7 +763,7 @@ function renderSidebar() {
   document.querySelectorAll(".plside").forEach((e) => e.remove());
 
   // If any share-provider plugin is enabled, ensure Share is reachable in the sidebar.
-  const shareProviders = enabled().filter((p) => p.places?.share?.length);
+  const shareProviders = shareProvs();
   const shareBtn = document.querySelector('aside nav button[data-view="share"]');
   if (shareBtn && shareProviders.length) shareBtn.classList.remove("shareonly");
 
@@ -672,13 +798,14 @@ function openPluginsManager(subTab) {
   if (subTab) P.mgrTab = subTab;
   P.page = null;
   P.set = "__manager__";
-  if (P.mgrTab === "activity") sendPlugin("activity", "", {});
-  if (P.mgrTab === "catalog" || !P.catalog.length) sendPlugin("catalog", "", {});
+  if (P.mgrTab === "activity") { P.actf = "all"; P.actPage = 1; fetchActivityPage("", "all", 1); }
+  if (!P.catalog.length) sendPlugin("catalog", "", {});
   show("settings");
   render();
 }
 
 function openPluginPage(key) {
+  dropSecretsExcept(""); // leaving a plugin's Settings for one of its pages
   if (key === "plugins" || key.startsWith("plugins:")) {
     return openPluginsManager(key.split(":")[1] || P.mgrTab || "installed");
   }
@@ -759,61 +886,507 @@ function matchesFilter(p, filter, q) {
   return true;
 }
 
-function managerHTML(tab) {
-  if (tab === "activity") P.filter = "activity";
-  else if (tab === "catalog" && P.filter === "activity") P.filter = "all";
-  P.mgrTab = tab;
+/* ---------- Plugins page and plugin page (design: plugins-page-and-settings) ---------- */
+const SEARCH_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>`;
+const vfTick = (on) => (on ? `<span class="plx-vf" title="Signed and verified">${ic("checkcircle")}</span>` : "");
+const toneDot = (tone) => (tone && tone !== "plain" ? `<span class="plx-dot ${toneOf(tone)}"></span>` : "");
+const labelOf = (x) => x?.label || x?.name || x?.id || "";
+const toneOf = (t) => (Object.hasOwn(TONE, t) ? TONE[t] : "");
 
-  const q = (P.search || "").trim().toLowerCase();
-  const f = P.filter || "all";
-  const filters = [["all", "All"], ["providers", "Providers"], ["tools", "Tools"], ["activity", "Activity"]];
+// What the window hides of a plugin: one switch per place in its settings.
+// Kiri hides it; the plugin isn't asked.
+function saveHidden() { try { localStorage.setItem("kiri.pl.hidden", JSON.stringify([...P.hidden].filter((k) => !k.includes(":col:")))); } catch {} }
+const placeOn = (p, key) => (key === "pin" ? P.pinned.has(p.id) : !P.hidden.has(`${p.id}:${key}`));
+const shareProvs = () => enabled().filter((p) => p.places?.share?.length && (placeOn(p, "share") || Object.keys(p.shares || {}).length));
+const offered = (w) => !w.p || placeOn(w.p, "share");
+const actsOf = (p) => (placeOn(p, "menu") ? (p.places?.actions || []) : []);
 
-  const top = `<div class="pltop">
-    <div class="plsearch">${ic("search")}<input type="search" data-plsearch value="${plEsc(P.search || "")}" placeholder="Search plugins"></div>
-    <div class="ltabs" role="group" aria-label="Filter plugins">${filters.map(([k, l]) => `<button class="ltab ${f === k ? "on" : ""}" aria-pressed="${f === k}" data-plfilter="${k}">${l}</button>`).join("")}</div>
-    <button class="btn sm primary" data-pladdmenu>Add ▾</button>
-  </div>`;
+const fieldOf = (p, k) => (k ? (p.settings || []).find((f) => f.key === k) : null);
+const acctField = (p) => (p.account?.service ? fieldOf(p, p.account.secret) : null);
+const needsSetup = (p) => { const f = acctField(p); return !!f && !f.set; };
+function verNewer(a, b) {
+  const n = (v) => String(v || "").split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
+  const x = n(a), y = n(b);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+}
+function updateFor(p) {
+  const c = P.catalog.find((x) => x.id === p.id && x.source === "directory");
+  return c && verNewer(c.version, p.version) ? c.version : "";
+}
+function rowBadge(p) {
+  if (!p.on) return ["Off", ""];
+  if (needsSetup(p)) return ["Needs setup", "warning"];
+  const u = updateFor(p);
+  if (u) return [`Update ${u}`, "info"];
+  if (!p.signed) return ["From a folder", ""];
+  return null;
+}
+function rowStatus(p) {
+  if (!p.on) return null;
+  if (p.state === "failed") return { text: p.error || "Couldn't start", tone: "bad" };
+  if (needsSetup(p)) return { text: `Add your ${acctField(p).label || "key"}`, tone: "warning" };
+  if (p.status?.text) return { text: String(p.status.text), tone: p.status.tone || "" };
+  return null;
+}
+// Lines kept for a plugin: the engine's count, or counted here when the window holds every line.
+const usedCount = (id) => (P.actLocal ? P.activity.reduce((n, l) => n + (l.id === id ? 1 : 0), 0) : P.actCounts[id] || 0);
+const isSigned = (p) => !!(p.signed || p.verified);
+const passesShow = (p) => (isSigned(p) ? P.only.verified : P.only.folders);
+// A catalogue entry says which images it is for; Kiri matches that against
+// the containers on this computer. Nothing is sent anywhere.
+function whyFor(p) {
+  if (!p.suggest) return "";
+  const c = (ui.containers || []).find((x) => x.Image && globMatch(p.suggest, x.Image));
+  return c ? `You run ${c.Image}` : "";
+}
+const catTitle = (c) => { const s = String(c || "").trim(); return s ? s.charAt(0).toUpperCase() + s.slice(1) : "More plugins"; };
 
-  if (f === "activity") {
-    const lines = P.activity.length
-      ? P.activity.map((l) => `${new Date(l.at).toTimeString().slice(0, 8)}  ${l.ok ? "OK " : "ERR"}  ${l.id}  ${l.kind} (${l.ms}ms)  ${l.text}`)
-      : ["No plugin activity yet."];
-    return `<div class="pane plbody plmgr"><h3>Plugins</h3>${top}${renderBlocks([{ log: lines }, { text: "Every job and host call a plugin makes is recorded here: what it asked for, what Kiri allowed, and what it refused." }], null)}</div>`;
+const ACT_SIZES = [15, 30, 60];
+// One page of activity, newest first: the engine sends just that page, the total and the
+// count for each plugin. What is on screen stays until the reply for this request comes.
+function fetchActivityPage(id, filter, page) {
+  const pid = id || "", f = filter || "all", n = Math.max(1, page || 1);
+  P.actSeq += 1;
+  P.actWant = { pid, f, scope: `${pid}|${f}`, page: n, size: P.actSize };
+  sendPlugin("activity", pid, { filter: f, offset: (n - 1) * P.actSize, limit: P.actSize, seq: P.actSeq });
+}
+function activityPid() { return P.set && P.set !== "__manager__" ? P.set : ""; }
+// Turn to a page: cut the lines we hold when the window has them all, else ask the engine.
+function turnActivityPage(page) {
+  if (!P.actLocal) return fetchActivityPage(activityPid(), P.actf, page);
+  P.actPage = Math.max(1, page || 1);
+  render();
+}
+
+function fmtTook(ms) { return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms || 0)} ms`; }
+function actLines(id) {
+  const all = id ? P.activity.filter((l) => l.id === id) : P.activity;
+  if (P.actf === "http") return all.filter((l) => l.kind === "http.fetch");
+  if (P.actf === "problems") return all.filter((l) => !l.ok);
+  return all;
+}
+function activityPager(total, page, pages, size) {
+  const nums = [...new Set([1, 2, page - 1, page, page + 1, pages - 1, pages])].filter((n) => n >= 1 && n <= pages).sort((a, b) => a - b);
+  let h = "", last = 0;
+  for (const n of nums) {
+    if (n - last > 1) h += `<span class="gap" aria-hidden="true">…</span>`;
+    h += `<button type="button" class="pg" data-plxpage="${n}" ${n === page ? 'aria-current="page"' : ""} aria-label="Page ${n}">${n}</button>`;
+    last = n;
   }
+  const from = (page - 1) * size + 1, to = Math.min(total, page * size);
+  return `<div class="plx-actfoot"><span>${from}–${to} of ${total} lines</span><span class="sp"></span>
+      <label class="size">Per page <select data-plxsize aria-label="Lines per page">${ACT_SIZES.map((n) => `<option value="${n}" ${n === P.actSize ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+      <div class="pager" role="navigation" aria-label="Pages"><button type="button" class="btn sm" data-plxpage="${page - 1}" ${page <= 1 ? "disabled" : ""}>‹ Newer</button>${h}<button type="button" class="btn sm" data-plxpage="${page + 1}" ${page >= pages ? "disabled" : ""}>Older ›</button></div></div>`;
+}
+function activityHTML(id) {
+  const rows = actLines(id), scope = `${id || ""}|${P.actf}`, sh = P.actShown;
+  // The engine's page for another plugin or filter is not this view's: wait for ours.
+  const waiting = !P.actLocal && (!sh || sh.scope !== scope);
+  const size = P.actLocal ? P.actSize : sh?.size || P.actSize;
+  const total = waiting ? 0 : P.actLocal ? rows.length : Math.max(sh.total, sh.offset + rows.length);
+  const pages = Math.max(1, Math.ceil(total / size));
+  const page = Math.min(P.actLocal ? P.actPage : Math.floor((sh?.offset || 0) / size) + 1, pages);
+  const visible = waiting ? [] : P.actLocal ? rows.slice((page - 1) * size, page * size) : rows.slice(0, size);
+  const filters = [["all", "All"], ["http", "Internet"], ["problems", "Problems"]];
+  const result = (l) => (l.ok ? `<span class="plbadge good">Allowed</span>` : `<span class="plbadge bad">${/^refused/i.test(l.text || "") ? "Refused" : "Failed"}</span>`);
+  return `<div class="plx-atool"><div class="ltabs" role="group" aria-label="Filter activity">${filters.map(([k, l]) => `<button type="button" class="ltab" aria-pressed="${P.actf === k}" data-plxaf="${k}">${l}</button>`).join("")}</div>
+      <span class="sp"></span><span class="hint">Every job and host call is kept, 500 at most</span>
+      <button type="button" class="btn sm" data-plxcopy="${plEsc(id || "")}" ${visible.length ? "" : "disabled"}>${ic(P.actCopied ? "check" : "copy")}${plEsc(P.actCopied || "Copy")}</button></div>
+    ${visible.length ? `<div class="plx-actwrap"><table class="plx-act"><thead><tr><th style="width:76px">Time</th>${id ? "" : `<th style="width:130px">Plugin</th>`}<th style="width:130px">Call</th><th>What</th><th style="width:84px">Result</th><th class="r" style="width:72px">Took</th></tr></thead>
+      <tbody>${visible.map((l) => `<tr><td class="m">${plEsc(new Date(l.at).toTimeString().slice(0, 8))}</td>${id ? "" : `<td>${plEsc(P.byId[l.id]?.name || l.id)}</td>`}<td class="m k">${plEsc(l.kind)}</td><td class="w">${plEsc(l.text)}</td><td>${result(l)}</td><td class="r m">${plEsc(fmtTook(l.ms))}</td></tr>`).join("")}</tbody></table>
+      </div>${total > ACT_SIZES[0] ? activityPager(total, page, pages, size) : ""}`
+      : `<div class="plx-none">${waiting ? "Loading…" : P.actf === "all" ? "Nothing yet. Every job Kiri gives a plugin, and every call the plugin makes, shows here." : "Nothing matches this filter."}</div>`}`;
+}
 
-  const yours = P.list.filter((p) => matchesFilter(p, f, q));
-  const discover = P.catalog.filter((p) => !P.byId[p.id] && matchesFilter(p, f, q));
+function managerHTML(tab) {
+  P.mgrTab = tab === "activity" ? "activity" : "installed";
+  if (P.mgrTab === "activity") {
+    return `<div class="pane plbody plmgr plx wide"><button type="button" class="plback" data-plxact="page">${ic("caret", "i back")}Plugins</button>
+      <div class="plx-ph"><h3>Activity of all plugins</h3></div>${activityHTML("")}</div>`;
+  }
+  const q = (P.search || "").trim().toLowerCase();
+  const f = P.filter === "providers" || P.filter === "tools" ? P.filter : "all";
+  const filters = [["all", "All"], ["providers", "Providers"], ["tools", "Tools"]];
 
-  const yoursHtml = yours.length
-    ? `<div class="plsechd"><h4>Your plugins</h4><span>${yours.length} installed</span></div>
-       <div class="plyours">${yours.map((p) => `
-         <div class="plcard" data-plopen="${plEsc(p.id)}" role="button" tabindex="0">
-           ${plMark(p, 34)}
-           <div class="meta">
-             <div class="name">${plEsc(p.name)}</div>
-             <div class="sub">${plEsc(pluginKindLabel(p))} · By ${plEsc(p.publisher || "local")} · v${plEsc(p.version || "")}</div>
-           </div>
-           <div class="acts">
-             <button type="button" class="plswitch" role="switch" aria-checked="${p.on ? "true" : "false"}" data-pltoggle="${plEsc(p.id)}" title="${p.on ? "Switch off" : "Switch on"}"></button>
-             <button type="button" class="btn sm more" data-plmgrmenu="${plEsc(p.id)}" aria-label="More">⋯</button>
-           </div>
-         </div>`).join("")}</div>`
-    : (!discover.length ? renderBlocks([{ empty: { title: q ? "No matching plugins" : "No plugins installed", text: q ? "Try a different search term." : "Install a plugin from the marketplace below or add one from a local folder." } }], { name: "Plugins", mark: { icon: "plug", colour: "#2563EB" } }) : "");
+  const yours = P.list.filter((p) => matchesFilter(p, f, q) && passesShow(p));
+  if (P.sort === "used") yours.sort((a, b) => usedCount(b.id) - usedCount(a.id) || a.name.localeCompare(b.name));
+  else yours.sort((a, b) => a.name.localeCompare(b.name));
+  const shown = P.mgrAll ? yours : yours.slice(0, 4), rest = yours.slice(shown.length);
 
-  const discoverHtml = discover.length
-    ? `<div class="plsechd"><h4>Marketplace</h4><span>${discover.length} available</span></div>
-       <div class="plgrid">${discover.map((p) => `
-         <div class="plcard" data-plopen="${plEsc(p.id)}" role="button" tabindex="0">
-           ${plMark(p, 34)}
-           <div class="meta">
-             <div class="name">${plEsc(p.name)}</div>
-             ${p.description ? `<div class="desc">${plEsc(p.description)}</div>` : ""}
-             <div class="sub">${plEsc(pluginKindLabel(p))} · By ${plEsc(p.publisher || "local")}</div>
-           </div>
-         </div>`).join("")}</div>`
-    : "";
+  const row = (p) => {
+    const b = rowBadge(p), st = rowStatus(p);
+    return `<div class="plx-row" data-plopen="${plEsc(p.id)}">
+      ${plMark(p, 30)}
+      <div class="meta"><div class="nm"><button type="button" class="plx-name" data-plxopen="${plEsc(p.id)}">${plEsc(p.name)}</button>${vfTick(p.signed)}</div>
+        <div class="sub">${b ? `<span class="plbadge ${b[1]}">${plEsc(b[0])}</span><i>·</i>` : ""}<span>${plEsc(pluginKindLabel(p))}</span><i>·</i><span>By ${plEsc(p.publisher || "you")}</span></div></div>
+      ${st ? `<span class="st ${toneOf(st.tone)}" title="${plEsc(st.text)}">${toneDot(st.tone)}<span>${plEsc(st.text)}</span></span>` : ""}
+      <button type="button" class="plx-more" data-plmgrmenu="${plEsc(p.id)}" aria-label="More">⋯</button>
+    </div>`;
+  };
+  const cat = (p, why) => `<div class="plx-cat" data-plopen="${plEsc(p.id)}">
+      ${plMark(p, 30)}
+      <div class="meta"><div class="nm"><button type="button" class="plx-name" data-plxopen="${plEsc(p.id)}">${plEsc(p.name)}</button>${vfTick(p.verified)}</div>
+        ${p.description ? `<div class="ds">${plEsc(p.description)}</div>` : ""}
+        <div class="sub">${why ? `<span class="why">${ic("cube")}${plEsc(why)}</span>` : `<span>${plEsc(p.category ? catTitle(p.category) : pluginKindLabel(p))}</span><i>·</i><span>By ${plEsc(p.publisher || "local")}</span>`}</div></div>
+    </div>`;
 
-  return `<div class="pane plbody plmgr"><h3>Plugins</h3>${top}${yoursHtml}${discoverHtml}</div>`;
+  const discover = P.catalog.filter((p) => !P.byId[p.id] && matchesFilter(p, f, q) && passesShow(p));
+  const suggested = discover.map((p) => [p, whyFor(p)]).filter(([, w]) => w);
+  const secs = [];
+  if (suggested.length) secs.push(["Suggested for what you run", "__suggested__", suggested]);
+  for (const p of discover) {
+    if (suggested.some(([s]) => s === p)) continue;
+    const title = catTitle(p.category);
+    let s = secs.find((x) => x[1] === title);
+    if (!s) secs.push((s = [title, title, []]));
+    s[2].push([p, ""]);
+  }
+  const secHTML = ([title, key, items]) => {
+    const open = P.catOpen.has(key), list = open ? items : items.slice(0, 4);
+    return `<div class="plx-sec"><div class="plx-sech"><h4>${plEsc(title)}</h4>${items.length > 4 ? `<button type="button" class="all" data-plxsec="${plEsc(key)}">${open ? "Show fewer" : "Show all"} ${ic("caret", "i fwd")}</button>` : ""}</div>
+      <div class="plx-grid">${list.map(([p, why]) => cat(p, why)).join("")}</div></div>`;
+  };
+
+  const nothing = !yours.length && !secs.length;
+  return `<div class="pane plbody plmgr plx">
+    <div class="plx-ph"><h3>Plugins</h3><button type="button" class="plx-more" data-plxmenu="page" aria-label="More">⋯</button></div>
+    <div class="pltop">
+      <div class="plsearch">${SEARCH_SVG}<input type="search" data-plsearch value="${plEsc(P.search || "")}" placeholder="Search plugins"></div>
+      <div class="plx-seg" role="group" aria-label="Filter plugins">${filters.map(([k, l]) => `<button type="button" aria-pressed="${f === k}" data-plfilter="${k}">${l}</button>`).join("")}</div>
+      <button type="button" class="btn sm plx-icon" data-plxmenu="sort" title="Sort and show" aria-label="Sort and show">${ic("sliders")}</button>
+      <button type="button" class="btn sm primary" data-pladdmenu>Add ${ic("caret", "i dd")}</button>
+    </div>
+    ${yours.length ? `<div class="plx-sec">
+      <div class="plx-sech"><h4>Your plugins<span>${yours.length}</span></h4>${yours.length > 4 ? `<button type="button" class="all" data-plxall>${P.mgrAll ? "Show fewer" : "Show all"} ${ic("caret", "i fwd")}</button>` : ""}</div>
+      <div class="plx-yours">${shown.map(row).join("")}</div>
+      ${rest.length ? `<div class="plx-yfoot"><button type="button" data-plxall>${plEsc(rest.map((p) => p.name).join(rest.length === 2 ? " and " : ", "))}</button></div>` : ""}
+    </div>` : ""}
+    ${secs.map(secHTML).join("")}
+    ${nothing ? `<div class="plx-none">${q ? `No plugins match “${plEsc(P.search.trim())}”.` : P.list.length || P.catalog.length ? "No plugins match what's shown. Change the filter to see more." : "No plugins yet. Add one from a folder with Add."}</div>` : ""}
+  </div>`;
+}
+
+/* ----- the plugin page ----- */
+function draftOf(id) { return (P.draft[id] ||= {}); }
+function valsOf(p) {
+  const d = P.draft[p.id] || {};
+  return Object.fromEntries((p.settings || []).filter((f) => f.type !== "secret").map((f) => [f.key, f.key in d ? d[f.key] : f.value]));
+}
+// What Save would send: changed values of the settings that show, and any
+// secret that was typed.
+// A number setting is typed as text and kept as typed; this is the number it stands for, or NaN.
+function numOf(v) { return typeof v === "number" ? v : /^-?\d+(\.\d+)?$/.test(String(v).trim()) ? Number(String(v).trim()) : NaN; }
+function changedVals(p) {
+  const d = P.draft[p.id] || {}, vals = valsOf(p), out = {};
+  for (const f of p.settings || []) {
+    if (!(f.key in d)) continue;
+    if (!settingVisible(f, vals)) continue;
+    // A typed secret counts only while its field is on screen: no key yet, or Replace was clicked.
+    if (f.type === "secret") { if (d[f.key] && (!f.set || P.replacing === `${p.id}|${f.key}`)) out[f.key] = d[f.key]; continue; }
+    const v = f.type === "number" ? numOf(d[f.key]) : d[f.key];
+    if (JSON.stringify(v) !== JSON.stringify(f.value)) out[f.key] = v;
+  }
+  return out;
+}
+function changedPlaces(p) {
+  const d = P.draftOff[p.id] || {};
+  return Object.keys(d).filter((k) => d[k] !== placeOn(p, k));
+}
+// A typed secret doesn't outlive the screen it was typed on.
+function dropSecrets(id) {
+  const d = P.draft[id], p = P.byId[id];
+  if (d) for (const k of Object.keys(d)) if (!p || fieldOf(p, k)?.type === "secret") delete d[k];
+  if (P.replacing.startsWith(`${id}|`)) P.replacing = "";
+}
+function dropEditing(id) { for (const k of [...P.editing]) if (!id || k.startsWith(`${id}|`)) P.editing.delete(k); }
+function dropSecretsExcept(keep) { for (const id of Object.keys(P.draft)) if (id !== keep) dropSecrets(id); }
+const changeCount = (p) => Object.keys(changedVals(p)).length + changedPlaces(p).length;
+
+function placeRows(p) {
+  const pl = p.places || {}, rows = [];
+  if (pl.share?.length) rows.push({ key: "share", icon: "globe", t: `Share › ${labelOf(pl.share[0]) || p.name}`, d: "A choice in Share and in the share picker" });
+  if (pl.actions?.length) rows.push({ key: "menu", icon: "cube", t: pl.actions.length === 1 ? "Menu item" : "Menu items", d: pl.actions.map((a) => `“${labelOf(a)}”`).join(", ") });
+  if (pl.status) rows.push({ key: "note", icon: "info", t: "Status bar note", d: p.status?.text ? `“${String(p.status.text).slice(0, 40)}” at the bottom of the window` : "A short note at the bottom of the window" });
+  if (pl.notices) rows.push({ key: "notices", icon: "chatdots", t: "Notices", d: "Short messages from the plugin in the window" });
+  if (pl.page || pl.section) rows.push({ key: "pin", icon: "sidebar", t: "Show in sidebar", d: `A shortcut to ${p.name} in Kiri's sidebar` });
+  return rows;
+}
+function addsOf(p) {
+  const pl = p.places || {}, out = [], names = (l) => (l || []).map(labelOf).filter(Boolean).join(", ");
+  for (const s of pl.share || []) out.push(["globe", "A way to share", `Share › ${labelOf(s) || p.name}`]);
+  for (const s of pl.deploy || []) out.push(["send", "A way to deploy", labelOf(s) || p.name]);
+  for (const s of pl.scan || []) out.push(["shieldcheck", "A scanner", labelOf(s) || p.name]);
+  if (pl.actions?.length) out.push(["cube", pl.actions.length === 1 ? "A menu item" : `${pl.actions.length} menu items`, names(pl.actions)]);
+  if (pl.status) out.push(["info", "A status bar note", "At the bottom of the window"]);
+  if (pl.section) out.push(["sidebar", "Its own pages", names(pl.section.pages)]);
+  else if (pl.page) out.push(["sidebar", "Its own page", labelOf(pl.page)]);
+  if (pl.tabs?.length) out.push(["steps", "Tabs on detail pages", names(pl.tabs)]);
+  if (pl.columns?.length) out.push(["stack", "Columns in lists", names(pl.columns)]);
+  if (pl.checks?.length) out.push(["shieldcheck", "Checks", "Before a pull, a build or a run"]);
+  if (pl.notices) out.push(["chatdots", "Notices", "Short messages in the window"]);
+  return out;
+}
+const runsIn = (p) => (p.runs === "container" ? "a container" : p.runs === "wasm" ? "WebAssembly" : "");
+
+function secretCtl(p, f, d) {
+  const k = plEsc(f.key);
+  if (!f.set || P.replacing === `${p.id}|${f.key}`) {
+    return `<input class="field mono" type="password" data-plfield="${k}" data-plsecret="1" autocomplete="off" spellcheck="false" placeholder="${f.set ? `Paste the new ${plEsc((f.label || "secret").toLowerCase())}` : `Paste your ${plEsc((f.label || "secret").toLowerCase())}`}" style="width:210px">${f.set ? `<button type="button" class="btn sm" data-plxreplace="">Cancel</button>` : ""}`;
+  }
+  return `<span class="plx-secret"><span aria-hidden="true">••••••••••</span><span class="kc">${ic("lock")}Saved</span></span><button type="button" class="btn sm" data-plxreplace="${k}">Replace</button>`;
+}
+function fieldCtl(p, f, vals, d) {
+  const k = plEsc(f.key), v = vals[f.key];
+  if (f.type === "secret") return secretCtl(p, f, d);
+  if (f.type === "switch") return `<button type="button" class="plswitch" role="switch" aria-checked="${v ? "true" : "false"}" aria-label="${plEsc(f.label)}" data-plxsw="${k}"></button>`;
+  if (f.type === "choice" && f.style === "segmented") return `<div class="plx-seg" role="radiogroup" aria-label="${plEsc(f.label)}">${(f.choices || []).map((c) => `<button type="button" role="radio" aria-checked="${c === v}" aria-pressed="${c === v}" data-plxset="${k}" data-v="${plEsc(c)}">${plEsc(choiceLabel(c))}</button>`).join("")}</div>`;
+  if (f.type === "choice") return `<select class="field" data-plfield="${k}">${(f.choices || []).map((c) => `<option value="${plEsc(c)}" ${c === v ? "selected" : ""}>${plEsc(choiceLabel(c))}</option>`).join("")}</select>`;
+  // A saved value is shown, not left open: changing it starts with Edit.
+  const saved = f.value != null && String(f.value) !== "";
+  const open = !saved || P.editing.has(`${p.id}|${f.key}`) || f.key in d || !!(P.setErrors[p.id] || {})[f.key];
+  if (!open) return `<span class="plx-val ${f.type === "number" ? "" : "m"}" title="${plEsc(f.value)}">${plEsc(f.value)}</span><button type="button" class="btn sm" data-plxedit="${k}" aria-label="Edit ${plEsc(f.label)}">Edit</button>`;
+  const cancel = saved ? `<button type="button" class="btn sm" data-plxeditx="${k}">Cancel</button>` : "";
+  if (f.type === "number") return `<input class="field" type="text" inputmode="decimal" data-plnum="1" data-plfield="${k}" value="${plEsc(v ?? "")}" style="width:84px;text-align:end">${cancel}`;
+  return `<input class="field" type="${f.type === "url" ? "url" : "text"}" data-plfield="${k}" value="${plEsc(v ?? "")}" spellcheck="false" style="width:210px">${cancel}`;
+}
+function fieldRow(p, f, vals, d, errs) {
+  const changed = f.type !== "secret" && f.key in d && JSON.stringify(d[f.key]) !== JSON.stringify(f.value);
+  const link = f.link ? ` <button type="button" class="lnk" data-plgo="url:${plEsc(f.link)}" data-plowner="${plEsc(p.id)}">Make one ${ic("arrowupright")}</button>` : "";
+  return `<div class="plx-frow ${Object.keys(f.when || {}).length ? "sub" : ""}">
+    <div class="lab"><div class="t">${plEsc(f.label)}${changed ? `<span class="plx-dot info" title="Changed"></span>` : ""}</div>${f.help || link ? `<div class="d">${plEsc(f.help || "")}${link}</div>` : ""}
+      ${errs[f.key] ? `<div class="plerr">${plEsc(errs[f.key])}</div>` : ""}</div>
+    <div class="ctl">${fieldCtl(p, f, vals, d)}</div></div>`;
+}
+
+function accountHTML(p, d, errs) {
+  const a = p.account, f = acctField(p);
+  if (!a?.service || !f) return "";
+  const sites = (p.sites || []).map((s) => `<span class="mono">${plEsc(s)}</span>`).join(" and ");
+  const label = (f.label || "key").toLowerCase();
+  const link = f.link ? `<button type="button" class="lnk" data-plgo="url:${plEsc(f.link)}" data-plowner="${plEsc(p.id)}">Get one from ${plEsc(a.service)} ${ic("arrowupright")}</button>` : "";
+  const saving = !!P.saving[p.id];
+  if (!f.set) {
+    return `<div class="plx-gt"><h5>${plEsc(a.service)} account</h5><span>Needed before anything else works</span></div>
+    <div class="plx-box"><div class="plx-connect">
+      ${plMark(p, 40)}
+      <div><h6>Connect your ${plEsc(a.service)} account</h6>
+      <p>Paste your ${plEsc(label)}. Kiri keeps it on this computer and gives it to this plugin only${sites ? `, which can reach ${sites}` : ""}.</p>
+      <div class="form"><input class="field mono" type="password" data-plfield="${plEsc(f.key)}" data-plsecret="1" autocomplete="off" spellcheck="false" placeholder="Paste your ${plEsc(label)}" ${saving ? "disabled" : ""}>
+        <button type="button" class="btn sm primary" data-plxsave="${plEsc(p.id)}" ${saving ? "disabled" : ""}>${saving ? `Checking with ${plEsc(a.service)}…` : "Connect"}</button></div>
+      ${errs[f.key] ? `<div class="plerr">${plEsc(errs[f.key])}</div>` : ""}
+      ${link ? `<div class="foot">${link}</div>` : ""}</div>
+    </div></div>`;
+  }
+  const c = P.acct[p.id];
+  const when = c?.at ? `checked at ${new Date(c.at).toTimeString().slice(0, 5)}` : "";
+  const line = c?.state === "checking" ? "Checking…"
+    : c?.state === "ok" ? [c.detail, when].filter(Boolean).join(" · ")
+    : c?.state === "bad" ? c.error || `${a.service} turned the ${label} down`
+    : `The ${label} is saved`;
+  const title = c?.state === "ok" && c.who ? `Connected as ${c.who}` : c?.state === "bad" ? "Not connected" : "Connected";
+  return `<div class="plx-gt"><h5>${plEsc(a.service)} account</h5></div>
+  <div class="plx-box">
+    <div class="plx-acct">${plMark(p, 32)}
+      <div class="who"><div class="t">${plEsc(title)}</div><div class="d">${toneDot(c?.state === "bad" ? "bad" : c?.state === "checking" ? "" : "good")}<span>${plEsc(line)}</span></div></div>
+      ${a.check && p.on ? `<button type="button" class="btn sm" data-placctcheck="${plEsc(p.id)}" ${c?.state === "checking" ? "disabled" : ""}>${ic("regen")}Check again</button>` : ""}
+    </div>
+    ${fieldRow(p, f, {}, d, errs)}
+  </div>`;
+}
+
+function settingsTabHTML(p) {
+  const d = P.draft[p.id] || {}, errs = P.setErrors[p.id] || {}, vals = valsOf(p);
+  const af = acctField(p);
+  const fields = (p.settings || []).filter((f) => f !== af);
+  const groups = [{ id: "", title: "Settings", help: "" }, ...(p.groups || [])];
+  const known = new Set((p.groups || []).map((g) => g.id));
+  const boxes = groups.map((g) => {
+    const gf = fields.filter((f) => (g.id ? f.group === g.id : !f.group || !known.has(f.group)) && settingVisible(f, vals));
+    if (!gf.length) return "";
+    return `<div class="plx-gt"><h5>${plEsc(g.title)}</h5>${g.help ? `<span>${plEsc(g.help)}</span>` : ""}</div>
+      <div class="plx-box">${gf.map((f) => fieldRow(p, f, vals, d, errs)).join("")}</div>`;
+  }).join("");
+  const places = placeRows(p), off = P.draftOff[p.id] || {};
+  const n = changeCount(p), saving = !!P.saving[p.id], bad = Object.keys(errs).length > 0;
+  const live = Object.keys(p.shares || {}).length;
+  const secrets = (p.settings || []).filter((f) => f.type === "secret" && f.set).length;
+  const connectOnly = needsSetup(p) && n === 1 && af && af.key in changedVals(p);
+  const service = p.account?.service || p.name;
+  return `<div class="plx-set">
+    ${accountHTML(p, d, errs)}
+    ${boxes}
+    ${!af && !boxes ? `<div class="plx-box"><div class="plx-frow"><div class="lab"><div class="t">No settings</div><div class="d">${plEsc(p.name)} works as it is. What it can do is on Permissions.</div></div></div></div>` : ""}
+    ${places.length ? `<div class="plx-gt"><h5>In Kiri</h5><span>Where ${plEsc(p.name)} shows up. Turning one off hides it; the plugin isn't asked.</span></div>
+    <div class="plx-box">${places.map((x) => {
+      const on = x.key in off ? off[x.key] : placeOn(p, x.key);
+      return `<div class="plx-frow"><span class="plx-pico">${ic(x.icon)}</span>
+        <div class="lab"><div class="t">${plEsc(x.t)}</div><div class="d">${plEsc(x.d)}</div></div>
+        <div class="ctl"><button type="button" class="plswitch" role="switch" aria-checked="${on ? "true" : "false"}" aria-label="${plEsc(x.t)}" data-plxplace="${x.key}"></button></div></div>`;
+    }).join("")}</div>` : ""}
+    <div class="plx-gt"><h5>Remove</h5></div>
+    <div class="plx-box plx-danger"><div class="plx-frow"><div class="lab"><div class="t">Remove ${plEsc(p.name)}</div><div class="d">${live ? `Stops ${live} share${live === 1 ? "" : "s"}. ` : ""}Its settings${secrets ? " and saved secrets" : ""} are deleted.</div></div>
+      <div class="ctl"><button type="button" class="btn sm danger" data-plrm="${plEsc(p.id)}">${ic("trash")}Remove</button></div></div></div>
+    <div class="plx-savebar ${(n && !connectOnly) || saving ? "show" : ""}" role="status">
+      <span class="t ${bad && !saving ? "bad" : ""}">${saving ? `Checking with ${plEsc(service)}…` : bad ? `${ic("warncircle")}${plEsc(service)} turned down ${Object.keys(errs).length === 1 ? "1 setting" : `${Object.keys(errs).length} settings`}` : `<span class="plx-dot info"></span>${n} change${n === 1 ? "" : "s"} not saved`}</span>
+      <button type="button" class="btn sm" data-plxdiscard="${plEsc(p.id)}" ${saving ? "disabled" : ""}>Discard</button>
+      <button type="submit" class="btn sm primary" ${saving ? "disabled" : ""}>Save</button>
+    </div>
+  </div>`;
+}
+
+function permsTabHTML(p, installed) {
+  return `<div class="plx-set">
+    <div class="plx-gt"><h5>What ${plEsc(p.name)} can do</h5><span>${installed ? `You agreed to these when you added version ${plEsc(p.version || "0.1.0")}` : "You'll be asked to agree when you add it"}</span></div>
+    <div class="plx-box">${(p.perms || []).length ? (p.perms || []).map((t) => `<div class="plx-perm"><span class="plx-pico">${ic("plug")}</span><div class="t">${plEsc(t)}</div></div>`).join("") : `<div class="plx-perm"><span class="plx-pico">${ic("plug")}</span><div class="t">Nothing beyond drawing in Kiri's window</div></div>`}</div>
+    <div class="plx-gt"><h5>What it can't do</h5></div>
+    <div class="plx-box"><div class="plx-perm"><span class="plx-pico">${ic("shieldcheck")}</span><div><div class="t">Everything else</div>
+      <div class="d">No other sites, no Docker socket, no other plugin's secrets. A call it has no line for above is refused and shows in Activity. An update that asks for more asks you again.</div></div></div></div>
+  </div>`;
+}
+
+function overviewTabHTML(p, installed) {
+  const adds = addsOf(p);
+  const shots = Array.isArray(p.screenshots) ? p.screenshots.filter((s) => typeof s === "string" && s.startsWith("data:image/")) : [];
+  const moreUrl = `https://runkiri.com/plugins/${encodeURIComponent(p.id)}`;
+  const ctrs = (Array.isArray(p.containers) ? p.containers : []).map((n) => {
+    const c = (ui.pluginContainers || []).find((x) => (x.Names?.[0] || "").replace(/^\//, "") === n);
+    return `<small class="mono" data-plctr="${plEsc(n)}">${plEsc(n)}${c?.Status ? ` · ${plEsc(c.Status)}` : ""}</small>`;
+  }).join("");
+  const signed = installed ? p.signed : p.verified;
+  return `<div class="plx-ov"><div>
+    ${p.description ? `<p class="lead">${plEsc(p.description)}</p>` : ""}
+    ${shots.length ? `<div class="plshots">${shots.map((src, i) => `<button type="button" class="plshot" data-plzoom="${plEsc(src)}" title="Click to enlarge"><img src="${plEsc(src)}" alt="${plEsc(p.name)} preview ${i + 1}"></button>`).join("")}</div>` : ""}
+    ${adds.length ? `<div class="plx-gt"><h5>What it adds to Kiri</h5></div>
+    <div class="plx-adds">${adds.map(([i, t, dd]) => `<div class="addc"><span class="plx-pico">${ic(i)}</span><div><div class="t">${plEsc(t)}</div>${dd ? `<div class="d">${plEsc(dd)}</div>` : ""}</div></div>`).join("")}</div>` : ""}
+  </div>
+  <div class="plx-facts">
+    <div><div class="k">Publisher</div><div class="v">${plEsc(p.publisher || "You")}<small>${signed ? "Signed and verified" : installed ? "Not signed: added from a folder" : "Not verified"}</small></div></div>
+    ${runsIn(p) ? `<div><div class="k">Runs in</div><div class="v">${p.runs === "container" ? "A container sandbox" : "A WebAssembly sandbox"}${ctrs}</div></div>` : ""}
+    <div><div class="k">Internet</div><div class="v">${(p.sites || []).length ? p.sites.map((s) => `<span class="mono">${plEsc(s)}</span>`).join("<br>") : "None"}</div></div>
+    <div><div class="k">Version</div><div class="v num">${plEsc(p.version || "0.1.0")}</div></div>
+    <div>${p.homepage ? `<button type="button" class="lnk" data-plgo="url:${plEsc(p.homepage)}" data-plowner="${plEsc(p.id)}">${plEsc((() => { try { return new URL(p.homepage).hostname; } catch { return "Homepage"; } })())} ${ic("arrowupright")}</button>` : `<button type="button" class="lnk" data-plmore="${plEsc(moreUrl)}">Plugin page on runkiri.com ${ic("arrowupright")}</button>`}</div>
+  </div></div>`;
+}
+
+function pluginPageHTML(p, installed) {
+  const tabs = installed ? [["overview", "Overview"], ["settings", "Settings"], ["permissions", "Permissions"], ["activity", "Activity"]] : [["overview", "Overview"], ["permissions", "Permissions"]];
+  if (!tabs.some(([k]) => k === P.ptab)) P.ptab = "overview";
+  const needs = installed && needsSetup(p);
+  const pill = !installed ? "" : !p.on ? ["", "Off"] : p.state === "failed" ? ["bad", "Couldn't start"] : needs ? ["warning", "Waiting for setup"] : p.state === "starting" ? ["", "Starting"] : ["good", p.runs === "static" ? "On" : "Running"];
+  const hasPage = !!(p.places?.page || p.places?.section);
+  const openTarget = hasPage ? (p.places.section?.pages?.[0]?.id ? `${p.id}:${p.places.section.pages[0].id}` : p.id) : "";
+  const kind = installed ? pluginKindLabel(p) : p.category ? catTitle(p.category) : pluginKindLabel(p);
+  const nAct = installed ? usedCount(p.id) : 0;
+  const body = P.ptab === "settings" ? settingsTabHTML(p) : P.ptab === "permissions" ? permsTabHTML(p, installed) : P.ptab === "activity" ? activityHTML(p.id) : overviewTabHTML(p, installed);
+  return `<form class="pane plbody plx ${P.ptab === "activity" ? "wide" : ""}" data-plsettings="${plEsc(p.id)}" novalidate>
+    <div><button type="button" class="plback" data-plset="__manager__">${ic("caret", "i back")}Plugins</button>
+    <div class="plx-dhead">
+      ${plMark(p, 42)}
+      <div class="hd"><h3><span>${plEsc(p.name)}</span>${vfTick(installed ? p.signed : p.verified)}</h3>
+        <div class="sub"><span>${plEsc(kind)}</span><i>·</i><span>By ${plEsc(p.publisher || "you")}</span><i>·</i><span>v${plEsc(p.version || "0.1.0")}</span>${runsIn(p) ? `<i>·</i><span>Runs in ${runsIn(p)}</span>` : ""}</div></div>
+      <div class="r">${installed
+        ? `${hasPage && p.on ? `<button type="button" class="btn sm" data-plview="${plEsc(openTarget)}">Open</button>` : ""}
+           <span class="plx-pill">${toneDot(pill[0]) || `<span class="plx-dot"></span>`}${pill[1]}</span>
+           <button type="button" class="plswitch" role="switch" aria-checked="${p.on ? "true" : "false"}" data-pltoggle="${plEsc(p.id)}" title="${p.on ? "Switch off" : "Switch on"}" aria-label="${p.on ? "Switch off" : "Switch on"}"></button>
+           <button type="button" class="plx-more" data-plmgrmenu="${plEsc(p.id)}" aria-label="More">⋯</button>`
+        : `<button type="button" class="btn sm primary" data-plcatprompt="${plEsc(p.id)}">Add to Kiri</button>`}</div>
+    </div></div>
+    ${p.state === "failed" && p.error ? `<div class="plx-banner bad">${ic("warncircle")}<span>${plEsc(p.error)}</span></div>` : ""}
+    ${needs && P.ptab !== "settings" ? `<div class="plx-banner">${ic("warncircle")}<span>${plEsc(p.name)} needs your ${plEsc((acctField(p).label || "key"))} before it can do anything.</span><button type="button" class="btn sm" data-plxtab="settings">Set up</button></div>` : ""}
+    <div class="plx-tabs" role="tablist">${tabs.map(([k, l]) => `<button type="button" role="tab" aria-selected="${P.ptab === k}" class="${P.ptab === k ? "on" : ""}" data-plxtab="${k}">${l}${k === "settings" && needs ? `<span class="wd" title="Needs setup"></span>` : ""}${k === "activity" && nAct ? `<span class="n">${nAct}</span>` : ""}</button>`).join("")}</div>
+    ${body}
+  </form>`;
+}
+
+// Open a plugin's page on a tab. A plugin that needs setting up opens on Settings.
+function openPlugin(id, tab) {
+  const p = P.byId[id];
+  P.page = null;
+  P.set = id;
+  P.replacing = "";
+  dropEditing("");
+  P.actf = "all";
+  P.actPage = 1;
+  P.ptab = tab || (p && needsSetup(p) ? "settings" : "overview");
+  if (p) { fetchActivityPage(p.id, "all", 1); if (P.ptab === "settings") checkAccount(p, true); }
+  if (ui.view !== "settings") show("settings");
+  render();
+}
+// Ask the plugin who the saved key belongs to. `quiet` asks once per window.
+function checkAccount(p, quiet) {
+  if (!p?.account?.check || !p.on || needsSetup(p) || !acctField(p)) return;
+  if (quiet && P.acct[p.id]) return;
+  if (P.acct[p.id]?.state === "checking") return;
+  P.acct[p.id] = { state: "checking" };
+  const done = (c) => { P.acct[p.id] = { ...c, at: Date.now() }; if (P.set === p.id) render(); };
+  callJob(p.id, { kind: "settings.check" }).then((res) => {
+    if (res?.ok) return done({ state: "ok", who: String(res.who || ""), detail: String(res.detail || "") });
+    const errs = res?.errors && typeof res.errors === "object" ? Object.values(res.errors).filter((x) => typeof x === "string") : [];
+    done({ state: "bad", error: String(res?.error || errs[0] || "") });
+  }).catch((e) => done({ state: "bad", error: String(e?.message || e) }));
+}
+function saveSettings(id) {
+  const p = P.byId[id];
+  if (!p || P.saving[id]) return;
+  const vals = changedVals(p), places = changedPlaces(p), off = P.draftOff[id] || {};
+  // A number field that doesn't hold a number is turned down here; nothing is sent.
+  const notNum = Object.keys(vals).filter((k) => fieldOf(p, k)?.type === "number" && Number.isNaN(vals[k]));
+  if (notNum.length) {
+    P.setErrors[id] = Object.fromEntries(notNum.map((k) => [k, "Enter a number"]));
+    return render();
+  }
+  for (const k of places) {
+    if (k === "pin") { if (off[k]) P.pinned.add(id); else P.pinned.delete(id); } else if (off[k]) P.hidden.delete(`${id}:${k}`); else P.hidden.add(`${id}:${k}`);
+  }
+  if (places.length) { savePinned(); saveHidden(); renderSidebar(); renderStatusNotes(); }
+  delete P.draftOff[id];
+  if (!Object.keys(vals).length) dropEditing(id);
+  if (Object.keys(vals).length) {
+    P.setErrors[id] = {};
+    const mine = (P.saving[id] = { at: Date.now(), vals });
+    sendPlugin("set", id, vals);
+    // The app answers every save; this is for an answer that never comes.
+    setTimeout(() => { if (P.saving[id] === mine) { delete P.saving[id]; render(); } }, 90000);
+  }
+  render();
+}
+// After a save the account is checked again, once the plugin list shows the saved key.
+function recheckSaved() {
+  for (const id of Object.keys(P.recheck)) {
+    const p = P.byId[id];
+    if (p && needsSetup(p)) continue;
+    delete P.recheck[id];
+    if (p && P.set === id && P.ptab === "settings") checkAccount(p, false);
+  }
+}
+function discardSettings(id) {
+  delete P.draft[id];
+  delete P.draftOff[id];
+  P.setErrors[id] = {};
+  P.replacing = "";
+  dropEditing(id);
+  render();
+}
+// The settings page is redrawn with the rest of the window: keep the field
+// being typed in, its caret and the scroll position across a redraw.
+function keepSettingsFocus() {
+  const body = document.querySelector(".settings-body");
+  if (!body || !P.set) return null;
+  const a = document.activeElement, top = body.scrollTop;
+  const sel = a && body.contains(a) ? (a.dataset.plfield != null ? `[data-plfield="${CSS.escape(a.dataset.plfield)}"]` : a.hasAttribute("data-plsearch") ? "[data-plsearch]" : "") : "";
+  let range = null;
+  if (sel) { try { range = [a.selectionStart, a.selectionEnd]; } catch {} }
+  return () => {
+    const b = document.querySelector(".settings-body");
+    if (!b) return;
+    b.scrollTop = top;
+    const n = sel ? b.querySelector(sel) : null;
+    if (n && document.activeElement !== n) {
+      n.focus({ preventScroll: true });
+      if (range && range[0] != null) { try { n.setSelectionRange(range[0], range[1]); } catch {} }
+    }
+  };
 }
 
 /* ---------- B / F: Context menus ---------- */
@@ -830,18 +1403,18 @@ function decorateMenu(menu, kind, target) {
     add(`<div class="plsep"></div>` + chosen.map(([k, l, i]) => `<button class="plsub" role="menuitem" data-plchoice="${k}">${ic(i, "kiriown")}${l}</button>`).join(""));
   }
 
-  if (kind === "container" && target?.State === "running" && pubPorts(target).length && enabled().some((p) => p.places?.share?.length)) {
+  if (kind === "container" && target?.State === "running" && pubPorts(target).length && shareProvs().length) {
     const name = (target.Names?.[0] || "").replace(/^\//, "");
     const live = liveShares(name).map((x) => x.way);
     const items = [];
     for (const w of shareWays()) {
-      if (live.includes(w.id)) continue;
+      if (live.includes(w.id) || !offered(w)) continue;
       items.push(`<button class="pl-shitem" role="menuitem" data-plmenushare="${plEsc(w.id)}|${plEsc(name)}">${tileMark(w.id, 14)}Share on ${plEsc(w.short)}</button>`);
     }
     if (items.length) add(`<div class="plsep"></div><div class="pl-shlbl">Share</div>` + items.join(""));
   }
   const mine = enabled()
-    .map((p) => [p, (p.places?.actions || []).filter((a) => a.on === kind && matchesWhen(a.when, kind, target))])
+    .map((p) => [p, actsOf(p).filter((a) => a.on === kind && matchesWhen(a.when, kind, target))])
     .filter(([, a]) => a.length);
   if (mine.length) {
     add(`<div class="plsep"></div>` + mine.map(([p, acts]) => acts.length > 2
@@ -910,7 +1483,7 @@ function decorateView() {
 function decorateShareCells(tbl) {
   checkStopped();
   kiriChanged();
-  const providers = enabled().filter((p) => p.places?.share?.length);
+  const providers = shareProvs();
   if (!providers.length) return;
   tbl.querySelectorAll("tbody tr[data-key]").forEach((tr) => {
     const key = tr.dataset.key;
@@ -942,7 +1515,7 @@ function decorateShareCells(tbl) {
       // With more than one way to share, Share opens the choice (the default way already chosen in it)
       // instead of starting. With Kiri Share alone it keeps Kiri's own action (share now, or publish
       // the port first).
-      const attrs = shareWays().length > 1 ? `data-plpick="${plEsc(name)}" aria-haspopup="dialog" title="Choose how to share"`
+      const attrs = shareWays().filter(offered).length > 1 ? `data-plpick="${plEsc(name)}" aria-haspopup="dialog" title="Choose how to share"`
         : [...shBtn.attributes].filter((x) => x.name.startsWith("data-") || x.name === "title" || x.name === "aria-label").map((x) => `${x.name}="${plEsc(x.value)}"`).join(" ");
       go = `<button type="button" class="go" ${attrs}>${ic("globe")}Share</button>`;
     }
@@ -972,7 +1545,7 @@ const bareHost = (u) => String(u || "").replace(/^https?:\/\//i, "").replace(/\/
 // Every way to share: Kiri Share, then each enabled plugin's share places.
 function shareWays() {
   const ways = [{ id: "kiri", name: "Kiri Share", short: "Kiri Share" }];
-  for (const p of enabled()) for (const s of p.places?.share || []) {
+  for (const p of shareProvs()) for (const s of p.places.share) {
     ways.push({ id: `${p.id}|${s.name}`, pid: p.id, sname: s.name, p, name: (p.places.share.length > 1 ? s.label : p.name) || s.label, short: s.label || p.name,
       opts: (s.options || []).map((k) => (p.settings || []).find((f) => f.key === k)).filter((f) => f && f.type !== "secret") });
   }
@@ -1057,7 +1630,7 @@ function openPicker(name, anchor) {
   for (const k of Object.keys(PS.preview)) if (k.startsWith(prefix)) delete PS.preview[k];
   const c = ctrOf(name), ports = pubPorts(c);
   const live = pickShares(name).map((x) => x.way);
-  const free = shareWays().filter((w) => !live.includes(w.id));
+  const free = shareWays().filter((w) => !live.includes(w.id) && offered(w));
   const def = defaultWay();
   // With nothing shared yet the default way comes chosen; once something is live, sharing another way is the person's pick.
   // The rows keep the order they open in (what's live first), so starting or stopping one never moves the others.
@@ -1132,7 +1705,7 @@ function pickHTML(name) {
     }
     return `<div class="opt ${on ? "on" : ""}" data-plway="${plEsc(w.id)}"><span class="rd"></span><div class="tx"><div class="t">${tileMark(w.id, 16)}${plEsc(w.name)}</div>${addr ? `<div class="a">${plEsc(addr)}</div>` : ""}${desc ? `<div class="d">${plEsc(desc)}</div>` : ""}</div></div>${on ? extra : ""}`;
   };
-  const ways = shareWays(), liveWays = ways.filter((w) => live.some((x) => x.way === w.id)), free = ways.filter((w) => !liveWays.includes(w));
+  const ways = shareWays(), liveWays = ways.filter((w) => live.some((x) => x.way === w.id)), free = ways.filter((w) => !liveWays.includes(w) && offered(w));
   const way = wayById(p.way);
   // Each way stays on the line it opened on. The two headings show only while everything live sits
   // above everything free; a way that starts lower down turns live where it is, with no headings.
@@ -1158,7 +1731,7 @@ function liveHTML(name) {
       <dl class="kv">${s.port ? `<dt>Port</dt><dd>${plEsc(String(s.port))}</dd>` : ""}${(w?.opts || []).filter((f) => PS.started[`${name}|${w.id}`]?.[f.key] !== undefined && f.type !== "text").map((f) => { const v = PS.started[`${name}|${w.id}`][f.key]; return `<dt>${plEsc(f.label)}</dt><dd>${plEsc(f.type === "switch" ? (v ? "On" : "Off") : choiceLabel(v))}</dd>`; }).join("")}<dt>Who can open it</dt><dd>${s.kiri?.protected ? "People with the passcode" : "Anyone with the link"}</dd></dl>
       <div class="btns"><button type="button" class="btn sm danger" data-plstop="${plEsc(s.way)}|${plEsc(name)}|${plEsc(s.id || "")}"${s.state === "stopping" ? " disabled" : ""}>${s.state === "stopping" ? `<i class="sh-spin"></i>Disconnecting…` : `${ic("stop")}Stop sharing`}</button><span class="sp"></span>${s.pid ? `<button type="button" class="btn sm" data-plgo="settings" data-plowner="${plEsc(s.pid)}">${ic("sliders")}${plEsc(w?.short || "")} settings</button>` : `<button type="button" class="btn sm" data-shmodal="${plEsc(s.id)}">More…</button>`}</div></div>`;
   }).join("");
-  const more = shareWays().length > live.length;
+  const more = shareWays().some((w) => offered(w) && !live.some((x) => x.way === w.id));
   return `${rows}${more ? `<div class="more2" style="border-top:1px solid var(--line)"><span style="flex:1">Share this port another way too</span><button type="button" class="btn sm" data-plpick="${plEsc(name)}">${ic("globe")}Share on…</button></div>` : ""}`;
 }
 function drawPop() {
@@ -1264,7 +1837,7 @@ function startShare(name, wayId, vals, port, pw, fromPicker = false) {
 }
 
 function renderShareProviders() {
-  const providers = enabled().filter((p) => p.places?.share?.length);
+  const providers = shareProvs();
   if (!providers.length) {
     P.shareFilter = "";
     return;
@@ -1407,96 +1980,24 @@ function decorateSettings() {
   if (aboutBtn) aboutBtn.insertAdjacentHTML("beforebegin", mgrHtml);
   else tabs.insertAdjacentHTML("beforeend", mgrHtml);
 
-  if (!P.set) return;
+  if (!P.set) { dropSecretsExcept(""); return; }
   const body = document.querySelector(".settings-body");
   if (!body) return;
   tabs.querySelectorAll("[data-stab]").forEach((b) => b.removeAttribute("aria-current"));
   if (P.set === "__manager__") {
+    dropSecretsExcept("");
     body.innerHTML = managerHTML(P.mgrTab || "installed");
     return;
   }
   const installed = P.byId[P.set];
   const p = installed || P.catalog.find((x) => x.id === P.set);
-  if (!p) { P.set = null; return; }
-  const errs = P.setErrors[p.id] || {};
-  const runs = p.runs === "container" ? "Container sandbox" : p.runs === "wasm" ? "WebAssembly sandbox" : "Static plugin";
-  const moreUrl = p.homepage || `https://runkiri.com/plugins/${encodeURIComponent(p.id)}`;
-  const placeNames = lettersOf(p).map((l) => PLACE_NAMES[l]).filter(Boolean);
-  const shots = Array.isArray(p.screenshots) ? p.screenshots.filter((s) => typeof s === "string" && s.startsWith("data:image/")) : [];
-  const hasPage = !!(p.places?.page || p.places?.section);
-  const hasShare = !!(p.places?.share?.length);
-  const openTarget = hasPage ? (p.places.section?.pages?.[0]?.id ? `${p.id}:${p.places.section.pages[0].id}` : p.id) : "";
-  const isPinned = P.pinned.has(p.id);
-  const sitesText = p.sites?.length ? `Can reach ${p.sites.join(", ")}` : "No internet access";
-  const ctrs = (Array.isArray(p.containers) ? p.containers : []).map((n) => {
-    const c = (ui.pluginContainers || []).find((x) => (x.Names?.[0] || "").replace(/^\//, "") === n);
-    return `<br><span class="muted mono" data-plctr="${plEsc(n)}">${plEsc(n)}${c?.Status ? ` · ${plEsc(c.Status)}` : ""}</span>`;
-  }).join("");
-  const related = P.catalog.filter((x) => x.id !== p.id).slice(0, 4);
-
-  body.innerHTML = `<form class="pane plbody" data-plsettings="${plEsc(p.id)}">
-    <div>
-      <button type="button" class="plback" data-plset="__manager__">← Plugins</button>
-      <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-        ${plMark(p, 40)}
-        <div style="min-width:0;flex:1">
-          <h3 style="margin:0;font-size:18px">${plEsc(p.name)}</h3>
-          <div class="muted" style="font-size:var(--fs-small);margin-top:3px">By ${plEsc(p.publisher || "local")}${p.description ? ` · ${plEsc(p.description)}` : ""}</div>
-        </div>
-        ${installed
-          ? `<span style="display:inline-flex;align-items:center;gap:8px">
-               ${hasPage && p.on ? `<button type="button" class="btn sm primary" data-plview="${plEsc(openTarget)}">Open</button>` : ""}
-               ${hasShare && p.on ? `<button type="button" class="btn sm primary" data-plgo="view:share:${plEsc(p.id)}">Open in Share</button>` : ""}
-               <button type="button" class="plswitch" role="switch" aria-checked="${p.on ? "true" : "false"}" data-pltoggle="${plEsc(p.id)}" title="${p.on ? "Switch off" : "Switch on"}"></button>
-             </span>`
-          : `<button type="button" class="btn sm primary" data-plcatprompt="${plEsc(p.id)}">Add</button>`
-        }
-      </div>
-    </div>
-
-    <div class="pldgrid" style="border-top:1px solid var(--line);padding-top:16px">
-      <div>
-        ${p.description ? `<p class="pltext" style="margin:0 0 12px">${plEsc(p.description)}</p>` : ""}
-        ${shots.length ? `<div class="plshots">${shots.map((src, i) => `<button type="button" class="plshot" data-plzoom="${plEsc(src)}" title="Click to enlarge"><img src="${plEsc(src)}" alt="${plEsc(p.name)} preview ${i + 1}"></button>`).join("")}</div>` : ""}
-        ${installed ? `<div class="pldetail-sec">
-          <h4>Settings</h4>
-          ${hasPage ? `<div class="pref"><span class="t">Show in sidebar</span><span class="d">Pin a shortcut to ${plEsc(p.name)} in Kiri's sidebar.</span><button type="button" class="plswitch" role="switch" aria-checked="${isPinned ? "true" : "false"}" data-plpin="${plEsc(p.id)}"></button></div>` : ""}
-          ${p.settings?.length ? renderGroupedSettings(p, errs) : (!hasPage ? `<div class="pref"><span class="t">No settings</span><span class="d">This plugin works out of the box with no configuration.</span></div>` : "")}
-          ${p.settings?.length ? `<div style="display:flex;justify-content:flex-end;margin-top:8px"><button type="submit" class="btn sm primary">Save settings</button></div>` : ""}
-        </div>` : ""}
-        <div class="pldetail-sec">
-          <h4>Permissions</h4>
-          <ul class="plperms-inline">${(p.perms || []).map((t) => `<li>${ic("plug")}<span>${plEsc(t)}</span></li>`).join("")}</ul>
-          ${installed ? `<div style="display:flex;justify-content:flex-end;margin-top:12px"><button type="button" class="btn sm danger" data-plrm="${plEsc(p.id)}">Remove plugin</button></div>` : ""}
-        </div>
-      </div>
-
-      <aside class="pldside">
-        <div><div class="k">Developer</div><div class="v">${plEsc(p.publisher || "local")}</div></div>
-        <div><div class="k">Safety &amp; runtime</div><div class="v">${runs}<br><span class="muted">${plEsc(sitesText)}</span>${ctrs}</div></div>
-        ${placeNames.length ? `<div><div class="k">Capabilities</div><div class="plchips">${placeNames.map((n) => `<span>${plEsc(n)}</span>`).join("")}</div></div>` : ""}
-        <div><div class="k">Version</div><div class="v num">${plEsc(p.version || "0.1.0")}</div></div>
-        <div>
-          <div class="k">More info</div>
-          ${p.homepage ? `<button type="button" class="lnk" data-plgo="url:${plEsc(p.homepage)}" data-plowner="${plEsc(p.id)}">${plEsc((() => { try { return new URL(p.homepage).hostname; } catch { return "Homepage"; } })())} ↗</button>` : `<button type="button" class="lnk" data-plmore="${plEsc(moreUrl)}">Plugin page on runkiri.com ↗</button>`}
-          <button type="button" class="lnk" data-plmore="https://runkiri.com">runkiri.com ↗</button>
-        </div>
-      </aside>
-    </div>
-
-    ${related.length ? `<div class="pldetail-sec">
-      <h4>Related plugins</h4>
-      <div class="plgrid">${related.map((r) => `
-        <div class="plcard" data-plopen="${plEsc(r.id)}" role="button" tabindex="0">
-          ${plMark(r, 30)}
-          <div class="meta">
-            <div class="name">${plEsc(r.name)}</div>
-            ${r.description ? `<div class="desc">${plEsc(r.description)}</div>` : ""}
-            <div class="sub">${plEsc(pluginKindLabel(r))} · By ${plEsc(r.publisher || "local")}</div>
-          </div>
-        </div>`).join("")}</div>
-    </div>` : ""}
-  </form>`;
+  if (!p) { P.set = null; dropSecretsExcept(""); return; }
+  // A typed secret stays on the Settings tab of its own plugin.
+  dropSecretsExcept(installed && P.ptab === "settings" ? p.id : "");
+  body.innerHTML = pluginPageHTML(p, !!installed);
+  // A typed secret goes into the field itself, never into the page's markup.
+  const d = P.draft[p.id] || {};
+  for (const el of body.querySelectorAll("input[data-plsecret]")) el.value = d[el.dataset.plfield] || "";
 }
 
 /* ---------- N: Notices, Install prompt, Checks dialog ---------- */
@@ -1566,11 +2067,8 @@ function navigate(go, ownerId) {
   const arg = idx >= 0 ? go.slice(idx + 1) : "";
 
   if (kind === "settings") {
-    P.page = null;
-    P.set = ownerId || arg;
     show("settings");
-    render();
-    return;
+    return openPlugin(ownerId || arg, "settings");
   }
   if (kind === "plugins") {
     return openPluginPage(arg ? `plugins:${arg}` : "plugins");
@@ -1679,15 +2177,17 @@ const show0 = window.show;
 window.show = function (view) {
   P.page = null;
   P.tab = null;
-  if (view !== "settings") P.set = null;
+  if (view !== "settings") { P.set = null; dropSecretsExcept(""); }
   closePanel();
   return show0?.(view);
 };
 
 const renderSettings0 = window.renderSettings;
 window.renderSettings = function () {
+  const keep = keepSettingsFocus();
   renderSettings0?.();
   decorateSettings();
+  keep?.();
 };
 
 /* ---------- Delegated click, submit, and contextmenu handlers ---------- */
@@ -1826,33 +2326,12 @@ document.addEventListener("click", (ev) => {
       const inp = seg.querySelector("input[data-plfield]");
       if (inp) inp.value = val;
       seg.querySelectorAll("[data-plsegopt]").forEach((b) => b.classList.toggle("on", b === el));
-      const form = seg.closest("form[data-plsettings]");
-      if (form) {
-        const pid = form.dataset.plsettings;
-        const p = P.byId[pid];
-        if (p?.settings) {
-          const f = p.settings.find((x) => x.key === seg.dataset.plseg);
-          if (f) f.value = val;
-          render();
-        }
-      }
     }
     return;
   }
   if ((el = t("[data-placctcheck]"))) {
     ev.stopPropagation();
-    const pid = el.dataset.placctcheck;
-    return runJob(pid, { kind: "settings.check" }).then((res) => {
-      if (res?.ok) toast?.(`${res.who || pid}: ${res.detail || "Connected"}`);
-      else if (res?.error) toast?.(res.error);
-    }).catch((e) => toast?.(String(e)));
-  }
-  if ((el = t("[data-plpin]"))) {
-    ev.stopPropagation();
-    const id = el.dataset.plpin;
-    if (P.pinned.has(id)) P.pinned.delete(id);
-    else P.pinned.add(id);
-    savePinned();
+    checkAccount(P.byId[el.dataset.placctcheck], false);
     return render();
   }
   if ((el = t("[data-plshare]"))) {
@@ -1878,7 +2357,7 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t("[data-plnotemore]"))) {
     ev.stopPropagation();
-    const all = enabled().filter((p) => p.places?.status && p.status && p.status.text);
+    const all = enabled().filter((p) => p.places?.status && p.status && p.status.text && !P.hidden.has(p.id + ":note"));
     return openNotePanel(el, all.slice(2));
   }
   if ((el = t("[data-plchoice]"))) {
@@ -1891,7 +2370,7 @@ document.addEventListener("click", (ev) => {
     ev.stopPropagation();
     const p = P.byId[el.dataset.plsubof], m = el.closest(".menu")?._pl;
     if (!p || !m) return;
-    const acts = (p.places?.actions || []).filter((a) => a.on === m.kind && matchesWhen(a.when, m.kind, m.target));
+    const acts = actsOf(p).filter((a) => a.on === m.kind && matchesWhen(a.when, m.kind, m.target));
     return openSubMenu(el, acts.map((a) => `<button class="plitem" role="menuitem" data-plact="${plEsc(p.id)}|${plEsc(a.id)}">${plEsc(a.label)}</button>`).join(""));
   }
   if ((el = t("[data-plact]"))) {
@@ -1916,26 +2395,12 @@ document.addEventListener("click", (ev) => {
     return render();
   }
   if (t("[data-dtab],[data-cmptab],[data-imgtab]")) { P.tab = null; $("pl-tabbody")?.remove(); }
-  if ((el = t("[data-plsetfold]"))) {
-    ev.stopPropagation();
-    P.setFolded = !P.setFolded;
-    return render();
-  }
   if ((el = t("[data-plset]"))) {
     ev.stopPropagation();
     const target = el.dataset.plset;
-    if (target === "__marketplace__") {
-      P.set = "__manager__";
-      P.mgrTab = "catalog";
-      P.setFolded = false;
-      if (!P.catalog.length) sendPlugin("catalog", "", {});
-      return render();
-    }
     P.set = target;
-    P.setFolded = false;
     if (P.set === "__manager__") {
-      if (P.mgrTab === "catalog") P.mgrTab = "installed";
-      if (P.mgrTab === "activity") sendPlugin("activity", "", {});
+      P.mgrTab = "installed";
       if (!P.catalog.length) sendPlugin("catalog", "", {});
     }
     return render();
@@ -1952,27 +2417,142 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t("[data-plopen]")) && !t("button")) {
     ev.stopPropagation();
-    P.set = el.dataset.plopen;
-    P.setFolded = false;
+    return openPlugin(el.dataset.plopen);
+  }
+  if ((el = t("[data-plxopen]"))) {
+    ev.stopPropagation();
+    if (typeof closeMenu === "function") closeMenu();
+    return openPlugin(el.dataset.plxopen, el.dataset.plxtabto || "");
+  }
+  if ((el = t("[data-plxtab]"))) {
+    ev.stopPropagation();
+    return openPlugin(P.set, el.dataset.plxtab);
+  }
+  if ((el = t("[data-plxall]"))) { ev.stopPropagation(); P.mgrAll = !P.mgrAll; return render(); }
+  if ((el = t("[data-plxsec]"))) {
+    ev.stopPropagation();
+    const k = el.dataset.plxsec;
+    if (P.catOpen.has(k)) P.catOpen.delete(k); else P.catOpen.add(k);
     return render();
   }
-  if (t("[data-stab]")) { P.set = null; }
+  if ((el = t("[data-plxmenu]"))) {
+    ev.stopPropagation();
+    if (typeof closeMenu === "function") closeMenu();
+    const tick = (on) => (on ? "✓ " : "");
+    showMenu0?.(el, el.dataset.plxmenu === "sort" ? [
+      [`${tick(P.sort === "name")}Sort by name`, 'data-plxsort="name"'],
+      [`${tick(P.sort === "used")}Sort by most used`, 'data-plxsort="used"'],
+      [`${tick(P.only.verified)}Show signed plugins`, 'data-plxonly="verified"'],
+      [`${tick(P.only.folders)}Show plugins from folders`, 'data-plxonly="folders"'],
+    ] : [
+      ["Activity of all plugins", 'data-plxact="activity"'],
+      ["Check for updates", 'data-plxact="updates"'],
+    ]);
+    return;
+  }
+  if ((el = t("[data-plxsort]"))) { ev.stopPropagation(); if (typeof closeMenu === "function") closeMenu(); P.sort = el.dataset.plxsort; if (P.sort === "used" && !P.actLocal) sendPlugin("activity", "", { limit: 1 }); return render(); }
+  if ((el = t("[data-plxonly]"))) { ev.stopPropagation(); if (typeof closeMenu === "function") closeMenu(); const k = el.dataset.plxonly; P.only[k] = !P.only[k]; return render(); }
+  if ((el = t("[data-plxact]"))) {
+    ev.stopPropagation();
+    if (typeof closeMenu === "function") closeMenu();
+    const a = el.dataset.plxact;
+    if (a === "updates") { sendPlugin("catalog", "", {}); return; }
+    P.mgrTab = a === "activity" ? "activity" : "installed";
+    P.actf = "all";
+    P.actPage = 1;
+    if (a === "activity") fetchActivityPage("", "all", 1);
+    return render();
+  }
+  if ((el = t("[data-plxaf]"))) {
+    ev.stopPropagation();
+    P.actf = el.dataset.plxaf;
+    P.actPage = 1;
+    if (!P.actLocal) fetchActivityPage(activityPid(), P.actf, 1);
+    return render();
+  }
+  if ((el = t("[data-plxpage]"))) {
+    ev.stopPropagation();
+    if (!el.disabled) turnActivityPage(+el.dataset.plxpage);
+    return;
+  }
+  if ((el = t("[data-pllogmore]"))) {
+    ev.stopPropagation();
+    const k = el.dataset.pllogmore;
+    P.logLimit[k] = (P.logLimit[k] || 50) + 50;
+    return render();
+  }
+  if ((el = t("[data-plxcopy]"))) {
+    ev.stopPropagation();
+    const all = actLines(el.dataset.plxcopy).map((l) => `${new Date(l.at).toTimeString().slice(0, 8)}  ${l.ok ? "OK " : "ERR"}  ${l.id}  ${l.kind} (${l.ms}ms)  ${l.text}`);
+    if (!all.length) return;
+    // The app copies 4,096 bytes at most: copy the lines that fit, and say how many.
+    const enc = new TextEncoder(), lines = [];
+    let bytes = 0;
+    for (const l of all) { const n = enc.encode(l).length + 1; if (bytes + n > 4096) break; bytes += n; lines.push(l); }
+    if (!lines.length) lines.push(all[0].slice(0, 1000));
+    send("copy", { name: lines.join("\n") });
+    P.actCopied = lines.length < all.length ? `Copied ${lines.length} of ${all.length}` : "Copied";
+    setTimeout(() => { P.actCopied = false; if (P.set) render(); }, 1500);
+    return render();
+  }
+  if ((el = t("form[data-plsettings] [data-plxset]"))) {
+    ev.stopPropagation();
+    draftOf(P.set)[el.dataset.plxset] = el.dataset.v;
+    return render();
+  }
+  if ((el = t("form[data-plsettings] [data-plxsw]"))) {
+    ev.stopPropagation();
+    draftOf(P.set)[el.dataset.plxsw] = el.getAttribute("aria-checked") !== "true";
+    return render();
+  }
+  if ((el = t("form[data-plsettings] [data-plxplace]"))) {
+    ev.stopPropagation();
+    (P.draftOff[P.set] ||= {})[el.dataset.plxplace] = el.getAttribute("aria-checked") !== "true";
+    return render();
+  }
+  if ((el = t("[data-plxedit]"))) {
+    ev.stopPropagation();
+    const k = el.dataset.plxedit;
+    P.editing.add(`${P.set}|${k}`);
+    render();
+    const inp = document.querySelector(`form[data-plsettings] [data-plfield="${CSS.escape(k)}"]`);
+    inp?.focus(); inp?.select?.();
+    return;
+  }
+  if ((el = t("[data-plxeditx]"))) {
+    ev.stopPropagation();
+    const k = el.dataset.plxeditx;
+    P.editing.delete(`${P.set}|${k}`);
+    delete draftOf(P.set)[k];
+    if (P.setErrors[P.set]) delete P.setErrors[P.set][k];
+    return render();
+  }
+  if ((el = t("[data-plxreplace]"))) {
+    ev.stopPropagation();
+    const k = el.dataset.plxreplace;
+    if (P.replacing) {
+      // Leaving a Replace (Cancel, or opening another): what was typed goes, and its refusal with it.
+      const old = P.replacing.slice(P.replacing.indexOf("|") + 1);
+      delete draftOf(P.set)[old];
+      if (P.setErrors[P.set]) delete P.setErrors[P.set][old];
+    }
+    P.replacing = k ? `${P.set}|${k}` : "";
+    render();
+    if (k) document.querySelector(`form[data-plsettings] [data-plfield="${CSS.escape(k)}"]`)?.focus();
+    return;
+  }
+  if ((el = t("[data-plxsave]"))) { ev.stopPropagation(); return saveSettings(el.dataset.plxsave); }
+  if ((el = t("[data-plxdiscard]"))) { ev.stopPropagation(); return discardSettings(el.dataset.plxdiscard); }
+  if (t("[data-stab]")) { P.set = null; dropSecretsExcept(""); }
   if ((el = t("[data-plfilter]"))) {
     ev.stopPropagation();
     P.filter = el.dataset.plfilter;
-    if (P.filter === "activity") sendPlugin("activity", "", {});
-    if (P.filter !== "activity" && !P.catalog.length) sendPlugin("catalog", "", {});
-    return render();
-  }
-  if ((el = t("[data-plmgr]"))) {
-    ev.stopPropagation();
-    P.mgrTab = el.dataset.plmgr;
-    if (P.mgrTab === "activity") sendPlugin("activity", "", {});
-    if (P.mgrTab === "catalog") sendPlugin("catalog", "", {});
+    if (!P.catalog.length) sendPlugin("catalog", "", {});
     return render();
   }
   if ((el = t("[data-plcatprompt]"))) {
     ev.stopPropagation();
+    if (typeof closeMenu === "function") closeMenu();
     const p = P.catalog.find((x) => x.id === el.dataset.plcatprompt);
     if (p) showInstallPrompt(p, p.path || "");
     return;
@@ -2015,6 +2595,7 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t("[data-pltoggle]"))) {
     ev.stopPropagation();
+    if (typeof closeMenu === "function") closeMenu();
     const id = el.dataset.pltoggle, next = el.getAttribute("aria-checked") !== "true";
     return sendPlugin(next ? "on" : "off", id, {});
   }
@@ -2047,19 +2628,15 @@ document.addEventListener("click", (ev) => {
     if (typeof closeMenu === "function") closeMenu();
     const id = el.dataset.plmgrmenu, p = P.byId[id];
     if (!p) return;
+    const upd = P.catalog.some((x) => x.id === id && x.path) ? updateFor(p) : "";
     showMenu0?.(el, [
-      ...(p.settings?.length ? [["Settings", `data-plgo="settings" data-plowner="${plEsc(id)}"`]] : []),
-      ["Activity", `data-plview="plugins:activity"`],
-      ["Permissions", `data-plshowperms="${plEsc(id)}"`],
-      ["Remove…", `data-plrm="${plEsc(id)}"`, "danger"],
+      ["Settings", `data-plxopen="${plEsc(id)}" data-plxtabto="settings"`],
+      ["Activity", `data-plxopen="${plEsc(id)}" data-plxtabto="activity"`],
+      ["Permissions", `data-plxopen="${plEsc(id)}" data-plxtabto="permissions"`],
+      ...(upd ? [[`Update to ${plEsc(upd)}`, `data-plcatprompt="${plEsc(id)}"`]] : []),
+      [p.on ? "Switch off" : "Switch on", `data-pltoggle="${plEsc(id)}" aria-checked="${p.on ? "true" : "false"}"`],
+      ["Remove", `data-plrm="${plEsc(id)}"`, "danger"],
     ]);
-    return;
-  }
-  if ((el = t("[data-plshowperms]"))) {
-    ev.stopPropagation();
-    if (typeof closeMenu === "function") closeMenu();
-    const p = P.byId[el.dataset.plshowperms];
-    if (p) showInstallPrompt(p, null);
     return;
   }
   if ((el = t("[data-plrm]"))) {
@@ -2071,6 +2648,7 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t("[data-plhide]"))) {
     P.hidden.add(el.dataset.plhide);
+    saveHidden();
     if (typeof closeMenu === "function") closeMenu();
     return render();
   }
@@ -2078,7 +2656,27 @@ document.addEventListener("click", (ev) => {
   if (!t(".plsubmenu") && !t("[data-plchoice],[data-plsubof]")) document.querySelector(".plsubmenu")?.remove();
 }, true);
 
+// Typing in a plugin's settings goes into the draft; the page is redrawn from it.
+function draftInput(ev) {
+  const el = ev.target.closest?.("form[data-plsettings] [data-plfield]");
+  if (!el || !P.byId[P.set]) return false;
+  const k = el.dataset.plfield;
+  const d = draftOf(P.set), f = fieldOf(P.byId[P.set], k);
+  d[k] = el.value;
+  // Back to the saved value: nothing is drafted (a field opened with Edit stays open until Cancel or Save).
+  if (f && f.type !== "secret" && JSON.stringify(f.type === "number" ? numOf(el.value) : el.value) === JSON.stringify(f.value)) delete d[k];
+  return true;
+}
+document.addEventListener("change", (ev) => {
+  const size = ev.target.closest?.(".settings-body [data-plxsize]");
+  if (size) {
+    P.actSize = ACT_SIZES.includes(+size.value) ? +size.value : ACT_SIZES[0];
+    return turnActivityPage(1);
+  }
+  if (draftInput(ev)) render();
+}, true);
 document.addEventListener("input", (ev) => {
+  if (draftInput(ev)) return render(); // the field, its caret and the scroll position are kept
   const inp = ev.target.closest?.("[data-plsearch]");
   if (!inp) return;
   P.search = inp.value;
@@ -2093,9 +2691,7 @@ document.addEventListener("submit", (ev) => {
   if (!form) return;
   ev.preventDefault();
   if (form.dataset.plsettings) {
-    const id = form.dataset.plsettings;
-    P.setErrors[id] = {};
-    sendPlugin("set", id, readFormValues(form));
+    saveSettings(form.dataset.plsettings);
     return;
   }
   if (form.dataset.plform) {
@@ -2135,7 +2731,7 @@ document.addEventListener("contextmenu", (ev) => {
     const rkind = kindMap[tblView];
     if (rkind) {
       const target = { kind: rkind, id: el.dataset.key, name: el.dataset.key };
-      const acts = enabled().flatMap((p) => (p.places?.actions || []).filter((a) => a.on === rkind && matchesWhen(a.when, rkind, target)).map((a) => [p, a]));
+      const acts = enabled().flatMap((p) => actsOf(p).filter((a) => a.on === rkind && matchesWhen(a.when, rkind, target)).map((a) => [p, a]));
       if (acts.length) {
         ev.preventDefault(); ev.stopPropagation();
         const items = acts.map(([p, a]) => [`${plMark(p, 14)}${plEsc(a.label)}`, `data-plact="${plEsc(p.id)}|${plEsc(a.id)}"`]);
@@ -2184,7 +2780,7 @@ function onEvent(e) {
     case "plugins":
       P.list = Array.isArray(e.plugins) ? e.plugins : [];
       P.byId = Object.fromEntries(P.list.map((p) => [p.id, p]));
-      P.setErrors = {};
+      recheckSaved();
       if (typeof splitPluginCtrs === "function") splitPluginCtrs();
       syncShareTunnels();
       plPoll();
@@ -2204,6 +2800,7 @@ function onEvent(e) {
       break;
     }
     case "plugin-notice":
+      if (P.byId[e.id] && !placeOn(P.byId[e.id], "notices")) break;
       showNotice(e.id, e.text, e.tone, e.button);
       break;
     case "plugin-refresh":
@@ -2214,17 +2811,51 @@ function onEvent(e) {
       if (e.error) showNotice("kiri", e.error, "bad");
       else if (e.plugin) showInstallPrompt(e.plugin, e.path || "");
       break;
-    case "plugin-activity":
-      P.activity = Array.isArray(e.lines) ? e.lines : [];
-      if (ui.view === "settings" && P.set === "__manager__" && (P.mgrTab === "activity" || P.filter === "activity")) render();
+    case "plugin-activity": {
+      if (e.counts && typeof e.counts === "object") P.actCounts = e.counts;
+      const lines = Array.isArray(e.lines) ? e.lines : [];
+      if (e.total == null) {
+        // Every line at once, with no total: the window pages and filters them itself.
+        P.actLocal = true;
+        P.actShown = null;
+        P.activity = lines;
+      } else if (e.seq === P.actSeq && P.actWant) {
+        const w = P.actWant, total = Number(e.total);
+        // The page emptied (lines aged out, or fewer match now): step back to the last page.
+        if (!lines.length && total > 0 && w.page > 1) { fetchActivityPage(w.pid, w.f, Math.ceil(total / w.size)); break; }
+        P.actLocal = false;
+        P.activity = lines;
+        P.actShown = { scope: w.scope, offset: Number(e.offset || 0), size: w.size, total };
+      }
+      // Else: a reply to a request since replaced, or one sent for the counts alone.
+      if (ui.view === "settings" && P.set) render();
       break;
+    }
     case "plugin-catalog":
       P.catalog = Array.isArray(e.plugins) ? e.plugins : [];
-      if (ui.view === "settings" && P.set === "__manager__") render();
+      if (ui.view === "settings" && P.set) render();
       break;
     case "plugin-settings-error":
-      if (e.id && e.errors) { P.setErrors[e.id] = e.errors; render(); }
+      if (!e.id) break;
+      delete P.saving[e.id];
+      P.setErrors[e.id] = e.errors && typeof e.errors === "object" ? e.errors : {};
+      render();
       break;
+    case "plugin-settings-saved": {
+      if (!e.id) break;
+      // What was sent is saved; anything typed since stays a draft.
+      const sent = P.saving[e.id]?.vals || {}, d = P.draft[e.id] || {};
+      for (const k of Object.keys(sent)) if (JSON.stringify(d[k]) === JSON.stringify(sent[k]) || (typeof sent[k] === "number" && numOf(d[k]) === sent[k])) delete d[k];
+      delete P.saving[e.id];
+      P.setErrors[e.id] = {};
+      if (P.replacing.startsWith(`${e.id}|`) && P.replacing.slice(e.id.length + 1) in sent) P.replacing = "";
+      dropEditing(e.id);
+      delete P.acct[e.id];
+      P.recheck[e.id] = true;
+      recheckSaved();
+      render();
+      break;
+    }
   }
 }
 

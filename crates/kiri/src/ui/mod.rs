@@ -545,16 +545,25 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
         }
         "set" => {
             if !crate::plugins::manifest::valid_id(&id) {
+                emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
                 return;
             }
-            if let Ok(r) = client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
-                if !r.ok() {
+            // The window waits for one of the two answers before it lets
+            // go of what was typed, so every outcome sends one.
+            match client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
+                Ok(r) if r.ok() => emit(serde_json::json!({ "type": "plugin-settings-saved", "id": id }).to_string()),
+                Ok(r) => {
                     let v = r.json();
-                    if let Some(errs) = v.get("errors") {
+                    if let Some(errs) = v.get("errors").filter(|e| e.is_object()) {
                         emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
                     } else {
+                        emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
                         emit(toast("error", &r.error()));
                     }
+                }
+                Err(e) => {
+                    emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
+                    emit(toast("error", &e.to_string()));
                 }
             }
         }
@@ -583,11 +592,15 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
                         let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
                             arr.iter().any(|p| {
                                 p["id"] == id
-                                    && p["on"] == true
                                     && crate::plugins::manifest::url_host(url).is_some_and(|h| {
-                                        p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
-                                            || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
-                                            || plugin_share_host(p, &id, &h)
+                                        // The page a setting says its value comes from: that exact
+                                        // address, on a public host. A plugin that is switched off
+                                        // still needs its key made, so this one doesn't ask for `on`.
+                                        setting_link(p, url, &h)
+                                            || (p["on"] == true
+                                                && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
+                                                    || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
+                                                    || plugin_share_host(p, &id, &h)))
                                     })
                             })
                         });
@@ -599,16 +612,45 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
             }
         }
         "activity" => {
-            let path = if id.is_empty() {
+            let mut qs: Vec<String> = Vec::new();
+            if !id.is_empty() {
+                if !crate::plugins::manifest::valid_id(&id) {
+                    return;
+                }
+                qs.push(format!("id={id}"));
+            }
+            let filter = value.get("filter").and_then(serde_json::Value::as_str).filter(|s| matches!(*s, "all" | "http" | "problems"));
+            if let Some(f) = filter {
+                qs.push(format!("filter={f}"));
+            }
+            let offset = value.get("offset").and_then(serde_json::Value::as_u64).map(|n| n as usize);
+            if let Some(o) = offset {
+                qs.push(format!("offset={o}"));
+            }
+            let limit = value.get("limit").and_then(serde_json::Value::as_u64).map(|n| n as usize);
+            if let Some(l) = limit {
+                qs.push(format!("limit={l}"));
+            }
+            // Echoed back, so the window can tell which of its requests a reply answers.
+            let seq = value.get("seq").and_then(serde_json::Value::as_u64);
+            let path = if qs.is_empty() {
                 "/kiri/plugins/activity".to_owned()
-            } else if crate::plugins::manifest::valid_id(&id) {
-                format!("/kiri/plugins/activity?id={id}")
             } else {
-                return;
+                format!("/kiri/plugins/activity?{}", qs.join("&"))
             };
             if let Ok(r) = client::request("GET", &path, None) {
                 if r.ok() {
-                    emit(serde_json::json!({ "type": "plugin-activity", "lines": r.json()["lines"] }).to_string());
+                    let j = r.json();
+                    emit(serde_json::json!({
+                        "type": "plugin-activity",
+                        "id": id,
+                        "filter": filter.unwrap_or("all"),
+                        "offset": j["offset"].as_u64().unwrap_or(0),
+                        "total": j["total"].as_u64(),
+                        "seq": seq,
+                        "counts": j["counts"],
+                        "lines": j["lines"],
+                    }).to_string());
                 }
             }
         }
@@ -799,6 +841,12 @@ pub(crate) fn set_linux_autostart_at(config_dir: &std::path::Path, on: bool) -> 
             Err(e) => Err(e),
         }
     }
+}
+
+/// `url` is, to the letter, the link one of plugin `p`'s settings declares, on a public host.
+fn setting_link(p: &serde_json::Value, url: &str, host: &str) -> bool {
+    crate::plugins::manifest::public_host(host)
+        && p["settings"].as_array().is_some_and(|s| s.iter().any(|f| f["link"].as_str().is_some_and(|l| !l.is_empty() && l == url)))
 }
 
 /// `host` is a public DNS host of one of share-capable plugin `p`'s own live
@@ -2927,6 +2975,25 @@ mod tests {
         let events: Vec<serde_json::Value> = EMITTED.lock().unwrap().drain(..).map(|s| serde_json::from_str(&s).unwrap()).collect();
         assert_eq!(events.len(), 3);
         assert!(events.iter().all(|e| e["type"] == "updateerror"));
+    }
+
+    #[test]
+    fn a_settings_link_is_that_exact_address_on_a_public_host() {
+        let p = serde_json::json!({
+            "id": "cf",
+            "settings": [
+                { "key": "token", "link": "https://dash.cloudflare.com/profile/api-tokens" },
+                { "key": "lan", "link": "https://box.lan/keys" },
+                { "key": "none", "link": "" },
+                { "key": "plain" }
+            ]
+        });
+        assert!(super::setting_link(&p, "https://dash.cloudflare.com/profile/api-tokens", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&p, "https://dash.cloudflare.com/profile/api-tokens/", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&p, "https://dash.cloudflare.com/", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&p, "https://box.lan/keys", "box.lan"));
+        assert!(!super::setting_link(&p, "", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&serde_json::json!({ "id": "x" }), "https://dash.cloudflare.com/profile/api-tokens", "dash.cloudflare.com"));
     }
 
     #[test]

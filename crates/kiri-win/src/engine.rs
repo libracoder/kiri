@@ -480,19 +480,28 @@ fn public_plugin_host(s: &str) -> bool {
         && !s.ends_with(".home.arpa")
 }
 
-/// Plugin `id` may have the window open `url` (whose host is `host`): one of
-/// its declared sites, its homepage, or the address of one of its own live shares.
+/// Plugin `id` may have the window open `url` (whose host is `host`): the page one of
+/// its settings says its value comes from, one of its declared sites, its homepage,
+/// or the address of one of its own live shares.
 fn plugin_may_open(p: &Value, id: &str, url: &str, host: &str) -> bool {
-    if p["id"] != id || p["on"] != true || safe_plugin_url_host(url).as_deref() != Some(host) {
+    if p["id"] != id || safe_plugin_url_host(url).as_deref() != Some(host) {
         return false;
     }
-    p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == host))
-        || p["homepage"].as_str().and_then(safe_plugin_url_host).is_some_and(|home| home == host)
-        || (public_plugin_host(host)
-            && p["places"]["share"].as_array().is_some_and(|a| !a.is_empty())
-            && p["shares"].as_object().is_some_and(|m| {
-                m.values().any(|s| s["state"] == "live" && s["url"].as_str().and_then(safe_plugin_url_host).is_some_and(|h| h == host))
-            }))
+    // A setting's link: that exact address, on a public host. A plugin that is
+    // switched off still needs its key made.
+    if public_plugin_host(host)
+        && p["settings"].as_array().is_some_and(|s| s.iter().any(|f| f["link"].as_str().is_some_and(|l| !l.is_empty() && l == url)))
+    {
+        return true;
+    }
+    p["on"] == true
+        && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == host))
+            || p["homepage"].as_str().and_then(safe_plugin_url_host).is_some_and(|home| home == host)
+            || (public_plugin_host(host)
+                && p["places"]["share"].as_array().is_some_and(|a| !a.is_empty())
+                && p["shares"].as_object().is_some_and(|m| {
+                    m.values().any(|s| s["state"] == "live" && s["url"].as_str().and_then(safe_plugin_url_host).is_some_and(|h| h == host))
+                })))
 }
 
 fn handle_plugin_cmd(action: String, id: String, value: Value) {
@@ -550,15 +559,26 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
             }
         }
         "set" => {
+            // The window waits for one of the two answers before it lets go
+            // of what was typed, so every outcome sends one.
             if !valid_plugin_id(&id) {
+                emit(json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
                 return;
             }
-            if let Ok(r) = client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) && !r.ok() {
-                let v = r.json();
-                if let Some(errs) = v.get("errors") {
-                    emit(json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
-                } else {
-                    emit(notice("error", &r.error()));
+            match client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
+                Ok(r) if r.ok() => emit(json!({ "type": "plugin-settings-saved", "id": id }).to_string()),
+                Ok(r) => {
+                    let v = r.json();
+                    if let Some(errs) = v.get("errors").filter(|e| e.is_object()) {
+                        emit(json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
+                    } else {
+                        emit(json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
+                        emit(notice("error", &r.error()));
+                    }
+                }
+                Err(e) => {
+                    emit(json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
+                    emit(notice("error", &e.to_string()));
                 }
             }
         }
@@ -591,15 +611,44 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
             }
         }
         "activity" => {
-            let path = if id.is_empty() {
+            let mut qs: Vec<String> = Vec::new();
+            if !id.is_empty() {
+                if !valid_plugin_id(&id) {
+                    return;
+                }
+                qs.push(format!("id={id}"));
+            }
+            let filter = value.get("filter").and_then(serde_json::Value::as_str).filter(|s| matches!(*s, "all" | "http" | "problems"));
+            if let Some(f) = filter {
+                qs.push(format!("filter={f}"));
+            }
+            let offset = value.get("offset").and_then(serde_json::Value::as_u64).map(|n| n as usize);
+            if let Some(o) = offset {
+                qs.push(format!("offset={o}"));
+            }
+            let limit = value.get("limit").and_then(serde_json::Value::as_u64).map(|n| n as usize);
+            if let Some(l) = limit {
+                qs.push(format!("limit={l}"));
+            }
+            // Echoed back, so the window can tell which of its requests a reply answers.
+            let seq = value.get("seq").and_then(serde_json::Value::as_u64);
+            let path = if qs.is_empty() {
                 "/kiri/plugins/activity".to_owned()
-            } else if valid_plugin_id(&id) {
-                format!("/kiri/plugins/activity?id={id}")
             } else {
-                return;
+                format!("/kiri/plugins/activity?{}", qs.join("&"))
             };
             if let Ok(r) = client::request("GET", &path, None) && r.ok() {
-                emit(json!({ "type": "plugin-activity", "lines": r.json()["lines"] }).to_string());
+                let j = r.json();
+                emit(json!({
+                    "type": "plugin-activity",
+                    "id": id,
+                    "filter": filter.unwrap_or("all"),
+                    "offset": j["offset"].as_u64().unwrap_or(0),
+                    "total": j["total"].as_u64(),
+                    "seq": seq,
+                    "counts": j["counts"],
+                    "lines": j["lines"],
+                }).to_string());
             }
         }
         "catalog" => {
@@ -2995,6 +3044,32 @@ mod plugin_open_tests {
 
     fn may(p: &serde_json::Value, id: &str, url: &str) -> bool {
         safe_plugin_url_host(url).is_some_and(|h| plugin_may_open(p, id, url, &h))
+    }
+
+    #[test]
+    fn a_settings_link_opens_as_that_exact_address_even_when_the_plugin_is_off() {
+        let p = json!({
+            "id": "cf", "on": false, "sites": ["api.cloudflare.com"], "homepage": "https://runkiri.com/plugins/",
+            "places": { "share": [{ "name": "cloudflare" }] },
+            "shares": { "web": { "state": "live", "url": "https://web-80.example.com" } },
+            "settings": [
+                { "key": "token", "link": "https://dash.cloudflare.com/profile/api-tokens" },
+                { "key": "lan", "link": "https://box.lan/keys" },
+                { "key": "none", "link": "" },
+            ],
+        });
+        assert!(may(&p, "cf", "https://dash.cloudflare.com/profile/api-tokens"));
+        for bad in [
+            "https://dash.cloudflare.com/profile/api-tokens/", // not to the letter
+            "https://dash.cloudflare.com/",                    // same host, another page
+            "https://box.lan/keys",                            // declared, but not a public name
+            "https://api.cloudflare.com/x",                    // a site: only while the plugin is on
+            "https://runkiri.com/plugins/",                    // the homepage: only while on
+            "https://web-80.example.com/",                     // a live share: only while on
+        ] {
+            assert!(!may(&p, "cf", bad), "{bad}");
+        }
+        assert!(!may(&p, "other", "https://dash.cloudflare.com/profile/api-tokens"), "another plugin's link");
     }
 
     #[test]

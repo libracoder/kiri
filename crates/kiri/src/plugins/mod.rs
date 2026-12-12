@@ -667,13 +667,51 @@ impl Plugins {
     }
 
     pub fn activity(&self, id: Option<&str>) -> Vec<Value> {
-        let Ok(g) = self.inner.lock() else { return Vec::new() };
-        g.activity
+        self.activity_page(id, None, 0, None).0
+    }
+
+    /// How many activity lines are kept for each plugin, by id.
+    pub fn activity_counts(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        if let Ok(g) = self.inner.lock() {
+            for a in &g.activity {
+                *counts.entry(a.id.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Paginated plugin activity (newest first), returning `(lines, total, has_more)`.
+    /// `filter` accepts `"http"` (`kind == "http.fetch"`) or `"problems"` (`!ok`); anything else returns all.
+    pub fn activity_page(
+        &self,
+        id: Option<&str>,
+        filter: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> (Vec<Value>, usize, bool) {
+        let Ok(g) = self.inner.lock() else { return (Vec::new(), 0, false) };
+        let f = filter.unwrap_or("all");
+        let matched: Vec<&ActivityLine> = g
+            .activity
             .iter()
             .rev()
-            .filter(|a| id.is_none_or(|f| f.is_empty() || a.id == f))
+            .filter(|a| id.is_none_or(|pid| pid.is_empty() || a.id == pid))
+            .filter(|a| match f {
+                "http" => a.kind == "http.fetch",
+                "problems" => !a.ok,
+                _ => true,
+            })
+            .collect();
+        let total = matched.len();
+        let start = offset.min(total);
+        let take = limit.map(|n| n.clamp(1, ACTIVITY_MAX)).unwrap_or(total.saturating_sub(start));
+        let end = start.saturating_add(take).min(total);
+        let lines = matched[start..end]
+            .iter()
             .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
-            .collect()
+            .collect();
+        (lines, total, end < total)
     }
 
     pub fn may_open(&self, id: &str, url: &str) -> bool {
@@ -1652,6 +1690,7 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "group": s.group,
                     "style": s.style,
                     "when": s.when,
+                    "link": s.link,
                 })
             } else {
                 let val = inst.settings.get(&s.key).cloned().unwrap_or_else(|| s.initial());
@@ -1665,6 +1704,7 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "group": s.group,
                     "style": s.style,
                     "when": s.when,
+                    "link": s.link,
                 })
             }
         })
@@ -1840,6 +1880,40 @@ mod tests {
         fn list_images(&self) -> Vec<Value> {
             vec![json!({"kind":"image","id":"sha256:123","ref":"nginx:alpine","size":1024})]
         }
+    }
+
+    #[test]
+    fn activity_comes_a_page_at_a_time_newest_first() {
+        let plugins = Plugins::load(temp_dir("activity-page").join("state"));
+        {
+            let mut g = plugins.inner.lock().unwrap();
+            for i in 0..40 {
+                let (id, kind, ok) = if i % 4 == 0 { ("b", "http.fetch", i % 8 != 0) } else { ("a", "page", true) };
+                push_activity(&mut g, id, kind, ok, Duration::from_millis(i), &format!("line-{i}"));
+            }
+        }
+        let text = |v: &Value| v["text"].as_str().unwrap().to_owned();
+        // A page: newest first, the total and whether more follows.
+        let (lines, total, more) = plugins.activity_page(None, None, 0, Some(15));
+        assert_eq!((lines.len(), total, more), (15, 40, true));
+        assert_eq!(text(&lines[0]), "line-39");
+        let (lines, total, more) = plugins.activity_page(None, None, 30, Some(15));
+        assert_eq!((lines.len(), total, more), (10, 40, false));
+        assert_eq!(text(&lines[9]), "line-0");
+        // Past the end: nothing, and the total still says how many there are.
+        let (lines, total, more) = plugins.activity_page(None, None, 45, Some(15));
+        assert_eq!((lines.len(), total, more), (0, 40, false));
+        // One plugin, and the two filters.
+        assert_eq!(plugins.activity_page(Some("b"), None, 0, Some(15)).1, 10);
+        assert_eq!(plugins.activity_page(Some(""), Some("http"), 0, Some(15)).1, 10);
+        let (lines, total, _) = plugins.activity_page(Some("b"), Some("problems"), 0, Some(15));
+        assert_eq!(total, 5);
+        assert!(lines.iter().all(|l| l["ok"] == false && l["id"] == "b"));
+        // No limit: everything from the offset on.
+        assert_eq!(plugins.activity_page(None, None, 5, None).0.len(), 35);
+        // The counts are per plugin, whatever page or filter was asked for.
+        let counts = plugins.activity_counts();
+        assert_eq!((counts["a"], counts["b"]), (30, 10));
     }
 
     fn temp_dir(name: &str) -> PathBuf {

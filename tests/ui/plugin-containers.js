@@ -66,6 +66,7 @@ t("that button closes the window and opens the plugin's settings", () => {
 
 show("settings");
 window.KIRI_PLUGINS.state.set = "cloudflare-tunnel";
+window.KIRI_PLUGINS.state.ptab = "overview"; // the container line is one of the Overview's facts
 render(); await tick();
 t("the plugin's page names its container and how long it's been up", () => {
   const el = document.querySelector('[data-plctr="kiri-plugin-cloudflare-tunnel-3"]');
