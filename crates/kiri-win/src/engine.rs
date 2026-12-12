@@ -64,7 +64,7 @@ pub(crate) enum Cmd {
     RemoveImage(String),
     /// An image, and the environment the Run popover asked for.
     Run(String, Vec<String>),
-    Container { action: String, id: String },
+    Container { action: String, id: String, name: String },
     RemoveVolume(String),
     RemoveNetwork(String),
     About,
@@ -354,10 +354,11 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                     send(Cmd::Refresh);
                 });
             }
-            Ok(Cmd::Container { action, id }) => {
+            Ok(Cmd::Container { action, id, name }) => {
                 let (method, path) = match action.as_str() {
                     "remove" => ("DELETE", format!("/containers/{id}?force=1&v=1")),
                     a @ ("start" | "stop" | "restart" | "pause" | "unpause") => ("POST", format!("/containers/{id}/{a}")),
+                    "rename" => ("POST", format!("/containers/{id}/rename?name={}", path_escape(&name))),
                     _ => continue,
                 };
                 crate::win::spawn_logged("kiri-container", move || {
@@ -2171,7 +2172,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             let env = c.value.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
             send(Cmd::Run(c.name, env));
         }
-        "container" => send(Cmd::Container { action: c.action, id: c.id }),
+        "container" => send(Cmd::Container { action: c.action, id: c.id, name: c.name }),
         "ports" => send(Cmd::Ports { id: c.id, ports: c.ports }),
         "env" => {
             let env = c.value.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();

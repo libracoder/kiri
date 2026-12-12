@@ -89,8 +89,8 @@ enum Cmd {
     /// Run an image detached with its own command.
     /// An image, and the environment the Run popover asked for.
     Run(String, Vec<String>),
-    /// `start`, `stop`, `restart`, `pause`, `unpause` or `remove`.
-    Container { action: String, id: String },
+    /// `start`, `stop`, `restart`, `pause`, `unpause`, `remove`, or `rename` to `name`.
+    Container { action: String, id: String, name: String },
     RemoveVolume(String),
     RemoveNetwork(String),
     /// Settings → About: the engine's details.
@@ -113,7 +113,7 @@ impl Cmd {
             Cmd::Pull(name) => ("pull", name.clone()),
             Cmd::RemoveImage(name, _) => ("rmi", name.clone()),
             Cmd::Run(name, _) => ("run", name.clone()),
-            Cmd::Container { action, id } => (action.as_str(), id.chars().take(12).collect()),
+            Cmd::Container { action, id, .. } => (action.as_str(), id.chars().take(12).collect()),
             Cmd::RemoveVolume(name) => ("rmvol", name.clone()),
             Cmd::RemoveNetwork(id) => ("rmnet", id.chars().take(12).collect()),
             Cmd::Ports { id, .. } => ("ports", id.chars().take(12).collect()),
@@ -372,10 +372,11 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                     let _ = tx.send(Cmd::Refresh);
                 });
             }
-            Ok(Cmd::Container { action, id }) => {
+            Ok(Cmd::Container { action, id, name }) => {
                 let (method, path) = match action.as_str() {
                     "remove" => ("DELETE", format!("/containers/{id}?force=1&v=1")),
                     a @ ("start" | "stop" | "restart" | "pause" | "unpause") => ("POST", format!("/containers/{id}/{a}")),
+                    "rename" => ("POST", format!("/containers/{id}/rename?name={}", path_escape(&name))),
                     _ => continue,
                 };
                 spawn_op(move || {
@@ -3344,7 +3345,7 @@ fn handle_with(
             let env = msg.value.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
             tx.send(Cmd::Run(msg.name, env))
         }
-        "container" => tx.send(Cmd::Container { action: msg.action, id: msg.id }),
+        "container" => tx.send(Cmd::Container { action: msg.action, id: msg.id, name: msg.name }),
         "rmvol" => tx.send(Cmd::RemoveVolume(msg.name)),
         "rmnet" => tx.send(Cmd::RemoveNetwork(msg.id)),
         "ports" => tx.send(Cmd::Ports { id: msg.id, ports: msg.ports }),

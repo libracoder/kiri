@@ -7072,6 +7072,8 @@ function openMenu(button, id, project) {
   if (domain) open.push([tr("Open {addr}", { addr: esc(domain) }), `data-open="${esc(domain)}"`]);
   if (c.State === "running") open.push([tr("Open in Terminal"), `data-terminal="${esc(cname(c))}"`]);
   const mid = [[tr("Ports…"), `data-ports="${esc(id)}"`]];
+  // Where Remove is left out: Kubernetes finds kiri-k8s by its name, and Compose names a project's containers.
+  if (!isKiriK8s(c) && button.dataset.noremove == null) mid.push([tr("Rename…"), `data-rename="${esc(id)}"`]);
   if (c.State === "running") mid.push([tr("Pause"), `data-c="pause" data-id="${esc(id)}"`]);
   if (c.State === "paused") mid.push([tr("Resume"), `data-c="unpause" data-id="${esc(id)}"`]);
   // A row drawn without Remove (Compose) has none here either; one of a project's can show its service in the file.
@@ -7107,6 +7109,7 @@ document.addEventListener("click", (ev) => {
     if (item.dataset.open) send("open", { name: item.dataset.open });
     else if (item.dataset.terminal) send("terminal", { name: item.dataset.terminal });
     else if (item.dataset.ports) openPorts(item.dataset.ports);
+    else if (item.dataset.rename) renameContainer(item.dataset.rename);
     else if (item.dataset.c) containerAction(item.dataset.c, item.dataset.id);
     else if (item.dataset.g) projectAsk(item.dataset.project, item.dataset.g);
     else composeClick((q) => item.closest(q));
@@ -7318,6 +7321,31 @@ function openPorts(id) {
     close();
   });
   $("ph-0")?.focus();
+}
+/* A container's new name, checked as Docker does; a name another has is the daemon's error, as a toast. */
+function renameContainer(id) {
+  const c = ui.containers.find((x) => x.Id === id);
+  if (!c) return;
+  const name = cname(c);
+  const scrim = document.createElement("div");
+  scrim.className = "scrim";
+  scrim.innerHTML = `<form class="dialog" id="rename-form">
+    <h3>${tr("Rename {name}", { name: esc(name) })}</h3>
+    <input class="field mono" id="rename-name" value="${esc(name)}" spellcheck="false" autocomplete="off" aria-label="${tr("Name")}">
+    <div class="row-end"><span></span><span><button class="btn" type="button" data-close>${tr("Cancel")}</button> <button class="btn primary" type="submit">${tr("Rename")}</button></span></div>
+  </form>`;
+  document.body.append(scrim);
+  const close = () => scrim.remove();
+  scrim.addEventListener("click", (ev) => { if (ev.target === scrim || ev.target.closest("[data-close]")) close(); });
+  scrim.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const to = $("rename-name").value.trim().replace(/^\//, "");
+    if (to === name) return close();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(to)) return toast("error", tr("A name has letters, digits, _ . or -, and starts with a letter or digit."));
+    send("container", { action: "rename", id, name: to });
+    close();
+  });
+  $("rename-name").select();
 }
 /* i18n */ void [tr("Mac"), tr("PC"), tr("computer")];
 
