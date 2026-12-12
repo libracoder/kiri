@@ -330,7 +330,7 @@ t("Page Down, Page Up, Home and End move the highlight", () => {
 });
 
 t("other names: farsi, mandarin, chinese, castellano, हिंदी, Uzbek spellings, नेपाली, Azərbaycanca, Հայերեն", () => {
-  for (const [s, want] of [["farsi", "fa"], ["Farsi", "fa"], ["mandarin", "zh-Hans zh-Hant"], ["chinese", "zh-Hans zh-Hant"], ["castellano", "es"], ["हिंदी", "hi"], ["हिन्दी", "hi"], ["ozbek", "uz"], ["o'zbek", "uz"], ["oʻzbekcha", "uz"], ["ōzbekça", "uz"], ["ўзбекча", "uz"], ["uz", "uz"], ["नेपाली", "ne"], ["nepali", "ne"], ["azeri", "az"], ["azerbaycan", "az"], ["azərbaycanca", "az"], ["hayeren", "hy"], ["հայերեն", "hy"]]) {
+  for (const [s, want] of [["farsi", "fa"], ["Farsi", "fa"], ["mandarin", "zh-Hans zh-Hant"], ["chinese", "zh-Hans zh-Hant"], ["castellano", "es"], ["हिंदी", "hi"], ["हिन्दी", "hi"], ["ozbek", "uz"], ["o'zbek", "uz"], ["oʻzbekcha", "uz"], ["özbekça", "uz"], ["ozbekca", "uz"], ["ўзбекча", "uz"], ["uz", "uz"], ["नेपाली", "ne"], ["nepali", "ne"], ["azeri", "az"], ["azerbaycan", "az"], ["azərbaycanca", "az"], ["hayeren", "hy"], ["հայերեն", "hy"]]) {
     type(s);
     const got = ids().slice(0, want.split(" ").length).join(" ");
     if (got !== want) throw new Error(`"${s}" found ${ids().join(" ")}`);
