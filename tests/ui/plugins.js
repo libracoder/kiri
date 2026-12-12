@@ -512,6 +512,62 @@ if (moreBtn2) {
   check(!dlg?.querySelector('input[type="password"]'), "plugin modal form must never render password/secret inputs");
   check(dlg?.textContent.includes("Drawn by Kafka UI"), "plugin modal missing permanent 'Drawn by <plugin>' attribution");
 }
+// A plugin whose account is only needed for one of its ways: cards, then steps, then Ready.
+{
+  const way = { ...pluginFixture, id: "wayp", name: "Way", signed: true, status: null, places: { status: true },
+    account: { service: "Acme", secret: "token", check: false, when: { kind: "named" } },
+    settings: [{ key: "token", label: "API token", help: "", type: "secret", value: "", set: false, choices: [], link: "" },
+      { key: "kind", label: "How do you want to share?", help: "", type: "choice", style: "cards", choices: ["quick", "named"], value: "quick", options: { quick: { label: "A quick address", help: "No account.", icon: "lightning" }, named: { label: "Your own domain", help: "The same address every time." } } },
+      { key: "domain", label: "Choose a domain", help: "The domains in your account.", type: "text", value: "", when: { kind: "named" }, suggest: true }] };
+  const wSent = () => plSent.filter((s) => s.cmd === "plugin" && s.id === "wayp");
+  kiri.on({ type: "plugins", plugins: [pluginFixture, way] });
+  show("settings");
+  document.querySelector('[data-plset="__manager__"]')?.click();
+  const wRow = document.querySelector('.plx-row[data-plopen="wayp"]');
+  check(!wRow?.textContent.includes("Needs setup"), "a plugin whose account isn't needed for the saved way doesn't need setup");
+  wRow?.click();
+  document.querySelector('[data-plxtab="settings"]')?.click();
+  const ways = () => [...document.querySelectorAll(".settings-body .plx-way")];
+  check(!!wRow && ways().length === 2, "the plugin's Settings tab should show two way cards");
+  if (ways().length === 2) {
+  check(!!ways()[0].querySelector(".wi svg") && !ways()[1].querySelector(".wi"), "a card shows its icon when the plugin names one");
+  { const ir = ways()[0].querySelector(".wi").getBoundingClientRect(), tr0 = ways()[0].querySelector("b").getBoundingClientRect();
+    check(ir.right <= tr0.left && Math.abs(ir.top - tr0.top) < 8, "the icon sits beside the card's words, not above them");
+    check(getComputedStyle(ways()[0], "::after").borderTopWidth === "5px" && getComputedStyle(ways()[1], "::after").borderTopWidth !== "5px", "a radio mark shows which way is chosen"); }
+  check(ways().length === 2 && ways()[0].textContent.includes("A quick address") && ways()[0].textContent.includes("Ready now") && ways()[0].getAttribute("aria-checked") === "true", "the ways show as cards, with the saved one chosen and ready");
+  check(ways()[1].textContent.includes("2 steps to set up"), "the way that needs an account says how many steps it takes");
+  check(document.querySelector(".settings-body .plx-ready")?.textContent.includes("Ready to share") && !document.querySelector(".settings-body .plx-step"), "the quick way is ready with no steps");
+  check(!document.querySelector('.settings-body [data-plxplace]')?.disabled, "the places can be switched once the plugin is ready");
+  ways()[1].click();
+  check(wSent().filter((s) => s.action === "set").length === 0, "choosing the way that needs setup sends nothing yet");
+  const steps = () => [...document.querySelectorAll(".settings-body .plx-step")];
+  check(steps().length === 2 && steps()[0].classList.contains("now") && steps()[1].classList.contains("wait") && !document.querySelector(".settings-body .plx-ready"), "it shows two steps: the account first, the domain waiting");
+  check(document.querySelector('.settings-body [data-plxplace]')?.disabled === true && document.querySelector(".settings-body .plx-box.off"), "the places are locked until setup is done");
+  typeIn("token", "tok-123");
+  document.querySelector('.settings-body .plx-step [data-plxsave]')?.click();
+  const s1 = wSent().filter((s) => s.action === "set");
+  check(s1.length === 1 && JSON.stringify(s1[0].value) === JSON.stringify({ token: "tok-123" }), "Connect sends the token alone: " + JSON.stringify(s1.map((x) => x.value)));
+  kiri.on({ type: "plugin-settings-saved", id: "wayp" });
+  kiri.on({ type: "plugins", plugins: [pluginFixture, { ...way, settings: way.settings.map((f) => (f.key === "token" ? { ...f, set: true } : f)) }] });
+  const ask = wSent().filter((s) => s.action === "job" && s.value?.kind === "settings.choices").pop();
+  check(ask?.value?.key === "domain", "once connected, the plugin is asked for the domains to offer");
+  kiri.on({ type: "plugin-result", req: ask?.value?.req, ok: true, result: { choices: ["example.com", "example.dev"] } });
+  await tick(); await tick();
+  const sel = document.querySelector('.settings-body .plx-step select[data-plfield="domain"]');
+  check(steps()[0].classList.contains("done") && steps()[1].classList.contains("now") && sel?.options.length === 2 && sel.value === "example.com", "step two offers the account's domains, with the first chosen");
+  if (sel) { sel.value = "example.dev"; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+  check(wSent().filter((s) => s.action === "set").length === 1, "picking a domain waits for Save");
+  document.querySelector('form[data-plsettings="wayp"]')?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  const s2 = wSent().filter((s) => s.action === "set").pop();
+  check(s2?.value?.kind === "named" && s2?.value?.domain === "example.dev", "Save sends the way and its domain together: " + JSON.stringify(s2?.value));
+  kiri.on({ type: "plugin-settings-saved", id: "wayp" });
+  kiri.on({ type: "plugins", plugins: [pluginFixture, { ...way, settings: way.settings.map((f) => (f.key === "token" ? { ...f, set: true } : f.key === "kind" ? { ...f, value: "named" } : f.key === "domain" ? { ...f, value: "example.dev" } : f)) }] });
+  check(steps().length === 2 && steps().every((x) => x.classList.contains("done")) && document.querySelector(".settings-body .plx-ready") && !document.querySelector('.settings-body [data-plxplace]')?.disabled, "with both steps done it says Ready and unlocks the places");
+  check(ways()[1].textContent.includes("Set up") && ways()[1].getAttribute("aria-checked") === "true", "the card says the way is set up");
+  }
+  kiri.on({ type: "plugins", plugins: [pluginFixture] });
+  document.querySelector('[data-plset="__manager__"]')?.click();
+}
 window.open = origOpen;
 
 report(fails.length ? fails : ["PASS all plugin places (A-N, settings, forms, manager, install prompt) + security boundaries"]);

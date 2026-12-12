@@ -132,6 +132,23 @@ pub struct Account {
     pub secret: String,
     #[serde(default)]
     pub check: bool,
+    /// The account is needed only while these settings hold these values
+    /// (`when = { kind = "named" }`). Empty: always needed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub when: std::collections::BTreeMap<String, Value>,
+}
+
+/// How one choice of a `type = "choice"` setting reads when it is drawn as a card.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceText {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub help: String,
+    /// The name of one of Kiri's own icons (`lightning`, `globe`), drawn on the card.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 /// Optional `[[groups]]` sections for organizing Settings panes.
@@ -278,6 +295,14 @@ pub struct Setting {
     pub style: String,
     #[serde(default)]
     pub when: std::collections::BTreeMap<String, Value>,
+    /// Words for each choice (`[settings.options.quick] label = …, help = …`),
+    /// used by `style = "cards"`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: std::collections::BTreeMap<String, ChoiceText>,
+    /// `suggest = true` on a text setting: the plugin can list values to pick
+    /// from (its `settings.choices` job), so the window offers a list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suggest: bool,
     /// Where to get the value, shown as a link beside the setting (a page
     /// to make an API token on, say). An https address with a public host.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -905,6 +930,11 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
         if !acct.secret.is_empty() && !raw.settings.iter().any(|s| s.key == acct.secret && s.secret()) {
             p.add(format!("account secret \"{}\": must match a type = \"secret\" setting key", acct.secret));
         }
+        for wk in acct.when.keys() {
+            if !raw.settings.iter().any(|o| o.key == *wk && !o.secret()) {
+                p.add(format!("account when \"{wk}\": must match a setting key"));
+            }
+        }
     }
     for sh in &a.share {
         for proto in &sh.protocols {
@@ -935,9 +965,22 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
         if !s.style.is_empty() {
             if s.kind != "choice" {
                 p.add(format!("setting \"{}\" style: only for type = \"choice\"", s.key));
-            } else if !matches!(s.style.as_str(), "dropdown" | "segmented") {
-                p.add(format!("setting \"{}\" style: \"dropdown\" or \"segmented\"", s.key));
+            } else if !matches!(s.style.as_str(), "dropdown" | "segmented" | "cards") {
+                p.add(format!("setting \"{}\" style: \"dropdown\", \"segmented\" or \"cards\"", s.key));
             }
+        }
+        for (ok, o) in &s.options {
+            if s.kind != "choice" || !s.choices.contains(ok) {
+                p.add(format!("setting \"{}\" options \"{ok}\": must be one of its choices", s.key));
+            }
+            p.text(&format!("setting \"{}\" option \"{ok}\" label", s.key), &o.label, LABEL_MAX, false);
+            p.text(&format!("setting \"{}\" option \"{ok}\" help", s.key), &o.help, 120, false);
+            if o.icon.len() > 24 || !o.icon.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+                p.add(format!("setting \"{}\" option \"{ok}\" icon: the name of one of Kiri's icons, in lowercase", s.key));
+            }
+        }
+        if s.suggest && s.kind != "text" {
+            p.add(format!("setting \"{}\" suggest: only for type = \"text\"", s.key));
         }
         for wk in s.when.keys() {
             if !raw.settings.iter().any(|o| o.key == *wk) {
@@ -1476,6 +1519,20 @@ sites = ["api.cloudflare.com", "*.argotunnel.com"]
 "#;
         let m = parse(cf, &|_| None).expect("valid share provider manifest");
         assert_eq!(m.account.as_ref().unwrap().service, "Cloudflare");
+        assert!(m.account.as_ref().unwrap().when.is_empty(), "an account with no `when` is always needed");
+        let cards = cf
+            .replace("[account]", "[account]\nwhen = { kind = \"named\" }")
+            .replace("style = \"segmented\"", "style = \"cards\"")
+            .replace("[[settings]]\nkey = \"domain\"", "[settings.options.quick]\nlabel = \"A quick address\"\nhelp = \"No account\"\nicon = \"lightning\"\n[[settings]]\nkey = \"domain\"\nsuggest = true");
+        let m2 = parse(&cards, &|_| None).expect("cards, option words and an account that is only sometimes needed");
+        assert_eq!(m2.account.as_ref().unwrap().when.get("kind"), Some(&serde_json::json!("named")));
+        let kind = m2.settings.iter().find(|s| s.key == "kind").unwrap();
+        assert_eq!((kind.style.as_str(), kind.options["quick"].label.as_str()), ("cards", "A quick address"));
+        assert!(m2.settings.iter().any(|s| s.key == "domain" && s.suggest));
+        assert_eq!(kind.options["quick"].icon, "lightning");
+        assert!(parse(&cards.replace("icon = \"lightning\"", "icon = \"<svg>\""), &|_| None).is_err(), "an icon is a plain name");
+        assert!(parse(&cf.replace("[account]", "[account]\nwhen = { nope = \"x\" }"), &|_| None).is_err(), "account `when` must name a setting");
+        assert!(parse(&cards.replace("[settings.options.quick]", "[settings.options.other]"), &|_| None).is_err(), "option words must belong to a choice");
         assert_eq!(m.groups.len(), 1);
         // A setting may say where its value is made: a public https page, nothing else.
         let with_link = |link: &str| cf.replace("label = \"API Token\"", &format!("label = \"API Token\"\nlink = \"{link}\""));

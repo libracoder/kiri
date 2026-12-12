@@ -1691,6 +1691,8 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "style": s.style,
                     "when": s.when,
                     "link": s.link,
+                    "options": s.options,
+                    "suggest": s.suggest,
                 })
             } else {
                 let val = inst.settings.get(&s.key).cloned().unwrap_or_else(|| s.initial());
@@ -1705,6 +1707,8 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "style": s.style,
                     "when": s.when,
                     "link": s.link,
+                    "options": s.options,
+                    "suggest": s.suggest,
                 })
             }
         })
