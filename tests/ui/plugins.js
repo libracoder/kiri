@@ -140,12 +140,12 @@ check([...document.querySelectorAll(".plx-tabs button")].map((b) => b.textConten
 check(document.querySelector(".plx-tabs button.on")?.dataset.plxtab === "overview", "a set-up plugin should open on Overview");
 check(document.querySelector(".plx-adds")?.textContent.includes("Show lag"), "Overview should list what the plugin adds");
 check(document.querySelector(".plx-pill")?.textContent.includes("Running"), "plugin page should say it is running");
-// In Kiri: a place switch waits for Save.
+// In Kiri: a place switch takes effect at once, with no Save strip.
 document.querySelector('[data-plxtab="settings"]')?.click();
 document.querySelector('[data-plxplace="pin"]')?.click();
-check(saveBar()?.classList.contains("show") && saveBar().textContent.includes("1 change not saved"), "a switched place should show as one unsaved change");
-check(!document.querySelector('aside [data-plview="kafka-ui:topics"]'), "a place switch must wait for Save");
-submitSettings();
+check(!saveBar() && !document.querySelector("[data-plxdiscard]"), "there is no Save strip: settings save as they change");
+check(!!document.querySelector('aside [data-plview="kafka-ui:topics"]'), "a place switch takes effect at once");
+check([...document.querySelectorAll("#toasts .toast")].some((t) => t.textContent.includes("Saved")), "a saved change says Saved");
 check(!plSent.some((s) => s.cmd === "plugin" && s.action === "set"), "saving only a place must not send settings to the plugin");
 const secPageBtn = document.querySelector('aside [data-plview="kafka-ui:topics"]');
 check(!!secPageBtn, "pinned plugin did not appear in Kiri sidebar nav");
@@ -180,18 +180,18 @@ document.querySelector('[data-plxeditx="broker"]')?.click();
 check(!document.querySelector('[data-plfield="broker"]') && brokerVal() === "kafka:9092" && !saveBar()?.classList.contains("show"), "Cancel puts the saved value back and leaves nothing to save");
 document.querySelector('[data-plxedit="broker"]')?.click();
 typeIn("broker", "kafka:9093");
-check(saveBar()?.classList.contains("show"), "typing should show the save bar");
+check(document.querySelector('[data-plfield="broker"]')?.parentElement.querySelector('button[type="submit"]')?.disabled === false, "typing should switch on the Save beside the field");
 render();
 check(document.querySelector('[data-plfield="broker"]')?.value === "kafka:9093", "a redraw must keep what was typed");
 submitSettings();
 await tick();
 const sets = plSent.filter((s) => s.cmd === "plugin" && s.action === "set" && s.id === "kafka-ui");
 check(sets.length === 1 && JSON.stringify(sets[0].value) === JSON.stringify({ broker: "kafka:9093" }), "Save should send only what changed: " + JSON.stringify(sets.map((s) => s.value)));
-check(saveBar()?.textContent.includes("Checking"), "the save bar should say it is checking");
+check(document.querySelector(".settings-body .plx-saving")?.textContent.includes("Saving") && document.querySelector('[data-plfield="broker"]')?.parentElement.querySelector('button[type="submit"]')?.disabled === true, "the field should say it is saving");
 // The plugin turns a value down: the reason shows by the field and nothing is lost.
 kiri.on({ type: "plugin-settings-error", id: "kafka-ui", errors: { broker: "No broker answers there" } });
 check(document.querySelector(".settings-body .plerr")?.textContent.includes("No broker answers there"), "the plugin's reason should show by the field");
-check(saveBar()?.textContent.includes("turned down 1 setting"), "the save bar should say a setting was turned down");
+check([...document.querySelectorAll("#toasts .toast.error")].some((t) => t.textContent.includes("No broker answers there")), "a notice should say the setting was turned down");
 check(document.querySelector('[data-plfield="broker"]')?.value === "kafka:9093", "a refused value stays in the field");
 // Saved: the draft goes, and the bar with it.
 submitSettings();
@@ -232,14 +232,14 @@ document.querySelector('[data-plset="__manager__"]')?.click();
 document.querySelector('[data-plopen="kafka-ui"]')?.click();
 document.querySelector('[data-plxtab="settings"]')?.click();
 check(!document.querySelector('.settings-body input[type="password"]'), "back on Settings, the secret is dots again");
-// Replace a secret, then Discard: nothing is sent.
+// Replace a secret, then Cancel: nothing is sent.
 document.querySelector('[data-plxreplace="token"]')?.click();
 typeIn("token", "s3cret");
-check(saveBar()?.classList.contains("show"), "a typed secret is a change");
+check(document.querySelector('.settings-body input[type="password"]')?.parentElement.querySelector('button[type="submit"]')?.disabled === false, "a typed secret has a Save beside it");
 const nSets = plSent.filter((s) => s.action === "set").length;
-document.querySelector("[data-plxdiscard]")?.click();
-check(!document.querySelector('.settings-body input[type="password"]') && !saveBar()?.classList.contains("show"), "Discard should put the dots back");
-check(plSent.filter((s) => s.action === "set").length === nSets, "Discard must send nothing");
+document.querySelector('[data-plxreplace=""]')?.click();
+check(!document.querySelector('.settings-body input[type="password"]'), "Cancel should put the dots back");
+check(plSent.filter((s) => s.action === "set").length === nSets, "Cancel must send nothing");
 // A typed secret is never in the page's markup, and doesn't outlive leaving the tab.
 document.querySelector('[data-plxreplace="token"]')?.click();
 typeIn("token", "s3cret-typed");
@@ -248,23 +248,18 @@ check(!document.querySelector(".settings-body").innerHTML.includes("s3cret-typed
 document.querySelector('[data-plxtab="permissions"]')?.click();
 check(!KIRI_PLUGINS.state.draft["kafka-ui"]?.token, "a typed secret must be dropped when its tab is left");
 document.querySelector('[data-plxtab="settings"]')?.click();
-check(!document.querySelector('.settings-body input[type="password"]') && !saveBar()?.classList.contains("show"), "back on Settings the secret shows as dots, with nothing to save");
+check(!document.querySelector('.settings-body input[type="password"]'), "back on Settings the secret shows as dots, with nothing to save");
 // In Kiri: a place switched off is hidden once saved, and comes back when switched on.
 const sbNote = () => document.querySelector('#statusbar [data-plnote="kafka-ui"]');
 check(!!sbNote(), "the status bar note should be there to start with");
 document.querySelector('[data-plxplace="note"]')?.click();
-check(!!sbNote(), "the note stays until Save");
-submitSettings();
-check(!sbNote(), "a place switched off and saved should be hidden");
+check(!sbNote(), "a place switched off should be hidden at once");
 check(document.querySelector('[data-plxplace="note"]')?.getAttribute("aria-checked") === "false", "the switch should show the place is off");
 document.querySelector('[data-plxplace="note"]')?.click();
-submitSettings();
 check(!!sbNote(), "switching the place on again brings it back");
 document.querySelector('[data-plxplace="menu"]')?.click();
-submitSettings();
 check(KIRI_PLUGINS.state.hidden.has("kafka-ui:menu"), "the menu place should be recorded as hidden");
 document.querySelector('[data-plxplace="menu"]')?.click();
-submitSettings();
 check(!KIRI_PLUGINS.state.hidden.has("kafka-ui:menu"), "and shown again");
 // Permissions and Activity are tabs of the plugin.
 document.querySelector('[data-plxtab="permissions"]')?.click();
@@ -313,7 +308,19 @@ check(document.querySelector(".plx-connect .lnk")?.dataset.plgo === "url:https:/
 check(!document.querySelector('[data-plfield="domain"]'), "a setting whose `when` doesn't hold stays hidden");
 document.querySelector('[data-plxset="zone"][data-v="named"]')?.click();
 check(!!document.querySelector('[data-plfield="domain"]'), "choosing Named should show Domain");
-document.querySelector("[data-plxdiscard]")?.click();
+check(!plSent.some((s) => s.action === "set" && s.id === "needy"), "a choice that brings up an empty setting waits for it: nothing is sent yet");
+typeIn("domain", "example.com");
+document.querySelector('form[data-plsettings="needy"]')?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+check(plSent.some((s) => s.action === "set" && s.id === "needy" && s.value?.zone === "named" && s.value?.domain === "example.com"), "the choice and its new setting are saved together");
+kiri.on({ type: "plugin-settings-error", id: "needy", errors: { domain: "Not one of your zones" } });
+check(!!document.querySelector('[data-plfield="domain"]') && document.querySelector(".settings-body .plerr")?.textContent.includes("Not one of your zones"), "a refusal about the new setting keeps it on screen with the reason");
+document.querySelector('[data-plxset="zone"][data-v="quick"]')?.click();
+kiri.on({ type: "plugins", plugins: [pluginFixture, { ...needy, settings: needy.settings.map((f) => (f.key === "domain" ? { ...f, value: "example.com" } : f)) }] });
+document.querySelector('[data-plxset="zone"][data-v="named"]')?.click();
+check(plSent.some((s) => s.action === "set" && s.id === "needy" && s.value?.zone === "named" && Object.keys(s.value).length === 1), "with the setting filled in, the choice saves itself and sends nothing else");
+kiri.on({ type: "plugin-settings-error", id: "needy", errors: { zone: "Named needs an account" } });
+check(document.querySelector('[data-plxset="zone"][data-v="quick"]')?.getAttribute("aria-checked") === "true" && !document.querySelector('[data-plfield="domain"]'), "a choice the plugin turned down goes back to what is saved");
+check([...document.querySelectorAll("#toasts .toast.error")].some((t) => t.textContent.includes("Named needs an account")), "and the reason is shown");
 kiri.on({ type: "plugins", plugins: [pluginFixture] });
 document.querySelector('[data-plset="__manager__"]')?.click();
 // Four rows show; the rest are named in one line. A plugin that is off says so.
