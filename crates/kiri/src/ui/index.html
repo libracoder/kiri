@@ -257,6 +257,18 @@ body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic s
 #vm-state { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Both columns size to their words: a label wraps between words, a reading between its parts
    ("812 MB" / "/ 8 GB"), and neither is ever split inside a number or a unit. */
+/* The arrow folds the card to its name and memory bar. The state is the dot's colour (and its
+   tooltip), so the head has no state word. Off, the Start button stays: it's the way back. */
+.vm { position: relative; }
+.vm-head { padding-inline-end: 22px; }
+#vm-state { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+.vm-fold { position: absolute; top: 8px; inset-inline-end: 7px; width: 22px; height: 22px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--faint); cursor: pointer; }
+.vm-fold:hover { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
+.vm-fold svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; transition: transform .15s; }
+.vm.shut .vm-fold svg { transform: rotate(-90deg); } [dir=rtl] .vm.shut .vm-fold svg { transform: rotate(90deg); }
+.vm.shut dl > :not(.meter):not(.keep), .vm.shut .vm-sub { display: none; }
+body:not([data-vm=stopped]) .vm.shut #vm-toggle { display: none; }
+body.rail .vm-fold { display: none; } body.rail .vm-head { padding-inline-end: 0; }
 .vm dl { display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 3px 10px; font-size: var(--fs); }
 .vm dt { color: var(--muted); }
 .vm dd .pct { color: var(--muted); font-size: var(--fs-small); font-variant-numeric: tabular-nums; }
@@ -2906,12 +2918,12 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   </nav>
 
   <section class="vm">
-    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span></div>
+    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span><button type="button" class="vm-fold" id="vm-fold" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 5.6 8 10.2l4.6-4.6"/></svg></button></div>
     <div class="vm-sub" id="vm-sub" hidden></div>
     <dl class="num">
       <dt data-i18n="Running">Running</dt><dd id="vm-running">—</dd>
       <dt data-i18n="CPUs">CPUs</dt><dd id="vm-cpus">—</dd>
-      <dt data-i18n="Memory">Memory</dt><dd id="vm-mem">—</dd>
+      <dt class="keep" data-i18n="Memory">Memory</dt><dd class="keep" id="vm-mem">—</dd>
       <div class="meter"><span id="vm-meter"></span></div>
       <dt id="vm-k8s-l" hidden>Kubernetes</dt><dd class="kside" id="vm-k8s" hidden></dd>
       <dt id="vm-sh-l" hidden data-i18n="Shares">Shares</dt><dd class="kside" id="vm-sh" hidden></dd>
@@ -8922,6 +8934,7 @@ function paintEngine() {
   const label = tr(vmLabels[shown] ?? shown);
   /* i18n */ void [tr("Off"), tr("Starting…"), tr("Running"), tr("Stopping…"), tr("Restarting…")];
   $("vm-state").textContent = label;
+  document.querySelector(".vm-id").title = label;
   const sub = $("vm-sub");
   sub.textContent = ""; sub.hidden = true;
   if (document.body.classList.contains("rail")) document.querySelector(".vm").title = `${tr(VM)}: ${label}`;
@@ -11724,6 +11737,16 @@ document.addEventListener("keydown", (ev) => {
 });
 navButtons();
 try { setRail(localStorage.getItem("kiri.rail") === "1"); } catch { setRail(false); }
+/* The engine card folds to its name and memory bar; the choice is kept. */
+function setVmFold(shut) {
+  document.querySelector(".vm").classList.toggle("shut", shut);
+  const b = $("vm-fold");
+  b.setAttribute("aria-expanded", shut ? "false" : "true");
+  b.title = shut ? tr("Show") : tr("Hide"); b.setAttribute("aria-label", b.title);
+  try { localStorage.setItem("kiri.vmfold", shut ? "1" : ""); } catch {}
+}
+$("vm-fold").addEventListener("click", (ev) => { ev.stopPropagation(); setVmFold(!document.querySelector(".vm").classList.contains("shut")); });
+try { setVmFold(localStorage.getItem("kiri.vmfold") === "1"); } catch { setVmFold(false); }
 // Folding animates; opening the window as it was left doesn't.
 requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add("anim")));
 

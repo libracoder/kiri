@@ -48,19 +48,20 @@ for (const lang of langs) {
     const inner = { left: box.left + pad - 0.5, right: box.right - pad + 0.5 };
     const where = `${lang} ${st}`;
     if (box.left < side.left - 0.5 || box.right > side.right + 0.5) bad.push(`${where}: card past the sidebar`);
-    for (const el of [$("vm-name"), $("vm-state"), $("vm-running"), $("vm-cpus"), $("vm-mem"), $("vm-toggle")]) {
+    for (const el of [$("vm-name"), $("vm-running"), $("vm-cpus"), $("vm-mem"), $("vm-toggle")]) {
       const r = el.getBoundingClientRect();
       if (r.left < inner.left || r.right > inner.right) bad.push(`${where}: ${el.id} past the card's edge`);
     }
+    { const f = $("vm-fold").getBoundingClientRect(); const n = $("vm-name").getBoundingClientRect(); if (f.left < box.left || f.right > box.right || (f.left < n.right - 0.5 && f.right > n.left + 0.5 && f.top < n.bottom && f.bottom > n.top)) bad.push(`${where}: the fold arrow is off the card or on the name`); }
     const name = $("vm-name"), state = $("vm-state");
     const full = inner.right - inner.left;
-    if (state.getBoundingClientRect().width < 1 && state.textContent) bad.push(`${where}: the state is gone`);
-    if (cut(state) && wordWidth(state) < full - 1) bad.push(`${where}: state cut though it fits the card (${state.textContent})`);
+    // The state is the dot's colour, with the word as the tooltip and for screen readers.
+    if (!state.textContent || card.querySelector(".vm-id").title !== state.textContent) bad.push(`${where}: the state isn't the dot's tooltip`);
     if (cut(name)) bad.push(`${where}: name cut (${name.textContent})`);
     if (name.getClientRects().length && name.getBoundingClientRect().height < 1) bad.push(`${where}: the name is gone`);
-    for (const el of [name, state]) if (!!el.title !== cut(el)) bad.push(`${where}: ${el.id} title ${el.title ? "on a whole word" : "missing on a cut word"}`);
+    for (const el of [name]) if (!!el.title !== cut(el)) bad.push(`${where}: ${el.id} title ${el.title ? "on a whole word" : "missing on a cut word"}`);
     for (const el of [$("vm-cpus"), $("vm-mem")]) if (cut(el)) bad.push(`${where}: ${el.id} cut`);
-    for (const el of [name, state, $("vm-mem"), ...card.querySelectorAll("dt")]) { const w = splitWords(el); if (w.length) bad.push(`${where}: ${el.id || el.textContent} split inside ${JSON.stringify(w)}`); }
+    for (const el of [name, $("vm-mem"), ...card.querySelectorAll("dt")]) { const w = splitWords(el); if (w.length) bad.push(`${where}: ${el.id || el.textContent} split inside ${JSON.stringify(w)}`); }
     // The dot sits on the name's first line, never alone above it.
     const dot = card.querySelector(".dot").getBoundingClientRect(), first = name.getClientRects()[0];
     if (first && ((dot.top + dot.bottom) / 2 < first.top || (dot.top + dot.bottom) / 2 > first.bottom)) bad.push(`${where}: the dot is not on the name's first line`);
@@ -86,13 +87,14 @@ t("Polish: the state is shown and in Polish after the switch", () => {
   pick("en"); setVm("running"); pick("pl");
   if ($("vm-state").textContent !== tr("Running") || tr("Running") === "Running") throw new Error(JSON.stringify($("vm-state").textContent));
   if ($("vm-toggle").textContent !== tr("Stop")) throw new Error($("vm-toggle").textContent);
-  if ($("vm-state").getBoundingClientRect().width < 1) throw new Error("state not shown");
+  if (document.querySelector(".vm-id").title !== tr("Running")) throw new Error("state not on the dot's tooltip");
 });
-t("English: name and state share one line, no titles", () => {
+t("English: the name and the fold arrow share one line, no title on a whole name", () => {
   pick("en"); setVm("running");
-  const a = $("vm-name").getBoundingClientRect(), b = $("vm-state").getBoundingClientRect();
-  if (Math.abs(a.top - b.top) > 4) throw new Error("state wrapped in English");
-  if ($("vm-name").title || $("vm-state").title) throw new Error("title on a whole word");
+  const a = $("vm-name").getBoundingClientRect(), b = $("vm-fold").getBoundingClientRect();
+  if (b.top > a.bottom || b.bottom < a.top) throw new Error("the arrow is off the name's line");
+  if (b.left < a.right) throw new Error("the arrow sits on the name");
+  if ($("vm-name").title) throw new Error("title on a whole word");
 });
 t("memory wraps before the slash, never between a number and its unit", () => {
   pick("pl"); setVm("running");
