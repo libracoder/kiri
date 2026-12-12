@@ -106,6 +106,13 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
   insecure|mirror add|remove` edit the same file; Docker Desktop's
   daemon.json is never read or changed. A registry with a self-signed
   certificate is reached only once it is listed, as with Docker
+- **Proxy**: Settings → Network and `kiri proxy` (`status`, `set`, `system`,
+  `off`, `import PATH`, `example`) manage the daemon's `proxy.json`
+  (`~/.kiri/proxy.json` on macOS or a user-run daemon;
+  `/var/lib/kiri-daemon/.kiri/proxy.json` under Linux `kiri.service` and
+  Windows WSL). Changes apply at once without restarting `kiri.service`, and
+  startup logs report the `proxy.json` path, active proxy settings (with
+  credentials stripped), and any validation problems
 - **Builds**: `docker build` / `buildx build` through BuildKit running in a
   Kiri container (buildx's docker-container driver), stopped when idle;
   `--platform` for one platform at a time; on Apple silicon, amd64 build
