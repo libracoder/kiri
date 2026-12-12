@@ -455,8 +455,15 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .plx-acct .who{min-width:0;flex:1;display:grid;gap:3px}
 .plx-acct .d{display:flex;align-items:center;gap:6px}
 .plx-ways{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px}
-.plx-way{display:grid;gap:5px;align-content:start;text-align:start;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--raised);color:var(--muted);font:400 var(--fs)/1.45 var(--ui-font);cursor:pointer}
-.plx-way b{color:var(--text);font:600 var(--fs-head)/1.2 var(--ui-font)} .plx-way .st{display:flex;align-items:center;gap:6px;font-weight:500} .plx-way .st.ok{color:var(--moss)}
+.plx-way{position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:3px 12px;align-content:start;text-align:start;padding:14px 40px 14px 14px;border:1px solid var(--line);border-radius:10px;background:var(--raised);color:var(--muted);font:400 var(--fs)/1.45 var(--ui-font);cursor:pointer}
+.plx-way.hasi{grid-template-columns:36px minmax(0,1fr)} .plx-way.hasi>*:not(.wi){grid-column:2}
+.plx-way .wi{grid-row:1 / span 3;width:36px;height:36px;display:grid;place-items:center;border-radius:9px;background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--muted)} .plx-way .wi .i{width:18px;height:18px;fill:currentColor}
+.plx-way[aria-checked="true"] .wi{background:color-mix(in srgb,var(--blue) 22%,transparent);color:var(--blue-light)}
+.plx-way b{color:var(--text);font:600 var(--fs-head)/1.2 var(--ui-font)}
+.plx-way .st{justify-self:start;display:flex;align-items:center;gap:6px;margin-top:5px;padding:3px 8px;border-radius:999px;background:color-mix(in srgb,var(--text) 8%,transparent);font:500 var(--fs-small)/1 var(--ui-font);white-space:nowrap}
+.plx-way .st.ok{color:var(--moss);background:color-mix(in srgb,var(--moss) 14%,transparent)}
+.plx-way::after{content:"";position:absolute;top:13px;inset-inline-end:13px;width:16px;height:16px;box-sizing:border-box;border-radius:50%;border:1.5px solid var(--faint)}
+.plx-way[aria-checked="true"]::after{border:5px solid var(--blue);background:var(--on-blue,#fff)}
 .plx-way[aria-checked="true"]{border-color:var(--blue);background:color-mix(in srgb,var(--blue) 8%,var(--raised))}
 .plx-step{display:grid;grid-template-columns:26px minmax(0,1fr);gap:12px;padding:14px 16px;border-top:1px solid var(--line)} .plx-step:first-child{border-top:0}
 .plx-step .n{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;border:1px solid var(--line);color:var(--muted);font:600 var(--fs-small)/1 var(--ui-font)}
@@ -1238,7 +1245,7 @@ function setupHTML(p, pick, af, d, errs) {
     const one = { ...vals, [pick.key]: c };
     const todo = (whenHolds(a.when, one) && !af.set ? 1 : 0) + deps.filter((f) => whenHolds(f.when, one) && !f.value).length;
     const st = todo ? `<span class="st">${todo === 1 ? "One step to set up" : `${todo} steps to set up`}</span>` : `<span class="st ok">${toneDot("good")}${whenHolds(a.when, one) ? "Set up" : "Ready now"}</span>`;
-    return `<button type="button" class="plx-way" role="radio" aria-checked="${c === cur}" data-plxset="${plEsc(pick.key)}" data-v="${plEsc(c)}"><b>${plEsc(o.label || choiceLabel(c))}</b>${o.help ? `<span>${plEsc(o.help)}</span>` : ""}${st}</button>`;
+    return `<button type="button" class="plx-way ${o.icon && PH[o.icon] ? "hasi" : ""}" role="radio" aria-checked="${c === cur}" data-plxset="${plEsc(pick.key)}" data-v="${plEsc(c)}">${o.icon && PH[o.icon] ? `<span class="wi">${ic(o.icon)}</span>` : ""}<b>${plEsc(o.label || choiceLabel(c))}</b>${o.help ? `<span>${plEsc(o.help)}</span>` : ""}${st}</button>`;
   }).join("");
   const steps = [];
   if (whenHolds(a.when, vals)) {

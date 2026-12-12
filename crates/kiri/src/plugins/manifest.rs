@@ -146,6 +146,9 @@ pub struct ChoiceText {
     pub label: String,
     #[serde(default)]
     pub help: String,
+    /// The name of one of Kiri's own icons (`lightning`, `globe`), drawn on the card.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 /// Optional `[[groups]]` sections for organizing Settings panes.
@@ -972,6 +975,9 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
             }
             p.text(&format!("setting \"{}\" option \"{ok}\" label", s.key), &o.label, LABEL_MAX, false);
             p.text(&format!("setting \"{}\" option \"{ok}\" help", s.key), &o.help, 120, false);
+            if o.icon.len() > 24 || !o.icon.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+                p.add(format!("setting \"{}\" option \"{ok}\" icon: the name of one of Kiri's icons, in lowercase", s.key));
+            }
         }
         if s.suggest && s.kind != "text" {
             p.add(format!("setting \"{}\" suggest: only for type = \"text\"", s.key));
@@ -1517,12 +1523,14 @@ sites = ["api.cloudflare.com", "*.argotunnel.com"]
         let cards = cf
             .replace("[account]", "[account]\nwhen = { kind = \"named\" }")
             .replace("style = \"segmented\"", "style = \"cards\"")
-            .replace("[[settings]]\nkey = \"domain\"", "[settings.options.quick]\nlabel = \"A quick address\"\nhelp = \"No account\"\n[[settings]]\nkey = \"domain\"\nsuggest = true");
+            .replace("[[settings]]\nkey = \"domain\"", "[settings.options.quick]\nlabel = \"A quick address\"\nhelp = \"No account\"\nicon = \"lightning\"\n[[settings]]\nkey = \"domain\"\nsuggest = true");
         let m2 = parse(&cards, &|_| None).expect("cards, option words and an account that is only sometimes needed");
         assert_eq!(m2.account.as_ref().unwrap().when.get("kind"), Some(&serde_json::json!("named")));
         let kind = m2.settings.iter().find(|s| s.key == "kind").unwrap();
         assert_eq!((kind.style.as_str(), kind.options["quick"].label.as_str()), ("cards", "A quick address"));
         assert!(m2.settings.iter().any(|s| s.key == "domain" && s.suggest));
+        assert_eq!(kind.options["quick"].icon, "lightning");
+        assert!(parse(&cards.replace("icon = \"lightning\"", "icon = \"<svg>\""), &|_| None).is_err(), "an icon is a plain name");
         assert!(parse(&cf.replace("[account]", "[account]\nwhen = { nope = \"x\" }"), &|_| None).is_err(), "account `when` must name a setting");
         assert!(parse(&cards.replace("[settings.options.quick]", "[settings.options.other]"), &|_| None).is_err(), "option words must belong to a choice");
         assert_eq!(m.groups.len(), 1);
