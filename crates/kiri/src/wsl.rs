@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The commands passed to the engine in WSL.
-pub const COMMANDS: &[&str] = &["k8s", "machine", "diag", "usb", "domains", "registry", "scan", "storage"];
+pub const COMMANDS: &[&str] = &["k8s", "machine", "diag", "usb", "domains", "proxy", "registry", "scan", "storage"];
 
 /// In Kiri Linux, kiri-start wakes the engine if it isn't up (`domains` skips
 /// waking so `kiri domains` reports when stopped and `set`/`reset` edit
@@ -869,7 +869,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
     };
     let has_flag = sub[..scan_end].iter().any(|a| matches!(a.as_str(), "-h" | "--help"));
     let help_word = sub.first().map(String::as_str) == Some("help")
-        && matches!(cmd, "k8s" | "machine" | "diag" | "usb" | "domains" | "registry" | "storage");
+        && matches!(cmd, "k8s" | "machine" | "diag" | "usb" | "domains" | "proxy" | "registry" | "storage");
     if !has_flag && !help_word {
         return None;
     }
@@ -892,6 +892,9 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
         ),
         "domains" => Some(
             "usage: kiri domains                          the routers' ports, and whether each runs\n       kiri domains set [--http N] [--https N]   move them (no restart)\n       kiri domains reset                    back to the ports a start gives (a test copy's: off)\n       --json, with any of them, prints the engine's answer as one line of JSON",
+        ),
+        "proxy" => Some(
+            "usage: kiri proxy [status] [--json]                   show proxy settings, active proxy, and config path\n       kiri proxy set [--mode system|custom|none] [--http URL] [--https URL]\n                      [--no-proxy LIST] [--containers on|off] [--json]\n       kiri proxy system [--containers on|off] [--json]\n       kiri proxy off [--json]\n       kiri proxy import PATH [--json]\n       kiri proxy example    print a valid proxy.json example",
         ),
         "registry" => Some(
             "usage: kiri registry                                  both lists and the file they are in\n       kiri registry insecure [list] | add HOST... | remove HOST...\n       kiri registry mirror [list] | add URL... | remove URL...\n       --json, with any of them: one line of JSON",
@@ -1381,9 +1384,45 @@ pub fn run_with_env(args: &[String], wslenv_vars: &[&str]) -> io::Result<()> {
 }
 
 /// Runs `kiri <args>` in WSL and exits with its exit code.
+/// Translates Windows file paths in `kiri proxy import <PATH>` to WSL paths so
+/// `kiri proxy import C:\Users\me\.kiri\proxy.json` works cleanly from Windows.
+pub(crate) fn translate_proxy_args(args: &[String], cwd: &str, engine_distro: Option<&str>) -> Vec<String> {
+    let mut out = args.to_vec();
+    if out.first().map(String::as_str) != Some("proxy") {
+        return out;
+    }
+    let mut i = 1;
+    let mut saw_import = false;
+    while i < out.len() {
+        if out[i] == "--json" {
+            i += 1;
+            continue;
+        }
+        if !saw_import {
+            if out[i] == "import" {
+                saw_import = true;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if out[i] != "-"
+            && let Some(wsl_path) = win_to_wsl_path(&out[i], cwd, engine_distro)
+        {
+            out[i] = wsl_path;
+        }
+        break;
+    }
+    out
+}
+
 pub fn run(args: &[String]) -> io::Result<()> {
     if let Some(help) = help_for(args) {
         println!("{help}");
+        return Ok(());
+    }
+    if args.len() == 2 && args[0] == "proxy" && args[1] == "example" {
+        print!("{{\n  \"mode\": \"custom\",\n  \"http\": \"http://192.168.0.1:1080\",\n  \"https\": \"http://192.168.0.1:1080\",\n  \"no_proxy\": \".localhost,.internal,.local,.lan\",\n  \"containers\": true\n}}\n");
         return Ok(());
     }
     if let [m, verb, name, rest @ ..] = args
@@ -1412,10 +1451,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
         }
     }
     let distro = distro().ok_or_else(|| io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first"))?;
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let forwarded = translate_proxy_args(args, &cwd, Some(&distro));
     // wsl.exe from System32, never one found in the current folder.
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let status = Command::new(system.join("System32").join("wsl.exe"))
-        .args(wsl_command_args(&distro, args))
+        .args(wsl_command_args(&distro, &forwarded))
         .status()
         .map_err(|e| io::Error::other(format!("could not run wsl.exe ({e})")))?;
     std::process::exit(status.code().unwrap_or(1))
@@ -1687,6 +1728,9 @@ mod tests {
             &["usb", "--help"],
             &["usb", "attach", "-h"],
             &["domains", "--help"],
+            &["proxy", "--help"],
+            &["proxy", "set", "-h"],
+            &["proxy", "help"],
             &["registry", "--help"],
             &["scan", "--help"],
             &["storage", "--help"],
@@ -1722,6 +1766,22 @@ mod tests {
         assert_eq!(
             win_to_wsl_path(".", r"C:\small-demo", Some("kiri")).as_deref(),
             Some("/mnt/c/small-demo")
+        );
+        assert_eq!(
+            super::translate_proxy_args(
+                &["proxy", "import", r"C:\Users\me\.kiri\proxy.json", "--json"].map(str::to_owned),
+                r"C:\Users\me",
+                Some("kiri"),
+            ),
+            vec!["proxy", "import", "/mnt/c/Users/me/.kiri/proxy.json", "--json"]
+        );
+        assert_eq!(
+            super::translate_proxy_args(
+                &["proxy", "import", "-"].map(str::to_owned),
+                r"C:\Users\me",
+                Some("kiri"),
+            ),
+            vec!["proxy", "import", "-"]
         );
         assert_eq!(
             win_to_wsl_path(r".\docker\Dockerfile.dev", r"C:\small-demo", Some("kiri")).as_deref(),

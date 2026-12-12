@@ -1572,28 +1572,22 @@ fn set_host_roots(req: &Request, caller: &Caller) -> Result<Value, Error> {
 }
 
 fn validate_custom_proxy(k: &str, v: &str) -> Result<(), Error> {
-    if v.is_empty() {
-        return Ok(());
-    }
-    match ureq::Proxy::new(v) {
-        Ok(p) if matches!(p.protocol(), ureq::ProxyProtocol::Socks4 | ureq::ProxyProtocol::Socks4A) => {
-            Err(Error::BadRequest(format!("{k} proxy: SOCKS4 is not supported; use socks5:// or socks5h://")))
-        }
-        Ok(_) => Ok(()),
-        Err(_) => Err(Error::BadRequest(format!("{k} proxy: not a proxy address: {v}"))),
-    }
+    super::proxy::validate_custom_proxy_url(k, v).map_err(Error::BadRequest)
 }
 
 fn set_proxy(req: &Request) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let mode = body["mode"].as_str().filter(|m| ["system", "custom", "none"].contains(m)).ok_or_else(|| Error::BadRequest("mode must be system, custom or none".into()))?;
     let field = |k: &str| body[k].as_str().unwrap_or("").trim().to_owned();
+    let http = field("http");
+    let https = field("https");
+    let no_proxy = field("no_proxy");
+    super::proxy::validate_no_proxy(&no_proxy).map_err(Error::BadRequest)?;
     if mode == "custom" {
-        for k in ["http", "https"] {
-            validate_custom_proxy(k, &field(k))?;
-        }
+        validate_custom_proxy("http", &http)?;
+        validate_custom_proxy("https", &https)?;
     }
-    super::proxy::save(&json!({"mode": mode, "http": field("http"), "https": field("https"), "no_proxy": field("no_proxy"), "containers": body["containers"].as_bool().unwrap_or(false)}))
+    super::proxy::save(&json!({"mode": mode, "http": http, "https": https, "no_proxy": no_proxy, "containers": body["containers"].as_bool().unwrap_or(false)}))
         .map_err(Error::Io)?;
     Ok(super::proxy::report())
 }
@@ -2204,30 +2198,30 @@ fn pull_hint_with(
                 Some(p) => format!("couldn't reach {name} through the proxy {p}"),
                 None if pac && (lookup || refused || tls_reset || timeout || unreachable) => {
                     if is_hub && !has_mirrors {
-                        "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries".to_owned()
+                        "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy) or a mirror in Settings → Registries".to_owned()
                     } else {
-                        format!("couldn't reach {name}: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network")
+                        format!("couldn't reach {name}: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)")
                     }
                 }
                 None if lookup => {
                     if is_hub && !has_mirrors {
-                        "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                     } else {
-                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network")
+                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network (kiri proxy)")
                     }
                 }
                 None if is_hub && (tls_reset || conn_reset) => {
                     if !has_mirrors {
-                        "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                     } else {
-                        "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                     }
                 }
                 None if is_hub && !has_mirrors && (timeout || refused || unreachable) => {
-                    "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                 }
                 None if refused || tls_reset || timeout || unreachable => {
-                    format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network")
+                    format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network (kiri proxy)")
                 }
                 None => return None,
             })
@@ -10061,11 +10055,11 @@ mod network_option_tests {
         );
         assert_eq!(
             super::pull_hint(&http("timeout: connect"), "docker.io", None).unwrap(),
-            "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network"
+            "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)"
         );
         assert_eq!(
             super::pull_hint_with(&http("timeout: connect"), "docker.io", None, false, true).unwrap(),
-            "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network"
+            "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network (kiri proxy)"
         );
         for tls_err in [
             "io: tls handshake eof",
@@ -10076,22 +10070,22 @@ mod network_option_tests {
         ] {
             assert_eq!(
                 super::pull_hint_with(&http(tls_err), "docker.io", None, false, false).unwrap(),
-                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)",
                 "{tls_err}"
             );
             assert_eq!(
                 super::pull_hint_with(&http(tls_err), "auth.docker.io", None, false, false).unwrap(),
-                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)",
                 "{tls_err}"
             );
         }
         assert_eq!(
             super::pull_hint_with(&http("io: tls handshake eof"), "docker.io", None, true, false).unwrap(),
-            "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries"
+            "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy) or a mirror in Settings → Registries"
         );
         assert_eq!(
             super::pull_hint_with(&http("timeout: connect"), "ghcr.io", None, true, false).unwrap(),
-            "couldn't reach ghcr.io: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network"
+            "couldn't reach ghcr.io: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)"
         );
         // UnknownIssuer on a private/local registry is a certificate trust issue, not a Docker Hub TLS reset.
         assert_eq!(
