@@ -9042,6 +9042,7 @@ mod tests {
                 relabel: None,
                 loop_mount: None,
                 propagation: None,
+                image: None,
             };
             super::apply_mount(root, None, &dir_mount, false).unwrap();
             assert_eq!(std::fs::read(base.join("root/app/dir/file")).unwrap(), b"kept");
@@ -9063,6 +9064,7 @@ mod tests {
                 relabel: None,
                 loop_mount: None,
                 propagation: None,
+                image: None,
             };
             super::apply_mount(root, None, &file_mount, false).unwrap();
             let err = std::fs::OpenOptions::new().write(true).open(base.join("root/app/file")).unwrap_err();

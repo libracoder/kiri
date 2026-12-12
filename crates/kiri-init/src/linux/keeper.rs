@@ -385,6 +385,21 @@ pub fn self_identity() -> io::Result<(u32, u64, u64, u64)> {
     Ok((pid, starttime, exe_dev, exe_ino))
 }
 
+/// In `cargo test` run under `sudo`, the test binary is built and owned by the
+/// invoking non-root user while executing with `euid == 0`. Allow only that
+/// exact running test binary inode to satisfy the root-owner check in tests;
+/// production builds always return `false`.
+#[cfg(test)]
+pub(crate) fn is_test_self_exe(dev: u64, ino: u64) -> bool {
+    proc_exe_id(std::process::id()).is_some_and(|(sd, si, _)| (sd, si) == (dev, ino))
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn is_test_self_exe(_dev: u64, _ino: u64) -> bool {
+    false
+}
+
 /// Whether `rec` names a live process with matching starttime and exe
 /// `(dev, inode)` (and root exe owner when `require_root` is true).
 /// Works even if the binary was unlinked on disk after launch (`stat` on
@@ -396,7 +411,8 @@ pub fn record_is_live(rec: &KeeperRecord, require_root: bool) -> bool {
     let Some((dev, ino, uid)) = proc_exe_id(rec.pid) else {
         return false;
     };
-    dev == rec.exe_dev && ino == rec.exe_ino && (!require_root || uid == 0)
+    let owner_ok = !require_root || uid == 0 || is_test_self_exe(dev, ino);
+    dev == rec.exe_dev && ino == rec.exe_ino && owner_ok
 }
 
 /// Field 22 (`starttime`) of `/proc/<pid>/stat`, returning `None` if the

@@ -154,7 +154,7 @@ pub fn verify_peer_opts(
     if !sys::pidfd_is_alive(pidfd.as_raw_fd()) {
         return Err(PeerReject::Exited);
     }
-    if want_uid == 0 && exe_uid != 0 {
+    if want_uid == 0 && exe_uid != 0 && !keeper::is_test_self_exe(exe_dev, exe_ino) {
         return Err(PeerReject::Exe(format!("peer exe owned by uid {exe_uid}, expected 0")));
     }
     let matches_daemon = (exe_dev, exe_ino) == (rec.daemon_dev, rec.daemon_ino) && (rec.daemon_dev != 0 || rec.daemon_ino != 0);

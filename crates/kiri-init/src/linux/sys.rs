@@ -342,13 +342,6 @@ pub fn mount_setattr_fd_opts(fd: BorrowedFd<'_>, attr_set: u64, recursive: bool)
     check(ret as _, "mount_setattr fd").map(drop)
 }
 
-/// Recursively sets `attr_set` mount attributes on the mount referenced by
-/// `fd` and every mount beneath it via `mount_setattr(2)` using
-/// `AT_EMPTY_PATH | AT_RECURSIVE` (no path lookup).
-pub fn mount_setattr_fd(fd: BorrowedFd<'_>, attr_set: u64) -> io::Result<()> {
-    mount_setattr_fd_opts(fd, attr_set, true)
-}
-
 /// Whether `statfs(2)` reports `ZFS_SUPER_MAGIC` on `path`.
 pub fn is_statfs_zfs(path: &Path) -> bool {
     let Ok(c) = cstr(path) else { return false };
