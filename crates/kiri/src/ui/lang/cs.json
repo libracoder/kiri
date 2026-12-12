@@ -2114,5 +2114,17 @@
   "Password protected · Visitors need your passcode to open this link.": "Chráněno heslem · Návštěvníci potřebují váš kód k otevření tohoto odkazu.",
   "Enter new passcode or user:password": "Zadejte nový kód nebo uživatel:heslo",
   "Share {name} with a password": "Sdílet {name} s heslem",
-  "Choose a plugin folder": "Vyberte složku zásuvného modulu"
+  "Choose a plugin folder": "Vyberte složku zásuvného modulu",
+  "Environment variables": "Environment variables",
+  "Has a default": "Has a default",
+  "Not set": "Not set",
+  "One NAME=value per line. Lines starting with # are comments.": "One NAME=value per line. Lines starting with # are comments.",
+  "Project variables are off.": "Project variables are off.",
+  "Set": "Set",
+  "Turn on project variables": "Turn on project variables",
+  "Turn them on to give the variables in this project's compose file a value.": "Turn them on to give the variables in this project's compose file a value.",
+  "Values are kept in Kiri's state folder in plain text.": "Values are kept in Kiri's state folder in plain text.",
+  "Variables": "Variables",
+  "Variables saved": "Variables saved",
+  "Variables the compose file uses": "Variables the compose file uses"
 }

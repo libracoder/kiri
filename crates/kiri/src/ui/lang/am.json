@@ -2114,5 +2114,17 @@
   "Password protected · Visitors need your passcode to open this link.": "በይለፍ ቃል የተጠበቀ · ጎብኚዎች ይህን አገናኝ ለመክፈት የይለፍ ኮድዎን ያስፈልጋቸዋል።",
   "Enter new passcode or user:password": "አዲስ የይለፍ ኮድ ወይም ተጠቃሚ:የይለፍ ቃል ያስገቡ",
   "Share {name} with a password": "{name}ን በይለፍ ቃል አጋራ",
-  "Choose a plugin folder": "የፕለጊን አቃፊ ይምረጡ"
+  "Choose a plugin folder": "የፕለጊን አቃፊ ይምረጡ",
+  "Environment variables": "Environment variables",
+  "Has a default": "Has a default",
+  "Not set": "Not set",
+  "One NAME=value per line. Lines starting with # are comments.": "One NAME=value per line. Lines starting with # are comments.",
+  "Project variables are off.": "Project variables are off.",
+  "Set": "Set",
+  "Turn on project variables": "Turn on project variables",
+  "Turn them on to give the variables in this project's compose file a value.": "Turn them on to give the variables in this project's compose file a value.",
+  "Values are kept in Kiri's state folder in plain text.": "Values are kept in Kiri's state folder in plain text.",
+  "Variables": "Variables",
+  "Variables saved": "Variables saved",
+  "Variables the compose file uses": "Variables the compose file uses"
 }

@@ -2114,5 +2114,17 @@
   "Password protected · Visitors need your passcode to open this link.": "암호 보호됨 · 방문자가 이 링크를 열려면 암호가 필요합니다.",
   "Enter new passcode or user:password": "새 암호 코드 또는 사용자:암호 입력",
   "Share {name} with a password": "암호로 {name} 공유",
-  "Choose a plugin folder": "플러그인 폴더 선택"
+  "Choose a plugin folder": "플러그인 폴더 선택",
+  "Environment variables": "Environment variables",
+  "Has a default": "Has a default",
+  "Not set": "Not set",
+  "One NAME=value per line. Lines starting with # are comments.": "One NAME=value per line. Lines starting with # are comments.",
+  "Project variables are off.": "Project variables are off.",
+  "Set": "Set",
+  "Turn on project variables": "Turn on project variables",
+  "Turn them on to give the variables in this project's compose file a value.": "Turn them on to give the variables in this project's compose file a value.",
+  "Values are kept in Kiri's state folder in plain text.": "Values are kept in Kiri's state folder in plain text.",
+  "Variables": "Variables",
+  "Variables saved": "Variables saved",
+  "Variables the compose file uses": "Variables the compose file uses"
 }
