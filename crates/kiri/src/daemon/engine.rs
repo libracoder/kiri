@@ -8514,9 +8514,6 @@ impl Engine {
             let mut st = self.lock();
             if let Some(c) = st.containers.get_mut(id) {
                 if !c.live {
-                    if c.status == Status::Exited {
-                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
-                    }
                     c.early_input.extend_from_slice(data);
                     return Ok(());
                 }
@@ -13774,6 +13771,29 @@ mod start_wait_tests {
         assert!(c.early_input.is_empty() && !c.early_close, "its early input went with it");
         drop(st);
         assert_eq!(actions(), ["start", "die"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `docker start -ai` attaches and sends stdin before starting an exited
+    /// container. `Engine::input` must buffer it while `!c.live` instead of
+    /// returning `BrokenPipe`, just as it does for a `Created` container (#1399).
+    #[test]
+    fn early_input_for_exited_container_is_buffered() {
+        let (engine, id, dir) = engine("exited-stdin");
+        let exits = {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Exited;
+            c.live = false;
+            c.exits = 1;
+            c.exits
+        };
+        engine.input(&id, b"echo OK\n").expect("input for exited container should buffer");
+        engine.close_stdin(&id).expect("close_stdin for exited container should buffer");
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        assert_eq!(engine.take_early(&id, exits), Early::Input(b"echo OK\n".to_vec()));
+        assert_eq!(engine.take_early(&id, exits), Early::Live { close: true });
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
