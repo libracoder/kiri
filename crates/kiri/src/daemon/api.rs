@@ -5568,7 +5568,7 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
 
 fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
-    let (id, tty, rx) = match engine.attach(key) {
+    let (id, tty, exits, rx) = match engine.attach(key) {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
@@ -5577,7 +5577,7 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     };
     http::upgrade_if_asked(req, w)?;
     if want_in {
-        forward_stdin(engine.clone(), id, r)?;
+        forward_stdin(engine.clone(), id, Some(exits), r)?;
     }
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
@@ -5586,12 +5586,12 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
 
 /// Copies the client's side of a hijacked connection into the process's
 /// stdin, on its own thread, ending with CloseStdin at EOF.
-fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut BufReader<UnixStream>) -> io::Result<()> {
+fn forward_stdin(engine: Arc<Engine>, id: String, exits: Option<u64>, r: &mut BufReader<UnixStream>) -> io::Result<()> {
     // Anything the client sent right behind the request is already buffered.
     let early = r.buffer().to_vec();
     let mut stream = r.get_ref().try_clone()?;
     std::thread::Builder::new().name("kiri-stdin".into()).spawn(move || {
-        if !early.is_empty() && engine.input(&id, &early).is_err() {
+        if !early.is_empty() && engine.input_for(&id, &early, exits).is_err() {
             return;
         }
         let mut buf = vec![0u8; 32 * 1024];
@@ -5600,13 +5600,13 @@ fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut BufReader<UnixStream>)
             match io::Read::read(&mut stream, &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if engine.input(&id, &buf[..n]).is_err() {
+                    if engine.input_for(&id, &buf[..n], exits).is_err() {
                         return;
                     }
                 }
             }
         }
-        let _ = engine.close_stdin(&id);
+        let _ = engine.close_stdin_for(&id, exits);
     })?;
     Ok(())
 }
@@ -5711,7 +5711,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     }
     http::upgrade_if_asked(req, w)?;
     if stdin {
-        forward_stdin(engine.clone(), id.to_owned(), r)?;
+        forward_stdin(engine.clone(), id.to_owned(), None, r)?;
     }
     pump(rx, tty, true, true, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1399 Engine: `docker start -ai` on an exited container delivers early stdin instead of hanging (unreleased)
+- Fixes: #1399 (`docker start -ai` on a previously exited container opens `/attach` and starts streaming stdin before `POST /start` transitions the container back to `Running`; `Engine::input` rejected writes while `!c.live && c.status == Status::Exited` with `BrokenPipe`, dropping all piped stdin and leaving the restarted shell hanging forever (diagnosed by alimony on #1399). `Engine::attach` now records the container's exit generation `c.exits` and threads it into `input_for` / `close_stdin_for`, buffering early stdin (bounded to 8 MiB with Condvar backpressure so large streams like `stdin-200mb` drain smoothly) and EOF when `c.exits` matches the attach generation and returning `BrokenPipe` if that run exits; `Event::Exited`, VM loss, and `fail_start_code` clear any unconsumed early input and `early_close`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/engine.rs::attach_on_exited_container_buffers_early_stdin_and_rejects_stale_run`, `stdin-restart-exited`
+
 ### #1073 (follow-up) Guest kernel: hold cached dentry across `kiri_event` lookup so `fuse_notify_replaced` fires (unreleased)
 - Fixes: #1073 (`kiri_drop_dentry` sets `DCACHE_OP_DELETE` via `fuse_invalidate_entry_cache` when `fc->delete_stale` is true on virtiofs; calling `dput(cached)` before `vfs_path_lookup` unhashed the dentry immediately because inotify pins the inode rather than the dentry, bypassing `fuse_dentry_revalidate` and preventing `fuse_notify_replaced` from raising `IN_ATTRIB`/`IN_DELETE_SELF` on single-file watches. Patch 0018 keeps `cached` referenced across `vfs_path_lookup` and releases it right after; `tests/bind-inotify-rename.sh` also switches BusyBox `inotifyd` from `a` (`IN_ACCESS`) to `e` (`IN_ATTRIB`) and terminates the old watcher on `DELETE_SELF` before re-watching)
 - Caused: none known

@@ -536,6 +536,30 @@ section "stdin and terminals"
 t stdin-pipe "3" bash -c "printf 'a\nb\nc\n' | $D run -i --rm alpine wc -l"
 t stdin-cat "round trip" bash -c "echo 'round trip' | $D run -i --rm alpine cat"
 t stdin-large "1000000" bash -c "head -c 1000000 /dev/zero | $D run -i --rm alpine wc -c"
+# Restarting an already-exited container with `docker start -ai` sends stdin
+# right behind `/attach` before `/start` makes the container live (#1399).
+t stdin-restart-exited "first:OK second:OK" bash -c "
+  c=kiri-stdin-restart-\$\$
+  trap \"$D rm -f \$c >/dev/null 2>&1 || true; rm -f /tmp/\$c.out\" EXIT
+  $D rm -f \$c >/dev/null 2>&1 || true
+  $D create -i --name \$c alpine sh >/dev/null
+  run_one() {
+    rm -f /tmp/\$c.out
+    (echo 'echo OK' | $D start -ai \$c > /tmp/\$c.out 2>&1) &
+    p=\$!
+    for _ in \$(seq 100); do kill -0 \$p 2>/dev/null || break; sleep 0.1; done
+    if kill -0 \$p 2>/dev/null; then
+      kill -9 \$p 2>/dev/null; wait \$p 2>/dev/null; $D kill \$c >/dev/null 2>&1 || true
+      echo HUNG
+    else
+      wait \$p 2>/dev/null || true
+      tr -d '\r\n' < /tmp/\$c.out
+    fi
+  }
+  r1=\$(run_one)
+  r2=\$(run_one)
+  echo \"first:\$r1 second:\$r2\"
+"
 needs tty t tty-is-pty "/dev/pts/0" bash -c "$PTY $D run -it --rm alpine tty < /dev/null"
 needs tty t tty-term "xterm" bash -c "$PTY $D run -it --rm alpine sh -c 'echo \$TERM' < /dev/null"
 # Type after the shell is up: an interactive shell discards input typed before its first prompt.

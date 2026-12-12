@@ -5097,6 +5097,8 @@ impl Engine {
                             exited_name = Some(c.name.clone());
                             c.exits += 1;
                             c.live = false;
+                            c.early_input.clear();
+                            c.early_close = false;
                             if let Some(ip) = c.ip.take() {
                                 self.release_ip(&c.spec.network_mode, ip);
                             }
@@ -5285,6 +5287,9 @@ impl Engine {
                     if c.status == Status::Running {
                         c.status = Status::Exited;
                         c.exits += 1;
+                        c.live = false;
+                        c.early_input.clear();
+                        c.early_close = false;
                         c.exit_code = 255;
                         c.vm_stopped = true;
                         c.finished = Some(SystemTime::now());
@@ -7430,6 +7435,8 @@ impl Engine {
         }
         let early = std::mem::take(&mut c.early_input);
         if !early.is_empty() {
+            drop(st);
+            self.changed.notify_all();
             return Early::Input(early);
         }
         c.live = true;
@@ -7439,7 +7446,10 @@ impl Engine {
             let (image, attrs, pid) = (c.spec.image.clone(), container_attrs(c), c.pid);
             self.emit_container_with("start", id, &image, attrs, &[], pid);
         }
-        Early::Live { close: std::mem::take(&mut c.early_close) }
+        let close = std::mem::take(&mut c.early_close);
+        drop(st);
+        self.changed.notify_all();
+        Early::Live { close }
     }
 
     /// Sends an event to every listener and keeps it for `--since`.
@@ -7720,6 +7730,9 @@ impl Engine {
         if let Some(c) = st.containers.get_mut(id) {
             c.status = Status::Exited;
             c.exits += 1;
+            c.live = false;
+            c.early_input.clear();
+            c.early_close = false;
             c.exit_code = code;
             c.finished = Some(SystemTime::now());
             c.attached.clear();
@@ -8466,9 +8479,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Subscribes to a container's output from now on. Returns the full id
-    /// and whether it runs on a terminal (raw stream, no multiplexing).
-    pub fn attach(&self, key: &str) -> Result<(String, bool, Receiver<(Stream, Vec<u8>)>), Error> {
+    /// Subscribes to a container's output; returns its full id, whether it
+    /// runs on a terminal (raw stream, no multiplexing), its exit generation
+    /// at attach time (so stdin from this attach stops if that run exits),
+    /// and the output receiver.
+    pub fn attach(&self, key: &str) -> Result<(String, bool, u64, Receiver<(Stream, Vec<u8>)>), Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let (tx, rx) = mpsc::channel();
@@ -8476,7 +8491,7 @@ impl Engine {
         if c.status != Status::Exited || !c.spec.auto_remove {
             c.attached.push(tx);
         }
-        Ok((id, c.spec.tty, rx))
+        Ok((id, c.spec.tty, c.exits, rx))
     }
 
     /// Output so far, plus a live subscription if `follow` and still
@@ -8510,25 +8525,76 @@ impl Engine {
     }
 
     pub fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {
-        {
-            let mut st = self.lock();
-            if let Some(c) = st.containers.get_mut(id) {
-                if !c.live {
-                    if c.status == Status::Exited {
+        self.input_for(id, data, None)
+    }
+
+    /// Sends stdin bytes to a container (or buffers them as early input while
+    /// `!c.live`). When `attached_exits` is `Some(n)`, the write belongs to an
+    /// `attach` taken at exit generation `n`: it buffers for a `Created` or
+    /// `Exited` container that is about to start (`c.exits == n`, #1399), and
+    /// returns `BrokenPipe` if that run has since exited (`c.exits != n`) so a
+    /// finished run's stdin never leaks into a later start. Early buffering is
+    /// bounded to 8 MiB with Condvar backpressure so large streams such as
+    /// `stdin-200mb` block until `take_early` drains them instead of breaking
+    /// the pipe or growing unboundedly.
+    pub fn input_for(&self, id: &str, data: &[u8], attached_exits: Option<u64>) -> io::Result<()> {
+        const MAX_EARLY_INPUT: usize = 8 * 1024 * 1024;
+        let mut off = 0;
+        while off < data.len() {
+            let live_rest = {
+                let mut st = self.lock();
+                loop {
+                    let Some(c) = st.containers.get_mut(id) else {
+                        if off > 0 {
+                            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container removed"));
+                        }
+                        break None;
+                    };
+                    if let Some(exits) = attached_exits
+                        && c.exits != exits
+                    {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
                     }
-                    c.early_input.extend_from_slice(data);
-                    return Ok(());
+                    if c.live {
+                        break Some(&data[off..]);
+                    }
+                    if attached_exits.is_none() && c.status == Status::Exited {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
+                    }
+                    let avail = MAX_EARLY_INPUT.saturating_sub(c.early_input.len());
+                    if avail > 0 {
+                        let take = avail.min(data.len() - off);
+                        c.early_input.extend_from_slice(&data[off..off + take]);
+                        off += take;
+                        break None;
+                    }
+                    st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
+            };
+            if let Some(rest) = live_rest {
+                return self.proc_link(id)?.input(id, rest);
+            }
+            if off == 0 {
+                // Not a container ID (for example an exec ID): send straight to its link.
+                return self.proc_link(id)?.input(id, data);
             }
         }
-        self.proc_link(id)?.input(id, data)
+        Ok(())
     }
 
     pub fn close_stdin(&self, id: &str) -> io::Result<()> {
+        self.close_stdin_for(id, None)
+    }
+
+    pub fn close_stdin_for(&self, id: &str, attached_exits: Option<u64>) -> io::Result<()> {
         {
             let mut st = self.lock();
             if let Some(c) = st.containers.get_mut(id) {
+                if let Some(exits) = attached_exits
+                    && c.exits != exits
+                {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
+                }
                 if !c.live {
                     c.early_close = true;
                     return Ok(());
@@ -13774,6 +13840,88 @@ mod start_wait_tests {
         assert!(c.early_input.is_empty() && !c.early_close, "its early input went with it");
         drop(st);
         assert_eq!(actions(), ["start", "die"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `docker start -ai` on an already-exited container opens `/attach` and
+    /// streams stdin before `POST /start` runs. Early stdin and EOF from an
+    /// attach taken at the current exit generation must be buffered for the
+    /// upcoming start (#1399), while writes from an older exit generation
+    /// return BrokenPipe so finished runs cannot leak input into later starts.
+    #[test]
+    fn attach_on_exited_container_buffers_early_stdin_and_rejects_stale_run() {
+        let (engine, id, dir) = engine("restart-stdin");
+        let (_, _, gen0, _rx0) = engine.attach(&id).unwrap();
+        assert_eq!(gen0, 0);
+        // Simulate first run completing.
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &id, code: 0, oom: false });
+        // A stale attach from gen0 gets BrokenPipe and cannot leak into run 2.
+        let err = engine.input_for(&id, b"stale", Some(gen0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "stale attach must not write into next run");
+        let err = engine.close_stdin_for(&id, Some(gen0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "stale attach must not close next run stdin");
+        let err = engine.input(&id, b"unattached").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "unscoped input on exited container still fails");
+
+        // Fresh attach on the exited container (as `docker start -ai` does)
+        // buffers stdin + EOF at exit generation 1 until `take_early` drains them.
+        let (attached_id, _tty, gen1, _rx1) = engine.attach(&id).unwrap();
+        assert_eq!(attached_id, id);
+        assert_eq!(gen1, 1);
+        engine.input_for(&id, b"echo OK\n", Some(gen1)).unwrap();
+        engine.close_stdin_for(&id, Some(gen1)).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            assert_eq!(c.early_input, b"echo OK\n");
+            assert!(c.early_close);
+            c.status = Status::Running;
+        }
+        assert_eq!(engine.take_early(&id, gen1), Early::Input(b"echo OK\n".to_vec()));
+        assert_eq!(engine.take_early(&id, gen1), Early::Live { close: true });
+
+        // Exiting again clears any unconsumed early input and rejects writes from gen1.
+        engine.on_event(LinkId::AGENT, Event::Exited { id: &id, code: 0, oom: false });
+        let err = engine.input_for(&id, b"late", Some(gen1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(engine.lock().containers[&id].early_input.is_empty());
+        assert!(!engine.lock().containers[&id].early_close);
+
+        // Streams larger than the 8 MiB early buffer apply backpressure until
+        // `take_early` drains them instead of breaking the pipe (`stdin-200mb`).
+        let (_, _, gen2, _rx2) = engine.attach(&id).unwrap();
+        let big = vec![b'x'; 8 * 1024 * 1024 + 64 * 1024];
+        let writer = std::thread::spawn({
+            let engine = engine.clone();
+            let id = id.clone();
+            move || {
+                engine.input_for(&id, &big, Some(gen2)).unwrap();
+                engine.close_stdin_for(&id, Some(gen2)).unwrap();
+            }
+        });
+        // Wait until the early buffer fills to the 8 MiB cap.
+        for _ in 0..200 {
+            if engine.lock().containers[&id].early_input.len() == 8 * 1024 * 1024 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.lock().containers[&id].early_input.len(), 8 * 1024 * 1024);
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        let first = match engine.take_early(&id, gen2) {
+            Early::Input(v) => v.len(),
+            other => panic!("expected first drained chunk, got {other:?}"),
+        };
+        assert_eq!(first, 8 * 1024 * 1024);
+        writer.join().unwrap();
+        let second = match engine.take_early(&id, gen2) {
+            Early::Input(v) => v.len(),
+            other => panic!("expected tail chunk, got {other:?}"),
+        };
+        assert_eq!(second, 64 * 1024);
+        assert_eq!(engine.take_early(&id, gen2), Early::Live { close: true });
+
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
