@@ -8500,7 +8500,12 @@ impl Engine {
         } else {
             (None, None)
         };
-        let past = log.snapshot(tx);
+        let past = match tx {
+            // A reader past the cap gets an error, not a stream that never
+            // sends anything (logfile::MAX_FOLLOWERS).
+            Some(tx) => log.follow(tx).ok_or_else(|| Error::Conflict("too many log readers on this container: close a `docker logs -f` and try again".into()))?,
+            None => log.snapshot(None),
+        };
         Ok(Some(Logs { tty, past, live }))
     }
 

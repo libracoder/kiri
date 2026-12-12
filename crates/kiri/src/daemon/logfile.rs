@@ -48,6 +48,11 @@ const FLUSH_AFTER: Duration = Duration::from_secs(1);
 const FILE: &str = "container.log";
 /// How much output a container kept in memory holds.
 const RING: usize = 1 << 20;
+/// `docker logs -f` readers one container may have at once. Each is a channel
+/// with its own buffer, so a client that reconnects in a loop would otherwise
+/// grow the list without bound. The event bus caps its subscribers at the same
+/// number (`events::MAX_SUBSCRIBERS`).
+pub const MAX_FOLLOWERS: usize = 256;
 
 /// One line of output (or a piece of one, without its newline).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,6 +377,20 @@ impl Log {
         Snapshot { files }
     }
 
+    /// [`Log::snapshot`] for one `docker logs -f` reader, or `None` when this
+    /// container already has [`MAX_FOLLOWERS`] of them: the caller answers the
+    /// client instead of holding a channel that nothing would ever fill.
+    /// Checking and subscribing happen in this one `&mut`, so two readers
+    /// arriving together cannot both slip past the cap.
+    pub fn follow(&mut self, tx: Sender<Record>) -> Option<Snapshot> {
+        if self.followers.len() >= MAX_FOLLOWERS {
+            return None;
+        }
+        let snapshot = self.snapshot(None);
+        self.followers.push(tx);
+        Some(snapshot)
+    }
+
     /// `records` in a file of their own, deleted as soon as it is open.
     fn memory_file(&self, records: &[u8]) -> io::Result<File> {
         fs::create_dir_all(&self.dir)?;
@@ -682,6 +701,24 @@ mod tests {
         assert_eq!(parts, [&b"a\n"[..], b"bb\n", b"ccc"]);
         let long = vec![b'x'; MAX_LINE + 10];
         assert_eq!(split(&long).map(<[u8]>::len).collect::<Vec<_>>(), [MAX_LINE, 10]);
+    }
+
+    #[test]
+    fn follows_are_capped() {
+        let d = tmp("cap");
+        let mut log = Log::new(d.clone(), &config("1k", "3"));
+        let mut held = Vec::new();
+        for _ in 0..MAX_FOLLOWERS {
+            let (tx, rx) = mpsc::channel();
+            assert!(log.follow(tx).is_some());
+            held.push(rx);
+        }
+        let (tx, _rx) = mpsc::channel();
+        assert!(log.follow(tx).is_none(), "one past MAX_FOLLOWERS is refused");
+        // The container stopping ends every reader, and the slots come back.
+        log.end_follow();
+        let (tx, _rx) = mpsc::channel();
+        assert!(log.follow(tx).is_some());
     }
 
     #[test]
