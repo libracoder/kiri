@@ -567,6 +567,10 @@ tr.pulling td { color: var(--muted); }
 .pill.failed::before { background: var(--red); }
 .pill.killed { color: var(--sun-text); }
 .pill.killed::before { background: var(--sun); }
+/* A health check's state (#1312): yellow while it starts, red once it fails. */
+.pill.h-starting::before { background: var(--sun); }
+.pill.h-unhealthy { color: var(--red-text); }
+.pill.h-unhealthy::before { background: var(--red); }
 a.port { color: var(--blue-light); text-decoration: none; cursor: pointer; }
 a.port:hover { text-decoration: underline; }
 .nowrap { white-space: nowrap; }
@@ -3212,9 +3216,15 @@ function exitWord(code) {
 }
 // Ended by the VM stopping, or by a stop or kill (an app often exits 143 on SIGTERM); 137 still reads Killed.
 const stoppedNotFailed = (c) => c.KiriVmStopped || (c.KiriStoppedByUser && exitCode(c) !== 137);
+/* A running container's health check, as the engine puts it in Status: `Up 2 minutes (health: starting)`. */
+const health = (c) => (c.State === "running" && /\((?:health: )?(starting|healthy|unhealthy)\)$/.exec(c.Status || "")?.[1]) || "";
+const healthClass = (c) => (health(c) ? ` h-${health(c)}` : "");
 function statusText(c) {
   if (c.State === "exited" && c.KiriOOMKilled) return tr("Out of memory");
-  if (c.State === "running" && c.KiriStartedAt) return tr("Up {time}", { time: since(c.KiriStartedAt) });
+  if (c.State === "running" && c.KiriStartedAt) {
+    const time = since(c.KiriStartedAt), h = health(c);
+    return h === "starting" ? tr("Up {time} · starting", { time }) : h === "healthy" ? tr("Up {time} · healthy", { time }) : h === "unhealthy" ? tr("Up {time} · unhealthy", { time }) : tr("Up {time}", { time });
+  }
   if (c.State === "paused" && c.KiriStartedAt) return tr("Up {time} (Paused)", { time: since(c.KiriStartedAt) });
   if (c.State === "exited") return stoppedNotFailed(c) ? tr("Stopped") : exitWord(exitCode(c));
   return shortStatus(c.Status);
@@ -3240,7 +3250,7 @@ function exitClass(c) {
    stopped: the Containers tabs and Images' Used by. */
 const ctrState = (c) => (c.State === "running" || c.State === "paused" ? "running" : c.State === "dead" || exitClass(c) === " failed" ? "failed" : "stopped");
 /* The status pill, marked so the ticker below can redraw its text alone. */
-const statusPill = (c) => `<span class="pill ${esc(c.State)}${exitClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>`;
+const statusPill = (c) => `<span class="pill ${esc(c.State)}${exitClass(c)}${healthClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>`;
 /* Every second, the live pills' text: nothing else is redrawn. */
 setInterval(() => {
   let refit = false;
@@ -6282,7 +6292,7 @@ function cmpSvcPill(p, svc) {
   // On a map card the state stays readable beside a long name: its short form, the whole of it in the title.
   const state = c?.State || m.state, full = c ? statusTitle(c) : m.status;
   const word = state === "restarting" ? tr("Restarting") : c ? statusText(c) : m.status;
-  return `<span class="pill ${esc(state)}${c ? exitClass(c) : ""}"${c && state !== "restarting" ? ` data-live="${esc(c.Id)}"` : ""} title="${esc(full)}">${esc(word)}</span>`;
+  return `<span class="pill ${esc(state)}${c ? exitClass(c) + healthClass(c) : ""}"${c && state !== "restarting" ? ` data-live="${esc(c.Id)}"` : ""} title="${esc(full)}">${esc(word)}</span>`;
 }
 // A project's warning (a file Kiri can't check with its secrets hidden): the project's page says it in full, its row in the list too.
 // A secret used in a container name or image (namewarn) says so too, with the other warning or alone.
