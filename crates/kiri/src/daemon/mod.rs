@@ -353,10 +353,10 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     };
 
     kiri_image::store::set_error_log(|message| diag::error!("image store", detail = message));
-    let root = match kiri_image::Store::default_root() {
-        Ok(root) => root,
-        Err(e) => match kiri_image::storage::unavailable(&e) {
-            Some(missing) => {
+    let (root, store) = match store_before_serving(enrich_rofs) {
+        Ok(store) => store,
+        Err(e) => {
+            if let Some(missing) = kiri_image::storage::unavailable(&e) {
                 return unavailable(
                     &listener,
                     socket,
@@ -366,22 +366,30 @@ pub fn run(_args: &[String]) -> io::Result<()> {
                     &gate,
                 );
             }
-            None => return Err(e),
-        },
-    };
-    let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
-    // With the native builder switched on, the store's checks are on from
-    // the start, and what a crash, a kill or a full disk left half-written
-    // goes before anything can use it (`Store::check` says exactly what it
-    // deletes). Switched off, start-up is what it was before the builder.
-    if nativebuild::enabled(None) {
-        store.use_native_checks();
-        let checked = Instant::now();
-        match store.check() {
-            Ok(repairs) => diag::info!("image store checked", ms = checked.elapsed().as_millis(), repairs = repairs.len()),
-            Err(e) => diag::warn!("image store not checked", error = e),
+            // A data folder on a drive that is gone, asleep or waiting for
+            // macOS's consent does not fail its open(2): it waits in the kernel,
+            // and the daemon hung there before it could say anything (#1369).
+            // Serve what Settings → Storage needs to offer Retry or Reset.
+            if e.kind() == io::ErrorKind::TimedOut {
+                let folder = kiri_image::storage::read()
+                    .ok()
+                    .flatten()
+                    .map(|c| c.path)
+                    .or_else(|| kiri_image::Store::os_default_root().ok())
+                    .unwrap_or_default();
+                diag::error!("Kiri's data folder did not answer: the engine waits for it, or for Settings → Storage", folder = folder.display(), error = e);
+                return unavailable(
+                    &listener,
+                    socket,
+                    set,
+                    folder,
+                    #[cfg(target_os = "linux")]
+                    &gate,
+                );
+            }
+            return Err(e);
         }
-    }
+    };
     // Before any container starts (the boot restarts some): on a Linux host
     // with AppArmor, Kiri's profile is loaded now, once, and the build image
     // mirror's loopback port is reserved so the host firewall allows it from
@@ -795,6 +803,62 @@ fn serve_each_inner(
             diag::error!("cannot start a connection thread", error = e);
         }
     }
+}
+
+/// How long the image store may take to open and answer its index at
+/// start-up before the daemon serves the unavailable page instead. Generous
+/// for a real store on a slow drive; an open(2) stuck in the kernel never
+/// finishes by itself.
+const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Opens the image store and runs its start-up check, returning it with its
+/// root.
+///
+/// A data folder on a drive that is gone, asleep or waiting for macOS's
+/// consent does not fail its open(2): the call waits in the kernel, with no
+/// timeout of its own. Started by launchd, the daemon then hung in
+/// `Store::read_index` before it could say anything (#1369). So the fast,
+/// non-mutating part - where the store is, opening it, and reading its index -
+/// runs on a thread of its own, and the caller serves the unavailable page
+/// when it takes too long; the stuck thread dies with the process.
+///
+/// The check itself waits and repairs files across the whole store, so it runs
+/// only after that probe answered, and unbounded: a detached check still
+/// mutating the store while the unavailable page offers Retry or Reset would
+/// race them.
+fn store_before_serving(enrich_rofs: impl Fn(io::Error, Option<&std::path::Path>) -> io::Error + Send + 'static) -> io::Result<(PathBuf, kiri_image::Store)> {
+    let (root, store) = wait_bounded(STORE_OPEN_TIMEOUT, move || {
+        let root = kiri_image::Store::default_root()?;
+        let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
+        // The index read that hung in #1369, before anything mutates.
+        let _ = store.images()?;
+        Ok((root, store))
+    })?;
+    // With the native builder switched on, the store's checks are on from the
+    // start, and what a crash, a kill or a full disk left half-written goes
+    // before anything can use it (`Store::check` says exactly what it
+    // deletes). Switched off, start-up is what it was before the builder.
+    if nativebuild::enabled(None) {
+        store.use_native_checks();
+        let checked = Instant::now();
+        match store.check() {
+            Ok(repairs) => diag::info!("image store checked", ms = checked.elapsed().as_millis(), repairs = repairs.len()),
+            Err(e) => diag::warn!("image store not checked", error = e),
+        }
+    }
+    Ok((root, store))
+}
+
+/// `wait`, run on its own thread, or a [`io::ErrorKind::TimedOut`] error when
+/// `timeout` passes first: for calls that can block in the kernel forever.
+fn wait_bounded<T: Send + 'static>(timeout: Duration, wait: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("kiri-startup".into()).spawn(move || {
+        let _ = tx.send(wait());
+    })?;
+    rx.recv_timeout(timeout).unwrap_or_else(|_| {
+        Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer in {} s", timeout.as_secs())))
+    })
 }
 
 /// The data folder chosen in Settings → Storage isn't there (its drive
@@ -1277,6 +1341,20 @@ mod tests {
     use std::ffi::OsStr;
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
+
+    /// The bounded start-up wait passes a quick answer through, keeps its
+    /// error, and gives up on a call stuck in the kernel (#1369).
+    #[test]
+    fn wait_bounded_gives_up_on_a_stuck_call() {
+        assert_eq!(wait_bounded(Duration::from_secs(5), || Ok(7)).unwrap(), 7);
+        let failed: io::Result<()> = wait_bounded(Duration::from_secs(5), || Err(io::Error::other("nope")));
+        assert_eq!(failed.unwrap_err().to_string(), "nope");
+        let stuck = wait_bounded(Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(())
+        });
+        assert_eq!(stuck.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn root_linux_default_socket_and_overrides() {

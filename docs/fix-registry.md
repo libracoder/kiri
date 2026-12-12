@@ -13,6 +13,11 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1369 macOS: bound the daemon's start-up store access so a blocked data folder can't hang it (unreleased)
+- Addresses: #1369 (the hang: after updating to 0.3.2 on macOS, a LaunchAgent-started daemon hung in `Store::read_index`'s `File::open` with Kiri's data folder symlinked to an external APFS volume; an `open(2)` on a drive that is gone, asleep or waiting for macOS's consent blocks in the kernel with no timeout, so the daemon never logged why and `docker` calls hung, while a shell-started daemon worked. `store_before_serving` in `crates/kiri/src/daemon/mod.rs` now runs `Store::default_root`, `Store::open` and the index read on their own thread and waits at most `STORE_OPEN_TIMEOUT` (15 s) through `wait_bounded`; on timeout it logs the data folder and serves the same unavailable page Settings → Storage already uses for a disconnected drive, so Retry or Reset to default is offered instead of a silent hang. The start-up `Store::check` runs only after that probe answered, unbounded, so a detached check can never race Retry or Reset. The LaunchAgent's access to the volume itself is not changed, so the issue stays open)
+- Caused: none known
+- Caused by: none known
+- Check: `crates/kiri/src/daemon/mod.rs::wait_bounded_gives_up_on_a_stuck_call`
 ### #1325 Windows: close named pipe on bridge EOF when client keeps write side open (unreleased)
 - Fixes: #1325 (byte-mode clients on `\\.\pipe\kiri` such as Node.js `net.connect` / Testcontainers hung waiting for EOF after `Connection: close` or `POST /exec/{id}/start` when the client kept its write side open, because `to_client` returned on `Reply::Eof` without cancelling the sibling `serve_shared` pipe reader and `Pipe::drop` called `DisconnectNamedPipe` even on normal close. Cancels the pipe reader with a `writer_done` atomic + bounded `read_within(100ms)` to close the edge-triggered `CancelIoEx` race, and restricts `DisconnectNamedPipe` in `Pipe::drop` to aborted handles so `CloseHandle` delivers all buffered bytes followed by clean EOF)
 - Caused: none known
