@@ -59,6 +59,7 @@ mod network;
 pub(crate) mod nfs;
 mod ops;
 pub mod peer;
+pub(crate) mod pool;
 pub(crate) mod ports;
 mod pulls;
 pub(crate) mod rofs;

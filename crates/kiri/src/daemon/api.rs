@@ -228,6 +228,7 @@ fn wsl_may(method: &str, path: &str) -> bool {
             | ("DELETE", "/kiri/storage/old")
             | ("POST", "/kiri/proxy")
             | ("PUT", "/kiri/proxy/system")
+            | ("PUT", "/kiri/addresses")
             | ("POST", "/kiri/registries")
             | ("POST" | "DELETE", "/kiri/domains")
             | ("POST", "/kiri/resources")
@@ -309,9 +310,12 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/kiri/stop") => return reply(w, engine.stop_all().map(|()| Value::Null), 204),
         ("POST", "/kiri/keeper/stop") => return reply(w, super::containerd::stop_all_node_pods(), 200),
         ("POST", "/kiri/sleep") => return reply(w, engine.sleep_now().map(|()| Value::Null), 204),
-        ("GET", "/kiri/proxy") => return reply(w, Ok(super::proxy::report_for(caller)), 200),
-        ("POST", "/kiri/proxy") => return reply(w, set_proxy(req), 200),
-        ("PUT", "/kiri/proxy/system") => return reply(w, set_host_proxy(req), 200),
+        ("GET", "/kiri/proxy") => return reply(w, Ok(network_report(engine, caller)), 200),
+        ("POST", "/kiri/proxy") => return reply(w, set_proxy(req).map(|_| network_report(engine, caller)), 200),
+        ("PUT", "/kiri/proxy/system") => return reply(w, set_host_proxy(req, engine), 200),
+        // Settings -> Network -> Container addresses: the pool new networks' subnets come from.
+        ("GET", "/kiri/addresses") => return reply(w, Ok(addresses(engine, caller)), 200),
+        ("PUT", "/kiri/addresses") => return reply(w, set_addresses(req).map(|()| addresses(engine, caller)), 200),
         // kiri-win's Windows roots, for the engine in WSL (#303).
         #[cfg(target_os = "linux")]
         ("PUT", "/kiri/roots/host") => return reply(w, set_host_roots(req, caller), 200),
@@ -1542,8 +1546,36 @@ fn resources_payload(
 
 /// The host's system proxy, from kiri-win on Windows: `{http, https,
 /// no_proxy: [..], pac}`, used while the mode is "system".
-fn set_host_proxy(req: &Request) -> Result<Value, Error> {
+/// Settings -> Network: the proxy, and the container address pool.
+fn network_report(engine: &Arc<Engine>, caller: &Caller) -> Value {
+    let mut v = super::proxy::report_for(caller);
+    v["pool"] = addresses(engine, caller);
+    v
+}
+
+/// The pool, where the default bridge is now and this computer's networks.
+fn addresses(engine: &Arc<Engine>, caller: &Caller) -> Value {
+    let bridge = engine.lock_net().find("bridge").map(|n| (n.subnet, n.prefix));
+    super::pool::report_for(bridge, caller)
+}
+
+/// `{"pool": "10.200.0.0/16"}`; new networks take theirs from it.
+fn set_addresses(req: &Request) -> Result<(), Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let pool = body["pool"].as_str().ok_or_else(|| Error::BadRequest("pool must be a range, like 10.200.0.0/16".into()))?;
+    let pool = super::pool::parse(pool).map_err(Error::BadRequest)?;
+    super::pool::save(pool).map_err(Error::Io)
+}
+
+fn set_host_proxy(req: &Request, engine: &Arc<Engine>) -> Result<Value, Error> {
+    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    // Windows' own networks and VPNs, for Container addresses: a kiri-win
+    // without them sends none, and the distro's own are used.
+    if body["networks"].is_array() {
+        super::pool::set_windows(super::pool::read_list(&body["networks"]));
+        // Move an idle default bridge off any Windows VPN that arrived after cold start.
+        engine.lock_net().refresh_default_bridge();
+    }
     let url = |k: &str| body[k].as_str().and_then(super::proxy::normalize_proxy_url);
     let no_proxy = body["no_proxy"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_owned).collect();
     super::proxy::set_host(super::proxy::Effective { http: url("http"), https: url("https"), no_proxy, pac: body["pac"].as_bool().unwrap_or(false) });
@@ -1587,8 +1619,18 @@ fn set_proxy(req: &Request) -> Result<Value, Error> {
         validate_custom_proxy("http", &http)?;
         validate_custom_proxy("https", &https)?;
     }
+    // The container address pool is saved by the same Save. Checked first,
+    // so a bad one saves nothing; a window that doesn't send one keeps it.
+    let pool = match body.get("pool") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) => Some(super::pool::parse(p).map_err(Error::BadRequest)?),
+        Some(_) => return Err(Error::BadRequest("pool must be a range, like 10.200.0.0/16".into())),
+    };
     super::proxy::save(&json!({"mode": mode, "http": http, "https": https, "no_proxy": no_proxy, "containers": body["containers"].as_bool().unwrap_or(false)}))
         .map_err(Error::Io)?;
+    if let Some(pool) = pool {
+        super::pool::save(pool).map_err(Error::Io)?;
+    }
     Ok(super::proxy::report())
 }
 
@@ -11731,6 +11773,7 @@ mod resources_disk_tests {
             "POST /kiri/fs-events",
             "POST /kiri/win-ports",
             "PUT /kiri/roots/host",
+            "PUT /kiri/addresses",
             "POST /kiri/wsl",
         ] {
             let (m, p) = req_line.split_once(' ').unwrap();

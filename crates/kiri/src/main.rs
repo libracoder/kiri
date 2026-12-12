@@ -104,6 +104,8 @@ mod node;
 #[cfg(any(unix, windows))]
 mod keeper_cli;
 #[cfg(unix)]
+mod addresses_cli;
+#[cfg(unix)]
 mod proxy_cli;
 #[cfg(unix)]
 mod registry_cli;
@@ -177,6 +179,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri domains [set [--http N] [--https N] | reset]   the *.kiri.local routers' ports",
     "       kiri storage [status | reclaim]   storage location, disk usage, and reclaiming VM disk space",
     "       kiri proxy [status | set ... | system | off | import PATH | example]   proxy settings (proxy.json)",
+    "       kiri addresses [status | set CIDR | reset]   container network address pool (addresses.json)",
     "       kiri registry [insecure|mirror] [list | add X... | remove X...]   daemon.json's insecure registries and Docker Hub mirrors",
     "       kiri scan [--json] [--history] <image>   known vulnerabilities in an image, found by Grype",
     "       kiri plugin ls | install PATH | rm | on | off | show | set | activity | check | new | NAME CMD",
@@ -301,6 +304,8 @@ enum Command<'a> {
     #[cfg(unix)]
     Proxy(&'a [String]),
     #[cfg(unix)]
+    Addresses(&'a [String]),
+    #[cfg(unix)]
     Registry(&'a [String]),
     #[cfg(unix)]
     Scan(&'a [String]),
@@ -392,6 +397,8 @@ impl<'a> Command<'a> {
             Some("storage") => Some(Command::Storage(&args[1..])),
             #[cfg(unix)]
             Some("proxy") => Some(Command::Proxy(&args[1..])),
+            #[cfg(unix)]
+            Some("addresses") => Some(Command::Addresses(&args[1..])),
             #[cfg(unix)]
             Some("registry") => Some(Command::Registry(&args[1..])),
             #[cfg(unix)]
@@ -630,6 +637,8 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some(Command::Proxy(rest)) => proxy_cli::run(rest),
         #[cfg(unix)]
+        Some(Command::Addresses(rest)) => addresses_cli::run(rest),
+        #[cfg(unix)]
         Some(Command::Registry(rest)) => registry_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Scan(rest)) => scan_cli::run(rest),
@@ -849,7 +858,7 @@ mod tests {
     fn usage_lists_only_commands_for_this_os() {
         let help = usage();
         let cmds = advertised_subcommands(&help);
-        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "proxy", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
+        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
             assert!(cmds.contains(&common), "help missing `{common}`:\n{help}");
         }
         assert!(help.contains("kiri storage [status | reclaim]"), "help missing `kiri storage`:\n{help}");
@@ -1094,6 +1103,8 @@ mod tests {
             &["storage", "reclaim"],
             &["proxy"],
             &["proxy", "set"],
+            &["addresses"],
+            &["addresses", "set"],
             &["registry"],
             &["registry", "insecure"],
             &["scan"],

@@ -795,6 +795,33 @@ code network-dup 1 $D network create appnet
 $D rm -f db svc dnsbad >/dev/null
 t network-rm "appnet" $D network rm appnet
 code network-rm-builtin 1 $D network rm bridge
+# Settings -> Network -> Container addresses: with a pool of its own, a new
+# network's subnet comes from it (a /24 from a /16). The pool is put back after.
+POOL_API="http://d/kiri/addresses"
+OLD_POOL=$(curl -s --unix-socket "$SOCK" "$POOL_API" | python3 -c 'import json,sys; p=json.load(sys.stdin).get("pool",""); print(p if "/" in p else "")' 2>/dev/null || true)
+pool_cleanup() {
+  $D network rm kiri-pool-e2e-1 kiri-pool-e2e-2 >/dev/null 2>&1 || true
+  [ -n "$OLD_POOL" ] && curl -s --unix-socket "$SOCK" -X PUT -d "{\"pool\":\"$OLD_POOL\"}" "$POOL_API" >/dev/null 2>&1 || true
+}
+t pool-default-shown '"default":"172.16.0.0/12"' curl -s --unix-socket "$SOCK" "$POOL_API"
+t pool-not-private "not a private range" curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"8.8.0.0/16"}' "$POOL_API"
+t pool-not-a-range "Write it like 10.200.0.0/16" curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"10.213.0.0/25"}' "$POOL_API"
+t pool-set '"pool":"10.213.0.0/16"' curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"10.213.0.0/16"}' "$POOL_API"
+t pool-network-inside "inside" bash -c "$D network create kiri-pool-e2e-1 >/dev/null && $D network inspect kiri-pool-e2e-1 -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' | python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.stdin.read().strip()); print(\"inside\" if n.prefixlen == 24 and n.subnet_of(ipaddress.ip_network(\"10.213.0.0/16\")) else n)'"
+t pool-network-runs "10.213." $D run --rm --network kiri-pool-e2e-1 alpine ip -4 addr show eth0
+t pool-user-subnet "10.234.0.0/24" bash -c "$D network create --subnet 10.234.0.0/24 kiri-pool-e2e-2 >/dev/null && $D network inspect kiri-pool-e2e-2 -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}'"
+$D network rm kiri-pool-e2e-1 kiri-pool-e2e-2 >/dev/null 2>&1 || true
+if [ -x "$KIRI" ]; then
+  t pool-cli-status "pool:" env KIRI_SOCKET="$SOCK" "$KIRI" addresses
+  t pool-cli-json '"pool":"10.213.0.0/16"' env KIRI_SOCKET="$SOCK" "$KIRI" addresses --json
+  t pool-cli-set "pool:    10.214.0.0/16" env KIRI_SOCKET="$SOCK" "$KIRI" addresses set 10.214.0.0/16
+  code pool-cli-bad 1 env KIRI_SOCKET="$SOCK" "$KIRI" addresses set 8.8.0.0/16
+  t pool-cli-reset "pool:    172.16.0.0/12 (default;" env KIRI_SOCKET="$SOCK" "$KIRI" addresses reset
+fi
+if [ -n "$OLD_POOL" ]; then
+  t pool-restore "\"pool\":\"$OLD_POOL\"" curl -s --unix-socket "$SOCK" -X PUT -d "{\"pool\":\"$OLD_POOL\"}" "$POOL_API"
+fi
+pool_cleanup
 # A network removed while an --init container runs frees its DNS address
 # for the next network on that subnet (#248). Two pad networks (own subnets)
 # keep the next network off the removed one's bridge name, so the new network

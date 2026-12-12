@@ -4288,6 +4288,8 @@ impl Engine {
         if let Some(f) = stopped_marker() {
             let _ = std::fs::remove_file(f);
         }
+        // Pick up any pool change saved while Kiri was stopped before containers restart.
+        self.lock_networks().refresh_default_bridge();
         // What the daemon would have restarted when it came up, had Kiri
         // not been stopped then. Off this thread: the caller boots the VM.
         if let Some(me) = self.me.get().and_then(Weak::upgrade) {
@@ -4452,6 +4454,9 @@ impl Engine {
         }
         // Passed-through USB devices go back to the Mac, as containers stop.
         detach_usb();
+        // Every container is stopped now: move the default bridge into the
+        // configured pool so `kiri engine restart` and Stop -> Start apply it.
+        self.lock_networks().refresh_default_bridge();
         if self.sleep_if_idle() {
             #[cfg(target_os = "linux")]
             if crate::node::node_mode() {
