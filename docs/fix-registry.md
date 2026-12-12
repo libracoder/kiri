@@ -13,6 +13,11 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1328 Networking: UDP to `host.docker.internal` reaches the Mac's loopback, as TCP does (unreleased)
+- Fixes: #1328 (the VM's rules and its relay took TCP only, so a container's UDP datagrams to `host.docker.internal` (`198.19.248.254`) went unanswered; a bridged container's are now taken by a `tproxy` rule and the VM's own (`--network host`) by a `redirect` in `output`, and relayed to the Mac's loopback through the same checks as a TCP connection)
+- Caused: none known
+- Caused by: -
+- Check: `host-internal-udp`, `host-internal-udp-hostnet`, `host-loopback-off-udp`, `crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself`, `crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses`
 ### #1363 Windows: drop stream mutex guards before stopping paused logs and stats (unreleased)
 - Fixes: #1363 (closing the Windows window to the tray while container logs, container stats, or Kubernetes pod logs were active deadlocked the UI thread in `WaitOnAddress`: `detail::pause_streams()` and `k8s::pause_logs()` held the temporary `MutexGuard` from `if let Some(...) = ACTIVE_*.lock()....take()` across `stop_*_inner(false)`, which immediately re-locked the same non-reentrant mutex on the same thread. Binds the taken value before `if let` in all three spots so each guard drops before stopping the stream)
 - Caused: none known

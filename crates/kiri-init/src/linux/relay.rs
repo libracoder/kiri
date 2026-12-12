@@ -10,6 +10,10 @@ use super::sys;
 
 /// vsock port the agent accepts forwarded connections on.
 pub const PORT: u32 = 1025;
+/// vsock port of the host's relay for UDP to `host.docker.internal`: one
+/// connection per client address, the header of `HOST_VSOCK_PORT`'s
+/// connections, then datagrams framed as `UDP_PORT`'s.
+pub const HOST_UDP_VSOCK_PORT: u32 = kiri_proto::HOST_UDP_PORT;
 /// Forwarded UDP: the same header, then datagrams framed as `u16 len | bytes`
 /// both ways on one stream per client address.
 pub const UDP_PORT: u32 = 1029;
@@ -59,6 +63,9 @@ pub struct Relay {
     udp: bool,
     /// The container's bytes go to the host in frames (`FRAMED_PORT`).
     framed: bool,
+    /// A host-bound UDP session's client: the key its next datagrams arrive by
+    /// on the listener before the session's own socket takes them over.
+    udp_peer: Option<std::net::SocketAddrV4>,
 }
 
 pub fn listen_udp() -> io::Result<OwnedFd> {
@@ -87,7 +94,7 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let host = unsafe { OwnedFd::from_raw_fd(fd) };
-    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
 }
 
 fn read_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
@@ -166,6 +173,22 @@ impl Relay {
 
     pub fn owns(&self, fd: RawFd) -> bool {
         self.host.as_raw_fd() == fd || self.target.as_ref().is_some_and(|t| t.as_raw_fd() == fd)
+    }
+
+    /// The client of a host-bound UDP session (`HostUdp`).
+    pub fn udp_peer(&self) -> Option<std::net::SocketAddrV4> {
+        self.udp_peer.filter(|_| self.udp)
+    }
+
+    /// A datagram of a UDP session's client that reached the listener, sent
+    /// before the session's own socket existed: framed for the host, as if
+    /// it had come through the socket. Dropped when the host is too far
+    /// behind, as UDP may.
+    pub fn feed_datagram(&mut self, datagram: &[u8]) {
+        if 2 + datagram.len() <= BUF * 2 - self.down.buf.len() {
+            self.down.buf.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
+            self.down.buf.extend_from_slice(datagram);
+        }
     }
 
     /// Makes progress after poll; marks the relay dead when it is finished.
@@ -510,6 +533,7 @@ pub fn accept_egress_with(
         dead: false,
         udp: false,
         framed: false,
+        udp_peer: None,
     })
 }
 
@@ -557,6 +581,7 @@ pub fn accept_host_bound_with(
         dead: false,
         udp: false,
         framed: false,
+        udp_peer: None,
     })
 }
 
@@ -620,7 +645,7 @@ impl Relay {
 
     /// A relay that only exists to close `fd` on the next sweep.
     pub fn dead_one(fd: OwnedFd) -> Relay {
-        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false }
+        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, udp_peer: None }
     }
 }
 
@@ -727,7 +752,7 @@ pub fn accept_ssh_agent(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
 }
 
 /// The engine's own API, for containers that mount the docker socket
@@ -777,7 +802,169 @@ pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
+}
+
+/// The agent's listener for datagrams to the host's address in the VM, on
+/// the TCP listener's port: a transparent socket (`IP_TRANSPARENT`: it will
+/// bind addresses that are not its own) bound to every address, told each
+/// datagram's destination by `IP_RECVORIGDSTADDR`. `SO_REUSEADDR`: each
+/// session's socket binds an address and port another session's socket has
+/// too (another client of the same host port, and the listener itself).
+pub fn listen_host_udp(port: u16) -> io::Result<OwnedFd> {
+    let sock = host_udp_socket()?;
+    // SAFETY: binding a socket we own to the wildcard address, and setting a socket option on it.
+    unsafe {
+        let mut a: libc::sockaddr_in = std::mem::zeroed();
+        a.sin_family = libc::AF_INET as libc::sa_family_t;
+        a.sin_port = port.to_be();
+        sys::check(libc::bind(sock.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "bind")?;
+        let one: libc::c_int = 1;
+        sys::check(libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_IP, libc::IP_RECVORIGDSTADDR, (&one as *const libc::c_int).cast(), 4) as _, "IP_RECVORIGDSTADDR")?;
+    }
+    Ok(sock)
+}
+
+/// A non-blocking UDP socket with `IP_TRANSPARENT` and `SO_REUSEADDR` (see
+/// `listen_host_udp`).
+fn host_udp_socket() -> io::Result<OwnedFd> {
+    // SAFETY: plain socket creation; the fd is owned immediately, then two socket options are set on it.
+    unsafe {
+        let fd = sys::check(libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, libc::IPPROTO_UDP as i32) as _, "socket")?;
+        let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        let one: libc::c_int = 1;
+        sys::check(libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&one as *const libc::c_int).cast(), 4) as _, "SO_REUSEADDR")?;
+        sys::check(libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TRANSPARENT, (&one as *const libc::c_int).cast(), 4) as _, "IP_TRANSPARENT")?;
+        Ok(sock)
+    }
+}
+
+fn sockaddr4(addr: std::net::SocketAddrV4) -> libc::sockaddr_in {
+    // SAFETY: a sockaddr_in is plain data; all-zero is valid before filling it in.
+    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    a.sin_family = libc::AF_INET as libc::sa_family_t;
+    a.sin_port = addr.port().to_be();
+    a.sin_addr.s_addr = u32::from_ne_bytes(addr.ip().octets());
+    a
+}
+
+/// A session's socket: bound to the address its client's first datagram
+/// arrived at, and connected to the client. The replies leave from that
+/// address, the one the client dialled, and the kernel delivers the client's
+/// next datagrams to it rather than to the listener.
+fn host_udp_session(addr: std::net::SocketAddrV4, peer: std::net::SocketAddrV4) -> io::Result<OwnedFd> {
+    let sock = host_udp_socket()?;
+    // SAFETY: bind and connect on a socket we own, with a sockaddr each of whose size is passed along.
+    unsafe {
+        sys::check(libc::bind(sock.as_raw_fd(), (&sockaddr4(addr) as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "bind host udp session")?;
+        sys::check(libc::connect(sock.as_raw_fd(), (&sockaddr4(peer) as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "connect")?;
+    }
+    Ok(sock)
+}
+
+/// One datagram of `fd` with where it came from, and for the listener where
+/// it was sent to (`IP_RECVORIGDSTADDR`, as the packet carries it): the host
+/// address for a datagram tproxy took, the listener's own for one the output
+/// chain redirected. `None` when nothing is queued.
+fn recv_datagram(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<(usize, std::net::SocketAddrV4, Option<std::net::SocketAddrV4>)>> {
+    // SAFETY: recvmsg into a buffer we own; the name and control buffers are local, each with its size passed along.
+    unsafe {
+        let mut from: libc::sockaddr_in = std::mem::zeroed();
+        let mut control = [0u8; 64];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_name = (&mut from as *mut libc::sockaddr_in).cast();
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as u32;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len() as u32;
+        let n = libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT);
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) };
+        }
+        let addr = |s: libc::sockaddr_in| std::net::SocketAddrV4::new(std::net::Ipv4Addr::from(s.sin_addr.s_addr.to_ne_bytes()), u16::from_be(s.sin_port));
+        let mut dst = None;
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_RECVORIGDSTADDR {
+                dst = Some(addr(std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::sockaddr_in>())));
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+        Ok(Some((n as usize, addr(from), dst)))
+    }
+}
+
+/// The listener of `listen_host_udp` in the worker's loop. Each client's
+/// first datagram opens a session: a stream to the host's relay for its
+/// datagrams and replies, and a socket of its own (see `host_udp_session`)
+/// that takes the client's next datagrams. A datagram of a client that has a
+/// session, on the listener because it was sent before the session's socket
+/// existed, is handed to that session.
+struct HostUdp<'a> {
+    listener: &'a OwnedFd,
+    host_addr: [u8; 4],
+    relay_port: u16,
+    buf: Vec<u8>,
+}
+
+impl HostUdp<'_> {
+    /// The port of the Mac's loopback a datagram to the listener was
+    /// sent to. At the host address (tproxy) it is the port the client
+    /// dialled; at the listener's own port (the VM's datagrams, redirected
+    /// by the output chain) it is conntrack's to say. Anything else, a
+    /// datagram sent straight to the listener, would be a way past the rules
+    /// to the Mac's loopback: refused, as a direct TCP connection is.
+    fn loopback_port(&self, dst: std::net::SocketAddrV4, peer: std::net::SocketAddrV4) -> Option<u16> {
+        let (ip, port) = (dst.ip().octets(), dst.port());
+        let port = if ip == self.host_addr {
+            port
+        } else if port == self.relay_port {
+            let Some((was_ip, was_port)) = super::netlink::redirected_dst((ip, port), (peer.ip().octets(), peer.port())).ok().flatten() else {
+                return None;
+            };
+            if was_ip != self.host_addr {
+                return None;
+            }
+            was_port
+        } else {
+            return None;
+        };
+        (port != self.relay_port).then_some(port)
+    }
+
+    fn take(&mut self, relays: &mut Vec<Relay>, dial: &mut impl FnMut() -> io::Result<OwnedFd>) {
+        loop {
+            let (n, peer, dst) = match recv_datagram(self.listener.as_raw_fd(), &mut self.buf) {
+                Ok(Some((n, peer, Some(dst)))) => (n, peer, dst),
+                Ok(_) => return,
+                Err(e) => {
+                    eprintln!("kiri-relay: UDP to the host: {e}");
+                    return;
+                }
+            };
+            if let Some(r) = relays.iter_mut().find(|r| !r.dead && r.udp_peer() == Some(peer)) {
+                r.feed_datagram(&self.buf[..n]);
+                continue;
+            }
+            let Some(port) = self.loopback_port(dst, peer) else { continue };
+            // The client's earlier session (the host ended it) holds the
+            // address the new one binds: gone first.
+            relays.retain(|r| r.udp_peer() != Some(peer));
+            let (Ok(socket), Ok(host)) = (host_udp_session(dst, peer), dial()) else { continue };
+            let mut header = [127, 0, 0, 1, 0, 0];
+            header[4..].copy_from_slice(&port.to_be_bytes());
+            // SAFETY: a 6-byte write to a just-opened blocking stream; its buffer is empty.
+            if unsafe { libc::write(host.as_raw_fd(), header.as_ptr().cast(), 6) } != 6 || sys::set_nonblocking(host.as_raw_fd()).is_err() {
+                continue; // both sockets are dropped: the client hears nothing, as from a real host
+            }
+            let mut relay = Relay { host, target: Some(socket), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: true, framed: false, udp_peer: Some(peer) };
+            relay.feed_datagram(&self.buf[..n]);
+            relays.push(relay);
+        }
+    }
 }
 
 static VM_RELAYS_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -835,34 +1022,38 @@ pub fn take_vm_relays_crash() -> bool {
 pub fn start_vm_relays(host_addr: [u8; 4], host_port: u16, egress_port: u16) -> io::Result<VmRelays> {
     let host_listener = listen_host_bound(host_port)?;
     let egress_listener = listen_host_bound(egress_port)?;
+    // Without it the TCP relays run as they do: nothing is sent to it then.
+    let udp_listener = listen_host_udp(host_port).inspect_err(|e| eprintln!("kiri-init: no relay for UDP to the host's address: {e}")).ok();
     let worker = start_vm_relays_with(
         host_listener,
         egress_listener,
+        udp_listener,
         host_addr,
         host_port,
         || dial_host(HOST_VSOCK_PORT),
         || dial_host(EGRESS_VSOCK_PORT),
+        || dial_host(HOST_UDP_VSOCK_PORT),
     )?;
     VM_RELAYS_PID.store(worker.pid, std::sync::atomic::Ordering::Release);
     Ok(worker)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_vm_relays_with(
     host_listener: OwnedFd,
     egress_listener: OwnedFd,
+    udp_listener: Option<OwnedFd>,
     host_addr: [u8; 4],
     host_port: u16,
     mut dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
     mut dial_egress: impl FnMut() -> io::Result<OwnedFd>,
+    mut dial_host_udp: impl FnMut() -> io::Result<OwnedFd>,
 ) -> io::Result<VmRelays> {
     let (alive_r, alive_w) = sys::pipe()?;
     let (ready_r, ready_w) = sys::pipe()?;
-    let ranges = sys::close_ranges(&[
-        host_listener.as_raw_fd(),
-        egress_listener.as_raw_fd(),
-        alive_r.as_raw_fd(),
-        ready_w.as_raw_fd(),
-    ]);
+    let mut keep = vec![host_listener.as_raw_fd(), egress_listener.as_raw_fd(), alive_r.as_raw_fd(), ready_w.as_raw_fd()];
+    keep.extend(udp_listener.as_ref().map(OwnedFd::as_raw_fd));
+    let ranges = sys::close_ranges(&keep);
     // SAFETY: the agent is single-threaded, so fork creates a consistent copy;
     // the child closes every other descriptor before signalling readiness.
     match unsafe { libc::fork() } {
@@ -887,13 +1078,13 @@ pub fn start_vm_relays_with(
                 libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 libc::prctl(libc::PR_SET_NAME, c"kiri-relay".as_ptr());
             }
-            vm_relays_loop(&host_listener, &egress_listener, &alive_r, host_addr, host_port, &mut dial_host_bound, &mut dial_egress);
+            vm_relays_loop(&host_listener, &egress_listener, udp_listener.as_ref(), &alive_r, host_addr, host_port, &mut dial_host_bound, &mut dial_egress, &mut dial_host_udp);
             // SAFETY: exiting child without running parent destructors.
             unsafe { libc::_exit(0) }
         }
         pid if pid < 0 => Err(io::Error::last_os_error()),
         pid => {
-            drop((host_listener, egress_listener, alive_r, ready_w));
+            drop((host_listener, egress_listener, udp_listener, alive_r, ready_w));
             let mut b = [0u8; 1];
             let n = loop {
                 // SAFETY: reading one byte into a local buffer.
@@ -937,15 +1128,19 @@ fn close_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vm_relays_loop(
     host_listener: &OwnedFd,
     egress_listener: &OwnedFd,
+    udp_listener: Option<&OwnedFd>,
     alive: &OwnedFd,
     host_addr: [u8; 4],
     host_port: u16,
     dial_host_bound: &mut impl FnMut() -> io::Result<OwnedFd>,
     dial_egress: &mut impl FnMut() -> io::Result<OwnedFd>,
+    dial_host_udp: &mut impl FnMut() -> io::Result<OwnedFd>,
 ) {
+    let mut udp = udp_listener.map(|l| HostUdp { listener: l, host_addr, relay_port: host_port, buf: vec![0; MAX_DATAGRAM] });
     let mut relays: Vec<Relay> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     loop {
@@ -953,6 +1148,8 @@ fn vm_relays_loop(
         fds.push(libc::pollfd { fd: alive.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: host_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: egress_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        // Always present (fd -1 is ignored by poll), so the relays' start at 4.
+        fds.push(libc::pollfd { fd: udp.as_ref().map_or(-1, |u| u.listener.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         for r in &relays {
             r.interest(&mut fds);
         }
@@ -981,7 +1178,10 @@ fn vm_relays_loop(
                 }
             }
         }
-        for pfd in &fds[3..] {
+        if fds[3].revents != 0 && let Some(udp) = &mut udp {
+            udp.take(&mut relays, &mut *dial_host_udp);
+        }
+        for pfd in &fds[4..] {
             if pfd.revents == 0 {
                 continue;
             }
@@ -1109,6 +1309,35 @@ mod tests {
         assert!(super::egress_dst_allowed([198, 18, 2, 3], 443, host));
     }
 
+    /// A forked child that holds an empty network namespace of its own, for
+    /// a test's "container": the file is that namespace, to send from it in
+    /// with `netlink::in_netns`. The caller reaps the child.
+    fn spawn_netns_holder() -> (libc::pid_t, std::fs::File) {
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(pipe[0]);
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(1);
+                }
+                let _ = libc::write(pipe[1], b"1".as_ptr().cast(), 1);
+                libc::close(pipe[1]);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        unsafe { libc::close(pipe[1]) };
+        let mut b = [0u8; 1];
+        assert_eq!(unsafe { libc::read(pipe[0], b.as_mut_ptr().cast(), 1) }, 1);
+        unsafe { libc::close(pipe[0]) };
+        let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).expect("open child netns");
+        (pid, ns)
+    }
+
     #[test]
     fn egress_redirect_relays_vpn_tcp_with_original_dst_and_exempts_bridge_peers() {
         use std::io::{Read, Write};
@@ -1118,32 +1347,6 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             return;
         }
-
-        let spawn_netns_holder = || -> (libc::pid_t, std::fs::File) {
-            let mut pipe = [0; 2];
-            assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0);
-            if pid == 0 {
-                unsafe {
-                    libc::close(pipe[0]);
-                    if libc::unshare(libc::CLONE_NEWNET) != 0 {
-                        libc::_exit(1);
-                    }
-                    let _ = libc::write(pipe[1], b"1".as_ptr().cast(), 1);
-                    libc::close(pipe[1]);
-                    loop {
-                        libc::pause();
-                    }
-                }
-            }
-            unsafe { libc::close(pipe[1]) };
-            let mut b = [0u8; 1];
-            assert_eq!(unsafe { libc::read(pipe[0], b.as_mut_ptr().cast(), 1) }, 1);
-            unsafe { libc::close(pipe[0]) };
-            let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).expect("open child netns");
-            (pid, ns)
-        };
 
         // Run inside a forked child with its own root network namespace so the
         // host machine's interfaces and nftables rules are never touched.
@@ -1427,10 +1630,12 @@ mod tests {
             let worker = super::start_vm_relays_with(
                 host_l,
                 egress_l,
+                None,
                 net::HOST_ADDR,
                 net::HOST_RELAY_PORT,
                 move || UnixStream::connect(&host_path).map(OwnedFd::from),
                 move || UnixStream::connect(&egress_path).map(OwnedFd::from),
+                || Err(std::io::Error::other("no UDP listener was passed")),
             )
             .unwrap();
             let worker_pid = worker.pid();
@@ -1476,6 +1681,234 @@ mod tests {
             assert_eq!(unsafe { libc::waitpid(host_srv, &mut hstatus, 0) }, host_srv);
             assert!(libc::WIFEXITED(hstatus) && libc::WEXITSTATUS(hstatus) == 0);
             unsafe { libc::_exit(0) };
+        }
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed with status {status}");
+    }
+
+    /// A datagram framed for the host's relay, or back from it.
+    fn frame(datagram: &[u8]) -> Vec<u8> {
+        let mut f = (datagram.len() as u16).to_be_bytes().to_vec();
+        f.extend_from_slice(datagram);
+        f
+    }
+
+    /// A client that sends two datagrams to `to` on one socket, and reads
+    /// what comes back for each: (reply, the address it came from).
+    fn udp_two(to: std::net::SocketAddrV4, name: &str) -> std::io::Result<[(String, std::net::SocketAddrV4); 2]> {
+        let s = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        s.connect(to)?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        let mut out = Vec::new();
+        for i in 0..2 {
+            s.send(format!("ping {name} {i}").as_bytes())?;
+            let mut b = [0u8; 128];
+            let (n, from) = s.recv_from(&mut b)?;
+            let from = match from {
+                std::net::SocketAddr::V4(from) => from,
+                std::net::SocketAddr::V6(_) => return Err(std::io::Error::other("an IPv6 reply")),
+            };
+            out.push((String::from_utf8_lossy(&b[..n]).into_owned(), from));
+        }
+        Ok(out.try_into().unwrap())
+    }
+
+    /// The Mac's relay on 1042 for a test's child: two sessions, each the
+    /// `ip[4] port[2]` header then two datagrams answered as `pong <text>`;
+    /// then for a while any further connection counts against the test.
+    /// Reports the two headers and that count on `report`: 13 bytes.
+    fn host_relay_process(sock: &std::path::Path, report: &std::os::fd::OwnedFd) -> i32 {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        let Ok(mac) = UnixListener::bind(sock) else { return 1 };
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let Ok((mut s, _)) = mac.accept() else { return 1 };
+            let mut header = [0u8; 6];
+            if s.set_read_timeout(Some(std::time::Duration::from_secs(5))).is_err() || s.read_exact(&mut header).is_err() {
+                return 1;
+            }
+            for _ in 0..2 {
+                let mut len = [0u8; 2];
+                if s.read_exact(&mut len).is_err() {
+                    return 1;
+                }
+                let mut d = vec![0u8; u16::from_be_bytes(len) as usize];
+                if s.read_exact(&mut d).is_err() || !d.starts_with(b"ping ") {
+                    return 1;
+                }
+                let reply = format!("pong {}", String::from_utf8_lossy(&d[5..]));
+                if s.write_all(&frame(reply.as_bytes())).is_err() {
+                    return 1;
+                }
+            }
+            out.extend_from_slice(&header);
+        }
+        let Ok(()) = mac.set_nonblocking(true) else { return 1 };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let mut extra = 0;
+        while std::time::Instant::now() < deadline {
+            match mac.accept() {
+                Ok(_) => extra += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        out.push(extra.min(255) as u8);
+        // SAFETY: writing the report on our own pipe.
+        unsafe { libc::write(report.as_raw_fd(), out.as_ptr().cast(), out.len()) };
+        0
+    }
+
+    /// UDP to the host address reaches the Mac's loopback, as TCP does: from
+    /// a bridged container, taken by the tproxy rule with the port it
+    /// dialled; and from the VM itself, redirected in the output chain, the
+    /// port read back from conntrack. Each client hears from the address it
+    /// dialled, on its socket, for as long as it goes on sending. A datagram
+    /// sent straight to the relay's own port, and DNS, opens no session.
+    #[test]
+    fn host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself() {
+        use super::super::{net, netlink, sys};
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+
+        // Requires root (CAP_NET_ADMIN / CLONE_NEWNET) on Linux.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+
+        let sock_dir = std::env::temp_dir().join(format!("kiri-host-udp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let host_sock = sock_dir.join("h1042.sock");
+
+        // A child with a network namespace of its own, so nothing of the
+        // host machine's is touched: the VM, with a bridge and two
+        // "containers" on it, the rules and the relay worker.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            // A panic unwinds out of what is, to this fork, a secondary thread,
+            // and the runtime would then exit with 0: the test would pass. A
+            // hook answers a panic with the harness's own exit code instead.
+            std::panic::set_hook(Box::new(|info| {
+                eprintln!("child {info}");
+                // SAFETY: exiting this fork at once, without unwinding.
+                unsafe { libc::_exit(101) };
+            }));
+            sys::close_now(&sys::close_ranges(&[]));
+            unsafe {
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(2);
+                }
+            }
+            let mut nl = netlink::Netlink::open(libc::NETLINK_ROUTE).unwrap();
+            netlink::set_up(&mut nl, 1).unwrap();
+            netlink::create_bridge(&mut nl, "eth0").unwrap();
+            let eth0 = netlink::index_of("eth0").unwrap();
+            netlink::add_address(&mut nl, eth0, [192, 168, 64, 2], 24).unwrap();
+            netlink::set_up(&mut nl, eth0).unwrap();
+            netlink::add_default_route(&mut nl, eth0, [192, 168, 64, 1]).unwrap();
+            sys::write_file("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+
+            let (c1_pid, c1_ns) = spawn_netns_holder();
+            let (c2_pid, c2_ns) = spawn_netns_holder();
+            let mut bridges = net::Bridges::default();
+            for (veth, pid, ip) in [("kv_hu1", c1_pid, [172, 18, 0, 2]), ("kv_hu2", c2_pid, [172, 18, 0, 3])] {
+                net::attach_container(&mut bridges, "kiri0", veth, pid, None, ip, 16, [172, 18, 0, 1], None, None, net::Plug::default()).unwrap();
+            }
+            let skip = [([127, 0, 0, 0], 8), ([172, 18, 0, 0], 16), ([192, 168, 64, 0], 24)];
+            // As the VM has it (`net::uplink`): with the bridge hooks on, a
+            // datagram from a bridge port reaches the UDP layer without the
+            // socket the tproxy rule assigned to it (NO_SOCKET), and is dropped.
+            sys::write_file("/proc/sys/net/bridge/bridge-nf-call-iptables", "0").unwrap();
+            netlink::install_nat_with_egress(eth0, net::HOST_ADDR, net::HOST_RELAY_PORT, true, &[], [192, 168, 64, 1], &["kiri0".to_owned()], None, net::EGRESS_RELAY_PORT, &[], &skip).unwrap();
+            netlink::install_tproxy_routing().unwrap();
+            netlink::install_tproxy_routing().unwrap(); // there already
+
+            // The Mac's relay: a process of its own, as the fork below needs
+            // a single-threaded process.
+            let (report_r, report_w) = sys::pipe().unwrap();
+            let host_srv = unsafe { libc::fork() };
+            assert!(host_srv >= 0);
+            if host_srv == 0 {
+                // SAFETY: exiting the stand-in without running destructors.
+                unsafe { libc::_exit(host_relay_process(&host_sock, &report_w)) };
+            }
+            drop(report_w);
+
+            let host_l = super::listen_host_bound(net::HOST_RELAY_PORT).unwrap();
+            let egress_l = super::listen_host_bound(net::EGRESS_RELAY_PORT).unwrap();
+            let udp_l = super::listen_host_udp(net::HOST_RELAY_PORT).unwrap();
+            let udp_path = host_sock.clone();
+            let worker = super::start_vm_relays_with(
+                host_l,
+                egress_l,
+                Some(udp_l),
+                net::HOST_ADDR,
+                net::HOST_RELAY_PORT,
+                || Err::<OwnedFd, _>(std::io::Error::other("no host-bound TCP in this test")),
+                || Err::<OwnedFd, _>(std::io::Error::other("no egress TCP in this test")),
+                move || UnixStream::connect(&udp_path).map(OwnedFd::from),
+            )
+            .unwrap();
+            let worker_pid = worker.pid();
+
+            // 1) A bridged container: taken by tproxy, with the port it dialled.
+            let bridged = netlink::in_netns(&c1_ns, || udp_two("198.19.248.254:2521".parse().unwrap(), "bridge")).unwrap();
+            // 2) The VM itself: redirected in the output chain, the port
+            //    from conntrack.
+            let local = udp_two("198.19.248.254:2522".parse().unwrap(), "vm").unwrap();
+            for (got, name) in [(&bridged[..], "bridge"), (&local[..], "vm")] {
+                for (i, (reply, from)) in got.iter().enumerate() {
+                    assert_eq!(reply, &format!("pong {name} {i}"), "each datagram answered, in the client's own session");
+                    assert_eq!(*from, format!("198.19.248.254:{}", if name == "bridge" { 2521 } else { 2522 }).parse().unwrap(), "from the address the client dialled");
+                }
+            }
+            // 3) No session for the relay's own port (dialled, or redirected
+            //    onto) or for DNS, from the VM or from a bridge.
+            for to in ["198.19.248.254:1026", "127.0.0.1:1026", "198.19.248.254:53"] {
+                let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                s.connect(to.parse::<std::net::SocketAddr>().unwrap()).unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+                s.send(b"ping straight").unwrap();
+                let mut b = [0u8; 64];
+                assert!(s.recv_from(&mut b).is_err(), "{to} must not be relayed");
+            }
+            netlink::in_netns(&c2_ns, || {
+                let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
+                s.connect("198.19.248.254:1026".parse::<std::net::SocketAddr>().unwrap())?;
+                s.set_read_timeout(Some(std::time::Duration::from_millis(200)))?;
+                s.send(b"ping straight")?;
+                let mut b = [0u8; 64];
+                assert!(s.recv_from(&mut b).is_err(), "the relay's own port, from a bridge, must not be relayed");
+                Ok::<(), std::io::Error>(())
+            })
+            .unwrap();
+
+            let mut report = [0u8; 13];
+            // SAFETY: reading the report on our own pipe.
+            assert_eq!(unsafe { libc::read(report_r.as_raw_fd(), report.as_mut_ptr().cast(), report.len()) }, 13);
+            let mac_port = |port: u16| [127, 0, 0, 1].iter().copied().chain(port.to_be_bytes()).collect::<Vec<u8>>();
+            assert_eq!(&report[..6], mac_port(2521), "the bridged client: the Mac's loopback, port 2521");
+            assert_eq!(&report[6..12], mac_port(2522), "the VM's own client: the Mac's loopback, port 2522");
+            assert_eq!(report[12], 0, "no session for anything else");
+
+            drop(worker);
+            // SAFETY: reaping our own children: the worker, the stand-in, the namespace holders.
+            unsafe {
+                libc::waitpid(worker_pid, std::ptr::null_mut(), 0);
+                libc::kill(c1_pid, libc::SIGKILL);
+                libc::kill(c2_pid, libc::SIGKILL);
+                libc::waitpid(c1_pid, std::ptr::null_mut(), 0);
+                libc::waitpid(c2_pid, std::ptr::null_mut(), 0);
+                let mut hstatus: libc::c_int = 0;
+                assert_eq!(libc::waitpid(host_srv, &mut hstatus, 0), host_srv);
+                assert!(libc::WIFEXITED(hstatus) && libc::WEXITSTATUS(hstatus) == 0);
+                libc::_exit(0);
+            }
         }
         let mut status: libc::c_int = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
