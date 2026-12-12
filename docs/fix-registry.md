@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1325 Windows: close named pipe on bridge EOF when client keeps write side open (unreleased)
+- Fixes: #1325 (byte-mode clients on `\\.\pipe\kiri` such as Node.js `net.connect` / Testcontainers hung waiting for EOF after `Connection: close` or `POST /exec/{id}/start` when the client kept its write side open, because `to_client` returned on `Reply::Eof` without cancelling the sibling `serve_shared` pipe reader and `Pipe::drop` called `DisconnectNamedPipe` even on normal close. Cancels the pipe reader with a `writer_done` atomic + bounded `read_within(100ms)` to close the edge-triggered `CancelIoEx` race, and restricts `DisconnectNamedPipe` in `Pipe::drop` to aborted handles so `CloseHandle` delivers all buffered bytes followed by clean EOF)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/serve.rs::eof_from_bridge_closes_pipe_when_client_keeps_write_open`
+
 ### #1317 Logs: pace 5,000-line log bursts, yield Win32 script drains, and isolate console layout (unreleased)
 - Fixes: #1317 (streaming 5,000+ container log lines on Windows 11 froze the system and mouse pointer because `detail.rs` flushed every 400 frames with no minimum interval, no byte cap, and no adjacent same-stream coalescing, `kiri-win/src/app.rs::run_jobs` drained up to 512 / 8 MiB of `ExecuteScript` calls in a single `WM_RUN` message without yielding to Win32 input/paint, and `index.html` rendered 5,000 uncontained DOM nodes with per-node `drop.remove()` loops and unbounded single-line buffers. Adds a shared paced/byte-bounded `LogBatcher` (`50 ms` min interval, `128 KiB` max batch, `512 KiB` tail cap) across macOS, Linux, and Windows container and Kubernetes log streams, budgets `EvalQueue::drain_budget` to `8` items / `256 KiB` per `WM_RUN` slice, adds `contain: layout style paint` + `content-visibility: auto` on `.console` rows, splits oversized >8 KiB lines, and trims excess DOM rows in one `Range.deleteContents()` call)
 - Caused: none known
