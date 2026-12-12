@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1373 Compose view: an `env_file` YAML alias is read as its anchor's files (unreleased)
+- Fixes: #1373 (`env_file_paths` in `crates/kiri/src/ui/compose.rs` read `env_file:` line by line, so `env_file: &shared` followed by a list gave the path `&shared` and skipped the list, and `env_file: *shared` gave the path `*shared`: on Windows `*` makes an invalid file name, so the Compose page warned that the env file was not a local regular file while the services ran; on every host the anchored list's env files were never read, so their secrets showed unhidden in the project's resolved config. Anchors (`&name`, on a key, an item or an `x-` key) and aliases (`*name`, as a value, an item or in a `[list]`) now resolve within the file, and an alias is never a path)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files`, `crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden`
+
 ### #1344 UI: capture Tab and Shift+Tab in the container Terminal prompt (unreleased)
 - Fixes: #1344 (pressing `Tab` or `Shift+Tab` inside the container detail Terminal tab's `#term-in` prompt moved focus out of the prompt to the search bar and other window controls because the keydown listener only intercepted `ArrowUp` and `ArrowDown`. Captures unmodified `Tab` / `Shift+Tab` with `preventDefault()` while letting `Escape` blur the prompt for keyboard navigation)
 - Caused: none known
