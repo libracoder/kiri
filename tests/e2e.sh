@@ -68,7 +68,7 @@ fi
 if [ -z "$FEATURE" ]; then KF="$HOME/Kiri"; else KF="$HOME/Kiri $(printf %s "${FEATURE:0:1}" | tr a-z A-Z)${FEATURE:1}"; fi
 KFQ=$(printf %q "$KF")
 SRC_TREE=0; [ -f "$(dirname "$0")/../Cargo.toml" ] && SRC_TREE=1
-if [ -z "$FEATURE" ] && [ "$SRC_TREE" = 1 ] && [ "${E2E_USE_DOT_KIRI:-0}" != 1 ]; then
+if [ "$(uname -s)" = Darwin ] && [ -z "$FEATURE" ] && [ "$SRC_TREE" = 1 ] && [ "${E2E_USE_DOT_KIRI:-0}" != 1 ]; then
   echo "e2e: DOCKER_CONTEXT=$DOCKER_CONTEXT is the Kiri in ~/.kiri, usually the installed one." >&2
   echo "e2e: use a Dev or feature app's context (DOCKER_CONTEXT=kiri-dev), or E2E_USE_DOT_KIRI=1 to test ~/.kiri on purpose." >&2
   exit 2

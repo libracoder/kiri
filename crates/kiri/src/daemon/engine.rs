@@ -14970,7 +14970,7 @@ mod internal_port_isolation_tests {
         assert!(engine.lock().containers[&id].forwards.is_none());
         assert_eq!(dropped_count.load(Ordering::SeqCst), 1);
         assert_eq!(seen_targets.lock().unwrap().len(), 2, "must not rebind onto internal int-net");
-        TcpListener::bind(("127.0.0.1", bound_port)).expect("host port released once last open network disconnected");
+        bind_loopback_with_retry(bound_port).expect("host port released once last open network disconnected");
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
