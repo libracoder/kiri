@@ -37,8 +37,10 @@ t("multi-tag repository renders collapsible group row with deduplicated total si
   eq(grp().querySelector(".col-tag").textContent.trim(), "3 images", "image count");
   eq(grp().querySelector(".r.num").textContent.trim(), size(220_000_000), "deduplicated size");
   eq(grp().querySelectorAll(".cube").length, 2, "group header shows combined used-by containers");
-  eq(grp().querySelector(".col-created").textContent.trim(), ago(now - 300), "group header shows latest Created");
-  eq(grp().cells[7].textContent.trim(), ago(now - 10), "group header shows latest Pulled");
+  eq(grp().querySelector(".col-created").textContent.trim(), shortAgo(now - 300), "group header shows latest compact Created");
+  eq(grp().cells[7].textContent.trim(), shortAgo(now - 10), "group header shows latest compact Pulled");
+  eq(grp().querySelector(".col-created").textContent.includes("ago"), false, "Created omits ago");
+  eq(grp().cells[7].textContent.includes("ago"), false, "Pulled omits ago");
   eq(members().map((r) => r.dataset.key), ["nginx:alpine", "nginx:1.27-alpine", "nginx:latest"], "member rows");
   eq(members().at(-1).querySelector(".tree").classList.contains("last"), true, "last member has tree.last");
 });

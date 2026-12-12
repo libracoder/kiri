@@ -3185,6 +3185,14 @@ function ago(unix) {
   const days = Math.floor(s / 86400);
   return days === 1 ? tr("yesterday") : tr("{n} days ago", { n: days });
 }
+/* Compact elapsed time for table columns ("10s", "3min", "5hr", "4d"), with full ago() in tooltips. */
+function shortAgo(unix) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - unix));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}min`;
+  if (s < 86400) return `${Math.floor(s / 3600)}hr`;
+  return `${Math.floor(s / 86400)}d`;
+}
 /* Docker's status in short units, as the Created column has them: "Exited (0) 5 min ago",
    "Up 2 h". The full text stays in the cell's tooltip. */
 function shortStatus(text) {
@@ -7005,7 +7013,7 @@ function containerRow(c, member = false, o = {}) {
       <td class="num nowrap">${ports(c, 1) || '<span class="muted">—</span>'}</td>
       ${shareOn() ? `<td class="col-share">${shareCell(c, name)}</td>` : ""}
       <td class="r num">${imageSize(c)}</td>
-      <td class="muted col-created">${ago(c.Created)}</td>
+      <td class="muted col-created" title="${esc(ago(c.Created))}">${shortAgo(c.Created)}</td>
       <td class="actions"><div class="acts-row">
         ${up ? ibtn("restart", tr("Restart"), `data-c="restart" data-id="${esc(c.Id)}"`, enter + roll("restart"))
           : ibtn("restart", tr("Start it to restart it"), "disabled", "ghost")}
@@ -7518,8 +7526,8 @@ function imageRow(i, lit, member = false) {
       ${usedCell(i, lit)}
       <td class="mono muted col-id col-tight"><span class="sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}</td>
       <td class="r num col-tight">${size(i.Size)}</td>
-      <td class="muted col-created col-tight">${i.Created > 0 ? ago(i.Created) : ""}</td>
-      <td class="muted col-tight">${i.Pulled ? ago(i.Pulled) : ""}</td>
+      <td class="muted col-created col-tight" title="${i.Created > 0 ? esc(ago(i.Created)) : ""}">${i.Created > 0 ? shortAgo(i.Created) : ""}</td>
+      <td class="muted col-tight" title="${i.Pulled ? esc(ago(i.Pulled)) : ""}">${i.Pulled ? shortAgo(i.Pulled) : ""}</td>
       <td class="actions"><div class="acts-row">
         ${runBtn(name, true)}
         ${ibtn("pull", tr("Pull"), `data-pull="${esc(name)}" ${pulling(name) || untagged(i) ? "disabled" : ""}`)}
@@ -7559,17 +7567,17 @@ function renderImages() {
       if ((m.Pulled || 0) > latestPulled) latestPulled = m.Pulled;
     }
     const groupUsers = ui.containers.filter((c) => seenIds.has(c.ImageID));
-    rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${foldBtn(open, open ? `${tr("Hide")} ${esc(repo)}` : `${tr("Show")} ${esc(repo)}`)}${tile(members[0].icon)}<div><b>${esc(repo)}</b></div></div></td><td class="clip col-tag"><span class="muted">${trn(members.length, "{n} image", "{n} images")}</span></td>${usedByCell(groupUsers, lit, tr("Not in use: no container was made from it"))}<td class="col-id col-tight"></td><td class="r num col-tight">${size(totalSize)}</td><td class="muted col-created col-tight">${latestCreated > 0 ? ago(latestCreated) : ""}</td><td class="muted col-tight">${latestPulled > 0 ? ago(latestPulled) : ""}</td><td class="actions"></td></tr>`);
+    rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${foldBtn(open, open ? `${tr("Hide")} ${esc(repo)}` : `${tr("Show")} ${esc(repo)}`)}${tile(members[0].icon)}<div><b>${esc(repo)}</b></div></div></td><td class="clip col-tag"><span class="muted">${trn(members.length, "{n} image", "{n} images")}</span></td>${usedByCell(groupUsers, lit, tr("Not in use: no container was made from it"))}<td class="col-id col-tight"></td><td class="r num col-tight">${size(totalSize)}</td><td class="muted col-created col-tight" title="${latestCreated > 0 ? esc(ago(latestCreated)) : ""}">${latestCreated > 0 ? shortAgo(latestCreated) : ""}</td><td class="muted col-tight" title="${latestPulled > 0 ? esc(ago(latestPulled)) : ""}">${latestPulled > 0 ? shortAgo(latestPulled) : ""}</td><td class="actions"></td></tr>`);
     if (open) rows.push(...members.map((m, idx) => imageRow(m, lit, idx === members.length - 1 ? "last" : true)));
   }
-  const agoSample = [tr("just now"), tr("yesterday"), tr("{n} min ago", { n: 59 }), tr("{n} days ago", { n: 24 })];
-  // Prioritise Repository and Tag while keeping ID, Size, Created, and Pulled compact.
+  const agoSample = ["59s", "59min", "23hr", "365d"];
+  // Prioritise Repository and Tag while keeping ID, Size, Created, and Pulled compact without clipping numbers.
   table([
     [tr("Repository"), "", "repo", { share: 6, min: 150 }],
     [tr("Tag"), "col-tag", "tag", { share: 2.6, min: 124, max: 160 }],
     [tr("Used by"), "col-tight", "used", { share: 0.9, fit: tr("not in use"), extra: 24 }],
-    ["ID", "col-id col-tight", "id", { share: 0.55, fit: "000000000000", extra: 22, mono: true }],
-    [tr("Size"), "r col-tight", "size", { share: 0.3, fit: "999.9 MB" }],
+    ["ID", "col-id col-tight", "id", { share: 0.55, fit: "000000000000", extra: 28, mono: true }],
+    [tr("Size"), "r col-tight", "size", { share: 0.3, fit: "999.9 MB", extra: 10 }],
     [tr("Created"), "col-created col-tight", "created", { share: 0.4, fit: agoSample }],
     [tr("Pulled"), "col-tight", "pulled", { share: 0.4, fit: agoSample }],
   ], rows, "images");
@@ -7661,7 +7669,7 @@ function renderVolumes() {
     <td class="muted">${esc(v.Driver)}</td>
     ${usedByCell(volumeUsers(v), lit, "", true)}
     ${volumeSizeCell(v)}
-    <td class="muted">${v.CreatedAt ? ago(Date.parse(v.CreatedAt) / 1000) : ""}</td>
+    <td class="muted" title="${v.CreatedAt ? esc(ago(Date.parse(v.CreatedAt) / 1000)) : ""}">${v.CreatedAt ? shortAgo(Date.parse(v.CreatedAt) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${ibtn("trash", tr("Remove"), `data-rmvol="${esc(v.Name)}"`, "danger")}</div></td></tr>`), "volumes");
 }
 
@@ -7823,7 +7831,7 @@ function renderNetworks() {
     <td class="muted">${esc(n.Driver)}</td>
     ${usedByCell(networkUsers(n), lit, "", true)}
     <td class="mono muted">${esc(n.IPAM?.Config?.[0]?.Subnet || "—")}</td>
-    <td class="muted">${n.Created && !n.Created.startsWith("1970") ? ago(Date.parse(n.Created) / 1000) : ""}</td>
+    <td class="muted" title="${n.Created && !n.Created.startsWith("1970") ? esc(ago(Date.parse(n.Created) / 1000)) : ""}">${n.Created && !n.Created.startsWith("1970") ? shortAgo(Date.parse(n.Created) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${BUILTIN_NETS.has(n.Name) ? "" : ibtn("trash", tr("Remove"), `data-rmnet="${esc(n.Id)}"`, "danger")}</div></td></tr>`), "networks");
 }
 
