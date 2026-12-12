@@ -302,6 +302,7 @@ const needy = { ...pluginFixture, id: "needy", name: "Needy", signed: true, acco
 kiri.on({ type: "plugins", plugins: [pluginFixture, needy] });
 const nRow = document.querySelector('.plx-row[data-plopen="needy"]');
 check(nRow?.textContent.includes("Needs setup") && nRow.querySelector(".st")?.textContent.includes("Add your API key") && !!nRow.querySelector(".plx-vf"), "a plugin with no key should say Needs setup, and a signed one has a tick");
+check(nRow?.querySelector(".plx-vf")?.textContent.trim() === "Verified" && !!nRow.querySelector(".plx-vf svg"), "a signed plugin's badge is a seal and the word Verified");
 nRow?.click();
 check(document.querySelector(".plx-tabs button.on")?.dataset.plxtab === "settings" && !!document.querySelector(".plx-connect"), "a plugin that needs setting up should open on Settings with the connect box");
 check(document.querySelector(".plx-connect .lnk")?.dataset.plgo === "url:https://acme.example/keys", "the connect box should link to where the key is made");
