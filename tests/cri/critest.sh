@@ -25,13 +25,17 @@ if [ ! -x /opt/cni/bin/bridge ] || [ ! -x /opt/cni/bin/portmap ] || [ ! -x /opt/
   tmp_cni=$(mktemp)
   curl -fsSL "https://github.com/containernetworking/plugins/releases/download/${CNI_VERSION}/cni-plugins-linux-${go_arch}-${CNI_VERSION}.tgz" -o "$tmp_cni"
   tar --no-same-owner -xzf "$tmp_cni" -C /opt/cni/bin
-  chmod -R go-w /opt/cni/bin
   rm -f "$tmp_cni"
 fi
+# Kiri rejects CNI binaries under group/world-writable ancestors (e.g. /opt 0777 on CI images).
+chmod go-w /opt /opt/cni /opt/cni/bin
+chmod -R go-w /opt/cni/bin
 
-if [ ! -d /etc/cni/net.d ] || [ -z "$(ls -A /etc/cni/net.d 2>/dev/null)" ]; then
+if [ ! -f /etc/cni/net.d/10-kiri-bridge.conflist ] && {
+  [ ! -d /etc/cni/net.d ] || [ -z "$(ls -A /etc/cni/net.d 2>/dev/null)" ] || [ -f /etc/cni/net.d/87-podman-bridge.conflist ]
+}; then
   mkdir -p /etc/cni/net.d
-  chmod 0755 /etc/cni/net.d
+  chmod go-w /etc/cni /etc/cni/net.d
   cat > /etc/cni/net.d/10-kiri-bridge.conflist <<'EOF'
 {
   "cniVersion": "1.0.0",

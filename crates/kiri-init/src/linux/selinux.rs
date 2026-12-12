@@ -192,9 +192,25 @@ pub fn ensure_ro_layer_label(path: &Path) {
     if n > 0 {
         let end = (n as usize).min(buf.len());
         let cur = std::str::from_utf8(&buf[..end]).unwrap_or("").trim_end_matches('\0');
-        if cur == RO_LAYER_LABEL {
+        if cur == RO_LAYER_LABEL || cur.split(':').nth(2) == Some("container_ro_file_t") {
             return;
         }
+    }
+    // Probe the layer root first; if the filesystem or container namespace
+    // denies writing SELinux xattrs, do not walk the entire tree on every start.
+    let Ok(label_c) = CString::new(RO_LAYER_LABEL) else { return };
+    // SAFETY: valid C strings for lsetxattr(2).
+    if unsafe {
+        libc::lsetxattr(
+            path_c.as_ptr(),
+            XATTR_SELINUX.as_ptr(),
+            label_c.as_ptr().cast(),
+            label_c.as_bytes_with_nul().len(),
+            0,
+        )
+    } != 0
+    {
+        return;
     }
     let _ = relabel_tree(path, RO_LAYER_LABEL);
 }

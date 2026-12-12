@@ -166,26 +166,17 @@ fn socket_path_for(override_path: Option<&std::ffi::OsStr>, docker: impl FnOnce(
 pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     let path = socket_path()?;
     let listener = bind(&path)?;
-    let meta = engine.meta.clone();
-    let uuid = server_uuid(engine.store.root())?;
-    let cri = super::cri::State::open(engine.store.root());
-    let keepers = Arc::new(super::keepers::Keepers::default());
+    let _ = LISTENING.set(());
     #[cfg(target_os = "linux")]
-    if crate::node::node_mode()
-        && let Err(e) = keepers.ensure_daemon_lock()
-    {
-        diag::warn!("acquiring node keeper daemon.lock", error = e);
-    }
-    let ctx = Arc::new(Ctx { engine, meta, uuid, cri, streams: streaming::Registry::default(), cgroups: Cgroups::default(), keepers });
-    tasks::install(&ctx);
-    super::cri::install(&ctx);
-    // Views of snapshots that are gone (a crash, an older run).
-    snapshots::sweep_views(&ctx);
+    let eager = crate::node::node_mode() || has_persisted_state(engine.store.root(), &engine.meta);
+    #[cfg(not(target_os = "linux"))]
+    let eager = has_persisted_state(engine.store.root(), &engine.meta);
+    let eager_ctx = if eager { Some(init_ctx(engine.clone())?) } else { None };
     let rule = peer::Rule::for_daemon();
-    let _ = CTX.set(ctx.clone());
-    // Defer building the tokio runtime and tonic router until the first client
-    // connects on cri.sock (or an engine client arrives via vsock), so daemons
-    // serving only the Docker API do not fault gRPC/protobuf pages into RSS at rest.
+    // Defer building the tokio runtime, tonic router, and (when no prior
+    // containerd/CRI state exists outside node mode) CRI/task state until the
+    // first client connects on cri.sock or an engine client arrives via vsock,
+    // so daemons serving only the Docker API do not fault gRPC/CRI pages into RSS.
     let wake_r = match make_wake_pipe() {
         Ok((r, w)) => {
             let _ = GRPC_WAKE.set(w);
@@ -195,6 +186,17 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     };
     std::thread::Builder::new().name("kiri-grpc".into()).spawn(move || {
         wait_for_first_client(listener.as_raw_fd(), wake_r);
+        let ctx = match eager_ctx {
+            Some(ctx) => ctx,
+            None => match init_ctx(engine) {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    diag::error!("containerd API off: init failed", error = e);
+                    notify_grpc_ready();
+                    return;
+                }
+            },
+        };
         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(BLOCKING_THREADS).thread_name("kiri-grpc-blocking").build() {
             Ok(rt) => rt,
             Err(e) => {
@@ -211,6 +213,38 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     })?;
     Ok(path)
 }
+
+fn has_persisted_state(root: &Path, meta: &Meta) -> bool {
+    if !meta.spaces().is_empty() {
+        return true;
+    }
+    let ctrd = root.join("containerd");
+    ctrd.join("cri.json").exists() || ctrd.join("views").exists()
+}
+
+#[cold]
+#[inline(never)]
+fn init_ctx(engine: Arc<Engine>) -> io::Result<Arc<Ctx>> {
+    let meta = engine.meta.clone();
+    let uuid = server_uuid(engine.store.root())?;
+    let cri = super::cri::State::open(engine.store.root());
+    let keepers = Arc::new(super::keepers::Keepers::default());
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode()
+        && let Err(e) = keepers.ensure_daemon_lock()
+    {
+        diag::warn!("acquiring node keeper daemon.lock", error = e);
+    }
+    let ctx = Arc::new(Ctx { engine, meta, uuid, cri, streams: streaming::Registry::default(), cgroups: Cgroups::default(), keepers });
+    tasks::install(&ctx);
+    super::cri::install(&ctx);
+    // Views of snapshots that are gone (a crash, an older run).
+    snapshots::sweep_views(&ctx);
+    let _ = CTX.set(ctx.clone());
+    Ok(ctx)
+}
+
+static LISTENING: OnceLock<()> = OnceLock::new();
 
 static GRPC_WAKE: OnceLock<OwnedFd> = OnceLock::new();
 static GRPC_READY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
@@ -332,6 +366,8 @@ fn server_uuid(data: &Path) -> io::Result<String> {
     Ok(uuid)
 }
 
+#[cold]
+#[inline(never)]
 async fn serve(listener: std::os::unix::net::UnixListener, rule: peer::Rule, ctx: Arc<Ctx>) -> Result<(), tonic::transport::Error> {
     use kiri_api_proto::containerd::services as c;
     use kiri_api_proto::runtime::v1 as cri;
@@ -631,7 +667,27 @@ pub fn adopt_engine_client(stream: kiri_vmm::VsockStream) {
 /// What `/kiri/debug/containerd` reports: the API's live objects, each of
 /// which must go back to its idle value after a workload (TESTING.md 4.3).
 pub fn debug() -> serde_json::Value {
-    let Some(ctx) = CTX.get() else { return serde_json::json!({"serving": false}) };
+    let Some(ctx) = CTX.get() else {
+        if LISTENING.get().is_some() {
+            return serde_json::json!({
+                "serving": true,
+                "connections": 0,
+                "engine_connections": 0,
+                "event_subscribers": 0,
+                "ingests": 0,
+                "transfer_streams": 0,
+                "tasks": 0,
+                "execs": 0,
+                "io_streams": 0,
+                "io_sets": 0,
+                "io_dropped_bytes": 0,
+                "tokio_alive_tasks": 0,
+                "agent_rss_kib": 0,
+                "cri": {"pods": 0, "containers": 0, "logs": 0, "event_subscribers": 0, "stream": {"port": 0, "sessions": 0, "tokens": 0}},
+            });
+        }
+        return serde_json::json!({"serving": false});
+    };
     let (conns, engine_conns) = SLOTS.get().map_or((0, 0), |s| {
         let u = s.used.lock().unwrap_or_else(|e| e.into_inner());
         (u.0, u.1.get(&ENGINE_PEERS_UID).copied().unwrap_or(0))
@@ -800,6 +856,11 @@ static LONG_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// Work that waits on others (see `LONG_THREADS`) on a thread of its own,
 /// in the runtime's context. Past the cap it is refused, not queued.
 pub async fn long_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Status> {
+    let raw = long_blocking_erased(Box::new(move || Box::new(f()) as Box<dyn std::any::Any + Send>)).await?;
+    raw.downcast::<T>().map(|b| *b).map_err(|_| Status::internal("long_blocking task type mismatch"))
+}
+
+async fn long_blocking_erased(f: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>) -> Result<Box<dyn std::any::Any + Send>, Status> {
     use std::sync::atomic::Ordering;
     if LONG_RUNNING.fetch_add(1, Ordering::SeqCst) >= LONG_THREADS {
         LONG_RUNNING.fetch_sub(1, Ordering::SeqCst);
@@ -826,7 +887,14 @@ pub async fn long_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'st
 }
 
 /// Work that blocks (files, the store, metadata writes) off the server thread.
+/// Type-erased before `spawn_blocking` so tokio's blocking-task machinery is
+/// monomorphized once instead of once per RPC handler.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Status> {
+    let raw = blocking_erased(Box::new(move || Box::new(f()) as Box<dyn std::any::Any + Send>)).await?;
+    raw.downcast::<T>().map(|b| *b).map_err(|_| Status::internal("blocking task type mismatch"))
+}
+
+async fn blocking_erased(f: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>) -> Result<Box<dyn std::any::Any + Send>, Status> {
     tokio::task::spawn_blocking(f).await.map_err(|e| Status::internal(e.to_string()))
 }
 

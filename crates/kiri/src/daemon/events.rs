@@ -16,7 +16,7 @@
 //! Docker's `/events` keeps its own JSON list in the engine for now; both
 //! are fed from the same call sites (`Engine::emit_container`, `emit_image`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,6 +101,9 @@ struct Sub {
 #[derive(Default)]
 pub struct Bus {
     subs: Mutex<Vec<Arc<Sub>>>,
+    /// Exact length of `subs`, updated under `subs` lock so hot Docker event
+    /// paths skip locking and protobuf encoding when nobody is subscribed.
+    sub_count: AtomicUsize,
     next: AtomicU64,
     matcher: std::sync::OnceLock<std::sync::mpsc::SyncSender<Msg>>,
 }
@@ -147,7 +150,9 @@ fn matcher(bus: std::sync::Weak<Bus>, rx: std::sync::mpsc::Receiver<Msg>) {
         }
         drop(subs);
         if !gone.is_empty() {
-            bus.subs.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| !gone.contains(&s.id));
+            let mut subs = bus.subs.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain(|s| !gone.contains(&s.id));
+            bus.sub_count.store(subs.len(), Ordering::Release);
         }
     }
 }
@@ -170,7 +175,9 @@ pub struct Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.bus.subs.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| s.id != self.id);
+        let mut subs = self.bus.subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|s| s.id != self.id);
+        self.bus.sub_count.store(subs.len(), Ordering::Release);
     }
 }
 
@@ -187,6 +194,7 @@ impl Bus {
             return Err(TooMany);
         }
         subs.push(Arc::new(Sub { id, filter, tx, cut: cut.clone() }));
+        self.sub_count.store(subs.len(), Ordering::Release);
         drop(subs);
         self.matcher.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel(PENDING);
@@ -202,6 +210,9 @@ impl Bus {
     }
 
     pub fn publish(&self, e: &Event) {
+        if self.sub_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if self.subs.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return;
         }
@@ -209,9 +220,11 @@ impl Bus {
         if let Err(std::sync::mpsc::TrySendError::Full(_)) = q.try_send(Msg::Event(Arc::new(e.clone()))) {
             // The matcher is that far behind: everyone subscribes again
             // rather than events being lost without a word.
-            for s in self.subs.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            for s in subs.drain(..) {
                 s.cut.store(true, Ordering::SeqCst);
             }
+            self.sub_count.store(0, Ordering::Release);
         }
     }
 
@@ -228,6 +241,9 @@ impl Bus {
 
     /// A Docker container event, as containerd would publish it in `moby`.
     pub fn docker_container(&self, action: &str, id: &str, image: &str, attrs: &serde_json::Map<String, serde_json::Value>, pid: u32) {
+        if self.sub_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         for e in from_docker_container(action, id, image, attrs, pid) {
             self.publish(&e);
         }
@@ -235,6 +251,9 @@ impl Bus {
 
     /// A Docker image event, as containerd would publish it in `moby`.
     pub fn docker_image(&self, action: &str, name: &str) {
+        if self.sub_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if let Some(e) = from_docker_image(action, name) {
             self.publish(&e);
         }

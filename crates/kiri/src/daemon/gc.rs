@@ -157,13 +157,36 @@ pub fn keeper(engine: &Arc<Engine>) -> kiri_image::store::Keeper {
     })
 }
 
-/// Runs a collection at start, then in the background.
+/// True when a fresh/idle daemon has any containerd metadata, open ingests,
+/// or leftover temp files worth running the startup collection pass over.
+fn has_startup_work(engine: &Engine) -> bool {
+    if !engine.meta.spaces().is_empty() || engine.ingests.count() > 0 {
+        return true;
+    }
+    let tmp = engine.store.root().join("tmp");
+    let Ok(rd) = std::fs::read_dir(&tmp) else { return false };
+    for entry in rd.flatten() {
+        if entry.file_name() == "ingest" {
+            if std::fs::read_dir(entry.path()).ok().is_some_and(|mut d| d.next().is_some()) {
+                return true;
+            }
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Runs a collection at start (when there is persisted containerd/tmp state),
+/// then in the background.
 pub fn start(engine: Arc<Engine>) {
     let _ = std::thread::Builder::new().name("kiri-gc".into()).spawn(move || {
-        match collect(&engine, true) {
-            Ok(r) if r != Report::default() => crate::diag::info!("storage collected at start", blobs = r.blobs, bytes = r.bytes, records = r.records, leases = r.leases, ingests = r.ingests, tmp = r.tmp),
-            Ok(_) => {}
-            Err(e) => crate::diag::warn!("storage collection failed", error = e),
+        if has_startup_work(&engine) {
+            match collect(&engine, true) {
+                Ok(r) if r != Report::default() => crate::diag::info!("storage collected at start", blobs = r.blobs, bytes = r.bytes, records = r.records, leases = r.leases, ingests = r.ingests, tmp = r.tmp),
+                Ok(_) => {}
+                Err(e) => crate::diag::warn!("storage collection failed", error = e),
+            }
         }
         let mut not_before = Instant::now();
         loop {
