@@ -13,6 +13,13 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
+/// A proxy.json is a few lines; this is far more than any real one.
+const MAX_BYTES: u64 = 64 << 10;
+const MAX_PROBLEMS: usize = 16;
+
+/// Valid example `proxy.json` printed by `kiri proxy example`.
+pub(crate) const EXAMPLE_JSON: &str = "{\n  \"mode\": \"custom\",\n  \"http\": \"http://192.168.0.1:1080\",\n  \"https\": \"http://192.168.0.1:1080\",\n  \"no_proxy\": \".localhost,.internal,.local,.lan\",\n  \"containers\": true\n}\n";
+
 /// The proxy in effect: URLs for http and https, and the hosts that skip it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Effective {
@@ -25,6 +32,9 @@ pub struct Effective {
 
 #[cfg(test)]
 static TEST_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Last set of problems warned to the daemon log, so polling does not spam.
+static LAST_WARNED_PROBLEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn path() -> Option<PathBuf> {
     #[cfg(test)]
@@ -41,6 +51,7 @@ pub fn path() -> Option<PathBuf> {
 pub fn set_test_path(p: Option<PathBuf>) {
     *TEST_PATH.lock().unwrap_or_else(|e| e.into_inner()) = p;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]
@@ -49,26 +60,217 @@ pub fn reset_for_test() {
     *RELAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *TEST_PATH.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let m = file.metadata()?;
+    if !m.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if m.len() > MAX_BYTES {
+        return Err(std::io::Error::other(format!("larger than {} KiB", MAX_BYTES >> 10)));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::other(format!("larger than {} KiB", MAX_BYTES >> 10)));
+    }
+    Ok(bytes)
+}
+
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Validates a custom `http` or `https` proxy URL (empty means unset).
+/// Any error message strips credentials so secrets never leak to logs or API replies.
+pub(crate) fn validate_custom_proxy_url(k: &str, v: &str) -> Result<(), String> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Ok(());
+    }
+    if has_control_chars(v) {
+        return Err(format!("{k} proxy must not contain control characters"));
+    }
+    match ureq::Proxy::new(v) {
+        Ok(p) if matches!(p.protocol(), ureq::ProxyProtocol::Socks4 | ureq::ProxyProtocol::Socks4A) => {
+            Err(format!("{k} proxy: SOCKS4 is not supported; use socks5:// or socks5h://"))
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!("{k} proxy: not a proxy address: {}", without_password(v.to_owned()))),
+    }
+}
+
+pub(crate) fn validate_no_proxy(v: &str) -> Result<(), String> {
+    if has_control_chars(v) {
+        return Err("no_proxy must not contain control characters".into());
+    }
+    Ok(())
+}
+
+fn default_settings() -> Value {
+    json!({
+        "mode": "system",
+        "http": "",
+        "https": "",
+        "no_proxy": "",
+        "containers": false,
+    })
+}
+
+/// Parses `proxy.json` bytes into normalized settings plus any human-readable
+/// problems found in the file.
+pub(crate) fn parse_settings(bytes: &[u8]) -> (Value, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut push_problem = |msg: String| {
+        if problems.len() < MAX_PROBLEMS {
+            problems.push(msg);
+        }
+    };
+    let saved: Value = match serde_json::from_slice(without_bom(bytes)) {
+        Ok(v @ Value::Object(_)) => v,
+        Ok(_) => return (default_settings(), vec!["proxy.json is not a JSON object".into()]),
+        Err(e) => return (default_settings(), vec![format!("proxy.json is not valid JSON: {e}")]),
+    };
+    if let Some(map) = saved.as_object() {
+        for key in map.keys() {
+            if !matches!(key.as_str(), "mode" | "http" | "https" | "no_proxy" | "containers") {
+                push_problem(format!("unknown key \"{key}\" (valid keys: mode, http, https, no_proxy, containers)"));
+            }
+        }
+    }
+    let mode = match saved.get("mode") {
+        None | Some(Value::Null) => "system",
+        Some(Value::String(m)) if ["system", "custom", "none"].contains(&m.as_str()) => m.as_str(),
+        Some(Value::String(m)) => {
+            push_problem(format!("mode \"{m}\" is invalid (must be \"system\", \"custom\", or \"none\")"));
+            "system"
+        }
+        Some(_) => {
+            push_problem("mode must be \"system\", \"custom\", or \"none\"".into());
+            "system"
+        }
+    };
+    let mut read_str = |key: &str| -> String {
+        match saved.get(key) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.trim().to_owned(),
+            Some(_) => {
+                push_problem(format!("{key} must be a string"));
+                String::new()
+            }
+        }
+    };
+    let http = read_str("http");
+    let https = read_str("https");
+    let no_proxy = read_str("no_proxy");
+    if let Err(e) = validate_no_proxy(&no_proxy) {
+        push_problem(e);
+    }
+    let containers = match saved.get("containers") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            push_problem("containers must be true or false".into());
+            false
+        }
+    };
+    if mode == "custom" {
+        if let Err(e) = validate_custom_proxy_url("http", &http) {
+            push_problem(e);
+        }
+        if let Err(e) = validate_custom_proxy_url("https", &https) {
+            push_problem(e);
+        }
+        if http.is_empty() && https.is_empty() {
+            push_problem("mode is \"custom\" but neither http nor https is set".into());
+        }
+    }
+    (
+        json!({
+            "mode": mode,
+            "http": http,
+            "https": https,
+            "no_proxy": no_proxy,
+            "containers": containers,
+        }),
+        problems,
+    )
+}
+
+fn load_settings() -> (Value, Vec<String>) {
+    let Some(p) = path() else {
+        return (default_settings(), Vec::new());
+    };
+    let (settings, problems) = match read_limited(&p) {
+        Ok(bytes) => parse_settings(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (default_settings(), Vec::new()),
+        Err(e) => (default_settings(), vec![format!("{} could not be read: {e}", p.display())]),
+    };
+    if !problems.is_empty() {
+        let mut prev = LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+        if *prev != problems {
+            for problem in &problems {
+                crate::diag::warn!("proxy.json", path = p.display(), problem = problem.as_str());
+            }
+            *prev = problems.clone();
+        }
+    } else {
+        LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    (settings, problems)
 }
 
 pub fn settings() -> Value {
-    let saved = path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
-    json!({
-        "mode": saved["mode"].as_str().filter(|m| ["system", "custom", "none"].contains(m)).unwrap_or("system"),
-        "http": saved["http"].as_str().unwrap_or(""),
-        "https": saved["https"].as_str().unwrap_or(""),
-        "no_proxy": saved["no_proxy"].as_str().unwrap_or(""),
-        "containers": saved["containers"].as_bool().unwrap_or(false),
-    })
+    load_settings().0
 }
 
 pub fn save(v: &Value) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::other("HOME is not set"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp = path.with_extension("json.tmp");
-    write_private(&tmp, v.to_string().as_bytes())?;
+    let mut text = serde_json::to_string_pretty(v).map_err(std::io::Error::other)?;
+    text.push('\n');
+    write_private(&tmp, text.as_bytes())?;
     std::fs::rename(&tmp, &path)?;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     Ok(())
+}
+
+/// Logs the active proxy configuration and `proxy.json` path at daemon startup
+/// (visible in `journalctl -u kiri` and `kiri diag logs --engine`).
+pub fn log_startup() {
+    let p = path().map(|p| p.display().to_string()).unwrap_or_default();
+    let (s, _problems) = load_settings();
+    let mode = s["mode"].as_str().unwrap_or("system");
+    let containers = s["containers"].as_bool().unwrap_or(false);
+    let e = effective();
+    let http = e.http.map(without_password).unwrap_or_else(|| "none".into());
+    let https = e.https.map(without_password).unwrap_or_else(|| "none".into());
+    let no_proxy = if e.no_proxy.is_empty() { "none".into() } else { e.no_proxy.join(",") };
+    crate::diag::info!(
+        "proxy",
+        path = p.as_str(),
+        mode = mode,
+        http = http.as_str(),
+        https = https.as_str(),
+        no_proxy = no_proxy.as_str(),
+        containers = containers
+    );
 }
 
 /// The last answer and the settings it came from, so a burst of layer
@@ -89,11 +291,19 @@ pub fn effective() -> Effective {
             return e.clone();
         }
     }
-    let list = |v: &str| v.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let list = |v: &str| {
+        if has_control_chars(v) {
+            return Vec::new();
+        }
+        v.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let valid_custom = |k: &str, raw: &str| {
+        validate_custom_proxy_url(k, raw).ok().and_then(|()| normalize_proxy_url(raw))
+    };
     let e = match mode {
         "custom" => Effective {
-            http: normalize_proxy_url(s["http"].as_str().unwrap_or("")),
-            https: normalize_proxy_url(s["https"].as_str().unwrap_or("")),
+            http: valid_custom("http", s["http"].as_str().unwrap_or("")),
+            https: valid_custom("https", s["https"].as_str().unwrap_or("")),
             no_proxy: list(s["no_proxy"].as_str().unwrap_or("")),
             pac: false,
         },
@@ -313,7 +523,7 @@ pub fn shown() -> Option<String> {
     e.https.or(e.http).map(without_password)
 }
 
-fn without_password(url: String) -> String {
+pub(crate) fn without_password(url: String) -> String {
     let start = url.find("://").map_or(0, |i| i + 3);
     let end = url[start..].find('/').map_or(url.len(), |i| start + i);
     match url[start..end].rfind('@') {
@@ -365,8 +575,15 @@ pub fn report_for(caller: &super::caller::Caller) -> Value {
 }
 
 fn report_raw() -> Value {
+    let (s, problems) = load_settings();
     let e = effective();
-    json!({"settings": settings(), "effective": {"http": e.http, "https": e.https, "no_proxy": e.no_proxy, "pac": e.pac}})
+    let path = path().map(|p| p.display().to_string());
+    json!({
+        "settings": s,
+        "effective": {"http": e.http, "https": e.https, "no_proxy": e.no_proxy, "pac": e.pac},
+        "path": path,
+        "problems": problems,
+    })
 }
 
 fn redact_report(mut v: Value, strip_credentials: bool) -> Value {
@@ -386,13 +603,15 @@ fn redact_report(mut v: Value, strip_credentials: bool) -> Value {
 
 
 /// Writes a file only this user can read: proxy settings may carry a
-/// `http://user:pass@host` credential.
+/// `http://user:pass@host` credential. Unlinks any stale temp file first and
+/// uses `create_new(true)` so a pre-existing symlink is never followed.
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        let _ = std::fs::remove_file(path);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
         f.write_all(bytes)
     }
     #[cfg(not(unix))]
@@ -482,5 +701,75 @@ mod tests {
         });
         assert!(env.contains(&"HTTP_PROXY=socks5h://alice:pw@host.docker.internal:1080".to_owned()), "{env:?}");
         assert!(env.contains(&"HTTPS_PROXY=socks5h://host.docker.internal:10808".to_owned()), "{env:?}");
+    }
+
+    #[test]
+    fn proxy_json_validates_bom_problems_example_and_private_save() {
+        // Built-in example parses cleanly with zero problems.
+        let (ex, ex_problems) = super::parse_settings(super::EXAMPLE_JSON.as_bytes());
+        assert!(ex_problems.is_empty(), "{ex_problems:?}");
+        assert_eq!(ex["mode"], "custom");
+        assert_eq!(ex["http"], "http://192.168.0.1:1080");
+        assert_eq!(ex["containers"], true);
+
+        // Leading UTF-8 BOM (e.g. copied from Windows) is stripped cleanly.
+        let bom_json = b"\xEF\xBB\xBF{\"mode\":\"custom\",\"http\":\"192.168.0.1:1080\",\"https\":\"192.168.0.1:1080\",\"no_proxy\":\".localhost,.lan\",\"containers\":true}";
+        let (s, probs) = super::parse_settings(bom_json);
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(s["mode"], "custom");
+        assert_eq!(s["http"], "192.168.0.1:1080");
+        assert_eq!(s["containers"], true);
+
+        // Invalid JSON, unknown keys, bad mode, SOCKS4, control chars, and password redaction in errors.
+        let (_, bad_json) = super::parse_settings(b"{not json");
+        assert!(bad_json[0].contains("not valid JSON"), "{bad_json:?}");
+
+        let (_, non_obj) = super::parse_settings(b"[]");
+        assert!(non_obj[0].contains("not a JSON object"), "{non_obj:?}");
+
+        let (typo_s, typo_p) = super::parse_settings(br#"{"mode":"manual","http_proxy":"1.2.3.4:8080","containers":"yes"}"#);
+        assert_eq!(typo_s["mode"], "system");
+        assert!(typo_p.iter().any(|p| p.contains("unknown key \"http_proxy\"")), "{typo_p:?}");
+        assert!(typo_p.iter().any(|p| p.contains("mode \"manual\" is invalid")), "{typo_p:?}");
+        assert!(typo_p.iter().any(|p| p.contains("containers must be true or false")), "{typo_p:?}");
+
+        let (_, empty_custom) = super::parse_settings(br#"{"mode":"custom"}"#);
+        assert!(empty_custom.iter().any(|p| p.contains("neither http nor https is set")), "{empty_custom:?}");
+
+        let (_, bad_url_p) = super::parse_settings(br#"{"mode":"custom","http":"ftp://alice:s3cr3t@127.0.0.1:21","no_proxy":"a\nb"}"#);
+        assert!(bad_url_p.iter().any(|p| p.contains("not a proxy address") && !p.contains("s3cr3t")), "{bad_url_p:?}");
+        assert!(bad_url_p.iter().any(|p| p.contains("no_proxy must not contain control characters")), "{bad_url_p:?}");
+
+        // save() creates missing parent dirs, writes pretty 0600 JSON, and report_for() exposes path + problems.
+        let tmp = std::env::temp_dir().join(format!("kiri-proxy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let file = tmp.join("nested").join("proxy.json");
+        super::set_test_path(Some(file.clone()));
+        super::save(&serde_json::json!({
+            "mode": "custom",
+            "http": "http://alice:pw@192.168.0.1:1080",
+            "https": "192.168.0.1:1080",
+            "no_proxy": ".localhost,.lan",
+            "containers": true,
+        }))
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let host_rep = super::report();
+        assert_eq!(host_rep["path"], file.display().to_string());
+        assert_eq!(host_rep["problems"], serde_json::json!([]));
+        assert_eq!(host_rep["settings"]["http"], "http://alice:pw@192.168.0.1:1080");
+        assert_eq!(host_rep["effective"]["https"], "http://192.168.0.1:1080");
+
+        let container_rep = super::report_for(&crate::daemon::caller::Caller::Container);
+        assert_eq!(container_rep["settings"]["http"], "http://192.168.0.1:1080");
+        assert_eq!(container_rep["effective"]["http"], "http://192.168.0.1:1080");
+
+        super::reset_for_test();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
