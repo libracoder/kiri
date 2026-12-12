@@ -60,6 +60,8 @@ mod daemon {
 }
 #[cfg(unix)]
 mod diag;
+#[cfg(unix)]
+mod secrets;
 #[cfg(any(unix, windows))]
 mod docker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows, test))]

@@ -2903,6 +2903,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   <nav>
     <button data-view="usb"><svg class="i" viewBox="0 0 256 256" data-ph="usb"></svg><span class="lbl" data-i18n="USB">USB</span><span class="count" id="n-usb"></span></button>
     <button data-view="share" class="shareonly"><svg class="i" viewBox="0 0 256 256" data-ph="globe"></svg><span class="lbl" data-i18n="Share">Share</span></button>
+    <button data-view="sandboxes"><svg class="i" viewBox="0 0 256 256" data-ph="shieldcheck"></svg><span class="lbl" data-i18n="Sandboxes">Sandboxes</span><span class="count" id="n-sandboxes"></span></button>
   </nav>
 
   <section class="vm">
@@ -5743,8 +5744,8 @@ function renderSettings() {
       <span class="d">${tr("Stops the engine, removes Kiri's background service, CLI links and shell profile entries, and restores your previous Docker context ({cmd}).", { cmd: '<span class="mono">kiri setup --uninstall</span>' })}</span>
       <span class="pact"><button class="btn danger" data-uninstall>${tr("Uninstall Kiri…")}</button></span></div>` : ""}</div>`;
   };
-  const body = prefs.tab === "diagnostics" ? diagPane() : prefs.tab === "about" ? aboutPane() : prefs.tab === "domains" ? domainsPane() : prefs.tab === "resources" ? `<div class="panes">${enginePane()}${resourcesPane()}${wslPane()}</div>` : prefs.tab === "storage" ? storagePane() : prefs.tab === "network" ? networkPane() : prefs.tab === "builds" ? buildsPane() : prefs.tab === "registries" ? `<div class="panes">${loginsOn() ? registriesPane() : ""}${regListPane("insecure")}${regListPane("mirrors")}</div>` : prefs.tab === "kubernetes" ? kubernetesPane() : prefs.tab === "import" ? importPane() : appearancePane();
-  const html = `<div class="settings"><div class="tabs">${tab("appearance", "textaa", tr("Appearance"))}${tab("resources", "stack", tr("Resources"))}${tab("storage", "harddrive", tr("Storage"))}${tab("network", "globe", tr("Network"))}${tab("builds", "hammer", tr("Builds"))}${tab("registries", "lock", tr("Registries"))}${tab("kubernetes", "pods", "Kubernetes")}${tab("import", "stack", tr("Import"))}${tab("domains", "network", tr("Domains"))}${tab("diagnostics", "bug", tr("Diagnostics"))}${tab("about", "info", tr("About"))}</div>
+  const body = prefs.tab === "diagnostics" ? diagPane() : prefs.tab === "about" ? aboutPane() : prefs.tab === "domains" ? domainsPane() : prefs.tab === "resources" ? `<div class="panes">${enginePane()}${resourcesPane()}${wslPane()}</div>` : prefs.tab === "storage" ? storagePane() : prefs.tab === "network" ? networkPane() : prefs.tab === "builds" ? buildsPane() : prefs.tab === "registries" ? `<div class="panes">${loginsOn() ? registriesPane() : ""}${regListPane("insecure")}${regListPane("mirrors")}</div>` : prefs.tab === "kubernetes" ? kubernetesPane() : prefs.tab === "sandboxes" ? sandboxesPane() : prefs.tab === "import" ? importPane() : appearancePane();
+  const html = `<div class="settings"><div class="tabs">${tab("appearance", "textaa", tr("Appearance"))}${tab("resources", "stack", tr("Resources"))}${tab("storage", "harddrive", tr("Storage"))}${tab("network", "globe", tr("Network"))}${tab("builds", "hammer", tr("Builds"))}${tab("registries", "lock", tr("Registries"))}${tab("kubernetes", "pods", "Kubernetes")}${tab("sandboxes", "shieldcheck", tr("Sandboxes"))}${tab("import", "stack", tr("Import"))}${tab("domains", "network", tr("Domains"))}${tab("diagnostics", "bug", tr("Diagnostics"))}${tab("about", "info", tr("About"))}</div>
     <div class="settings-body">${body}</div></div>`;
   // The container lists arrive every few seconds; rebuilding an unchanged page
   // closes an open menu. The font menus list names in the interface font: an
@@ -5838,6 +5839,7 @@ function show(view) {
   if (view === "volumes") requestVolumeSizes();
   if (view === "compose") { cmp.open = null; cmp.asked = 0; cmpAsk(); }
   if (view === "usb") usbPoll();
+  if (view === "sandboxes") { sbxClose(); send("sandboxes"); }
   if (view === "share") { send("shares"); send("shareusage"); shPoll(); }
   if (view === "settings") { if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("storage"); send("diskusage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("nativebuild"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
   render();
@@ -5854,9 +5856,10 @@ const empty = {
   volumes: { title: "No volumes yet", body: "Named volumes from <code>docker volume create</code> or <code>-v name:/path</code> show up here.", art: "database" },
   networks: { title: "No networks yet", body: "Networks you create with <code>docker network create</code> show up here.", art: "network" },
   builds: { title: "No builds yet", body: "Builds you run with <code>docker build</code> show up here, with each step's time, cache and output.", art: "hammer" },
+  sandboxes: { title: "No sandboxes yet", body: "A sandbox is a fresh machine to run code in, on Kiri's engine or a hosted provider. Deleting it deletes everything in it.", art: "shieldcheck" },
   stopped: { title: "Kiri is not running", body: "Start it to run containers. It starts in a fraction of a second and sleeps when idle.", art: "cube" },
 };
-/* i18n */ void [tr("No containers yet"), tr("Containers you start with <code>docker run</code> or Compose show up here, with the <code>{context}</code> context."), tr("No images yet"), tr("Images you pull or build show up here: <code>docker pull alpine</code>, or search above."), tr("No volumes yet"), tr("Named volumes from <code>docker volume create</code> or <code>-v name:/path</code> show up here."), tr("No networks yet"), tr("Networks you create with <code>docker network create</code> show up here."), tr("No builds yet"), tr("Builds you run with <code>docker build</code> show up here, with each step's time, cache and output."), tr("Kiri is not running"), tr("Start it to run containers. It starts in a fraction of a second and sleeps when idle.")];
+/* i18n */ void [tr("No containers yet"), tr("Containers you start with <code>docker run</code> or Compose show up here, with the <code>{context}</code> context."), tr("No images yet"), tr("Images you pull or build show up here: <code>docker pull alpine</code>, or search above."), tr("No volumes yet"), tr("Named volumes from <code>docker volume create</code> or <code>-v name:/path</code> show up here."), tr("No networks yet"), tr("Networks you create with <code>docker network create</code> show up here."), tr("No builds yet"), tr("Builds you run with <code>docker build</code> show up here, with each step's time, cache and output."), tr("Kiri is not running"), tr("Start it to run containers. It starts in a fraction of a second and sleeps when idle."), tr("No sandboxes yet"), tr("A sandbox is a fresh machine to run code in, on Kiri's engine or a hosted provider. Deleting it deletes everything in it.")];
 
 function renderEmpty(view, before = "") {
   const e = empty[view], c = $("content"), prev = c.firstElementChild;
@@ -7639,6 +7642,323 @@ const usbBanner = () => prefs.usbBetaClosed ? "" : `<div class="usb-beta" role="
   <span><b>${tr("USB passthrough is in beta.")}</b> ${tr("It works with serial adapters, Zigbee sticks, mice and keyboards; webcams and audio aren't supported yet.")}
   <button class="link" data-open-site="${FEEDBACK_URL}?title=${encodeURIComponent("USB: ")}">${tr("Tell us how it goes")}</button></span>
   <button class="x" data-usbbeta title="${tr("Close")}" aria-label="${tr("Close")}">×</button></div>`;
+/* Sandboxes (#1186): machines to run code in, on Kiri's engine or a hosted
+   provider, through the daemon. The list is a list like the others; a
+   sandbox's page has Overview, Terminal and Files, as a container's; the
+   providers' keys are set in Settings → Sandboxes. */
+const sbx = { items: null, providers: [], error: "", detail: null, terms: new Map(), creating: "", opening: "", last: "", edit: "", saving: "", states: new Map() };
+const SBX_TABS = [["overview", "Overview"], ["terminal", "Terminal"], ["files", "Files"]];
+const SBX_SORT = { name: (s) => s.id, status: (s) => sbx.states.get(s.id) || "", provider: (s) => sbxName(s.provider), image: (s) => s.image || "", created: (s) => s.created || 0 };
+const sbxName = (id) => sbx.providers.find((p) => p.id === id)?.name || id;
+const sbxOf = (id) => sbx.items?.find((s) => s.id === id);
+/* Its state, asked of its provider once per list: a hosted sandbox ends when its time runs out. */
+const SBX_STATE = { starting: [tr("Starting"), "paused"], running: [tr("Running"), "running"], paused: [tr("Paused"), "paused"], stopped: [tr("Stopped"), ""], gone: [tr("Stopped"), ""] };
+const sbxPill = (id) => { const [w, cls] = SBX_STATE[sbx.states.get(id)] || []; return w ? `<span class="pill ${cls}">${w}</span>` : '<span class="muted">—</span>'; };
+const sbxUp = (id) => !["stopped", "gone"].includes(sbx.states.get(id));
+/* i18n */ void [tr("Sandboxes"), tr("sandboxes"), tr("API key"), tr("Team ID"), tr("Project ID"), tr("Bridge URL"), tr("Bridge token")];
+
+function sbxEvent(e) {
+  if (e.type === "sandboxes") {
+    sbx.error = e.error || "";
+    if (!e.error) {
+      sbx.items = e.sandboxes || []; sbx.providers = e.providers || [];
+      for (const s of sbx.items) if (!sbx.states.has(s.id)) { sbx.states.set(s.id, ""); send("sandboxstate", { value: { id: s.id } }); }
+    }
+    if (sbx.detail && sbx.items && !sbxOf(sbx.detail.id)) sbxClose();
+    for (const id of sbx.terms.keys()) if (sbx.items && !sbxOf(id)) sbx.terms.delete(id);
+    // A new sandbox opens once the list has it (the list comes after the word it was made).
+    if (sbx.opening && sbxOf(sbx.opening)) { const id = sbx.opening; sbx.opening = ""; if (ui.view === "sandboxes" && !sbx.detail) return sbxOpen(id, "terminal"); }
+  } else if (e.type === "sandboxop") {
+    if (e.op === "create") { sbx.creating = ""; if (!e.error && e.id) sbx.opening = e.id; }
+    if (e.op === "provider") { sbx.saving = ""; if (!e.error) { sbx.edit = ""; toast("ok", tr("Saved")); } }
+    if (e.error) toast("error", e.error);
+  } else if (e.type === "sandboxexec") return sbxFinish(e);
+  else if (e.type === "sandboxstate") sbx.states.set(e.id, e.state);
+  else if (e.type === "sandboxfiles") {
+    const d = sbx.detail;
+    if (d?.id === e.id && d.files.path === e.path) Object.assign(d.files, { entries: e.entries || null, error: e.error || "" });
+  } else if (e.type === "sandboxpreview") {
+    const f = sbx.detail?.id === e.id && sbx.detail.files;
+    if (f && f.selected === e.path) f.preview = e;
+  }
+  if (ui.view === "sandboxes" || (ui.view === "settings" && prefs.tab === "sandboxes")) render();
+  else $("n-sandboxes").textContent = sbx.items?.length ?? "";
+}
+
+function renderSandboxes() {
+  if (sbx.detail) return renderSandbox();
+  const c = $("content");
+  if (sbx.items === null) {
+    const [h, p] = sbx.error ? [tr("Couldn't list the sandboxes"), esc(sbx.error)] : [tr("Loading…"), ""];
+    return setHTML(c, `<div class="empty"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH.shieldcheck}"/></svg><h3>${h}</h3><p>${p}</p></div></div>`);
+  }
+  if (!kept("sandboxes").length) return renderEmpty("sandboxes");
+  const items = sortBy(listed("sandboxes"), "sandboxes", SBX_SORT);
+  if (!items.length) return noMatch();
+  table([[tr("Name"), "", "name"], [tr("Status"), "col-state", "status"], [tr("Provider"), "", "provider"], [tr("Image"), "", "image"], [tr("Created"), "", "created"]], items.map((s) => `<tr class="row${chosen("sandboxes", s)}" data-key="${esc(s.id)}" data-rowopen="sandbox"${pickAt("sandboxes", s)}>
+    ${pickCell("sandboxes", s)}<td><div class="name">${tile(null, "shieldcheck")}<span class="link mono">${esc(s.id)}</span></div></td>
+    <td class="col-state">${sbxPill(s.id)}</td>
+    <td>${esc(sbxName(s.provider))}</td>
+    <td class="mono muted">${s.image ? esc(s.image) : `<span class="muted">${tr("Default")}</span>`}</td>
+    <td class="muted">${s.created ? ago(s.created) : ""}</td>
+    <td class="actions"><div class="acts-row">${ibtn("trash", tr("Delete"), `data-sbxdel="${esc(s.id)}"`, "danger")}</div></td></tr>`), "sandboxes");
+}
+
+function sbxOpen(id, tab = "overview") {
+  sbx.detail = { id, tab: "overview", files: { path: "/", entries: null, error: "", selected: "", preview: null } };
+  send("sandboxstate", { value: { id } });
+  sbxTab(tab);
+  $("content").scrollTop = 0;
+}
+function sbxClose() { sbx.detail = null; }
+function sbxTab(tab) {
+  const d = sbx.detail;
+  d.tab = tab;
+  if (tab === "files" && !d.files.entries) sbxBrowse(d.files.path);
+  if (tab === "terminal") sbxProbe(d.id);
+  render();
+  if (tab === "terminal") requestAnimationFrame(() => sbxTerm(d.id).el.querySelector("input").focus());
+}
+function sbxBrowse(path) {
+  const d = sbx.detail;
+  Object.assign(d.files, { path, entries: null, error: "", selected: "", preview: null });
+  send("sandboxfiles", { value: { id: d.id, path } });
+  render();
+}
+function sbxDelete(id) {
+  confirmRemove(tr("Delete {what}?", { what: `<span class="mono">${esc(id)}</span>` }), tr("This can't be undone."), tr("Delete"), () => {
+    if (sbx.detail?.id === id) sbxClose();
+    sbx.items = sbx.items.filter((s) => s.id !== id);
+    send("sandboxdestroy", { value: { id } });
+    render();
+  });
+}
+
+function renderSandbox() {
+  const d = sbx.detail, s = sbxOf(d.id);
+  if (!s) { sbxClose(); return render(); }
+  setHTML($("title"), `<span class="crumb"><button data-sbxback>${tr("Sandboxes")}</button><span aria-hidden="true">›</span><span>${esc(s.id)}</span></span>`);
+  const tabs = SBX_TABS.map(([id, label]) => `<button data-sbxtab="${id}" aria-current="${d.tab === id}">${tr(label)}</button>`).join("");
+  const heading = `<div class="dhead">${tile(null, "shieldcheck")}
+      <div class="who"><b class="mono">${esc(s.id)}</b><span class="muted">${tr("Sandbox on {provider}", { provider: esc(sbxName(s.provider)) })}${s.image ? ` · <span class="mono">${esc(s.image)}</span>` : ""}</span></div>${sbxPill(s.id)}</div>
+    <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">${btn(tr("Delete"), `data-sbxdel="${esc(s.id)}"`, "danger")}</span></div>`;
+  const content = $("content");
+  let body = $("dbody");
+  if (body?.parentNode === content && body.dataset.sbx === s.id) {
+    if (heading !== body._head) { morphBefore(content, body, heading); body._head = heading; }
+  } else {
+    content.innerHTML = `${heading}<div id="dbody" data-sbx="${esc(s.id)}"></div>`;
+    body = $("dbody");
+    body._head = heading;
+  }
+  if (d.tab === "terminal") {
+    const t = sbxTerm(s.id);
+    // An ended sandbox runs nothing more: its commands stay, the prompt goes.
+    t.el.querySelector("form").hidden = !sbxUp(s.id);
+    if (body.dataset.tab === "terminal" && t.el.parentNode === body) return;
+    body.dataset.tab = "terminal"; body._html = "";
+    body.innerHTML = `<div class="logbar"><span class="muted">${tr("Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.", { sh: '<span class="mono">sh -c</span>', name: `<span class="mono">${esc(s.id)}</span>`, cd: '<span class="mono">cd</span>' })}</span></div>`;
+    body.append(t.el);
+    t.el.scrollTop = t.el.scrollHeight;
+    return;
+  }
+  const html = d.tab === "files" ? sbxFiles(d, s) : `<dl class="kv">
+      <dt>${tr("Status")}</dt><dd>${sbxPill(s.id)}</dd>
+      <dt>${tr("Provider")}</dt><dd>${esc(sbxName(s.provider))}</dd>
+      <dt>${tr("Image")}</dt><dd>${s.image ? `<span class="mono">${esc(s.image)}</span>` : tr("Default")}</dd>
+      <dt>${tr("Created")}</dt><dd>${s.created ? `${ago(s.created)} <span class="muted">· ${esc(new Date(s.created * 1000).toLocaleString())}</span>` : "—"}</dd>
+      <dt>${tr("ID")}</dt><dd><span class="mono">${esc(s.id)}</span></dd></dl>`;
+  if (body.dataset.tab === d.tab && (html === body._html || hasSelectionIn(body))) return;
+  if (body.dataset.tab === d.tab) morph(body, html); else { body.dataset.tab = d.tab; body.innerHTML = html; }
+  body._html = html;
+}
+
+/* Files: a folder's row opens it, a file's row previews it, as in a container's Files. */
+function sbxFiles(d, s) {
+  const f = d.files, parts = f.path.split("/").filter(Boolean);
+  const crumbs = [`<button data-sbxdir="/">${esc(s.id)}</button>`, ...parts.map((p, i) => `/<button data-sbxdir="/${esc(parts.slice(0, i + 1).join("/"))}">${esc(p)}</button>`)].join("");
+  const join = (n) => `${f.path.replace(/\/$/, "")}/${n}`;
+  const icon = (dir) => `<svg viewBox="0 0 256 256"><path d="${dir
+    ? "M216 72h-84.7L104 44.7A15.9 15.9 0 0 0 92.7 40H40a16 16 0 0 0-16 16v144.6A15.4 15.4 0 0 0 39.4 216h177.5a15.1 15.1 0 0 0 15.1-15.1V88A16 16 0 0 0 216 72Z"
+    : "M213.7 82.3l-56-56A8.1 8.1 0 0 0 152 24H56a16 16 0 0 0-16 16v176a16 16 0 0 0 16 16h144a16 16 0 0 0 16-16V88a8.1 8.1 0 0 0-2.3-5.7ZM160 51.3 188.7 80H160Z"}"/></svg>`;
+  const list = f.error ? `<p class="muted">${esc(f.error)}</p>`
+    : !f.entries ? `<p class="muted">${tr("Loading…")}</p>`
+    : !f.entries.length ? `<p class="muted">${tr("This folder is empty.")}</p>`
+    : `<table class="files"><thead><tr><th>${tr("Name")}</th><th class="r">${tr("Size")}</th><th>${tr("Modified")}</th></tr></thead><tbody>${f.entries.map((e) => {
+        const p = join(e.name), attr = e.dir ? `data-sbxdir="${esc(p)}"` : `data-sbxfile="${esc(p)}" aria-selected="${f.selected === p}"`;
+        return `<tr class="row" ${attr}><td><div class="fname${e.dir ? " dir" : ""}">${icon(e.dir)}<span>${esc(e.name)}</span></div></td>
+          <td class="r num muted">${e.dir ? "—" : size(e.size)}</td><td class="muted">${e.mtime ? ago(e.mtime) : ""}</td></tr>`;
+      }).join("")}</tbody></table>`;
+  const pv = f.preview;
+  const preview = f.selected ? `<div class="preview-pane"><div class="filebar"><span class="mono clip" style="flex:1">${esc(f.selected)}</span>${btn(tr("Save to Downloads"), `data-sbxsave="${esc(f.selected)}"`)}</div>
+    <div class="console">${!pv ? `<span class="quiet">${tr("Loading…")}</span>` : pv.error ? `<span class="err">${esc(pv.error)}</span>` : pv.binary ? `<span class="quiet">${tr("This file is binary or larger than 256 KB.")} ${tr("Use Save to Downloads to open it.")}</span>` : esc(pv.text)}</div></div>` : "";
+  return `<div class="filebar"><div class="crumbs">${crumbs}</div></div><div class="fileview${f.selected ? " with-preview" : ""}"><div>${list}</div>${preview}</div>`;
+}
+function sbxPreview(path) {
+  const d = sbx.detail, f = d.files, e = f.entries?.find((x) => join2(f.path, x.name) === path);
+  Object.assign(f, { selected: path, preview: e && e.size > 256 * 1024 ? { binary: true } : null });
+  if (!f.preview) send("sandboxpreview", { value: { id: d.id, path } });
+  render();
+}
+const join2 = (dir, n) => `${dir.replace(/\/$/, "")}/${n}`;
+
+/* Terminal: a container's, kept for each sandbox so switching between them keeps each one's commands. */
+function sbxTerm(id) {
+  let t = sbx.terms.get(id);
+  if (t) return t;
+  const el = document.createElement("div");
+  el.className = "term";
+  el.innerHTML = `<div class="console" tabindex="0"></div><form><span></span><input spellcheck="false" autocomplete="off" aria-label="${tr("Command to run in the sandbox")}"></form>`;
+  t = { id, el, out: el.firstElementChild, input: el.querySelector("input"), history: [], at: 0, user: "", host: "", cwd: "", probed: "" };
+  el.addEventListener("click", () => { if (!getSelection().toString()) t.input.focus(); });
+  el.querySelector("form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const cmd = t.input.value.trim();
+    t.input.value = "";
+    if (!cmd) return;
+    if (cmd === "clear") { t.out.textContent = ""; t.at = t.history.length; return; }
+    t.history.push(cmd);
+    while (t.history.length > TERM_HISTORY_MAX) t.history.shift();
+    t.at = t.history.length;
+    const block = document.createElement("div"), path = wrapped(t, cmd);
+    block.dataset.pending = path;
+    block.innerHTML = `<div class="cmd"><span class="ps1"></span><span class="typed"></span></div><div class="body quiet">${tr("running…")}</div>`;
+    block.querySelector(".ps1").textContent = sbxPs1(t);
+    block.querySelector(".typed").textContent = cmd;
+    t.out.append(block);
+    el.scrollTop = el.scrollHeight;
+    send("sandboxexec", { value: { id, cmd: path } });
+  });
+  t.input.addEventListener("keydown", (ev) => {
+    if (!["ArrowUp", "ArrowDown"].includes(ev.key)) return;
+    ev.preventDefault();
+    t.at = Math.max(0, Math.min(t.history.length, t.at + (ev.key === "ArrowUp" ? -1 : 1)));
+    t.input.value = t.history[t.at] ?? "";
+  });
+  sbx.terms.set(id, t);
+  sbxPrompt(t);
+  return t;
+}
+const sbxPs1 = (t) => `${t.user || "root"}@${t.host || t.id}:${t.cwd || "/"}${(t.user || "root") === "root" ? "#" : "$"} `;
+function sbxPrompt(t) { t.el.querySelector("form span").textContent = sbxPs1(t); }
+function sbxProbe(id) {
+  const t = sbxTerm(id);
+  if (t.probed) return;
+  t.probed = wrapped(t, ":");
+  send("sandboxexec", { value: { id, cmd: t.probed } });
+}
+function sbxFinish(e) {
+  const t = sbx.terms.get(e.id);
+  if (!t) return;
+  // The prompt's marker ends what the command wrote to stdout; its errors come apart, after.
+  let output = String(e.stdout || "").replace(/\r\n/g, "\n");
+  const at = output.lastIndexOf(PS1_MARK);
+  if (at >= 0) {
+    const [user, host, cwd] = output.slice(at + 1).split("\x1f");
+    Object.assign(t, { user: (user || "").trim(), host: (host || "").trim(), cwd: (cwd || "").trim() });
+    output = output.slice(0, at).replace(/\n$/, "");
+    sbxPrompt(t);
+  }
+  const err = String(e.stderr || "").replace(/\r\n/g, "\n");
+  if (err) output += (output && !output.endsWith("\n") ? "\n" : "") + err;
+  const block = [...t.out.querySelectorAll("[data-pending]")].find((b) => b.dataset.pending === e.cmd);
+  if (!block || e.cmd === t.probed) return;
+  const follow = t.el.scrollHeight - t.el.scrollTop - t.el.clientHeight < 32;
+  block.removeAttribute("data-pending");
+  const body = block.querySelector(".body");
+  body.className = "body";
+  body.textContent = output.replace(ansi, "").replace(/\n$/, "");
+  if (e.code !== 0) {
+    const x = document.createElement("div");
+    x.className = "exit";
+    x.textContent = `exit ${e.code}`;
+    block.append(x);
+  }
+  if (follow) t.el.scrollTop = t.el.scrollHeight;
+}
+
+/* New sandbox: which provider, and an image if not the provider's own. */
+function sbxNew() {
+  const ready = sbx.providers.filter((p) => p.ready);
+  if (!ready.length || sbx.creating) return;
+  const pick = ready.some((p) => p.id === sbx.last) ? sbx.last : ready[0].id;
+  const scrim = document.createElement("div");
+  scrim.className = "scrim";
+  scrim.innerHTML = `<form class="dialog" role="dialog" aria-modal="true" aria-labelledby="sbx-new-title">
+      <h3 id="sbx-new-title">${tr("New sandbox")}</h3>
+      <div class="pxgrid">
+        <label class="pxf"><span>${tr("Provider")}</span><select class="field" id="sbx-provider">${ready.map((p) => `<option value="${esc(p.id)}"${p.id === pick ? " selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+        <label class="pxf"><span>${tr("Image")}</span><input class="field mono" id="sbx-image" placeholder="${tr("The provider's default")}" spellcheck="false" autocomplete="off"></label>
+      </div>
+      <div class="row-end"><button class="btn" type="button" data-sbxsettings>${tr("Settings")}</button>
+        <span><button class="btn" type="button" data-close>${tr("Cancel")}</button> <button class="btn primary" type="submit">${tr("Create")}</button></span></div>
+    </form>`;
+  document.body.append(scrim);
+  const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (ev) => { if (ev.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  scrim.addEventListener("click", (ev) => {
+    if (ev.target === scrim || ev.target.closest("[data-close]")) return close();
+    if (ev.target.closest("[data-sbxsettings]")) { close(); sbxSettings(); }
+  });
+  scrim.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const provider = $("sbx-provider").value, image = $("sbx-image").value.trim();
+    sbx.creating = sbx.last = provider;
+    send("sandboxcreate", { value: { provider, image: image || null } });
+    close();
+    render();
+  });
+  $("sbx-image").focus();
+}
+const sbxNewBtn = () => `<button class="btn primary" data-sbxnew${sbx.creating || !sbx.providers.some((p) => p.ready) ? " disabled" : ""}>${svgOf("shieldcheck")}<span class="hlbl">${sbx.creating ? tr("Creating…") : tr("New sandbox")}</span></button>`;
+function sbxSettings() { prefs.tab = "sandboxes"; send("sandboxes"); show("settings"); }
+
+/* Settings → Sandboxes: each provider, ready or not, and its fields. A key is
+   never sent back: its field says it's saved, and typing replaces it. */
+function sandboxesPane() {
+  const head = `<h3>${tr("Sandboxes")}</h3><p class="muted">${tr("Sandboxes run on Kiri's engine, or on a provider you set up here. Keys stay on this computer and go only to their provider.")}</p>`;
+  if (!sbx.items) return `<div class="pane">${head}<p class="muted">${sbx.error ? esc(sbx.error) : tr("Loading…")}</p></div>`;
+  const rows = sbx.providers.map((p) => {
+    const open = sbx.edit === p.id, busy = sbx.saving === p.id, dis = busy ? " disabled" : "";
+    const what = !p.fields.length ? tr("Uses Kiri's engine: nothing to set up.") : p.ready ? tr("Ready") : tr("Not set up");
+    const row = `<div class="pref"><span class="t reg-t">${tile(null, "shieldcheck")}${esc(p.name)}</span><span class="d">${p.ready ? `<span class="pill running">${what}</span>` : what}</span>
+      ${p.fields.length && !open ? `<button class="btn regout" data-sbxedit="${esc(p.id)}">${p.ready ? tr("Edit") : tr("Set up")}</button>` : ""}</div>`;
+    if (!open) return row;
+    return `${row}<div class="regform" data-sbxform="${esc(p.id)}"><div class="pxgrid">${p.fields.map((f) => `<label class="pxf"><span>${tr(f.label)}</span>
+        <input class="field${f.secret ? "" : " mono"}" data-sbxf="${esc(f.name)}" type="${f.secret ? "password" : "text"}" spellcheck="false" autocomplete="off"${f.secret ? ` placeholder="${f.set ? tr("Saved: type to replace") : ""}"` : ` value="${esc(f.value || "")}"`}${dis}></label>`).join("")}</div>
+      <div class="res-foot"><span style="flex:1"></span><button class="btn" data-sbxcancel${dis}>${tr("Cancel")}</button><button class="btn primary" data-sbxkeep="${esc(p.id)}"${dis}>${busy ? tr("Saving…") : tr("Save")}</button></div></div>`;
+  }).join("");
+  return `<div class="pane">${head}${rows}</div>`;
+}
+
+$("content").addEventListener("click", (ev) => {
+  const t = (sel) => ev.target.closest(sel);
+  let el;
+  if (ui.view === "settings") {
+    if ((el = t("[data-sbxedit]"))) { sbx.edit = el.dataset.sbxedit; render(); document.querySelector("[data-sbxform] input")?.focus(); }
+    else if (t("[data-sbxcancel]")) { sbx.edit = ""; render(); }
+    else if ((el = t("[data-sbxkeep]"))) {
+      const fields = {};
+      for (const i of el.closest("[data-sbxform]").querySelectorAll("input[data-sbxf]")) if (i.type !== "password" || i.value) fields[i.dataset.sbxf] = i.value.trim();
+      sbx.saving = el.dataset.sbxkeep;
+      send("sandboxprovider", { value: { id: sbx.saving, fields } });
+      render();
+    }
+    return;
+  }
+  if (ui.view !== "sandboxes") return;
+  if (t("[data-sbxnew]")) sbxNew();
+  else if ((el = t("[data-sbxdel]"))) sbxDelete(el.dataset.sbxdel);
+  else if ((el = t("[data-sbxtab]"))) sbxTab(el.dataset.sbxtab);
+  else if ((el = t("[data-sbxdir]"))) sbxBrowse(el.dataset.sbxdir);
+  else if ((el = t("[data-sbxfile]"))) sbxPreview(el.dataset.sbxfile);
+  else if ((el = t("[data-sbxsave]"))) send("sandboxsave", { value: { id: sbx.detail.id, path: el.dataset.sbxsave } });
+});
+$("title").addEventListener("click", (ev) => { if (ev.target.closest("[data-sbxback]")) { sbxClose(); render(); } });
+$("hright").addEventListener("click", (ev) => { if (ui.view === "sandboxes" && ev.target.closest("[data-sbxnew]")) sbxNew(); });
+send("sandboxes");
+
 function renderUsb() {
   renderUsbBody(usbBanner());
 }
@@ -8845,10 +9165,11 @@ function render() {
   $("n-images").textContent = kept("images").length;
   $("n-volumes").textContent = kept("volumes").length;
   $("n-networks").textContent = kept("networks").length;
+  $("n-sandboxes").textContent = sbx.items ? kept("sandboxes").length : "";
   // Builds is not in the sidebar on Windows.
   const nBuilds = $("n-builds"); if (nBuilds) nBuilds.textContent = ui.bl.items ? ui.bl.items.length : "";
   // The strip's search narrows the list on screen; it names what it searches.
-  $("gq").placeholder = ["containers", "images", "volumes", "networks", "builds", "pods", "services"].includes(v) && !ui.detail && !ui.imgd ? tr("Search {view}…", { view: tr(v) }) : v === "compose" && !cmp.open && !ui.detail ? tr("Search {view}…", { view: "Compose" }) : tr("Search Kiri…");
+  $("gq").placeholder = ["containers", "images", "volumes", "networks", "builds", "pods", "services", "sandboxes"].includes(v) && !ui.detail && !sbx.detail && !ui.imgd ? tr("Search {view}…", { view: tr(v) }) : v === "compose" && !cmp.open && !ui.detail ? tr("Search {view}…", { view: "Compose" }) : tr("Search Kiri…");
   /* i18n */ void [tr("containers"), tr("images"), tr("volumes"), tr("networks"), tr("builds"), tr("pods"), tr("services")];
   // A connection's pane belongs to the Share view; any other view takes the page back.
   if (v !== "share") { $("sh-pane")?.remove(); $("content").hidden = false; shPwClose(); }
@@ -8856,6 +9177,8 @@ function render() {
   if (v === "share") return renderShare();
   // The devices are the computer's: listed whether the engine runs or not.
   if (v === "usb") return renderUsb();
+  // Hosted sandboxes need no engine: listed whether it runs or not.
+  if (v === "sandboxes") return renderSandboxes();
   if (ui.storage?.state === "unavailable") return renderStorageUnavailable();
   if (ui.vm === "stopped") return renderEmpty("stopped");
   if ((v === "containers" || v === "compose") && ui.detail) {
@@ -10168,6 +10491,7 @@ window.kiri = {
       case "pull": pullEvent(e); break;
       case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": cmpEvent(e); break;
       case "usb": usbList(e); break;
+      case "sandboxes": case "sandboxop": case "sandboxexec": case "sandboxfiles": case "sandboxpreview": case "sandboxstate": sbxEvent(e); break;
       case "usbdone": usbDone(e); break;
       case "plugins": case "plugin-result": case "plugin-notice": case "plugin-refresh": case "plugin-prompt": case "plugin-activity": case "plugin-settings-error": case "plugin-settings-saved": case "plugin-catalog":
         window.KIRI_PLUGINS?.onEvent(e); break;
@@ -10537,7 +10861,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-g]"))) projectAsk(el.dataset.project, el.dataset.g);
   else if ((el = t("[data-group]"))) toggleGroup(el);
   else if (composeClick(t)) {}
-  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") { send("storage"); send("diskusage"); } if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); send("diskusage"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
+  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") { send("storage"); send("diskusage"); } if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); send("diskusage"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); if (prefs.tab === "sandboxes") send("sandboxes"); render(); }
   else if (t("[data-stpick]")) { ui.stErr = ""; send("storagepick"); }
   else if (t("[data-streclaimdismiss]")) { setStReclaimDismissed(ui.storage?.reclaimable || 0); render(); }
   else if (t("[data-streclaim]")) {
@@ -10645,7 +10969,7 @@ $("content").addEventListener("click", (ev) => {
   // Anywhere else on a row opens its page, unless the click was on a control
   // or ended a text selection (copying an ID shouldn't navigate).
   else if ((el = t("tr[data-rowopen]")) && !t("button, a, input, select, label, .acts-row, .sh-ico, .shc") && !String(window.getSelection())) {
-    if (el.dataset.rowopen === "detail") openDetail(el.dataset.key); else openImage(el.dataset.key);
+    if (el.dataset.rowopen === "detail") openDetail(el.dataset.key); else if (el.dataset.rowopen === "sandbox") sbxOpen(el.dataset.key); else openImage(el.dataset.key);
   }
   else if ((el = t("[data-scan]"))) chooseScanner(el.dataset.scan);
   else if ((el = t("[data-scanat]"))) { const x = ui.scans.get(el.dataset.scanimg); x.open = +el.dataset.scanat; x.error = null; ui.scanf = { sev: "", fix: false, own: false }; if (x.result?.scanned !== x.open) send("scanopen", { name: el.dataset.scanimg, id: el.dataset.scanat }); rerenderScan(); }
@@ -13273,6 +13597,13 @@ const LISTS = {
     remove: (p) => send("k8s", { action: "delete", value: { ns: p.ns, pod: p.name } }), bulk: [["Delete", "trash", "danger", () => true]],
   },
   services: { all: () => k8s.services, key: (s) => `${s.ns}/${s.name}`, name: (s) => s.name, hit: (s) => match(s.name, s.ns, s.type), noun: "services" },
+  sandboxes: {
+    all: () => sbx.items || [], key: (s) => s.id, name: (s) => s.id, hit: (s) => match(s.id, sbxName(s.provider), s.image), noun: "sandboxes",
+    // A tab for each provider that has one.
+    state: (s) => s.provider, get tabs() { return sbx.providers.map((p) => [p.id, p.name, ""]); },
+    remove: (s) => send("sandboxdestroy", { value: { id: s.id } }), bulk: [["Delete", "trash", "danger", () => true]],
+    primary: () => sbxNewBtn(),
+  },
   // Compose: its projects' containers, as Containers has them, with no boxes (no Delete: the file says what runs).
   compose: {
     all: () => ui.containers.filter(cmpOf), key: (c) => c.Id, name: cname, hit: (c) => matchContainer(c) || match(cmpOf(c)), noun: "containers",
@@ -13297,6 +13628,8 @@ const pickables = (v) => { const L = LISTS[v]; return L.bulk ? listed(v).filter(
 const picks = (v) => (ui.pick.view === v ? ui.pick.keys : new Set());
 /* A list showing, not one thing's page and not an empty or stopped state. */
 function listPage(v = ui.view) {
+  // Sandboxes on a hosted provider need no engine.
+  if (v === "sandboxes") return !sbx.detail && sbx.items !== null;
   if (!LISTS[v] || ui.vm === "stopped") return false;
   if (v === "containers") return !ui.detail;
   if (v === "images") return !ui.imgd;

@@ -213,6 +213,10 @@ fn container_may(method: &str, path: &str) -> bool {
         return false;
     }
     let kiri = path == "/kiri" || path.starts_with("/kiri/");
+    // Sandboxes run on the user's provider accounts: not even a GET from a container.
+    if super::sandboxes::owns(path) {
+        return false;
+    }
     !kiri || matches!(method, "GET" | "HEAD") || CONTAINER_MAY.contains(&(method, path))
 }
 
@@ -247,6 +251,9 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
     }
     let p = req.path.as_str();
     let m = req.method.as_str();
+    if super::sandboxes::owns(p) {
+        return super::sandboxes::route(req, w);
+    }
     // Kiri's own endpoints that change something are for this machine's
     // programs (caller.rs), not for a container given the socket.
     if *caller == Caller::Container && !container_may(m, p) {
@@ -8076,6 +8083,8 @@ mod tests {
         assert!(!container_may("PATCH", "/kiri/anything/new"));
         assert!(!container_may("POST", "/kiri"));
         assert!(container_may("POST", "/containers/create") && container_may("GET", "/kiri/registries") && container_may("HEAD", "/kiri/registries"));
+        // Sandboxes act on the user's provider accounts: closed to containers, reads included.
+        assert!(!container_may("GET", "/kiri/sandboxes") && !container_may("GET", "/kiri/sandboxes/sbx_0000000000000000/file") && !container_may("GET", "/kiri/sandbox-providers"));
         // The reader itself: arms of several methods are read as each, and
         // a /kiri path it cannot read stops the test.
         let read = kiri_routes("        (\"POST\" | \"DELETE\", \"/kiri/x\") => {}\n        (\"GET\" | \"HEAD\", p) if p.strip_prefix(\"/kiri/y/\").is_some() => {\n            go(p.strip_prefix(\"/kiri/y/\"));\n        }");

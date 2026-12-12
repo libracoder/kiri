@@ -1,0 +1,19 @@
+[package]
+name = "kiri-sandbox"
+description = "One API over agent-sandbox providers: the adapter trait, the sandbox service and the conformance suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# kiri-image: the TLS agent (system roots, proxies) and base64 the rest of Kiri uses.
+# flate2: Vercel takes files as a gzipped tar.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+kiri-image = { path = "../kiri-image" }
+serde_json = "1"
+tar = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+
+[lints]
+workspace = true

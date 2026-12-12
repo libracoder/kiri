@@ -1,0 +1,21 @@
+// Kiri's sandbox bridge for Cloudflare; the token is a secret: `wrangler secret put KIRI_BRIDGE_TOKEN`.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kiri-sandbox-bridge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-07",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "SANDBOX", "class_name": "KiriSandbox" }]
+  },
+  "containers": [
+    {
+      "class_name": "KiriSandbox",
+      "scheduling_policy": "durable_object",
+      "images": { "sandbox": { "dockerfile": "./Dockerfile" } }
+    }
+  ],
+  "exports": {
+    "KiriSandbox": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

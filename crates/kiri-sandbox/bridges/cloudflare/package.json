@@ -1,0 +1,15 @@
+{
+  "name": "kiri-sandbox-bridge",
+  "private": true,
+  "description": "Kiri's sandbox bridge for Cloudflare: Sandbox SDK containers behind the HTTP every bridge speaks",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@cloudflare/sandbox": "1.0.3"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.1"
+  },
+  "type": "module"
+}

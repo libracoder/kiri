@@ -1153,6 +1153,7 @@ dependencies = [
  "kiri-api-proto",
  "kiri-image",
  "kiri-proto",
+ "kiri-sandbox",
  "kiri-share-proto",
  "kiri-vmm",
  "kiri-zstd",
@@ -1233,6 +1234,17 @@ dependencies = [
 [[package]]
 name = "kiri-proto"
 version = "0.0.0"
+
+[[package]]
+name = "kiri-sandbox"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "kiri-image",
+ "serde_json",
+ "tar",
+ "ureq",
+]
 
 [[package]]
 name = "kiri-share-proto"

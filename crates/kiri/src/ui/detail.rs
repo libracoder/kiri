@@ -25,7 +25,7 @@ static STATS: Mutex<Option<UnixStream>> = Mutex::new(None);
 static STATS_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// A file preview's limit; larger files open in Finder instead.
-const PREVIEW_MAX: u64 = 256 * 1024;
+pub const PREVIEW_MAX: u64 = 256 * 1024;
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
@@ -345,15 +345,21 @@ fn read_text(name: &str, path: &str) -> io::Result<Option<String>> {
 pub fn download(name: &str, path: &str) -> io::Result<PathBuf> {
     let from = shown_path(name, path)?;
     let file = from.file_name().ok_or_else(|| io::Error::other("not a file"))?.to_owned();
+    let to = free_download(&file)?;
+    std::fs::copy(&from, &to)?;
+    Ok(to)
+}
+
+/// Where `file` goes in ~/Downloads without replacing one there: `name 2.ext`, then 3…
+pub fn free_download(file: &std::ffi::OsStr) -> io::Result<PathBuf> {
     let downloads = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?.join("Downloads");
-    let mut to = downloads.join(&file);
-    let (stem, ext) = (Path::new(&file).file_stem().unwrap_or_default().to_string_lossy().into_owned(), Path::new(&file).extension().map(|e| format!(".{}", e.to_string_lossy())));
+    let mut to = downloads.join(file);
+    let (stem, ext) = (Path::new(file).file_stem().unwrap_or_default().to_string_lossy().into_owned(), Path::new(file).extension().map(|e| format!(".{}", e.to_string_lossy())));
     let mut n = 2;
     while to.exists() {
         to = downloads.join(format!("{stem} {n}{}", ext.as_deref().unwrap_or("")));
         n += 1;
     }
-    std::fs::copy(&from, &to)?;
     Ok(to)
 }
 

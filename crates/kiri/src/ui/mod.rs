@@ -54,6 +54,7 @@ mod k8s;
 mod lastlogs;
 mod storage_prune;
 mod logins;
+mod sandboxes;
 mod weblogin;
 mod needs;
 mod sharing;
@@ -3952,6 +3953,11 @@ fn handle_with(
         }
         "logsstop" => {
             detail::stop_logs();
+            Ok(())
+        }
+        // Sandboxes: the list, create, a state, a command, a folder, a file, destroy, a provider's settings.
+        "sandboxes" | "sandboxcreate" | "sandboxdestroy" | "sandboxexec" | "sandboxfiles" | "sandboxpreview" | "sandboxsave" | "sandboxprovider" | "sandboxstate" => {
+            sandboxes::handle(&msg.cmd, &msg.value);
             Ok(())
         }
         // Registries signed in to, signing in (checked by the engine
