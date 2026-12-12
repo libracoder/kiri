@@ -1001,7 +1001,8 @@ fn stop_logs_inner(clear_paused: bool) {
 }
 
 pub(crate) fn pause_logs() {
-    if let Some((ns, pod, container)) = ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let active_logs = ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((ns, pod, container)) = active_logs {
         *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((ns, pod, container, now()));
         stop_logs_inner(false);
     }
@@ -1121,6 +1122,31 @@ mod tests {
                 ("DELETE".into(), "/containers/kiri-k8s?force=1&v=1".into()),
                 ("DELETE".into(), "/volumes/kiri-k8s?force=1".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn pause_logs_with_active_pod_log_does_not_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        *super::PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *super::ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(("default".into(), "web-0".into(), "nginx".into()));
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            super::pause_logs();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("k8s::pause_logs deadlocked on ACTIVE_LOGS mutex");
+
+        assert!(super::ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        let paused = super::PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        assert_eq!(
+            paused.map(|(ns, pod, c, _)| (ns, pod, c)),
+            Some(("default".into(), "web-0".into(), "nginx".into()))
         );
     }
 }

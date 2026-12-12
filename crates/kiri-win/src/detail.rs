@@ -250,11 +250,13 @@ fn stop_stats_inner(clear_paused: bool) {
 /// the tray (`SW_HIDE`), remembering which container tab had them open so
 /// `resume_streams()` seamlessly reconnects when the window is shown again.
 pub fn pause_streams() {
-    if let Some(id) = ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    let active_logs = ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(id) = active_logs {
         *PAUSED_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, unix_secs()));
         stop_logs_inner(false);
     }
-    if let Some(id) = ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    let active_stats = ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(id) = active_stats {
         *PAUSED_STATS.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
         stop_stats_inner(false);
     }
@@ -527,7 +529,37 @@ pub fn terminal(name: &str, pipe: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_filename;
+    use std::sync::{PoisonError, mpsc};
+    use std::time::Duration;
+
+    use super::{ACTIVE_LOGS, ACTIVE_STATS, PAUSED_LOGS, PAUSED_STATS, pause_streams, safe_filename};
+
+    #[test]
+    fn pause_streams_with_active_logs_and_stats_does_not_deadlock() {
+        *PAUSED_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *PAUSED_STATS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = Some("cid-logs".into());
+        *ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner) = Some("cid-stats".into());
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            pause_streams();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("pause_streams deadlocked on ACTIVE_LOGS or ACTIVE_STATS mutex");
+
+        assert!(ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner).is_none());
+        assert!(ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner).is_none());
+        assert_eq!(
+            PAUSED_LOGS.lock().unwrap_or_else(PoisonError::into_inner).take().map(|(id, _)| id).as_deref(),
+            Some("cid-logs")
+        );
+        assert_eq!(
+            PAUSED_STATS.lock().unwrap_or_else(PoisonError::into_inner).take().as_deref(),
+            Some("cid-stats")
+        );
+    }
 
     #[test]
     fn filenames_cannot_escape() {

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1363 Windows: drop stream mutex guards before stopping paused logs and stats (unreleased)
+- Fixes: #1363 (closing the Windows window to the tray while container logs, container stats, or Kubernetes pod logs were active deadlocked the UI thread in `WaitOnAddress`: `detail::pause_streams()` and `k8s::pause_logs()` held the temporary `MutexGuard` from `if let Some(...) = ACTIVE_*.lock()....take()` across `stop_*_inner(false)`, which immediately re-locked the same non-reentrant mutex on the same thread. Binds the taken value before `if let` in all three spots so each guard drops before stopping the stream)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/detail.rs::pause_streams_with_active_logs_and_stats_does_not_deadlock`, `crates/kiri-win/src/k8s.rs::pause_logs_with_active_pod_log_does_not_deadlock`
+
 ### #1344 UI: capture Tab and Shift+Tab in the container Terminal prompt (unreleased)
 - Fixes: #1344 (pressing `Tab` or `Shift+Tab` inside the container detail Terminal tab's `#term-in` prompt moved focus out of the prompt to the search bar and other window controls because the keydown listener only intercepted `ArrowUp` and `ArrowDown`. Captures unmodified `Tab` / `Shift+Tab` with `preventDefault()` while letting `Escape` blur the prompt for keyboard navigation)
 - Caused: none known
