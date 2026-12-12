@@ -298,9 +298,11 @@ fn ops(was: Option<Meta>, now: Option<Meta>, new: bool, flags: u32) -> Vec<char>
         (None, Some(_)) if quiet => Vec::new(),
         (None, Some(n)) => if n.dir { Vec::new() } else { vec!['M'] },
         // Folders: a child's change moves a folder's times, which Linux
-        // doesn't report on the folder; only its own mode or owner count.
+        // doesn't report on the folder; only its own mode or owner count,
+        // and another folder taking its name (rm -rf and mkdir, or mv onto
+        // it), which the guest must look up again.
         (Some(w), Some(n)) if n.dir => {
-            if !w.dir {
+            if !w.dir || w.ino != n.ino {
                 vec!['D', 'C']
             } else if (w.mode, w.owner) != (n.mode, n.owner) {
                 vec!['A']
@@ -622,6 +624,8 @@ mod tests {
         // A folder's times move with its children: not reported.
         let d = Meta { dir: true, ..file(0, 1, 1, 0o755).unwrap() };
         assert!(ops(Some(d), Some(Meta { mtime: (9, 0), ctime: (9, 0), ..d }), false, 0).is_empty());
+        // Another folder under its name: the old one deleted, a new one created.
+        assert_eq!(ops(Some(d), Some(Meta { ino: 2, ..d }), false, 0), ['D', 'C']);
         // Here before watching began, first seen now.
         assert_eq!(ops(None, file(1, 1, 1, 0o644), false, 0), ['M']);
     }
@@ -686,6 +690,74 @@ mod tests {
         assert_eq!(k.check(&c, flag::REMOVED), ['D']);
         assert_eq!(k.check(&dir.join("sub").display().to_string(), flag::REMOVED), ['D']);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_replaced_by_another_is_deleted_and_created() {
+        let dir = std::env::temp_dir().join(format!("kiri-watch-dir-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let p = a.display().to_string();
+        let mut k = Known::new();
+        assert_eq!(k.check(&p, flag::CREATED), ['C']);
+        // Its mode alone: attributes.
+        std::fs::set_permissions(&a, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(k.check(&p, 0), ['A']);
+        // `mv b a` onto the empty folder: same name and kind, another folder.
+        std::fs::rename(&b, &a).unwrap();
+        assert_eq!(k.check(&p, flag::RENAMED), ['D', 'C']);
+        assert!(k.check(&p, 0).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_replaced_by_safe_write_rename_is_reported_even_at_same_size() {
+        let dir = std::env::temp_dir().join(format!("kiri-watch-safewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("app.ts");
+        let tmp = dir.join(".app.ts.tmp");
+        let p = target.display().to_string();
+
+        std::fs::write(&target, "same").unwrap();
+        let mut k = Known::new();
+        assert_eq!(k.check(&p, flag::CREATED), ['C', 'M']);
+        assert!(k.check(&p, 0).is_empty());
+
+        // Safe-write rename with identical byte length: new inode must still emit 'M'.
+        std::fs::write(&tmp, "diff").unwrap();
+        std::fs::rename(&tmp, &target).unwrap();
+        assert_eq!(k.check(&p, flag::RENAMED), ['M']);
+        assert!(k.check(&p, 0).is_empty());
+
+        // Pre-existing file never seen by Known before its first safe-write rename.
+        let pre = dir.join("pre.ts");
+        let pre_p = pre.display().to_string();
+        std::fs::write(&pre, "v0").unwrap();
+        let mut k2 = Known::new();
+        k2.since += std::time::Duration::from_secs(3600);
+        std::fs::write(&tmp, "v1").unwrap();
+        std::fs::rename(&tmp, &pre).unwrap();
+        assert_eq!(k2.check(&pre_p, flag::RENAMED), ['C', 'M']);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prefix_confusion_and_poison_paths_outside_roots_are_ignored() {
+        let roots = [root("/Users/a/app", false, 0), root("/opt/work", false, 0)];
+        // Exact prefix collision must never match.
+        assert_eq!(under("/Users/a/app2/file.ts", &roots), None);
+        assert_eq!(under("/opt/work2/file.ts", &roots), None);
+        assert_eq!(under("/opt/work_evil/file.ts", &roots), None);
+        // Paths outside roots are ignored.
+        assert_eq!(under("/etc/passwd", &roots), None);
+        assert_eq!(under("", &roots), None);
+        // Unicode, spaces, and dot-prefixed temp files inside a root stay scoped.
+        assert_eq!(under("/Users/a/app/.app.ts.tmp", &roots).as_deref(), Some("/Users/a/app/.app.ts.tmp"));
+        assert_eq!(under("/Users/a/app/dir with space/café.ts", &roots).as_deref(), Some("/Users/a/app/dir with space/café.ts"));
+        assert_eq!(under("/opt/work/..hidden", &roots).as_deref(), Some("/opt/work/..hidden"));
     }
 
     #[test]

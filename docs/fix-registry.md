@@ -13,6 +13,42 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1073 Guest kernel: replacing a watched file on a macOS bind mount by rename notifies its inotify watch (unreleased)
+- Fixes: #1073 (when an editor on the Mac saved by writing a temp file and renaming it over the target, `/proc/kiri-fsnotify` expired the old dentry and emitted `MODIFY`/`CLOSE_WRITE` only on the replacement inode, leaving single-file inotify watches stuck on the dead old inode forever. `fuse_notify_replaced()` now raises `IN_ATTRIB` and, for directories or `i_nlink <= 1`, `IN_DELETE_SELF` once per inode via `FUSE_I_REPLACED` on `caller_owner` mounts whenever `fuse_dentry_revalidate()` sees a different nodeid, stale inode, or `-ENOENT`, or `fuse_direntplus_link()` sees a replaced/stale entry during `READDIRPLUS`; clears `FUSE_I_REPLACED` on same-inode revalidation; deduplicates `FS_DELETE_SELF` in `kiri_deleted()`; unpins `FUSE_I_CHOWN_PINNED` from #1105 on replaced or Mac-deleted files and directories in both `fuse_notify_replaced()` and `kiri_drop_dentry()`; and invalidates the parent directory's cached readdir snapshot and attributes on host `C`/`D` events in `/proc/kiri-fsnotify`)
+- Caused: none known
+- Caused by: -
+- Check: `bind-inotify-rename`, `crates/kiri/src/daemon/watch.rs::a_file_replaced_by_safe_write_rename_is_reported_even_at_same_size`, `guest/kernel/patches/0017-virtiofs-inotify-replaced-file.patch`
+
+### #1339 Guest kernel: a virtiofs directory listing returns every entry that stays put exactly once while the directory changes (unreleased)
+- Fixes: #1152 (a listing of a bind-mounted Mac directory returned every entry twice and, found while reproducing it, lost entries that never changed while other entries in the directory were created, renamed or removed. Apple's virtiofs server numbers entries per open handle: it accepts the offset it handed out last, or 0, and starts over on any other offset; offsets also shift as entries come and go. Patch 0009's shared per-inode directory cache was spliced from replies read by different handles at different times, and a handle whose cached position a create/unlink/rename invalidated resumed with an offset the server does not know (the cause was found by phamduchien on #1152). Patch 0016 has a handle take a snapshot of the directory on its first `getdents` and on every `rewinddir`: it reads all of it from the server in one go, each request resuming at the offset the last reply ended with, and serves `getdents` from that copy with cookies of its own, so a listing is one consistent view and `seekdir`/`telldir` work. A snapshot never changes, so the directory's inode keeps the latest one, reference counted and stamped with the directory's mtime and iversion, and the next listing of a directory that has not changed shares it instead of asking the server again. A create, unlink or rename in the directory drops it, as does the inode's eviction and a warm `opendir` whose GETATTR fails; a new mtime from that GETATTR leaves the stamp stale, so the next listing reads the directory again. A handle keeps its own reference for as long as it lists. The snapshot is freed in `fuse_file_put`, not `fuse_file_free`, which only the failed-open paths reach. A snapshot over 4 MiB is served to its handle but not kept on the inode, and a directory over 64 MiB of entries and names (about 2 million entries) is streamed from the server on its handle instead, without the exactly-once guarantee under concurrent change. Mid-snapshot `-ENOENT` is turned into `-EIO` so glibc/musl cannot treat a failed batch as an empty directory. The read of the whole directory runs under the directory's shared `i_rwsem`, so creates and unlinks in a very large directory wait for it. The first request of a listing is READDIRPLUS and now asks for up to a request's worth of entries, so more of their attributes are primed than before)
+- Caused: none known
+- Caused by: #382, #415 (patch 0009's `FOPEN_CACHE_DIR`)
+- Check: `bind-readdir-churn`, `guest/kernel/patches/0016-virtiofs-readdir-snapshot.patch`
+
+### #1160 Guest kernel: a `chown` on a macOS bind mount outlives the file's guest inode (unreleased)
+- Fixes: #1105 (patch 0009 kept an explicit `chown` only on `struct fuse_inode`, which FUSE frees as soon as nothing references it: after `kiri_inject.c` dropped the file's dentry for a change the Mac reported, which `FSEvents` also sends for the container's own writes, or under memory pressure, the next lookup got a new node from Apple's server and so a new inode, owned by the caller: a file chowned and `chmod 600` became readable by other users; a chowned inode with `i_nlink > 0` now holds a reference of its own until its file is deleted in the VM or the share unmounts)
+- Caused: none known
+- Caused by: -
+- Check: `bind-chown-after-evict`, `bind-chown-chmod`, `guest/kernel/patches/0015-virtiofs-chown-outlives-inode.patch`
+
+### #1096 Guest kernel: READDIRPLUS for every readdir batch on virtiofs bind mounts (unreleased)
+- Fixes: #1045 (macOS bind mounts: READDIRPLUS only for the first batch, so stat after readdir costs a LOOKUP per entry; when Apple's virtiofs server returns `-ENOENT` or `-ESTALE` on a `FUSE_READDIRPLUS` batch because a directory entry disappeared mid-batch, retries that batch as plain `FUSE_READDIR` so concurrent Mac churn does not yield empty listings)
+- Caused: none known
+- Caused by: -
+- Check: `bind-readdirplus-every-batch`, `guest/kernel/patches/0014-virtiofs-readdirplus-every-batch.patch`
+
+### #1101 Guest kernel: renamed, deleted or replaced folders on a macOS bind mount leave the container's view at once (unreleased)
+- Fixes: #1044 (`/proc/kiri-fsnotify` dropped or expired the guest's cached name for a file the Mac changed but skipped directories, so a folder renamed, deleted or replaced on the Mac stayed visible under its old name until Apple's one-second cache timeout; the Mac's watcher also sent nothing when another folder took a folder's name)
+- Caused: none known
+- Caused by: -
+- Check: `bind-dir-rename`, `crates/kiri/src/daemon/watch.rs::a_folder_replaced_by_another_is_deleted_and_created`, `guest/kernel/patches/0013-fsnotify-expire-host-changed-directories.patch`
+
+### #1187 Guest kernel: overwriting a file on an exFAT bind mount no longer empties it and fails with ESTALE (unreleased)
+- Fixes: #1185 (opening an existing file with `O_TRUNC` on a macOS bind mount of an exFAT volume truncated the file on `FUSE_OPEN(O_TRUNC)` and then failed with `ENOENT`/`ESTALE`; disables `FUSE_ATOMIC_O_TRUNC` on `caller_owner` mounts so the VFS truncates through the opened handle)
+- Caused: none known
+- Caused by: -
+- Check: `bind-exfat-otrunc`, `guest/kernel/patches/0012-virtiofs-no-atomic-o-trunc.patch`
+
 ### #1325 Windows: close named pipe on bridge EOF when client keeps write side open (unreleased)
 - Fixes: #1325 (byte-mode clients on `\\.\pipe\kiri` such as Node.js `net.connect` / Testcontainers hung waiting for EOF after `Connection: close` or `POST /exec/{id}/start` when the client kept its write side open, because `to_client` returned on `Reply::Eof` without cancelling the sibling `serve_shared` pipe reader and `Pipe::drop` called `DisconnectNamedPipe` even on normal close. Cancels the pipe reader with a `writer_done` atomic + bounded `read_within(100ms)` to close the edge-triggered `CancelIoEx` race, and restricts `DisconnectNamedPipe` in `Pipe::drop` to aborted handles so `CloseHandle` delivers all buffered bytes followed by clean EOF)
 - Caused: none known
@@ -680,7 +716,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #382, #415 Guest kernel: persist explicit `chown` ownership on virtiofs inodes and enable close-to-open page/dir caching with 1 MiB read-ahead (unreleased)
 - Fixes: #382 `chown` on macOS bind mounts returns 0 without updating file owner, breaking subsequent `chmod` (`initdb`, PostgreSQL, npm) as that user; #415 Slow small-file read throughput on macOS virtiofs bind mounts
-- Caused: none known
+- Caused: #1152 (patch 0009's `FOPEN_CACHE_DIR` on Apple's virtiofs server: a directory listing in a container lost entries that never changed, or returned them twice, while other entries in the directory were created, renamed or removed; fixed by patch 0016)
 - Caused by: -
 - Check: `bind-chown-chmod`
 

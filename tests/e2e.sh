@@ -1294,6 +1294,13 @@ code bind-mount-missing 125 $D run --rm --mount type=bind,source=/kiri/does/not/
 t bind-v-creates "made 755 755" bash -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && perl -e 'print q(made); printf q( %o), (stat)[2] & 07777 for @ARGV' $BIND/new $BIND/new/dir"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
 code bind-recreate 0 env D="$D" bash "$(dirname "$0")/bind-recreate.sh"
+# A folder renamed, deleted or replaced on the Mac leaves a running
+# container's view at once, not after Apple's one-second cache timeout
+# (guest/kernel/patches/0013, #1044).
+only mac code bind-dir-rename 0 env D="$D" bash "$(dirname "$0")/bind-dir-rename.sh"
+# A listing returns every entry that stays put exactly once while others in the
+# directory change (Apple's virtiofs server numbers entries per open handle).
+only mac code bind-readdir-churn 0 env D="$D" bash "$(dirname "$0")/bind-readdir-churn.sh"
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and
@@ -1306,6 +1313,38 @@ only mac t bind-nonroot-ro "ro-ok userns-ok" bash -c "mkdir -p $BIND/ro && print
 # chmod and owner/group/other permission checks, while host edits remain
 # immediately visible across close-to-open page caching (#382, #415).
 only mac t bind-chown-chmod "chown-ok edit-ok" bash -c "mkdir -p $BIND/ch && printf 'v1\n' > $BIND/ch/c && out=\$($D run --rm -v $BIND/ch:/w alpine sh -euc 'adduser -D -u 10001 probe; adduser -D -u 10002 other; echo hi > /w/f; chown 10001:10001 /w/f; [ \"\$(stat -c %u:%g /w/f)\" = 10001:10001 ]; su probe -c \"chmod 600 /w/f\"; [ \"\$(su probe -c \"cat /w/f\")\" = hi ]; su other -c \"cat /w/f\" 2>/dev/null && exit 1 || true; echo sec > /w/g; chmod 640 /w/g; chown 10001 /w/g; [ \"\$(su other -c \"stat -c %u:%g /w/g\")\" = 10001:0 ]; su other -c \"cat /w/g\" 2>/dev/null && exit 1 || true; printf \"chown-ok \"') && cid=\$($D run -d -v $BIND/ch:/w alpine sleep 60) && [ \"\$($D exec \$cid cat /w/c)\" = v1 ] && printf 'v2\n' > $BIND/ch/c && sleep 0.3 && [ \"\$($D exec \$cid cat /w/c)\" = v2 ] && $D rm -f \$cid >/dev/null && rm -rf $BIND/ch && echo \"\${out}edit-ok\""
+# That chown outlives the file's guest inode: dropping the VM's dentry and
+# inode caches, as a change the Mac reports or memory pressure does, keeps the
+# owner and mode in this container and in a later one. A new file made under
+# the same name after a delete is the caller's again (#1105).
+only mac t bind-chown-after-evict "kept=10001:10001/600 other=denied later=10001:10001 new=0:0" env D="$D" BIND="$BIND" bash -c '
+  mkdir -p "$BIND/ev"
+  out=$($D run --rm --privileged -v "$BIND/ev:/w" alpine sh -euc "
+    adduser -D -u 10001 probe; adduser -D -u 10002 other
+    echo hi > /w/f; chown 10001:10001 /w/f; chmod 600 /w/f
+    sync; echo 2 > /proc/sys/vm/drop_caches
+    printf \"kept=%s \" \"\$(stat -c %u:%g/%a /w/f)\"
+    su other -c \"cat /w/f\" >/dev/null 2>&1 && printf \"other=read \" || printf \"other=denied \"")
+  later=$($D run --rm -v "$BIND/ev:/w" alpine stat -c %u:%g /w/f)
+  new=$($D run --rm --privileged -v "$BIND/ev:/w" alpine sh -c "rm /w/f; echo new > /w/f; sync; echo 2 > /proc/sys/vm/drop_caches; stat -c %u:%g /w/f")
+  rm -rf "$BIND/ev"
+  echo "${out}later=$later new=$new"
+'
+# On an exFAT volume, opening an existing file with O_TRUNC overwrites it: it
+# used to empty the file and then fail with ESTALE (guest/kernel/patches/0012,
+# #1185). The volume is a RAM disk. Apple's virtiofs server keeps files on it
+# open, so it is unmounted with force.
+only mac t bind-exfat-otrunc "otrunc-ok two" bash -c "dev=\$(hdiutil attach -nomount ram://65536 2>/dev/null | awk '/^\/dev\//{print \$1}') && newfs_exfat -v KIRIE2E \$dev >/dev/null && diskutil mount -mountOptions nobrowse \$dev >/dev/null && out=\$($D run --rm -v /Volumes/KIRIE2E:/x alpine sh -c 'echo one > /x/f && echo two > /x/f && printf \"otrunc-ok \" && cat /x/f' 2>&1); diskutil unmountDisk force \$dev >/dev/null 2>&1; hdiutil detach -force \$dev >/dev/null 2>&1; echo \"\$out\""
+# Reading a macOS bind-mounted directory brings every entry's attributes
+# (READDIRPLUS), not only the first batch's, so a stat right after the
+# readdir needs no LOOKUP. Each entry it brought is a new dentry; before, a
+# 2,000-entry listing made about 25 (#1045, guest/kernel/patches/0014). The
+# files are in a new folder that no container has bound, so no change event
+# from the Mac looks them up before the listing does.
+only mac t bind-readdirplus-every-batch "rdplus-ok" bash -c "r=\$(mktemp -d) && (cd \$r && seq -f f%04g 2000 | xargs touch) && out=\$($D run --rm -v \$r:/w python:3.13-alpine python -c 'import os
+nd = lambda: int(open(\"/proc/sys/fs/dentry-state\").read().split()[0])
+a = nd(); n = len(os.listdir(\"/w\")); d = nd() - a
+print(\"rdplus-ok\" if n == 2000 and d >= 1500 else \"%d listed, %d new dentries\" % (n, d))' 2>&1); rm -rf \"\$r\"; echo \"\$out\""
 # Docker Desktop's SSH agent mount path (/run/host-services/ssh-auth.sock) works
 # through -v and --mount for non-root container users too, while inspect shows
 # the path asked for (#420).
@@ -1336,6 +1375,11 @@ only mac t mac-gpg-ssh-agent-mount "run1=ok run2=ok src=ok" env D="$D" bash -c '
 # pick up saves made in an editor on the Mac. inotifyd prints n (created),
 # c (modified), w (closed after writing) and d (deleted), each once here.
 t bind-inotify "n f c f w f d f d old" bash -c "mkdir -p $BIND/watched && echo o > $BIND/watched/old && $D rm -f watcher >/dev/null 2>&1; $D run -d --name watcher -v $BIND/watched:/w alpine inotifyd - /w:ncwd >/dev/null && sleep 2 && echo a > $BIND/watched/f && sleep 1 && echo b >> $BIND/watched/f && sleep 1 && rm $BIND/watched/f && sleep 1 && rm $BIND/watched/old && sleep 1.5; $D logs watcher 2>&1 | awk '{print \$1, \$3}' | awk '!(\$0 in s) {s[\$0]; printf \"%s \", \$0}'; $D rm -f watcher >/dev/null; rm -rf $BIND/watched"
+# Replacing a watched file on the Mac by rename (editor "safe write": write
+# temp file, rename over target) must notify the old inode's single-file
+# inotify watch with IN_ATTRIB and IN_DELETE_SELF so watchers re-attach
+# instead of going silent forever (guest/kernel/patches/0017, #1073).
+only mac code bind-inotify-rename 0 env D="$D" bash "$(dirname "$0")/bind-inotify-rename.sh"
 # A linked source is followed at every start, as Docker does: re-pointing a
 # `current` release link and restarting mounts the new target.
 t bind-link-repointed "one two one" bash -c "mkdir -p $BIND/rel/r1 $BIND/rel/r2 && echo one > $BIND/rel/r1/v && echo two > $BIND/rel/r2/v && ln -sfn r1 $BIND/rel/current && $D rm -f relink >/dev/null 2>&1; $D run -d --name relink -v $BIND/rel/current:/app alpine sleep 300 >/dev/null && a=\$($D exec relink cat /app/v) && ln -sfn r2 $BIND/rel/current && sleep 1.5 && $D restart -t 0 relink >/dev/null && b=\$($D exec relink cat /app/v) && $D stop -t 0 relink >/dev/null && ln -sfn r1 $BIND/rel/current && sleep 1.5 && $D start relink >/dev/null && c=\$($D exec relink cat /app/v); $D rm -f relink >/dev/null; rm -rf $BIND/rel; echo \$a \$b \$c"
