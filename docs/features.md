@@ -254,6 +254,10 @@ To trust a private certificate authority at a Kiri Share edge only, set `KIRI_SH
 
 ## Known issues
 
+- **Custom cgroup parents.** Kiri places containers under the engine's own
+  cgroup. A non-empty `--cgroup-parent` or Compose `cgroup_parent` is
+  rejected at container creation.
+
 - **Mac: an attached USB device leaves your containers while the Mac
   sleeps.** macOS takes USB devices off the bus when it sleeps, so a device
   such as `/dev/ttyACM0` is gone from containers until the Mac wakes. Kiri
