@@ -5502,14 +5502,27 @@ fn switched_to(uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> io
 }
 
 fn enter_cwd(cwd: &CStr) -> io::Result<()> {
-    let root = inroot::open_root(Path::new("/"))?;
-    let dir = inroot::open(root.as_fd(), Path::new(std::ffi::OsStr::from_bytes(cwd.to_bytes())), Last::Dir)?;
-    // SAFETY: fchdir to a descriptor we own.
-    if unsafe { libc::fchdir(dir.fd.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
+    // After pivot_root / setns(mnt), `/` is already the container's rootfs.
+    // Call `chdir(2)` directly without opening directory descriptors (an
+    // `inroot::open` walk would materialize its own dir fds at /proc/self/fd/3..7
+    // and let `-w /proc/self/fd/N` succeed).
+    // SAFETY: `cwd` is a valid NUL-terminated path.
+    if unsafe { libc::chdir(cwd.as_ptr()) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            let path = Path::new(std::ffi::OsStr::from_bytes(cwd.to_bytes()));
+            if fs::create_dir_all(path).is_ok() {
+                // SAFETY: `cwd` is a valid NUL-terminated path.
+                if unsafe { libc::chdir(cwd.as_ptr()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else {
+                return Err(err);
+            }
+        } else {
+            return Err(err);
+        }
     }
-    drop(dir);
-    drop(root);
     if !sys::cwd_inside_root() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "outside the container's root"));
     }

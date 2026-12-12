@@ -47,11 +47,11 @@ pub mod version;
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -183,11 +183,23 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     snapshots::sweep_views(&ctx);
     let rule = peer::Rule::for_daemon();
     let _ = CTX.set(ctx.clone());
+    // Defer building the tokio runtime and tonic router until the first client
+    // connects on cri.sock (or an engine client arrives via vsock), so daemons
+    // serving only the Docker API do not fault gRPC/protobuf pages into RSS at rest.
+    let wake_r = match make_wake_pipe() {
+        Ok((r, w)) => {
+            let _ = GRPC_WAKE.set(w);
+            Some(r)
+        }
+        Err(_) => None,
+    };
     std::thread::Builder::new().name("kiri-grpc".into()).spawn(move || {
+        wait_for_first_client(listener.as_raw_fd(), wake_r);
         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(BLOCKING_THREADS).thread_name("kiri-grpc-blocking").build() {
             Ok(rt) => rt,
             Err(e) => {
                 diag::error!("containerd API off: no runtime", error = e);
+                notify_grpc_ready();
                 return;
             }
         };
@@ -195,8 +207,73 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
         if let Err(e) = rt.block_on(serve(listener, rule, ctx)) {
             diag::error!("containerd API stopped", error = e);
         }
+        notify_grpc_ready();
     })?;
     Ok(path)
+}
+
+static GRPC_WAKE: OnceLock<OwnedFd> = OnceLock::new();
+static GRPC_READY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    // SAFETY: valid 2-int array for pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for fd in fds {
+        // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on freshly created pipe fds.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
+    }
+    // SAFETY: fresh owned descriptors returned by pipe(2).
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn wait_for_first_client(listener_fd: std::os::fd::RawFd, wake_r: Option<OwnedFd>) {
+    let mut pfds = [
+        libc::pollfd { fd: listener_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake_r.as_ref().map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 },
+    ];
+    let nfds: libc::nfds_t = if wake_r.is_some() { 2 } else { 1 };
+    loop {
+        // SAFETY: valid pollfd array of length `nfds`.
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, -1) };
+        if r > 0 || (r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
+            return;
+        }
+    }
+}
+
+fn notify_grpc_ready() {
+    let (lock, cv) = &GRPC_READY;
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *ready = true;
+    cv.notify_all();
+}
+
+fn ensure_grpc_started() {
+    if INCOMING.get().is_some() && RUNTIME.get().is_some() {
+        return;
+    }
+    if let Some(w) = GRPC_WAKE.get() {
+        let b = [1u8];
+        // SAFETY: non-blocking 1-byte write to wake pipe.
+        unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+    let (lock, cv) = &GRPC_READY;
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !*ready && (INCOMING.get().is_none() || RUNTIME.get().is_none()) {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+        let res = cv.wait_timeout(ready, left).unwrap_or_else(|e| e.into_inner());
+        ready = res.0;
+    }
 }
 
 fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
@@ -266,6 +343,7 @@ async fn serve(listener: std::os::unix::net::UnixListener, rule: peer::Rule, ctx
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Conn>>(16);
     let slots = SLOTS.get_or_init(|| Arc::new(Slots::default())).clone();
     let _ = INCOMING.set(tx.clone());
+    notify_grpc_ready();
     tokio::spawn(accept(listener, rule, slots, tx));
 
     macro_rules! svc {
@@ -514,6 +592,7 @@ pub fn adopt_engine_client(stream: kiri_vmm::VsockStream) {
             return;
         }
         let peer = Peer { uid, gid, pid: Some(pid as i32), kind: peer::Kind::Engine { container: (*id).to_owned(), pid } };
+        ensure_grpc_started();
         let (Some(tx), Some(slots), Some(rt)) = (INCOMING.get(), SLOTS.get(), RUNTIME.get()) else { return };
         let Some(slot) = slots.take(ENGINE_PEERS_UID) else {
             diag::warn!("containerd socket: too many connections from inside the engine; client refused");
