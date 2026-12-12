@@ -366,6 +366,8 @@ jobs:
     if: needs.scope.outputs.suite == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      KIRI_TEST_REGISTRY: ${{ vars.KIRI_TEST_REGISTRY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -377,10 +379,18 @@ jobs:
           # the suites check is behaviour, not speed). The image is Docker's
           # official one, from the suites' registry, not Docker Hub.
           mkdir -p "$RUNNER_TEMP/bin"
+          RUST_IMG=""
+          for reg in "${KIRI_TEST_REGISTRY:-public.ecr.aws/docker/library}" public.ecr.aws/docker/library mirror.gcr.io/library; do
+            if docker pull -q "$reg/rust:1-alpine" >/dev/null 2>&1; then
+              RUST_IMG="$reg/rust:1-alpine"
+              break
+            fi
+          done
+          [ -n "$RUST_IMG" ] || { echo "could not pull rust:1-alpine from any mirror" >&2; exit 1; }
           docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/bin:/out" \
             -v kiri-target:/t -v kiri-cargo:/usr/local/cargo/registry \
             -w /src -e CARGO_TARGET_DIR=/t -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc \
-            "${KIRI_TEST_REGISTRY:-public.ecr.aws/docker/library}/rust:1-alpine" sh -c \
+            "$RUST_IMG" sh -c \
             'apk add -q musl-dev && cargo build --profile fast --locked -p kiri -p kiri-init && cp /t/fast/kiri /t/fast/kiri-init /out/'
           ls -l "$RUNNER_TEMP/bin"
       - name: Start the engine as a Linux host runs it
