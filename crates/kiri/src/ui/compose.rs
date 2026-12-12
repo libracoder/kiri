@@ -475,40 +475,99 @@ fn service_env_ok(p: &Project) -> Result<(), String> {
 }
 
 /// The paths a compose file's `env_file:` keys name, as written: one, a
-/// `[list]`, a `- list`, or `- path:` items. Ones with a `$` are left to Compose.
+/// `[list]`, a `- list`, or `- path:` items. An alias (`*shared`) is read
+/// as what its anchor (`&shared`) marks in the same file (#1373), and is
+/// never a path itself. Ones with a `$` are left to Compose.
 fn env_file_paths(text: &str) -> Vec<String> {
+    // A value without its comment; one that is only a comment is none.
+    let bare = |v: &str| if v.starts_with('#') { String::new() } else { v.split(" #").next().unwrap_or(v).trim().to_owned() };
     let unq = |v: &str| {
-        let v = v.split(" #").next().unwrap_or(v).trim();
-        let v = v.strip_prefix("path:").map_or(v, str::trim);
+        let v = bare(v);
+        let v = v.strip_prefix("path:").map_or(v.as_str(), str::trim);
         v.trim_matches(['"', '\'']).to_owned()
     };
-    let (mut out, mut under) = (Vec::new(), None::<usize>);
+    // `&name rest`: the anchor's name and the value it marks.
+    let anchored = |v: &str| -> (Option<String>, String) {
+        let v = bare(v);
+        match v.strip_prefix('&') {
+            Some(a) => {
+                let (name, rest) = a.split_once(char::is_whitespace).unwrap_or((a, ""));
+                (Some(name.to_owned()), bare(rest.trim()))
+            }
+            None => (None, v),
+        }
+    };
+    let inline = |v: &str| -> Vec<String> {
+        match v.strip_prefix('[') {
+            Some(list) => list.trim_end_matches(']').split(',').filter(|i| !i.trim().starts_with("required")).map(|i| unq(i.trim().trim_matches(['{', '}']))).collect(),
+            None => vec![unq(v)],
+        }
+    };
+    // Each `env_file:` key's values and each anchor's, in order: (anchor, an
+    // `env_file:`'s, values), a value `*name` an alias still.
+    let mut slots: Vec<(Option<String>, bool, Vec<String>)> = Vec::new();
+    // The key whose `- list` the lines below are: its indent, its slot, and
+    // whether one item was seen (an anchored mapping, not a list, is left).
+    let mut under = None::<(usize, usize, bool)>;
     for line in text.lines() {
         let ind = line.len() - line.trim_start().len();
         let l = line.trim();
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
-        if let Some(i) = under {
-            if ind > i || (ind == i && l.starts_with('-')) {
+        if let Some((i, s, seen)) = under {
+            let below = ind > i || (ind == i && l.starts_with('-'));
+            if below && (seen || l.starts_with('-') || slots[s].1) {
+                under = Some((i, s, true));
                 let item = l.trim_start_matches('-').trim();
                 if l.starts_with('-') || item.starts_with("path:") {
-                    out.push(unq(item));
+                    let (anchor, v) = anchored(item);
+                    let v = unq(&v);
+                    if let Some(a) = anchor {
+                        slots.push((Some(a), false, vec![v.clone()]));
+                    }
+                    slots[s].2.push(v);
                 }
                 continue;
             }
             under = None;
         }
-        if let Some(v) = l.strip_prefix("env_file:") {
-            let v = v.trim();
-            if v.is_empty() {
-                under = Some(ind);
-            } else if let Some(list) = v.strip_prefix('[') {
-                out.extend(list.trim_end_matches(']').split(',').filter(|i| !i.trim().starts_with("required")).map(|i| unq(i.trim().trim_matches(['{', '}']))));
-            } else {
-                out.push(unq(v));
+        if let Some(item) = l.strip_prefix("- &") {
+            let (anchor, v) = anchored(&format!("&{item}"));
+            slots.push((anchor, false, vec![unq(&v)]));
+            continue;
+        }
+        let Some((key, v)) = l.split_once(':') else { continue };
+        let env = key == "env_file";
+        let (anchor, v) = anchored(v.trim());
+        if !env && anchor.is_none() {
+            continue;
+        }
+        if v.is_empty() {
+            slots.push((anchor, env, Vec::new()));
+            under = Some((ind, slots.len() - 1, false));
+        } else {
+            slots.push((anchor, env, inline(&v)));
+        }
+    }
+    fn resolve(values: &[String], slots: &[(Option<String>, bool, Vec<String>)], depth: usize, out: &mut Vec<String>) {
+        for v in values {
+            match v.strip_prefix('*') {
+                // The latest anchor of that name; one in no such slot, or
+                // aliases nested too deep, add nothing.
+                Some(name) if depth < 8 => {
+                    if let Some((_, _, vs)) = slots.iter().rev().find(|(a, _, _)| a.as_deref() == Some(name)) {
+                        resolve(vs, slots, depth + 1, out);
+                    }
+                }
+                Some(_) => {}
+                None => out.push(v.clone()),
             }
         }
+    }
+    let mut out = Vec::new();
+    for (_, _, values) in slots.iter().filter(|s| s.1) {
+        resolve(values, &slots, 0, &mut out);
     }
     out.retain(|e| !e.is_empty() && !e.contains('$') && !e.starts_with("required"));
     out
@@ -7245,6 +7304,38 @@ mod tests {
         assert_eq!(env_file_paths(y), ["a.env", "b1.env", "b2.env", "c1.env", "./c2.env"]);
         assert_eq!(yaml_name(y).as_deref(), Some("shop"));
         assert_eq!(yaml_name("name: ${N}\nservices: {}\n"), None);
+    }
+
+    #[test]
+    fn an_env_file_alias_is_read_as_its_anchors_files() {
+        // #1373: one service anchors its list (`&shared`), another reuses it (`*shared`).
+        let y = "services:\n  api:\n    env_file: &shared\n      - path: ../../.env\n      - path: ../../.env.local\n        required: false\n  worker:\n    env_file: *shared # same\n";
+        assert_eq!(env_file_paths(y), ["../../.env", "../../.env.local", "../../.env", "../../.env.local"]);
+        // An anchor on one value, on an item, in a `[list]`, or on an `x-` key.
+        let y = "x-envs: &envs\n  - x1.env\n  - &one x2.env\nx-common: &common\n  image: alpine\n  env_file: c.env\nservices:\n  a:\n    env_file: &a a.env\n  b:\n    env_file: *a\n  c:\n    env_file: [*one, 'c2.env']\n  d:\n    env_file:\n      - *envs\n      - *missing\n  e:\n    <<: *common\n";
+        assert_eq!(env_file_paths(y), ["c.env", "a.env", "a.env", "x2.env", "c2.env", "x1.env", "x2.env"]);
+        // No alias is ever a path, nor an anchor's name.
+        let y = "services:\n  a:\n    env_file: *nowhere\n  b:\n    env_file: &b\n";
+        assert!(env_file_paths(y).is_empty());
+    }
+
+    #[test]
+    fn the_secrets_of_an_anchored_env_file_list_are_hidden() {
+        let d = std::env::temp_dir().join(format!("kiri-1373-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("shared.env"), "API_TOKEN=s3cr3t-value-1373\n").unwrap();
+        let f = d.join("compose.yaml");
+        std::fs::write(&f, "services:\n  api:\n    image: alpine\n    env_file: &shared\n      - path: ./shared.env\n  worker:\n    image: alpine\n    env_file: *shared\n").unwrap();
+        let p = Project { name: "x".into(), dir: d.to_string_lossy().into(), files: vec![f.to_string_lossy().into_owned()], ..Project::default() };
+        assert!(service_env_secrets(&p, None).iter().any(|(k, v)| k == "${API_TOKEN}" && v == "s3cr3t-value-1373"));
+        // Compose gives both services the token; what the window shows of it hides it.
+        let out = dcli().unwrap().arg("compose").arg("-f").arg(&f).arg("config").output().unwrap();
+        let config = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(config.matches("s3cr3t-value-1373").count(), 2, "{config}{}", String::from_utf8_lossy(&out.stderr));
+        let shown = Hider::for_project(dcli, &p, None).hide(&config);
+        assert!(!shown.contains("s3cr3t-value-1373"), "{shown}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)]
