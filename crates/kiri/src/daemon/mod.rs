@@ -457,6 +457,9 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     }
     // A Kubernetes node the engine restarted gets its kubectl context.
     crate::k8s::sync_at_start();
+    // Log the daemon's proxy.json path and active proxy (and any problems in it)
+    // so `systemctl restart kiri` / `journalctl -u kiri` shows what is in use.
+    proxy::log_startup();
     // Kiri Dev leaves *.kiri.local and ports 80 and 443 to the installed
     // Kiri, unless given ports of its own (Settings → Domains, or
     // KIRI_HTTP_PORT and KIRI_HTTPS_PORT).
