@@ -77,6 +77,11 @@ t("Apply shows where each service is, not Compose's lines", () => {
   eq(!!document.querySelector("#cmp-plan .cmp-run"), false, "no raw lines while there are none to show");
   click(document.querySelector('[data-cmptab="structure"]'));
   eq(document.querySelector('.card[data-cmpcard="db"] .tag')?.textContent, "Recreating…", "and on its map card");
+  const bar = (n) => document.querySelector(`.card[data-cmpcard="${n}"] .aprog b`)?.style.width;
+  eq([bar("db"), bar("web"), document.querySelector('.card[data-cmpcard="web"] .aprog').classList.contains("ok")], ["60%", "100%", true], "each card's bar is where its service is");
+  eq(/^1 \D+ 3( · \d+:\d\d)?$/.test($("cmp-apn")?.textContent || ""), true, "beside Cancel: how many are done: " + $("cmp-apn")?.textContent);
+  kiri.on({ type: "composeapply", name: "shop", svc: ["db"], state: "started" });
+  eq([bar("db"), $("cmp-apn").textContent.startsWith("2 ")], ["100%", true], "a service moving on redraws its card and the count at once");
   kiri.on({ type: "composeapply", name: "shop", done: true, ok: true, hash: "ok2" });
 });
 t("Apply that leaves a service stopped says which one, with a link to its logs", () => {

@@ -748,6 +748,15 @@ tr.warnrow .name > div:last-child { min-width: 0; } tr.warnrow :is(.wtitle, .sub
 .card .meta .vol { display: inline-flex; align-items: center; gap: 3px; color: var(--faint); font-size: var(--fs-small); margin-inline-start: auto; }
 .card .meta .vol svg { width: 11px; height: 11px; fill: currentColor; }
 .card .tag { position: absolute; top: -8px; right: 8px; font-size: var(--fs-small); line-height: 1.2; font-weight: 700; letter-spacing: .03em; padding: 1px 6px; border-radius: 99px; background: var(--raised); }
+/* While Apply runs: the card's last row is where its service is, with a bar. */
+.card .aprog { grid-column: 1 / -1; margin-top: 5px; min-width: 0; font-size: var(--fs-small); line-height: 1.2; color: var(--muted); }
+.card .aprog .tag, .card .aprog .apw { position: static; display: block; padding: 0; border-radius: 0; background: none; font-weight: 500; letter-spacing: 0; color: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .aprog i { display: block; height: 3px; margin-top: 5px; border-radius: 2px; background: color-mix(in srgb, var(--text) 10%, transparent); overflow: hidden; }
+.card .aprog b { display: block; height: 100%; background: var(--blue); transition: width .4s ease; }
+.card .aprog.ok { color: var(--moss-text); } .card .aprog.ok b { background: var(--moss); }
+.card.wait { opacity: .6; }
+.cmp-apn { font-size: var(--fs-small); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .card .aprog b { transition: none; } }
 .card.add { border-color: var(--moss); } .card.add .tag { color: var(--moss); }
 .card.chg { border-color: var(--blue); } .card.chg .tag { color: var(--blue-light); }
 .card.rm { border-style: dashed; border-color: var(--red); opacity: .55; } .card.rm .tag { color: var(--red-text); }
@@ -6476,7 +6485,7 @@ const cmpPlanning = () => !cmpByName() && !cmp.gone && !cmp.conflict && (!cmp.fi
 function cmpActs() {
   if (cmpByName()) return "";
   const d = cmpDirty(), run = cmp.applying?.name === cmp.open, back = !d && cmpUnapplied() && cmp.file?.restore;
-  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
+  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run && cmpApplyCount() ? `<span class="cmp-apn" id="cmp-apn" title="${tr("Services")}">${cmpApplyCount()}</span>` : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
     : `<button class="btn sm primary" data-cmpapply${!cmpCanApply() ? " disabled" : ""}>${run ? `<span class="hspin"></span> ${tr("Applying…")}` : tr("Apply")}</button>`}`;
 }
 function renderComposePage() {
@@ -6608,16 +6617,18 @@ function cmpMap(p, svcs, steps) {
   const tags = { add: tr("NEW"), chg: tr("CHANGES"), rm: tr("REMOVED") };
   const cards = names.map((n) => {
     const s = all[n], t = s.tech, a = act[n], st = cmpState(p, n);
-    const cls = `card${t?.app ? " app" : ""}${mini ? " mini" : ""}${a && a !== "same" ? ` ${a}` : ""}${st === "exited" && !a ? " err" : ""}`;
+    const cls = `card${t?.app ? " app" : ""}${mini ? " mini" : ""}${a && a !== "same" ? ` ${a}` : ""}${st === "exited" && !a ? " err" : ""}${cmpWaiting(p, n) ? " wait" : ""}`;
     const tip = [`${n} · ${roleWord(t?.role)}`, cmpBuilt(t, s), t?.app && t.how ? t.how : "", s.ports?.length ? s.ports.join(", ") : "", deps(n).length ? tr("needs {list}", { list: deps(n).join(", ") }) : ""].filter(Boolean).join("\n");
     const live = cmp.applying?.name === p.name ? cmp.applying.svc[n] : null;
-    const tag = live ? `<span class="tag live">${cmpStep(live)}</span>` : tags[a] ? `<span class="tag">${tags[a]}</span>` : "";
+    // Full cards show the step in their last row, with a bar; a small card has no room and keeps the tag.
+    const prog = mini ? "" : cmpProg(p, n);
+    const tag = live && !prog ? `<span class="tag live">${cmpStep(live)}</span>` : tags[a] && !live ? `<span class="tag">${tags[a]}</span>` : "";
     const style = `${cmpAccent(t)}left:${pos[n].x}px;top:${pos[n].y}px;width:${W}px${mini ? `;height:${H}px` : ""}`;
     if (mini) return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}<div class="nm"><span class="nmt">${esc(n)}</span><span class="sdot ${st === "running" ? "r" : st === "exited" ? "f" : ""}"></span></div><div class="img">${esc(t?.app ? `${t.lang || "?"} · ${roleWord(t.role)}` : `${roleWord(t?.role)} · ${(s.image || "").replace(/^.*\//, "")}`)}</div></div>`;
     const vol = s.volumes?.length ? `<span class="vol">${svgOf("database")}${esc(s.volumes[0].split(":")[0].replace(/^.*[\\/]/, ""))}${s.volumes.length > 1 ? ` +${s.volumes.length - 1}` : ""}</span>` : "";
     return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}
       <div class="nm"><span class="nmt">${esc(n)}</span>${a === "add" ? `<span class="pill">${tr("Not created")}</span>` : cmpSvcPill(p, n)}</div><div class="img${t?.app && t.lang ? " lang" : ""}">${esc(cmpBuilt(t, s))}</div>
-      <div class="meta">${cmpRole(t)}${(s.ports || []).map((x) => `<span class="port">${esc(x.replace(":", "→"))}</span>`).join("")}${vol}</div></div>`;
+      ${prog || `<div class="meta">${cmpRole(t)}${(s.ports || []).map((x) => `<span class="port">${esc(x.replace(":", "→"))}</span>`).join("")}${vol}</div>`}</div>`;
   }).join("");
   const vols = [...new Set(svcs.flatMap((s) => s.kinds || []))].map((v) => `<span class="chip">${svgOf("database")}${esc(v)}</span>`).join("") || `<span class="muted">${tr("None")}</span>`;
   const z = cmp.map.z ?? 1;
@@ -6756,6 +6767,30 @@ function cmpPlanSoon() {
   }, 350);
 }
 // Where Apply is with a service, from Compose's progress.
+// While Apply runs: how far along each state is, as a share of the way to done.
+const CMP_AT = Object.assign(Object.create(null), { pulling: 15, building: 25, pulled: 35, built: 45, removing: 50, recreating: 60, creating: 60, created: 80, starting: 80, started: 100, removed: 100 });
+const cmpRunOf = (p) => cmp.applying?.name === p.name ? cmp.applying : null;
+// In this Apply's plan and not heard from yet.
+const cmpWaiting = (p, n) => { const run = cmpRunOf(p); return !!run && !run.svc[n] && (run.plan || []).includes(n); };
+function cmpProg(p, n) {
+  const run = cmpRunOf(p); if (!run) return "";
+  const st = run.svc[n];
+  if (!st) return cmpWaiting(p, n) ? `<div class="aprog"><span class="apw">${tr("Waiting")}</span><i><b style="width:0"></b></i></div>` : "";
+  const at = CMP_AT[st] ?? 50;
+  return `<div class="aprog${at === 100 ? " ok" : ""}"><span class="tag live">${cmpStep(st)}</span><i><b style="width:${at}%"></b></i></div>`;
+}
+// Beside Cancel: how many of the plan's services are done, and how long Apply has run.
+function cmpApplyCount() {
+  const run = cmp.applying; if (!run) return "";
+  const plan = run.plan || [], done = plan.filter((n) => CMP_AT[run.svc[n]] === 100).length, s = run.t0 ? Math.max(0, Math.floor((Date.now() - run.t0) / 1000)) : null;
+  return [plan.length ? tr("{done} of {total}", { done, total: plan.length }) : "", s == null ? "" : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`].filter(Boolean).join(" · ");
+}
+// A service moved on: the count and the map's cards follow, without a whole redraw.
+function cmpApplyDraw() {
+  const n = $("cmp-apn"); if (n) n.textContent = cmpApplyCount();
+  const p = cmpProject(cmp.open);
+  if (p && cmp.tab === "structure" && $("cmp-tab") && cmpRunOf(p)) cmpTab(p);
+}
 const cmpStep = (st) => ({ pulling: tr("Pulling"), pulled: tr("Pulled"), building: tr("Building"), built: tr("Building"), recreating: tr("Recreating…"), creating: tr("Creating…"), created: tr("Starting…"), starting: tr("Starting…"), started: tr("Started"), removing: tr("Removing…"), removed: tr("Done") })[st] || st;
 const cmpWhat = (w) => ({ image: tr("image"), ports: tr("ports"), environment: tr("environment"), volumes: tr("volumes"), depends_on: tr("depends on"), build: tr("build"), settings: tr("settings"), outside: tr("the file changed outside Kiri"), vars: tr("a variable it uses changed"), pulled: tr("a newer image") })[w] || w;
 function cmpPlanDraw() {
@@ -6798,7 +6833,8 @@ function cmpGoto(line) {
 function cmpApply() {
   if (!cmpCanApply() || cmp.applying) return;
   cmp.failed = null;
-  cmp.applying = { name: cmp.open, text: cmp.draft, lines: [], svc: Object.create(null) };
+  cmp.applying = { name: cmp.open, text: cmp.draft, lines: [], svc: Object.create(null), t0: Date.now(), plan: (cmp.plan?.steps || []).filter((s) => s.act !== "same").map((s) => s.n) };
+  const tick = setInterval(() => { if (!cmp.applying?.t0) return clearInterval(tick); const n = $("cmp-apn"); if (n) n.textContent = cmpApplyCount(); }, 1000);
   // What the draft was made from: the engine refuses if the file changed since.
   send("composeapply", { name: cmp.open, value: { text: cmp.draft, base: cmp.file.hash, mtime: cmp.file.mtime } });
   cmpDraw(); render();
@@ -6899,7 +6935,7 @@ function cmpEvent(e) {
     // Already being applied (the window reloaded while it ran): show that Apply, with Cancel, till it ends.
     // The person's own edit (Apply pressed on it) stays theirs once that Apply ends.
     if (e.done && e.busy) { const t = cmp.applying.text; cmp.applying = { name: e.name, text: null, lines: [], svc: Object.create(null), adopted: true, mine: t != null && t !== cmp.file?.text ? t : null }; toast("ok", e.error || ""); if (cmp.tab === "file") cmpDraw(); return render(); }
-    if (!e.done) { if (e.state) for (const n of e.svc || []) cmp.applying.svc[n] = e.state; else if (!cmp.applying.lines.includes(e.line)) cmp.applying.lines.push(e.line); return cmpPlanDraw(); }
+    if (!e.done) { if (e.state) for (const n of e.svc || []) cmp.applying.svc[n] = e.state; else if (!cmp.applying.lines.includes(e.line)) cmp.applying.lines.push(e.line); cmpApplyDraw(); return cmpPlanDraw(); }
     const { text, adopted, mine } = cmp.applying; cmp.applying = null;
     // Saved (whatever up did next): the file is the draft now; its new hash comes with the next read.
     // Another window's Apply: what it saved is read afresh, under the person's own edit if they have one.
