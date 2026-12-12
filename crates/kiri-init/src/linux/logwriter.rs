@@ -21,6 +21,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -547,8 +548,8 @@ fn writer_entry(shared: Arc<SharedRings>) {
 
 /// Pure zero-allocation, zero-free, zero-lock writer loop.
 fn writer_loop(shared: &SharedRings) {
-    let mut containers: [*mut ContainerLogTarget; MAX_CONTAINERS] = [std::ptr::null_mut(); MAX_CONTAINERS];
-    let mut streams: [*mut StreamSlot; MAX_STREAMS] = [std::ptr::null_mut(); MAX_STREAMS];
+    let mut containers: [Option<NonNull<ContainerLogTarget>>; MAX_CONTAINERS] = [None; MAX_CONTAINERS];
+    let mut streams: [Option<NonNull<StreamSlot>>; MAX_STREAMS] = [None; MAX_STREAMS];
     let mut stream_count: usize = 0;
 
     // SAFETY: exclusively owned by the writer thread for its lifetime.
@@ -566,34 +567,38 @@ fn writer_loop(shared: &SharedRings) {
             match cmd {
                 WriterCmd::None => {}
                 WriterCmd::Open { slot, ctr_ptr, call_id } => {
-                    if slot < MAX_CONTAINERS && !ctr_ptr.is_null() {
-                        // SAFETY: loop transferred ownership of `ctr_ptr`.
-                        let target = unsafe { &mut *ctr_ptr };
+                    if slot < MAX_CONTAINERS
+                        && let Some(mut ctr) = NonNull::new(ctr_ptr)
+                    {
+                        // SAFETY: loop transferred ownership of `ctr`.
+                        let target = unsafe { ctr.as_mut() };
                         match open_beneath_root(target.root_c, target.root_dev, target.root_ino, target.rel_c, shared.euid) {
                             Ok(fd) => {
                                 target.fd = fd;
-                                containers[slot] = ctr_ptr;
+                                containers[slot] = Some(ctr);
                                 shared.push_evt(WriterEvt::OpenDone { slot, call_id, errno: 0 });
                             }
                             Err(errno) => {
-                                shared.push_evt(WriterEvt::FreeContainer(ctr_ptr));
+                                shared.push_evt(WriterEvt::FreeContainer(ctr.as_ptr()));
                                 shared.push_evt(WriterEvt::OpenDone { slot, call_id, errno });
                             }
                         }
                     }
                 }
                 WriterCmd::AttachStream { stream_ptr } => {
-                    if !stream_ptr.is_null() && stream_count < MAX_STREAMS {
-                        streams[stream_count] = stream_ptr;
-                        stream_count += 1;
-                    } else if !stream_ptr.is_null() {
-                        shared.push_evt(WriterEvt::FreeStream(stream_ptr));
+                    if let Some(stream) = NonNull::new(stream_ptr) {
+                        if stream_count < MAX_STREAMS {
+                            streams[stream_count] = Some(stream);
+                            stream_count += 1;
+                        } else {
+                            shared.push_evt(WriterEvt::FreeStream(stream.as_ptr()));
+                        }
                     }
                 }
                 WriterCmd::Reopen { slot, call_id } => {
-                    if slot < MAX_CONTAINERS && !containers[slot].is_null() {
-                        // SAFETY: writer owns `containers[slot]`.
-                        let target = unsafe { &mut *containers[slot] };
+                    if let Some(mut ctr) = containers.get(slot).copied().flatten() {
+                        // SAFETY: writer owns `ctr`.
+                        let target = unsafe { ctr.as_mut() };
                         match open_beneath_root(target.root_c, target.root_dev, target.root_ino, target.rel_c, shared.euid) {
                             Ok(new_fd) => {
                                 let old_fd = target.fd;
@@ -612,9 +617,9 @@ fn writer_loop(shared: &SharedRings) {
                     }
                 }
                 WriterCmd::RetireContainer { slot } => {
-                    if slot < MAX_CONTAINERS && !containers[slot].is_null() {
-                        // SAFETY: writer owns `containers[slot]`.
-                        unsafe { (*containers[slot]).retired = true };
+                    if let Some(mut ctr) = containers.get(slot).copied().flatten() {
+                        // SAFETY: writer owns `ctr`.
+                        unsafe { ctr.as_mut().retired = true };
                     }
                 }
                 WriterCmd::Shutdown => {
@@ -627,9 +632,14 @@ fn writer_loop(shared: &SharedRings) {
         let mut i = 0;
         let mut freed_any_space = false;
         while i < stream_count {
-            let sptr = streams[i];
+            let Some(sptr) = streams[i] else {
+                stream_count -= 1;
+                streams[i] = streams[stream_count];
+                streams[stream_count] = None;
+                continue;
+            };
             // SAFETY: writer owns reading/pending access to `sptr`.
-            let slot = unsafe { &*sptr };
+            let slot = unsafe { sptr.as_ref() };
             let was_full = slot.free_space() < 4096;
             let mut drained_any = false;
             loop {
@@ -640,11 +650,7 @@ fn writer_loop(shared: &SharedRings) {
                 did_work = true;
                 drained_any = true;
                 let ts = now_rfc3339_raw(&mut ts_buf);
-                let target_ptr = if slot.ctr_slot < MAX_CONTAINERS {
-                    containers[slot.ctr_slot]
-                } else {
-                    std::ptr::null_mut()
-                };
+                let target_ptr = containers.get(slot.ctr_slot).copied().flatten();
                 // SAFETY: `pending` is owned exclusively by the writer thread.
                 let pending = unsafe { &mut *slot.pending.get() };
                 pending.encode_chunk(slot.stream, &read_tmp[..n], false, ts, out_buf, |bytes| {
@@ -659,11 +665,7 @@ fn writer_loop(shared: &SharedRings) {
             if done {
                 did_work = true;
                 let ts = now_rfc3339_raw(&mut ts_buf);
-                let target_ptr = if slot.ctr_slot < MAX_CONTAINERS {
-                    containers[slot.ctr_slot]
-                } else {
-                    std::ptr::null_mut()
-                };
+                let target_ptr = containers.get(slot.ctr_slot).copied().flatten();
                 // SAFETY: `pending` is owned exclusively by the writer thread.
                 let pending = unsafe { &mut *slot.pending.get() };
                 pending.encode_chunk(slot.stream, &[], true, ts, out_buf, |bytes| {
@@ -672,8 +674,8 @@ fn writer_loop(shared: &SharedRings) {
                 // Remove stream from fixed active array (swap_remove) and return to loop to free.
                 stream_count -= 1;
                 streams[i] = streams[stream_count];
-                streams[stream_count] = std::ptr::null_mut();
-                shared.push_evt(WriterEvt::FreeStream(sptr));
+                streams[stream_count] = None;
+                shared.push_evt(WriterEvt::FreeStream(sptr.as_ptr()));
             } else {
                 i += 1;
             }
@@ -684,35 +686,36 @@ fn writer_loop(shared: &SharedRings) {
 
         // 3. Return any retired containers whose streams have all finished.
         for slot in 0..MAX_CONTAINERS {
-            let ptr = containers[slot];
-            if ptr.is_null() {
+            let Some(mut ctr) = containers[slot] else {
                 continue;
-            }
-            // SAFETY: writer owns `ptr`.
-            let retired = unsafe { (*ptr).retired } || shutting_down;
+            };
+            // SAFETY: writer owns `ctr`.
+            let retired = unsafe { ctr.as_ref().retired } || shutting_down;
             if !retired {
                 continue;
             }
             let mut still_used = false;
             for j in 0..stream_count {
-                // SAFETY: `streams[j]` is non-null.
-                if unsafe { (*streams[j]).ctr_slot } == slot {
+                if let Some(sptr) = streams[j]
+                    && unsafe { sptr.as_ref().ctr_slot } == slot
+                {
                     still_used = true;
                     break;
                 }
             }
             if !still_used {
-                containers[slot] = std::ptr::null_mut();
-                // SAFETY: writer owns `ptr`.
+                containers[slot] = None;
+                // SAFETY: writer owns `ctr`.
                 let fd = unsafe {
-                    let f = (*ptr).fd;
-                    (*ptr).fd = -1;
+                    let t = ctr.as_mut();
+                    let f = t.fd;
+                    t.fd = -1;
                     f
                 };
                 if fd >= 0 {
                     shared.push_evt(WriterEvt::CloseFd(fd));
                 }
-                shared.push_evt(WriterEvt::FreeContainer(ptr));
+                shared.push_evt(WriterEvt::FreeContainer(ctr.as_ptr()));
             }
         }
 
@@ -732,12 +735,15 @@ fn writer_loop(shared: &SharedRings) {
     }
 }
 
-fn write_log_bytes(target_ptr: *mut ContainerLogTarget, data: &[u8]) {
-    if target_ptr.is_null() || data.is_empty() {
+fn write_log_bytes(target_ptr: Option<NonNull<ContainerLogTarget>>, data: &[u8]) {
+    let Some(target_ptr) = target_ptr else {
+        return;
+    };
+    if data.is_empty() {
         return;
     }
     // SAFETY: writer owns `target_ptr` while active.
-    let target = unsafe { &*target_ptr };
+    let target = unsafe { target_ptr.as_ref() };
     if target.fd < 0 {
         target.bytes_dropped.fetch_add(data.len() as u64, Ordering::Relaxed);
         return;
