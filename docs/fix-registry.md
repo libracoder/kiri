@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1346 Linux: a container's Files tab lists, previews and saves its files through the engine (unreleased)
+- Fixes: #1346 (on a Linux host the window's Files tab (`list`, `read_text`, `download` in `crates/kiri/src/ui/detail.rs`) read `~/Kiri/<container>/<path>`, which only the Mac's Finder mount (`daemon::nfs`) makes, so it failed with ENOENT for every container and "Show in Finder" opened a folder that isn't there. On Linux, `crates/kiri/src/ui/containerfiles.rs` now does what kiri-win does: a folder is listed with `stat` in the running container, and a file is streamed from `GET /containers/{id}/archive` (so a stopped container's too), following links inside the container, reading past PAX and GNU long-name headers, previewing no more than 256 KiB and saving to `~/Downloads` under a free name without holding the file in memory; the page shows Save to Downloads in place of Show in Finder there)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/detail.rs::live_linux_files_tab` (`tests/linux-files.sh`), `crates/kiri/src/ui/containerfiles.rs::a_listing_reads_every_kind_of_name_and_sorts_folders_first`, `crates/kiri/src/ui/containerfiles.rs::long_names_and_links_are_read_past`, `crates/kiri/src/ui/containerfiles.rs::paths_and_links_stay_in_the_container`
+
 ### #1363 Windows: drop stream mutex guards before stopping paused logs and stats (unreleased)
 - Fixes: #1363 (closing the Windows window to the tray while container logs, container stats, or Kubernetes pod logs were active deadlocked the UI thread in `WaitOnAddress`: `detail::pause_streams()` and `k8s::pause_logs()` held the temporary `MutexGuard` from `if let Some(...) = ACTIVE_*.lock()....take()` across `stop_*_inner(false)`, which immediately re-locked the same non-reentrant mutex on the same thread. Binds the taken value before `if let` in all three spots so each guard drops before stopping the stream)
 - Caused: none known
