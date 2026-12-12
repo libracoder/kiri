@@ -227,6 +227,24 @@ bundles the docker CLI, Compose and buildx; `Kiri-Lite-<version>-arm64.dmg`
 versions on first launch (`crates/kiri/src/cli_pins.rs`, checked by SHA-256)
 unless the Mac already has a docker CLI.
 
+## Proxies on packaged Linux
+
+The `kiri` and `kiri-lite` packages set `HOME=/var/lib/kiri-daemon` for the
+service. Create the `.kiri` directory there if needed, then use
+`sudoedit /var/lib/kiri-daemon/.kiri/proxy.json` to save a file like this
+with your proxy address.
+
+```json
+{
+  "mode": "custom",
+  "http": "http://proxy.example.com:3128",
+  "https": "http://proxy.example.com:3128"
+}
+```
+
+Set `"containers": true` to also pass proxy environment variables to new
+containers. Test the proxy with `docker -H unix:///run/kiri/docker.sock pull alpine`.
+
 ## Company certificates
 
 Kiri trusts the root certificates of the operating system and the Mozilla set that Kiri bundles. This applies to pulls, pushes, `docker login`, the update check, CLI and grype downloads, and Kiri Share. A registry signed by a company root certificate works when the system trusts that certificate.

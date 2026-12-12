@@ -2159,7 +2159,32 @@ fn pull_hint_with(
     pac: bool,
     has_mirrors: bool,
 ) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let proxy_file = if super::rofs::is_wsl() {
+        None
+    } else {
+        super::proxy::path()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let proxy_file: Option<std::path::PathBuf> = None;
+    pull_hint_for(e, registry, proxy, pac, has_mirrors, proxy_file.as_deref())
+}
+
+fn pull_hint_for(
+    e: &kiri_image::registry::Error,
+    registry: &str,
+    proxy: Option<&str>,
+    pac: bool,
+    has_mirrors: bool,
+    proxy_file: Option<&std::path::Path>,
+) -> Option<String> {
     use kiri_image::registry::Error;
+    let packaged_path = "/var/lib/kiri-daemon/.kiri/proxy.json";
+    let proxy_settings = if proxy_file == Some(std::path::Path::new(packaged_path)) {
+        packaged_path
+    } else {
+        "Settings → Network"
+    };
     let is_hub = is_hub_registry(registry);
     let name = if is_hub { "Docker Hub".to_owned() } else { registry.to_owned() };
     let auth_scheme = |p: &str| {
@@ -2211,23 +2236,31 @@ fn pull_hint_with(
                 }
                 None if lookup => {
                     if is_hub && !has_mirrors {
-                        "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        format!(
+                            "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in {proxy_settings}"
+                        )
                     } else {
-                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network")
+                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in {proxy_settings}")
                     }
                 }
                 None if is_hub && (tls_reset || conn_reset) => {
                     if !has_mirrors {
-                        "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        format!(
+                            "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in {proxy_settings}"
+                        )
                     } else {
-                        "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        format!(
+                            "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in {proxy_settings}"
+                        )
                     }
                 }
                 None if is_hub && !has_mirrors && (timeout || refused || unreachable) => {
-                    "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    format!(
+                        "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in {proxy_settings}"
+                    )
                 }
                 None if refused || tls_reset || timeout || unreachable => {
-                    format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network")
+                    format!("couldn't reach {name}: check the network, or set a proxy in {proxy_settings}")
                 }
                 None => return None,
             })
@@ -10046,6 +10079,27 @@ mod network_option_tests {
         assert_eq!(parse_link("db"), Some(("db", "db")));
         assert_eq!(parse_link("/db:/web/database"), Some(("db", "database")));
         assert_eq!(parse_link(":x"), None);
+    }
+
+    #[test]
+    fn packaged_linux_pull_timeout_points_to_proxy_file() {
+        let error = kiri_image::registry::Error::Http("timeout: connect".into());
+        let packaged_path = "/var/lib/kiri-daemon/.kiri/proxy.json";
+        for (path, expected) in [
+            (packaged_path, packaged_path),
+            ("/home/alice/.kiri/proxy.json", "Settings → Network"),
+        ] {
+            let hint = super::pull_hint_for(
+                &error,
+                "docker.io",
+                None,
+                false,
+                false,
+                Some(std::path::Path::new(path)),
+            )
+            .unwrap();
+            assert!(hint.ends_with(expected), "{hint}");
+        }
     }
 
     #[test]
