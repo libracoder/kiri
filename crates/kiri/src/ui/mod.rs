@@ -2702,6 +2702,17 @@ fn fonts_event() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_commands_need_a_real_link_number() {
+        use super::link_id;
+        assert_eq!(link_id("1"), Some(1));
+        assert_eq!(link_id(" 42 "), Some(42));
+        assert_eq!(link_id("0"), None, "sharing numbers links from 1");
+        assert_eq!(link_id(""), None);
+        assert_eq!(link_id("one"), None);
+        assert_eq!(link_id("-1"), None);
+    }
+
     /// Only the page's own load: never a second load, a frame, or another address.
     #[test]
     fn the_window_goes_nowhere_but_its_page() {
@@ -3300,6 +3311,13 @@ fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
     });
 }
 
+/// The link number a page command names. `sharing` numbers links from 1, so
+/// a missing, zero or unparseable id is refused instead of being turned into
+/// link 0 and acting on a different link than the one the user picked.
+fn link_id(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
 fn handle_with(
     text: &str,
     tx: &Sender<Cmd>,
@@ -3547,7 +3565,10 @@ fn handle_with(
             Ok(())
         }
         "sharelock" => {
-            sharing::set_auth(msg.id.parse().unwrap_or(0), msg.value.as_str().map(str::to_owned));
+            match link_id(&msg.id) {
+                Some(id) => sharing::set_auth(id, msg.value.as_str().map(str::to_owned)),
+                None => diag::warn!("share lock needs a link number", id = msg.id.as_str()),
+            }
             Ok(())
         }
         "shareusage" => {
@@ -3577,11 +3598,17 @@ fn handle_with(
             Ok(())
         }
         "unshare" => {
-            sharing::close(msg.id.parse().unwrap_or(0));
+            match link_id(&msg.id) {
+                Some(id) => sharing::close(id),
+                None => diag::warn!("unshare needs a link number", id = msg.id.as_str()),
+            }
             Ok(())
         }
         "shareopen" => {
-            sharing::browse(msg.id.parse().unwrap_or(0));
+            match link_id(&msg.id) {
+                Some(id) => sharing::browse(id),
+                None => diag::warn!("share open needs a link number", id = msg.id.as_str()),
+            }
             Ok(())
         }
         "sharelogin" => {
