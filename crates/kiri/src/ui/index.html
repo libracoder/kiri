@@ -7469,9 +7469,14 @@ function renderImages() {
     seenRepo.add(repo);
     const key = `img:${repo}`, open = !ui.collapsed.has(key) || !!ui.filter;
     const seenIds = new Set();
-    let totalSize = 0;
-    for (const m of members) if (!seenIds.has(m.Id)) { seenIds.add(m.Id); totalSize += m.Size || 0; }
-    rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${foldBtn(open, open ? `${tr("Hide")} ${esc(repo)}` : `${tr("Show")} ${esc(repo)}`)}${tile(members[0].icon)}<div><b>${esc(repo)}</b></div></div></td><td class="clip col-tag"><span class="muted">${trn(members.length, "{n} image", "{n} images")}</span></td><td class="col-tight"></td><td class="col-id col-tight"></td><td class="r num col-tight">${size(totalSize)}</td><td class="muted col-created col-tight"></td><td class="muted col-tight"></td><td class="actions"></td></tr>`);
+    let totalSize = 0, latestCreated = 0, latestPulled = 0;
+    for (const m of members) {
+      if (!seenIds.has(m.Id)) { seenIds.add(m.Id); totalSize += m.Size || 0; }
+      if ((m.Created || 0) > latestCreated) latestCreated = m.Created;
+      if ((m.Pulled || 0) > latestPulled) latestPulled = m.Pulled;
+    }
+    const groupUsers = ui.containers.filter((c) => seenIds.has(c.ImageID));
+    rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${foldBtn(open, open ? `${tr("Hide")} ${esc(repo)}` : `${tr("Show")} ${esc(repo)}`)}${tile(members[0].icon)}<div><b>${esc(repo)}</b></div></div></td><td class="clip col-tag"><span class="muted">${trn(members.length, "{n} image", "{n} images")}</span></td>${usedByCell(groupUsers, lit, tr("Not in use: no container was made from it"))}<td class="col-id col-tight"></td><td class="r num col-tight">${size(totalSize)}</td><td class="muted col-created col-tight">${latestCreated > 0 ? ago(latestCreated) : ""}</td><td class="muted col-tight">${latestPulled > 0 ? ago(latestPulled) : ""}</td><td class="actions"></td></tr>`);
     if (open) rows.push(...members.map((m, idx) => imageRow(m, lit, idx === members.length - 1 ? "last" : true)));
   }
   const agoSample = [tr("just now"), tr("yesterday"), tr("{n} min ago", { n: 59 }), tr("{n} days ago", { n: 24 })];
