@@ -5130,6 +5130,8 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         &[
             "id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health",
             "publish", "expose", "before", "since", "is-task",
+            // Linux ignores this Windows-only filter.
+            "isolation",
         ],
     )?;
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
@@ -6594,6 +6596,10 @@ mod tests {
                 .map(|row| row["Names"][0].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
+
+        // Linux ignores the Windows-only `isolation` filter.
+        assert_eq!(names(&[("filters", r#"{"isolation":["default"]}"#)]), ["/third", "/first"]);
+        assert_eq!(names(&[("filters", r#"{"isolation":["process"],"name":["first"]}"#)]), ["/first"]);
 
         // `before` and `since` do NOT force `all=true`, and resolve stopped anchors.
         assert_eq!(names(&[("filters", r#"{"before":["fourth"]}"#)]), ["/third", "/first"]);
