@@ -1881,6 +1881,11 @@ fn broadcast_locked(g: &mut Inner, event: Value) {
 
 fn copy_dir_all(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> io::Result<()> {
     fs::create_dir_all(dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
+    }
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
