@@ -301,27 +301,39 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
             let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
                 return Some(http::error(w, 400, "invalid JSON body").map(|()| true));
             };
-            let Some(path) = v["path"].as_str() else {
-                return Some(http::error(w, 400, "missing path").map(|()| true));
-            };
-            match plugins.prompt(Path::new(path)) {
-                Ok(plugin) => http::json(w, 200, &json!({ "plugin": plugin }).to_string()).map(|()| true),
-                Err(msg) => http::error(w, 400, &msg).map(|()| true),
+            if let Some(path) = v["path"].as_str().filter(|s| !s.is_empty()) {
+                match plugins.prompt(Path::new(path)) {
+                    Ok(plugin) => http::json(w, 200, &json!({ "plugin": plugin }).to_string()).map(|()| true),
+                    Err(msg) => http::error(w, 400, &msg).map(|()| true),
+                }
+            } else if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
+                match plugins.prompt_directory(id) {
+                    Ok(plugin) => http::json(w, 200, &json!({ "plugin": plugin, "id": id }).to_string()).map(|()| true),
+                    Err(msg) => http::error(w, 400, &msg).map(|()| true),
+                }
+            } else {
+                http::error(w, 400, "missing path or id").map(|()| true)
             }
         }
         ("POST", "/kiri/plugins/install") => {
             let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
                 return Some(http::error(w, 400, "invalid JSON body").map(|()| true));
             };
-            let Some(path) = v["path"].as_str() else {
-                return Some(http::error(w, 400, "missing path").map(|()| true));
-            };
             let Some(sha) = v["sha256"].as_str().filter(|s| !s.trim().is_empty()) else {
                 return Some(http::error(w, 400, "missing sha256 digest (run prompt first)").map(|()| true));
             };
-            match plugins.install_verified(Path::new(path), Some(sha)) {
-                Ok(plugin) => http::json(w, 200, &json!({ "plugin": plugin }).to_string()).map(|()| true),
-                Err(msg) => http::error(w, 400, &msg).map(|()| true),
+            if let Some(path) = v["path"].as_str().filter(|s| !s.is_empty()) {
+                match plugins.install_verified(Path::new(path), Some(sha)) {
+                    Ok(plugin) => http::json(w, 200, &json!({ "plugin": plugin }).to_string()).map(|()| true),
+                    Err(msg) => http::error(w, 400, &msg).map(|()| true),
+                }
+            } else if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
+                match plugins.install_directory(id, sha) {
+                    Ok(plugin) => http::json(w, 200, &json!({ "plugin": plugin }).to_string()).map(|()| true),
+                    Err(msg) => http::error(w, 400, &msg).map(|()| true),
+                }
+            } else {
+                http::error(w, 400, "missing path or id").map(|()| true)
             }
         }
         _ => {

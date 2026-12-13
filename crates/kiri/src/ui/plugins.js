@@ -40,6 +40,7 @@ const P = {
   actPage: 1,           // page on screen when the window holds every line itself (actLocal)
   actSize: 15,          // lines a page
   actSeq: 0,            // number of the last page asked of the engine; only its reply is shown
+  promptReq: 0,         // monotonic id for in-flight directory install prompts
   actWant: null,        // { pid, f, scope, page, size } of that request
   actShown: null,       // { scope, offset, size, total } of the engine page in P.activity
   actLocal: false,      // the last reply was every line, with no total: page and filter here
@@ -2024,13 +2025,27 @@ function openDialog(html) {
   s.className = "scrim";
   s.id = "pldlg";
   s.innerHTML = html;
-  s.addEventListener("click", (ev) => { if (ev.target === s || ev.target.closest("[data-plclose]")) s.remove(); });
+  s.addEventListener("click", (ev) => {
+    if (ev.target === s || ev.target.closest("[data-plclose]")) {
+      if (s.querySelector("[data-plloading]")) P.promptReq++;
+      s.remove();
+    }
+  });
   document.body.append(s);
 }
 
-function showInstallPrompt(p, sourcePath) {
+function showInstallLoading(p, req) {
+  openDialog(`<div class="plprompt" role="dialog" aria-modal="true" data-plloading="${req}">
+    <div class="h">${plMark(p, 40)}<div><h3>Fetching ${plEsc(p.name || p.id || "plugin")}…</h3><p>Downloading and verifying bundle from the Kiri Plugin Directory…</p></div></div>
+    <div class="f"><span class="grow"></span><button class="btn" data-plclose>Cancel</button></div>
+  </div>`);
+}
+
+function showInstallPrompt(p, sourcePath, dirId = "") {
   const runs = p.runs === "container" ? "runs in a locked-down container" : p.runs === "wasm" ? "runs as WebAssembly, in a sandbox" : "static plugin";
-  const pub = p.publisher ? `${plEsc(p.publisher)} (unverified)` : "local (unverified)";
+  const verified = !!(p.signed || p.verified);
+  const pub = p.publisher ? `${plEsc(p.publisher)}${verified ? " (verified)" : " (unverified)"}` : "local (unverified)";
+  const canInstall = !!(sourcePath || dirId);
   openDialog(`<div class="plprompt" role="dialog" aria-modal="true">
     <div class="h">${plMark(p, 40)}<div><h3>Install ${plEsc(p.name)}?</h3><p>By ${pub} · ${plEsc(p.version || "")} · ${runs}</p></div></div>
     <div class="lbl">It will be able to</div>
@@ -2038,7 +2053,7 @@ function showInstallPrompt(p, sourcePath) {
     <div class="sep"></div>
     <div class="f"><span class="grow">Never: remove containers, read files, the Docker socket or other plugins.</span>
       <button class="btn" data-plclose>Cancel</button>
-      ${sourcePath ? `<button class="btn primary" data-plinstall="${plEsc(sourcePath)}" data-plsha="${plEsc(p.digest || "")}" data-plclose>Install</button>` : `<button class="btn primary" data-plclose>Done</button>`}
+      ${canInstall ? `<button class="btn primary" data-plinstall="${plEsc(sourcePath)}" data-plid="${plEsc(dirId)}" data-plsha="${plEsc(p.digest || "")}" data-plclose>Install</button>` : `<button class="btn primary" data-plclose>Done</button>`}
     </div></div>`);
 }
 
@@ -2557,7 +2572,16 @@ document.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (typeof closeMenu === "function") closeMenu();
     const p = P.catalog.find((x) => x.id === el.dataset.plcatprompt);
-    if (p) showInstallPrompt(p, p.path || "");
+    if (!p) return;
+    if (p.path) {
+      showInstallPrompt(p, p.path, "");
+    } else if (p.source === "directory" && p.id) {
+      const req = ++P.promptReq;
+      showInstallLoading(p, req);
+      sendPlugin("prompt", p.id, { id: p.id, req: String(req) });
+    } else {
+      showInstallPrompt(p, "", "");
+    }
     return;
   }
   if ((el = t("[data-pladdmenu]"))) {
@@ -2593,8 +2617,11 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t("[data-plinstall]"))) {
     ev.stopPropagation();
-    if (!el.dataset.plsha) return showNotice("kiri", "Missing plugin digest — reopen install prompt", "bad");
-    return sendPlugin("install", "", { path: el.dataset.plinstall, sha256: el.dataset.plsha });
+    if (!el.dataset.plsha) return showNotice("kiri", "Missing plugin digest - reopen install prompt", "bad");
+    const path = el.dataset.plinstall || "";
+    const pid = el.dataset.plid || "";
+    const body = path ? { path, sha256: el.dataset.plsha } : { id: pid, sha256: el.dataset.plsha };
+    return sendPlugin("install", pid, body);
   }
   if ((el = t("[data-pltoggle]"))) {
     ev.stopPropagation();
@@ -2631,7 +2658,7 @@ document.addEventListener("click", (ev) => {
     if (typeof closeMenu === "function") closeMenu();
     const id = el.dataset.plmgrmenu, p = P.byId[id];
     if (!p) return;
-    const upd = P.catalog.some((x) => x.id === id && x.path) ? updateFor(p) : "";
+    const upd = P.catalog.some((x) => x.id === id && (x.path || x.source === "directory")) ? updateFor(p) : "";
     showMenu0?.(el, [
       ["Settings", `data-plxopen="${plEsc(id)}" data-plxtabto="settings"`],
       ["Activity", `data-plxopen="${plEsc(id)}" data-plxtabto="activity"`],
@@ -2816,8 +2843,13 @@ function onEvent(e) {
       render();
       break;
     case "plugin-prompt":
-      if (e.error) showNotice("kiri", e.error, "bad");
-      else if (e.plugin) showInstallPrompt(e.plugin, e.path || "");
+      if (e.req && String(e.req) !== String(P.promptReq)) break;
+      if (e.error) {
+        if ($("pldlg")?.querySelector("[data-plloading]")) $("pldlg").remove();
+        showNotice("kiri", e.error, "bad");
+      } else if (e.plugin) {
+        showInstallPrompt(e.plugin, e.path || "", e.id || "");
+      }
       break;
     case "plugin-activity": {
       if (e.counts && typeof e.counts === "object") P.actCounts = e.counts;

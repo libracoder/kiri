@@ -430,6 +430,71 @@ document.querySelector('[data-plset="__manager__"]')?.click();
 document.querySelector('[data-plxact="page"]')?.click();
 kiri.on({ type: "plugin-prompt", plugin: pluginFixture, path: "/tmp/kafka-ui" });
 check(!!document.querySelector("#pldlg .plprompt"), "Install prompt dialog did not open");
+document.querySelector("#pldlg [data-plclose]")?.click();
+
+// Directory catalog install flow: clicking Add to Kiri fetches & prompts, then Install sends { id, sha256 }.
+kiri.on({
+  type: "plugin-catalog",
+  plugins: [
+    {
+      id: "cloudflare-tunnel",
+      name: "Cloudflare Tunnel",
+      publisher: "kiri",
+      verified: true,
+      status: "preview",
+      category: "Sharing",
+      version: "0.3.0",
+      description: "Share container ports on Cloudflare.",
+      runs: "container",
+      mark: { letters: "CF", colour: "#F38020", svg: "" },
+      perms: ["Be a way to share"],
+      sites: ["api.cloudflare.com"],
+      source: "directory",
+    },
+  ],
+});
+show("settings");
+KIRI_PLUGINS.state.set = "cloudflare-tunnel";
+render();
+await tick();
+const addBtn = document.querySelector('[data-plcatprompt="cloudflare-tunnel"]');
+check(!!addBtn, "Add to Kiri button missing on directory plugin page");
+addBtn?.click();
+await tick();
+const promptMsg = plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop();
+check(promptMsg?.id === "cloudflare-tunnel" && promptMsg?.value?.id === "cloudflare-tunnel" && !!promptMsg?.value?.req, "clicking Add to Kiri on directory plugin must request prompt with id and req: " + JSON.stringify(promptMsg));
+check(!!document.querySelector("#pldlg [data-plloading]"), "loading dialog missing while fetching directory bundle");
+kiri.on({
+  type: "plugin-prompt",
+  req: promptMsg?.value?.req,
+  id: "cloudflare-tunnel",
+  path: "",
+  plugin: {
+    id: "cloudflare-tunnel",
+    name: "Cloudflare Tunnel",
+    publisher: "kiri",
+    signed: true,
+    version: "0.3.0",
+    runs: "container",
+    digest: "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6",
+    mark: { letters: "CF", colour: "#F38020", svg: "" },
+    perms: ["Be a way to share"],
+  },
+});
+const dirDlg = document.querySelector("#pldlg .plprompt");
+check(!!dirDlg && dirDlg.textContent.includes("kiri (verified)"), "directory prompt must show verified publisher: " + dirDlg?.textContent);
+const dirInstallBtn = dirDlg?.querySelector("[data-plinstall]");
+check(!!dirInstallBtn && dirInstallBtn.textContent.trim() === "Install" && dirInstallBtn.dataset.plid === "cloudflare-tunnel", "directory prompt must show Install button with data-plid");
+dirInstallBtn?.click();
+await tick();
+const installMsg = plSent.filter((m) => m.cmd === "plugin" && m.action === "install").pop();
+check(installMsg?.id === "cloudflare-tunnel" && installMsg?.value?.id === "cloudflare-tunnel" && installMsg?.value?.sha256 === "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6" && !installMsg?.value?.path, "clicking Install on directory prompt must send { id, sha256 }: " + JSON.stringify(installMsg));
+// Cancelling a loading prompt drops a late plugin-prompt reply.
+addBtn?.click();
+const cancelReq = plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop()?.value?.req;
+document.querySelector("#pldlg [data-plclose]")?.click();
+kiri.on({ type: "plugin-prompt", req: cancelReq, id: "cloudflare-tunnel", path: "", plugin: { id: "cloudflare-tunnel", name: "Cloudflare Tunnel", digest: "sha256:aaa" } });
+check(!document.querySelector("#pldlg"), "cancelled directory prompt must ignore late reply");
 
 // N: plugin notice toast
 kiri.on({ type: "plugin-notice", id: "kafka-ui", text: "Consumer lag recovered", tone: "good" });

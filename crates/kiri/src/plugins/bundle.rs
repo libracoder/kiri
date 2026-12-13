@@ -347,9 +347,9 @@ pub(crate) fn catalog_bundle_ref(entry: &serde_json::Value, chip: &str) -> Resul
     Ok((file, text(entry, "sha256")))
 }
 
-/// Download a `.kpkg` bundle by plugin id from the verified official directory
-/// into a temporary file, verifying its size and expected SHA-256 (when listed).
-pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
+/// Download a `.kpkg` bundle by plugin id from the verified official directory,
+/// verifying its size and expected SHA-256 (when listed), and return the raw bytes.
+pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String> {
     if !super::manifest::valid_id(plugin_id) {
         return Err(format!("invalid plugin id \"{plugin_id}\""));
     }
@@ -395,6 +395,13 @@ pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
             return Err(format!("bundle digest mismatch for {plugin_id}: expected {want}, got {got}"));
         }
     }
+    Ok(bytes)
+}
+
+/// Download a `.kpkg` bundle by plugin id from the verified official directory
+/// into a temporary file, verifying its size and expected SHA-256 (when listed).
+pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
+    let bytes = download_catalog_bundle_bytes(plugin_id)?;
     let tmp = std::env::temp_dir().join(format!("kiri-catalog-{plugin_id}-{}.{KPKG_EXT}", std::process::id()));
     fs::write(&tmp, &bytes).map_err(|e| format!("failed to write temporary bundle: {e}"))?;
     Ok(tmp)

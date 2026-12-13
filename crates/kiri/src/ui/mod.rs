@@ -571,18 +571,41 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
         "prompt" => {
             let req = value["req"].as_str().unwrap_or("").to_owned();
             let path = value["path"].as_str().unwrap_or("").to_owned();
-            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&value)) {
-                Ok(r) if r.ok() => serde_json::json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path }),
+            let dir_id = if path.is_empty() {
+                value["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned()
+            } else {
+                String::new()
+            };
+            if path.is_empty() && !crate::plugins::manifest::valid_id(&dir_id) {
+                emit(serde_json::json!({ "type": "plugin-prompt", "req": req, "error": "invalid plugin id" }).to_string());
+                return;
+            }
+            let mut body = value.clone();
+            if path.is_empty() {
+                body["id"] = serde_json::json!(dir_id);
+            }
+            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+                Ok(r) if r.ok() => serde_json::json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path, "id": dir_id }),
                 Ok(r) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
                 Err(e) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
             };
             emit(ev.to_string());
         }
         "install" => {
-            if let Ok(r) = client::request("POST", "/kiri/plugins/install", Some(&value)) {
-                if !r.ok() {
-                    emit(toast("error", &r.error()));
+            let mut body = value;
+            let path = body["path"].as_str().unwrap_or("");
+            if path.is_empty() {
+                let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
+                if !crate::plugins::manifest::valid_id(&dir_id) {
+                    emit(toast("error", "invalid plugin id"));
+                    return;
                 }
+                body["id"] = serde_json::json!(dir_id);
+            }
+            match client::request("POST", "/kiri/plugins/install", Some(&body)) {
+                Ok(r) if r.ok() => {}
+                Ok(r) => emit(toast("error", &r.error())),
+                Err(e) => emit(toast("error", &e.to_string())),
             }
         }
         "open" => {
