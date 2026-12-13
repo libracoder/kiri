@@ -122,6 +122,16 @@ t("a long state ends in … on its map card", () => {
   const cs = getComputedStyle(pill);
   eq([cs.textOverflow, cs.overflow, nm.scrollWidth <= nm.clientWidth + 1], ["ellipsis", "hidden", true], "the pill ends in … inside its card");
 });
+t("a card's name is a link to the Services tab", () => {
+  const link = document.querySelector('.card[data-cmpcard="web"] .nmt');
+  eq([link.classList.contains("link"), link.getAttribute("role"), link.tabIndex, getComputedStyle(link).cursor], [true, "link", 0, "pointer"], "the name reads as a link");
+  click(link);
+  eq(document.querySelector("#cmp-tabs [data-cmptab][aria-current=true]")?.dataset.cmptab, "services", "the name opens Services");
+  eq(document.querySelectorAll("#cmp-tab table[data-view=cmpsvcs] tbody tr").length > 0, true, "with the project's containers listed");
+  click(document.querySelector('[data-cmptab="structure"]'));
+  click(document.querySelector('.card[data-cmpcard="web"] .tile, .card[data-cmpcard="web"] .img'));
+  eq(document.querySelector("#cmp-tabs [data-cmptab][aria-current=true]")?.dataset.cmptab, "structure", "the rest of the card still only highlights");
+});
 t("back to the list", () => { click(document.querySelector("[data-cmpback]")); });
 t("Open a compose file… asks the app for the system's dialog; the page never sends a path", () => {
   const b = document.querySelector("[data-cmpopenfile]");

@@ -6624,10 +6624,10 @@ function cmpMap(p, svcs, steps) {
     const prog = mini ? "" : cmpProg(p, n);
     const tag = live && !prog ? `<span class="tag live">${cmpStep(live)}</span>` : tags[a] && !live ? `<span class="tag">${tags[a]}</span>` : "";
     const style = `${cmpAccent(t)}left:${pos[n].x}px;top:${pos[n].y}px;width:${W}px${mini ? `;height:${H}px` : ""}`;
-    if (mini) return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}<div class="nm"><span class="nmt">${esc(n)}</span><span class="sdot ${st === "running" ? "r" : st === "exited" ? "f" : ""}"></span></div><div class="img">${esc(t?.app ? `${t.lang || "?"} · ${roleWord(t.role)}` : `${roleWord(t?.role)} · ${(s.image || "").replace(/^.*\//, "")}`)}</div></div>`;
+    if (mini) return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}<div class="nm"><span class="nmt link" data-cmpsvcs role="link" tabindex="0" title="${tr("Services")}">${esc(n)}</span><span class="sdot ${st === "running" ? "r" : st === "exited" ? "f" : ""}"></span></div><div class="img">${esc(t?.app ? `${t.lang || "?"} · ${roleWord(t.role)}` : `${roleWord(t?.role)} · ${(s.image || "").replace(/^.*\//, "")}`)}</div></div>`;
     const vol = s.volumes?.length ? `<span class="vol">${svgOf("database")}${esc(s.volumes[0].split(":")[0].replace(/^.*[\\/]/, ""))}${s.volumes.length > 1 ? ` +${s.volumes.length - 1}` : ""}</span>` : "";
     return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}
-      <div class="nm"><span class="nmt">${esc(n)}</span>${a === "add" ? `<span class="pill">${tr("Not created")}</span>` : cmpSvcPill(p, n)}</div><div class="img${t?.app && t.lang ? " lang" : ""}">${esc(cmpBuilt(t, s))}</div>
+      <div class="nm"><span class="nmt link" data-cmpsvcs role="link" tabindex="0" title="${tr("Services")}">${esc(n)}</span>${a === "add" ? `<span class="pill">${tr("Not created")}</span>` : cmpSvcPill(p, n)}</div><div class="img${t?.app && t.lang ? " lang" : ""}">${esc(cmpBuilt(t, s))}</div>
       ${prog || `<div class="meta">${cmpRole(t)}${(s.ports || []).map((x) => `<span class="port">${esc(x.replace(":", "→"))}</span>`).join("")}${vol}</div>`}</div>`;
   }).join("");
   const vols = [...new Set(svcs.flatMap((s) => s.kinds || []))].map((v) => `<span class="chip">${svgOf("database")}${esc(v)}</span>`).join("") || `<span class="muted">${tr("None")}</span>`;
@@ -6971,6 +6971,8 @@ function composeClick(t) {
   // A service with no container: its project's Services tab (its buttons and Share's cell are their own).
   else if ((el = t("tr[data-cmpsvc]")) && !t(".acts-row, .col-share")) { cmpOpen(el.dataset.cmpsvc); cmp.tab = "services"; render(); }
   else if ((el = t("[data-cmptab]"))) { cmp.tab = el.dataset.cmptab; if (cmp.tab === "logs") cmp.logs = null; render(); }
+  // A card's name is a link to the project's Services tab, where the service's container opens.
+  else if (t("[data-cmpsvcs]")) { cmp.tab = "services"; cmp.sfilter = "all"; render(); }
   else if ((el = t("[data-cmpcard]"))) { const n = el.dataset.cmpcard; cmp.map.focus = cmp.map.focus === n ? null : n; render(); }
   else if (t("[data-cmpclear]")) { cmp.map.focus = null; render(); }
   else if ((el = t("[data-cmpjump]"))) { const n = el.dataset.cmpjump; cmp.tab = "file"; render(); const l = cmpLines(cmp.draft ?? cmp.file?.text ?? "").get(n); if (l) setTimeout(() => cmpGoto(l), 0); }
@@ -7195,6 +7197,7 @@ $("content").addEventListener("scroll", () => {
 /* The gap belongs to the list it was made for: gone on any other page. */
 function dropHold() { const c = $("content"); c.style.removeProperty("--hold"); delete c.dataset.hold; }
 // A project's name that opens its page is a link to the keys too: Enter opens it.
+$("content").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && ev.target.matches?.("[data-cmpsvcs]")) { ev.preventDefault(); ev.target.click(); } });
 $("content").addEventListener("keydown", (ev) => { const g = ev.key === "Enter" && ev.target.closest?.("[data-gopen]"); if (g) { ev.preventDefault(); ev.stopPropagation(); cmpOpen(g.dataset.gopen); } });
 
 /* The size of the container's image, from the image list. */
