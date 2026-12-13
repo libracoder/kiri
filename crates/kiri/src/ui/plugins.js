@@ -888,7 +888,7 @@ const SEARCH_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" s
 const vfTick = (on) => (on ? `<span class="plx-vf" title="Signed and verified">${ic("checkcircle")}</span>` : "");
 const toneDot = (tone) => (tone && tone !== "plain" ? `<span class="plx-dot ${toneOf(tone)}"></span>` : "");
 const labelOf = (x) => x?.label || x?.name || x?.id || "";
-const toneOf = (t) => (Object.hasOwn(TONE, t) ? TONE[t] : "");
+const toneOf = (t) => (Object.prototype.hasOwnProperty.call(TONE, t) ? TONE[t] : "");
 
 // What the window hides of a plugin: one switch per place in its settings.
 // Kiri hides it; the plugin isn't asked.

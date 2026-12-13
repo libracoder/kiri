@@ -699,11 +699,26 @@ pub(super) fn version() -> Value {
     })
 }
 
+fn info_mem_total(guest_memory: Option<(u64, u64)>, fallback: u64) -> u64 {
+    guest_memory
+        .map(|(total, _)| total)
+        .filter(|&total| total > 0)
+        .unwrap_or(fallback)
+}
+
 fn info(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
-    let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
+    // Asleep, there is no guest to ask: report the current configured memory
+    // ceiling on macOS (or physical memory on Linux/WSL), not 0, which tools
+    // such as minikube refuse. Also fall back if guest stats reported 0.
+    let fallback_mem = if cfg!(target_os = "macos") {
+        crate::daemon::engine::memory_ceiling()
+    } else {
+        engine.memory().0
+    };
+    let mem_total = info_mem_total(engine.guest_memory(), fallback_mem);
     let mem_status = engine.memory_status();
     let mut v = json!({
         "ID": "kiri",
@@ -10692,6 +10707,28 @@ mod network_option_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn docker_info_reports_memory_while_the_vm_sleeps() {
+        let dir = std::env::temp_dir().join(format!("kiri-info-mem-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(kiri_image::Store::open(&dir).unwrap()).unwrap();
+        assert!(!engine.is_awake());
+        let expected = if cfg!(target_os = "macos") {
+            crate::daemon::engine::memory_ceiling()
+        } else {
+            engine.memory().0
+        };
+        let info = super::info(&engine);
+        assert_eq!(info["MemTotal"], json!(expected));
+        assert!(info["MemTotal"].as_u64().unwrap() > 0);
+        // Zero-valued guest stats fall back, while non-zero live guest memory wins.
+        assert_eq!(super::info_mem_total(None, 8 << 30), 8 << 30);
+        assert_eq!(super::info_mem_total(Some((0, 0)), 8 << 30), 8 << 30);
+        assert_eq!(super::info_mem_total(Some((4 << 30, 2 << 30)), 8 << 30), 4 << 30);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

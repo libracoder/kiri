@@ -1461,6 +1461,7 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 .dialog.alert > :not(.ico) { grid-column: 2; }
 .dialog.alert > .ico { grid-row: 1 / span 2; width: 28px; height: 28px; margin-top: -2px; fill: var(--ink); --ink: var(--blue-light); }
 .dialog.alert h3 { line-height: 20px; }
+.dialog.alert > h3, .dialog.alert > p { overflow-wrap: anywhere; }
 .dialog.alert > .row-end { margin-top: 12px; }
 .dialog.alert > .ico.error, .dialog.alert > .ico.remove { --ink: var(--red-text); }
 .dialog.alert > .ico.warn { --ink: var(--sun-text); transform: scale(.9); }
@@ -4862,7 +4863,7 @@ function renderImportStrip() {
   const seen = prefs.importSeen?.[src?.id] ?? -1;
   if (!src || ui.imp.inv.error || !n.total || n.total <= seen || ui.view === "settings") { el.hidden = true; return; }
   const parts = IMPORT_KINDS.filter(([k]) => n[k]).map(([k]) => k === "images" ? trn(n[k], "{n} image", "{n} images") : k === "volumes" ? trn(n[k], "{n} volume", "{n} volumes") : trn(n[k], "{n} container", "{n} containers"));
-  const list = parts.length > 1 ? tr("{list} and {last}", { list: parts.slice(0, -1).join(tr(", ")), last: parts.at(-1) }) : parts[0];
+  const list = parts.length > 1 ? tr("{list} and {last}", { list: parts.slice(0, -1).join(tr(", ")), last: parts[parts.length - 1] }) : parts[0];
   el.innerHTML = `${IMPORT_ART("")}
     <span class="is-text">${tr("<b>{name} has {list}</b> that aren't in Kiri yet.", { name: esc(src.label), list })}</span>
     <button class="btn sm primary" data-impreview>${tr("Review")}</button>
@@ -6846,7 +6847,7 @@ function cmpVarsTab(p, el) {
     return setHTML(el, `<p>${cmpSpin()}</p>`);
   }
   const vars = cmp.vars.vars || {}, names = cmp.vars.names || [];
-  const state = (n) => Object.hasOwn(vars, n.name) ? tr("Set") : n.required ? tr("Not set") : n.default ? tr("Has a default") : tr("Not set");
+  const state = (n) => Object.prototype.hasOwnProperty.call(vars, n.name) ? tr("Set") : n.required ? tr("Not set") : n.default ? tr("Has a default") : tr("Not set");
   // Long lists stay folded: the editor is what the person came here to use.
   const used = names.length ? `<details class="vars-used"><summary>${tr("Variables the compose file uses")} (${names.length})</summary><ul>${names.map((n) => `<li><span class="mono" title="${esc(n.name)}">${esc(n.name)}</span><span class="state">${esc(state(n))}</span></li>`).join("")}</ul></details>` : "";
   setHTML(el, `<div class="cmp-vars">
@@ -6987,7 +6988,7 @@ const CMP_ERR = {
 };
 // "A, B and C" in the window's language.
 const cmpList = (xs) => { try { return new Intl.ListFormat(document.documentElement.lang || "en", { type: "conjunction" }).format(xs); } catch { return xs.join(", "); } };
-const cmpErr = (e) => (e?.errkey && Object.hasOwn(CMP_ERR, e.errkey)) ? CMP_ERR[e.errkey](e.errargs || {}) : (e?.error || "");
+const cmpErr = (e) => (e?.errkey && Object.prototype.hasOwnProperty.call(CMP_ERR, e.errkey)) ? CMP_ERR[e.errkey](e.errargs || {}) : (e?.error || "");
 function cmpEvent(e) {
   // Said once, as the event comes in; "can't find this project's file" and "made without a compose file" keep their own words (cmpNoFile).
   const keepRaw = (x) => x === CMP_NO_FILE || x === CMP_NO_COMPOSE_FILE;
@@ -8935,7 +8936,7 @@ function annParts(a) {
     button: (b) => (NOTES_URL.test(str(b.url)) && str(b.label) ? `<button class="more" data-wn="featlink" data-url="${esc(b.url)}">${b.url.startsWith("https://github.com/") ? `<svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.github}"/></svg>` : ""}${esc(b.label)} ↗</button>` : ""),
   };
   /* Only the parts named above: a type such as "toString" must not reach what every object has. */
-  const known = (b) => typeof b.type === "string" && Object.hasOwn(draw, b.type);
+  const known = (b) => typeof b.type === "string" && Object.prototype.hasOwnProperty.call(draw, b.type);
   const html = (list) => list.map((b) => draw[b.type](b)).join("");
   const img = blocks.find((b) => b.type === "image" && ANN_IMG.test(str(b.data)));
   const side = blocks.filter((b) => b.type === "figures" || b.type === "note");
@@ -9492,7 +9493,7 @@ NEEDS.postgis = NEEDS.timescaledb = NEEDS.postgres;
 const repoOf = (image) => (image || "").split("@")[0].replace(/:[^/]*$/, "");
 function needsFor(image) {
   const repo = repoOf(image), parts = repo.split("/");
-  const known = NEEDS[parts.slice(-2).join("/")] || NEEDS[parts.at(-1)];
+  const known = NEEDS[parts.slice(-2).join("/")] || NEEDS[parts[parts.length - 1]];
   if (known) return known;
   const p = ui.probed.get(image);
   if (p?.n) return p.n;
@@ -9504,7 +9505,7 @@ function needsFor(image) {
 // from its first stop.
 function needLearn(image, name) {
   const repo = repoOf(image), parts = repo.split("/");
-  if (!repo || NEEDS[parts.slice(-2).join("/")] || NEEDS[parts.at(-1)]) return;
+  if (!repo || NEEDS[parts.slice(-2).join("/")] || NEEDS[parts[parts.length - 1]]) return;
   try { const m = JSON.parse(localStorage.getItem("kiri.needs") || "{}"); m[repo] = name; localStorage.setItem("kiri.needs", JSON.stringify(m)); } catch {}
 }
 /* Any other image: Kiri reads its start script first (`needs`), for the
@@ -10134,7 +10135,7 @@ function drawDiagLog() {
   const el = $("dg-log");
   if (!el) return;
   const rows = dgVisible();
-  const key = `${rows.length}|${rows.at(-1)?.time}|${rows[0]?.time}|${dg.find}`;
+  const key = `${rows.length}|${rows[rows.length - 1]?.time}|${rows[0]?.time}|${dg.find}`;
   $("dg-count").textContent = dg.lines ? trn(rows.length, "{n} line", "{n} lines") : "";
   if (key === dg.shown && el.childElementCount) return;
   const sel = getSelection();

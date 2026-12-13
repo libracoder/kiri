@@ -270,6 +270,8 @@ jobs:
           bin/docker --version && bin/docker compose version
       # kiri-init is the Linux agent: its tests are built and run in `unit`.
       - name: Build and unit tests on a Mac
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
         run: cargo test --workspace --exclude kiri-init --locked
 
   scripts:

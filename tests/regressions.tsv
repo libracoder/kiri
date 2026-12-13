@@ -768,3 +768,10 @@ crates/kiri-win/src/serve.rs::eof_from_bridge_closes_pipe_when_client_keeps_writ
 tests/ui/compose-vars-apply.js	#1151	saved project variables never reached docker compose, so ${VAR} kept resolving from the shell or .env and Apply stayed disabled
 crates/kiri/src/daemon/engine.rs::attach_on_exited_container_buffers_early_stdin_and_rejects_stale_run	#1399	docker start -ai on an exited container dropped piped stdin with BrokenPipe because Engine::input rejected writes while !c.live && c.status == Status::Exited before POST /start made the container live
 stdin-restart-exited	#1399	docker start -ai on an already-exited container hung because stdin sent right behind /attach before /start was dropped
+crates/kiri/src/daemon/api.rs::docker_info_reports_memory_while_the_vm_sleeps	#1215	/info reported MemTotal 0 while the VM slept, so docker info said 0B and minikube refused to start
+crates/kiri/src/guest.rs::an_intel_guest_trusts_the_tsc	#1249	an Intel guest under load marked the TSC unstable and switched to the emulated HPET, so every clock read exited to the host
+exec-tty-closed-stdio-exit	#1289	a tty exec that closed its standard streams and went on running died of SIGHUP (exit code 129) when the guest agent closed its PTY master on the first EIO
+tests/ui/confirm-long-name.js	#1321	the remove dialog's question ran past the dialog for a name with no spaces, such as an anonymous volume's 64-character hash
+crates/kiri-image/src/registry.rs::platform_with_only_an_os_runs_on_the_host_cpu	#1333	A platform naming only an OS (docker pull --platform linux) was read as the architecture "linux", so the pull found no matching image instead of taking the engine's CPU as Docker does
+crates/kiri-win/src/setup.rs::multicall_copy_replaces_hard_links_of_its_source	#1293	setup step 4 copied kiri.exe onto kiri-forge.exe and kfg.exe, hard links of it left by `kiri setup`, and Copy-Item failed on them ("being used by another process"), ending in "installing the Docker tools failed"
+xtask/src/main.rs::macos_bundle_targets_monterey_on_both_architectures	#482	macOS binaries and Info.plist targeted macOS 14+ instead of macOS 12.3 (Monterey)
