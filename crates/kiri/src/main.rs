@@ -731,8 +731,19 @@ fn main() -> ExitCode {
 
 /// Where the `kiri` package puts the window: the same command built with
 /// GTK and WebKitGTK (packaging/linux/build.sh).
-#[cfg(all(target_os = "linux", not(feature = "window")))]
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 const WINDOW: &str = "/usr/lib/kiri/kiri-window";
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn window_binary(appdir: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(dir) = appdir {
+        let bundled = dir.join("usr/bin/kiri-window");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    std::path::PathBuf::from(WINDOW)
+}
 
 /// Parses `LD_TRACE_LOADED_OBJECTS=1` stdout for dynamic libraries reported as
 /// `=> not found`, trimming whitespace and deduplicating in first-seen order.
@@ -790,10 +801,11 @@ fn star_prompt(on: bool) -> std::io::Result<()> {
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 fn window(args: &[String]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    if !std::path::Path::new(WINDOW).exists() {
+    let bin = window_binary(hostaccess::appdir().as_deref());
+    if !bin.exists() {
         return Err(std::io::Error::other(missing_window_binary_message()));
     }
-    if let Ok(out) = std::process::Command::new(WINDOW)
+    if let Ok(out) = std::process::Command::new(&bin)
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -804,7 +816,7 @@ fn window(args: &[String]) -> std::io::Result<()> {
             return Err(std::io::Error::other(missing_window_libs_message(&missing)));
         }
     }
-    let mut cmd = std::process::Command::new(WINDOW);
+    let mut cmd = std::process::Command::new(&bin);
     cmd.args(args);
     fontconfig::apply_if_bypassed(&mut cmd);
     // exec returns only when it failed.
@@ -1271,5 +1283,20 @@ mod tests {
         assert!(msg.contains("apt install kiri-ui"), "{msg}");
         assert!(msg.contains("dnf install kiri-ui"), "{msg}");
         assert!(msg.contains("KIRI_UI=1"), "{msg}");
+    }
+
+    #[test]
+    fn window_binary_prefers_appdir_window_when_present() {
+        let dir = std::env::temp_dir().join(format!("kiri-window-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(super::window_binary(None), std::path::PathBuf::from(super::WINDOW));
+        assert_eq!(super::window_binary(Some(&dir)), std::path::PathBuf::from(super::WINDOW));
+
+        let bundled = dir.join("usr/bin/kiri-window");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"window").unwrap();
+        assert_eq!(super::window_binary(Some(&dir)), bundled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -577,7 +577,7 @@ fn resolve_agent_binary(
 
 /// The agent on a Linux host: `KIRI_AGENT`, else `kiri-init` beside `kiri`.
 #[cfg(target_os = "linux")]
-fn agent_binary() -> PathBuf {
+pub(crate) fn agent_binary() -> PathBuf {
     resolve_agent_binary(
         std::env::var_os("KIRI_AGENT").as_deref(),
         std::env::current_exe().ok().as_deref(),

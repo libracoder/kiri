@@ -835,18 +835,40 @@ pub(crate) fn xdg_config_dir(xdg: Option<&std::path::Path>, home: Option<&std::p
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(crate) const AUTOSTART_DESKTOP: &str = "\
-[Desktop Entry]
-Type=Application
-Name=Kiri
-GenericName=Containers
-Comment=Run and share containers
-Exec=kiri ui
-Icon=kiri
-Terminal=false
-Categories=Development;
-StartupWMClass=kiri
-";
+pub(crate) fn linux_autostart_desktop(exec: &str) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Kiri\n\
+         GenericName=Containers\n\
+         Comment=Run and share containers\n\
+         Exec={exec}\n\
+         Icon=kiri\n\
+         Terminal=false\n\
+         Categories=Development;\n\
+         StartupWMClass=kiri\n"
+    )
+}
+
+/// Formats an executable path for a `.desktop` `Exec=` key using XDG quoting.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn format_desktop_exec(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn linux_autostart_at(config_dir: &std::path::Path) -> bool {
@@ -855,12 +877,17 @@ pub(crate) fn linux_autostart_at(config_dir: &std::path::Path) -> bool {
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn set_linux_autostart_at(config_dir: &std::path::Path, on: bool) -> io::Result<()> {
+    set_linux_autostart_exec(config_dir, on, "kiri ui")
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn set_linux_autostart_exec(config_dir: &std::path::Path, on: bool, exec: &str) -> io::Result<()> {
     let path = config_dir.join("autostart/kiri.desktop");
     if on {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, AUTOSTART_DESKTOP)
+        std::fs::write(path, linux_autostart_desktop(exec))
     } else {
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -3103,6 +3130,13 @@ mod tests {
         assert!(!xdg.join("autostart/kiri.desktop").exists());
         // Removing again when already absent succeeds.
         super::set_linux_autostart_at(&xdg, false).unwrap();
+
+        let escaped = super::format_desktop_exec(std::path::Path::new(r#"/home/a b/Apps/Kiri "1"$%.AppImage"#));
+        assert_eq!(escaped, r#""/home/a b/Apps/Kiri \"1\"\$%%.AppImage""#);
+        super::set_linux_autostart_exec(&xdg, true, &escaped).unwrap();
+        let appimage_desktop = std::fs::read_to_string(xdg.join("autostart/kiri.desktop")).unwrap();
+        assert!(appimage_desktop.contains(&format!("Exec={escaped}\n")), "{appimage_desktop}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
