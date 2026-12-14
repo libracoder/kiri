@@ -1250,6 +1250,10 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .ssc .ssz { white-space: pre; height: 0; visibility: hidden; }
 .ssb .lchev { width: 12px; height: 12px; flex: none; color: var(--muted); }
 .pref .ssb { grid-row: 1 / span 2; grid-column: 2; width: 240px; }
+.pref .ssb.ss-num { width: 104px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.sspop.ss-num { min-width: 164px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.ssrow.has-def { grid-template-columns: auto minmax(0, 1fr) 12px; }
+.ssrow .ss-def { justify-self: end; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-family: var(--ui-font); font-size: var(--fs-small); color: var(--muted); }
 .logbar .ssb, .port-row .ssb { height: 30px; }
 .port-row .ssb { background: var(--bg); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
 .bl-bar .ssb { height: 28px; }
@@ -3428,7 +3432,7 @@ function themeBtn() {
 const fontLists = { families: [], mono: [] };
 const optsMemo = {}, settingsShown = { html: "", el: null, tab: "" };
 let about = null;
-const SIZES = [0.9, 1, 1.1, 1.25];
+const SIZES = [0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2, 1.25];
 const FONT_FS = { min: 10, max: 16, def: 12 };
 /* Logs are small unless you choose otherwise: they're long and wide. */
 const LOG_FS = { min: 11, max: 18, def: 11 };
@@ -3742,7 +3746,7 @@ function ssSync(s) {
 }
 function ssWrap(s) {
   const b = document.createElement("button");
-  b.type = "button"; b.className = "ssb"; b.ssOf = s; s.ssb = b;
+  b.type = "button"; b.className = s.classList.contains("ss-num") ? "ssb ss-num" : "ssb"; b.ssOf = s; s.ssb = b;
   b.setAttribute("role", "combobox"); b.setAttribute("aria-haspopup", "listbox"); b.setAttribute("aria-expanded", "false");
   b.innerHTML = `<span class="ssc"><span class="ssv"></span><span class="ssz" aria-hidden="true"></span></span>${LANG_CHEV}`;
   b.addEventListener("click", () => ssOpen(b));
@@ -3781,13 +3785,13 @@ ssScan();
 function ssOpen(b) {
   if (ss.open) { const was = ss.open.b; ss.open.close(true); if (was === b) return; }
   let s = b.ssOf;
-  const font = s.hasAttribute("data-ssfont"), id = `ss${++ss.n}`;
+  const font = s.hasAttribute("data-ssfont"), num = s.classList.contains("ss-num"), id = `ss${++ss.n}`;
   let opts = [...s.options];
-  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled }));
+  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled, def: o.hasAttribute("data-def") }));
   let items = read();
   const find = items.length > SS_FIND;
   const pop = document.createElement("div");
-  pop.className = "sspop";
+  pop.className = num ? "sspop ss-num" : "sspop";
   pop.innerHTML = (find ? `<label class="lfind">${LANG_FIND_ICON}<input type="text" spellcheck="false" autocomplete="off" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="${id}" aria-label="${esc(tr("Search"))}" placeholder="${esc(tr("Search"))}"></label>` : "")
     + `<div class="sslist" id="${id}" role="listbox" tabindex="-1"><div class="ssin"></div></div><div class="ssnone" role="status" aria-live="polite"></div>`;
   const q = pop.querySelector("input"), list = pop.querySelector(".sslist"), inner = list.firstChild, none = pop.lastChild, focus = q || list;
@@ -3802,7 +3806,7 @@ function ssOpen(b) {
     let html = "";
     for (let i = from; i < to; i++) {
       const it = items[shown[i]];
-      html += `<div class="ssrow" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px"><bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${LANG_CHECK}</div>`;
+      html += `<div class="ssrow${it.def ? " has-def" : ""}" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px"><bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${it.def ? `<span class="ss-def">${esc(tr("Default"))}</span>` : ""}${LANG_CHECK}</div>`;
     }
     if (html !== drawn) { inner.innerHTML = html; drawn = html; }
     mark();
@@ -3856,7 +3860,7 @@ function ssOpen(b) {
     const up = want > below && above > below, room = up ? above : below;
     if (want > room) list.style.maxHeight = `${Math.max(SS_H * 2, (list.getBoundingClientRect().height - (want - room)) / k)}px`;
     const w = pop.getBoundingClientRect().width, h = pop.getBoundingClientRect().height;
-    pop.style.left = `${Math.max(edge, Math.min(rtl() ? r.right - w : r.left, innerWidth - w - edge)) / k}px`;
+    pop.style.left = `${Math.max(edge, Math.min((rtl() !== num) ? r.right - w : r.left, innerWidth - w - edge)) / k}px`;
     pop.style.top = `${(up ? r.top - gap - h : r.bottom + gap) / k}px`;
     pop.classList.toggle("up", up);
   };
@@ -5847,9 +5851,11 @@ function renderSettings() {
     const stopOnQuit = prefs.stopOnQuit === true;
     const pluginsEnabled = prefs.pluginsEnabled === true;
     const fontPx = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(Number(prefs.fontSize) || FONT_FS.def)));
-    const scaleIdx = SIZES.reduce((best, z, i) => (Math.abs(z - (prefs.scale || 1)) < Math.abs(SIZES[best] - (prefs.scale || 1)) ? i : best), 1);
-    const scalePct = `${Math.round(SIZES[scaleIdx] * 100)}%`;
+    const curScale = SIZES.reduce((best, z) => (Math.abs(z - (prefs.scale || 1)) < Math.abs(best - (prefs.scale || 1)) ? z : best), 1);
     const logPx = Math.max(LOG_FS.min, Math.min(LOG_FS.max, Math.round(Number(prefs.logSize) || LOG_FS.def)));
+    const pxOpts = (min, max, cur, def) => Array.from({ length: max - min + 1 }, (_, i) => min + i)
+      .map((n) => `<option value="${n}"${n === cur ? " selected" : ""}${n === def ? ' data-def="1"' : ""}>${n}px</option>`).join("");
+    const zoomOpts = SIZES.map((z) => `<option value="${z}"${z === curScale ? " selected" : ""}${z === 1 ? ' data-def="1"' : ""}>${Math.round(z * 100)}%</option>`).join("");
     return `<div class="pane"><h3>${tr("Appearance")}</h3>
     <div class="pref"><span class="t" id="pref-lang-t">${tr("Language")}</span><span class="d">${tr("Follow {os} (now {lang}), or always use one language.", { os: OS, lang: sysName })}</span>
       ${langButton(sysName)}
@@ -5864,11 +5870,11 @@ function renderSettings() {
     <div class="pref"><span class="t">${tr("Monospace font")}</span><span class="d">${tr("IDs, commands and code.")}</span>
       <select id="pref-mono" data-ssfont aria-label="${tr("Monospace font")}">${opts(fontLists.mono, prefs.mono, "System Mono")}</select></div>
     <div class="pref"><span class="t">${tr("Interface font size")}</span><span class="d">${tr("Text across the window.")}</span>
-      <div class="range"><input type="range" id="pref-fontsize" min="${FONT_FS.min}" max="${FONT_FS.max}" step="1" value="${fontPx}" aria-label="${tr("Interface font size")}" aria-valuetext="${fontPx}px" style="--fill:${rangeFill(fontPx, FONT_FS.min, FONT_FS.max)}"><span class="num" id="pref-fontsize-v">${fontPx}px</span></div></div>
+      <select id="pref-fontsize" class="ss-num" aria-label="${tr("Interface font size")}">${pxOpts(FONT_FS.min, FONT_FS.max, fontPx, FONT_FS.def)}</select></div>
     <div class="pref"><span class="t">${tr("Log font size")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
-      <div class="range"><input type="range" id="pref-logsize" min="${LOG_FS.min}" max="${LOG_FS.max}" step="1" value="${logPx}" aria-label="${tr("Log font size")}" aria-valuetext="${logPx}px" style="--fill:${rangeFill(logPx, LOG_FS.min, LOG_FS.max)}"><span class="num" id="pref-logsize-v">${logPx}px</span></div></div>
+      <select id="pref-logsize" class="ss-num" aria-label="${tr("Log font size")}">${pxOpts(LOG_FS.min, LOG_FS.max, logPx, LOG_FS.def)}</select></div>
     <div class="pref"><span class="t">${tr("Zoom")}</span><span class="d">${tr("Everything in the window.")}</span>
-      <div class="range"><input type="range" id="pref-scale" min="0" max="${SIZES.length - 1}" step="1" value="${scaleIdx}" aria-label="${tr("Zoom")}" aria-valuetext="${scalePct}" style="--fill:${rangeFill(scaleIdx, 0, SIZES.length - 1)}"><span class="num" id="pref-scale-v">${scalePct}</span></div></div>
+      <select id="pref-scale" class="ss-num" aria-label="${tr("Zoom")}">${zoomOpts}</select></div>
     <div class="pref"><span class="t">${tr("Closing the window")}</span><span class="d">${prefs.closeButton === "close"
       ? tr("Close: the memory the window uses is freed. It takes a moment to open again, and open terminals end.")
       : tr("Hide: the window stays ready and opens again at once.")}</span>
@@ -5997,39 +6003,9 @@ function renderSettings() {
   // A list left open over a page that's gone (another view) closes; over the page drawn again, it stays.
   if (langPopState.close) $("pref-lang-btn")?.setAttribute("aria-expanded", "true");
   $("pref-mono")?.addEventListener("change", (ev) => setPref("mono", ev.target.value));
-  $("pref-fontsize")?.addEventListener("input", (ev) => {
-    const px = +ev.target.value;
-    prefs.fontSize = px;
-    ev.target.style.setProperty("--fill", rangeFill(px, FONT_FS.min, FONT_FS.max));
-    ev.target.setAttribute("aria-valuetext", `${px}px`);
-    $("pref-fontsize-v").textContent = `${px}px`;
-    applyPrefs();
-  });
-  $("pref-fontsize")?.addEventListener("change", (ev) => {
-    setPref("fontSize", +ev.target.value);
-  });
-  $("pref-scale")?.addEventListener("input", (ev) => {
-    const i = +ev.target.value, z = SIZES[i] ?? 1, pct = `${Math.round(z * 100)}%`;
-    prefs.scale = z;
-    ev.target.style.setProperty("--fill", rangeFill(i, 0, SIZES.length - 1));
-    ev.target.setAttribute("aria-valuetext", pct);
-    $("pref-scale-v").textContent = pct;
-    applyPrefs();
-  });
-  $("pref-scale")?.addEventListener("change", (ev) => {
-    setPref("scale", SIZES[+ev.target.value] ?? 1);
-  });
-  $("pref-logsize")?.addEventListener("input", (ev) => {
-    const px = +ev.target.value;
-    prefs.logSize = px;
-    ev.target.style.setProperty("--fill", rangeFill(px, LOG_FS.min, LOG_FS.max));
-    ev.target.setAttribute("aria-valuetext", `${px}px`);
-    $("pref-logsize-v").textContent = `${px}px`;
-    applyPrefs();
-  });
-  $("pref-logsize")?.addEventListener("change", (ev) => {
-    setPref("logSize", +ev.target.value);
-  });
+  $("pref-fontsize")?.addEventListener("change", (ev) => setPref("fontSize", +ev.target.value));
+  $("pref-scale")?.addEventListener("change", (ev) => setPref("scale", +ev.target.value));
+  $("pref-logsize")?.addEventListener("change", (ev) => setPref("logSize", +ev.target.value));
   $("bld-cache")?.addEventListener("input", (ev) => {
     const v = +ev.target.value;
     ui.bsetDraft = { ...(ui.bsetDraft || {}), cache_gb: v };
