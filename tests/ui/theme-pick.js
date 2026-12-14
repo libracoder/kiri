@@ -25,4 +25,11 @@ for (const v of ["light", "dark", "light", "system", "dark", "system"]) {
 t("the host was told each pick (setpref theme)", () => eq(sent.filter((s) => s.type === "setpref" && s.name === "theme").map((s) => s.value), ["light", "dark", "light", "system", "dark", "system"], "sent"));
 // First paint: before the app's prefs arrive the root carries no theme of its own, so the engine's scheme
 // (the window's background, set by the host) decides, as before.
+for (const [accent, expected] of [["#6741AB", "#6741AB"], ["teal", "#14B4A5"], ["invalid", "#0D6EFD"], [null, "#0D6EFD"]]) {
+  t(`accent preference ${accent} resolves in the window and its theme previews`, () => {
+    kiri.on({ type: "prefs", prefs: { accent } });
+    eq(getComputedStyle(document.documentElement).getPropertyValue("--blue").trim(), expected, "window accent");
+    eq(!!document.querySelector(`.tcard rect[fill="${expected}"]`), true, "preview accent");
+  });
+}
 report(R);
