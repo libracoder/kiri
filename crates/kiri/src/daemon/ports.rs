@@ -80,6 +80,8 @@ const NAT_RETRY: Duration = Duration::from_secs(30);
 struct NatFallbackState {
     down_until: Mutex<Option<Instant>>,
     timeouts: AtomicUsize,
+    /// True while the NAT network is currently unreachable (cleared on recovery).
+    down: AtomicBool,
     /// Set once this run has warned that the NAT network is unreachable.
     warned: AtomicBool,
 }
@@ -89,6 +91,7 @@ impl NatFallbackState {
         Self {
             down_until: Mutex::new(None),
             timeouts: AtomicUsize::new(0),
+            down: AtomicBool::new(false),
             warned: AtomicBool::new(false),
         }
     }
@@ -1877,6 +1880,7 @@ fn dial_relay_target_with<N, V>(
         match connect_nat(addr) {
             Ok(guest) => {
                 nat_state.timeouts.store(0, Ordering::Relaxed);
+                nat_state.down.store(false, Ordering::Relaxed);
                 return Ok(RelayTarget::Nat(guest));
             }
             // Refused is the container (not listening yet), and vsock gets
@@ -1887,8 +1891,13 @@ fn dial_relay_target_with<N, V>(
                 if !timed_out || nat_state.timeouts.fetch_add(1, Ordering::Relaxed) >= 1 {
                     nat_state.timeouts.store(0, Ordering::Relaxed);
                     *nat_state.down_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + NAT_RETRY);
-                    let already_warned = nat_state.warned.swap(true, Ordering::Relaxed);
-                    on_nat_unreachable(already_warned, addr, &e);
+                    // Only log on the transition from reachable to unreachable:
+                    // concurrent in-flight connections and repeated 30 s retries
+                    // while still down do not repeat the line (#1428).
+                    if !nat_state.down.swap(true, Ordering::Relaxed) {
+                        let already_warned = nat_state.warned.swap(true, Ordering::Relaxed);
+                        on_nat_unreachable(already_warned, addr, &e);
+                    }
                 }
             }
             Err(_) => {}
@@ -6977,7 +6986,8 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(matches!(res, super::RelayTarget::Vsock("vsock-cached-down")));
         assert_eq!(nat_calls, 0);
 
-        // After NAT_RETRY expires, NAT is probed again and emits info (`already = true`) if still down.
+        // After NAT_RETRY expires, NAT is probed again; staying unreachable does
+        // not repeat the log line (avoiding bursts and 30 s spam, #1428).
         let res = super::dial_relay_target_with::<&str, &str>(
             [172, 19, 0, 2],
             false,
@@ -6993,8 +7003,44 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         )
         .unwrap();
         assert!(matches!(res, super::RelayTarget::Vsock("vsock-reprobe")));
+        assert_eq!(warnings.len(), 1, "staying unreachable does not repeat log line");
+
+        // Once NAT recovers and later drops again, the new transition emits info (`already = true`) once.
+        let t_recover = t0 + super::NAT_RETRY * 2 + Duration::from_secs(2);
+        let res = super::dial_relay_target_with::<&str, &str>(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t_recover,
+            || true,
+            |_| Ok("nat-recovered"),
+            |_| Ok("vsock"),
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Nat("nat-recovered")));
+        assert_eq!(warnings.len(), 1);
+
+        let res = super::dial_relay_target_with::<&str, &str>(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t_recover + Duration::from_secs(1),
+            || true,
+            |_| Err(io::Error::from(io::ErrorKind::HostUnreachable)),
+            |_| Ok("vsock-redrop"),
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Vsock("vsock-redrop")));
         assert_eq!(warnings.len(), 2);
-        assert!(warnings[1].0, "subsequent unreachable emits info");
+        assert!(warnings[1].0, "subsequent drop after recovery emits info once");
     }
 
     #[test]
