@@ -5685,7 +5685,8 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // under SELinux enforcing.
     let apply_now = console && (p.init || p.pause);
     if let Some(profile) = &p.host.apparmor {
-        super::apparmor::apply(profile, apply_now).unwrap_or_else(|e| fail("apparmor", e));
+        let apparmor_now = apply_now || super::apparmor::apply_immediately(profile, uid);
+        super::apparmor::apply(profile, apparmor_now).unwrap_or_else(|e| fail("apparmor", e));
     }
     if let Some(label) = &p.host.selinux {
         super::selinux::apply(label, apply_now).unwrap_or_else(|e| fail("selinux", e));

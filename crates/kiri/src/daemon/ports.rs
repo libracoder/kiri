@@ -1542,19 +1542,20 @@ fn start_checked(
         }
     }
     // In the VM: a `--network host` container shares the VM's network, not
-    // the Mac's, so the VM's 127.0.0.1 has none of these ports. Each TCP
-    // port the Mac has on its loopback is published there too: the agent
-    // sends the VM's own connections to it through the host relay, to this
-    // listener. As on Docker, where a published port is bound in the host's
-    // namespace. A target on loopback is itself a host-network container.
+    // the Mac's, so the VM's 127.0.0.1 has none of these ports, and bridged
+    // containers dialing a bridge gateway (`<gateway>:<host_port>`, #1352)
+    // need DNAT in the VM kernel. Publish wildcard bindings with `0.0.0.0`
+    // (loopback redirect + bridge-gateway DNAT) and explicit `127.0.0.1`
+    // bindings with `127.0.0.1` (loopback redirect only, matching Docker).
+    // A target on loopback is itself a host-network container.
     if cfg!(target_os = "macos") && target_ip != [127, 0, 0, 1] {
-        let ports = loopback_ports(listeners.iter().filter_map(|(b, rep_ip, _, port, _, _)| rep_ip.as_deref().map(|ip| (b.container_port, ip, *port))));
+        let ports = vm_published_ports(listeners.iter().filter_map(|(b, rep_ip, _, port, _, _)| rep_ip.as_deref().map(|ip| (b.container_port, ip, *port))));
         let mut published = false;
-        for (to_port, host_port) in ports {
-            let p = kiri_proto::Publish { id: &publish_id, udp: false, host_ip: [127, 0, 0, 1], host_port, to_ip: target_ip, to_port };
+        for (host_ip, to_port, host_port) in ports {
+            let p = kiri_proto::Publish { id: &publish_id, udp: false, host_ip, host_port, to_ip: target_ip, to_port };
             match vm.publish(p) {
                 Ok(()) => published = true,
-                Err(e) => crate::diag::warn!("published port not reachable from host-network containers", port = host_port, error = e),
+                Err(e) => crate::diag::warn!("published port not reachable from containers via VM loopback or bridge gateway", port = host_port, error = e),
             }
         }
         if published {
@@ -1579,17 +1580,37 @@ fn start_checked(
     Ok(fw)
 }
 
-/// The TCP ports (container port, port bound on the Mac) that are on the
-/// Mac's loopback: bound on 127.0.0.1 or on every IPv4 address, once each.
-/// A port on one other address, or on IPv6 only, is not.
-fn loopback_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<(u16, u16)> {
-    let mut out: Vec<(u16, u16)> = Vec::new();
+/// The TCP ports `(host_ip, container_port, host_port)` published into the
+/// macOS VM: wildcard bindings (`""`, `"0.0.0.0"`) use `[0, 0, 0, 0]` so both
+/// `--network host` loopback (`127.0.0.1` / `::1`) and bridged containers
+/// dialing a bridge gateway (`<gateway>:<host_port>`, #1352) reach the
+/// container; explicit `"127.0.0.1"` bindings use `[127, 0, 0, 1]` so only
+/// loopback reaches them, matching Docker Engine.
+fn vm_published_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<([u8; 4], u16, u16)> {
+    let mut out: Vec<([u8; 4], u16, u16)> = Vec::new();
     for (container_port, ip, port) in bound {
-        if matches!(ip, "" | "0.0.0.0" | "127.0.0.1") && !out.iter().any(|(_, p)| *p == port) {
-            out.push((container_port, port));
+        let host_ip = match ip {
+            "" | "0.0.0.0" => [0, 0, 0, 0],
+            "127.0.0.1" => [127, 0, 0, 1],
+            _ => continue,
+        };
+        if let Some(existing) = out.iter_mut().find(|(_, _, p)| *p == port) {
+            if host_ip == [0, 0, 0, 0] {
+                existing.0 = [0, 0, 0, 0];
+            }
+        } else {
+            out.push((host_ip, container_port, port));
         }
     }
     out
+}
+
+/// The TCP ports (container port, port bound on the Mac) that are on the
+/// Mac's loopback: bound on 127.0.0.1 or on every IPv4 address, once each.
+/// A port on one other address, or on IPv6 only, is not.
+#[cfg(test)]
+fn loopback_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<(u16, u16)> {
+    vm_published_ports(bound).into_iter().map(|(_, c, p)| (c, p)).collect()
 }
 
 /// Asks the agent to forward a guest port to each container port, from the
@@ -2131,7 +2152,13 @@ pub const HOST_BOUND_PORT: u32 = 1026;
 /// `ip[4] port[2]` (always 127.0.0.1 today), and we connect to the Mac's
 /// loopback at that port.
 pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
+    let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
     let _ = std::thread::Builder::new().name("kiri-host-bound".into()).spawn(move || {
+        let _permit = permit;
         let _ = host_bound(stream);
     });
 }
@@ -2173,7 +2200,15 @@ fn host_bound_fd(
 
 /// The Mac's loopback at `port`: IPv4, then IPv6 for a server on `::1` only (#258).
 fn dial_loopback(port: u16) -> io::Result<TcpStream> {
-    TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).or_else(|e| TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).map_err(|_| e))
+    let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    match TcpStream::connect_timeout(&v4, EGRESS_CONNECT) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
+        Err(e) => {
+            let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+            TcpStream::connect_timeout(&v6, EGRESS_CONNECT).map_err(|_| e)
+        }
+    }
 }
 
 /// Whether containers reach this Mac's loopback through `host.docker.internal`
@@ -2289,6 +2324,8 @@ fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
 /// filters (#367, #616) carry the connection.
 pub fn serve_egress(stream: kiri_vmm::VsockStream) {
     let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
         return;
     };
     let _ = std::thread::Builder::new().name("kiri-egress".into()).spawn(move || {
@@ -3726,7 +3763,13 @@ pub(crate) fn clear_preferred_ssh_auth_sock() {
 
 /// One container connection to the SSH agent, relayed to the Mac's agent.
 pub fn serve_ssh_agent(stream: kiri_vmm::VsockStream) {
+    let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
     let _ = std::thread::Builder::new().name("kiri-ssh-agent".into()).spawn(move || {
+        let _permit = permit;
         let guest_fd = stream.fd.as_raw_fd();
         if let Some(agent) = ssh_auth_sock_candidates_for(true)
             .into_iter()
@@ -3791,6 +3834,32 @@ fn shutdown_fd(fd: std::os::fd::RawFd, how: libc::c_int) {
     // SAFETY: caller owns or keeps `fd` alive for the duration of the relay.
     unsafe { libc::shutdown(fd, how) };
 }
+
+/// Returns true when `fd`'s peer has closed its read side (full `close()` or
+/// `SHUT_RDWR`) so any further write would fail with `EPIPE` / `ECONNRESET`.
+/// On macOS Unix domain socketpairs (`VZVirtioSocketConnection`), `POLLHUP`
+/// also fires on peer `SHUT_WR`, whereas a zero-byte `send()` returns `0` for
+/// a write half-close and `EPIPE` once the peer has fully closed (#1412).
+fn peer_write_closed(fd: std::os::fd::RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::MSG_DONTWAIT;
+    // SAFETY: zero-length send on a non-blocking socket with SIGPIPE suppressed
+    // (`SO_NOSIGPIPE` on macOS via `set_nonblocking_cloexec`, `MSG_NOSIGNAL` on Linux).
+    let n = unsafe { libc::send(fd, std::ptr::null(), 0, flags) };
+    if n >= 0 {
+        return false;
+    }
+    matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)
+    )
+}
+
+/// How often a guest-EOF relay re-checks whether the guest has closed its read
+/// side while waiting on a quiet host target (#1412).
+const GUEST_CLOSE_POLL: Duration = Duration::from_millis(250);
 
 /// Grace window after the host target closes its write side (`t_eof` with
 /// `t2g` drained) while the guest stream has not yet closed: on macOS
@@ -3870,12 +3939,33 @@ fn relay_guest_target_with(
     let mut t_write_closed = false;
     let mut g2t_stall: Option<Instant> = None;
     let mut t2g_stall: Option<Instant> = None;
+    let mut g_eof_idle_since: Option<Instant> = None;
     let mut t_eof_idle_since: Option<Instant> = None;
     let mut tmp = [0u8; 32 * 1024];
 
     loop {
         if (g_eof || t_write_closed) && g2t.is_empty() && t_eof && t2g.is_empty() {
             break;
+        }
+        // Once the guest has closed its write side (or the target refused
+        // writes, suppressing further guest reads) and nothing is queued for
+        // the target, check whether the guest actually closed the whole stream
+        // (e.g. aborted client or OOM-killed container against a hung upstream
+        // proxy, #1412): no response could ever be delivered, so tear down now
+        // instead of pinning the thread and descriptors forever.
+        if (g_eof || t_write_closed) && g2t.is_empty() && !t_eof {
+            if peer_write_closed(guest_fd) {
+                break;
+            }
+            if t2g.is_empty() {
+                if g_eof_idle_since.is_none() {
+                    g_eof_idle_since = Some(Instant::now());
+                }
+            } else {
+                g_eof_idle_since = None;
+            }
+        } else {
+            g_eof_idle_since = None;
         }
         if t_eof && t2g.is_empty() && g2t.is_empty() && !g_eof && !t_write_closed {
             if t_eof_idle_since.is_none() {
@@ -3903,12 +3993,22 @@ fn relay_guest_target_with(
         {
             update_rem(stall.saturating_sub(since.elapsed()));
         }
+        if let Some(since) = g_eof_idle_since {
+            update_rem(stall.saturating_sub(since.elapsed()));
+        }
         if let Some(since) = t_eof_idle_since {
             update_rem(post_target_eof_grace.saturating_sub(since.elapsed()));
         }
         let timeout_ms: libc::c_int = match earliest_rem {
             Some(rem) if rem.is_zero() => break,
-            Some(rem) => rem.as_millis().clamp(1, 5_000) as libc::c_int,
+            Some(rem) => {
+                let cap_ms = if g_eof_idle_since.is_some() {
+                    GUEST_CLOSE_POLL.as_millis()
+                } else {
+                    5_000
+                };
+                rem.as_millis().clamp(1, cap_ms) as libc::c_int
+            }
             None => -1,
         };
 
@@ -4016,6 +4116,9 @@ fn relay_guest_target_with(
 
         if pushed_g2t {
             t_eof_idle_since = None;
+        }
+        if pushed_t2g {
+            g_eof_idle_since = None;
         }
 
         if g_eof && g2t.is_empty() && !t_shut_wr && !t_write_closed {
@@ -4638,6 +4741,13 @@ mod tests {
     fn loopback_ports_are_the_ones_on_the_macs_loopback() {
         let bound = [(80, "0.0.0.0", 8080), (80, "::", 8080), (81, "", 8081), (5000, "127.0.0.1", 5999), (5000, "127.0.0.1", 5999), (443, "192.168.1.5", 8443), (53, "::1", 5353)];
         assert_eq!(super::loopback_ports(bound.into_iter()), vec![(80, 8080), (81, 8081), (5000, 5999)]);
+        assert_eq!(
+            super::vm_published_ports(bound.into_iter()),
+            vec![([0, 0, 0, 0], 80, 8080), ([0, 0, 0, 0], 81, 8081), ([127, 0, 0, 1], 5000, 5999)]
+        );
+        // Wildcard wins over loopback-only if both appear for the same port.
+        let upgrade = [(80, "127.0.0.1", 8080), (80, "0.0.0.0", 8080)];
+        assert_eq!(super::vm_published_ports(upgrade.into_iter()), vec![([0, 0, 0, 0], 80, 8080)]);
     }
 
     #[test]
@@ -6417,6 +6527,157 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 fd_after <= fd_before + 24,
                 "open descriptors grew across 64 host-closes-first relays: before={fd_before}, after={fd_after}"
             );
+        }
+    }
+
+    #[test]
+    fn guest_close_against_hung_upstream_retires_relay_promptly() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{Shutdown, TcpListener};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        // 1. Guest closes completely against a hung upstream proxy (never responds,
+        //    never closes): relay must exit immediately without waiting TCP_STALL (#1412).
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+            let srv_t = std::thread::spawn(move || {
+                let (mut conn, _) = srv.accept().unwrap();
+                let mut req = [0u8; 32];
+                let _ = conn.read(&mut req);
+                // Hold open until test finishes: simulates a hung upstream proxy.
+                let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+                drop(conn);
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let target = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target.as_raw_fd(),
+                    Duration::from_secs(60),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"GET /slow HTTP/1.1\r\n\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let t0 = Instant::now();
+            drop(guest_client);
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "relay against hung upstream stayed alive {:?} after guest closed",
+                t0.elapsed()
+            );
+            let _ = hold_tx.send(());
+            srv_t.join().unwrap();
+        }
+
+        // 2. Guest half-closes write first, waits briefly, then closes completely
+        //    against a hung upstream: relay stays alive during half-close and
+        //    exits within ~GUEST_CLOSE_POLL once guest closes (#1412).
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+            let srv_t = std::thread::spawn(move || {
+                let (_conn, _) = srv.accept().unwrap();
+                let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let target = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target.as_raw_fd(),
+                    Duration::from_secs(60),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"req").unwrap();
+            guest_client.shutdown(Shutdown::Write).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let t0 = Instant::now();
+            drop(guest_client);
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "half-closed relay stayed alive {:?} after full guest close",
+                t0.elapsed()
+            );
+            let _ = hold_tx.send(());
+            srv_t.join().unwrap();
+        }
+
+        // 3. Guest half-closes write and keeps read open against a hung upstream:
+        //    bounded by `stall` instead of waiting forever (#1412).
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+            let srv_t = std::thread::spawn(move || {
+                let (_conn, _) = srv.accept().unwrap();
+                let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let target = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let t0 = Instant::now();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target.as_raw_fd(),
+                    Duration::from_millis(120),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"req").unwrap();
+            guest_client.shutdown(Shutdown::Write).unwrap();
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "half-closed relay exceeded stall bound: {:?}",
+                t0.elapsed()
+            );
+            drop(guest_client);
+            let _ = hold_tx.send(());
+            srv_t.join().unwrap();
+        }
+
+        // 4. Target rejects writes (`t_write_closed`, simulated by closing the
+        //    relay's write half while `target_peer` keeps its write half open
+        //    and silent): relay must still retire within `stall` instead of
+        //    waiting forever (#1412).
+        {
+            let (target_peer, target_relay) = UnixStream::pair().unwrap();
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            target_relay.shutdown(Shutdown::Write).unwrap();
+            let t0 = Instant::now();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target_relay.as_raw_fd(),
+                    Duration::from_millis(120),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"trigger-epipe").unwrap();
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "target write-closed relay hung instead of retiring: {:?}",
+                t0.elapsed()
+            );
+            drop((guest_client, target_peer));
         }
     }
 
