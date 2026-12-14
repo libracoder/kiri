@@ -776,3 +776,5 @@ crates/kiri-image/src/registry.rs::platform_with_only_an_os_runs_on_the_host_cpu
 crates/kiri-win/src/setup.rs::multicall_copy_replaces_hard_links_of_its_source	#1293	setup step 4 copied kiri.exe onto kiri-forge.exe and kfg.exe, hard links of it left by `kiri setup`, and Copy-Item failed on them ("being used by another process"), ending in "installing the Docker tools failed"
 xtask/src/main.rs::macos_bundle_targets_monterey_on_both_architectures	#482	macOS binaries and Info.plist targeted macOS 14+ instead of macOS 12.3 (Monterey)
 crates/kiri/src/hostaccess.rs::install_from_appimage_installs_engine_cli_and_skips_distro_package	#251	running Linux Kiri as an AppImage had no bundle format or host-access installer to provision /usr/local binaries, CLI plugins, and kiri.service without clobbering distro packages
+buildx-docker-driver-load	#49	docker buildx build on the docker driver (the context default builder) failed its first-run handshake: BuildKit cold pull exceeded the handshake timeout
+buildx-docker-driver-add-host-gateway	#49	--add-host name:host-gateway failed in a build because the worker lacked the host-gateway-ip label
