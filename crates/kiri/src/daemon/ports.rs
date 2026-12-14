@@ -265,15 +265,23 @@ impl Drop for TcpPermit {
 fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
     let peer = peer.to_canonical();
     let mut remote = (!peer.is_loopback()).then(|| REMOTE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Some(peers) = &remote {
-        if peers.get(&peer).copied().unwrap_or(0) >= MAX_PEER_SESSIONS || peers.values().sum::<usize>() >= MAX_REMOTE_SESSIONS {
-            return None;
+    let over = remote.as_ref().and_then(|peers| {
+        let from_peer = peers.get(&peer).copied().unwrap_or(0);
+        if from_peer >= MAX_PEER_SESSIONS {
+            return Some((MAX_PEER_SESSIONS, "from one machine", from_peer));
         }
+        let from_remote = peers.values().sum::<usize>();
+        (from_remote >= MAX_REMOTE_SESSIONS).then_some((MAX_REMOTE_SESSIONS, "from other machines", from_remote))
+    });
+    if let Some((max, from, open)) = over {
+        drop(remote);
+        return refused(peer, max, from, open);
     }
     let mut current = TCP_SESSIONS.load(Ordering::Relaxed);
     loop {
         if current >= MAX_TCP_SESSIONS {
-            return None;
+            drop(remote);
+            return refused(peer, MAX_TCP_SESSIONS, "in all", current);
         }
         match TCP_SESSIONS.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => break,
@@ -284,6 +292,78 @@ fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
         *peers.entry(peer).or_default() += 1;
     }
     Some(TcpPermit { peer: remote.map(|_| peer) })
+}
+
+/// A warning that could repeat on every connection is written at most
+/// this often, with the count of those not written since.
+const WARN_EVERY: Duration = Duration::from_secs(10);
+
+struct Throttled(Mutex<(Option<Instant>, usize)>);
+
+impl Throttled {
+    const fn new() -> Self {
+        Self(Mutex::new((None, 0)))
+    }
+
+    /// `Some(skipped)` when this one is written, `None` when it is counted.
+    fn due(&self, now: Instant) -> Option<usize> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (last, skipped) = &mut *state;
+        if last.is_some_and(|t| now.saturating_duration_since(t) < WARN_EVERY) {
+            *skipped += 1;
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(skipped))
+    }
+}
+
+static NO_PERMIT: Throttled = Throttled::new();
+static RELAY_FAILED: Throttled = Throttled::new();
+
+/// A connection turned away at a session limit is closed at once; this
+/// says why, since the client sees only a reset. `open` is the count the
+/// limit `max` applies to. Called with no lock held.
+fn refused(peer: IpAddr, max: usize, from: &'static str, open: usize) -> Option<TcpPermit> {
+    if let Some(skipped) = NO_PERMIT.due(Instant::now()) {
+        crate::diag::warn!("a connection was closed: too many relayed connections are open", limit = format!("{max} {from}"), open = open, peer = peer, also_closed = skipped);
+    }
+    None
+}
+
+/// Errors that say nothing about Kiri: nothing listens on the container's
+/// port (a Linux host dials it itself; on a Mac a refused vsock dial is the
+/// VM's relay, see `vm_relay_refused`), the endpoint is not open to the
+/// Mac, or the container's end went away.
+fn expected_relay_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
+}
+
+/// A refused vsock dial means the VM's relay is not listening, not the
+/// container's port (the relay reports that by closing the stream): Kiri's
+/// own failure, so it must not read as `ConnectionRefused`.
+fn vm_relay_refused(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::ConnectionRefused {
+        io::Error::other(format!("the VM's port relay is not listening: {e}"))
+    } else {
+        e
+    }
+}
+
+fn relay_failed(port: u16, e: &io::Error) {
+    if expected_relay_error(e) {
+        crate::diag::debug!("published port connection ended", port = port, error = e);
+    } else if let Some(skipped) = RELAY_FAILED.due(Instant::now()) {
+        crate::diag::warn!("a published port's connection failed", port = port, error = e, also_failed = skipped);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1817,7 +1897,9 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
             let _ = std::thread::Builder::new().name("kiri-conn".into()).spawn(move || {
                 // Held until the connection is done.
                 let _permit = permit;
-                let _ = relay(client, &vm, ip, port, nat);
+                if let Err(e) = relay(client, &vm, ip, port, nat) {
+                    relay_failed(port, &e);
+                }
             });
         }
     }
@@ -1909,8 +1991,12 @@ fn dial_relay_target_with<N, V>(
 fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
     let internal_subnets = current_internal_subnets();
     check_open_endpoint(ip, false, &internal_subnets)?;
-    client.set_nonblocking(false)?;
-    relayed_tcp(&client)?;
+    // A client gone already fails here: a Mac's setsockopt(2) returns EINVAL
+    // once the peer has reset. Nothing to relay, and nothing wrong with Kiri.
+    if let Err(e) = client.set_nonblocking(false).and_then(|()| relayed_tcp(&client)) {
+        crate::diag::debug!("published port client left before its connection was relayed", port = port, error = e);
+        return Ok(());
+    }
     // A Linux host reaches the container's address itself.
     if cfg!(target_os = "linux") {
         return relay_direct(client, ip, port);
@@ -1925,7 +2011,7 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         Instant::now(),
         nat_budget,
         |addr| TcpStream::connect_timeout(&addr, NAT_CONNECT),
-        |target_ip| open_framed_relay(vm, target_ip, port),
+        |target_ip| open_framed_relay(vm, target_ip, port).map_err(vm_relay_refused),
         |already_warned, addr, e| {
             // Once a run as a warning, with what usually causes it;
             // each retry after that only notes it.
@@ -4443,9 +4529,11 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, dial_loopback, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit};
+    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
+    use std::io;
     use std::net::IpAddr;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     /// A network's `host_binding_ipv4` is used only by a binding that names
     /// no address: an explicit one (0.0.0.0 too) wins; 0.0.0.0 as the default
@@ -4667,6 +4755,24 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         let idle = libc::TCP_KEEPIDLE;
         assert_eq!(opt(libc::IPPROTO_TCP, idle), KEEPALIVE_IDLE.as_secs() as libc::c_int);
+    }
+
+    #[test]
+    fn throttled_warnings_count_the_ones_skipped() {
+        let throttled = Throttled::new();
+        let now = Instant::now();
+        assert_eq!(throttled.due(now), Some(0));
+        assert_eq!(throttled.due(now + Duration::from_secs(1)), None);
+        assert_eq!(throttled.due(now + WARN_EVERY - Duration::from_millis(1)), None);
+        assert_eq!(throttled.due(now + WARN_EVERY), Some(2));
+        assert_eq!(throttled.due(now + WARN_EVERY + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_refused_vm_relay_is_not_an_expected_error() {
+        assert!(expected_relay_error(&io::Error::from(io::ErrorKind::ConnectionRefused)));
+        assert!(!expected_relay_error(&vm_relay_refused(io::Error::from(io::ErrorKind::ConnectionRefused))));
+        assert!(expected_relay_error(&vm_relay_refused(io::Error::from(io::ErrorKind::PermissionDenied))));
     }
 
     #[test]
