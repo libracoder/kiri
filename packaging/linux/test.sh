@@ -180,7 +180,10 @@ test_appimage() {
     mkdir -p /tmp/app && cd /tmp/app && '/pkg/$appname' --appimage-extract >/dev/null || exit 4
     test -x squashfs-root/AppRun && test -x squashfs-root/usr/bin/kiri && test -x squashfs-root/usr/bin/kiri-init && test -x squashfs-root/usr/bin/kiri-window || exit 5
     test -L squashfs-root/usr/bin/kiri-forge || test -x squashfs-root/usr/bin/kiri-forge || exit 5
-    test -L squashfs-root/usr/bin/kfg && test -f squashfs-root/kiri.desktop && test -f squashfs-root/kiri.svg && test -L squashfs-root/.DirIcon || exit 5
+    test -L squashfs-root/usr/bin/kfg && test -f squashfs-root/kiri.desktop && test -f squashfs-root/usr/share/applications/kiri.desktop || exit 5
+    test -f squashfs-root/kiri.png && readlink squashfs-root/.DirIcon | grep -qx kiri.png && test -f squashfs-root/.DirIcon || exit 5
+    for s in 16 32 64 128 256 512; do test -f squashfs-root/usr/share/icons/hicolor/\${s}x\${s}/apps/kiri.png || exit 5; done
+    test -f squashfs-root/usr/share/icons/hicolor/scalable/apps/kiri.svg || exit 5
     test -f squashfs-root/usr/share/metainfo/dev.kiri.Kiri.metainfo.xml && test -f squashfs-root/usr/share/doc/kiri/LICENSE && test -f squashfs-root/usr/share/doc/kiri/NOTICE || exit 5
     grep -q '^X-AppImage-UpdateInformation=gh-releases-zsync|libracoder|kiri|latest|Kiri-\*-'\"\$arch\"'\.AppImage\.zsync\$' squashfs-root/kiri.desktop || exit 5
     $clicheck
