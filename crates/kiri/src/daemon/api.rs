@@ -1433,9 +1433,31 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
             Err(e) => return reply(w, Err(Error::Io(e)), 200),
         }
     }
+    // A pulled layer whose blob Kiri dropped once it was unpacked comes
+    // back from its registry, as it was served: rebuilt from the guest, its
+    // tar would differ, and so would the saved config and image ID (#1424).
+    // Those that can't be fetched are rebuilt as before. Dropped again below.
+    let client = Client::new();
+    let cancel = kiri_image::Cancel::new();
+    let (mut restored, mut restored_pins) = (Vec::new(), Vec::new());
+    for i in &images {
+        let (digests, pins) = client.restore_evicted(&engine.store, i, &cancel);
+        restored.extend(digests);
+        restored_pins.extend(pins);
+    }
+    let sent = save_images(engine, &images, w);
+    drop((restored_pins, _lookup_pins, _layer_pins));
+    for d in &restored {
+        engine.store.evict_unpacked_blob(d);
+    }
+    sent
+}
+
+/// The archive itself, for [`image_save`].
+fn save_images(engine: &Engine, images: &[kiri_image::Image], w: &mut UnixStream) -> io::Result<Next> {
     // Held from here to the end of the stream; a blob already gone (and not
     // unpacked in the guest) is an error reply, not an archive cut short.
-    let _held = match kiri_image::archive::hold_with_pack(&engine.store, &images, true) {
+    let _held = match kiri_image::archive::hold_with_pack(&engine.store, images, true) {
         Ok(p) => p,
         Err(e) => return reply(w, Err(Error::Io(e)), 200),
     };
@@ -1452,7 +1474,7 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
     }
     let out = io::BufWriter::with_capacity(256 * 1024, Chunked(w));
     let pack = |d: &str, buf: &mut dyn io::Write| engine.pack_layer(d, buf);
-    kiri_image::archive::save_with_pack(&engine.store, &images, out, Some(&pack))?;
+    kiri_image::archive::save_with_pack(&engine.store, images, out, Some(&pack))?;
     http::end(w)?;
     Ok(Next::KeepAlive)
 }
