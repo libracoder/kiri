@@ -55,7 +55,8 @@ const P = {
 
 const plEsc = (s) => esc(String(s ?? ""));
 const ic = (name, cls = "i") => `<svg class="${cls}" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[name] || PH.plug}"/></svg>`;
-const enabled = () => P.list.filter((p) => p.on);
+const pluginsOn = () => !!(typeof prefs !== "undefined" && prefs.pluginsEnabled === true);
+const enabled = () => (pluginsOn() ? P.list.filter((p) => p.on) : []);
 const ctrOf = (id) => (ui.containers || []).find((c) => c.Id === id || c.Names?.[0] === "/" + id);
 const cname = (c) => (c?.Names?.[0] || c?.Id?.slice(0, 12) || "").replace(/^\//, "");
 
@@ -355,6 +356,11 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .settings-body > .pane.plx{max-width:760px;gap:18px}
 .settings-body > .pane.plx.wide{max-width:900px}
 .plx-ph{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.plx-ph .plx-ttl{display:flex;align-items:center;gap:6px}
+.plx-beta{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;border:1px solid color-mix(in srgb, var(--sun) 35%, var(--line));background:color-mix(in srgb, var(--sun) 8%, var(--panel));color:var(--muted);font-size:var(--fs-small);line-height:1.45}
+.plx-beta b{color:var(--sun-text);font-weight:600}
+.plx-beta .link{display:inline;padding:0;border:0;background:none;color:var(--blue-light);font:inherit;cursor:pointer;text-decoration:none}
+.plx-beta .link:hover{text-decoration:underline}
 .plx-more{width:26px;height:26px;border:0;border-radius:6px;background:none;color:var(--faint);font:600 var(--fs-head)/1 var(--ui-font);cursor:pointer;flex:none}
 .plx-more:hover{background:var(--row-hover);color:var(--text)}
 .plx .pltop{margin:0}
@@ -793,6 +799,7 @@ function renderSidebar() {
 }
 
 function openPluginsManager(subTab) {
+  if (!pluginsOn()) return;
   if (subTab) P.mgrTab = subTab;
   P.page = null;
   P.set = "__manager__";
@@ -803,6 +810,7 @@ function openPluginsManager(subTab) {
 }
 
 function openPluginPage(key) {
+  if (!pluginsOn()) return;
   dropSecretsExcept(""); // leaving a plugin's Settings for one of its pages
   if (key === "plugins" || key.startsWith("plugins:")) {
     return openPluginsManager(key.split(":")[1] || P.mgrTab || "installed");
@@ -1048,7 +1056,8 @@ function managerHTML(tab) {
 
   const nothing = !yours.length && !secs.length;
   return `<div class="pane plbody plmgr plx">
-    <div class="plx-ph"><h3>Plugins</h3><button type="button" class="plx-more" data-plxmenu="page" aria-label="More">⋯</button></div>
+    <div class="plx-ph"><div class="plx-ttl"><h3>Plugins</h3><span class="tag beta">Closed beta</span></div><button type="button" class="plx-more" data-plxmenu="page" aria-label="More">⋯</button></div>
+    <div class="plx-beta" role="note"><span><b>Closed beta testing:</b> Plugins are still in testing and may change or break. If you hit an issue, please <button type="button" class="link" data-open-site="${FEEDBACK_URL}?title=${encodeURIComponent("Plugins: ")}">report a problem</button>.</span></div>
     <div class="pltop">
       <div class="plsearch">${SEARCH_SVG}<input type="search" data-plsearch value="${plEsc(P.search || "")}" placeholder="Search plugins"></div>
       <div class="plx-seg" role="group" aria-label="Filter plugins">${filters.map(([k, l]) => `<button type="button" aria-pressed="${f === k}" data-plfilter="${k}">${l}</button>`).join("")}</div>
@@ -1976,6 +1985,10 @@ function decorateSettings() {
   const tabs = document.querySelector(".settings .tabs");
   if (!tabs) return;
   tabs.querySelectorAll(".plside, .plset-sub, [data-plset]").forEach((e) => e.remove());
+  if (!pluginsOn()) {
+    if (P.set) { P.set = null; dropSecretsExcept(""); }
+    return;
+  }
 
   const pluginsActive = !!P.set;
   const mgrHtml = `<button data-plset="__manager__" ${pluginsActive ? 'aria-current="true"' : ""} style="display:flex;align-items:center;gap:9px">${ic("plug")}<span>Plugins</span>${enabled().length ? `<span class="count" style="margin-inline-start:auto;color:var(--faint);font-size:var(--fs-small)">${enabled().length}</span>` : ""}</button>`;
@@ -2835,6 +2848,7 @@ function onEvent(e) {
       break;
     }
     case "plugin-notice":
+      if (!pluginsOn()) break;
       if (P.byId[e.id] && !placeOn(P.byId[e.id], "notices")) break;
       showNotice(e.id, e.text, e.tone, e.button);
       break;
@@ -2843,6 +2857,7 @@ function onEvent(e) {
       render();
       break;
     case "plugin-prompt":
+      if (!pluginsOn()) break;
       if (e.req && String(e.req) !== String(P.promptReq)) break;
       if (e.error) {
         if ($("pldlg")?.querySelector("[data-plloading]")) $("pldlg").remove();
@@ -2912,5 +2927,19 @@ function onEvent(e) {
   }
 }
 
-window.KIRI_PLUGINS = { onEvent, showChecks, showInstallPrompt, state: P };
+function syncEnabled() {
+  if (!pluginsOn()) {
+    P.page = null;
+    P.set = null;
+    P.tab = null;
+    closePanel();
+    dropSecretsExcept("");
+  } else if (!P.catalog.length) {
+    sendPlugin("catalog", "", {});
+  }
+  renderStatusNotes();
+  renderSidebar();
+}
+
+window.KIRI_PLUGINS = { onEvent, showChecks, showInstallPrompt, syncEnabled, state: P };
 })();

@@ -94,6 +94,30 @@ await tick();
 const fails = [];
 const check = (cond, msg) => { if (!cond) fails.push("FAIL " + msg); };
 
+// Default off: closed-beta gate hides Plugins tab, status notes, columns and pinned sidebar rows.
+check(!document.querySelector('#statusbar [data-plnote="kafka-ui"]'), "status bar note must stay hidden while plugins are disabled");
+check(!document.querySelector('th.plcol[data-plcolp="kafka-ui"]'), "containers custom column must stay hidden while plugins are disabled");
+show("settings");
+await tick();
+check(!document.querySelector('[data-plset="__manager__"]'), "Plugins settings tab must stay hidden while plugins are disabled");
+const plOff = document.querySelector('[data-plugins-enabled="0"]');
+const plOn = document.querySelector('[data-plugins-enabled="1"]');
+check(plOff?.getAttribute("aria-pressed") === "true" && plOn?.getAttribute("aria-pressed") === "false", "Plugins setting should default to Off");
+check(plOff?.closest(".seg.sqrail")?.dataset.on === "false", "Plugins toggle should render as square sliding rail in Off state");
+const plRow = plOff?.closest(".pref");
+check(plRow?.textContent.includes("Closed beta") && plRow?.textContent.includes("closed beta testing"), "Plugins setting missing closed beta notice");
+check(!!plRow?.querySelector('button.link[data-open-site*="github.com/libracoder/kiri/issues/new"]'), "Plugins setting missing report a problem link");
+
+// Enable Plugins from Settings -> Appearance and verify setpref + Settings tab appears.
+plOn?.click();
+await tick();
+check(document.querySelector('[data-plugins-enabled="1"]')?.getAttribute("aria-pressed") === "true", "Plugins toggle should read On after click");
+check(document.querySelector('[data-plugins-enabled="1"]')?.closest(".seg.sqrail")?.dataset.on === "true", "Plugins square rail should flip to data-on=true");
+check(plSent.some((s) => s.cmd === "setpref" && s.name === "pluginsEnabled" && s.value === true), "enabling plugins must send setpref");
+check(!!document.querySelector('[data-plset="__manager__"]'), "enabling plugins must show Plugins tab in Settings");
+show("containers");
+await tick();
+
 // A: status bar note + popover panel
 const note = document.querySelector('#statusbar [data-plnote="kafka-ui"]');
 check(!!note && note.textContent.includes("12 lagging"), "status bar note missing");
@@ -579,5 +603,18 @@ if (moreBtn2) {
 }
 window.open = origOpen;
 
-report(fails.length ? fails : ["PASS all plugin places (A-N, settings, forms, manager, install prompt) + security boundaries"]);
+// Turning Plugins back off hides the Settings tab, status notes and pinned sidebar rows.
+show("settings");
+document.querySelector('[data-stab="appearance"]')?.click();
+await tick();
+document.querySelector('[data-plugins-enabled="0"]')?.click();
+await tick();
+check(document.querySelector('[data-plugins-enabled="0"]')?.getAttribute("aria-pressed") === "true", "Plugins toggle should return to Off after clicking Off");
+check(document.querySelector('[data-plugins-enabled="0"]')?.closest(".seg.sqrail")?.dataset.on === "false", "Plugins square rail should return to data-on=false");
+check(plSent.some((s) => s.cmd === "setpref" && s.name === "pluginsEnabled" && s.value === false), "disabling plugins must send setpref");
+check(!document.querySelector('[data-plset="__manager__"]'), "disabling plugins must hide Plugins tab in Settings");
+check(!document.querySelector('#statusbar [data-plnote="kafka-ui"]'), "disabling plugins must hide status bar notes");
+check(!document.querySelector('aside [data-plview]'), "disabling plugins must hide pinned sidebar rows");
+
+report(fails.length ? fails : ["PASS all plugin places (A-N, settings, forms, manager, install prompt) + closed-beta toggle + security boundaries"]);
 })();
