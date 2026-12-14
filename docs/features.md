@@ -176,6 +176,7 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   CPUs, memory, swap and disk image size (`~/.kiri/vm.json`, used from the VM's
   next start; `KIRI_CPUS`, `KIRI_MEMORY_MIB`, `KIRI_SWAP_MIB` and `KIRI_DISK_GB`
   override it; the disk grows online on boot and never shrinks) and local names
+- For a custom window accent, set `"accent": "#6741AB"` in Kiri’s `ui.json` and reopen the window. Use six hexadecimal digits after `#`. Choosing a swatch in Settings → Appearance replaces the custom color.
 - **Menu bar**: Kiri stays in the menu bar (or the tray on Windows and Linux)
   when its window closes, with the VM's state, running containers (click one
   to open it) and Start/Stop (`kiri engine start | stop | restart | status [--json]`

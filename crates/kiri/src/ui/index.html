@@ -3389,6 +3389,11 @@ const prefs = { font: "System", mono: "System Mono", scale: 1, tab: "appearance"
 /* Accents; Kiri's own blue first. */
 const ACCENTS = [["blue", "Blue", "#0D6EFD"], ["purple", "Purple", "#8C6EF5"], ["orange", "Orange", "#F58228"], ["teal", "Teal", "#14B4A5"], ["pink", "Pink", "#EC408C"], ["green", "Green", "#28AA5A"]];
 /* i18n */ void [tr("Blue"), tr("Purple"), tr("Orange"), tr("Teal"), tr("Pink"), tr("Green")];
+const HEX_ACCENT = /^#[0-9a-f]{6}$/i;
+function accentColor(value) {
+  if (typeof value === "string" && HEX_ACCENT.test(value)) return value;
+  return (ACCENTS.find(([id]) => id === value) || ACCENTS[0])[2];
+}
 const darkNow = () => prefs.theme === "dark" || (prefs.theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { applyPrefs(); themeBtn(); if (ui.view === "settings") render(); });
 // The strip's theme button shows what a click switches to.
@@ -3416,7 +3421,7 @@ function applyPrefs() {
   document.body.style.zoom = String(prefs.scale || 1);
   // Only a size you chose; otherwise each log keeps its own small default.
   if (prefs.logSize) r.setProperty("--log-size", `${prefs.logSize}px`); else r.removeProperty("--log-size");
-  const accent = (ACCENTS.find(([id]) => id === prefs.accent) || ACCENTS[0])[2];
+  const accent = accentColor(prefs.accent);
   r.setProperty("--blue", accent);
   r.setProperty("--blue-hover", `color-mix(in srgb, ${accent} 88%, black)`);
   r.setProperty("--blue-active", `color-mix(in srgb, ${accent} 78%, black)`);
@@ -5788,7 +5793,7 @@ function renderSettings() {
     /* A tiny window in each theme's colours, for the Theme choice. */
     const mini = (dark) => {
       const c = dark ? { bg: "#0F1419", side: "#121920", line: "#2A313A", bar: "#66707C", text: "#98A1AC" } : { bg: "#FFFFFF", side: "#EDF0F5", line: "#DDE3EB", bar: "#8A929C", text: "#5E6773" };
-      const accent = (ACCENTS.find(([id]) => id === prefs.accent) || ACCENTS[0])[2];
+      const accent = accentColor(prefs.accent);
       const rows = [0, 1, 2, 3].map((i) => `<rect x="46" y="${22 + i * 11}" width="${[40, 32, 44, 30][i]}" height="3" rx="1.5" fill="${i === 1 ? accent : c.text}"/><rect x="${96}" y="${22 + i * 11}" width="${[18, 24, 14, 20][i]}" height="3" rx="1.5" fill="${["#3FB68B", "#3FB68B", "#FFC23D", "#3FB68B"][i]}"/>`).join("");
       return `<svg viewBox="0 0 132 74" aria-hidden="true"><rect x=".5" y=".5" width="131" height="73" rx="6" fill="${c.bg}" stroke="${c.line}"/>
         <path d="M6.5 .5h32v73h-32a6 6 0 0 1-6-6v-61a6 6 0 0 1 6-6z" fill="${c.side}"/>${[0, 1, 2].map((i) => `<circle cx="${7 + i * 5}" cy="7" r="1.6" fill="${c.bar}"/>`).join("")}
