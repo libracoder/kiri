@@ -363,6 +363,102 @@ fn extra_bundled_plugin_dirs() -> Vec<std::path::PathBuf> {
     out
 }
 
+/// Every folder a docker CLI plugin may stand in, in the order they are tried.
+#[cfg(unix)]
+fn plugin_search_dirs(docker: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let docker_cfg = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    candidate_buildx_dirs(docker, exe.as_deref(), docker_cfg.as_deref(), home.as_deref(), &system_plugin_dirs(), &extra_bundled_plugin_dirs())
+}
+
+/// How Compose is reached from the window: through the docker CLI itself, or
+/// through a standalone `docker-compose` plugin that CLI can't see (a
+/// Homebrew docker whose plugin folder lacks Homebrew's), run as the CLI
+/// would run it: `docker-compose compose ...` with
+/// `DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=docker`.
+#[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ComposeVia {
+    Docker,
+    Plugin(std::path::PathBuf),
+    Missing,
+}
+
+/// The message for a docker that has no Compose, instead of its usage text.
+#[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
+pub(crate) const NO_COMPOSE: &str =
+    "docker has no Compose plugin (`docker compose` is not available); install Docker Compose, or put `docker-compose` in ~/.docker/cli-plugins";
+
+#[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
+fn compose_probe(mut cmd: std::process::Command, host: &str) -> bool {
+    let quiet = std::process::Stdio::null;
+    cmd.env("DOCKER_HOST", host)
+        .env_remove("DOCKER_CONTEXT")
+        .stdin(quiet())
+        .stdout(quiet())
+        .stderr(quiet())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
+fn find_compose(docker: &std::path::Path, dirs: &[std::path::PathBuf], path_var: Option<&std::ffi::OsStr>, host: &str) -> ComposeVia {
+    let mut docker_compose = std::process::Command::new(docker);
+    docker_compose.args(["compose", "version"]);
+    if compose_probe(docker_compose, host) {
+        return ComposeVia::Docker;
+    }
+    let from_path: Vec<std::path::PathBuf> = path_var.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    for dir in dirs.iter().chain(&from_path) {
+        let cand = dir.join("docker-compose");
+        if !is_executable_file(&cand) {
+            continue;
+        }
+        let mut c = std::process::Command::new(&cand);
+        c.args(["compose", "version"]).env("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND", "docker");
+        if compose_probe(c, host) {
+            return ComposeVia::Plugin(cand);
+        }
+    }
+    ComposeVia::Missing
+}
+
+/// The command that runs Compose by `via`, pointed at `host`; the caller adds
+/// the arguments, which start with `compose` either way.
+#[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
+pub(crate) fn compose_command(docker: &std::path::Path, host: &str, via: ComposeVia) -> std::io::Result<std::process::Command> {
+    let mut cmd = match via {
+        ComposeVia::Docker => std::process::Command::new(docker),
+        ComposeVia::Plugin(plugin) => {
+            let mut c = std::process::Command::new(plugin);
+            c.env("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND", "docker");
+            c
+        }
+        ComposeVia::Missing => return Err(std::io::Error::other(NO_COMPOSE)),
+    };
+    cmd.env("DOCKER_HOST", host).env_remove("DOCKER_CONTEXT");
+    Ok(cmd)
+}
+
+/// Whether `docker compose` works for `docker` (as the window runs it, against
+/// `host`), and if not, the standalone `docker-compose` plugin to run instead.
+/// What works is remembered for the run; a miss is looked up again each time.
+#[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
+pub(crate) fn resolve_compose(docker: &std::path::Path, host: &str) -> ComposeVia {
+    static KNOWN: std::sync::Mutex<Option<(std::path::PathBuf, ComposeVia)>> = std::sync::Mutex::new(None);
+    if let Some((d, via)) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && d == docker
+    {
+        return via.clone();
+    }
+    let via = find_compose(docker, &plugin_search_dirs(Some(docker)), std::env::var_os("PATH").as_deref(), host);
+    if via != ComposeVia::Missing {
+        *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((docker.to_path_buf(), via.clone()));
+    }
+    via
+}
+
 #[cfg(unix)]
 pub(crate) fn resolve_buildx(docker: Option<&std::path::Path>) -> Option<BuildxBackend> {
     if buildkit_disabled() {
@@ -373,18 +469,7 @@ pub(crate) fn resolve_buildx(docker: Option<&std::path::Path>) -> Option<BuildxB
     {
         return Some(BuildxBackend::DockerCli(d.to_path_buf()));
     }
-    let exe = std::env::current_exe().ok();
-    let docker_cfg = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    let dirs = candidate_buildx_dirs(
-        docker,
-        exe.as_deref(),
-        docker_cfg.as_deref(),
-        home.as_deref(),
-        &system_plugin_dirs(),
-        &extra_bundled_plugin_dirs(),
-    );
-    for dir in dirs {
+    for dir in plugin_search_dirs(docker) {
         let cand = dir.join("docker-buildx");
         if let Some(mode) = probe_standalone_buildx(&cand) {
             return Some(BuildxBackend::Standalone { plugin: cand, mode });
@@ -454,6 +539,65 @@ mod tests {
     fn buildx_is_found_by_asking_the_cli() {
         assert!(!has_buildx(&fake_docker("none", "exit 1")));
         assert!(has_buildx(&fake_docker("buildx", "[ \"$1 $2\" = \"buildx version\" ] && exit 0; exit 1")));
+    }
+
+    fn fake_plugin(dir: &Path, script: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join("docker-compose");
+        std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const ACTION: [&str; 6] = ["compose", "--ansi", "never", "-p", "shop", "down"];
+
+    #[test]
+    fn compose_runs_through_docker_when_docker_has_it() {
+        let docker = fake_docker("compose-ok", "[ \"$1 $2\" = \"compose version\" ] && exit 0; exit 125");
+        let dir = docker.parent().unwrap().join("plugins");
+        fake_plugin(&dir, "exit 0");
+        let via = find_compose(&docker, std::slice::from_ref(&dir), None, "unix:///x.sock");
+        assert_eq!(via, ComposeVia::Docker);
+        let cmd = compose_command(&docker, "unix:///x.sock", via).unwrap();
+        assert_eq!(cmd.get_program(), docker.as_os_str());
+        assert_eq!(cmd.get_args().count(), 0);
+    }
+
+    #[test]
+    fn compose_without_docker_plugin_runs_the_standalone_one_1309() {
+        let docker = fake_docker("compose-broken", "echo 'unknown flag: --ansi'; exit 125");
+        let dir = docker.parent().unwrap().join("plugins");
+        let log = docker.parent().unwrap().join("argv");
+        fake_plugin(
+            &dir,
+            &format!(
+                "[ \"$DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND\" = docker ] || exit 1\n[ \"$1 $2\" = \"compose version\" ] && exit 0\necho \"$DOCKER_HOST|${{DOCKER_CONTEXT-unset}}|$*\" > '{}'",
+                log.display()
+            ),
+        );
+        let via = find_compose(&docker, std::slice::from_ref(&dir), None, "unix:///x.sock");
+        assert_eq!(via, ComposeVia::Plugin(dir.join("docker-compose")));
+        let mut cmd = compose_command(&docker, "unix:///x.sock", via).unwrap();
+        // DOCKER_CONTEXT must be cleared for the child, whatever we inherit.
+        assert!(cmd.get_envs().any(|(k, v)| k == "DOCKER_CONTEXT" && v.is_none()));
+        assert!(cmd.args(ACTION).status().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "unix:///x.sock|unset|compose --ansi never -p shop down");
+        // The plugin is also found on PATH.
+        let via = find_compose(&docker, &[], Some(dir.as_os_str()), "unix:///x.sock");
+        assert_eq!(via, ComposeVia::Plugin(dir.join("docker-compose")));
+    }
+
+    #[test]
+    fn compose_with_neither_says_so_instead_of_dockers_usage_1309() {
+        let docker = fake_docker("compose-none", "echo 'unknown flag: --ansi'; exit 125");
+        let empty = docker.parent().unwrap().join("no-plugins");
+        std::fs::create_dir_all(&empty).unwrap();
+        // A docker-compose that is not a working plugin does not count.
+        let bad = docker.parent().unwrap().join("bad-plugins");
+        fake_plugin(&bad, "exit 1");
+        let via = find_compose(&docker, &[empty, bad], None, "unix:///x.sock");
+        assert_eq!(via, ComposeVia::Missing);
+        let e = compose_command(&docker, "unix:///x.sock", via).unwrap_err().to_string();
+        assert!(e.contains("no Compose plugin") && !e.contains("--ansi") && !e.contains("Usage"), "{e}");
     }
 
     #[test]
