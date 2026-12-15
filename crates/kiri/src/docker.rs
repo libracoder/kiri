@@ -392,14 +392,29 @@ pub(crate) const NO_COMPOSE: &str =
 
 #[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
 fn compose_probe(mut cmd: std::process::Command, host: &str) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
     let quiet = std::process::Stdio::null;
     cmd.env("DOCKER_HOST", host)
         .env_remove("DOCKER_CONTEXT")
         .stdin(quiet())
         .stdout(quiet())
         .stderr(quiet())
-        .status()
-        .is_ok_and(|s| s.success())
+        .process_group(0);
+    // Version checks run before the window's normal Compose command timeout.
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                crate::builds::kill_tree(&mut child);
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(all(unix, any(target_os = "macos", all(target_os = "linux", feature = "window"), test)))]
@@ -560,6 +575,15 @@ mod tests {
         let cmd = compose_command(&docker, "unix:///x.sock", via).unwrap();
         assert_eq!(cmd.get_program(), docker.as_os_str());
         assert_eq!(cmd.get_args().count(), 0);
+    }
+
+    #[test]
+    fn hung_compose_version_falls_back_to_the_standalone_plugin() {
+        let docker = fake_docker("compose-hung", "sleep 15; exit 0");
+        let dir = docker.parent().unwrap().join("plugins");
+        fake_plugin(&dir, "exit 0");
+        let via = find_compose(&docker, std::slice::from_ref(&dir), None, "unix:///x.sock");
+        assert_eq!(via, ComposeVia::Plugin(dir.join("docker-compose")));
     }
 
     #[test]
