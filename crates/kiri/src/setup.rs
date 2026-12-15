@@ -2053,12 +2053,20 @@ fn agent() -> io::Result<PathBuf> {
     // With RunAtLoad false (Off) bootstrap only loads the job, so start it:
     // a running engine stopped by the bootout above must come back. Without
     // -k, kickstart leaves a job that RunAtLoad already started alone.
-    let _ = Command::new("/bin/launchctl")
-        .args(["kickstart", &format!("gui/{}/{AGENT}", uid())])
+    kickstart_agent("/bin/launchctl", &format!("gui/{}/{AGENT}", uid()))?;
+    Ok(path)
+}
+
+fn kickstart_agent(launchctl: &str, job: &str) -> io::Result<()> {
+    let status = Command::new(launchctl)
+        .args(["kickstart", job])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
-    Ok(path)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("launchctl could not start {job}: {status}")));
+    }
+    Ok(())
 }
 
 /// Starts the engine through the LaunchAgent, loading it first if launchd
@@ -2563,6 +2571,14 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "/usr/bin:/bin:/h/.kiri/bin");
+    }
+
+    #[test]
+    fn kickstart_reports_failure_after_bootstrap() {
+        let job = "gui/501/dev.kiri.daemon";
+        super::kickstart_agent("/usr/bin/true", job).unwrap();
+        assert!(super::kickstart_agent("/usr/bin/false", job).unwrap_err().to_string().contains(job));
+        assert_eq!(super::kickstart_agent("/does/not/exist", job).unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 
     /// #1055: setting the login step up again (Try again, `kiri setup`, a moved
