@@ -260,6 +260,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             let wait = TTY_HUP_WAIT.as_millis() as i32;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
+        if relays.iter().any(super::relay::Relay::is_half_closed) {
+            let wait = super::relay::HALF_CLOSED_POLL_MS;
+            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        }
         let wait = dns.timeout_ms();
         if wait >= 0 {
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
@@ -471,6 +475,9 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             }
         }
 
+        for r in &mut relays {
+            r.poll_peer_close();
+        }
         relays.retain(|r| !r.dead);
 
         // After the replies that arrived with this wake-up were read, so one
@@ -735,8 +742,8 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     // or on loopback (127.0.0.1) so `--network host` containers
                     // reach published ports via the host relay even without eth0.
                     let gateway = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map(|l| l.gateway);
-                    let loopback = p.host_ip == super::netlink::LOOPBACK;
-                    if !host_process && (p.udp || (!loopback && gateway.is_none())) {
+                    let vm_local = p.host_ip == super::netlink::LOOPBACK || p.host_ip == [0; 4];
+                    if !host_process && (p.udp || (!vm_local && gateway.is_none())) {
                         Msg::Error("published ports are relayed on this platform").encode(&mut out);
                     } else {
                         let d = super::netlink::Dnat { udp: p.udp, host_ip: p.host_ip, host_port: p.host_port, to_ip: p.to_ip, to_port: p.to_port };

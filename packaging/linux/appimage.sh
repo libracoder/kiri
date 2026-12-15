@@ -64,13 +64,19 @@ fi
 
 install -m 755 "$here/AppRun" "$app/AppRun"
 
-# The launcher runs `kiri` (AppRun) and picks up the bundled SVG icon.
+# The launcher runs `kiri` (AppRun) and picks up the bundled PNG and hicolor icons.
 update="gh-releases-zsync|libracoder|kiri|latest|Kiri-*-$arch.AppImage.zsync"
 sed -e 's|^Exec=.*|Exec=kiri|' -e 's|^Icon=.*|Icon=kiri|' "$root/contrib/linux/kiri.desktop" > "$app/kiri.desktop"
 printf 'X-AppImage-Name=Kiri\nX-AppImage-Version=%s\nX-AppImage-Arch=%s\nX-AppImage-UpdateInformation=%s\n' "$version" "$arch" "$update" >> "$app/kiri.desktop"
+install -D -m 644 "$app/kiri.desktop" "$app/usr/share/applications/kiri.desktop"
 
-install -m 644 "$root/brand/icon/kiri-app-icon.svg" "$app/kiri.svg"
-ln -sf kiri.svg "$app/.DirIcon"
+# AppImage Type 2 expects a 256x256 PNG at .DirIcon; hicolor carries every size.
+install -m 644 "$root/brand/icon/png/kiri-app-icon-256.png" "$app/kiri.png"
+ln -sf kiri.png "$app/.DirIcon"
+for s in 16 32 64 128 256 512; do
+  install -D -m 644 "$root/brand/icon/png/kiri-app-icon-$s.png" "$app/usr/share/icons/hicolor/${s}x${s}/apps/kiri.png"
+done
+install -D -m 644 "$root/brand/icon/kiri-app-icon.svg" "$app/usr/share/icons/hicolor/scalable/apps/kiri.svg"
 
 mkdir -p "$app/usr/share/metainfo" "$app/usr/share/doc/kiri"
 sed -e "s/@VERSION@/$version/" -e "s/@DATE@/$(date -u +%Y-%m-%d)/" "$root/contrib/linux/dev.kiri.Kiri.metainfo.xml" > "$app/usr/share/metainfo/dev.kiri.Kiri.metainfo.xml"

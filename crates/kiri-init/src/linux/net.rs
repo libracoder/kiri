@@ -1023,7 +1023,7 @@ static VM_UPLINK_INDEX: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 /// redirects stay.
 pub fn publish_vm(dnat: &[netlink::Dnat], gateway: [u8; 4]) -> io::Result<()> {
     let index = *VM_UPLINK_INDEX.get().ok_or_else(|| io::Error::other("no uplink"))?;
-    if index == 0 && dnat.iter().any(|d| d.host_ip != netlink::LOOPBACK) {
+    if index == 0 && dnat.iter().any(|d| d.host_ip != netlink::LOOPBACK && d.host_ip != [0; 4]) {
         return Err(io::Error::other("no uplink"));
     }
     install_nat(Nat { uplink: index, redirect: true, dnat: dnat.to_vec(), gateway })

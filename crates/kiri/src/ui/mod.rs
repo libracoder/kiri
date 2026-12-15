@@ -836,6 +836,176 @@ pub(crate) fn xdg_config_dir(xdg: Option<&std::path::Path>, home: Option<&std::p
     home.filter(|p| !p.as_os_str().is_empty()).map(|h| h.join(".config"))
 }
 
+/// The XDG user data directory: `$XDG_DATA_HOME`, else `$HOME/.local/share`.
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+pub(crate) fn xdg_data_dir(xdg: Option<&std::path::Path>, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(dir) = xdg.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir.to_path_buf());
+    }
+    home.filter(|p| !p.as_os_str().is_empty()).map(|h| h.join(".local/share"))
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+const APPIMAGE_DESKTOP_MARKER: &str = "X-Kiri-AppImage=true";
+
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+const APPIMAGE_HICOLOR_ICONS: &[&str] = &[
+    "16x16/apps/kiri.png",
+    "32x32/apps/kiri.png",
+    "64x64/apps/kiri.png",
+    "128x128/apps/kiri.png",
+    "256x256/apps/kiri.png",
+    "512x512/apps/kiri.png",
+    "scalable/apps/kiri.svg",
+];
+
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+fn linux_appimage_desktop(exec: &str, icon: &str) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Kiri\n\
+         GenericName=Containers\n\
+         Comment=Run and share containers\n\
+         Exec={exec}\n\
+         Icon={icon}\n\
+         Terminal=false\n\
+         Categories=Development;\n\
+         Keywords=docker;containers;kubernetes;\n\
+         StartupWMClass=kiri\n\
+         {APPIMAGE_DESKTOP_MARKER}\n"
+    )
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+fn write_if_changed(dst: &std::path::Path, bytes: &[u8]) -> io::Result<bool> {
+    use std::io::Write;
+
+    if std::fs::read(dst).ok().as_deref() == Some(bytes) {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("kiri");
+    let part = dst.with_file_name(format!(".{name}.part.{}", std::process::id()));
+    let _ = std::fs::remove_file(&part);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
+    }
+    let mut f = opts.open(&part)?;
+    let res = f.write_all(bytes).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        std::fs::rename(&part, dst)
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res?;
+    Ok(true)
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+fn another_kiri_desktop_exists(apps_dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(apps_dir) else { return false };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name == "kiri.desktop" || !name.ends_with(".desktop") {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && text.lines().any(|l| {
+                let line = l.trim();
+                line == "StartupWMClass=kiri" || line == "X-AppImage-Name=Kiri"
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures the user's XDG data dir has Kiri's hicolor icons and a `kiri.desktop`
+/// entry pointing at `appimage`, so Wayland compositors (which resolve the dock
+/// icon strictly from `kiri.desktop`) and app menus show Kiri's logo when no
+/// distro `kiri-ui` package or external AppImage integrator owns it.
+#[cfg_attr(not(all(target_os = "linux", feature = "window")), allow(dead_code))]
+pub(crate) fn sync_appimage_desktop_at(
+    appdir: &std::path::Path,
+    appimage: &std::path::Path,
+    data_dir: &std::path::Path,
+    system_apps_dirs: &[&std::path::Path],
+    fallback_png: &[u8],
+) -> io::Result<bool> {
+    if !appimage.is_file() {
+        return Ok(false);
+    }
+    let apps_dir = data_dir.join("applications");
+    let user_desktop = apps_dir.join("kiri.desktop");
+    if !user_desktop.is_file() && system_apps_dirs.iter().any(|d| d.join("kiri.desktop").is_file()) {
+        return Ok(false);
+    }
+
+    let mut changed = false;
+    let src_hicolor = appdir.join("usr/share/icons/hicolor");
+    let dst_hicolor = data_dir.join("icons/hicolor");
+    for rel in APPIMAGE_HICOLOR_ICONS {
+        let src = src_hicolor.join(rel);
+        if src.is_file() {
+            let bytes = std::fs::read(&src)?;
+            if write_if_changed(&dst_hicolor.join(rel), &bytes)? {
+                changed = true;
+            }
+        }
+    }
+    let icon_256 = dst_hicolor.join("256x256/apps/kiri.png");
+    if !icon_256.is_file() {
+        let root_png = appdir.join("kiri.png");
+        if root_png.is_file() {
+            let bytes = std::fs::read(&root_png)?;
+            if write_if_changed(&icon_256, &bytes)? {
+                changed = true;
+            }
+        }
+    }
+    let icon_512 = dst_hicolor.join("512x512/apps/kiri.png");
+    if !icon_512.is_file() && !fallback_png.is_empty() && write_if_changed(&icon_512, fallback_png)? {
+        changed = true;
+    }
+
+    let can_write_desktop = if user_desktop.is_file() {
+        std::fs::read_to_string(&user_desktop)
+            .map(|text| text.lines().any(|l| l.trim() == APPIMAGE_DESKTOP_MARKER))
+            .unwrap_or(false)
+    } else {
+        !another_kiri_desktop_exists(&apps_dir)
+    };
+    if can_write_desktop {
+        let icon_svg = dst_hicolor.join("scalable/apps/kiri.svg");
+        let icon = [&icon_256, &icon_512, &icon_svg]
+            .into_iter()
+            .find(|p| p.is_file())
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.contains(['\n', '\r']))
+            .unwrap_or("kiri");
+        let desktop = linux_appimage_desktop(&format_desktop_exec(appimage), icon);
+        if write_if_changed(&user_desktop, desktop.as_bytes())? {
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn linux_autostart_desktop(exec: &str) -> String {
     format!(
@@ -1138,7 +1308,7 @@ fn star_unsaved(e: &std::io::Error) {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "pluginsEnabled" | "vmCardCollapsed") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -3138,6 +3308,77 @@ mod tests {
         super::set_linux_autostart_exec(&xdg, true, &escaped).unwrap();
         let appimage_desktop = std::fs::read_to_string(xdg.join("autostart/kiri.desktop")).unwrap();
         assert!(appimage_desktop.contains(&format!("Exec={escaped}\n")), "{appimage_desktop}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appimage_desktop_sync_installs_icons_and_respects_existing_launchers() {
+        let dir = std::env::temp_dir().join(format!("kiri-appimage-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let data_dir = dir.join("data");
+        let sys_apps = dir.join("sys-apps");
+        let appdir = dir.join("appdir");
+        let img1 = dir.join("Kiri-0.3.3-x86_64.AppImage");
+        let img2 = dir.join("Apps/Kiri 0.3.4.AppImage");
+        std::fs::create_dir_all(appdir.join("usr/share/icons/hicolor/256x256/apps")).unwrap();
+        std::fs::create_dir_all(appdir.join("usr/share/icons/hicolor/scalable/apps")).unwrap();
+        std::fs::create_dir_all(img2.parent().unwrap()).unwrap();
+        std::fs::write(&img1, b"appimage-1").unwrap();
+        std::fs::write(&img2, b"appimage-2").unwrap();
+        std::fs::write(appdir.join("usr/share/icons/hicolor/256x256/apps/kiri.png"), b"png-256").unwrap();
+        std::fs::write(appdir.join("usr/share/icons/hicolor/scalable/apps/kiri.svg"), b"<svg/>").unwrap();
+
+        assert_eq!(super::xdg_data_dir(Some(&data_dir), Some(&home)), Some(data_dir.clone()));
+        assert_eq!(super::xdg_data_dir(None, Some(&home)), Some(home.join(".local/share")));
+        assert_eq!(super::xdg_data_dir(Some(std::path::Path::new("")), Some(&home)), Some(home.join(".local/share")));
+
+        // First launch writes icons and kiri.desktop with an absolute icon path.
+        assert!(super::sync_appimage_desktop_at(&appdir, &img1, &data_dir, &[sys_apps.as_path()], b"png-512").unwrap());
+        let icon256 = data_dir.join("icons/hicolor/256x256/apps/kiri.png");
+        let icon512 = data_dir.join("icons/hicolor/512x512/apps/kiri.png");
+        let iconsvg = data_dir.join("icons/hicolor/scalable/apps/kiri.svg");
+        assert_eq!(std::fs::read(&icon256).unwrap(), b"png-256");
+        assert_eq!(std::fs::read(&icon512).unwrap(), b"png-512");
+        assert_eq!(std::fs::read(&iconsvg).unwrap(), b"<svg/>");
+        let desktop = std::fs::read_to_string(data_dir.join("applications/kiri.desktop")).unwrap();
+        assert!(desktop.contains(&format!("Exec=\"{}\"\n", img1.display())), "{desktop}");
+        assert!(desktop.contains(&format!("Icon={}\n", icon256.display())), "{desktop}");
+        assert!(desktop.contains("StartupWMClass=kiri\n"), "{desktop}");
+        assert!(desktop.contains("X-Kiri-AppImage=true\n"), "{desktop}");
+
+        // Second launch with no changes is a no-op.
+        assert!(!super::sync_appimage_desktop_at(&appdir, &img1, &data_dir, &[sys_apps.as_path()], b"png-512").unwrap());
+
+        // Moving/upgrading the AppImage updates our managed desktop entry.
+        assert!(super::sync_appimage_desktop_at(&appdir, &img2, &data_dir, &[sys_apps.as_path()], b"png-512").unwrap());
+        let desktop2 = std::fs::read_to_string(data_dir.join("applications/kiri.desktop")).unwrap();
+        assert!(desktop2.contains(&format!("Exec=\"{}\"\n", img2.display())), "{desktop2}");
+
+        // A custom user-owned kiri.desktop (without X-Kiri-AppImage=true) is preserved.
+        std::fs::write(data_dir.join("applications/kiri.desktop"), "[Desktop Entry]\nName=Custom\n").unwrap();
+        assert!(!super::sync_appimage_desktop_at(&appdir, &img1, &data_dir, &[sys_apps.as_path()], b"png-512").unwrap());
+        assert_eq!(std::fs::read_to_string(data_dir.join("applications/kiri.desktop")).unwrap(), "[Desktop Entry]\nName=Custom\n");
+
+        // An external integrator's .desktop file prevents creating a duplicate kiri.desktop.
+        let data_ext = dir.join("data-ext");
+        std::fs::create_dir_all(data_ext.join("applications")).unwrap();
+        std::fs::write(
+            data_ext.join("applications/appimagekit_1234-kiri.desktop"),
+            "[Desktop Entry]\nName=Kiri\nStartupWMClass=kiri\n",
+        )
+        .unwrap();
+        assert!(super::sync_appimage_desktop_at(&appdir, &img1, &data_ext, &[sys_apps.as_path()], b"png-512").unwrap());
+        assert!(!data_ext.join("applications/kiri.desktop").exists());
+        assert!(data_ext.join("icons/hicolor/256x256/apps/kiri.png").is_file());
+
+        // A distro package in /usr/share/applications skips creating a user override.
+        let data_sys = dir.join("data-sys");
+        std::fs::create_dir_all(&sys_apps).unwrap();
+        std::fs::write(sys_apps.join("kiri.desktop"), "[Desktop Entry]\nName=Kiri\n").unwrap();
+        assert!(!super::sync_appimage_desktop_at(&appdir, &img1, &data_sys, &[sys_apps.as_path()], b"png-512").unwrap());
+        assert!(!data_sys.join("applications/kiri.desktop").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

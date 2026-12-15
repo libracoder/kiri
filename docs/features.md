@@ -321,6 +321,17 @@ To trust a private certificate authority at a Kiri Share edge only, set `KIRI_SH
   by Forge as before. Forge will fetch git addresses itself in a later
   release.
 
+- **Mac: ICMP (`ping`) from containers to external hosts can receive no
+  replies.** Kiri's macOS VM uses Apple's `VZNATNetworkDeviceAttachment`
+  (`vmnet` shared NAT). When shared NAT is turned off, the VM has no `eth0`
+  NIC, so outbound TCP and DNS are relayed through the Mac host over vsock
+  while ICMP has no external relay or NAT path. When a VPN tunnel or network
+  extension is active, Kiri relays routed TCP destinations and DNS over vsock
+  while ICMP still goes out `eth0` instead of the tunnel. On some macOS 15+
+  configurations, `InternetSharing` also drops guest ICMP echo packets even
+  when TCP and DNS work. Use TCP or HTTP probes for reachability checks inside
+  macOS containers for now (#1413).
+
 - **Linux: a stale user fontconfig cache (`~/.cache/fontconfig`) can stall
   WebKit2GTK on first window launch.** On some Ubuntu-based desktops, stale
   `~/.cache/fontconfig/*.cache-*` files cause WebKit2GTK's `WebKitWebProcess`

@@ -189,7 +189,7 @@ h2 .beta { vertical-align: 3px; }
 body.rail nav button { position: relative; }
 body.rail nav .sh-globes { position: absolute; top: 1px; inset-inline-end: 1px; transform: scale(.7); transform-origin: top right; }
 body.rail .vm { padding: 12px 0; place-items: center; cursor: pointer; }
-body.rail .vm dl, body.rail .vm-head span, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
+body.rail .vm dl, body.rail .vm-head span, body.rail .vm-fold, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
 /* Folded, the VM is a small dot whose live ring beats with the share dots. */
 body.rail .vm .dot { width: 6px; height: 6px; position: relative; box-shadow: none; }
 body.rail[data-vm=running] .vm .dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--moss); --ring: 2.8; animation: var(--beat); pointer-events: none; }
@@ -240,7 +240,7 @@ body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic s
 
 .vm { margin-top: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: grid; gap: 10px;
       grid-template-columns: minmax(0, 1fr); min-width: 0; }
-.vm-head { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+.vm-head { display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
 [data-vm=running] .dot { background: var(--moss); box-shadow: 0 0 0 3px color-mix(in srgb, var(--moss) 25%, transparent); }
 [data-vm=booting] .dot, [data-vm=waking] .dot, [data-vm=stopping] .dot, [data-vm=restarting] .dot { background: var(--sun); animation: pulse .8s infinite alternate; }
@@ -250,11 +250,17 @@ body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic s
 /* The card never grows past the sidebar, and its words stay whole: when name and state don't fit
    side by side (Polish's "Maszyna wirtualna Linux", Kazakh's "Жұмыс істеп тұр"), the state moves
    to its own line, on the right; a name longer than its line wraps too. No word is cut. */
-.vm-head { min-width: 0; flex-wrap: wrap; row-gap: 2px; }
+.vm-head { min-width: 0; flex-wrap: wrap; row-gap: 2px; cursor: pointer; }
 /* The dot and the name are one piece, first on the line: a long name wraps beside its dot. */
 .vm-id { display: flex; align-items: baseline; gap: 7px; flex: 0 1 auto; min-width: 0; }  /* the dot on the name's first line */
 #vm-name { min-width: 0; overflow-wrap: break-word; }
 #vm-state { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-fold { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.vm-fold:hover { color: var(--text); background: var(--hover); }
+.vm-fold svg { width: 12px; height: 12px; transition: transform .15s ease; }
+body:not(.rail) .vm.folded { padding: 9px 12px; gap: 0; }
+body:not(.rail) .vm.folded dl, body:not(.rail) .vm.folded .vm-sub, body:not(.rail) .vm.folded #vm-toggle { display: none; }
+body:not(.rail) .vm.folded .vm-fold svg { transform: rotate(180deg); }
 /* Both columns size to their words: a label wraps between words, a reading between its parts
    ("812 MB" / "/ 8 GB"), and neither is ever split inside a number or a unit. */
 .vm dl { display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 3px 10px; font-size: var(--fs); }
@@ -528,6 +534,9 @@ td.r, th.r { text-align: var(--end); }
 .tag.copyable:hover { color: var(--text); border-color: var(--faint); }
 .tag { display: inline-block; max-width: min(160px, 100%); box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; padding: 1px 7px; border-radius: 99px; background: var(--raised); border: 1px solid var(--line); font-size: var(--fs-small); color: var(--muted); }
 .tag.none { color: var(--sun-text); border-color: color-mix(in srgb, var(--sun) 35%, var(--line)); background: color-mix(in srgb, var(--sun) 8%, var(--raised)); }
+.tag.beta { margin-inline-start: 6px; border-radius: 4px; font-weight: 500; color: var(--sun-text); border-color: color-mix(in srgb, var(--sun) 45%, var(--line)); background: color-mix(in srgb, var(--sun) 10%, var(--raised)); }
+.pref .d .link { display: inline; padding: 0; border: 0; background: none; color: var(--blue-light); font: inherit; cursor: pointer; text-decoration: none; }
+.pref .d .link:hover { text-decoration: underline; }
 /* Images' Used by: how many containers, then a small box per state (Phosphor's
    cube, as Containers in the sidebar) with its count, no words: lit green
    running, a grey outline stopped, red failed; a state with none is left out.
@@ -1353,6 +1362,23 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 /* Korean wraps between words, as English does, not inside one. */
 :root:lang(ko) { word-break: keep-all; }
 .seg button[aria-pressed=true] { background: var(--blue); color: #fff; }
+/* Binary Off/On settings toggle: square sliding rail with high-contrast outline
+   around the two existing Off/On buttons so every toggle shares one look. */
+.seg.sqrail { position: relative; display: inline-grid; grid-template-columns: 1fr 1fr; align-items: center; justify-self: end; min-width: 84px; height: 28px; padding: 2px; border-radius: 4px;
+              border: 1.5px solid color-mix(in srgb, var(--text) 38%, var(--line)); background: color-mix(in srgb, var(--text) 6%, var(--panel)); box-sizing: border-box;
+              transition: border-color .14s ease; }
+.seg.sqrail:hover:not([data-disabled="true"]) { border-color: color-mix(in srgb, var(--text) 58%, var(--line)); }
+.seg.sqrail:focus-within { box-shadow: 0 0 0 .2rem color-mix(in srgb, var(--blue) 28%, transparent); }
+.seg.sqrail .thumb { position: absolute; top: 2px; inset-inline-start: 2px; width: calc(50% - 2px); height: calc(100% - 4px); border-radius: 2.5px; pointer-events: none; box-sizing: border-box;
+                     background: color-mix(in srgb, var(--text) 16%, var(--panel)); border: 1px solid color-mix(in srgb, var(--text) 38%, var(--line));
+                     transition: transform .15s ease, background-color .15s ease, border-color .15s ease; }
+.seg.sqrail[data-on="true"] .thumb { transform: translateX(calc(100% * var(--dir))); background: var(--blue); border-color: color-mix(in srgb, var(--blue) 75%, #fff); }
+.seg.sqrail button { position: relative; z-index: 1; height: 100%; padding: 0 10px; border: 0; background: transparent; color: var(--muted); white-space: nowrap;
+                     font: 600 var(--fs-small)/1 var(--ui-font); cursor: pointer; }
+.seg.sqrail button:focus-visible { outline: none; }
+.seg.sqrail[data-on="false"] button[aria-pressed="true"] { background: transparent; color: var(--text); }
+.seg.sqrail[data-on="true"] button[aria-pressed="true"] { background: transparent; color: #fff; }
+.seg.sqrail[data-disabled="true"] { opacity: .55; }
 .preview { border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 8px; background: var(--panel); }
 .preview .p-title { font-size: var(--fs-head); font-weight: 600; }
 .preview .p-mono { font: var(--fs-mono) var(--mono-font); color: var(--muted); }
@@ -2124,6 +2150,7 @@ body.sway .is-art .load { animation: sway 1.2s ease-in-out; }
 .kaddr { color: var(--text); user-select: text; -webkit-user-select: text; }
 .pref .kdelete, .pref .pact { grid-row: 1 / span 2; grid-column: 2; }
 .pane .seg button:disabled { opacity: .5; cursor: default; }
+.pane .seg.sqrail button:disabled { opacity: 1; cursor: default; }
 
 /* --- Share: what's shared on the internet, live (Kiri Dev on the Mac; Kiri on Windows) ---- */
 nav button.shareonly { display: none; }
@@ -2936,7 +2963,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   </nav>
 
   <section class="vm">
-    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span></div>
+    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span><button type="button" class="vm-fold" id="vm-fold" aria-expanded="true" aria-label="Collapse" title="Collapse"><svg viewBox="0 0 256 256" aria-hidden="true"><path fill="currentColor" d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/></svg></button></div>
     <div class="vm-sub" id="vm-sub" hidden></div>
     <dl class="num">
       <dt data-i18n="Running">Running</dt><dd id="vm-running">—</dd>
@@ -3402,8 +3429,9 @@ const fontLists = { families: [], mono: [] };
 const optsMemo = {}, settingsShown = { html: "", el: null, tab: "" };
 let about = null;
 const SIZES = [0.9, 1, 1.1, 1.25];
+const FONT_FS = { min: 10, max: 16, def: 12 };
 /* Logs are small unless you choose otherwise: they're long and wide. */
-const LOG_SIZES = [[11, "Small"], [13, "Medium"], [15, "Large"]];
+const LOG_FS = { min: 11, max: 18, def: 11 };
 /* i18n */ void [tr("Small"), tr("Medium"), tr("Large")];
 const quote = (f) => `"${String(f).replace(/["\\]/g, "")}"`;
 function applyPrefs() {
@@ -3413,9 +3441,21 @@ function applyPrefs() {
   r.setProperty("--ui-base", base);
   r.setProperty("--ui-font", `${base}, ${cjkFonts()}sans-serif`);
   r.setProperty("--mono-font", prefs.mono === "System Mono" ? 'ui-monospace, "SF Mono", Menlo, monospace' : `${quote(prefs.mono)}, ui-monospace, Menlo, monospace`);
+  const fpx = Number(prefs.fontSize);
+  if (Number.isFinite(fpx) && Math.round(fpx) !== FONT_FS.def) {
+    const px = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(fpx)));
+    r.setProperty("--fs", `${px}px`);
+    r.setProperty("--fs-small", `${Math.max(9, px - 1)}px`);
+    r.setProperty("--fs-mono", `${px - 0.5}px`);
+    r.setProperty("--fs-head", `${px + 2}px`);
+    r.setProperty("--fs-title", `${px + 6}px`);
+  } else {
+    for (const k of ["--fs", "--fs-small", "--fs-mono", "--fs-head", "--fs-title"]) r.removeProperty(k);
+  }
   document.body.style.zoom = String(prefs.scale || 1);
   // Only a size you chose; otherwise each log keeps its own small default.
   if (prefs.logSize) r.setProperty("--log-size", `${prefs.logSize}px`); else r.removeProperty("--log-size");
+  applyVmFold();
   const accent = (ACCENTS.find(([id]) => id === prefs.accent) || ACCENTS[0])[2];
   r.setProperty("--blue", accent);
   r.setProperty("--blue-hover", `color-mix(in srgb, ${accent} 88%, black)`);
@@ -3572,7 +3612,7 @@ function relang() {
   k8sSide();
   drawOnb();
 }
-function setPref(name, value) { prefs[name] = value; if (name === "lang") relang(); applyPrefs(); send("setpref", { name, value }); render(); }
+function setPref(name, value) { prefs[name] = value; if (name === "lang") relang(); if (name === "pluginsEnabled") window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); send("setpref", { name, value }); render(); }
 /* Settings → Appearance → Language: a button showing the choice, which opens
    a short searchable list under it (langPop), as the first start's language
    step has (langstep.js: the search, its other names, the keys). The hidden
@@ -5222,14 +5262,20 @@ function builderSettingsPrefs() {
     ${s.overridden ? `<p class="muted">${tr("KIRI_BUILD_CACHE_GB or KIRI_BUILDER_IDLE_SECS is set for the daemon, and it takes precedence over these.")}</p>` : ""}`;
 }
 
+const offOn = (attr, on, label, { disabled = false, extra = "" } = {}) => {
+  const dis = disabled ? " disabled" : "";
+  const pre = extra ? `${extra} ` : "";
+  return `<div class="seg sqrail" role="group" aria-label="${label}" data-on="${on ? "true" : "false"}"${disabled ? ' data-disabled="true"' : ""}><span class="thumb" aria-hidden="true"></span><button ${pre}${attr}="0" aria-pressed="${!on}"${dis}>${tr("Off")}</button><button ${pre}${attr}="1" aria-pressed="${!!on}"${dis}>${tr("On")}</button></div>`;
+};
+
 /* Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on by
    default (`kiri builder use buildkit` switches back); BuildKit stays for
    what it can't do yet. */
 function nativePref() {
-  const n = ui.nb, on = !!n?.native, off = !n || n.error ? " disabled" : "";
+  const n = ui.nb, on = !!n?.native;
   const l = tr("Build with Forge");
   return `<div class="pref"><span class="t">${l}</span><span class="d">${tr("{cmd} makes images with Forge, Kiri's own build engine, instead of BuildKit. BuildKit stays available and takes any build Forge can't do yet.", { cmd: `<span class="mono">kiri build</span>` })}</span>
-      <div class="seg" role="group" aria-label="${l}"><button data-nb="0" aria-pressed="${!on}"${off}>${tr("Off")}</button><button data-nb="1" aria-pressed="${on}"${off}>${tr("On")}</button></div></div>${forgeRow()}`;
+      ${offOn("data-nb", on, l, { disabled: !n || !!n.error })}</div>${forgeRow()}`;
 }
 
 /* Settings → Builds: Docker's builder or Kiri's for plain `docker build`, at once. */
@@ -5335,7 +5381,7 @@ function networkPane() {
     ${d.mode === "system" && eff.pac ? `<p class="muted">${tr("{os} uses an automatic proxy configuration (PAC) file, which Kiri can't follow. Choose Custom and enter the proxy.", { os: OS })}</p>` : ""}
     ${d.mode === "custom" ? `<div class="pxgrid">${field("http", tr("HTTP proxy"), "proxy.example.com:3128")}${field("https", tr("HTTPS proxy"), "proxy.example.com:3128")}${field("no_proxy", tr("Bypass for"), "*.internal, registry.corp")}</div>` : ""}
     <div class="pref"><span class="t">${tr("Pass to containers")}</span><span class="d">${tr("New containers get {http}, {https} and {no}.", { http: `<span class="mono">HTTP_PROXY</span>`, https: `<span class="mono">HTTPS_PROXY</span>`, no: `<span class="mono">NO_PROXY</span>` })}${WIN ? "" : ` ${LINUX ? tr("A proxy on this computer is reached as {host}.", { host: `<span class="mono">host.docker.internal</span>` }) : tr("A proxy on this Mac is reached as {host}.", { host: `<span class="mono">host.docker.internal</span>` })}`}</span>
-      <div class="seg" role="group" aria-label="${tr("Pass to containers")}"><button data-pxc="0" aria-pressed="${!d.containers}">${tr("Off")}</button><button data-pxc="1" aria-pressed="${!!d.containers}">${tr("On")}</button></div></div>
+      ${offOn("data-pxc", !!d.containers, tr("Pass to containers"))}</div>
     ${p.pool ? `<div class="pref"><span class="t">${tr("Container addresses")}</span><span class="d">${tr("IP range for new container networks. Change it if your office network or VPN uses the same range.")}</span>
       <input class="field pool" id="px-pool" value="${esc(d.pool || "")}" aria-label="${tr("Container addresses")}" spellcheck="false" autocomplete="off">
       <div class="pool-hint" id="pool-hint"></div></div>` : ""}
@@ -5475,11 +5521,11 @@ function wslPane() {
   if (!WIN && !Array.isArray(list) && !hasWatch) return "";
   const watchOn = !!(prefs.watchBindMounts ?? ui.res?.watch_bind_mounts);
   const watchRow = `<div class="pref"><span class="t">${tr("Windows bind-mount file events")}</span><span class="d">${tr("Forward file changes on Windows drives (like {path}) into containers for live reload. Uses no CPU when idle.", { path: '<span class="mono">C:\\</span>' })}</span>
-    <div class="seg" role="group" aria-label="${tr("Windows bind-mount file events")}"><button data-watchbinds="0" aria-pressed="${!watchOn}">${tr("Off")}</button><button data-watchbinds="1" aria-pressed="${watchOn}">${tr("On")}</button></div></div>`;
+    ${offOn("data-watchbinds", watchOn, tr("Windows bind-mount file events"))}</div>`;
   const distros = Array.isArray(list)
     ? (list.length
       ? list.map((w) => `<div class="pref"><span class="t">${esc(w.name)}${w.engine ? ` <span class="tag k8s">${tr("Engine")}</span>` : ""}</span><span class="d">${w.engine ? `${tr("This distro runs the engine.")} ${tr("docker, Compose and Docker-socket tools reach Kiri")}` : tr("docker, Compose and Docker-socket tools reach Kiri")}</span>
-    <div class="seg" role="group" aria-label="${esc(w.name)}"><button data-wsldistro="${esc(w.name)}" data-wslon="0" aria-pressed="${!w.on}">${tr("Off")}</button><button data-wsldistro="${esc(w.name)}" data-wslon="1" aria-pressed="${!!w.on}">${tr("On")}</button></div></div>`).join("")
+    ${offOn("data-wslon", !!w.on, esc(w.name), { extra: `data-wsldistro="${esc(w.name)}"` })}</div>`).join("")
       : `<p class="muted">${tr("No other WSL distros installed.")}</p>`)
     : WIN ? `<p class="muted">${tr("Loading…")}</p>` : "";
   return `<div class="pane"><h3>${tr("WSL integration")}</h3>${watchRow}${distros}</div>`;
@@ -5799,6 +5845,11 @@ function renderSettings() {
     const sysName = LANGS.find(([id]) => id === resolveLang("system"))?.[1] || "English";
     const startAtLogin = prefs.startAtLogin ?? !LINUX;
     const stopOnQuit = prefs.stopOnQuit === true;
+    const pluginsEnabled = prefs.pluginsEnabled === true;
+    const fontPx = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(Number(prefs.fontSize) || FONT_FS.def)));
+    const scaleIdx = SIZES.reduce((best, z, i) => (Math.abs(z - (prefs.scale || 1)) < Math.abs(SIZES[best] - (prefs.scale || 1)) ? i : best), 1);
+    const scalePct = `${Math.round(SIZES[scaleIdx] * 100)}%`;
+    const logPx = Math.max(LOG_FS.min, Math.min(LOG_FS.max, Math.round(Number(prefs.logSize) || LOG_FS.def)));
     return `<div class="pane"><h3>${tr("Appearance")}</h3>
     <div class="pref"><span class="t" id="pref-lang-t">${tr("Language")}</span><span class="d">${tr("Follow {os} (now {lang}), or always use one language.", { os: OS, lang: sysName })}</span>
       ${langButton(sysName)}
@@ -5812,21 +5863,25 @@ function renderSettings() {
       <select id="pref-font" data-ssfont aria-label="${tr("Interface font")}">${opts(fontLists.families, prefs.font, "System")}</select></div>
     <div class="pref"><span class="t">${tr("Monospace font")}</span><span class="d">${tr("IDs, commands and code.")}</span>
       <select id="pref-mono" data-ssfont aria-label="${tr("Monospace font")}">${opts(fontLists.mono, prefs.mono, "System Mono")}</select></div>
-    <div class="pref"><span class="t">${tr("Text size")}</span><span class="d">${tr("Everything in the window.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Text size")}">${SIZES.map((z) => `<button data-scale="${z}" aria-pressed="${Math.abs((prefs.scale || 1) - z) < 0.01}">${Math.round(z * 100)}%</button>`).join("")}</div></div>
-    <div class="pref"><span class="t">${tr("Log text")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Log text")}">${LOG_SIZES.map(([px, l]) => `<button data-logsize="${px}" aria-pressed="${prefs.logSize === px}">${tr(l)}</button>`).join("")}</div></div>
+    <div class="pref"><span class="t">${tr("Interface font size")}</span><span class="d">${tr("Text across the window.")}</span>
+      <div class="range"><input type="range" id="pref-fontsize" min="${FONT_FS.min}" max="${FONT_FS.max}" step="1" value="${fontPx}" aria-label="${tr("Interface font size")}" aria-valuetext="${fontPx}px" style="--fill:${rangeFill(fontPx, FONT_FS.min, FONT_FS.max)}"><span class="num" id="pref-fontsize-v">${fontPx}px</span></div></div>
+    <div class="pref"><span class="t">${tr("Log font size")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
+      <div class="range"><input type="range" id="pref-logsize" min="${LOG_FS.min}" max="${LOG_FS.max}" step="1" value="${logPx}" aria-label="${tr("Log font size")}" aria-valuetext="${logPx}px" style="--fill:${rangeFill(logPx, LOG_FS.min, LOG_FS.max)}"><span class="num" id="pref-logsize-v">${logPx}px</span></div></div>
+    <div class="pref"><span class="t">${tr("Zoom")}</span><span class="d">${tr("Everything in the window.")}</span>
+      <div class="range"><input type="range" id="pref-scale" min="0" max="${SIZES.length - 1}" step="1" value="${scaleIdx}" aria-label="${tr("Zoom")}" aria-valuetext="${scalePct}" style="--fill:${rangeFill(scaleIdx, 0, SIZES.length - 1)}"><span class="num" id="pref-scale-v">${scalePct}</span></div></div>
     <div class="pref"><span class="t">${tr("Closing the window")}</span><span class="d">${prefs.closeButton === "close"
       ? tr("Close: the memory the window uses is freed. It takes a moment to open again, and open terminals end.")
       : tr("Hide: the window stays ready and opens again at once.")}</span>
       <div class="seg" role="group" aria-label="${tr("Closing the window")}"><button data-closebtn="hide" aria-pressed="${prefs.closeButton !== "close"}">${tr("Hide")}</button><button data-closebtn="close" aria-pressed="${prefs.closeButton === "close"}">${tr("Close")}</button></div></div>
     <div class="preview"><div class="p-title">web · nginx:alpine</div><div>Up 3 minutes · 26.3 MB · localhost:8080 → 80</div><div class="p-mono">ef9a6e2b45c2  docker run -p 8080:80 nginx</div></div>
     <div class="pref"><span class="t">${tr("Start Kiri at sign-in")}</span><span class="d">${tr("Start Kiri in the background when you sign in.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Start Kiri at sign-in")}"><button data-startlogin="0" aria-pressed="${!startAtLogin}">${tr("Off")}</button><button data-startlogin="1" aria-pressed="${startAtLogin}">${tr("On")}</button></div></div>
+      ${offOn("data-startlogin", startAtLogin, tr("Start Kiri at sign-in"))}</div>
     <div class="pref"><span class="t">${tr("Stop the engine when Kiri quits")}</span><span class="d">${tr("Quitting Kiri stops running containers and the engine. Opening Kiri starts it again.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Stop the engine when Kiri quits")}"><button data-stopquit="0" aria-pressed="${!stopOnQuit}">${tr("Off")}</button><button data-stopquit="1" aria-pressed="${stopOnQuit}">${tr("On")}</button></div></div>
+      ${offOn("data-stopquit", stopOnQuit, tr("Stop the engine when Kiri quits"))}</div>
     ${ui.shellPath && ui.shellPath.supported !== false ? `<div class="pref"><span class="t">${tr("Command-line tools in shell")}</span><span class="d">${tr("Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.", { bin: '<span class="mono">~/.kiri/bin</span>', zshrc: '<span class="mono">.zshrc</span>', zprofile: '<span class="mono">.zprofile</span>', docker: '<span class="mono">docker</span>', kubectl: '<span class="mono">kubectl</span>', kiri: '<span class="mono">kiri</span>' })}</span>
-      <div class="seg" role="group" aria-label="${tr("Command-line tools in shell")}"><button data-shellpath="0" aria-pressed="${!ui.shellPath.enabled}"${ui.shellPathBusy ? " disabled" : ""}>${tr("Off")}</button><button data-shellpath="1" aria-pressed="${!!ui.shellPath.enabled}"${ui.shellPathBusy ? " disabled" : ""}>${tr("On")}</button></div></div>` : ""}
+      ${offOn("data-shellpath", !!ui.shellPath.enabled, tr("Command-line tools in shell"), { disabled: !!ui.shellPathBusy })}</div>` : ""}
+    <div class="pref"><span class="t">${tr("Plugins")}<span class="tag beta">${tr("Closed beta")}</span></span><span class="d">${tr("Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.")} <button class="link" data-open-site="${FEEDBACK_URL}?title=${encodeURIComponent("Plugins: ")}">${tr("Report a problem")}</button></span>
+      ${offOn("data-plugins-enabled", pluginsEnabled, tr("Plugins"))}</div>
   </div>`;
   };
   const domainsPane = () => {
@@ -5853,7 +5908,7 @@ function renderSettings() {
     <div class="pref"><span class="t">HTTPS</span><span class="d">${ui.https
       ? tr("On: containers open at <span class=mono>https://</span> with Kiri's own certificate, which only vouches for <span class=mono>.kiri.local</span> and <span class=mono>.kiri.localhost</span> names.")
       : tr("Trust Kiri's certificate so {url} works. macOS asks for your password. The certificate can only vouch for Kiri's own names.", { url: `<span class=mono>https://myapp.${ui.suffix}</span>` })}</span>
-      <div class="seg" role="group" aria-label="HTTPS"><button data-https="0" aria-pressed="${!ui.https}">${tr("Off")}</button><button data-https="1" aria-pressed="${!!ui.https}">${tr("On")}</button></div></div>
+      ${offOn("data-https", !!ui.https, "HTTPS")}</div>
     ${portsPref}
     <p class="muted">${tr("Compose services answer at {addr}.", { addr: `<span class="mono">&lt;service&gt;.&lt;project&gt;.${ui.suffix}</span>` })} ${tr("Changing this needs admin rights (an administrator password), since it adds or removes {path}.", { path: `<span class="mono">/etc/resolver/kiri.local</span>` })}</p>
   </div>`;
@@ -5942,6 +5997,39 @@ function renderSettings() {
   // A list left open over a page that's gone (another view) closes; over the page drawn again, it stays.
   if (langPopState.close) $("pref-lang-btn")?.setAttribute("aria-expanded", "true");
   $("pref-mono")?.addEventListener("change", (ev) => setPref("mono", ev.target.value));
+  $("pref-fontsize")?.addEventListener("input", (ev) => {
+    const px = +ev.target.value;
+    prefs.fontSize = px;
+    ev.target.style.setProperty("--fill", rangeFill(px, FONT_FS.min, FONT_FS.max));
+    ev.target.setAttribute("aria-valuetext", `${px}px`);
+    $("pref-fontsize-v").textContent = `${px}px`;
+    applyPrefs();
+  });
+  $("pref-fontsize")?.addEventListener("change", (ev) => {
+    setPref("fontSize", +ev.target.value);
+  });
+  $("pref-scale")?.addEventListener("input", (ev) => {
+    const i = +ev.target.value, z = SIZES[i] ?? 1, pct = `${Math.round(z * 100)}%`;
+    prefs.scale = z;
+    ev.target.style.setProperty("--fill", rangeFill(i, 0, SIZES.length - 1));
+    ev.target.setAttribute("aria-valuetext", pct);
+    $("pref-scale-v").textContent = pct;
+    applyPrefs();
+  });
+  $("pref-scale")?.addEventListener("change", (ev) => {
+    setPref("scale", SIZES[+ev.target.value] ?? 1);
+  });
+  $("pref-logsize")?.addEventListener("input", (ev) => {
+    const px = +ev.target.value;
+    prefs.logSize = px;
+    ev.target.style.setProperty("--fill", rangeFill(px, LOG_FS.min, LOG_FS.max));
+    ev.target.setAttribute("aria-valuetext", `${px}px`);
+    $("pref-logsize-v").textContent = `${px}px`;
+    applyPrefs();
+  });
+  $("pref-logsize")?.addEventListener("change", (ev) => {
+    setPref("logSize", +ev.target.value);
+  });
   $("bld-cache")?.addEventListener("input", (ev) => {
     const v = +ev.target.value;
     ui.bsetDraft = { ...(ui.bsetDraft || {}), cache_gb: v };
@@ -8660,10 +8748,10 @@ function aboutUpdate(version) {
   // Update first after two weeks away: only where Kiri updates itself, and only while it checks by itself.
   const away = prefs.updateAway !== false;
   const awayRow = fixed || !auto || LINUX || s?.state === "package" ? "" : `<div class="pref"><span class="t">${tr("Update first after two weeks away")}</span><span class="d">${away ? tr("On: when Kiri hasn't been opened for 14 days, it downloads the newest version as it opens. It still asks before it restarts.") : tr("Off: Kiri offers the update on its card and waits for you to download it.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Update first after two weeks away")}"><button data-updaway="0" aria-pressed="${!away}">${tr("Off")}</button><button data-updaway="1" aria-pressed="${away}">${tr("On")}</button></div></div>`;
+      ${offOn("data-updaway", away, tr("Update first after two weeks away"))}</div>`;
   const kiriErr = s?.state === "error" && s.error ? s.error : "";
   return `<div class="updrow">${row}</div>${notes}${forgeRow(kiriErr)}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}${awayRow}`;
+      ${offOn("data-updauto", auto, tr("Check for updates automatically"))}</div>`}${awayRow}`;
 }
 
 function renderUpdate() {
@@ -10206,7 +10294,7 @@ function diagPane() {
   return `<div class="pane diag"><h3>${tr("Diagnostics")}</h3>
     <div class="pref"><span class="t">${tr("Send crash reports automatically")}</span>
       <span class="d">${tr("When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Send crash reports automatically")}"><button data-dgauto="0" aria-pressed="${prefs.crashReports !== true}">${tr("Off")}</button><button data-dgauto="1" aria-pressed="${prefs.crashReports === true}">${tr("On")}</button></div></div>
+      ${offOn("data-dgauto", prefs.crashReports === true, tr("Send crash reports automatically"))}</div>
     <div class="pref"><span class="t">${tr("Diagnostics report")}</span>
       <span class="d">${tr("Recent logs, crash reports and versions in one redacted file, for when something goes wrong.")}</span>
       <div class="dg-acts"><button class="btn sm" data-dgreport="save">${tr("Create report…")}</button><button class="btn sm" data-dgreport="send">${dgIcon("send")}${tr("Send to Kiri")}</button></div>
@@ -10504,7 +10592,7 @@ window.kiri = {
       case "vmrestarted": if (e.ok) { ui.resSaved = false; ui.vmNetSaved = false; } if (ui.restarting?.kind === "vm") stopRestartOverlay(); if (ui.view === "settings") render(); break;
       case "enginerestarted": if (ui.restarting?.kind === "engine") stopRestartOverlay(); if (!e.error) engineToast(e); break;
       case "view": if (empty[e.view] || e.view === "settings") show(e.view); break;
-      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
+      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
       case "star": if (e.ask) starAsked(e); else if ("starred" in e) starStarred(!!e.starred); break;
       case "domains": ui.suffix = e.suffix; ui.domainsOn = e.on; ui.https = !!e.https; render(); break;
       case "langpick": langPick(); break;
@@ -10863,11 +10951,13 @@ $("content").addEventListener("click", (ev) => {
   else if (t("[data-sterrclose]")) { ui.stErr = ""; render(); }
   else if (t("[data-stgoto]")) { prefs.tab = "storage"; show("settings"); }
   else if (diagClick(t)) {}
-  else if ((el = t("[data-scale]"))) setPref("scale", +el.dataset.scale);
-  else if ((el = t("[data-logsize]"))) setPref("logSize", +el.dataset.logsize);
   else if ((el = t("[data-closebtn]"))) setPref("closeButton", el.dataset.closebtn);
   else if ((el = t("[data-startlogin]"))) setPref("startAtLogin", el.dataset.startlogin === "1");
   else if ((el = t("[data-stopquit]"))) setPref("stopOnQuit", el.dataset.stopquit === "1");
+  else if ((el = t("[data-plugins-enabled]"))) {
+    const want = el.dataset.pluginsEnabled === "1";
+    if (want !== (prefs.pluginsEnabled === true)) setPref("pluginsEnabled", want);
+  }
   else if ((el = t("[data-theme-pick]"))) setPref("theme", el.dataset.themePick);
   else if ((el = t("[data-accent]"))) setPref("accent", el.dataset.accent);
   else if (t("[data-buildprune]")) { ui.bwPruning = true; send("buildprune"); render(); }
@@ -11256,7 +11346,7 @@ function kubernetesPane() {
   const cfg = k8s.config || { lan: false, tls_san: [] };
   const draft = k8s.sanDraft ?? (cfg.tls_san || []).join(", ");
   const dis = op ? " disabled" : "";
-  const seg = (attr, value, label) => `<div class="seg" role="group" aria-label="${label}"><button ${attr}="0" aria-pressed="${!value}"${dis}>${tr("Off")}</button><button ${attr}="1" aria-pressed="${!!value}"${dis}>${tr("On")}</button></div>`;
+  const seg = (attr, value, label) => offOn(attr, !!value, label, { disabled: !!op });
   return `<div class="pane"><h3>Kubernetes</h3>
     <div class="pref"><span class="t">${tr("Kubernetes cluster")}</span>
       <span class="d"><span class="kstate"><i class="${op ? "busy" : on ? "on" : ""}"></i>${state}</span>${op && k8s.opLine ? ` · <span id="k8s-step">${esc(k8s.opLine)}</span>` : ""}<br>
@@ -11904,6 +11994,21 @@ function setRail(on) {
   document.querySelector(".vm").title = on ? `${tr(VM)}: ${$("vm-state").textContent}` : "";
 }
 $("rail-toggle").addEventListener("click", () => setRail(!document.body.classList.contains("rail")));
+function applyVmFold() {
+  const card = document.querySelector(".vm"), btn = $("vm-fold");
+  if (!card || !btn) return;
+  const folded = prefs.vmCardCollapsed === true;
+  card.classList.toggle("folded", folded);
+  const what = folded ? tr("Expand") : tr("Collapse");
+  btn.setAttribute("aria-expanded", String(!folded));
+  btn.setAttribute("aria-label", what);
+  btn.title = what;
+}
+document.querySelector(".vm-head").addEventListener("click", (ev) => {
+  if (document.body.classList.contains("rail")) return;
+  ev.stopPropagation();
+  setPref("vmCardCollapsed", prefs.vmCardCollapsed !== true);
+});
 document.querySelector(".vm").addEventListener("click", () => { if (document.body.classList.contains("rail")) setRail(false); });
 document.addEventListener("keydown", (ev) => {
   if ((WIN ? ev.ctrlKey : ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "b" && !ev.target.closest?.("input, textarea, [contenteditable]")) {
@@ -15145,7 +15250,7 @@ send("ready");
 send("shares");
 send("logins");
 send("plugin", { action: "list" });
-send("plugin", { action: "catalog" });
+if (prefs.pluginsEnabled === true) send("plugin", { action: "catalog" });
 </script>
 </body>
 </html>
