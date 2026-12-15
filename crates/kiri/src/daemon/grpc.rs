@@ -495,6 +495,7 @@ struct SolveRewrite {
     session: LoadSession,
     orig_name: String,
     resp_buf: Vec<u8>,
+    resp_wire_len: usize,
     resp_rewritten: bool,
 }
 
@@ -509,11 +510,78 @@ struct ProxyOpts<'a> {
     host_gateway: Option<&'a str>,
 }
 
+/// BuildKit can already have an entire connection window in flight when a
+/// label grows a reply. Hold excess DATA and ordered headers, never control
+/// frames. No reader waits on a condition that only it can service.
+#[derive(Default)]
+struct ResponseCredit {
+    client_done: bool,
+    server_done: bool,
+    available: i64,
+    queued: VecDeque<Frame>,
+    bytes: usize,
+}
+
+impl ResponseCredit {
+    fn send(&mut self, w: &mut impl Write, frame: Frame) -> io::Result<()> {
+        if self.queued.is_empty() && (frame.ty != FRAME_DATA || frame.payload.len() as i64 <= self.available) {
+            if frame.ty == FRAME_DATA {
+                self.available -= frame.payload.len() as i64;
+            }
+            return write_frame(w, &frame);
+        }
+        self.bytes += frame.payload.len();
+        if self.bytes > MAX_FRAME_LIMIT || self.queued.len() >= 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "response credit queue exceeds limit"));
+        }
+        self.queued.push_back(frame);
+        self.flush(w)
+    }
+
+    fn flush(&mut self, w: &mut impl Write) -> io::Result<()> {
+        while let Some(frame) = self.queued.front_mut() {
+            if frame.ty == FRAME_DATA {
+                if frame.payload.len() as i64 > self.available {
+                    if self.available > 0 && frame.flags & FLAG_PADDED == 0 {
+                        let tail = frame.payload.split_off(self.available as usize);
+                        let payload = std::mem::replace(&mut frame.payload, tail);
+                        self.bytes -= payload.len();
+                        self.available = 0;
+                        write_frame(w, &Frame { ty: FRAME_DATA, stream_id: frame.stream_id, flags: 0, payload })?;
+                    }
+                    break;
+                }
+                self.available -= frame.payload.len() as i64;
+            }
+            self.bytes -= frame.payload.len();
+            write_frame(w, &self.queued.pop_front().unwrap())?;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self, sid: u32) -> usize {
+        let mut discarded = 0;
+        self.queued.retain(|f| {
+            // The decoder must still observe every HPACK dynamic table update.
+            if f.stream_id != sid || f.ty != FRAME_DATA {
+                return true;
+            }
+            self.bytes -= f.payload.len();
+            discarded += f.payload.len();
+            false
+        });
+        discarded
+    }
+}
+
 struct GrpcShared {
     solve_streams: HashMap<u32, Option<SolveRewrite>>,
-    /// `ListWorkers` streams, each with the response bytes held back until
-    /// its gRPC message is whole and rewritten (`None` once sent).
-    workers_streams: HashMap<u32, Option<Vec<u8>>>,
+    /// Client receive credit on streams still eligible for a ListWorkers rewrite.
+    workers_streams: HashMap<u32, i64>,
+    pending_worker: Option<(u32, Vec<u8>)>,
+    client_initial_window: i64,
+    client_conn_window: i64,
+    client_credit_to_absorb: i64,
     c2s_open_streams: HashSet<u32>,
     peer_ended_streams: HashSet<u32>,
     goaway_last_sid: Option<u32>,
@@ -604,6 +672,10 @@ where
         Mutex::new(GrpcShared {
             solve_streams: HashMap::new(),
             workers_streams: HashMap::new(),
+            pending_worker: None,
+            client_initial_window: 65_535,
+            client_conn_window: 65_535,
+            client_credit_to_absorb: 0,
             c2s_open_streams: HashSet::new(),
             peer_ended_streams: HashSet::new(),
             goaway_last_sid: None,
@@ -618,6 +690,48 @@ where
         }),
         Condvar::new(),
     );
+
+    let drained = Condvar::new();
+    let credit = Mutex::new(ResponseCredit { available: 65_535, ..ResponseCredit::default() });
+    let send_response = |frame: Frame| -> io::Result<()> {
+        let mut response = credit.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
+        if opts.host_gateway.is_some() {
+            response.send(&mut *cw, frame)
+        } else {
+            write_frame(&mut *cw, &frame)
+        }
+    };
+    let send_body = |sid: u32, data: &[u8], end: bool| -> io::Result<()> {
+        if opts.host_gateway.is_none() {
+            return write_data_frames(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), sid, data, DEFAULT_MAX_FRAME_SIZE, end);
+        }
+        let mut chunks = data.chunks(DEFAULT_MAX_FRAME_SIZE).peekable();
+        loop {
+            let payload = chunks.next().unwrap_or_default().to_vec();
+            let last = chunks.peek().is_none();
+            let flags = if end && last { FLAG_END_STREAM } else { 0 };
+            send_response(Frame { ty: FRAME_DATA, stream_id: sid, flags, payload })?;
+            if last { return Ok(()) }
+        }
+    };
+    let reset_response = |sid: u32| -> io::Result<()> {
+        let mut response = credit.lock().unwrap_or_else(|e| e.into_inner());
+        let mut discarded = response.reset(sid);
+        response.flush(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()))?;
+        drained.notify_all();
+        drop(response);
+        let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, buf)) = st.pending_worker.take_if(|(id, _)| *id == sid) {
+            discarded += buf.len();
+        }
+        st.client_conn_window += discarded as i64;
+        drop(st);
+        if discarded > 0 {
+            let _ = write_server_frame(&window_update_frame(0, discarded as u32));
+        }
+        Ok(())
+    };
 
     let write_server_data_paced = |client_r: &CR,
                                    sid: u32,
@@ -820,7 +934,8 @@ where
                                         st.peer_stream_windows.entry(frame.stream_id).or_insert(init);
                                         st.solve_streams.insert(frame.stream_id, None);
                                     } else if opts.host_gateway.is_some() && headers.iter().any(|(k, v)| k == b":path" && v == LIST_WORKERS_PATH.as_bytes()) {
-                                        st.workers_streams.insert(frame.stream_id, Some(Vec::new()));
+                                        let window = st.client_initial_window;
+                                        st.workers_streams.insert(frame.stream_id, window);
                                     }
                                 }
                                 header_stream = None;
@@ -995,8 +1110,51 @@ where
                                 st.finish_c2s_stream(frame.stream_id);
                                 ended
                             };
+                            reset_response(frame.stream_id)?;
                             if !already_ended {
                                 write_server_frame(&frame)?;
+                            }
+                        }
+                        FRAME_SETTINGS if opts.host_gateway.is_some() && frame.flags & FLAG_ACK == 0 => {
+                            for setting in frame.payload.chunks_exact(6) {
+                                if u16::from_be_bytes([setting[0], setting[1]]) == SETTING_INITIAL_WINDOW_SIZE {
+                                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    let window = u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]]) as i64;
+                                    let delta = window - st.client_initial_window;
+                                    st.client_initial_window = window;
+                                    for credit in st.workers_streams.values_mut() {
+                                        *credit += delta;
+                                    }
+                                }
+                            }
+                            write_server_frame(&frame)?;
+                        }
+                        FRAME_WINDOW_UPDATE if opts.host_gateway.is_some() && frame.payload.len() == 4 => {
+                            let inc = (u32::from_be_bytes(frame.payload[..].try_into().unwrap()) & 0x7fff_ffff) as i64;
+                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                            let forward = if frame.stream_id == 0 {
+                                st.client_conn_window += inc;
+                                // Extra label bytes used client credit only.
+                                let absorbed = inc.min(st.client_credit_to_absorb);
+                                st.client_credit_to_absorb -= absorbed;
+                                inc - absorbed
+                            } else {
+                                if let Some(window) = st.workers_streams.get_mut(&frame.stream_id) {
+                                    *window += inc;
+                                }
+                                inc
+                            };
+                            drop(st);
+                            let mut response = credit.lock().unwrap_or_else(|e| e.into_inner());
+                            if frame.stream_id == 0 {
+                                response.available += inc;
+                                response.flush(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()))?;
+                                drained.notify_all();
+                            }
+                            let upstream_open = !response.server_done;
+                            drop(response);
+                            if upstream_open && (forward > 0 || inc == 0) {
+                                write_server_frame(&window_update_frame(frame.stream_id, forward as u32))?;
                             }
                         }
                         FRAME_SETTINGS if frame.flags & FLAG_ACK != 0 && swallow_early_ack => {
@@ -1009,6 +1167,8 @@ where
                 }
                 Ok(())
             })();
+            credit.lock().unwrap_or_else(|e| e.into_inner()).client_done = true;
+            drained.notify_all();
             if let Err(ref e) = res
                 && !client_r.client_disconnected()
             {
@@ -1022,7 +1182,79 @@ where
         let s2c = scope.spawn(|| -> io::Result<()> {
             let (mu, cv) = &shared;
             let res = (|| -> io::Result<()> {
+                // Only hold consecutive unpadded DATA for one worker response. A
+                // sibling RPC, trailers or padding forces immediate pass-through.
                 while let Some(frame) = read_frame(&mut server_r)? {
+                    if let Some(ip) = opts.host_gateway {
+                        let sid = frame.stream_id;
+                        let eligible = frame.ty == FRAME_DATA && frame.flags & FLAG_PADDED == 0;
+                        if frame.ty == FRAME_RST_STREAM {
+                            reset_response(sid)?;
+                        }
+                        let interrupted = {
+                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                            let prefix = st.pending_worker.take_if(|(id, _)| !eligible || *id != sid);
+                            if let Some((id, _)) = &prefix {
+                                st.workers_streams.remove(id);
+                            }
+                            prefix
+                        };
+                        if let Some((id, buf)) = interrupted {
+                            send_body(id, &buf, false)?;
+                        }
+                        if frame.ty == FRAME_DATA {
+                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                            st.client_conn_window -= frame.payload.len() as i64;
+                            if !eligible {
+                                st.workers_streams.remove(&sid);
+                            }
+                            let conn = st.client_conn_window;
+                            if let Some(window) = st.workers_streams.get_mut(&sid) {
+                                *window -= frame.payload.len() as i64;
+                                let remaining = conn.min(*window);
+                                let end = frame.flags & FLAG_END_STREAM != 0;
+                                let (_, buf) = st.pending_worker.get_or_insert_with(|| (sid, Vec::new()));
+                                buf.extend_from_slice(&frame.payload);
+                                // Never wait for bytes that need the client to first
+                                // consume this buffer and issue a WINDOW_UPDATE.
+                                let complete = grpc_frame_complete(buf);
+                                let needed = if buf.len() < 5 {
+                                    5 - buf.len()
+                                } else {
+                                    let size = u32::from_be_bytes(buf[1..5].try_into().unwrap()) as usize;
+                                    (5 + size).saturating_sub(buf.len())
+                                };
+                                if !end && !complete && needed as i64 <= remaining && buf.len() + needed <= MAX_SOLVE_BODY {
+                                    continue;
+                                }
+                                st.workers_streams.remove(&sid);
+                                let (_, original) = st.pending_worker.take().unwrap();
+                                drop(st);
+                                let mut output = original;
+                                if complete && output.len() <= MAX_SOLVE_BODY
+                                    && let Ok(rewritten) = rewrite_grpc_list_workers_response(&output, ip)
+                                {
+                                    let delta = rewritten.len() as i64 - output.len() as i64;
+                                    if delta <= remaining {
+                                        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.client_conn_window -= delta;
+                                        st.client_credit_to_absorb += delta.max(0);
+                                        drop(st);
+                                        if delta < 0 {
+                                            let _ = write_server_frame(&window_update_frame(0, (-delta) as u32));
+                                        }
+                                        output = rewritten;
+                                    }
+                                }
+                                send_body(sid, &output, end)?;
+                                if end {
+                                    mu.lock().unwrap_or_else(|e| e.into_inner()).mark_peer_stream_ended(sid);
+                                    cv.notify_all();
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     match frame.ty {
                         FRAME_SETTINGS if frame.flags & FLAG_ACK == 0 => {
                             {
@@ -1089,55 +1321,6 @@ where
                                 }
                             }
                         }
-                        FRAME_DATA
-                            if mu
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .workers_streams
-                                .get(&frame.stream_id)
-                                .is_some_and(Option::is_some) =>
-                        {
-                            let sid = frame.stream_id;
-                            let end_stream = frame.flags & FLAG_END_STREAM != 0;
-                            // Held until the (whole) ListWorkers message is in, as
-                            // a SolveResponse is; the client is credited for the
-                            // rewritten bytes it gets.
-                            let ready = {
-                                let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-                                match st.workers_streams.get_mut(&sid) {
-                                    Some(slot @ Some(_)) => {
-                                        let buf = slot.as_mut().unwrap();
-                                        let data = unpad_data(frame.flags, &frame.payload)?;
-                                        if buf.len() + data.len() > MAX_SOLVE_BODY {
-                                            return Err(io::Error::new(io::ErrorKind::InvalidData, "ListWorkersResponse exceeds limit"));
-                                        }
-                                        buf.extend_from_slice(data);
-                                        if end_stream || grpc_frame_complete(buf) { slot.take() } else { None }
-                                    }
-                                    _ => None,
-                                }
-                            };
-                            if let Some(orig) = ready {
-                                let rewritten = match opts.host_gateway {
-                                    Some(ip) => rewrite_grpc_list_workers_response(&orig, ip).unwrap_or_else(|_| orig.clone()),
-                                    None => orig.clone(),
-                                };
-                                {
-                                    let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
-                                    write_data_frames(&mut *cw, sid, &rewritten, DEFAULT_MAX_FRAME_SIZE, end_stream)?;
-                                }
-                                if orig.len() > rewritten.len() {
-                                    let delta = (orig.len() - rewritten.len()).min(0x7fff_ffff) as u32;
-                                    let _ = write_server_frame(&window_update_frame(0, delta));
-                                }
-                                if end_stream {
-                                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.workers_streams.remove(&sid);
-                                    st.mark_peer_stream_ended(sid);
-                                    cv.notify_all();
-                                }
-                            }
-                        }
                         FRAME_DATA => {
                             let sid = frame.stream_id;
                             let end_stream = frame.flags & FLAG_END_STREAM != 0;
@@ -1151,13 +1334,14 @@ where
                                         if rw.resp_buf.len() + data.len() > MAX_SOLVE_BODY {
                                             return Err(io::Error::new(io::ErrorKind::InvalidData, "SolveResponse exceeds limit"));
                                         }
+                                        rw.resp_wire_len += frame.payload.len();
                                         rw.resp_buf.extend_from_slice(data);
                                         let ready = end_stream || grpc_frame_complete(&rw.resp_buf);
                                         if ready {
                                             rw.resp_rewritten = true;
                                             let orig = std::mem::take(&mut rw.resp_buf);
                                             let rewritten = rewrite_grpc_solve_response(&orig, &rw.orig_name, rw.session.committed_digest().as_deref())?;
-                                            Some(Some((orig.len(), rewritten, end_stream)))
+                                            Some(Some((rw.resp_wire_len, rewritten, end_stream)))
                                         } else {
                                             Some(None)
                                         }
@@ -1169,10 +1353,13 @@ where
                             match action {
                                 Some(None) => {}
                                 Some(Some((orig_len, rewritten, end))) => {
-                                    {
-                                        let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
-                                        write_data_frames(&mut *cw, sid, &rewritten, DEFAULT_MAX_FRAME_SIZE, end)?;
+                                    if opts.host_gateway.is_some() {
+                                        let delta = rewritten.len() as i64 - orig_len as i64;
+                                        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.client_conn_window -= delta;
+                                        st.client_credit_to_absorb += delta.max(0);
                                     }
+                                    send_body(sid, &rewritten, end)?;
                                     if orig_len > rewritten.len() {
                                         let delta = (orig_len - rewritten.len()).min(0x7fff_ffff) as u32;
                                         let _ = write_server_frame(&window_update_frame(0, delta));
@@ -1192,7 +1379,7 @@ where
                                         st.mark_peer_stream_ended(sid);
                                         cv.notify_all();
                                     }
-                                    write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                                    send_response(frame)?;
                                 }
                             }
                         }
@@ -1206,17 +1393,17 @@ where
                                     .remove(&sid)
                                     .flatten()
                                     .filter(|rw| !rw.resp_buf.is_empty())
-                                    .map(|rw| rw.resp_buf)
-                                    .or_else(|| st.workers_streams.remove(&sid).flatten().filter(|b| !b.is_empty()));
+                                    .map(|rw| rw.resp_buf);
+                                st.workers_streams.remove(&sid);
                                 cv.notify_all();
                                 left
                             };
-                            let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(buf) = leftover {
-                                write_data_frames(&mut *cw, sid, &buf, DEFAULT_MAX_FRAME_SIZE, false)?;
+                                send_body(sid, &buf, false)?;
                             }
-                            write_frame(&mut *cw, &frame)?;
+                            send_response(frame)?;
                         }
+                        FRAME_HEADERS | FRAME_CONTINUATION => send_response(frame)?,
                         FRAME_RST_STREAM => {
                             {
                                 let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -1258,6 +1445,15 @@ where
                 let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                 st.closed = true;
                 cv.notify_all();
+            }
+            // On graceful EOF the client can still return connection credit.
+            // No server reads remain, so give the last DATA and trailers a bounded drain.
+            if res.is_ok() && opts.host_gateway.is_some() {
+                let mut response = credit.lock().unwrap_or_else(|e| e.into_inner());
+                response.server_done = true;
+                let _drain = drained.wait_timeout_while(response, Duration::from_secs(2), |r| {
+                    !r.client_done && !r.queued.is_empty()
+                }).unwrap_or_else(|e| e.into_inner());
             }
             let _ = server_w.lock().unwrap_or_else(|e| e.into_inner()).take();
             on_client_done();
@@ -1733,7 +1929,7 @@ fn rewrite_exporter(
     } else {
         let session = LoadSession::new(engine.clone(), target_tags);
         let r = session.repo_ref(&endpoint);
-        *load_state = Some(SolveRewrite { session, orig_name, resp_buf: Vec::new(), resp_rewritten: false });
+        *load_state = Some(SolveRewrite { session, orig_name, resp_buf: Vec::new(), resp_wire_len: 0, resp_rewritten: false });
         r
     };
     exp.ty = "image".to_owned();
@@ -3687,7 +3883,7 @@ mod tests {
 
     /// Runs `proxy_grpc` between a scripted client and a scripted BuildKit:
     /// the client sends `client_frames` after its preface; BuildKit sends its
-    /// SETTINGS after `server_delay`, reads until the client ends stream 1,
+    /// SETTINGS after `server_delay`, reads until the client half-closes,
     /// then runs `reply`. Returns the frames each side received.
     fn drive_proxy(
         opts: ProxyOpts<'static>,
@@ -3713,11 +3909,7 @@ mod tests {
             write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
             let mut seen = Vec::new();
             while let Some(f) = read_frame(&mut fake_srv_r).unwrap() {
-                let done = f.stream_id == 1 && f.flags & FLAG_END_STREAM != 0 && (f.ty == FRAME_DATA || f.ty == FRAME_HEADERS);
                 seen.push(f);
-                if done {
-                    break;
-                }
             }
             write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: FLAG_ACK, stream_id: 0, payload: Vec::new() }).unwrap();
             reply(&mut w);
@@ -3736,7 +3928,7 @@ mod tests {
             for f in &client_frames {
                 write_frame(&mut cli_send_req, f).unwrap();
             }
-            cli_send_req
+            cli_send_req.shutdown(Shutdown::Write).unwrap();
         });
 
         let fake_srv_w_done = fake_srv_w.try_clone().unwrap();
@@ -3759,7 +3951,7 @@ mod tests {
             },
         )
         .unwrap();
-        let _keep = client_writer.join().unwrap();
+        client_writer.join().unwrap();
         let server_saw = fake_buildkit.join().unwrap();
         let client_got = client_reader.join().unwrap();
         drop(engine);
@@ -3887,6 +4079,161 @@ mod tests {
         assert_eq!(order.first(), Some(&(1, FRAME_HEADERS)));
         assert_eq!(order.last(), Some(&(1, FRAME_HEADERS)));
         assert!(client.iter().any(|f| f.stream_id == 1 && f.ty == FRAME_HEADERS && f.flags & FLAG_END_STREAM != 0));
+    }
+
+    #[test]
+    fn response_credit_defers_sibling_data_and_trailers_until_the_grant() {
+        let mut credit = ResponseCredit { available: 5, ..ResponseCredit::default() };
+        let mut wire = Vec::new();
+        let data = Frame { ty: FRAME_DATA, flags: 0, stream_id: 3, payload: vec![0; 6] };
+        credit.send(&mut wire, data.clone()).unwrap();
+        credit.send(&mut wire, trailers(3)).unwrap();
+        assert_eq!(credit.available, 0);
+        assert_eq!(credit.bytes, 1 + trailers(3).payload.len());
+        credit.available += 1;
+        credit.flush(&mut wire).unwrap();
+        let mut input = wire.as_slice();
+        assert_eq!(read_frame(&mut input).unwrap().unwrap().payload, vec![0; 5]);
+        assert_eq!(read_frame(&mut input).unwrap().unwrap().payload, vec![0; 1]);
+        assert_eq!(read_frame(&mut input).unwrap(), Some(trailers(3)));
+        credit.send(&mut wire, data).unwrap();
+        credit.send(&mut wire, trailers(3)).unwrap();
+        assert_eq!(credit.reset(3), 6);
+        assert_eq!(credit.queued.front(), Some(&trailers(3)));
+    }
+
+    #[test]
+    fn list_workers_reset_refunds_only_the_buffered_connection_bytes() {
+        exercise_worker_connection(true);
+    }
+
+    #[test]
+    fn list_workers_expansion_drains_final_sibling_data_after_server_eof() {
+        exercise_worker_connection(false);
+    }
+
+    fn exercise_worker_connection(reset: bool) {
+        let (engine, dir) = test_engine(if reset { "workers-credit-reset" } else { "workers-credit-eof" });
+        let (mut client, downstream) = UnixStream::pair().unwrap();
+        let (mut server, upstream) = UnixStream::pair().unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        client.set_read_timeout(timeout).unwrap();
+        server.set_read_timeout(timeout).unwrap();
+        let proxy = std::thread::spawn(move || {
+            proxy_grpc(
+                downstream.try_clone().unwrap(), downstream,
+                upstream.try_clone().unwrap(), upstream,
+                &engine, false, ProxyOpts { early_settings: false, host_gateway: Some("10.0.0.1") },
+                || {}, || {},
+            )
+        });
+        let frames = unary_request(1, LIST_WORKERS_PATH, &[]);
+        client.write_all(H2_PREFACE).unwrap();
+        for f in &frames {
+            write_frame(&mut client, f).unwrap();
+        }
+        let mut preface = [0; 24];
+        server.read_exact(&mut preface).unwrap();
+        for f in &frames {
+            assert_eq!(read_frame(&mut server).unwrap().as_ref(), Some(f));
+        }
+        if reset {
+            let rst = Frame { ty: FRAME_RST_STREAM, flags: 0, stream_id: 1, payload: 8u32.to_be_bytes().to_vec() };
+            write_frame(&mut server, &response_headers(1)).unwrap();
+            write_data_frames(&mut server, 1, &[0; 3], 16, false).unwrap();
+            write_frame(&mut server, &rst).unwrap();
+            assert_eq!(read_frame(&mut server).unwrap(), Some(window_update_frame(0, 3)));
+            assert_eq!(read_frame(&mut client).unwrap(), Some(response_headers(1)));
+            assert_eq!(read_frame(&mut client).unwrap(), Some(rst));
+        } else {
+            let wire = wrap_grpc_message(&list_workers_response(&[worker_record("worker", &[])]));
+            let growth = rewrite_grpc_list_workers_response(&wire, "10.0.0.1").unwrap().len() - wire.len();
+            write_frame(&mut server, &response_headers(1)).unwrap();
+            write_data_frames(&mut server, 1, &wire, DEFAULT_MAX_FRAME_SIZE, false).unwrap();
+            write_frame(&mut server, &trailers(1)).unwrap();
+            let sibling = vec![1; 65_535 - wire.len()];
+            let sender = std::thread::spawn(move || {
+                write_frame(&mut server, &response_headers(3)).unwrap();
+                write_data_frames(&mut server, 3, &sibling, DEFAULT_MAX_FRAME_SIZE, false).unwrap();
+                write_frame(&mut server, &trailers(3)).unwrap();
+                server.shutdown(Shutdown::Write).unwrap();
+                server
+            });
+            let mut received = 0;
+            while received < 65_535 {
+                let frame = read_frame(&mut client).unwrap().unwrap();
+                if frame.ty == FRAME_DATA { received += frame.payload.len(); }
+            }
+            server = sender.join().unwrap();
+            assert_eq!(received, 65_535);
+            write_frame(&mut client, &window_update_frame(0, growth as u32)).unwrap();
+            assert_eq!(read_frame(&mut client).unwrap().unwrap().payload, vec![1; growth]);
+            assert_eq!(read_frame(&mut client).unwrap(), Some(trailers(3)));
+        }
+        drop(client);
+        drop(server);
+        proxy.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn list_workers_passes_through_when_credit_is_tight() {
+        let wire = wrap_grpc_message(&list_workers_response(&[worker_record("worker", &[])]));
+        for credit in [3, wire.len() - 1, wire.len()] {
+            let mut frames = unary_request(1, LIST_WORKERS_PATH, &[]);
+            frames[0].payload = vec![0, 4, 0, 0, 0, 0];
+            frames.push(window_update_frame(1, credit as u32));
+            let original = wire[..credit].to_vec();
+            let reply = original.clone();
+            let opts = ProxyOpts { early_settings: false, host_gateway: Some("10.0.0.1") };
+            let (client, server) = drive_proxy(opts, Duration::ZERO, frames, move |w| {
+                write_frame(w, &response_headers(1)).unwrap();
+                write_data_frames(w, 1, &reply, DEFAULT_MAX_FRAME_SIZE, false).unwrap();
+                write_frame(w, &response_headers(3)).unwrap();
+                write_frame(w, &Frame { ty: FRAME_RST_STREAM, flags: 0, stream_id: 1, payload: 8u32.to_be_bytes().to_vec() }).unwrap();
+            });
+            assert!(server.contains(&window_update_frame(1, credit as u32)));
+            let got: Vec<_> = client.into_iter().filter(|f| f.stream_id != 0).collect();
+            assert_eq!(got[1].payload, original);
+            assert_eq!(got[2], response_headers(3));
+            assert_eq!(got[3].ty, FRAME_RST_STREAM);
+        }
+    }
+
+    #[test]
+    fn list_workers_expansion_must_fit_the_connection_window() {
+        let wire = wrap_grpc_message(&list_workers_response(&[worker_record(&"w".repeat(65_490), &[])]));
+        assert!(wire.len() < 65_535);
+        assert!(rewrite_grpc_list_workers_response(&wire, "10.0.0.1").unwrap().len() > 65_535);
+        let mut frames = unary_request(1, LIST_WORKERS_PATH, &[]);
+        frames.push(window_update_frame(1, 1024));
+        let opts = ProxyOpts { early_settings: false, host_gateway: Some("10.0.0.1") };
+        let reply = wire.clone();
+        let (client, _) = drive_proxy(opts, Duration::ZERO, frames, move |w| {
+            write_frame(w, &response_headers(1)).unwrap();
+            write_data_frames(w, 1, &reply, DEFAULT_MAX_FRAME_SIZE, false).unwrap();
+            write_frame(w, &trailers(1)).unwrap();
+        });
+        let data: Vec<_> = client.into_iter().filter(|f| f.ty == FRAME_DATA).flat_map(|f| f.payload).collect();
+        assert_eq!(data, wire);
+    }
+
+    #[test]
+    fn list_workers_padded_fragment_preserves_the_original_wire_bytes() {
+        let opts = ProxyOpts { early_settings: false, host_gateway: Some("10.0.0.1") };
+        let wire = wrap_grpc_message(&list_workers_response(&[worker_record("worker", &[])]));
+        let padded = Frame { ty: FRAME_DATA, flags: FLAG_PADDED, stream_id: 1, payload: [&[1][..], &wire[3..], &[0]].concat() };
+        let reply = padded.clone();
+        let (client, _) = drive_proxy(opts, Duration::ZERO, unary_request(1, LIST_WORKERS_PATH, &[]), move |w| {
+            write_frame(w, &response_headers(1)).unwrap();
+            write_data_frames(w, 1, &wire[..3], DEFAULT_MAX_FRAME_SIZE, false).unwrap();
+            write_frame(w, &reply).unwrap();
+            write_frame(w, &trailers(1)).unwrap();
+        });
+        let data: Vec<_> = client.into_iter().filter(|f| f.ty == FRAME_DATA).collect();
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0].payload.len(), 3);
+        assert_eq!(data[1], padded);
     }
 
     #[test]
