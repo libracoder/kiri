@@ -143,6 +143,9 @@ struct Channel {
     long_in_flight: std::sync::atomic::AtomicUsize,
     /// Monotonic origin for `last_progress_ms`.
     started: std::time::Instant,
+    /// Monotonic count of FIFO replies and container exits delivered by the
+    /// reader thread, avoiding 1 ms truncation races in `call_with`.
+    progress_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Milliseconds since `started` when the reader last delivered a FIFO RPC
     /// reply or container exit, proving the single-threaded agent is draining
     /// work rather than wedged (#1444).
@@ -416,6 +419,8 @@ impl Channel {
         let usage = Arc::new(UsageSlot::default());
         let slot = usage.clone();
         let started = std::time::Instant::now();
+        let progress_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pseq = progress_seq.clone();
         let last_progress_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let progress = last_progress_ms.clone();
         let disconnect_reason = Arc::new(Mutex::new(None));
@@ -440,6 +445,7 @@ impl Channel {
                     }
                     Ok(Msg::Exited(e)) => {
                         progress.store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Release);
+                        pseq.fetch_add(1, std::sync::atomic::Ordering::Release);
                         wins.close(e.id);
                         on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed });
                         continue;
@@ -479,6 +485,7 @@ impl Channel {
                     Err(e) => Reply::Error(format!("bad frame from guest: {e:?}")),
                 };
                 progress.store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Release);
+                pseq.fetch_add(1, std::sync::atomic::Ordering::Release);
                 if let Some(slot) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
                     let _ = slot.send(reply);
                 }
@@ -502,6 +509,7 @@ impl Channel {
             long_timeout,
             long_in_flight: std::sync::atomic::AtomicUsize::new(0),
             started,
+            progress_seq,
             last_progress_ms,
             disconnect_reason,
         })
@@ -539,6 +547,7 @@ impl Channel {
             LongCallGuard(&self.long_in_flight)
         });
         let (tx, rx) = mpsc::sync_channel(1);
+        let began_seq = self.progress_seq.load(std::sync::atomic::Ordering::Acquire);
         {
             let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if self.windows.lock().lost {
@@ -559,7 +568,6 @@ impl Channel {
             w.write(op, &self.windows, &self.disconnect_reason, body)?;
         }
         let began = std::time::Instant::now();
-        let began_ms = self.started.elapsed().as_millis() as u64;
         let mut deadline = began + timeout;
         loop {
             let wait = deadline.saturating_duration_since(std::time::Instant::now());
@@ -571,10 +579,11 @@ impl Channel {
                     let now = std::time::Instant::now();
                     let extended = began + self.long_timeout;
                     let long_cnt = self.long_in_flight.load(std::sync::atomic::Ordering::Acquire);
+                    let cur_seq = self.progress_seq.load(std::sync::atomic::Ordering::Acquire);
                     let last_prog_ms = self.last_progress_ms.load(std::sync::atomic::Ordering::Acquire);
                     let now_ms = self.started.elapsed().as_millis() as u64;
                     let idle = std::time::Duration::from_millis(now_ms.saturating_sub(last_prog_ms));
-                    let recent_progress = last_prog_ms > began_ms && idle < timeout;
+                    let recent_progress = cur_seq > began_seq && idle < timeout;
                     if !is_long && now < extended {
                         if long_cnt > 0 {
                             deadline = (now + timeout).min(extended);
@@ -1870,15 +1879,16 @@ mod tests {
         let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
         let lost_events = Arc::new(AtomicUsize::new(0));
         let lost_cb = lost_events.clone();
-        // `fast_timeout` = 200 ms: long call completes at 140 ms (dropping
-        // `long_in_flight` to 0 before the fast deadline), followed by 6 queued
-        // fast calls at 60 ms each (360 ms total > 200 ms fast_timeout).
+        // `fast_timeout` = 500 ms: long call completes at 300 ms (dropping
+        // `long_in_flight` to 0 before the fast deadline), followed by 5 queued
+        // fast calls at 140 ms each (700 ms total > 500 ms fast_timeout), with
+        // 360 ms per-step headroom against CI scheduler jitter.
         let channel = Arc::new(
             Channel::new(
                 std::os::fd::OwnedFd::from(socket).into(),
                 Duration::from_secs(2),
-                Duration::from_millis(200),
-                Duration::from_secs(5),
+                Duration::from_millis(500),
+                Duration::from_secs(10),
                 move |ev| {
                     if matches!(ev, Event::Lost) {
                         lost_cb.fetch_add(1, Ordering::SeqCst);
@@ -1893,24 +1903,24 @@ mod tests {
             let mut frame = Vec::new();
             let mut out = Vec::new();
             // 1. Long call arrives first, signals the main thread to enqueue
-            //    the 6 fast calls, and completes at 140 ms (before fast_timeout
-            //    = 200 ms, so `long_in_flight` is already 0 when fast calls wait).
+            //    the 5 fast calls, and completes at 300 ms (before fast_timeout
+            //    = 500 ms, so `long_in_flight` is already 0 when fast calls wait).
             read_frame(&mut peer_file, &mut frame).unwrap();
             assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(0))));
             long_seen_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(140));
+            std::thread::sleep(Duration::from_millis(300));
             out.clear();
             Msg::Pong(0).encode(&mut out);
             peer_file.write_all(&out).unwrap();
 
-            // 2. Six queued fast calls, each taking 60 ms (360 ms total > 200 ms).
-            for _ in 0..6 {
+            // 2. Five queued fast calls, each taking 140 ms (700 ms total > 500 ms).
+            for _ in 0..5 {
                 read_frame(&mut peer_file, &mut frame).unwrap();
                 let v = match kiri_proto::decode(&frame) {
                     Ok(Msg::Ping(v)) => v,
                     other => panic!("expected Msg::Ping, got {other:?}"),
                 };
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(140));
                 out.clear();
                 Msg::Pong(v).encode(&mut out);
                 peer_file.write_all(&out).unwrap();
@@ -1920,10 +1930,10 @@ mod tests {
 
         let ch_long = channel.clone();
         let long_handle = std::thread::spawn(move || ch_long.call_long("Ping", |o| Msg::Ping(0).encode(o), None));
-        long_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        long_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let mut fast_handles = Vec::new();
-        for i in 1..=6u64 {
+        for i in 1..=5u64 {
             let ch = channel.clone();
             fast_handles.push(std::thread::spawn(move || ch.call("Ping", |o| Msg::Ping(i).encode(o), None)));
         }
