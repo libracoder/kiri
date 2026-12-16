@@ -2153,5 +2153,9 @@
   "Nested virtualization": "Nestet virtualisering",
   "Unavailable on this Mac ({reason}).": "Ikke tilgjengelig på denne Macen ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Satt av {var}. Eksponerer {dev} for containere startet med {flag}. Gjelder etter omstart.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Eksponer {dev} inne i Linux-VM-en slik at containere (Firecracker, QEMU) kan kjøre maskinvareakselererte VM-er med {flag}. Gjelder etter omstart."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Eksponerer {dev} inne i Linux-VM-en slik at containere (Firecracker, QEMU) kan kjøre maskinvareakselererte VM-er med {flag}. Starter VM-en på EL2 med beskjeden belastning. Trer i kraft ved omstart.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} er tilgjengelig i WSL2 for containere startet med {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} er tilgjengelig direkte på denne verten for containere startet med {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Aktiver {opt} i {file} og start WSL på nytt for å eksponere {dev}.",
+  "Unavailable on this host ({dev} not found).": "Utilgjengelig på denne verten ({dev} ble ikke funnet)."
 }

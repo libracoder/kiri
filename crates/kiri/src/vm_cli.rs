@@ -198,6 +198,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
             Ok(())
         }
         Cmd::Set { shared_nat, nested_virtualization } => {
+            if nested_virtualization.is_some() && !cfg!(target_os = "macos") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "nested virtualization is only configurable on macOS; Linux uses /dev/kvm directly",
+                ));
+            }
             if nested_virtualization == Some(true) && cfg!(target_os = "macos") && !nested_supported {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

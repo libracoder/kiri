@@ -151,7 +151,8 @@ pub struct BootOptions {
     /// it, and `None` leaves it as it is.
     pub swap_mib: Option<u64>,
     /// Enable nested virtualization (`/dev/kvm` in the guest) on Apple Silicon
-    /// M3+ / macOS 15+ (`None` reads `KIRI_NESTED_VIRTUALIZATION` / `vm.json`).
+    /// M3+ / macOS 15+ (`None` defaults to `false`; callers resolve
+    /// `KIRI_NESTED_VIRTUALIZATION` / `vm.json` before constructing `BootOptions`).
     pub nested_virtualization: Option<bool>,
 }
 

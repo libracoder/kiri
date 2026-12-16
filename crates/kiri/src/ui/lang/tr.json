@@ -2153,5 +2153,9 @@
   "Nested virtualization": "İç içe sanallaştırma",
   "Unavailable on this Mac ({reason}).": "Bu Mac'te kullanılamıyor ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} tarafından ayarlandı. {flag} ile başlatılan konteynerlere {dev} erişimi sağlar. Yeniden başlatmada uygulanır.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Konteynerlerin (Firecracker, QEMU) {flag} ile donanım hızlandırmalı VM çalıştırabilmesi için Linux VM içinde {dev} erişimi sağlayın. Yeniden başlatmada uygulanır."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Kapsayıcıların (Firecracker, QEMU) {flag} ile donanım hızlandırmalı VM çalıştırması için Linux VM içinde {dev} aygıtını açar. VM'yi düşük ek yükle EL2 modunda başlatır. Yeniden başlatmada uygulanır.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev}, {flag} ile başlatılan kapsayıcılar için WSL2'de kullanılabilir.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev}, {flag} ile başlatılan kapsayıcılar için bu ana bilgisayarda doğrudan kullanılabilir.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} aygıtını açmak için {file} dosyasında {opt} ayarını etkinleştirip WSL'yi yeniden başlatın.",
+  "Unavailable on this host ({dev} not found).": "Bu ana bilgisayarda kullanılamıyor ({dev} bulunamadı)."
 }

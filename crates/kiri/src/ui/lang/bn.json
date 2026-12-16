@@ -2153,5 +2153,9 @@
   "Nested virtualization": "নেস্টেড ভার্চুয়ালাইজেশন",
   "Unavailable on this Mac ({reason}).": "এই Mac-এ উপলব্ধ নয় ({reason})।",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} দ্বারা নির্ধারিত। {flag} দিয়ে চালু করা কন্টেইনারে {dev} উন্মুক্ত করে। রিস্টার্ট করলে প্রয়োগ হবে।",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Linux VM-এর ভেতরে {dev} উন্মুক্ত করুন যাতে কন্টেইনার (Firecracker, QEMU) {flag} ব্যবহার করে হার্ডওয়্যার-ত্বরিত VM চালাতে পারে। রিস্টার্ট করলে প্রয়োগ হবে।"
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Linux VM-এর ভেতরে {dev} উন্মুক্ত করে যাতে কনটেইনার (Firecracker, QEMU) {flag} দিয়ে হার্ডওয়্যার-ত্বরিত VM চালাতে পারে। সামান্য ওভারহেডসহ VM-টি EL2-তে বুট করে। রিস্টার্টের পর কার্যকর হয়।",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{flag} দিয়ে শুরু করা কনটেইনারের জন্য WSL2-এ {dev} উপলব্ধ আছে।",
+  "{dev} is available natively on this host for containers started with {flag}.": "{flag} দিয়ে শুরু করা কনটেইনারের জন্য এই হোস্টে {dev} সরাসরি উপলব্ধ আছে।",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} উন্মুক্ত করতে {file}-এ {opt} সক্রিয় করুন এবং WSL রিস্টার্ট করুন।",
+  "Unavailable on this host ({dev} not found).": "এই হোস্টে উপলব্ধ নয় ({dev} পাওয়া যায়নি)।"
 }

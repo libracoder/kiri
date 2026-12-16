@@ -2153,5 +2153,9 @@
   "Nested virtualization": "Virtualizim i ndërthurur",
   "Unavailable on this Mac ({reason}).": "I padisponueshëm në këtë Mac ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Caktuar nga {var}. Ekspozon {dev} për kontejnerët e nisur me {flag}. Zbatohet pas rinisjes.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Ekspozoni {dev} brenda VM-së Linux që kontejnerët (Firecracker, QEMU) të ekzekutojnë VM të përshpejtuara nga hardueri me {flag}. Zbatohet pas rinisjes."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Ekspozon {dev} brenda VM-së Linux që kontejnerët (Firecracker, QEMU) të ekzekutojnë VM me përshpejtim harduerik me {flag}. Nis VM-në në EL2 me ngarkesë të ulët shtesë. Zbatohet pas rinisjes.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} është i disponueshëm në WSL2 për kontejnerët e nisur me {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} është i disponueshëm direkt në këtë pajisje për kontejnerët e nisur me {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Aktivizoni {opt} në {file} dhe rinisni WSL-në për të ekspozuar {dev}.",
+  "Unavailable on this host ({dev} not found).": "I padisponueshëm në këtë pajisje ({dev} nuk u gjet)."
 }

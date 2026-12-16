@@ -2153,5 +2153,9 @@
   "Nested virtualization": "مجازی‌سازی تودرتو",
   "Unavailable on this Mac ({reason}).": "در این Mac در دسترس نیست ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "توسط {var} تنظیم شده است. {dev} را برای کانتینرهای اجراشده با {flag} در دسترس قرار می‌دهد. پس از راه‌اندازی مجدد اعمال می‌شود.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "{dev} را درون VM لینوکس در دسترس قرار دهید تا کانتینرها (Firecracker، QEMU) بتوانند VMهای شتاب‌یافته با سخت‌افزار را با {flag} اجرا کنند. پس از راه‌اندازی مجدد اعمال می‌شود."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "{dev} را در ماشین مجازی لینوکس در دسترس قرار می‌دهد تا کانتینرها (Firecracker, QEMU) با {flag} ماشین‌های مجازی با شتاب سخت‌افزاری اجرا کنند. ماشین مجازی را در سطح EL2 با سربار کم بوت می‌کند. پس از راه‌اندازی مجدد اعمال می‌شود.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} در WSL2 برای کانتینرهایی که با {flag} اجرا می‌شوند در دسترس است.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} به‌صورت بومی روی این میزبان برای کانتینرهایی که با {flag} اجرا می‌شوند در دسترس است.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "گزینه {opt} را در {file} فعال کرده و WSL را دوباره راه‌اندازی کنید تا {dev} در دسترس قرار گیرد.",
+  "Unavailable on this host ({dev} not found).": "روی این میزبان در دسترس نیست ({dev} یافت نشد)."
 }

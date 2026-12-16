@@ -2153,5 +2153,9 @@
   "Nested virtualization": "ڤیرچواڵایزەیشنی ناوەکی",
   "Unavailable on this Mac ({reason}).": "لەم Macەدا بەردەست نییە ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "لەلایەن {var} دیاریکراوە. {dev} بۆ کۆنتەینەرەکان بە {flag} پیشان دەدات. دوای ڕیستارت جێبەجێ دەبێت.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "{dev} لە ناو Linux VM پیشان بدە بۆ ئەوەی کۆنتەینەرەکان (Firecracker، QEMU) بتوانن VMی خێراکراو بە هاردوێر بە {flag} کارپێبکەن. دوای ڕیستارت جێبەجێ دەبێت."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "{dev} لەناو Linux VM دا بەردەست دەکات تا کۆنتێنەرەکان (Firecracker, QEMU) بتوانن بە {flag} ئامێری خەیاڵیی خێراکراو بە ڕەقەکاڵا کار پێ بکەن. VM لە EL2 دا بە بارێکی کەم دەست پێ دەکات. دوای دووبارە دەستپێکردنەوە جێبەجێ دەبێت.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} لە WSL2 دا بۆ کۆنتێنەرە دەستپێکراوەکان بە {flag} بەردەستە.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} بەشێوەی ڕەسەن لەسەر ئەم خانەخوێیە بۆ کۆنتێنەرە دەستپێکراوەکان بە {flag} بەردەستە.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{opt} لە {file} دا چالاک بکە و WSL دووبارە دەست پێ بکەرەوە بۆ بەردەستکردنی {dev}.",
+  "Unavailable on this host ({dev} not found).": "لەسەر ئەم خانەخوێیە بەردەست نییە ({dev} نەدۆزرایەوە)."
 }

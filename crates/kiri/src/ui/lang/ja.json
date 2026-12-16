@@ -2153,5 +2153,9 @@
   "Nested virtualization": "ネストされた仮想化",
   "Unavailable on this Mac ({reason}).": "このMacでは利用できません ({reason})。",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} により設定されています。{flag} で起動したコンテナに {dev} を公開します。再起動後に適用されます。",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Linux VM 内で {dev} を公開し、コンテナ (Firecracker、QEMU) が {flag} でハードウェア高速化 VM を実行できるようにします。再起動後に適用されます。"
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Linux VM 内に {dev} を公開し、コンテナ (Firecracker, QEMU) が {flag} でハードウェア支援 VM を実行できるようにします。わずかなオーバーヘッドを伴い VM を EL2 で起動します。再起動後に適用されます。",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{flag} 付きで起動したコンテナでは WSL2 内の {dev} を利用できます。",
+  "{dev} is available natively on this host for containers started with {flag}.": "{flag} 付きで起動したコンテナではこのホストの {dev} をネイティブに利用できます。",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} を公開するには {file} で {opt} を有効にし、WSL を再起動してください。",
+  "Unavailable on this host ({dev} not found).": "このホストでは利用できません ({dev} が見つかりません)。"
 }

@@ -2153,5 +2153,9 @@
   "Nested virtualization": "중첩 가상화",
   "Unavailable on this Mac ({reason}).": "이 Mac에서는 사용할 수 없습니다({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var}로 설정됨. {flag}로 시작한 컨테이너에 {dev}를 노출합니다. 재시작 시 적용됩니다.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "컨테이너(Firecracker, QEMU)가 {flag}로 하드웨어 가속 VM을 실행할 수 있도록 Linux VM 내부에 {dev}를 노출합니다. 재시작 시 적용됩니다."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "컨테이너(Firecracker, QEMU)가 {flag}로 하드웨어 가속 VM을 실행할 수 있도록 Linux VM 내부에 {dev}를 노출합니다. 약간의 오버헤드와 함께 VM을 EL2에서 부팅합니다. 재시작 시 적용됩니다.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{flag}로 시작한 컨테이너는 WSL2에서 {dev}를 사용할 수 있습니다.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{flag}로 시작한 컨테이너는 이 호스트에서 {dev}를 네이티브로 사용할 수 있습니다.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev}를 노출하려면 {file}에서 {opt}를 활성화하고 WSL을 재시작하세요.",
+  "Unavailable on this host ({dev} not found).": "이 호스트에서는 사용할 수 없습니다 ({dev}를 찾을 수 없음)."
 }

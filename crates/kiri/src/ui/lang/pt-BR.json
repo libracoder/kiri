@@ -2153,5 +2153,9 @@
   "Nested virtualization": "Virtualização aninhada",
   "Unavailable on this Mac ({reason}).": "Indisponível neste Mac ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Definido por {var}. Expõe {dev} para contêineres iniciados com {flag}. Aplicado ao reiniciar.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Expõe {dev} dentro da VM Linux para que contêineres (Firecracker, QEMU) executem VMs com aceleração de hardware usando {flag}. Aplicado ao reiniciar."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Expõe {dev} na VM Linux para que contêineres (Firecracker, QEMU) executem VMs com aceleração por hardware usando {flag}. Inicia a VM em EL2 com sobrecarga mínima. Aplica-se ao reiniciar.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} está disponível no WSL2 para contêineres iniciados com {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} está disponível nativamente neste host para contêineres iniciados com {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Ative {opt} em {file} e reinicie o WSL para expor {dev}.",
+  "Unavailable on this host ({dev} not found).": "Indisponível neste host ({dev} não encontrado)."
 }

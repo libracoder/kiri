@@ -33,10 +33,11 @@ res({
 prefs.tab = "resources";
 show("settings");
 
-t("Supported Mac renders the toggle and enables Save when switched on", () => {
+t("Supported Mac renders the toggle, notes EL2 overhead, and enables Save when switched on", () => {
   const onBtn = document.querySelector('[data-resnested="1"]');
   const offBtn = document.querySelector('[data-resnested="0"]');
   if (!onBtn || !offBtn) throw new Error("missing nested virtualization toggle buttons");
+  if (!onBtn.closest(".pref").textContent.includes("EL2")) throw new Error("missing EL2 overhead note");
   eq(onBtn.disabled, false, "On button enabled");
   eq(document.getElementById("res-save").disabled, true, "Save disabled before change");
   if (document.getElementById("res-restart")) throw new Error("no restart button while running matches saved");
@@ -85,13 +86,21 @@ t("Environment override locks the toggle and names KIRI_NESTED_VIRTUALIZATION", 
   }
 });
 
-t("Linux and Windows payloads omit the toggle and Save sends no nested_virtualization", () => {
-  res({});
-  if (document.querySelector('[data-resnested]')) throw new Error("toggle should not render when omitted");
+t("Read-only Linux/Windows status renders row disabled and Save omits nested_virtualization", () => {
+  res({
+    nested_virtualization: true,
+    running_nested_virtualization: true,
+    nested_virtualization_supported: true,
+    nested_virtualization_readonly: true,
+  });
+  const onBtn = document.querySelector('[data-resnested="1"]');
+  if (!onBtn) throw new Error("read-only nested virtualization row missing");
+  eq(onBtn.disabled, true, "read-only toggle disabled");
+  if (!onBtn.closest(".pref").textContent.includes("/dev/kvm")) throw new Error("missing /dev/kvm mention");
   const cpus = document.getElementById("res-cpus");
   cpus.value = "6";
   cpus.dispatchEvent(new Event("input", { bubbles: true }));
-  eq(saved(), { cpus: 6, memory_mib: 8192 }, "payload without nested_virtualization");
+  eq(saved(), { cpus: 6, memory_mib: 8192 }, "read-only Save omits nested_virtualization");
 });
 
 report(R);

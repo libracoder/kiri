@@ -2153,5 +2153,9 @@
   "Nested virtualization": "Ένθετη εικονικοποίηση",
   "Unavailable on this Mac ({reason}).": "Μη διαθέσιμο σε αυτό το Mac ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Ορίστηκε από {var}. Εκθέτει το {dev} σε κοντέινερ που εκκινούν με {flag}. Εφαρμόζεται μετά από επανεκκίνηση.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Εκθέτει το {dev} μέσα στη Linux VM ώστε τα κοντέινερ (Firecracker, QEMU) να εκτελούν VM με επιτάχυνση υλικού μέσω {flag}. Εφαρμόζεται μετά από επανεκκίνηση."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Εκθέτει το {dev} μέσα στο Linux VM ώστε τα containers (Firecracker, QEMU) να εκτελούν VMs με επιτάχυνση υλικού μέσω {flag}. Εκκινεί το VM σε EL2 με μικρή επιβάρυνση. Εφαρμόζεται μετά από επανεκκίνηση.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "Το {dev} είναι διαθέσιμο στο WSL2 για containers που ξεκινούν με {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "Το {dev} είναι διαθέσιμο εγγενώς σε αυτόν τον υπολογιστή για containers που ξεκινούν με {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Ενεργοποιήστε το {opt} στο {file} και επανεκκινήστε το WSL για να εκθέσετε το {dev}.",
+  "Unavailable on this host ({dev} not found).": "Μη διαθέσιμο σε αυτόν τον υπολογιστή (δεν βρέθηκε το {dev})."
 }

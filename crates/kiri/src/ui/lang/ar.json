@@ -2153,5 +2153,9 @@
   "Nested virtualization": "المحاكاة الافتراضية المتداخلة",
   "Unavailable on this Mac ({reason}).": "غير متوفرة على جهاز Mac هذا ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "محددة عبر {var}. تعرض {dev} للحاويات التي تبدأ بـ {flag}. تُطبَّق عند إعادة التشغيل.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "عرض {dev} داخل جهاز Linux الافتراضي لتتمكن الحاويات (Firecracker،‏ QEMU) من تشغيل أجهزة افتراضية مسرَّعة بالعتاد باستخدام {flag}. تُطبَّق عند إعادة التشغيل."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "يعرض {dev} داخل جهاز Linux الافتراضي لتشغيل أجهزة افتراضية مسرّعة بالعتاد (Firecracker, QEMU) باستخدام {flag}. يقلع الجهاز على EL2 بحمل إضافي طفيف. يُطبَّق عند إعادة التشغيل.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} متاح في WSL2 للحاويات التي تبدأ باستخدام {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} متاح أصلياً على هذا الجهاز للحاويات التي تبدأ باستخدام {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "فعّل {opt} في {file} وأعد تشغيل WSL لإتاحة {dev}.",
+  "Unavailable on this host ({dev} not found).": "غير متاح على هذا الجهاز ({dev} غير موجود)."
 }

@@ -2153,5 +2153,9 @@
   "Nested virtualization": "Vnořená virtualizace",
   "Unavailable on this Mac ({reason}).": "Na tomto Macu není k dispozici ({reason}).",
   "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Nastaveno proměnnou {var}. Zpřístupní {dev} kontejnerům spuštěným s {flag}. Projeví se po restartu.",
-  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Zpřístupní {dev} v Linux VM, aby kontejnery (Firecracker, QEMU) mohly spouštět hardwarově akcelerované VM pomocí {flag}. Projeví se po restartu."
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Zpřístupní {dev} uvnitř Linux VM, aby kontejnery (Firecracker, QEMU) mohly spouštět hardwarově akcelerované VM pomocí {flag}. Spustí VM v EL2 s malou režií. Projeví se po restartu.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} je dostupné ve WSL2 pro kontejnery spuštěné s {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} je nativně dostupné na tomto hostiteli pro kontejnery spuštěné s {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Povolte {opt} v {file} a restartujte WSL pro zpřístupnění {dev}.",
+  "Unavailable on this host ({dev} not found).": "Na tomto hostiteli nedostupné ({dev} nenalezeno)."
 }

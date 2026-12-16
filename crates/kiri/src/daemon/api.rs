@@ -1547,8 +1547,10 @@ fn resources(engine: &Engine) -> Value {
         overridden,
         disk,
     );
-    // Swap and nested virtualization are macOS VM settings: Linux/WSL hosts use their own kernel.
-    if cfg!(target_os = "macos") {
+    // Swap is a macOS VM setting; nested virtualization is configurable on
+    // macOS and reported read-only from host /dev/kvm on Linux and WSL2 (#1437).
+    #[cfg(target_os = "macos")]
+    {
         swap_payload(&mut v, e::vm_swap_mib(), engine.swap_mib());
         nested_virtualization_payload(
             &mut v,
@@ -1557,7 +1559,18 @@ fn resources(engine: &Engine) -> Value {
             e::nested_virtualization_supported(),
             e::nested_virtualization_unsupported_reason(),
             e::nested_virtualization_env().is_some(),
+            false,
         );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let kvm = std::path::Path::new("/dev/kvm").exists();
+        let reason = if super::rofs::is_wsl() {
+            "enable nestedVirtualization=true in .wslconfig and restart WSL"
+        } else {
+            "/dev/kvm not found on this host"
+        };
+        nested_virtualization_payload(&mut v, kvm, kvm, kvm, reason, false, true);
     }
     v
 }
@@ -1569,7 +1582,7 @@ fn swap_payload(v: &mut Value, swap_mib: u64, running_swap_mib: u64) {
     v["max_swap_mib"] = json!(super::engine::MAX_SWAP_MIB);
 }
 
-/// Nested virtualization (`/dev/kvm`) state for macOS Settings -> Resources (#1437).
+/// Nested virtualization (`/dev/kvm`) state for Settings -> Resources (#1437).
 fn nested_virtualization_payload(
     v: &mut Value,
     configured: bool,
@@ -1577,6 +1590,7 @@ fn nested_virtualization_payload(
     supported: bool,
     unsupported_reason: &str,
     env_override: bool,
+    readonly: bool,
 ) {
     v["nested_virtualization"] = json!(configured);
     v["running_nested_virtualization"] = json!(running);
@@ -1586,6 +1600,9 @@ fn nested_virtualization_payload(
     }
     if env_override {
         v["nested_virtualization_env"] = json!(true);
+    }
+    if readonly {
+        v["nested_virtualization_readonly"] = json!(true);
     }
 }
 
@@ -11507,23 +11524,26 @@ mod resources_disk_tests {
         assert_eq!(mac["running_disk_gb"], 128);
         assert_eq!(mac["min_disk_gb"], 128);
         assert_eq!(mac["max_disk_gb"], 1024);
-        nested_virtualization_payload(&mut mac, true, false, true, "unused", true);
+        nested_virtualization_payload(&mut mac, true, false, true, "unused", true, false);
         assert_eq!(mac["nested_virtualization"], true);
         assert_eq!(mac["running_nested_virtualization"], false);
         assert_eq!(mac["nested_virtualization_supported"], true);
         assert_eq!(mac["nested_virtualization_env"], true);
         assert!(mac.get("nested_virtualization_reason").is_none());
+        assert!(mac.get("nested_virtualization_readonly").is_none());
 
         let mut mac_unsupported = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, Some((128, 128, 128)));
-        nested_virtualization_payload(&mut mac_unsupported, false, false, false, "requires Apple M3 or newer and macOS 15 or newer", false);
+        nested_virtualization_payload(&mut mac_unsupported, false, false, false, "requires Apple M3 or newer and macOS 15 or newer", false, false);
         assert_eq!(mac_unsupported["nested_virtualization_supported"], false);
         assert_eq!(mac_unsupported["nested_virtualization_reason"], "requires Apple M3 or newer and macOS 15 or newer");
         assert!(mac_unsupported.get("nested_virtualization_env").is_none());
 
-        let linux = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, None);
+        let mut linux = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, None);
         assert!(linux.get("disk_gb").is_none());
         assert!(linux.get("min_disk_gb").is_none());
-        assert!(linux.get("nested_virtualization").is_none());
+        nested_virtualization_payload(&mut linux, true, true, true, "/dev/kvm not found on this host", false, true);
+        assert_eq!(linux["nested_virtualization"], true);
+        assert_eq!(linux["nested_virtualization_readonly"], true);
 
         let _ = std::fs::remove_dir_all(dir);
     }
