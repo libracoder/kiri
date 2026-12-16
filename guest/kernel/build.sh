@@ -24,7 +24,7 @@ printf '%s\n' /src/patches/*.patch | sort -r | while IFS= read -r p; do
   patch -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1 && patch -p1 -R -s < "$p" || true
 done
 for p in /src/patches/*.patch; do
-  patch -p1 -s < "$p"
+  patch -p1 --fuzz=0 -N -s < "$p"
 done
 config=/src/kiri.config
 if [ "$KARCH" = x86_64 ]; then
