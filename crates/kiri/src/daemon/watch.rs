@@ -47,6 +47,56 @@ fn bind_cache_enabled() -> bool {
 }
 
 static WAKE: OnceLock<Mutex<Option<Sender<Vec<(String, u32)>>>>> = OnceLock::new();
+/// Active host paths currently covered by a live FSEvents stream, so container
+/// start can synchronously expire `/mnt/mac` before spawning a process whose
+/// bind source is not yet watched (#1441).
+static ACTIVE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn set_active_roots(paths: Vec<String>) {
+    if let Ok(mut guard) = ACTIVE_ROOTS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        *guard = paths;
+    }
+}
+
+fn is_under_root(path: &str, root: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    let r = root.trim_end_matches('/');
+    if r.is_empty() {
+        return p.starts_with('/');
+    }
+    p == r || p.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn needs_start_expire(mounts: &[String], watched_container: bool, active: &[String]) -> bool {
+    let mut has_mac = false;
+    for m in mounts {
+        let Some(src) = m.split('\t').next().and_then(crate::guest::mac_host_path) else {
+            continue;
+        };
+        has_mac = true;
+        if !watched_container || !active.iter().any(|r| is_under_root(&src, r)) {
+            return true;
+        }
+    }
+    let _ = has_mac;
+    false
+}
+
+/// Synchronously revokes `/mnt/mac`'s 15 s cache lease before a container's
+/// process starts whenever any of its Mac bind mounts is not currently covered
+/// by an active FSEvents watch (including unwatched containers like `kiri-k8s`
+/// or a newly added/re-mounted bind root), then wakes `kiri-watch` (#1441).
+pub fn prepare_start(vm: &super::vmlink::VmLink, mounts: &[String], watched_container: bool) {
+    let active = ACTIVE_ROOTS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if needs_start_expire(mounts, watched_container, &active) {
+        let _ = vm.fs_events(&[EXPIRE_LINE.to_owned()]);
+        notify();
+    }
+}
 
 /// Wakes `kiri-watch` immediately when a container with Mac bind mounts starts,
 /// so short-lived `docker run --rm -v` containers begin watching right away.
@@ -117,9 +167,10 @@ fn run(engine: Weak<Engine>) {
         let Some(e) = engine.upgrade() else { return };
         let now = active_sources(e.mac_bind_sources(), &mut recent, Instant::now());
         let cache_on = bind_cache_enabled();
-        let mut roots_added = false;
+        let unwatched = e.has_unwatched_mac_binds();
+        let mut roots_changed = false;
         if !roots.iter().map(|r| &r.path).eq(now.iter()) {
-            roots_added = now.iter().any(|p| !roots.iter().any(|r| &r.path == p));
+            roots_changed = true;
             // The new stream picks up where the old one stopped, so changes
             // made in between are not lost; Known is kept with it.
             let last = stream.as_ref().map_or(0, Stream::last_id);
@@ -137,14 +188,15 @@ fn run(engine: Weak<Engine>) {
                 let dirs = watch_dirs(&roots.iter().map(|r| r.path.clone()).collect::<Vec<_>>());
                 stream = Stream::start(&dirs, roots.clone(), tx.clone(), since, cur).inspect_err(|err| crate::diag::warn!("could not watch bind mounts for changes", error = err)).ok();
             }
+            set_active_roots(if stream.is_some() { roots.iter().map(|r| r.path.clone()).collect() } else { Vec::new() });
         }
         let all_local = !roots.is_empty() && roots.iter().all(|r| is_local_volume(&r.path));
-        let lease_ok = stream.is_some() && all_local && cache_on;
+        let lease_ok = stream.is_some() && all_local && !unwatched && cache_on;
         if let Some(vm) = e.awake_link() {
             if lease_ok {
-                if roots_added {
-                    // Expire any stale pre-watch dentries/attrs for newly added
-                    // bind roots, then grant the FSEvents-backed cache lease.
+                if roots_changed {
+                    // Expire any stale dentries/attrs whenever a root is added
+                    // or dropped, then grant the FSEvents-backed cache lease.
                     let batch = [EXPIRE_LINE.to_owned(), LEASE_LINE.to_owned()];
                     if vm.fs_events(&batch).is_ok() {
                         lease_sent_at = Some(Instant::now());
@@ -155,7 +207,7 @@ fn run(engine: Weak<Engine>) {
                         lease_sent_at = Some(Instant::now());
                     }
                 }
-            } else if lease_sent_at.take().is_some() {
+            } else if lease_sent_at.take().is_some() || roots_changed {
                 let batch = [EXPIRE_LINE.to_owned()];
                 let _ = vm.fs_events(&batch);
             }
@@ -960,5 +1012,16 @@ mod tests {
 
         assert!(super::is_local_volume("/tmp"));
         assert!(!super::is_local_volume("/no/such/path/for/statfs"));
+
+        // Start-time expiry triggers for unwatched containers (kiri-k8s) and
+        // uncovered bind roots, while already-covered roots skip the extra RPC.
+        let active = vec!["/Users/alice/app".to_owned()];
+        let covered = vec!["/mnt/mac/Users/alice/app/sub\t/work\trw".to_owned()];
+        let uncovered = vec!["/mnt/mac/Users/alice/app2\t/work\trw".to_owned()];
+        let nomac = vec!["/var/lib/kiri/vols/v1\t/data\trw".to_owned()];
+        assert!(!super::needs_start_expire(&covered, true, &active));
+        assert!(super::needs_start_expire(&uncovered, true, &active));
+        assert!(super::needs_start_expire(&covered, false, &active));
+        assert!(!super::needs_start_expire(&nomac, false, &active));
     }
 }

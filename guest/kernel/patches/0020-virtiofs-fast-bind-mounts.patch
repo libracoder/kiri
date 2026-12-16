@@ -336,7 +336,7 @@
  	}
  	if (op == 'M' || op == 'A' || op == 'C') {
  		cached = try_lookup_noperm(&name, parent.dentry);
-@@ -288,6 +292,23 @@
+@@ -288,6 +292,24 @@
  			*next++ = '\0';
  		if (!line[0])
  			continue;
@@ -350,10 +350,11 @@
 +				continue;
 +			}
 +			if (line[0] == 'E') {
-+				atomic64_set(&fc->fsevents_lease_until, 0);
-+				atomic_inc(&fc->epoch);
 +				atomic64_set(&fc->fsevents_epoch_attr_ver,
 +					     atomic64_inc_return(&fc->attr_version));
++				smp_wmb();
++				atomic64_set(&fc->fsevents_lease_until, 0);
++				atomic_inc(&fc->epoch);
 +				continue;
 +			}
 +		}

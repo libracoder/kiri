@@ -4554,6 +4554,19 @@ impl Engine {
         out
     }
 
+    /// True when any running container (such as `kiri-k8s`) bind-mounts paths
+    /// under `/mnt/mac` while excluded from FSEvents watching. While true, the
+    /// global `/mnt/mac` 15 s cache lease must stay off so unwatched mounts
+    /// remain on Apple's 1 s TTL (#1441).
+    #[cfg(target_os = "macos")]
+    pub fn has_unwatched_mac_binds(&self) -> bool {
+        self.lock()
+            .containers
+            .values()
+            .filter(|c| c.status == Status::Running && !watches_host_binds(c))
+            .any(|c| c.spec.mounts.iter().any(|m| m.split('\t').next().is_some_and(|s| crate::guest::mac_host_path(s).is_some())))
+    }
+
     /// Active published port bindings across all running containers, for
     /// `kiri-win`'s Windows UDP and host-IP port forwarder (`/kiri/win-ports`).
     pub fn published_ports(&self) -> Vec<super::ports::PublishedPort> {
@@ -7308,6 +7321,11 @@ impl Engine {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        if let Some(agent_vm) = vm.as_vm() {
+            let watched = self.lock().containers.get(&id).is_some_and(watches_host_binds);
+            super::watch::prepare_start(agent_vm, &spec.mounts, watched);
+        }
         let run_once = || {
             let net_args = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
             vm.run(&id, &layers, &argv, &spec.env, &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts, &seccomp, &gate.0.cancel)
@@ -17231,14 +17249,27 @@ mod exit_forwards_tests {
         }
 
         #[cfg(target_os = "macos")]
-        assert_eq!(engine.mac_bind_sources(), vec!["/Users/alice/app".to_owned()]);
+        {
+            assert_eq!(engine.mac_bind_sources(), vec!["/Users/alice/app".to_owned()]);
+            assert!(engine.has_unwatched_mac_binds(), "running kiri-k8s with /mnt/mac mounts must disable the global bind cache lease");
+        }
         assert_eq!(engine.wsl_bind_sources("/mnt/"), vec!["/mnt/c/Users/alice/app".to_owned()]);
 
         // When only `kiri-k8s` runs, no host bind watcher roots remain at all.
         engine.lock().containers.get_mut(&app_id).unwrap().status = Status::Exited;
         #[cfg(target_os = "macos")]
-        assert!(engine.mac_bind_sources().is_empty());
+        {
+            assert!(engine.mac_bind_sources().is_empty());
+            assert!(engine.has_unwatched_mac_binds());
+        }
         assert!(engine.wsl_bind_sources("/mnt/").is_empty());
+
+        // Stopping `kiri-k8s` clears the unwatched-mounts guard so normal bind mounts can lease again.
+        for c in engine.lock().containers.values_mut() {
+            c.status = Status::Exited;
+        }
+        #[cfg(target_os = "macos")]
+        assert!(!engine.has_unwatched_mac_binds());
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
