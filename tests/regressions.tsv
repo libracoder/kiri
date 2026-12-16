@@ -118,6 +118,8 @@ crates/kiri/src/daemon/api.rs::a_cpu_quota_can_be_removed_and_set_again	#129	lim
 crates/kiri/src/daemon/api.rs::cpu_limits_validate_bounds_reject_conflicts_and_match_docker_inspect	#1120	limits_from accepted out-of-range CpuPeriod, CpuQuota, and sub-0.01 NanoCpus (truncating 1..=9999 to unlimited), conflated NanoCpus with CpuQuota/CpuPeriod in inspect, and accepted conflicting NanoCpus and CpuQuota/CpuPeriod options
 crates/kiri/src/daemon/engine.rs::failed_guest_update_preserves_container_limits_and_persisted_state	#1120	Engine::update overwrote in-memory container limits and saved containers.json before applying the cgroup update in the guest
 crates/kiri/src/daemon/api.rs::uts_host_rejects_hostname_and_domainname_while_allowing_empty	#1066	POST /containers/create accepted explicit Hostname and Domainname with UTSMode=host instead of returning Docker's 400 conflict error
+crates/kiri/src/daemon/api.rs::network_and_volume_name_filters_see_names_without_a_leading_slash	#392	GET /networks and GET /volumes matched the name filter with a leading / added, as for containers, so name=^/ listed every network and volume where Docker lists none
+crates/kiri/src/daemon/filters.rs::stored_name_filter_adds_no_slash	#392	the name filter for networks and volumes added a leading / to stored names, so ^/ and ^/<name>$ matched names Docker never stores with a slash
 status-tag	#612	an image tag answered 204, not Docker's 201
 status-connect	#612	network connect answered 204, not Docker's 200
 status-disconnect	#612	network disconnect answered 204, not Docker's 200
