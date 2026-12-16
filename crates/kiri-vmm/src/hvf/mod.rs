@@ -197,6 +197,9 @@ impl HvfVm {
         if !is_supported() {
             return Err(io::Error::other("Hypervisor.framework hardware GICv3 requires Apple Silicon and macOS 15+"));
         }
+        if cfg.rosetta_tag.is_some() {
+            eprintln!("[kiri-vmm/hvf] note: Apple Rosetta directory share is unavailable under HVF; amd64 containers need binfmt/QEMU or default Virtualization.framework");
+        }
 
         let mut max_cpus = 0u32;
         hv_err("hv_vm_get_max_vcpu_count", unsafe { hv_vm_get_max_vcpu_count(&mut max_cpus) })?;

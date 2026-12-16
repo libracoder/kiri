@@ -3552,6 +3552,48 @@ section "errors"
 t bad-image-name "invalid" $D run --rm 'UPPER/case' true
 code no-such-image-pull 125 $D run --rm "$KIRI_REG/kiri-test/no-such-image:none" true
 
+# Live guest RAM reclaim under HVF (#1439): allocating 512 MiB in a container
+# and releasing it must drop the macOS daemon's phys_footprint while the VM
+# remains awake (gated on KIRI_VMM=hvf so default Virtualization.framework runs
+# skip cleanly).
+if [ "${KIRI_VMM:-}" = "hvf" ]; then
+  only mac t vm-hvf-live-reclaim "reclaimed=ok" env D="$D" SOCK="$SOCK" bash -c '
+    dpid=$(lsof -t "$SOCK" 2>/dev/null | head -1)
+    [ -n "$dpid" ] || dpid=$(pgrep -f "kiri daemon" | head -1)
+    [ -n "$dpid" ] || { echo "no daemon pid"; exit 1; }
+    fp_mib() {
+      footprint -p "$dpid" 2>/dev/null | python3 -c "
+import re, sys
+s = sys.stdin.read()
+m = re.search(r\"Footprint:\s*([0-9.]+)\s*([KMG]?B)\", s)
+if not m: print(-1); sys.exit(0)
+v, u = float(m.group(1)), m.group(2)
+mult = {\"B\": 1/(1024*1024), \"KB\": 1/1024, \"MB\": 1, \"GB\": 1024}.get(u, 1)
+print(int(v * mult))
+"
+    }
+    cid=$($D run -d alpine sh -c "dd if=/dev/urandom of=/dev/shm/balloon.bin bs=1M count=512 2>/dev/null; sleep 60")
+    for _ in $(seq 30); do
+      $D exec "$cid" test -f /dev/shm/balloon.bin 2>/dev/null && [ "$($D exec "$cid" stat -c %s /dev/shm/balloon.bin 2>/dev/null || echo 0)" -ge 536870912 ] && break
+      sleep 0.2
+    done
+    peak=$(fp_mib)
+    $D rm -f "$cid" >/dev/null 2>&1
+    after=$peak
+    for _ in $(seq 30); do
+      sleep 1
+      cur=$(fp_mib)
+      [ "$cur" -gt 0 ] && [ "$cur" -lt "$after" ] && after=$cur
+      [ $((peak - after)) -ge 200 ] && break
+    done
+    if [ "$peak" -gt 0 ] && [ $((peak - after)) -ge 200 ]; then
+      echo "reclaimed=ok peak=${peak}MiB after=${after}MiB"
+    else
+      echo "peak=${peak}MiB after=${after}MiB delta=$((peak - after))MiB"
+    fi
+  '
+fi
+
 cleanup
 
 if [ "${SOAK:-0}" -gt 0 ]; then

@@ -82,9 +82,13 @@ const LINUX_ENOENT: i32 = 2;
 const LINUX_EIO: i32 = 5;
 const LINUX_EBADF: i32 = 9;
 const LINUX_EAGAIN: i32 = 11;
+#[cfg(test)]
+const LINUX_EEXIST: i32 = 17;
 const LINUX_EISDIR: i32 = 21;
 const LINUX_EINVAL: i32 = 22;
 const LINUX_EROFS: i32 = 30;
+#[cfg(test)]
+const LINUX_ERANGE: i32 = 34;
 const LINUX_ENAMETOOLONG: i32 = 36;
 const LINUX_ENOSYS: i32 = 38;
 const LINUX_ENOTEMPTY: i32 = 39;
@@ -92,6 +96,21 @@ const LINUX_ELOOP: i32 = 40;
 const LINUX_ENODATA: i32 = 61;
 const LINUX_EOPNOTSUPP: i32 = 95;
 const LINUX_EDQUOT: i32 = 122;
+
+// Linux RENAME_* flags (include/uapi/linux/fs.h) and macOS renamex_np flags
+const LINUX_RENAME_NOREPLACE: u32 = 1 << 0;
+const LINUX_RENAME_EXCHANGE: u32 = 1 << 1;
+const MAC_RENAME_SWAP: libc::c_uint = 0x0000_0002;
+const MAC_RENAME_EXCL: libc::c_uint = 0x0000_0004;
+
+// Linux XATTR_* flags (differ from macOS XATTR_CREATE=0x2 / XATTR_REPLACE=0x4)
+const LINUX_XATTR_CREATE: u32 = 0x1;
+const LINUX_XATTR_REPLACE: u32 = 0x2;
+const XATTR_MAX_SIZE: usize = 65536;
+
+unsafe extern "C" {
+    fn renamex_np(from: *const libc::c_char, to: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
+}
 
 // Linux ARM64 O_* flags (differ from macOS Darwin)
 const LINUX_O_ACCMODE: u32 = 0o3;
@@ -113,7 +132,7 @@ pub fn macos_to_linux_errno(e: i32) -> i32 {
         libc::ENAMETOOLONG => LINUX_ENAMETOOLONG,
         libc::ENOTEMPTY => LINUX_ENOTEMPTY,
         libc::ENOSYS => LINUX_ENOSYS,
-        libc::EOPNOTSUPP => LINUX_EOPNOTSUPP,
+        libc::ENOTSUP | libc::EOPNOTSUPP => LINUX_EOPNOTSUPP,
         libc::ELOOP => LINUX_ELOOP,
         libc::EDQUOT => LINUX_EDQUOT,
         libc::ENOATTR => LINUX_ENODATA,
@@ -260,6 +279,7 @@ struct InodeEntry {
     path: PathBuf,
     host_key: Option<HostKey>,
     nlookup: u64,
+    dead: bool,
 }
 
 pub struct VirtioFs {
@@ -291,7 +311,7 @@ impl VirtioFs {
             if let Some(k) = host_key {
                 host_to_ino.insert(k, ino);
             }
-            inodes.insert(ino, InodeEntry { path: d.dir.clone(), host_key, nlookup: 1 });
+            inodes.insert(ino, InodeEntry { path: d.dir.clone(), host_key, nlookup: 1, dead: false });
             roots.push((d.name, d.dir, ino));
         }
 
@@ -311,6 +331,7 @@ impl VirtioFs {
         let key = (st.st_dev, st.st_ino);
         if let Some(&ino) = self.host_to_ino.get(&key)
             && let Some(e) = self.inodes.get_mut(&ino)
+            && !e.dead
         {
             e.nlookup = e.nlookup.saturating_add(1);
             let old_path = if e.path != path {
@@ -324,7 +345,8 @@ impl VirtioFs {
                 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
             {
                 for other in self.inodes.values_mut() {
-                    if let Ok(rel) = other.path.strip_prefix(&old_dir)
+                    if !other.dead
+                        && let Ok(rel) = other.path.strip_prefix(&old_dir)
                         && !rel.as_os_str().is_empty()
                     {
                         other.path = path.join(rel);
@@ -336,7 +358,7 @@ impl VirtioFs {
         let ino = self.next_ino;
         self.next_ino += 1;
         self.host_to_ino.insert(key, ino);
-        self.inodes.insert(ino, InodeEntry { path, host_key: Some(key), nlookup: 1 });
+        self.inodes.insert(ino, InodeEntry { path, host_key: Some(key), nlookup: 1, dead: false });
         ino
     }
 
@@ -354,7 +376,7 @@ impl VirtioFs {
                 });
             }
         } else {
-            let dir_path = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?.path.clone();
+            let dir_path = self.live_entry(nodeid)?.path.clone();
             let rd = std::fs::read_dir(&dir_path).map_err(|e| {
                 macos_to_linux_errno(e.raw_os_error().unwrap_or(libc::ENOTDIR))
             })?;
@@ -394,6 +416,14 @@ impl VirtioFs {
         }
     }
 
+    fn live_entry(&self, nodeid: u64) -> Result<&InodeEntry, i32> {
+        let e = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?;
+        if e.dead {
+            return Err(LINUX_ENOENT);
+        }
+        Ok(e)
+    }
+
     fn resolve_child(&self, parent: u64, name: &OsStr) -> Result<PathBuf, i32> {
         if parent == ROOT_INODE {
             for (rname, rpath, _) in &self.roots {
@@ -403,7 +433,7 @@ impl VirtioFs {
             }
             return Err(LINUX_ENOENT);
         }
-        let p = self.inodes.get(&parent).ok_or(LINUX_ENOENT)?;
+        let p = self.live_entry(parent)?;
         Ok(p.path.join(name))
     }
 
@@ -516,7 +546,7 @@ impl VirtioFs {
                         return Ok(());
                     }
                 }
-                let entry = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?;
+                let entry = self.live_entry(nodeid)?;
                 let st = lstat_path(&entry.path)?;
                 if let Some(k) = entry.host_key
                     && (st.st_dev, st.st_ino) != k
@@ -544,7 +574,7 @@ impl VirtioFs {
                 let uid = u32::from_le_bytes(body[76..80].try_into().unwrap());
                 let gid = u32::from_le_bytes(body[80..84].try_into().unwrap());
 
-                let path = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?.path.clone();
+                let path = self.live_entry(nodeid)?.path.clone();
                 let cs = cstr_path(&path)?;
 
                 if valid & FATTR_SIZE != 0 {
@@ -606,7 +636,7 @@ impl VirtioFs {
                 Ok(())
             }
             FUSE_READLINK => {
-                let path = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?.path.clone();
+                let path = self.live_entry(nodeid)?.path.clone();
                 let cs = cstr_path(&path)?;
                 let mut buf = vec![0u8; 4096];
                 let n = unsafe { libc::readlink(cs.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
@@ -723,8 +753,20 @@ impl VirtioFs {
                     return Err(LINUX_EINVAL);
                 }
                 let newdir = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                let flags = if opcode == FUSE_RENAME2 {
+                    u32::from_le_bytes(body[8..12].try_into().unwrap())
+                } else {
+                    0
+                };
                 if newdir == ROOT_INODE {
                     return Err(LINUX_EROFS);
+                }
+                let unsupported = flags & !(LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE);
+                if unsupported != 0 {
+                    return Err(LINUX_ENOSYS);
+                }
+                if (flags & LINUX_RENAME_NOREPLACE != 0) && (flags & LINUX_RENAME_EXCHANGE != 0) {
+                    return Err(LINUX_EINVAL);
                 }
                 let mut parts = body[hdr_sz..].split(|&b| b == 0);
                 let oldname = validate_name(parts.next().ok_or(LINUX_EINVAL)?)?;
@@ -733,14 +775,62 @@ impl VirtioFs {
                 let new_path = self.resolve_child(newdir, newname)?;
                 let old_cs = cstr_path(&old_path)?;
                 let new_cs = cstr_path(&new_path)?;
-                if unsafe { libc::rename(old_cs.as_ptr(), new_cs.as_ptr()) } != 0 {
+                let rc = if flags != 0 {
+                    let mut mac_flags: libc::c_uint = 0;
+                    if flags & LINUX_RENAME_NOREPLACE != 0 {
+                        mac_flags |= MAC_RENAME_EXCL;
+                    }
+                    if flags & LINUX_RENAME_EXCHANGE != 0 {
+                        mac_flags |= MAC_RENAME_SWAP;
+                    }
+                    unsafe { renamex_np(old_cs.as_ptr(), new_cs.as_ptr(), mac_flags) }
+                } else {
+                    unsafe { libc::rename(old_cs.as_ptr(), new_cs.as_ptr()) }
+                };
+                if rc != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
                 }
-                for e in self.inodes.values_mut() {
-                    if e.path == old_path {
-                        e.path = new_path.clone();
-                    } else if let Ok(rel) = e.path.strip_prefix(&old_path) {
-                        e.path = new_path.join(rel);
+                if flags & LINUX_RENAME_EXCHANGE != 0 {
+                    for e in self.inodes.values_mut() {
+                        if e.dead {
+                            continue;
+                        }
+                        if e.path == old_path {
+                            e.path = new_path.clone();
+                        } else if let Ok(rel) = e.path.strip_prefix(&old_path) {
+                            e.path = new_path.join(rel);
+                        } else if e.path == new_path {
+                            e.path = old_path.clone();
+                        } else if let Ok(rel) = e.path.strip_prefix(&new_path) {
+                            e.path = old_path.join(rel);
+                        }
+                    }
+                } else {
+                    // Mark any overwritten target inode dead so stale nodeid
+                    // operations never alias the newly renamed file at `new_path`.
+                    let mut dead_keys = Vec::new();
+                    for (&ino, e) in self.inodes.iter_mut() {
+                        if !e.dead && (e.path == new_path || e.path.starts_with(&new_path)) && e.path != old_path {
+                            e.dead = true;
+                            if let Some(k) = e.host_key {
+                                dead_keys.push((k, ino));
+                            }
+                        }
+                    }
+                    for (k, ino) in dead_keys {
+                        if self.host_to_ino.get(&k) == Some(&ino) {
+                            self.host_to_ino.remove(&k);
+                        }
+                    }
+                    for e in self.inodes.values_mut() {
+                        if e.dead {
+                            continue;
+                        }
+                        if e.path == old_path {
+                            e.path = new_path.clone();
+                        } else if let Ok(rel) = e.path.strip_prefix(&old_path) {
+                            e.path = new_path.join(rel);
+                        }
                     }
                 }
                 Ok(())
@@ -754,7 +844,7 @@ impl VirtioFs {
                 }
                 let oldnodeid = u64::from_le_bytes(body[0..8].try_into().unwrap());
                 let name = validate_name(&body[8..])?;
-                let old_path = self.inodes.get(&oldnodeid).ok_or(LINUX_ENOENT)?.path.clone();
+                let old_path = self.live_entry(oldnodeid)?.path.clone();
                 let new_path = self.resolve_child(nodeid, name)?;
                 let old_cs = cstr_path(&old_path)?;
                 let new_cs = cstr_path(&new_path)?;
@@ -805,7 +895,7 @@ impl VirtioFs {
                     return Err(LINUX_EINVAL);
                 }
                 let flags = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                let path = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?.path.clone();
+                let path = self.live_entry(nodeid)?.path.clone();
                 let cs = cstr_path(&path)?;
                 let mflags = (linux_to_macos_open_flags(flags) & !libc::O_CREAT) | libc::O_CLOEXEC;
                 let fd = unsafe { libc::open(cs.as_ptr(), mflags) };
@@ -875,7 +965,7 @@ impl VirtioFs {
             }
             FUSE_OPENDIR => {
                 if nodeid != ROOT_INODE {
-                    let dir_path = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?.path.clone();
+                    let dir_path = self.live_entry(nodeid)?.path.clone();
                     let st = lstat_path(&dir_path)?;
                     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
                         return Err(macos_to_linux_errno(libc::ENOTDIR));
@@ -986,7 +1076,7 @@ impl VirtioFs {
                     return Err(LINUX_EINVAL);
                 }
                 let mask = u32::from_le_bytes(body[0..4].try_into().unwrap()) as libc::c_int;
-                let path = self.inodes.get(&nodeid).ok_or(LINUX_ENOENT)?.path.clone();
+                let path = self.live_entry(nodeid)?.path.clone();
                 let cs = cstr_path(&path)?;
                 if unsafe { libc::access(cs.as_ptr(), mask) } != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES)));
@@ -1027,7 +1117,154 @@ impl VirtioFs {
                 out.extend_from_slice(&(pos as u64).to_le_bytes());
                 Ok(())
             }
-            FUSE_GETXATTR | FUSE_LISTXATTR | FUSE_SETXATTR | FUSE_REMOVEXATTR => Err(LINUX_ENOSYS),
+            FUSE_SETXATTR => {
+                if nodeid == ROOT_INODE {
+                    return Err(LINUX_EROFS);
+                }
+                if body.len() < 9 {
+                    return Err(LINUX_EINVAL);
+                }
+                let size = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                let linux_flags = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                if linux_flags & !(LINUX_XATTR_CREATE | LINUX_XATTR_REPLACE) != 0 {
+                    return Err(LINUX_EINVAL);
+                }
+                let rest = &body[8..];
+                let nul = rest.iter().position(|&b| b == 0).ok_or(LINUX_EINVAL)?;
+                if nul == 0 {
+                    return Err(LINUX_EINVAL);
+                }
+                let name_cs = CString::new(&rest[..nul]).map_err(|_| LINUX_EINVAL)?;
+                let val_start = nul + 1;
+                if rest.len() < val_start + size {
+                    return Err(LINUX_EINVAL);
+                }
+                let val = &rest[val_start..val_start + size];
+                let path = self.live_entry(nodeid)?.path.clone();
+                let path_cs = cstr_path(&path)?;
+                let mut opts: libc::c_int = libc::XATTR_NOFOLLOW;
+                if linux_flags & LINUX_XATTR_CREATE != 0 {
+                    opts |= libc::XATTR_CREATE;
+                }
+                if linux_flags & LINUX_XATTR_REPLACE != 0 {
+                    opts |= libc::XATTR_REPLACE;
+                }
+                let rc = unsafe {
+                    libc::setxattr(
+                        path_cs.as_ptr(),
+                        name_cs.as_ptr(),
+                        val.as_ptr().cast(),
+                        val.len(),
+                        0,
+                        opts,
+                    )
+                };
+                if rc != 0 {
+                    return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                Ok(())
+            }
+            FUSE_GETXATTR => {
+                if nodeid == ROOT_INODE {
+                    return Err(LINUX_ENODATA);
+                }
+                if body.len() < 9 {
+                    return Err(LINUX_EINVAL);
+                }
+                let size = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                let rest = &body[8..];
+                let nul = rest.iter().position(|&b| b == 0).ok_or(LINUX_EINVAL)?;
+                if nul == 0 {
+                    return Err(LINUX_EINVAL);
+                }
+                let name_cs = CString::new(&rest[..nul]).map_err(|_| LINUX_EINVAL)?;
+                let path = self.live_entry(nodeid)?.path.clone();
+                let path_cs = cstr_path(&path)?;
+                if size == 0 {
+                    let n = unsafe {
+                        libc::getxattr(
+                            path_cs.as_ptr(),
+                            name_cs.as_ptr(),
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            libc::XATTR_NOFOLLOW,
+                        )
+                    };
+                    if n < 0 {
+                        return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                    }
+                    out.extend_from_slice(&(n as u32).to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    return Ok(());
+                }
+                let cap = size.min(XATTR_MAX_SIZE);
+                let mut buf = vec![0u8; cap];
+                let n = unsafe {
+                    libc::getxattr(
+                        path_cs.as_ptr(),
+                        name_cs.as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        0,
+                        libc::XATTR_NOFOLLOW,
+                    )
+                };
+                if n < 0 {
+                    return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+                Ok(())
+            }
+            FUSE_LISTXATTR => {
+                if nodeid == ROOT_INODE {
+                    if body.len() >= 4 && u32::from_le_bytes(body[0..4].try_into().unwrap()) == 0 {
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                    }
+                    return Ok(());
+                }
+                if body.len() < 8 {
+                    return Err(LINUX_EINVAL);
+                }
+                let size = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                let path = self.live_entry(nodeid)?.path.clone();
+                let path_cs = cstr_path(&path)?;
+                if size == 0 {
+                    let n = unsafe { libc::listxattr(path_cs.as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
+                    if n < 0 {
+                        return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                    }
+                    out.extend_from_slice(&(n as u32).to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    return Ok(());
+                }
+                let cap = size.min(XATTR_MAX_SIZE);
+                let mut buf = vec![0u8; cap];
+                let n = unsafe { libc::listxattr(path_cs.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), libc::XATTR_NOFOLLOW) };
+                if n < 0 {
+                    return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+                Ok(())
+            }
+            FUSE_REMOVEXATTR => {
+                if nodeid == ROOT_INODE {
+                    return Err(LINUX_EROFS);
+                }
+                let nul = body.iter().position(|&b| b == 0).ok_or(LINUX_EINVAL)?;
+                if nul == 0 {
+                    return Err(LINUX_EINVAL);
+                }
+                let name_cs = CString::new(&body[..nul]).map_err(|_| LINUX_EINVAL)?;
+                let path = self.live_entry(nodeid)?.path.clone();
+                let path_cs = cstr_path(&path)?;
+                let rc = unsafe { libc::removexattr(path_cs.as_ptr(), name_cs.as_ptr(), libc::XATTR_NOFOLLOW) };
+                if rc != 0 {
+                    return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                Ok(())
+            }
             _ => Err(LINUX_ENOSYS),
         }
     }
@@ -1212,6 +1449,128 @@ mod tests {
         let rep = fs.handle_fuse(&make_hdr(FUSE_READDIR, 13, proj_ino, &rd_in)).unwrap();
         assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
         assert!(rep[16..].windows(b"after-opendir.txt".len()).any(|w| w == b"after-opendir.txt"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtio_fs_xattrs_rename2_and_dead_node_safety() {
+        assert_eq!(macos_to_linux_errno(libc::ENOTSUP), LINUX_EOPNOTSUPP);
+        assert_eq!(macos_to_linux_errno(libc::ERANGE), LINUX_ERANGE);
+
+        let dir = std::env::temp_dir().join(format!("kiri-hvf-fs-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(dir.join("b.txt"), b"beta").unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.join("lnk")).unwrap();
+
+        let mut fs = VirtioFs::new(Share {
+            tag: "kiri-mac".to_owned(),
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }],
+        });
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
+        let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, proj_ino, b"a.txt\0")).unwrap();
+        let a_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 3, proj_ino, b"b.txt\0")).unwrap();
+        let b_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 4, proj_ino, b"lnk\0")).unwrap();
+        let lnk_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+
+        // 1. SETXATTR with XATTR_CREATE succeeds once, fails EEXIST second time;
+        //    XATTR_REPLACE updates existing value and fails ENODATA on missing attr.
+        let make_setx = |name: &[u8], val: &[u8], flags: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(val.len() as u32).to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(name);
+            b.push(0);
+            b.extend_from_slice(val);
+            b
+        };
+        let rep = fs.handle_fuse(&make_hdr(FUSE_SETXATTR, 10, a_ino, &make_setx(b"trusted.kiri.owner", b"1000:1000", LINUX_XATTR_CREATE))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_SETXATTR, 11, a_ino, &make_setx(b"trusted.kiri.owner", b"2000:2000", LINUX_XATTR_CREATE))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EEXIST);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_SETXATTR, 12, a_ino, &make_setx(b"trusted.kiri.owner", b"1001:1001", LINUX_XATTR_REPLACE))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_SETXATTR, 13, a_ino, &make_setx(b"user.missing", b"x", LINUX_XATTR_REPLACE))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ENODATA);
+
+        // Symlink XATTR_NOFOLLOW stores on symlink itself, leaving a.txt unchanged.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_SETXATTR, 14, lnk_ino, &make_setx(b"trusted.kiri.owner", b"1005:1005", 0))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+
+        // 2. GETXATTR size-0 query, ERANGE on tiny buffer, exact read.
+        let make_getx = |name: &[u8], size: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(name);
+            b.push(0);
+            b
+        };
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETXATTR, 15, a_ino, &make_getx(b"trusted.kiri.owner", 0))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(rep[16..20].try_into().unwrap()), 9);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETXATTR, 16, a_ino, &make_getx(b"trusted.kiri.owner", 4))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ERANGE);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETXATTR, 17, a_ino, &make_getx(b"trusted.kiri.owner", 9))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert_eq!(&rep[16..], b"1001:1001");
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETXATTR, 18, lnk_ino, &make_getx(b"trusted.kiri.owner", 16))).unwrap();
+        assert_eq!(&rep[16..], b"1005:1005");
+
+        // 3. LISTXATTR size-0 + exact read + ERANGE, then REMOVEXATTR.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LISTXATTR, 19, a_ino, &[0u8; 8])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let list_sz = u32::from_le_bytes(rep[16..20].try_into().unwrap());
+        assert!(list_sz >= b"trusted.kiri.owner\0".len() as u32);
+        let mut lsmall = [0u8; 8];
+        lsmall[0..4].copy_from_slice(&4u32.to_le_bytes());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LISTXATTR, 20, a_ino, &lsmall)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ERANGE);
+        let mut lexact = [0u8; 8];
+        lexact[0..4].copy_from_slice(&list_sz.to_le_bytes());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LISTXATTR, 21, a_ino, &lexact)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert!(rep[16..].windows(b"trusted.kiri.owner\0".len()).any(|w| w == b"trusted.kiri.owner\0"));
+
+        let rep = fs.handle_fuse(&make_hdr(FUSE_REMOVEXATTR, 22, a_ino, b"trusted.kiri.owner\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETXATTR, 23, a_ino, &make_getx(b"trusted.kiri.owner", 0))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ENODATA);
+
+        // 4. RENAME2 RENAME_NOREPLACE must NOT overwrite existing target.
+        let make_rename2 = |newdir: u64, flags: u32, oldn: &[u8], newn: &[u8]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&newdir.to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(oldn);
+            b.push(0);
+            b.extend_from_slice(newn);
+            b.push(0);
+            b
+        };
+        let rep = fs.handle_fuse(&make_hdr(FUSE_RENAME2, 24, proj_ino, &make_rename2(proj_ino, LINUX_RENAME_NOREPLACE, b"a.txt", b"b.txt"))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EEXIST);
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"beta");
+
+        // 5. RENAME2 RENAME_EXCHANGE atomically swaps contents and updates cached paths.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_RENAME2, 25, proj_ino, &make_rename2(proj_ino, LINUX_RENAME_EXCHANGE, b"a.txt", b"b.txt"))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"beta");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"alpha");
+
+        // 6. Overwriting rename marks overwritten target inode dead so GETATTR returns -ENOENT.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_RENAME2, 26, proj_ino, &make_rename2(proj_ino, 0, b"a.txt", b"b.txt"))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 27, a_ino, &[0u8; 16])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ENOENT);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 28, b_ino, &[0u8; 16])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
