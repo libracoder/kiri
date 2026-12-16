@@ -2149,5 +2149,9 @@
   "Plugins": "外掛程式",
   "Closed beta": "封閉測試",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "外掛程式目前處於封閉測試階段。開啟後會在設定中顯示外掛程式並使用已安裝的外掛程式。如果發生任何問題，請向我們回報。",
-  "Report a problem": "回報問題"
+  "Report a problem": "回報問題",
+  "Nested virtualization": "巢狀虛擬化",
+  "Unavailable on this Mac ({reason}).": "此 Mac 不支援（{reason}）。",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "由 {var} 設定。向使用 {flag} 啟動的容器提供 {dev}。重新啟動後生效。",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "在 Linux 虛擬機內提供 {dev}，讓容器（Firecracker、QEMU）可透過 {flag} 執行硬體加速虛擬機。重新啟動後生效。"
 }

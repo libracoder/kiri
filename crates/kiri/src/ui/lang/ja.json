@@ -2149,5 +2149,9 @@
   "Plugins": "プラグイン",
   "Closed beta": "クローズドベータ",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "プラグインはクローズドベータテスト中です。設定にプラグインを表示してインストール済みのプラグインを使うにはオンにしてください。不具合があればご報告ください。",
-  "Report a problem": "問題を報告"
+  "Report a problem": "問題を報告",
+  "Nested virtualization": "ネストされた仮想化",
+  "Unavailable on this Mac ({reason}).": "このMacでは利用できません ({reason})。",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} により設定されています。{flag} で起動したコンテナに {dev} を公開します。再起動後に適用されます。",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Linux VM 内で {dev} を公開し、コンテナ (Firecracker、QEMU) が {flag} でハードウェア高速化 VM を実行できるようにします。再起動後に適用されます。"
 }

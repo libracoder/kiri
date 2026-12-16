@@ -2149,5 +2149,9 @@
   "Plugins": "प्लगइनहरू",
   "Closed beta": "बन्द बीटा",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "प्लगइनहरू बन्द बीटा परीक्षणमा छन्। सेटिङमा प्लगइनहरू देखाउन र स्थापना गरिएका प्लगइनहरू प्रयोग गर्न यसलाई अन गर्नुहोस्। केही बिग्रिएमा कृपया रिपोर्ट गर्नुहोस्।",
-  "Report a problem": "समस्या रिपोर्ट गर्नुहोस्"
+  "Report a problem": "समस्या रिपोर्ट गर्नुहोस्",
+  "Nested virtualization": "नेस्टेड भर्चुअलाइजेशन",
+  "Unavailable on this Mac ({reason}).": "यो Mac मा उपलब्ध छैन ({reason})।",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} द्वारा सेट गरिएको। {flag} सँग सुरु गरिएका कन्टेनरहरूलाई {dev} उपलब्ध गराउँछ। रिस्टार्ट गरेपछि लागू हुन्छ।",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Linux VM भित्र {dev} उपलब्ध गराउनुहोस् ताकि कन्टेनरहरू (Firecracker, QEMU) ले {flag} सँग हार्डवेयर-त्वरित VM चलाउन सकून्। रिस्टार्ट गरेपछि लागू हुन्छ।"
 }

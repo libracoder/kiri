@@ -2149,5 +2149,9 @@
   "Plugins": "Tillegg",
   "Closed beta": "Lukket beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Tillegg er i lukket betatesting. Slå på dette for å vise Tillegg i Innstillinger og bruke installerte tillegg. Hvis noe slutter å virke, meld fra.",
-  "Report a problem": "Rapporter et problem"
+  "Report a problem": "Rapporter et problem",
+  "Nested virtualization": "Nestet virtualisering",
+  "Unavailable on this Mac ({reason}).": "Ikke tilgjengelig på denne Macen ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Satt av {var}. Eksponerer {dev} for containere startet med {flag}. Gjelder etter omstart.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Eksponer {dev} inne i Linux-VM-en slik at containere (Firecracker, QEMU) kan kjøre maskinvareakselererte VM-er med {flag}. Gjelder etter omstart."
 }

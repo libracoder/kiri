@@ -2149,5 +2149,9 @@
   "Plugins": "ተሰኪዎች",
   "Closed beta": "ዝግ ቤታ",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "ተሰኪዎች በዝግ ቤታ ሙከራ ላይ ናቸው። በቅንብሮች ውስጥ ተሰኪዎችን ለማሳየት እና የተጫኑ ተሰኪዎችን ለመጠቀም ይህን ያብሩ። የሆነ ነገር ከተበላሸ እባክዎ ሪፖርት ያድርጉ።",
-  "Report a problem": "ችግር ሪፖርት አድርግ"
+  "Report a problem": "ችግር ሪፖርት አድርግ",
+  "Nested virtualization": "የተደራረበ ቨርቹዋላይዜሽን",
+  "Unavailable on this Mac ({reason}).": "በዚህ Mac ላይ አይገኝም ({reason})።",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "በ{var} ተዘጋጅቷል። {dev}ን በ{flag} ለተጀመሩ ኮንቴይነሮች ያጋልጣል። ዳግም ሲጀመር ይተገበራል።",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "ኮንቴይነሮች (Firecracker, QEMU) በ{flag} በሃርድዌር የተፋጠኑ VMዎችን እንዲያሄዱ {dev}ን በLinux VM ውስጥ ያጋልጡ። ዳግም ሲጀመር ይተገበራል።"
 }

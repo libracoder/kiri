@@ -690,6 +690,41 @@ pub fn shared_nat() -> bool {
     shared_nat_for(env.as_deref(), vm_shared_nat_config())
 }
 
+/// Configured `nested_virtualization` from `vm.json`, if present (#1437).
+pub fn vm_nested_virtualization_config() -> Option<bool> {
+    resources()["nested_virtualization"].as_bool()
+}
+
+/// Explicit `KIRI_NESTED_VIRTUALIZATION` override from the environment, if valid.
+pub fn nested_virtualization_env() -> Option<bool> {
+    std::env::var("KIRI_NESTED_VIRTUALIZATION").ok().and_then(|v| parse_bool_env(&v))
+}
+
+pub fn nested_virtualization_for(env: Option<&str>, configured: Option<bool>) -> bool {
+    env.and_then(parse_bool_env).or(configured).unwrap_or(false)
+}
+
+/// Whether nested virtualization (`/dev/kvm` in the macOS VM) is configured
+/// (`KIRI_NESTED_VIRTUALIZATION`, else `vm.json`'s `nested_virtualization`,
+/// else `false`).
+pub fn nested_virtualization() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let env = std::env::var("KIRI_NESTED_VIRTUALIZATION").ok();
+    nested_virtualization_for(env.as_deref(), vm_nested_virtualization_config())
+}
+
+/// Whether this host supports nested virtualization for the VM.
+pub fn nested_virtualization_supported() -> bool {
+    kiri_vmm::nested_virtualization_supported()
+}
+
+/// Explanation when nested virtualization is unsupported on this host.
+pub fn nested_virtualization_unsupported_reason() -> &'static str {
+    kiri_vmm::nested_virtualization_unsupported_reason()
+}
+
 /// The most swap Settings → Resources offers, in MiB.
 pub const MAX_SWAP_MIB: u64 = 16 << 10;
 
@@ -2977,6 +3012,8 @@ pub struct Engine {
     swap_mib: std::sync::atomic::AtomicU64,
     /// Whether the running macOS VM booted with `VZNATNetworkDeviceAttachment`.
     shared_nat: std::sync::atomic::AtomicBool,
+    /// Whether the running macOS VM booted with nested virtualization (`/dev/kvm`).
+    nested_virtualization: std::sync::atomic::AtomicBool,
     /// Whether the running macOS VM dynamically adjusts its memory balloon
     /// (`KIRI_NO_BALLOON`, else `vm.json`'s `balloon`, else `true`).
     balloon_enabled: std::sync::atomic::AtomicBool,
@@ -3251,6 +3288,7 @@ impl Engine {
             guest_storage_ro: std::sync::atomic::AtomicBool::new(false),
             swap_mib: std::sync::atomic::AtomicU64::new(vm_swap_mib()),
             shared_nat: std::sync::atomic::AtomicBool::new(shared_nat()),
+            nested_virtualization: std::sync::atomic::AtomicBool::new(false),
             balloon_enabled: std::sync::atomic::AtomicBool::new(balloon_enabled()),
             memory_min: std::sync::atomic::AtomicU64::new(memory_min_bytes(ceiling)),
             pressure_events: std::sync::atomic::AtomicU64::new(0),
@@ -3517,11 +3555,22 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
         let (ceiling, cpus, disk_cfg, shared_nat, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
+        let want_nested = nested_virtualization();
+        let active_nested = if want_nested && !nested_virtualization_supported() {
+            crate::diag::warn!(
+                "nested virtualization requested but not supported on this Mac; booting without /dev/kvm",
+                reason = nested_virtualization_unsupported_reason()
+            );
+            false
+        } else {
+            want_nested
+        };
         let memory_min = memory_min_bytes(ceiling);
         self.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
         self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
         self.swap_mib.store(swap, std::sync::atomic::Ordering::Relaxed);
         self.shared_nat.store(shared_nat, std::sync::atomic::Ordering::Relaxed);
+        self.nested_virtualization.store(active_nested, std::sync::atomic::Ordering::Relaxed);
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
         super::ports::set_shared_nat_active(Some(shared_nat));
@@ -3537,6 +3586,7 @@ impl Engine {
             disk_gb: disk_cfg,
             shared_nat: Some(shared_nat),
             swap_mib: Some(swap),
+            nested_virtualization: Some(active_nested),
             ..Default::default()
         })
         .map_err(|e| {
@@ -4532,6 +4582,11 @@ impl Engine {
     #[allow(dead_code)]
     pub fn shared_nat(&self) -> bool {
         self.shared_nat.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the running macOS VM booted with nested virtualization (`/dev/kvm`).
+    pub fn nested_virtualization(&self) -> bool {
+        self.nested_virtualization.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The Mac folders and files that running containers bind-mount, as

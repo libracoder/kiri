@@ -2149,5 +2149,9 @@
   "Plugins": "پێوەکراوەکان",
   "Closed beta": "بێتای داخراو",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "پێوەکراوەکان لە تاقیکردنەوەی بێتای داخراودان. ئەمە کارا بکە بۆ پیشاندانی پێوەکراوەکان لە ڕێکخستنەکان و بەکارهێنانی پێوەکراوە دامەزراوەکان. ئەگەر شتێک تێکچوو تکایە ڕاپۆرتی بکە.",
-  "Report a problem": "ڕاپۆرتکردنی کێشە"
+  "Report a problem": "ڕاپۆرتکردنی کێشە",
+  "Nested virtualization": "ڤیرچواڵایزەیشنی ناوەکی",
+  "Unavailable on this Mac ({reason}).": "لەم Macەدا بەردەست نییە ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "لەلایەن {var} دیاریکراوە. {dev} بۆ کۆنتەینەرەکان بە {flag} پیشان دەدات. دوای ڕیستارت جێبەجێ دەبێت.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "{dev} لە ناو Linux VM پیشان بدە بۆ ئەوەی کۆنتەینەرەکان (Firecracker، QEMU) بتوانن VMی خێراکراو بە هاردوێر بە {flag} کارپێبکەن. دوای ڕیستارت جێبەجێ دەبێت."
 }

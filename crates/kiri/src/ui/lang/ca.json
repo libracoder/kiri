@@ -2149,5 +2149,9 @@
   "Plugins": "Connectors",
   "Closed beta": "Beta tancada",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Els connectors estan en proves beta tancades. Activa això per mostrar Connectors a Configuració i fer servir els connectors instal·lats. Si alguna cosa falla, informa-ho.",
-  "Report a problem": "Informa d'un problema"
+  "Report a problem": "Informa d'un problema",
+  "Nested virtualization": "Virtualització imbricada",
+  "Unavailable on this Mac ({reason}).": "No disponible en aquest Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Establert per {var}. Exposa {dev} als contenidors iniciats amb {flag}. S'aplica en reiniciar.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Exposa {dev} dins de la VM Linux perquè els contenidors (Firecracker, QEMU) puguin executar VM accelerades per maquinari amb {flag}. S'aplica en reiniciar."
 }

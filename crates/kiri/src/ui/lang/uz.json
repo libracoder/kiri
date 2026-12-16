@@ -2149,5 +2149,9 @@
   "Plugins": "Plaginlar",
   "Closed beta": "Yopiq beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Plaginlar yopiq beta sinovida. Sozlamalarda Plaginlarni koʻrsatish va oʻrnatilgan plaginlardan foydalanish uchun buni yoqing. Biror narsa ishlamay qolsa, xabar bering.",
-  "Report a problem": "Muammo haqida xabar berish"
+  "Report a problem": "Muammo haqida xabar berish",
+  "Nested virtualization": "Ichma-ich virtuallashtirish",
+  "Unavailable on this Mac ({reason}).": "Bu Macda mavjud emas ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} orqali belgilangan. {flag} bilan ishga tushirilgan konteynerlarga {dev} taqdim etadi. Qayta ishga tushirilganda qo'llanadi.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Konteynerlar (Firecracker, QEMU) {flag} bilan apparat tezlashtirilgan VMlarni ishga tushira olishi uchun Linux VM ichida {dev} taqdim eting. Qayta ishga tushirilganda qo'llanadi."
 }

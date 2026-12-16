@@ -2149,5 +2149,9 @@
   "Plugins": "செருகுநிரல்கள்",
   "Closed beta": "மூடிய பீட்டா",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "செருகுநிரல்கள் மூடிய பீட்டா சோதனையில் உள்ளன. அமைப்புகளில் செருகுநிரல்களைக் காட்டவும் நிறுவப்பட்டவற்றைப் பயன்படுத்தவும் இதை இயக்கவும். ஏதேனும் பழுதானால் புகாரளிக்கவும்.",
-  "Report a problem": "சிக்கலைப் புகாரளி"
+  "Report a problem": "சிக்கலைப் புகாரளி",
+  "Nested virtualization": "உள்ளமைந்த மெய்நிகராக்கம்",
+  "Unavailable on this Mac ({reason}).": "இந்த Mac-இல் கிடைக்கவில்லை ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} மூலம் அமைக்கப்பட்டது. {flag} உடன் தொடங்கப்பட்ட கொள்கலன்களுக்கு {dev}-ஐ வெளிப்படுத்துகிறது. மறுதொடக்கத்தில் பொருந்தும்.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "கொள்கலன்கள் (Firecracker, QEMU) {flag} கொண்டு வன்பொருள் முடுக்கப்பட்ட VM-களை இயக்க Linux VM உள்ளே {dev}-ஐ வெளிப்படுத்துங்கள். மறுதொடக்கத்தில் பொருந்தும்."
 }

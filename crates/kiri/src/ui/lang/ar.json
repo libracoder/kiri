@@ -2149,5 +2149,9 @@
   "Plugins": "الإضافات",
   "Closed beta": "نسخة تجريبية مغلقة",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "الإضافات في مرحلة اختبار تجريبي مغلق. شغّل هذا الخيار لإظهار الإضافات في الإعدادات واستخدام الإضافات المثبتة. إذا تعطل أي شيء، يرجى الإبلاغ عنه.",
-  "Report a problem": "الإبلاغ عن مشكلة"
+  "Report a problem": "الإبلاغ عن مشكلة",
+  "Nested virtualization": "المحاكاة الافتراضية المتداخلة",
+  "Unavailable on this Mac ({reason}).": "غير متوفرة على جهاز Mac هذا ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "محددة عبر {var}. تعرض {dev} للحاويات التي تبدأ بـ {flag}. تُطبَّق عند إعادة التشغيل.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "عرض {dev} داخل جهاز Linux الافتراضي لتتمكن الحاويات (Firecracker،‏ QEMU) من تشغيل أجهزة افتراضية مسرَّعة بالعتاد باستخدام {flag}. تُطبَّق عند إعادة التشغيل."
 }

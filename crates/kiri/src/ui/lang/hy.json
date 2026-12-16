@@ -2149,5 +2149,9 @@
   "Plugins": "Հավելվածներ",
   "Closed beta": "Փակ բետա",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Հավելվածները փակ բետա փորձարկման փուլում են։ Միացրեք սա՝ Կարգավորումներում Հավելվածները ցուցադրելու և տեղադրվածները օգտագործելու համար։ Եթե ինչ-որ բան խափանվի, խնդրում ենք հաղորդել։",
-  "Report a problem": "Հաղորդել խնդրի մասին"
+  "Report a problem": "Հաղորդել խնդրի մասին",
+  "Nested virtualization": "Ներդրված վիրտուալիզացիա",
+  "Unavailable on this Mac ({reason}).": "Անհասանելի է այս Mac-ում ({reason})։",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Սահմանված է {var}-ով։ Հասանելի է դարձնում {dev}-ը {flag}-ով գործարկված կոնտեյներներին։ Կիրառվում է վերագործարկումից հետո։",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Հասանելի դարձրեք {dev}-ը Linux VM-ում, որպեսզի կոնտեյներները (Firecracker, QEMU) կարողանան {flag}-ով գործարկել սարքային արագացմամբ VM-ներ։ Կիրառվում է վերագործարկումից հետո։"
 }

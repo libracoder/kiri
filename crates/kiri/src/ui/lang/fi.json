@@ -2149,5 +2149,9 @@
   "Plugins": "Laajennukset",
   "Closed beta": "Suljettu beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Laajennukset ovat suljetussa betatestauksessa. Ota tämä käyttöön, jotta Laajennukset näkyvät asetuksissa ja asennetut laajennukset toimivat. Jos jokin rikkoutuu, ilmoita siitä.",
-  "Report a problem": "Ilmoita ongelmasta"
+  "Report a problem": "Ilmoita ongelmasta",
+  "Nested virtualization": "Sisäkkäinen virtualisointi",
+  "Unavailable on this Mac ({reason}).": "Ei käytettävissä tässä Macissa ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Asetettu muuttujalla {var}. Jakaa {dev}-laitteen konteille, jotka käynnistetään valitsimella {flag}. Tulee voimaan uudelleenkäynnistyksessä.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Jaa {dev} Linux-virtuaalikoneessa, jotta kontit (Firecracker, QEMU) voivat ajaa laitteistokiihdytettyjä virtuaalikoneita valitsimella {flag}. Tulee voimaan uudelleenkäynnistyksessä."
 }

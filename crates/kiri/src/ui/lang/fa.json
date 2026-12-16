@@ -2149,5 +2149,9 @@
   "Plugins": "افزونه‌ها",
   "Closed beta": "بتای بسته",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "افزونه‌ها در آزمایش بتای بسته هستند. برای نمایش افزونه‌ها در تنظیمات و استفاده از افزونه‌های نصب‌شده این گزینه را روشن کنید. اگر چیزی خراب شد، لطفاً گزارش دهید.",
-  "Report a problem": "گزارش مشکل"
+  "Report a problem": "گزارش مشکل",
+  "Nested virtualization": "مجازی‌سازی تودرتو",
+  "Unavailable on this Mac ({reason}).": "در این Mac در دسترس نیست ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "توسط {var} تنظیم شده است. {dev} را برای کانتینرهای اجراشده با {flag} در دسترس قرار می‌دهد. پس از راه‌اندازی مجدد اعمال می‌شود.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "{dev} را درون VM لینوکس در دسترس قرار دهید تا کانتینرها (Firecracker، QEMU) بتوانند VMهای شتاب‌یافته با سخت‌افزار را با {flag} اجرا کنند. پس از راه‌اندازی مجدد اعمال می‌شود."
 }

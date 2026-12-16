@@ -46,6 +46,9 @@ pub struct Config {
     /// Attach a NAT network card (`eth0` in the guest) with this MAC address
     /// (`aa:bb:cc:dd:ee:ff`). A stable address keeps the DHCP lease stable.
     pub nat_mac: Option<String>,
+    /// Enable nested virtualization (EL2 / `/dev/kvm` in the guest) on Apple
+    /// Silicon M3+ / macOS 15+ (#1437).
+    pub nested_virtualization: bool,
 }
 
 #[derive(Debug)]
@@ -168,6 +171,7 @@ impl Vm {
                 share: cfg.share.clone(),
                 rosetta_tag: cfg.rosetta_tag.clone(),
                 nat_mac: cfg.nat_mac.clone(),
+                nested_virtualization: cfg.nested_virtualization,
             };
             match Self::start_once(attempt_cfg) {
                 Ok(vm) => return Ok(vm),
@@ -497,6 +501,40 @@ pub fn rosetta_installed() -> bool {
     false
 }
 
+/// Whether Apple's Virtualization.framework supports nested virtualization
+/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+).
+/// Uses a runtime selector check so macOS 12.3-14.x never crashes (#1437).
+pub fn nested_virtualization_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use objc2::ClassType;
+        // SAFETY: `respondsToSelector:` and `isNestedVirtualizationSupported`
+        // are class methods with no side effects.
+        unsafe {
+            let cls = VZGenericPlatformConfiguration::class();
+            let has_sel: bool = msg_send![cls, respondsToSelector: objc2::sel!(isNestedVirtualizationSupported)];
+            has_sel && VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Human-readable explanation when nested virtualization cannot be enabled on
+/// this Mac (#1437).
+pub fn nested_virtualization_unsupported_reason() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "requires Apple M3 or newer and macOS 15 or newer"
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        "requires Apple Silicon (M3 or newer) and macOS 15 or newer"
+    }
+}
+
 fn url(path: &std::path::Path) -> io::Result<Retained<NSURL>> {
     if !path.exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} not found", path.display())));
@@ -517,7 +555,17 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
 
         let conf = VZVirtualMachineConfiguration::new();
         conf.setBootLoader(Some(&boot));
-        conf.setPlatform(&VZGenericPlatformConfiguration::new());
+        let platform = VZGenericPlatformConfiguration::new();
+        if cfg.nested_virtualization {
+            if !nested_virtualization_supported() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("nested virtualization is not supported on this Mac ({})", nested_virtualization_unsupported_reason()),
+                ));
+            }
+            platform.setNestedVirtualizationEnabled(true);
+        }
+        conf.setPlatform(&platform);
         conf.setCPUCount(cfg.cpus);
         conf.setMemorySize(cfg.memory_mib * 1024 * 1024);
 

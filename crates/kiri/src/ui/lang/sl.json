@@ -2149,5 +2149,9 @@
   "Plugins": "Vtičniki",
   "Closed beta": "Zaprta beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Vtičniki so v zaprtem beta testiranju. Vklopite to možnost za prikaz Vtičnikov v Nastavitvah in uporabo nameščenih vtičnikov. Če kaj ne deluje, prijavite težavo.",
-  "Report a problem": "Prijavi težavo"
+  "Report a problem": "Prijavi težavo",
+  "Nested virtualization": "Vgnezdena virtualizacija",
+  "Unavailable on this Mac ({reason}).": "Ni na voljo na tem Macu ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Nastavljeno z {var}. Omogoči {dev} za vsebnike, zagnane z {flag}. Velja po ponovnem zagonu.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Omogoči {dev} v Linux VM, da lahko vsebniki (Firecracker, QEMU) z {flag} poganjajo strojno pospešene VM. Velja po ponovnem zagonu."
 }

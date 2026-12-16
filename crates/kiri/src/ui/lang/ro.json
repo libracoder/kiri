@@ -2149,5 +2149,9 @@
   "Plugins": "Pluginuri",
   "Closed beta": "Beta închis",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Pluginurile sunt în testare beta închisă. Activează această opțiune pentru a afișa Pluginuri în Setări și a folosi pluginurile instalate. Dacă ceva nu funcționează, raportează problema.",
-  "Report a problem": "Raportează o problemă"
+  "Report a problem": "Raportează o problemă",
+  "Nested virtualization": "Virtualizare imbricată",
+  "Unavailable on this Mac ({reason}).": "Indisponibil pe acest Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Setat prin {var}. Expune {dev} containerelor pornite cu {flag}. Se aplică la repornire.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Expune {dev} în VM-ul Linux astfel încât containerele (Firecracker, QEMU) să poată rula VM-uri accelerate hardware cu {flag}. Se aplică la repornire."
 }

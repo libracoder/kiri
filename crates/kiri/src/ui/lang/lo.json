@@ -2149,5 +2149,9 @@
   "Plugins": "ປລັກອິນ",
   "Closed beta": "ເບຕ້າປິດ",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "ປລັກອິນຢູ່ໃນການທົດສອບເບຕ້າປິດ. ເປີດອັນນີ້ເພື່ອສະແດງປລັກອິນໃນການຕັ້ງຄ່າ ແລະ ໃຊ້ປລັກອິນທີ່ຕິດຕັ້ງໄວ້. ຖ້າມີບັນຫາ ກະລຸນາລາຍງານ.",
-  "Report a problem": "ລາຍງານບັນຫາ"
+  "Report a problem": "ລາຍງານບັນຫາ",
+  "Nested virtualization": "ການຈຳລອງແບບຊ້ອນກັນ",
+  "Unavailable on this Mac ({reason}).": "ບໍ່ສາມາດໃຊ້ໄດ້ໃນ Mac ນີ້ ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "ກຳນົດໂດຍ {var}. ເປີດໃຊ້ {dev} ໃຫ້ຄອນເທນເນີທີ່ເລີ່ມດ້ວຍ {flag}. ມີຜົນຫຼັງຣີສະຕາດ.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "ເປີດໃຊ້ {dev} ພາຍໃນ Linux VM ເພື່ອໃຫ້ຄອນເທນເນີ (Firecracker, QEMU) ແລ່ນ VM ທີ່ເລັ່ງດ້ວຍຮາດແວໄດ້ດ້ວຍ {flag}. ມີຜົນຫຼັງຣີສະຕາດ."
 }

@@ -2149,5 +2149,9 @@
   "Plugins": "Tiện ích",
   "Closed beta": "Thử nghiệm kín",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Tiện ích đang trong giai đoạn thử nghiệm kín. Bật tùy chọn này để hiện Tiện ích trong Cài đặt và dùng các tiện ích đã cài. Nếu có lỗi, vui lòng báo lại.",
-  "Report a problem": "Báo cáo sự cố"
+  "Report a problem": "Báo cáo sự cố",
+  "Nested virtualization": "Ảo hóa lồng nhau",
+  "Unavailable on this Mac ({reason}).": "Không khả dụng trên máy Mac này ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Được đặt bởi {var}. Cung cấp {dev} cho các container khởi chạy với {flag}. Áp dụng khi khởi động lại.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Cung cấp {dev} trong Linux VM để các container (Firecracker, QEMU) có thể chạy VM tăng tốc phần cứng với {flag}. Áp dụng khi khởi động lại."
 }

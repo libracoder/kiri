@@ -2149,5 +2149,9 @@
   "Plugins": "Papildiniai",
   "Closed beta": "Uždara beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Papildiniai yra uždaroje beta versijoje. Įjunkite tai, kad Nustatymuose būtų rodomi Papildiniai ir galėtumėte naudoti įdiegtus papildinius. Jei kas nors sugestų, praneškite.",
-  "Report a problem": "Pranešti apie problemą"
+  "Report a problem": "Pranešti apie problemą",
+  "Nested virtualization": "Įdėtinė virtualizacija",
+  "Unavailable on this Mac ({reason}).": "Nepasiekiama šiame Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Nustatyta per {var}. Suteikia {dev} konteineriams, paleistiems su {flag}. Taikoma po paleidimo iš naujo.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Suteikite {dev} Linux VM viduje, kad konteineriai (Firecracker, QEMU) galėtų paleisti aparatine įranga spartinamas VM su {flag}. Taikoma po paleidimo iš naujo."
 }

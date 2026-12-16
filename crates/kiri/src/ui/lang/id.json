@@ -2149,5 +2149,9 @@
   "Plugins": "Plugin",
   "Closed beta": "Beta tertutup",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Plugin sedang dalam pengujian beta tertutup. Aktifkan ini untuk menampilkan Plugin di Pengaturan dan menggunakan plugin terpasang. Jika ada yang bermasalah, harap laporkan.",
-  "Report a problem": "Laporkan masalah"
+  "Report a problem": "Laporkan masalah",
+  "Nested virtualization": "Virtualisasi bersarang",
+  "Unavailable on this Mac ({reason}).": "Tidak tersedia di Mac ini ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Diatur oleh {var}. Menyediakan {dev} untuk kontainer yang dijalankan dengan {flag}. Berlaku setelah dimulai ulang.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Sediakan {dev} di dalam VM Linux agar kontainer (Firecracker, QEMU) dapat menjalankan VM berakselerasi perangkat keras dengan {flag}. Berlaku setelah dimulai ulang."
 }

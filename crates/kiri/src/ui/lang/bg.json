@@ -2149,5 +2149,9 @@
   "Plugins": "Приставки",
   "Closed beta": "Затворена бета",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Приставките са в затворен бета тест. Включете това, за да се показват Приставки в Настройки и да използвате инсталираните приставки. Ако нещо се повреди, моля съобщете.",
-  "Report a problem": "Докладвай проблем"
+  "Report a problem": "Докладвай проблем",
+  "Nested virtualization": "Вложена виртуализация",
+  "Unavailable on this Mac ({reason}).": "Не е налична на този Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Зададено от {var}. Предоставя {dev} на контейнери, стартирани с {flag}. Прилага се след рестарт.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Предоставете {dev} в Linux VM, за да могат контейнери (Firecracker, QEMU) да стартират хардуерно ускорени VM с {flag}. Прилага се след рестарт."
 }

@@ -29,7 +29,7 @@ done
 config=/src/kiri.config
 if [ "$KARCH" = x86_64 ]; then
   config=/tmp/kiri-x86_64.all.config
-  grep -vE '^CONFIG_(ARM|ARM64)_|^CONFIG_(RTC_DRV_PL031|PCI_HOST_GENERIC)=' /src/kiri.config > "$config"
+  grep -vE '^CONFIG_(ARM|ARM64)_|^CONFIG_(RTC_DRV_PL031|PCI_HOST_GENERIC|VIRTUALIZATION|KVM)=' /src/kiri.config > "$config"
   cat /src/kiri-x86_64.config >> "$config"
 fi
 make -s ARCH="$KARCH" CROSS_COMPILE="$cross" allnoconfig KCONFIG_ALLCONFIG="$config"

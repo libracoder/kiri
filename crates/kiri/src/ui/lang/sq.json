@@ -2149,5 +2149,9 @@
   "Plugins": "Shtojcat",
   "Closed beta": "Beta e mbyllur",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Shtojcat janë në testim beta të mbyllur. Aktivizoje këtë për të shfaqur Shtojcat te Cilësimet dhe për të përdorur shtojcat e instaluara. Nëse diçka prishet, të lutem raportoje.",
-  "Report a problem": "Raporto një problem"
+  "Report a problem": "Raporto një problem",
+  "Nested virtualization": "Virtualizim i ndërthurur",
+  "Unavailable on this Mac ({reason}).": "I padisponueshëm në këtë Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Caktuar nga {var}. Ekspozon {dev} për kontejnerët e nisur me {flag}. Zbatohet pas rinisjes.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Ekspozoni {dev} brenda VM-së Linux që kontejnerët (Firecracker, QEMU) të ekzekutojnë VM të përshpejtuara nga hardueri me {flag}. Zbatohet pas rinisjes."
 }

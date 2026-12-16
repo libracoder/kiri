@@ -2149,5 +2149,9 @@
   "Plugins": "Complementos",
   "Closed beta": "Beta cerrada",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Los complementos están en pruebas beta cerradas. Activa esta opción para mostrar Complementos en Ajustes y usar los instalados. Si algo falla, por favor repórtalo.",
-  "Report a problem": "Informar un problema"
+  "Report a problem": "Informar un problema",
+  "Nested virtualization": "Virtualización anidada",
+  "Unavailable on this Mac ({reason}).": "No disponible en este Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Definido por {var}. Expone {dev} a los contenedores iniciados con {flag}. Se aplica al reiniciar.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Expone {dev} dentro de la VM Linux para que los contenedores (Firecracker, QEMU) ejecuten VM aceleradas por hardware con {flag}. Se aplica al reiniciar."
 }

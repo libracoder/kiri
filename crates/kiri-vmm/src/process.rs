@@ -35,6 +35,7 @@ pub struct Config {
     pub share: Option<crate::Share>,
     pub rosetta_tag: Option<String>,
     pub nat_mac: Option<String>,
+    pub nested_virtualization: bool,
 }
 
 #[derive(Debug)]
@@ -85,6 +86,16 @@ pub type Handler = Box<dyn Fn(VsockStream) + Send + Sync>;
 /// Rosetta is a macOS feature.
 pub fn rosetta_installed() -> bool {
     false
+}
+
+/// On Linux/WSL2, containers use the host kernel's `/dev/kvm` directly.
+pub fn nested_virtualization_supported() -> bool {
+    Path::new("/dev/kvm").exists()
+}
+
+/// Explanation when `/dev/kvm` is absent on a Linux/WSL2 host.
+pub fn nested_virtualization_unsupported_reason() -> &'static str {
+    "/dev/kvm is not available on this host"
 }
 
 /// Watches the agent process: says when it exits, then runs the hook given

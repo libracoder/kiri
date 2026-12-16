@@ -2149,5 +2149,9 @@
   "Plugins": "플러그인",
   "Closed beta": "비공개 베타",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "플러그인은 비공개 베타 테스트 중입니다. 설정에 플러그인을 표시하고 설치된 플러그인을 사용하려면 켜세요. 문제가 발생하면 신고해 주세요.",
-  "Report a problem": "문제 신고"
+  "Report a problem": "문제 신고",
+  "Nested virtualization": "중첩 가상화",
+  "Unavailable on this Mac ({reason}).": "이 Mac에서는 사용할 수 없습니다({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var}로 설정됨. {flag}로 시작한 컨테이너에 {dev}를 노출합니다. 재시작 시 적용됩니다.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "컨테이너(Firecracker, QEMU)가 {flag}로 하드웨어 가속 VM을 실행할 수 있도록 Linux VM 내부에 {dev}를 노출합니다. 재시작 시 적용됩니다."
 }

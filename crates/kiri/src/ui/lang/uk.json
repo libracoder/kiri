@@ -2149,5 +2149,9 @@
   "Plugins": "Плагіни",
   "Closed beta": "Закрита бета",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Плагіни перебувають у закритому бета-тестуванні. Увімкніть це, щоб показувати Плагіни в Налаштуваннях і користуватися встановленими плагінами. Якщо щось зламається, повідомте про це.",
-  "Report a problem": "Повідомити про проблему"
+  "Report a problem": "Повідомити про проблему",
+  "Nested virtualization": "Вкладена віртуалізація",
+  "Unavailable on this Mac ({reason}).": "Недоступно на цьому Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Задано через {var}. Відкриває {dev} для контейнерів, запущених із {flag}. Застосовується після перезапуску.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Відкриває {dev} у Linux VM, щоб контейнери (Firecracker, QEMU) могли запускати ВМ з апаратним прискоренням через {flag}. Застосовується після перезапуску."
 }

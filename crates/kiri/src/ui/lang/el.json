@@ -2149,5 +2149,9 @@
   "Plugins": "Πρόσθετα",
   "Closed beta": "Κλειστή beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Τα πρόσθετα βρίσκονται σε κλειστή δοκιμή beta. Ενεργοποιήστε το για να εμφανίζονται τα Πρόσθετα στις Ρυθμίσεις και να χρησιμοποιείτε εγκατεστημένα πρόσθετα. Αν κάτι χαλάσει, αναφέρετέ το.",
-  "Report a problem": "Αναφορά προβλήματος"
+  "Report a problem": "Αναφορά προβλήματος",
+  "Nested virtualization": "Ένθετη εικονικοποίηση",
+  "Unavailable on this Mac ({reason}).": "Μη διαθέσιμο σε αυτό το Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Ορίστηκε από {var}. Εκθέτει το {dev} σε κοντέινερ που εκκινούν με {flag}. Εφαρμόζεται μετά από επανεκκίνηση.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Εκθέτει το {dev} μέσα στη Linux VM ώστε τα κοντέινερ (Firecracker, QEMU) να εκτελούν VM με επιτάχυνση υλικού μέσω {flag}. Εφαρμόζεται μετά από επανεκκίνηση."
 }

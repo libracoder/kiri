@@ -2149,5 +2149,9 @@
   "Plugins": "Eklentiler",
   "Closed beta": "Kapalı beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Eklentiler kapalı beta testindedir. Ayarlar bölümünde Eklentileri göstermek ve yüklü eklentileri kullanmak için bunu açın. Bir şey bozulursa lütfen bildirin.",
-  "Report a problem": "Sorun bildir"
+  "Report a problem": "Sorun bildir",
+  "Nested virtualization": "İç içe sanallaştırma",
+  "Unavailable on this Mac ({reason}).": "Bu Mac'te kullanılamıyor ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} tarafından ayarlandı. {flag} ile başlatılan konteynerlere {dev} erişimi sağlar. Yeniden başlatmada uygulanır.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "Konteynerlerin (Firecracker, QEMU) {flag} ile donanım hızlandırmalı VM çalıştırabilmesi için Linux VM içinde {dev} erişimi sağlayın. Yeniden başlatmada uygulanır."
 }

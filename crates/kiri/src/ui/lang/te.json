@@ -2149,5 +2149,9 @@
   "Plugins": "ప్లగిన్లు",
   "Closed beta": "క్లోజ్డ్ బీటా",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "ప్లగిన్లు క్లోజ్డ్ బీటా పరీక్షలో ఉన్నాయి. సెట్టింగ్లలో ప్లగిన్లను చూపించడానికి మరియు ఇన్‌స్టాల్ చేసిన ప్లగిన్లను ఉపయోగించడానికి దీన్ని ఆన్ చేయండి. ఏదైనా పనిచేయకపోతే దయచేసి నివేదించండి.",
-  "Report a problem": "సమస్యను నివేదించండి"
+  "Report a problem": "సమస్యను నివేదించండి",
+  "Nested virtualization": "నెస్టెడ్ వర్చువలైజేషన్",
+  "Unavailable on this Mac ({reason}).": "ఈ Mac లో అందుబాటులో లేదు ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} ద్వారా సెట్ చేయబడింది. {flag} తో ప్రారంభించిన కంటైనర్లకు {dev} ను అందిస్తుంది. రీస్టార్ట్ తర్వాత వర్తిస్తుంది.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Applies on restart.": "కంటైనర్లు (Firecracker, QEMU) {flag} తో హార్డ్‌వేర్-వేగవంతమైన VM లను నడపడానికి Linux VM లోపల {dev} ను అందించండి. రీస్టార్ట్ తర్వాత వర్తిస్తుంది."
 }
