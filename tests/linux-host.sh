@@ -165,6 +165,11 @@ $D cp "$(dirname "$0")/start-stall.sh" "$N":/start-stall.sh >/dev/null
 # Here the engine's own root is the test's: a copy into the container while
 # it is still starting must not land in it.
 t start-stall-exec "pass:" "sh /start-stall.sh cp"
+# A pause or commit can freeze a container just as an exec enters it. That
+# exec waits for the thaw, but the engine must not: it kept every other
+# container waiting for 2 s. Frozen here behind the engine's back, so the
+# exec always meets it.
+t exec-frozen-no-stall "others=ok thawed" "docker rm -f frz-a frz-b >/dev/null 2>&1; a=\$(docker run -d --name frz-a alpine sleep 300); docker run -d --name frz-b alpine sleep 300 >/dev/null; cg=\$(find /sys/fs/cgroup -type d -name \"*\$a*\" | head -1); now() { read -r up _ </proc/uptime; echo \$((\${up%.*} * 1000 + 1\${up#*.} * 10 - 1000)); }; echo 1 > \$cg/cgroup.freeze; docker exec frz-a echo thawed >/tmp/frz.out 2>&1 & sleep 0.3; s=\$(now); docker exec frz-b true; ms=\$((\$(now) - s)); echo 0 > \$cg/cgroup.freeze; wait; [ \$ms -lt 1000 ] && printf 'others=ok ' || printf 'others=%sms ' \$ms; cat /tmp/frz.out; docker rm -f frz-a frz-b >/dev/null"
 t memory-limit "67108864" "docker run --rm --memory 64m alpine cat /sys/fs/cgroup/memory.max"
 # A working directory through one of the agent's descriptors is refused, and
 # before that nothing is made outside the container: the missing directory
