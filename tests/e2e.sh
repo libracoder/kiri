@@ -1359,6 +1359,10 @@ only mac code bind-dir-rename 0 env D="$D" bash "$(dirname "$0")/bind-dir-rename
 # A listing returns every entry that stays put exactly once while others in the
 # directory change (Apple's virtiofs server numbers entries per open handle).
 only mac code bind-readdir-churn 0 env D="$D" bash "$(dirname "$0")/bind-readdir-churn.sh"
+# Fast bind mount optimizations (no_flush, no_statx, SB_NOSEC/S_NOSEC,
+# FSEvents-backed cache lease) preserve mmap close flush, host edit/dir
+# coherence, and SQLite commit durability (#1043, #1044, #1441).
+only mac code bind-fast-cache 0 env D="$D" bash "$(dirname "$0")/bind-fast-cache.sh"
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and

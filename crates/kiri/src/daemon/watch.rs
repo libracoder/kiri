@@ -34,6 +34,17 @@ const KEEP_RECENT: Duration = Duration::from_secs(3);
 const LATENCY: f64 = 0.05;
 /// At most this many lines per message to the guest.
 const BATCH: usize = 512;
+/// How often to renew the guest's FSEvents-backed bind-mount cache lease
+/// (guest kernel lease lasts 15 s; renewing every 5 s leaves wide headroom).
+const LEASE_RENEW: Duration = Duration::from_secs(5);
+const LEASE_LINE: &str = "L\t/mnt/mac";
+const EXPIRE_LINE: &str = "E\t/mnt/mac";
+
+/// Set `KIRI_NO_BIND_CACHE=1` to keep Apple's 1 s virtiofs TTL and per-open
+/// GETATTR even while FSEvents watches are active.
+fn bind_cache_enabled() -> bool {
+    std::env::var_os("KIRI_NO_BIND_CACHE").is_none_or(|v| v.is_empty() || v == "0")
+}
 
 static WAKE: OnceLock<Mutex<Option<Sender<Vec<(String, u32)>>>>> = OnceLock::new();
 
@@ -76,10 +87,14 @@ fn run(engine: Weak<Engine>) {
     let mut roots: Vec<Root> = Vec::new();
     let mut recent: HashMap<String, Instant> = HashMap::new();
     let mut known = Known::new();
+    let mut lease_sent_at: Option<Instant> = None;
     loop {
         let Some(e) = engine.upgrade() else { return };
         let now = active_sources(e.mac_bind_sources(), &mut recent, Instant::now());
+        let cache_on = bind_cache_enabled();
+        let mut roots_added = false;
         if !roots.iter().map(|r| &r.path).eq(now.iter()) {
+            roots_added = now.iter().any(|p| !roots.iter().any(|r| &r.path == p));
             // The new stream picks up where the old one stopped, so changes
             // made in between are not lost; Known is kept with it.
             let last = stream.as_ref().map_or(0, Stream::last_id);
@@ -98,13 +113,41 @@ fn run(engine: Weak<Engine>) {
                 stream = Stream::start(&dirs, roots.clone(), tx.clone(), since, cur).inspect_err(|err| crate::diag::warn!("could not watch bind mounts for changes", error = err)).ok();
             }
         }
+        if let Some(vm) = e.awake_link() {
+            if stream.is_some() && !roots.is_empty() && cache_on {
+                if roots_added {
+                    // Expire any stale pre-watch dentries/attrs for newly added
+                    // bind roots, then grant the FSEvents-backed cache lease.
+                    let batch = [EXPIRE_LINE.to_owned(), LEASE_LINE.to_owned()];
+                    if vm.fs_events(&batch).is_ok() {
+                        lease_sent_at = Some(Instant::now());
+                    }
+                } else if lease_sent_at.is_none_or(|t| t.elapsed() >= LEASE_RENEW) {
+                    let batch = [LEASE_LINE.to_owned()];
+                    if vm.fs_events(&batch).is_ok() {
+                        lease_sent_at = Some(Instant::now());
+                    }
+                }
+            } else if lease_sent_at.take().is_some() {
+                let batch = [EXPIRE_LINE.to_owned()];
+                let _ = vm.fs_events(&batch);
+            }
+        } else {
+            lease_sent_at = None;
+        }
         drop(e);
         let first = match rx.recv_timeout(RESCAN) {
             Ok(events) => events,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let lines = lines(first, &rx, &roots, &mut known);
+        let (mut lines, lost) = lines_with_lost(first, &rx, &roots, &mut known);
+        if lost && cache_on && stream.is_some() {
+            lines.insert(0, EXPIRE_LINE.to_owned());
+            lines.push(LEASE_LINE.to_owned());
+        } else if lost {
+            lines.insert(0, EXPIRE_LINE.to_owned());
+        }
         if lines.is_empty() || stream.is_none() {
             continue;
         }
@@ -112,6 +155,9 @@ fn run(engine: Weak<Engine>) {
         if let Some(vm) = e.awake_link() {
             for chunk in lines.chunks(BATCH) {
                 let _ = vm.fs_events(chunk);
+            }
+            if lost && cache_on {
+                lease_sent_at = Some(Instant::now());
             }
         }
     }
@@ -130,14 +176,18 @@ fn watch_dirs(roots: &[String]) -> Vec<String> {
 }
 
 /// This batch and whatever else is already waiting, as guest lines: each
-/// path looked at once, however many times it changed.
-fn lines(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[Root], known: &mut Known) -> Vec<String> {
+/// path looked at once, however many times it changed. Also reports whether
+/// FSEvents signalled lost events in this batch so the caller can bump the
+/// guest dentry epoch.
+fn lines_with_lost(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[Root], known: &mut Known) -> (Vec<String>, bool) {
     let mut order = Vec::new();
     let mut flags: HashMap<String, u32> = HashMap::new();
     let mut rescan = Vec::new();
+    let mut lost = false;
     for (path, f) in first.into_iter().chain(rx.try_iter().flatten()) {
         // FSEvents lost changes under `path`: look at the files themselves.
         if f & flag::LOST != 0 {
+            lost = true;
             rescan.push(path.clone());
         }
         let Some(path) = under(&path, roots) else { continue };
@@ -166,7 +216,7 @@ fn lines(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[
             out.push(format!("{op}\t{guest}"));
         }
     }
-    out
+    (out, lost)
 }
 
 /// Where a new stream starts: after the last event the old one delivered,
@@ -867,5 +917,16 @@ mod tests {
         assert_eq!(super::active_sources(Vec::new(), &mut recent, t0 + std::time::Duration::from_millis(50)), vec!["/tmp/d"]);
         // Expired past KEEP_RECENT (3 s): dropped.
         assert!(super::active_sources(Vec::new(), &mut recent, t0 + std::time::Duration::from_secs(4)).is_empty());
+    }
+
+    #[test]
+    fn lost_events_flag_triggers_epoch_invalidation() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<(String, u32)>>();
+        let mut known = Known::new();
+        let roots = [root("/tmp/no-such-watch-dir", false, 0)];
+        let (_, lost_normal) = super::lines_with_lost(vec![("/tmp/no-such-watch-dir/a".into(), flag::CREATED)], &rx, &roots, &mut known);
+        assert!(!lost_normal);
+        let (_, lost_dropped) = super::lines_with_lost(vec![("/tmp/no-such-watch-dir".into(), flag::KERNEL_DROPPED)], &rx, &roots, &mut known);
+        assert!(lost_dropped);
     }
 }

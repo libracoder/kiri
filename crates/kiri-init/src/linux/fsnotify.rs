@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 
 /// Where the Mac's filesystem is mounted in the VM (mod.rs).
 const MAC: &str = "/mnt/mac/";
+const MAC_ROOT: &str = "/mnt/mac";
 const PROC: &str = "/proc/kiri-fsnotify";
 /// Lines waiting to be raised; past this, new ones are dropped (a watcher
 /// that missed a change in a storm hears of the next one).
@@ -167,9 +168,11 @@ fn valid_for<'a>(lines: impl Iterator<Item = &'a str>, automount_root: &'a str) 
         let (op, path) = line.split_once('\t')?;
         let no_bad_chars = !path.contains(['\n', '\r', '\0']) && !path.split('/').any(|part| part == "..");
         let is_mac = path.starts_with(MAC) && path.len() > MAC.len();
+        let is_mac_root = path == MAC_ROOT;
         let is_wsl = split_wsl_drive_path(path, automount_root).is_some();
         let ok = no_bad_chars && match op {
             "C" | "M" | "A" | "D" => is_mac || is_wsl,
+            "L" | "E" => is_mac_root,
             "P" | "U" => is_wsl,
             _ => false,
         };
@@ -572,6 +575,15 @@ mod tests {
 
         let lines = [format!("P\t{}", p("")), "P\t/mnt/mac/Users/a".to_owned(), format!("U\t{}", p(""))];
         assert_eq!(valid_for(lines.iter().map(String::as_str), &root).count(), 2);
+        let lease_lines = [
+            "L\t/mnt/mac",
+            "E\t/mnt/mac",
+            "L\t/mnt/mac/Users/a",
+            "E\t/mnt/c/proj",
+            "L\t/etc",
+        ];
+        let accepted: Vec<String> = valid_for(lease_lines.into_iter(), &root).collect();
+        assert_eq!(accepted, vec!["L\t/mnt/mac\n", "E\t/mnt/mac\n"]);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&outside);
     }
