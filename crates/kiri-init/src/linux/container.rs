@@ -274,7 +274,10 @@ impl Process {
             Root::Starting => {}
         }
         let cgroup = self.teardown.as_ref().map(|t| t.cgroup.clone());
-        let frozen = cgroup.as_ref().is_some_and(|c| super::cgroup::freeze(c, true).is_ok());
+        let already_frozen = cgroup
+            .as_ref()
+            .is_some_and(|c| fs::read_to_string(c.join("cgroup.freeze")).ok().is_some_and(|s| s.trim() == "1"));
+        let frozen = !already_frozen && cgroup.as_ref().is_some_and(|c| super::cgroup::freeze(c, true).is_ok());
         match self.root() {
             Root::Ended => {}
             Root::Starting if self.filling => {

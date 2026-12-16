@@ -1036,11 +1036,14 @@ impl VmLink {
     #[allow(clippy::too_many_arguments)]
     pub fn exec(&self, container_id: &str, exec_id: &str, argv: &[String], env: &[String], cwd: &str, user: &str, flags: u32, caps: u64, opts: &[String]) -> io::Result<u32> {
         self.rpc.windows.open(exec_id);
-        // `container::exec` inside `kiri-init` can wait past `FAST_CALL_TIMEOUT`
-        // under heavy CPU/disk load (`PID_WAIT` + `TTY_READY_WAIT` + `REPORT_WAIT`),
-        // so treat `Exec` as a long call rather than tearing down the agent (#1444).
+        // `container::exec` inside `kiri-init` can take up to `PID_WAIT` +
+        // `TTY_READY_WAIT` + `REPORT_WAIT` (~30 s) under heavy CPU/disk load,
+        // so give `Exec` twice the fast timeout (plus active-FIFO extension)
+        // WITHOUT marking it `is_long` (so steady healthcheck exec streams
+        // never stretch unrelated fast calls to 600 s and mask a wedged agent) (#1444).
         let r = self
-            .call_long("Exec", |o| kiri_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts), None)
+            .rpc
+            .call_with("Exec", self.rpc.fast_timeout * 2, false, |o| kiri_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts), None)
             .and_then(started)
             .map(|(pid, _)| pid);
         if r.is_err() {
