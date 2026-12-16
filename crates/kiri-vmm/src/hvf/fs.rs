@@ -726,9 +726,26 @@ impl VirtioFs {
                 }
                 let name = validate_name(body)?;
                 let child = self.resolve_child(nodeid, name)?;
+                let st_before = lstat_path(&child).ok();
                 let cs = cstr_path(&child)?;
                 if unsafe { libc::unlink(cs.as_ptr()) } != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                if st_before.is_none_or(|st| st.st_nlink <= 1) {
+                    let mut dead_keys = Vec::new();
+                    for (&ino, e) in self.inodes.iter_mut() {
+                        if !e.dead && e.path == child {
+                            e.dead = true;
+                            if let Some(k) = e.host_key {
+                                dead_keys.push((k, ino));
+                            }
+                        }
+                    }
+                    for (k, ino) in dead_keys {
+                        if self.host_to_ino.get(&k) == Some(&ino) {
+                            self.host_to_ino.remove(&k);
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -741,6 +758,20 @@ impl VirtioFs {
                 let cs = cstr_path(&child)?;
                 if unsafe { libc::rmdir(cs.as_ptr()) } != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                let mut dead_keys = Vec::new();
+                for (&ino, e) in self.inodes.iter_mut() {
+                    if !e.dead && (e.path == child || e.path.starts_with(&child)) {
+                        e.dead = true;
+                        if let Some(k) = e.host_key {
+                            dead_keys.push((k, ino));
+                        }
+                    }
+                }
+                for (k, ino) in dead_keys {
+                    if self.host_to_ino.get(&k) == Some(&ino) {
+                        self.host_to_ino.remove(&k);
+                    }
                 }
                 Ok(())
             }
@@ -763,7 +794,9 @@ impl VirtioFs {
                 }
                 let unsupported = flags & !(LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE);
                 if unsupported != 0 {
-                    return Err(LINUX_ENOSYS);
+                    // Return EINVAL (not ENOSYS) so the Linux FUSE client does
+                    // not permanently disable FUSE_RENAME2 for the whole mount.
+                    return Err(LINUX_EINVAL);
                 }
                 if (flags & LINUX_RENAME_NOREPLACE != 0) && (flags & LINUX_RENAME_EXCHANGE != 0) {
                     return Err(LINUX_EINVAL);
@@ -773,6 +806,9 @@ impl VirtioFs {
                 let newname = validate_name(parts.next().ok_or(LINUX_EINVAL)?)?;
                 let old_path = self.resolve_child(nodeid, oldname)?;
                 let new_path = self.resolve_child(newdir, newname)?;
+                let old_st = lstat_path(&old_path).ok();
+                let new_st = lstat_path(&new_path).ok();
+                let same_inode = matches!((old_st, new_st), (Some(a), Some(b)) if a.st_dev == b.st_dev && a.st_ino == b.st_ino);
                 let old_cs = cstr_path(&old_path)?;
                 let new_cs = cstr_path(&new_path)?;
                 let rc = if flags != 0 {
@@ -789,6 +825,11 @@ impl VirtioFs {
                 };
                 if rc != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                if same_inode && (flags & LINUX_RENAME_EXCHANGE == 0) {
+                    // POSIX rename between two hard links to the same file is a no-op;
+                    // keep the live inode untouched.
+                    return Ok(());
                 }
                 if flags & LINUX_RENAME_EXCHANGE != 0 {
                     for e in self.inodes.values_mut() {
@@ -1571,6 +1612,35 @@ mod tests {
         assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ENOENT);
         let rep = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 28, b_ino, &[0u8; 16])).unwrap();
         assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+
+        // 7. Unsupported RENAME2 flag returns -EINVAL (never -ENOSYS, which would disable rename2).
+        let rep = fs.handle_fuse(&make_hdr(FUSE_RENAME2, 29, proj_ino, &make_rename2(proj_ino, 0x80, b"b.txt", b"c.txt"))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EINVAL);
+
+        // 8. Renaming between two hard links to the same inode is a no-op and keeps the inode live.
+        std::fs::hard_link(dir.join("b.txt"), dir.join("b_hl.txt")).unwrap();
+        let rep = fs.handle_fuse(&make_hdr(FUSE_RENAME2, 30, proj_ino, &make_rename2(proj_ino, 0, b"b.txt", b"b_hl.txt"))).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 31, b_ino, &[0u8; 16])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        std::fs::remove_file(dir.join("b_hl.txt")).unwrap();
+
+        // 9. UNLINK marks the unlinked file's node dead so a new file at the same path cannot alias it.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_UNLINK, 32, proj_ino, b"b.txt\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        std::fs::write(dir.join("b.txt"), b"recreated").unwrap();
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 33, b_ino, &[0u8; 16])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ENOENT);
+
+        // 10. RMDIR marks the removed directory's node dead.
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 34, proj_ino, b"sub\0")).unwrap();
+        let sub_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_RMDIR, 35, proj_ino, b"sub\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let rep = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 36, sub_ino, &[0u8; 16])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ENOENT);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
