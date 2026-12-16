@@ -35,10 +35,9 @@ t() {
   local got; got=$($D exec "$N" sh -c "export DOCKER_HOST=unix:///root/.kiri/run/docker.sock; $*" 2>&1 | tr -d '\r')
   if [[ "$got" == *"$want"* ]]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); printf '  FAIL %s\n    want: %s\n    got:  %s\n' "$name" "$want" "$(echo "$got" | head -3)"; kiri_guard "$name"; fi
 }
+# t, for output got elsewhere than the engine's container.
 check() {
-  local name=$1 want=$2; shift 2
-  local got; got=$("$@" 2>&1 | tr -d '\r')
-  if [[ "$got" == *"$want"* ]]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); printf '  FAIL %s\n    want: %s\n    got:  %s\n' "$name" "$want" "$(echo "$got" | head -3)"; kiri_guard "$name"; fi
+  if [[ "$3" == *"$2"* ]]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); printf '  FAIL %s\n    want: %s\n    got:  %s\n' "$1" "$2" "$(echo "$3" | head -3)"; kiri_guard "$1"; fi
 }
 t server-os "linux" "docker version --format '{{.Server.Os}}'"
 # NCPU is the CPUs the engine may run on, as dockerd counts them (#659): it
@@ -301,11 +300,13 @@ t crash-kill "killed" "kill -9 \$(ps -o pid,ppid,comm | awk '\$2 == 1 && \$3 == 
 t crash-rm-unblocks "255" "for i in \$(seq 50); do [ -f /tmp/cr-rm-rc ] && break; sleep 0.1; done; cat /tmp/cr-rm-rc 2>/dev/null || echo hung"
 t crash-recovers "cr-always=true cr-unless-stopped=true cr-no=false cr-user=false" "sleep 4; for c in cr-always cr-unless-stopped cr-no cr-user; do printf '%s=%s ' \$c \$(docker inspect -f '{{.State.Running}}' \$c); done"
 t crash-restart-count "1 1" "echo \$(docker inspect -f '{{.RestartCount}}' cr-always cr-unless-stopped)"
-check crash-logs-reason "reason=" sh -c "$D logs \"$N\" 2>&1 | grep 'stopped unexpectedly' | tail -1"
+check crash-logs-reason "reason=" "$($D logs "$N" 2>&1 | grep 'stopped unexpectedly' | tail -1 | tr -d '\r')"
 # 15 parallel containers with concurrent exec + stats + --rm churn and a kill
 # during volume fill must complete without disconnecting the agent link (#1444).
+_p15_disc_before=$($D logs "$N" 2>&1 | grep -c 'disconnecting guest agent link' || true)
 t parallel-15-load "ok 15 exec 15 churn 10" "pids=''; for i in \$(seq 15); do (docker run -d --rm --name p15-\$i alpine sleep 30 >/dev/null 2>&1) & pids=\"\$pids \$!\"; done; ok=0; for p in \$pids; do wait \$p && ok=\$((ok+1)); done; epids=''; for i in \$(seq 15); do (docker exec p15-\$i sh -c 'echo ok' >/dev/null 2>&1) & epids=\"\$epids \$!\"; done; cpids=''; for i in \$(seq 10); do (docker run --rm --name p15v-c-\$i -v p15v-\$i:/usr alpine true >/dev/null 2>&1) & cpids=\"\$cpids \$!\"; done; (docker run -d --name p15-fill -v p15fill:/usr alpine sleep 5 >/dev/null 2>&1 & fstart=\$!; sleep 0.05; docker kill p15-fill >/dev/null 2>&1 || true; wait \$fstart >/dev/null 2>&1 || true) & fpid=\$!; for i in \$(seq 5); do docker stats --no-stream >/dev/null 2>&1 || true; done; eok=0; for p in \$epids; do wait \$p && eok=\$((eok+1)); done; cok=0; for p in \$cpids; do wait \$p && cok=\$((cok+1)); done; wait \$fpid || true; docker rm -f p15-fill \$(for i in \$(seq 15); do printf 'p15-%s ' \$i; done) >/dev/null 2>&1 || true; docker volume rm p15fill \$(for i in \$(seq 10); do printf 'p15v-%s ' \$i; done) >/dev/null 2>&1 || true; echo \"ok \$ok exec \$eok churn \$cok\""
-check parallel-15-no-disconnect "disconnects=0" sh -c "c=\$($D logs \"$N\" 2>&1 | grep -c 'disconnecting guest agent link' || true); echo disconnects=\$c"
+_p15_disc_after=$($D logs "$N" 2>&1 | grep -c 'disconnecting guest agent link' || true)
+check parallel-15-no-disconnect "disconnects=0" "disconnects=$((_p15_disc_after - _p15_disc_before))"
 # Removing a container the crash stopped, or one never started, deletes its
 # writable layer from the engine's disk.
 t crash-rm-frees-layer "gone" "id=\$(docker inspect -f '{{.Id}}' cr-no); docker rm cr-no >/dev/null; for i in \$(seq 20); do test -e /var/lib/kiri/containers/\$id || break; sleep 0.1; done; test -e /var/lib/kiri/containers/\$id && echo kept || echo gone"
@@ -1141,10 +1142,6 @@ $D rm -f "$N" >/dev/null
 # mapped to root, 65536 ids, so /proc/self/uid_map is not "0 0 4294967295")
 # with its own mount and network namespaces.
 U="$N-userns"
-# t, for output got elsewhere than the engine's container.
-check() {
-  if [[ "$3" == *"$2"* ]]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); printf '  FAIL %s\n    want: %s\n    got:  %s\n' "$1" "$2" "$(echo "$3" | head -3)"; kiri_guard "$1"; fi
-}
 $D rm -f "$U" >/dev/null 2>&1
 $D run -d --name "$U" --privileged --tmpfs /run -v "$BIN:/opt/kiri:ro" alpine sleep 1d >/dev/null
 $D exec "$U" sh -c 'apk add -q util-linux-misc python3 docker-cli >/dev/null 2>&1'
