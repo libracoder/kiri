@@ -612,7 +612,11 @@ fn main() -> ExitCode {
         Some(Command::Setup(rest)) => setup_win::run(rest),
         #[cfg(any(unix, windows))]
         // A plugin's way to share (`kiri share web --FLAG`), or Kiri Share.
-        Some(Command::Share(rest)) => plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest))),
+        Some(Command::Share(rest)) => {
+            #[cfg(unix)]
+            daemon::raise_open_files();
+            plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest)))
+        }
         #[cfg(unix)]
         Some(Command::Start(rest)) => {
             if !rest.is_empty() {
@@ -667,7 +671,11 @@ fn main() -> ExitCode {
                 println!("{UI_USAGE}");
                 Ok(())
             }
-            Ok(Some((start, view))) => ui::run(start, view),
+            Ok(Some((start, view))) => {
+                #[cfg(unix)]
+                daemon::raise_open_files();
+                ui::run(start, view)
+            }
             Err(e) => Err(e),
         },
         Some(Command::StarPromptInvalid) if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) => {
@@ -718,6 +726,7 @@ fn main() -> ExitCode {
         // Opening Kiri.app: set up on first launch, then the window.
         #[cfg(target_os = "macos")]
         None if args.is_empty() && setup::launched_from_app() => {
+            daemon::raise_open_files();
             setup::first_launch();
             ui::run(true, None)
         }
