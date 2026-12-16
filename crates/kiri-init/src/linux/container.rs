@@ -2115,7 +2115,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         reap(pid);
         e
     })?;
-    if let Some(why) = status.and_then(|s| exec_refused(s.as_raw_fd(), EXEC_STATUS_WAIT)) {
+    if let Some(why) = status.and_then(|s| exec_refused(s.as_raw_fd(), EXEC_STATUS_WAIT, || super::cgroup::is_frozen(cgroup))) {
         // It said why and exited: reaped here, as it never becomes a Process.
         reap(pid);
         return Err(io::Error::other(Refused(why)));
@@ -2159,14 +2159,18 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
 
 /// How long an exec's start waits for its child to reach its execve (see
 /// `Prepared::exec_status`), which takes a few milliseconds. Past that
-/// (a frozen cgroup, a stalled /etc/passwd) the start goes on, and a
-/// failure after it is reported on the exec's stderr, as before.
+/// (a stalled /etc/passwd) the start goes on, and a failure after it is
+/// reported on the exec's stderr, as before. The agent serves no other
+/// container meanwhile, so a container frozen under the exec (a `docker
+/// pause` or `commit` that came at the same moment) ends the wait at once.
 const EXEC_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often that wait looks whether the container is frozen.
+const EXEC_FROZEN_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// What an exec's child said on its status pipe (`fd`, the read end)
 /// before it failed: None once the pipe closed at its execve, or when it
-/// says nothing within `wait`.
-fn exec_refused(fd: RawFd, wait: std::time::Duration) -> Option<String> {
+/// says nothing within `wait`, or while the container is `frozen`.
+fn exec_refused(fd: RawFd, wait: std::time::Duration, frozen: impl Fn() -> bool) -> Option<String> {
     let deadline = std::time::Instant::now() + wait;
     let mut said = Vec::new();
     let mut buf = [0u8; 1024];
@@ -2174,8 +2178,11 @@ fn exec_refused(fd: RawFd, wait: std::time::Duration) -> Option<String> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd. Rounded up: poll counts whole milliseconds.
-        let n = unsafe { libc::poll(&mut pfd, 1, left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32) };
+        let n = unsafe { libc::poll(&mut pfd, 1, left.min(EXEC_FROZEN_CHECK).as_micros().div_ceil(1000) as i32) };
         if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n == 0 && !left.is_zero() && !frozen() {
             continue;
         }
         if n <= 0 {
@@ -7808,14 +7815,14 @@ mod tests {
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         drop(w);
         wait_all_writers_gone(r.as_raw_fd());
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
         let (r, w) = super::sys::pipe().unwrap();
         drop(w);
         wait_all_writers_gone(r.as_raw_fd());
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None, "closed at its execve");
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None, "closed at its execve");
         let (r, _w) = super::sys::pipe().unwrap();
         let begun = std::time::Instant::now();
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None, "still on its way");
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None, "still on its way");
         assert!(begun.elapsed() >= wait);
         // Only a refusal counts: anything else is the program's to report.
         let (r, w) = super::sys::pipe().unwrap();
@@ -7824,7 +7831,28 @@ mod tests {
         unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) };
         drop(w);
         wait_all_writers_gone(r.as_raw_fd());
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None);
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None);
+    }
+
+    /// An exec whose container is frozen under it cannot reach its execve:
+    /// the agent stops waiting for it rather than keep every other container
+    /// waiting too. What the child said before that still counts.
+    #[test]
+    fn an_exec_into_a_frozen_container_is_not_waited_for() {
+        use std::os::fd::AsRawFd;
+        let wait = std::time::Duration::from_secs(30);
+        let (r, w) = super::sys::pipe().unwrap();
+        let begun = std::time::Instant::now();
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || true), None);
+        // Frozen only after the wait began.
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || begun.elapsed() > std::time::Duration::from_millis(100)), None);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", begun.elapsed());
+        let said = format!("{}no such user\n", super::sys::START_REFUSED);
+        // SAFETY: writing a valid buffer to a pipe we own.
+        assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
+        drop(w);
+        wait_all_writers_gone(r.as_raw_fd());
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || true).as_deref(), Some("no such user"));
     }
 
     /// A container whose command is on no `$PATH` directory fails its start
@@ -8029,7 +8057,7 @@ mod tests {
             assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
             assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == want_code, "status={st:#x}");
             assert_eq!(
-                super::exec_refused(status_r.as_raw_fd(), std::time::Duration::from_millis(200)).as_deref(),
+                super::exec_refused(status_r.as_raw_fd(), std::time::Duration::from_millis(200), || false).as_deref(),
                 Some("exec: \"/x\": refused")
             );
         }
