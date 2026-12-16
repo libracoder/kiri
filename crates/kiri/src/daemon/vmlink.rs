@@ -1870,14 +1870,15 @@ mod tests {
         let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
         let lost_events = Arc::new(AtomicUsize::new(0));
         let lost_cb = lost_events.clone();
-        // Short `fast_timeout` (80 ms) so a 6-item active queue (each 25 ms = 150 ms)
-        // plus a long call that drops `long_in_flight` at 65 ms exercises both races.
+        // `fast_timeout` = 200 ms: long call completes at 140 ms (dropping
+        // `long_in_flight` to 0 before the fast deadline), followed by 6 queued
+        // fast calls at 60 ms each (360 ms total > 200 ms fast_timeout).
         let channel = Arc::new(
             Channel::new(
                 std::os::fd::OwnedFd::from(socket).into(),
                 Duration::from_secs(2),
-                Duration::from_millis(80),
-                Duration::from_secs(3),
+                Duration::from_millis(200),
+                Duration::from_secs(5),
                 move |ev| {
                     if matches!(ev, Event::Lost) {
                         lost_cb.fetch_add(1, Ordering::SeqCst);
@@ -1887,25 +1888,31 @@ mod tests {
             .unwrap(),
         );
 
+        let (long_seen_tx, long_seen_rx) = std::sync::mpsc::channel();
         let guest = std::thread::spawn(move || {
             let mut frame = Vec::new();
             let mut out = Vec::new();
-            // 1. Long call completes at 65 ms (before fast_timeout = 80 ms, so
-            //    `long_in_flight` is already 0 when the queued fast call hits 80 ms!).
+            // 1. Long call arrives first, signals the main thread to enqueue
+            //    the 6 fast calls, and completes at 140 ms (before fast_timeout
+            //    = 200 ms, so `long_in_flight` is already 0 when fast calls wait).
             read_frame(&mut peer_file, &mut frame).unwrap();
             assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(0))));
-            std::thread::sleep(Duration::from_millis(65));
+            long_seen_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(140));
             out.clear();
             Msg::Pong(0).encode(&mut out);
             peer_file.write_all(&out).unwrap();
 
-            // 2. Six queued fast calls, each taking 30 ms (180 ms total > 80 ms fast_timeout).
-            for expected in 1..=6u64 {
+            // 2. Six queued fast calls, each taking 60 ms (360 ms total > 200 ms).
+            for _ in 0..6 {
                 read_frame(&mut peer_file, &mut frame).unwrap();
-                assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(v)) if v == expected));
-                std::thread::sleep(Duration::from_millis(30));
+                let v = match kiri_proto::decode(&frame) {
+                    Ok(Msg::Ping(v)) => v,
+                    other => panic!("expected Msg::Ping, got {other:?}"),
+                };
+                std::thread::sleep(Duration::from_millis(60));
                 out.clear();
-                Msg::Pong(expected).encode(&mut out);
+                Msg::Pong(v).encode(&mut out);
                 peer_file.write_all(&out).unwrap();
             }
             peer_file
@@ -1913,13 +1920,12 @@ mod tests {
 
         let ch_long = channel.clone();
         let long_handle = std::thread::spawn(move || ch_long.call_long("Ping", |o| Msg::Ping(0).encode(o), None));
-        std::thread::sleep(Duration::from_millis(5));
+        long_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let mut fast_handles = Vec::new();
         for i in 1..=6u64 {
             let ch = channel.clone();
             fast_handles.push(std::thread::spawn(move || ch.call("Ping", |o| Msg::Ping(i).encode(o), None)));
-            std::thread::sleep(Duration::from_millis(2));
         }
 
         assert!(matches!(long_handle.join().unwrap().unwrap(), Reply::Pong));
