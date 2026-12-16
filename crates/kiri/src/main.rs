@@ -48,6 +48,8 @@ mod hostrelay;
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
+#[cfg(any(target_os = "macos", test))]
+mod credhelper;
 #[cfg(unix)]
 mod daemon;
 #[cfg(windows)]
@@ -487,6 +489,11 @@ fn exit_cli(result: std::io::Result<()>, cmd_label: Option<&str>) -> ExitCode {
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
     flavor::init();
+    #[cfg(target_os = "macos")]
+    if credhelper::multicall_name(raw_args.first().map(String::as_str)).is_some() {
+        let helper_args = raw_args.get(1..).unwrap_or(&[]);
+        return credhelper::run_cli(helper_args);
+    }
     if let Some(prog) = forge_multicall_name(raw_args.first().map(String::as_str)) {
         let forge_args = raw_args.get(1..).unwrap_or(&[]);
         #[cfg(unix)]
@@ -612,7 +619,11 @@ fn main() -> ExitCode {
         Some(Command::Setup(rest)) => setup_win::run(rest),
         #[cfg(any(unix, windows))]
         // A plugin's way to share (`kiri share web --FLAG`), or Kiri Share.
-        Some(Command::Share(rest)) => plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest))),
+        Some(Command::Share(rest)) => {
+            #[cfg(unix)]
+            daemon::raise_open_files();
+            plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest)))
+        }
         #[cfg(unix)]
         Some(Command::Start(rest)) => {
             if !rest.is_empty() {
@@ -667,7 +678,11 @@ fn main() -> ExitCode {
                 println!("{UI_USAGE}");
                 Ok(())
             }
-            Ok(Some((start, view))) => ui::run(start, view),
+            Ok(Some((start, view))) => {
+                #[cfg(unix)]
+                daemon::raise_open_files();
+                ui::run(start, view)
+            }
             Err(e) => Err(e),
         },
         Some(Command::StarPromptInvalid) if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) => {
@@ -718,6 +733,7 @@ fn main() -> ExitCode {
         // Opening Kiri.app: set up on first launch, then the window.
         #[cfg(target_os = "macos")]
         None if args.is_empty() && setup::launched_from_app() => {
+            daemon::raise_open_files();
             setup::first_launch();
             ui::run(true, None)
         }

@@ -59,6 +59,29 @@ pub enum Event {
     Stopped(Option<String>),
 }
 
+/// Lock-free (from `Vm`) handle that reports why the VM stopped (#1444).
+#[derive(Clone, Debug)]
+pub struct StopReason {
+    reason: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl StopReason {
+    pub fn get(&self) -> Option<String> {
+        if let Some(why) = self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(why);
+        }
+        // `VZVirtualMachineDelegate` callbacks arrive on the VM's serial queue
+        // right beside vsock EOF; wait briefly before giving up.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(2));
+            if let Some(why) = self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Some(why);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug)]
 pub struct Vm {
     queue: DispatchRetained<DispatchQueue>,
@@ -66,6 +89,7 @@ pub struct Vm {
     events: Receiver<Event>,
     closing: Arc<AtomicBool>,
     connection: Option<Arc<ConnectionOwner>>,
+    stop_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Virtualization.framework objects, kept alive for as long as the VM runs.
@@ -189,13 +213,15 @@ impl Vm {
         let queue = DispatchQueue::new("dev.kiri.vm", DispatchQueueAttr::SERIAL);
         let (tx, events) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let stop_reason = Arc::new(std::sync::Mutex::new(None));
 
         let mut built: Option<io::Result<OnQueue<Inner>>> = None;
         let slot = OnQueue(&mut built);
         let q = queue.clone();
+        let sr = stop_reason.clone();
         queue.exec_sync(move || {
             let slot = slot;
-            *slot.0 = Some(build(cfg, &q, tx).map(OnQueue));
+            *slot.0 = Some(build(cfg, &q, tx, sr).map(OnQueue));
             if let Some(Ok(inner)) = slot.0.as_ref() {
                 let started_tx = started_tx.clone();
                 let done = RcBlock::new(move |err: *mut NSError| {
@@ -209,7 +235,7 @@ impl Vm {
         });
         let inner = built.expect("build ran synchronously")?;
         let connection = Arc::new(ConnectionOwner { queue: queue.clone(), vm: RwLock::new(Some(OnQueue(inner.0.vm.clone()))) });
-        let vm = Vm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection) };
+        let vm = Vm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason };
         match started_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => Ok(vm),
             Ok(Err(e)) => Err(io::Error::other(format!("VM failed to start: {e}"))),
@@ -220,6 +246,12 @@ impl Vm {
     /// Waits up to `timeout` for the next event.
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Shared handle populated when Virtualization.framework reports VM stop, so
+    /// the daemon can log the hypervisor error without locking the `Vm`.
+    pub fn stop_reason_handle(&self) -> StopReason {
+        StopReason { reason: self.stop_reason.clone() }
     }
 
     /// Stops the VM immediately, like pulling the power cord. Prefer asking the
@@ -543,7 +575,12 @@ fn url(path: &std::path::Path) -> io::Result<Retained<NSURL>> {
 }
 
 /// Runs on the VM's queue.
-fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Result<Inner> {
+fn build(
+    cfg: Config,
+    queue: &DispatchQueue,
+    events: Sender<Event>,
+    stop_reason: Arc<std::sync::Mutex<Option<String>>>,
+) -> io::Result<Inner> {
     // SAFETY: plain configuration calls on objects created here, on the queue
     // that will own the VM.
     unsafe {
@@ -659,7 +696,7 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
         conf.validateWithError().map_err(|e| io::Error::other(format!("invalid VM config: {}", describe(&e))))?;
 
         let vm = VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &conf, queue);
-        let vm_delegate = VmDelegate::new(events.clone());
+        let vm_delegate = VmDelegate::new(events.clone(), stop_reason);
         vm.setDelegate(Some(ProtocolObject::from_ref(&*vm_delegate)));
 
         let listener = VZVirtioSocketListener::new();
@@ -676,6 +713,7 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
 
 struct VmDelegateIvars {
     events: Sender<Event>,
+    stop_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 define_class!(
@@ -690,19 +728,22 @@ define_class!(
     unsafe impl VZVirtualMachineDelegate for VmDelegate {
         #[unsafe(method(guestDidStopVirtualMachine:))]
         fn guest_did_stop(&self, _vm: &VZVirtualMachine) {
+            *self.ivars().stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some("guest powered off".to_owned());
             let _ = self.ivars().events.send(Event::Stopped(None));
         }
 
         #[unsafe(method(virtualMachine:didStopWithError:))]
         fn did_stop_with_error(&self, _vm: &VZVirtualMachine, error: &NSError) {
-            let _ = self.ivars().events.send(Event::Stopped(Some(describe(error))));
+            let msg = describe(error);
+            *self.ivars().stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("VM stopped with error: {msg}"));
+            let _ = self.ivars().events.send(Event::Stopped(Some(msg)));
         }
     }
 );
 
 impl VmDelegate {
-    fn new(events: Sender<Event>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(VmDelegateIvars { events });
+    fn new(events: Sender<Event>, stop_reason: Arc<std::sync::Mutex<Option<String>>>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(VmDelegateIvars { events, stop_reason });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
