@@ -133,7 +133,7 @@ pub fn parse_server_url(raw: &str) -> Result<ParsedServer, String> {
     } else {
         (authority, None)
     };
-    let host = host_raw.trim().to_ascii_lowercase();
+    let host = host_raw.trim().to_owned();
     if host.is_empty() || host.contains(char::is_whitespace) {
         return Err(format!("invalid host in {s:?}"));
     }
@@ -403,7 +403,10 @@ mod mac {
         }
     }
 
-    fn copy_one(pairs: &[(Ref, Ref)]) -> Result<Option<(String, String)>, String> {
+    /// Queries a single matching item (`kSecMatchLimitOne`, since macOS refuses
+    /// `kSecMatchLimitAll` together with `kSecReturnData` with `errSecParam`).
+    /// Verifies the returned item's port and path match `want_port`/`want_path`.
+    fn copy_one_matching(pairs: &[(Ref, Ref)], want_port: Option<u16>, want_path: &str) -> Result<Option<(String, String)>, String> {
         let mut q = pairs.to_vec();
         // SAFETY: reading framework constants.
         unsafe {
@@ -425,6 +428,11 @@ mod mac {
         // SAFETY: type-checked dictionary returned by SecItemCopyMatching.
         unsafe {
             if item.0.is_null() || CFGetTypeID(item.0) != CFDictionaryGetTypeID() {
+                return Ok(None);
+            }
+            let got_port = read_port(CFDictionaryGetValue(item.0, kSecAttrPort));
+            let got_path = read_str(CFDictionaryGetValue(item.0, kSecAttrPath)).unwrap_or_default();
+            if got_port != want_port || got_path != want_path {
                 return Ok(None);
             }
             let Some(secret_bytes) = read_bytes(CFDictionaryGetValue(item.0, kSecValueData)) else {
@@ -451,44 +459,90 @@ mod mac {
 
     impl Store for Keychain {
         fn store(&mut self, server: &ParsedServer, username: &str, secret: &str) -> Result<(), String> {
-            // Remove existing matching items first so updating the username or
-            // migrating a legacy host:port entry never leaves stale duplicates.
-            let _ = self.erase(server);
             let label = cf_str(LABEL);
             let host = cf_str(&server.host);
-            let port = cf_i32(i32::from(server.port.unwrap_or(0)));
-            let path = cf_str(&server.path);
+            let port_cf = server.port.map(|p| cf_i32(i32::from(p)));
+            let path_cf = (!server.path.is_empty()).then(|| cf_str(&server.path));
             let account = cf_str(username);
             let secret_data = cf_data(secret.as_bytes());
             let proto = proto_ref(server.protocol);
+
+            // Update existing item in place first (using explicit port/path match
+            // so sibling ports or paths on the same host are never overwritten,
+            // and never reading secret data during store). If nothing matched,
+            // fall through to `SecItemAdd` so a failed add never loses an existing login.
+            let zero_port = cf_i32(i32::from(server.port.unwrap_or(0)));
+            let exact_path = cf_str(&server.path);
             // SAFETY: reading framework constants.
-            let attrs = cf_dict(&unsafe {
+            let upd_query = cf_dict(&unsafe {
                 [
                     (kSecClass, kSecClassInternetPassword),
                     (kSecAttrLabel, label.0),
                     (kSecAttrServer, host.0),
-                    (kSecAttrPort, port.0),
-                    (kSecAttrPath, path.0),
+                    (kSecAttrProtocol, proto),
+                    (kSecAttrPort, zero_port.0),
+                    (kSecAttrPath, exact_path.0),
+                ]
+            });
+            // SAFETY: reading framework constants.
+            let update = cf_dict(&unsafe { [(kSecAttrAccount, account.0), (kSecValueData, secret_data.0)] });
+            // SAFETY: valid query and update dictionaries.
+            let upd_status = unsafe { SecItemUpdate(upd_query.0, update.0) };
+            if upd_status == 0 {
+                return Ok(());
+            }
+            if upd_status != ERR_SEC_ITEM_NOT_FOUND {
+                return Err(format!("Keychain error {upd_status}"));
+            }
+
+            // Build the new item omitting `kSecAttrPort` when `None` and
+            // `kSecAttrPath` when empty to match upstream `docker-credential-osxkeychain`.
+            // SAFETY: reading framework constants.
+            let mut attrs = unsafe {
+                vec![
+                    (kSecClass, kSecClassInternetPassword),
+                    (kSecAttrLabel, label.0),
+                    (kSecAttrServer, host.0),
                     (kSecAttrProtocol, proto),
                     (kSecAttrAccount, account.0),
                     (kSecValueData, secret_data.0),
                 ]
-            });
+            };
+            if let Some(ref p) = port_cf {
+                // SAFETY: reading framework constant.
+                attrs.push((unsafe { kSecAttrPort }, p.0));
+            }
+            if let Some(ref path) = path_cf {
+                // SAFETY: reading framework constant.
+                attrs.push((unsafe { kSecAttrPath }, path.0));
+            }
+            let attrs_dict = cf_dict(&attrs);
             // SAFETY: valid attributes dictionary; no result requested.
-            let status = unsafe { SecItemAdd(attrs.0, std::ptr::null_mut()) };
+            let status = unsafe { SecItemAdd(attrs_dict.0, std::ptr::null_mut()) };
             if status == 0 {
+                // Clean up any legacy `host:port` entry after the new item is safely stored.
+                if let Some(legacy_str) = server.legacy_host_with_port() {
+                    let legacy_host = cf_str(&legacy_str);
+                    // SAFETY: reading framework constants.
+                    let _ = delete_matching(&unsafe {
+                        [
+                            (kSecClass, kSecClassInternetPassword),
+                            (kSecAttrLabel, label.0),
+                            (kSecAttrServer, legacy_host.0),
+                        ]
+                    });
+                }
                 return Ok(());
             }
             if status == ERR_SEC_DUPLICATE_ITEM {
-                // An unlabelled item with the same unique internet-password
-                // tuple already exists; update its label and secret in place.
+                // Existing item with same unique internet-password tuple: update in place.
                 // SAFETY: reading framework constants.
-                let query = cf_dict(&unsafe {
+                let dup_query = cf_dict(&unsafe {
                     [
                         (kSecClass, kSecClassInternetPassword),
                         (kSecAttrServer, host.0),
-                        (kSecAttrPort, port.0),
-                        (kSecAttrPath, path.0),
+                        (kSecAttrPort, zero_port.0),
+                        (kSecAttrPath, exact_path.0),
                         (kSecAttrProtocol, proto),
                         (kSecAttrAccount, account.0),
                     ]
@@ -496,7 +550,7 @@ mod mac {
                 // SAFETY: reading framework constants.
                 let update = cf_dict(&unsafe { [(kSecAttrLabel, label.0), (kSecValueData, secret_data.0)] });
                 // SAFETY: valid query and update dictionaries.
-                let upd = unsafe { SecItemUpdate(query.0, update.0) };
+                let upd = unsafe { SecItemUpdate(dup_query.0, update.0) };
                 if upd == 0 {
                     return Ok(());
                 }
@@ -508,23 +562,24 @@ mod mac {
         fn get(&mut self, server: &ParsedServer) -> Result<Option<(String, String)>, String> {
             let label = cf_str(LABEL);
             let host = cf_str(&server.host);
-            let port = cf_i32(i32::from(server.port.unwrap_or(0)));
-            let path = cf_str(&server.path);
+            let port_cf = cf_i32(i32::from(server.port.unwrap_or(0)));
+            let path_cf = cf_str(&server.path);
             let proto = proto_ref(server.protocol);
 
-            // 1. Exact match on (label, host, port, path, protocol).
+            // 1. Exact match on (label, host, port, path, protocol). On macOS,
+            //    port 0 and empty path match items added with those attributes omitted.
             // SAFETY: reading framework constants.
             let exact = unsafe {
                 [
                     (kSecClass, kSecClassInternetPassword),
                     (kSecAttrLabel, label.0),
                     (kSecAttrServer, host.0),
-                    (kSecAttrPort, port.0),
-                    (kSecAttrPath, path.0),
+                    (kSecAttrPort, port_cf.0),
+                    (kSecAttrPath, path_cf.0),
                     (kSecAttrProtocol, proto),
                 ]
             };
-            if let Some(found) = copy_one(&exact)? {
+            if let Some(found) = copy_one_matching(&exact, server.port, &server.path)? {
                 return Ok(Some(found));
             }
 
@@ -536,16 +591,32 @@ mod mac {
                     (kSecClass, kSecClassInternetPassword),
                     (kSecAttrLabel, label.0),
                     (kSecAttrServer, host.0),
-                    (kSecAttrPort, port.0),
-                    (kSecAttrPath, path.0),
+                    (kSecAttrPort, port_cf.0),
+                    (kSecAttrPath, path_cf.0),
                 ]
             };
-            if let Some(found) = copy_one(&any_proto)? {
+            if let Some(found) = copy_one_matching(&any_proto, server.port, &server.path)? {
                 return Ok(Some(found));
             }
 
-            // 3. Compatibility with earlier `ui/logins.rs` items that stored
-            //    `"host:port"` inside `kSecAttrServer` with port 0.
+            // 3. Fallback omitting port/path when empty in case an older item was
+            //    stored without explicit default attributes.
+            if server.port.is_none() || server.path.is_empty() {
+                // SAFETY: reading framework constants.
+                let bare = unsafe {
+                    [
+                        (kSecClass, kSecClassInternetPassword),
+                        (kSecAttrLabel, label.0),
+                        (kSecAttrServer, host.0),
+                    ]
+                };
+                if let Some(found) = copy_one_matching(&bare, server.port, &server.path)? {
+                    return Ok(Some(found));
+                }
+            }
+
+            // 4. Compatibility with earlier `ui/logins.rs` items that stored
+            //    `"host:port"` inside `kSecAttrServer` with no `kSecAttrPort`.
             if let Some(legacy_str) = server.legacy_host_with_port() {
                 let legacy_host = cf_str(&legacy_str);
                 let zero = cf_i32(0);
@@ -556,10 +627,10 @@ mod mac {
                         (kSecAttrLabel, label.0),
                         (kSecAttrServer, legacy_host.0),
                         (kSecAttrPort, zero.0),
-                        (kSecAttrPath, path.0),
+                        (kSecAttrPath, path_cf.0),
                     ]
                 };
-                if let Some(found) = copy_one(&legacy)? {
+                if let Some(found) = copy_one_matching(&legacy, None, &server.path)? {
                     return Ok(Some(found));
                 }
             }
@@ -569,41 +640,23 @@ mod mac {
         fn erase(&mut self, server: &ParsedServer) -> Result<(), String> {
             let label = cf_str(LABEL);
             let host = cf_str(&server.host);
-            let port = cf_i32(i32::from(server.port.unwrap_or(0)));
-            let path = cf_str(&server.path);
-            let proto = proto_ref(server.protocol);
+            let port_cf = cf_i32(i32::from(server.port.unwrap_or(0)));
+            let path_cf = cf_str(&server.path);
 
+            // Delete exact (port, path) match across HTTP/HTTPS. Specifying port 0
+            // and empty path matches items stored with or without those default attributes
+            // without accidentally deleting sibling ports or paths on the same host.
             // SAFETY: reading framework constants.
-            let exact = unsafe {
+            let query = unsafe {
                 [
                     (kSecClass, kSecClassInternetPassword),
                     (kSecAttrLabel, label.0),
                     (kSecAttrServer, host.0),
-                    (kSecAttrPort, port.0),
-                    (kSecAttrPath, path.0),
-                    (kSecAttrProtocol, proto),
+                    (kSecAttrPort, port_cf.0),
+                    (kSecAttrPath, path_cf.0),
                 ]
             };
-            delete_matching(&exact)?;
-
-            // Also clear any item stored under the other scheme (http vs https)
-            // for the same host/port/path, matching `get`'s scheme fallback.
-            let other_proto = proto_ref(match server.protocol {
-                Protocol::Http => Protocol::Https,
-                Protocol::Https => Protocol::Http,
-            });
-            // SAFETY: reading framework constants.
-            let alt = unsafe {
-                [
-                    (kSecClass, kSecClassInternetPassword),
-                    (kSecAttrLabel, label.0),
-                    (kSecAttrServer, host.0),
-                    (kSecAttrPort, port.0),
-                    (kSecAttrPath, path.0),
-                    (kSecAttrProtocol, other_proto),
-                ]
-            };
-            let _ = delete_matching(&alt);
+            delete_matching(&query)?;
 
             if let Some(legacy_str) = server.legacy_host_with_port() {
                 let legacy_host = cf_str(&legacy_str);
@@ -615,7 +668,7 @@ mod mac {
                         (kSecAttrLabel, label.0),
                         (kSecAttrServer, legacy_host.0),
                         (kSecAttrPort, zero.0),
-                        (kSecAttrPath, path.0),
+                        (kSecAttrPath, path_cf.0),
                     ]
                 };
                 let _ = delete_matching(&legacy);
@@ -758,10 +811,10 @@ mod tests {
 
         let ghcr = parse_server_url("GHCR.IO").unwrap();
         assert_eq!(ghcr.protocol, Protocol::Https);
-        assert_eq!(ghcr.host, "ghcr.io");
+        assert_eq!(ghcr.host, "GHCR.IO");
         assert_eq!(ghcr.port, None);
         assert_eq!(ghcr.path, "");
-        assert_eq!(ghcr.to_url(), "https://ghcr.io");
+        assert_eq!(ghcr.to_url(), "https://GHCR.IO");
 
         let local = parse_server_url("http://localhost:5000").unwrap();
         assert_eq!(local.protocol, Protocol::Http);
