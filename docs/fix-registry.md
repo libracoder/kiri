@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1444 Engine & guest: progress-aware `VmLink` timeouts, non-blocking `Msg::Kill`, crash diagnostics, and `--rm` cleanup on `Event::Lost` (unreleased)
+- Fixes: #1444 (under heavy parallel load on Windows/WSL2, `VmLink` disconnected `kiri-init` silently after 30 s when `long_in_flight` dropped before a queued fast RPC's deadline, when `Exec` exceeded `FAST_CALL_TIMEOUT`, or when an active FIFO burst exceeded 30 s; `Msg::Kill` called blocking `wait_root()` inline on single-threaded `kiri-init`; `Event::Lost` left running `auto_remove` containers in state so attached `docker run --rm` hung forever on `wait?condition=removed`; and Linux/WSL2 logs misreported host-process `kiri-init` as an 8 GiB VM without recording the disconnect or agent exit reason. `VmLink` now tracks `last_progress_ms` on FIFO replies and exits, extends fast RPCs while `kiri-init` is actively draining work, treats `Exec` as `call_long`, records and logs the exact disconnect or `Vm::stop_reason` cause, `kiri-init` defers `Msg::Kill` during volume fills and logs daemon disconnects to stderr, Linux/WSL2 logs real host memory as `host agent ready` / `the host agent stopped unexpectedly`, and `Event::Lost` removes running `auto_remove` containers and wakes `wait(condition="removed")` with exit code 255)
+- Caused: none known
+- Caused by: #948, #1129 (`FAST_CALL_TIMEOUT` + `long_in_flight` still tore down the agent on active FIFO bursts and `long_in_flight` completion races without logging the reason)
+- Check: `crates/kiri/src/daemon/vmlink.rs::fast_call_survives_long_call_drop_race_and_active_fifo_burst`, `crates/kiri/src/daemon/engine.rs::lost_vm_removes_auto_remove_containers_and_wakes_wait_removed`, `crates/kiri-init/src/linux/container.rs::kill_or_defer_does_not_block_while_filling_and_delivers_on_ready`, `crash-rm-unblocks`, `parallel-15-load`
+
 ### #1412 macOS: retire `host.docker.internal` relays on guest close against hung upstreams and cap sessions (unreleased)
 - Fixes: #1412 (under sustained parallel `host.docker.internal` proxy traffic with hung upstreams and container churn on macOS 0.3.2, `relay_guest_target_with` in `crates/kiri/src/daemon/ports.rs` polled forever (`timeout_ms = -1`) once `g_eof` or `t_write_closed` fired while the host target never answered or closed, pinning threads and descriptors until `EMFILE` broke `docker exec`, `docker run`, and DNS; `serve_host_bound` and `serve_ssh_agent` had no `tcp_permit` cap, `dial_loopback` had no connect timeout, and guest `Relay::interest` in `crates/kiri-init/src/linux/relay.rs` registered zero-event pollfds that busy-spun on `POLLHUP`, had framed/UDP backpressure spin windows, and kept half-open relays alive after the host fully closed vsock. `relay_guest_target_with` now probes peer-read closure via zero-byte `send()` on `g_eof` / `t_write_closed` and bounds half-closed target idle waits by `TCP_STALL`; `serve_host_bound` and `serve_ssh_agent` enforce `tcp_permit`; `dial_loopback` bounds connects with `EGRESS_CONNECT`; and guest `Relay` omits zero-event pollfds, matches framed/UDP readiness to real buffer room, and polls half-closed peers with a bounded 250 ms recheck in `vm_relays_loop` and `agent::serve_loop`)
 - Caused: none known
@@ -518,7 +524,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1129 Guest & daemon: stage large container, volume, and layer removals into `.trash` with bounded inline sweep and a background reaper (unreleased)
 - Fixes: #1113 Windows 0.3.0: removing a volume or container with many files restarts the engine after 30 s and kills all running containers
-- Caused: none known
+- Caused: #1444 (`long_in_flight` dropped to 0 before queued fast RPCs completed and `Exec` stayed on `FAST_CALL_TIMEOUT`, silently disconnecting `kiri-init` under heavy parallel container load)
 - Caused by: #948
 - Check: `volume-rm-many-files-exec`, `crates/kiri-init/src/linux/rmtree.rs::async_trash_stages_atomically_closes_fds_reaps_0000_and_stops_cleanly`, `crates/kiri/src/daemon/vmlink.rs::long_call_stretches_concurrent_fast_exec_and_stats_deadlines`
 

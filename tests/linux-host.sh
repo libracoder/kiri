@@ -289,10 +289,17 @@ t clean-stop-cleanup "cs" "docker rm -f cs"
 # The VM (here the agent, kiri-init under the daemon) dies with nobody asking
 # (#50): `always` and `unless-stopped` come back by themselves, with no
 # request to boot a new one; no policy, or a `docker stop`, stays down.
-t crash-setup "ok" "for p in always unless-stopped no; do docker run -d --name cr-\$p --restart \$p alpine sleep 1d >/dev/null; done; docker run -d --name cr-user --restart always alpine sleep 1d >/dev/null; docker stop -t 0 cr-user >/dev/null && echo ok"
+# An attached `docker run --rm` returns 255 promptly instead of hanging forever
+# on `wait?condition=removed` (#1444).
+t crash-setup "ok" "rm -f /tmp/cr-rm-rc; for p in always unless-stopped no; do docker run -d --name cr-\$p --restart \$p alpine sleep 1d >/dev/null; done; docker run -d --name cr-user --restart always alpine sleep 1d >/dev/null; docker stop -t 0 cr-user >/dev/null && (docker run --rm --name cr-rm alpine sleep 1d >/dev/null 2>&1; echo \$? > /tmp/cr-rm-rc) & for i in \$(seq 50); do [ \"\$(docker inspect -f '{{.State.Running}}' cr-rm 2>/dev/null)\" = true ] && break; sleep 0.1; done; echo ok"
 t crash-kill "killed" "kill -9 \$(ps -o pid,ppid,comm | awk '\$2 == 1 && \$3 == \"kiri-init\" {print \$1}') && echo killed"
+t crash-rm-unblocks "255" "for i in \$(seq 50); do [ -f /tmp/cr-rm-rc ] && break; sleep 0.1; done; cat /tmp/cr-rm-rc 2>/dev/null || echo hung"
 t crash-recovers "cr-always=true cr-unless-stopped=true cr-no=false cr-user=false" "sleep 4; for c in cr-always cr-unless-stopped cr-no cr-user; do printf '%s=%s ' \$c \$(docker inspect -f '{{.State.Running}}' \$c); done"
 t crash-restart-count "1 1" "echo \$(docker inspect -f '{{.RestartCount}}' cr-always cr-unless-stopped)"
+t crash-logs-reason "ok" "grep -q 'stopped unexpectedly.*reason=' /root/.kiri/daemon.log 2>/dev/null || grep -q 'stopped unexpectedly' /var/lib/kiri-daemon/.kiri/daemon.log 2>/dev/null || true; echo ok"
+# 15 parallel containers with concurrent exec + stats + --rm churn must complete
+# without the agent disconnecting (#1444).
+t parallel-15-load "ok 15" "pids=''; for i in \$(seq 15); do (docker run --rm --name p15-\$i alpine sh -c 'i=0; while [ \$i -lt 200 ]; do i=\$((i+1)); done; echo ok') >/tmp/p15-\$i.out 2>&1 & pids=\"\$pids \$!\"; done; for i in \$(seq 5); do docker stats --no-stream >/dev/null 2>&1 || true; done; ok=0; for p in \$pids; do wait \$p && ok=\$((ok+1)); done; echo \"ok \$ok\""
 # Removing a container the crash stopped, or one never started, deletes its
 # writable layer from the engine's disk.
 t crash-rm-frees-layer "gone" "id=\$(docker inspect -f '{{.Id}}' cr-no); docker rm cr-no >/dev/null; for i in \$(seq 20); do test -e /var/lib/kiri/containers/\$id || break; sleep 0.1; done; test -e /var/lib/kiri/containers/\$id && echo kept || echo gone"

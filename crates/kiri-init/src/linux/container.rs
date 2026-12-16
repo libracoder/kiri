@@ -141,6 +141,9 @@ pub struct Process {
     /// Its start was cancelled while it was filling a volume (see `cancel`):
     /// killed as soon as its root is in place.
     cancelled: bool,
+    /// A `Msg::Kill` arrived while it was filling a volume (see `kill_or_defer`):
+    /// delivered as soon as its root is in place, without blocking the agent loop.
+    pending_kill: Option<libc::c_int>,
     /// Write end of `Prepared::exec_ready` when started with
     /// `run_flags::HOLD_EXEC` so secondary networks can be attached before PID 1 execs.
     exec_go: Option<OwnedFd>,
@@ -249,6 +252,50 @@ impl Process {
     /// caller kills it. True once.
     pub fn take_cancel(&mut self) -> bool {
         self.entered() && std::mem::take(&mut self.cancelled)
+    }
+
+    /// Delivers `signal` immediately unless this container is currently filling
+    /// a new volume, in which case the signal is deferred until its root is in
+    /// place (`take_pending_kill`) so single-threaded `kiri-init` never blocks
+    /// on `wait_root()` while handling `Msg::Kill` (#1444).
+    pub fn kill_or_defer(&mut self, signal: libc::c_int) {
+        match self.root() {
+            Root::Ended => return,
+            Root::Ready => {
+                // SAFETY: signalling a child we started and have not reaped.
+                unsafe { libc::kill(self.pid, signal) };
+                return;
+            }
+            Root::Starting if self.container.is_some() => {
+                // SAFETY: signalling an exec child we started and have not reaped.
+                unsafe { libc::kill(self.pid, signal) };
+                return;
+            }
+            Root::Starting => {}
+        }
+        let cgroup = self.teardown.as_ref().map(|t| t.cgroup.clone());
+        let frozen = cgroup.as_ref().is_some_and(|c| super::cgroup::freeze(c, true).is_ok());
+        match self.root() {
+            Root::Ended => {}
+            Root::Starting if self.filling => {
+                // Preserve SIGKILL if already pending; otherwise keep latest signal.
+                if self.pending_kill != Some(libc::SIGKILL) {
+                    self.pending_kill = Some(signal);
+                }
+            }
+            Root::Starting | Root::Ready => {
+                // SAFETY: signalling a child we started and have not reaped.
+                unsafe { libc::kill(self.pid, signal) };
+            }
+        }
+        if frozen && let Some(c) = &cgroup {
+            let _ = fs::write(c.join("cgroup.freeze"), "0");
+        }
+    }
+
+    /// A `Msg::Kill` deferred during a volume fill that is now done.
+    pub fn take_pending_kill(&mut self) -> Option<libc::c_int> {
+        if self.entered() { self.pending_kill.take() } else { None }
     }
 
     fn settle(&mut self, wait: Option<std::time::Duration>) -> Root {
@@ -381,6 +428,7 @@ impl Process {
             refused: false,
             filling: false,
             cancelled: false,
+            pending_kill: None,
             exec_go: None,
             devsync_loop: false,
             hold: None,
@@ -1537,6 +1585,7 @@ pub fn spawn_with_rootfs(
         refused: false,
         filling: filling.get(),
         cancelled: false,
+        pending_kill: None,
         exec_go,
         devsync_loop: (spec.flags & run_flags::PRIVILEGED != 0) && host.devsync_loop,
         hold,
@@ -2097,6 +2146,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         refused: false,
         filling: false,
         cancelled: false,
+        pending_kill: None,
         exec_go: None,
         devsync_loop: false,
         hold: None,
@@ -7152,6 +7202,34 @@ mod tests {
         assert_eq!(p.root(), Root::Ready);
         assert!(p.take_cancel(), "killed once its root is in place");
         assert!(!p.take_cancel(), "once");
+        drop(w);
+    }
+
+    /// Regression test for #1444: `Msg::Kill` arriving while a container fills
+    /// a new volume must not block single-threaded `kiri-init`; it defers the
+    /// signal until `Root::Ready` arrives (`take_pending_kill`).
+    #[test]
+    fn kill_or_defer_does_not_block_while_filling_and_delivers_on_ready() {
+        use super::{Process, Root};
+        use std::os::fd::AsRawFd;
+
+        let (r, w) = super::sys::pipe().unwrap();
+        let mut p = Process::starting_for_test("c-fill", i32::MAX, r, None);
+        // SAFETY: one byte to a pipe we own.
+        unsafe { libc::write(w.as_raw_fd(), [super::FILLING].as_ptr().cast(), 1) };
+        let t = std::time::Instant::now();
+        p.kill_or_defer(libc::SIGTERM);
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "kill_or_defer blocked: {:?}", t.elapsed());
+        assert_eq!(p.root(), Root::Starting);
+        assert_eq!(p.take_pending_kill(), None, "not before the fill is done");
+        // SIGKILL overrides SIGTERM, and a subsequent SIGTERM does not downgrade SIGKILL.
+        p.kill_or_defer(libc::SIGKILL);
+        p.kill_or_defer(libc::SIGTERM);
+        // SAFETY: one byte to a pipe we own.
+        unsafe { libc::write(w.as_raw_fd(), [super::READY].as_ptr().cast(), 1) };
+        assert_eq!(p.root(), Root::Ready);
+        assert_eq!(p.take_pending_kill(), Some(libc::SIGKILL));
+        assert_eq!(p.take_pending_kill(), None);
         drop(w);
     }
 
