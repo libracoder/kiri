@@ -5562,6 +5562,15 @@ fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if f.values("type").is_some_and(|vals| vals.iter().any(|v| !matches!(v.as_str(), "builtin" | "custom"))) {
         return Err(Error::BadRequest("invalid value for filter 'type': must be 'builtin' or 'custom'".into()));
     }
+    // Docker's network list (moby daemon/network/filter.go) rejects more than
+    // one distinct value (a set, so a repeated string counts once) before parsing.
+    if f.values("dangling")
+        .is_some_and(|v| v.iter().any(|s| s != &v[0]))
+    {
+        return Err(Error::BadRequest(
+            "got more than one value for filter key \"dangling\"".into(),
+        ));
+    }
     let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     Ok(Value::Array(list.iter().filter(|n| network_matches(&f, dangling, engine, n)).map(|n| network_json(engine, n, false)).collect()))
@@ -6846,6 +6855,71 @@ mod tests {
         }
         let engine = super::super::engine::boot_without_vm(&root);
         (root, engine)
+    }
+
+    /// Docker's network list rejects a `dangling` key holding more than one
+    /// distinct value on `GET /networks`, even when
+    /// they mean the same boolean (`true` and `1`); one value, or the same
+    /// string twice, still filters.
+    #[test]
+    fn network_list_refuses_more_than_one_dangling_value() {
+        let (root, engine) = engine_in("net-dangling-multi", false);
+        engine
+            .lock_net()
+            .create("unused-net", Default::default())
+            .unwrap();
+        let net_names = |f: &str| {
+            let req = Request::internal("GET", "/networks", &[("filters", f)], Vec::new());
+            networks(&req, &engine).map(|v| {
+                let mut got: Vec<String> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["Name"].as_str().unwrap().to_owned())
+                    .collect();
+                got.sort();
+                got
+            })
+        };
+        let many = "got more than one value for filter key \"dangling\"";
+        for bad in [
+            r#"{"dangling":["true","1"]}"#,
+            r#"{"dangling":["false","0"]}"#,
+            r#"{"dangling":["true","false"]}"#,
+        ] {
+            assert!(
+                matches!(net_names(bad), Err(Error::BadRequest(m)) if m == many),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            net_names(r#"{"dangling":["true"]}"#).unwrap(),
+            ["unused-net"]
+        );
+        assert_eq!(net_names(r#"{"dangling":["1"]}"#).unwrap(), ["unused-net"]);
+        assert_eq!(
+            net_names(r#"{"dangling":["true","true"]}"#).unwrap(),
+            ["unused-net"]
+        );
+        assert_eq!(
+            net_names(r#"{"dangling":["false"]}"#).unwrap(),
+            ["bridge", "host", "none"]
+        );
+        assert_eq!(
+            net_names(r#"{"dangling":["0"]}"#).unwrap(),
+            ["bridge", "host", "none"]
+        );
+        assert_eq!(
+            net_names("{}").unwrap(),
+            ["bridge", "host", "none", "unused-net"]
+        );
+        for bad in [r#"{"dangling":["bogus"]}"#, r#"{"dangling":["yes"]}"#] {
+            assert!(
+                matches!(net_names(bad), Err(Error::BadRequest(m)) if m.starts_with("invalid filter 'dangling")),
+                "{bad}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn test_image(name: &str) -> kiri_image::Image {
