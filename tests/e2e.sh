@@ -1202,6 +1202,17 @@ s.close()
   kill "$HCLOSE_PID" 2>/dev/null || true
   wait "$HCLOSE_PID" 2>/dev/null || true
 fi
+# More than the kernel's 128 inotify instances for one user, as parallel .NET
+# test hosts need (#1454). On a Linux host the limit is the host's own.
+only mac t inotify-instances "held=1500" $D run --rm alpine sh -c '
+  for _ in $(seq 1500); do inotifyd - /tmp >/dev/null 2>&1 & done
+  sleep 2; echo "held=$(pgrep -x inotifyd | wc -l)"'
+# 100 programs watching 1,000 files each: the kernel's own limit goes by the
+# VM's memory, 64,793 with 8 GB. One that can't watch a file ends.
+only mac t inotify-watches "held=100" $D run --rm alpine sh -c '
+  mkdir /w && cd /w && touch $(seq 1000)
+  for _ in $(seq 100); do inotifyd - $(seq 1000) >/dev/null 2>&1 & done
+  sleep 4; echo "held=$(pgrep -x inotifyd | wc -l)"'
 # A port published on 127.0.0.1 or on every address is in the host's own
 # network, as Docker binds it: a --network host container reaches it at
 # 127.0.0.1 and localhost (::1 first in musl) (#732; a host-network

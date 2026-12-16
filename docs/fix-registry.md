@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1454 Guest: allow at least 8,192 inotify instances and 1,048,576 watches per user in the Mac VM and Kiri's WSL distro (unreleased)
+- Fixes: #1454 (the kernel default of 128 is shared by every container, and parallel .NET test hosts used it up. The default number of watches goes by the VM's memory, about 32,000 with 4 GB. A Linux host keeps its own limit.)
+- Caused: none known
+- Caused by: -
+- Check: `inotify-instances`, `inotify-watches`, `crates/kiri-init/src/linux/sys.rs::raise_sysctl_min_raises_only_below_threshold`, `tests/kiri-start.sh`
+
 ### #1043, #1441 macOS: eliminate avoidable virtiofs FUSE requests and add FSEvents-backed bind-mount cache lease (unreleased)
 - Fixes: #1043, #1441 (macOS bind mounts repeatedly asked the host for metadata on writes, closes, directory changes and opens. Patch 0020 skips redundant capability, ACL, flush and stat requests while preserving dirty page writeback. It caches metadata for up to 15 seconds while FSEvents covers all local bind roots. Changes to watched roots or lost events revoke the lease. Symlinks and negative entries retain Apple's one-second timeout. Set `KIRI_NO_BIND_CACHE=1` to disable the extended lease. The guest keeps `LOOKUP_CREATE` revalidation from #1002 so an append after a host-side replacement writes to the new file.)
 - Caused: none known

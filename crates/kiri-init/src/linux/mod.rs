@@ -185,6 +185,14 @@ fn run(init_start_ns: u64) -> io::Result<()> {
         // Containers may bind the VM's /etc/hostname, as on a Linux host.
         let _ = std::fs::write("/etc/hostname", "kiri\n");
         sys::loopback_up()?;
+        // The kernel lets a user (root, in most containers) have 128 inotify
+        // instances across the whole VM, and no container can raise it for
+        // itself: a few .NET test hosts use them up (#1454). The files they
+        // watch have a limit too, by the VM's memory: about 32,000 with 4 GB,
+        // which 40 containers watching 1,000 files each go over. Only in the
+        // VM: a Linux host's limits are its owner's.
+        sys::raise_sysctl_min(std::path::Path::new("/proc/sys/fs/inotify/max_user_instances"), 8192);
+        sys::raise_sysctl_min(std::path::Path::new("/proc/sys/fs/inotify/max_user_watches"), 1_048_576);
         data_dirs()?
     };
 
