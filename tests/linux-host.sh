@@ -66,7 +66,6 @@ t port-inspect '{"80/tcp":[{"HostIp":"","HostPort":"18081"}]}' "docker inspect -
 # What the registry serves now, for update checkers (#257). Asked of
 # KIRI_TEST_REGISTRY, which serves Docker Hub's official images as they are.
 t distribution '"mediaType":"application/vnd.oci.image.index.v1+json"' "curl -s --unix-socket /root/.kiri/run/docker.sock http://d/v1.47/distribution/$KIRI_REG/alpine:3.21/json"
-t distribution-missing "404" "curl -s -o /dev/null -w '%{http_code}' --unix-socket /root/.kiri/run/docker.sock http://d/v1.47/distribution/$KIRI_REG/no-such-image-kiri-test/json"
 # An engine in a container may not load AppArmor policy: it says so once
 # and its containers start as before, unconfined.
 t apparmor-in-container "absent ran" "docker info --format '{{.SecurityOptions}}' | grep -q apparmor && printf 'listed ' || printf 'absent '; docker run --rm --security-opt apparmor=kiri-no-such-profile alpine echo ran"
@@ -478,6 +477,9 @@ docker run -d --name kiri-reg-http -p 5055:5000 -v kiri-regdata:/var/lib/registr
 for ca in trusted:5443 other:5444; do docker run -d --name kiri-reg-\${ca%:*} -p \${ca#*:}:5000 -v kiri-regdata:/var/lib/registry -v /tls:/tls:ro -e REGISTRY_HTTP_TLS_CERTIFICATE=/tls/\${ca%:*}.pem -e REGISTRY_HTTP_TLS_KEY=/tls/\${ca%:*}.key registry:2 >/dev/null; done
 for i in \$(seq 60); do curl -s -o /dev/null localhost:5055/v2/ && break; sleep 0.25; done"
 t registry-setup "pushed" "$REGS; docker tag alpine:3.21 localhost:5055/team/alp:1 && docker push -q localhost:5055/team/alp:1 >/dev/null && docker rmi localhost:5055/team/alp:1 >/dev/null && echo pushed"
+# An image the registry does not have is a 404 (#257). Asked of the local
+# registry: a public mirror can answer 429 or 5xx, which is rightly a 500.
+t distribution-missing " 404" "curl -s -w ' %{http_code}' --unix-socket /root/.kiri/run/docker.sock http://d/v1.47/distribution/localhost:5055/no-such-image-kiri-test/json"
 # Registries whose certificate a company root signs (#303). The root went
 # into the system's store before the engine started (lib/registry-certs.sh);
 # the engine trusts that store as well as its bundled roots, for pulls and
