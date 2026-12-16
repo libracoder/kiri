@@ -17,20 +17,17 @@
 #    STATX_SIZE | STATX_NLINK on caller_owner mounts so parent directory mode
 #    stays cached across child creates, unlinks, and renames without forcing
 #    a parent FUSE_GETATTR in fuse_permission().
-# 5. Drop the forced LOOKUP_CREATE revalidation in fuse_dentry_revalidate().
-#    LOOKUP_EXCL and LOOKUP_RENAME_TARGET still revalidate, and a stale
-#    positive dentry deleted on the Mac still triggers -ENOENT -> -EOPENSTALE
-#    retry in fuse_open_common().
-# 6. Add an FSEvents-backed cache lease driven by /proc/kiri-fsnotify
+# 5. Add an FSEvents-backed cache lease driven by /proc/kiri-fsnotify
 #    (L\t/mnt/mac renews a 15 s lease while host FSEvents is actively watching
-#    all bind roots; E\t/mnt/mac clears the lease and bumps fc->epoch to
-#    revoke cached dentries and extended attrs immediately on stream changes
-#    or dropped events). While the lease is active, positive non-symlink
-#    dentries and inode attributes stay cached for 15 s (and warm open/opendir
-#    reuse fresh cached attrs without an unconditional FUSE_GETATTR) while
-#    host C/M/A/D events in /proc/kiri-fsnotify continue to invalidate
-#    affected entries, attributes, directory snapshots, and page cache
-#    immediately. Symlinks and negative dentries keep Apple's 1 s timeout.
+#    all local bind roots; E\t/mnt/mac clears the lease, bumps fc->epoch, and
+#    advances fsevents_epoch_attr_ver so in-flight GETATTR/LOOKUP replies that
+#    started before E cannot stamp a stale lease). Every kiri_inject host-event
+#    invalidation also bumps fi->attr_version under fi->lock and clears
+#    fi->i_lease_time so concurrent in-flight attribute replies are rejected by
+#    fuse_change_attributes_i(). LOOKUP_CREATE revalidation is preserved so
+#    O_CREAT/>> after a Mac-side atomic replace never writes to an unlinked
+#    inode before FSEvents arrives. Symlinks and negative dentries keep
+#    Apple's 1 s timeout.
 --- a/fs/fuse/fuse_i.h
 +++ b/fs/fuse/fuse_i.h
 @@ -29,6 +29,7 @@
@@ -52,17 +49,18 @@
  	union {
  		/* read/write io cache (regular file only) */
  		struct {
-@@ -618,6 +623,9 @@
+@@ -618,6 +623,10 @@
  	/** Current epoch for up-to-date dentries */
  	atomic_t epoch;
  
-+	/** jiffies64 deadline while host FSEvents watch is active */
++	/** jiffies64 deadline and attr_version watermark for FSEvents lease */
 +	atomic64_t fsevents_lease_until;
++	atomic64_t fsevents_epoch_attr_ver;
 +
  	struct rcu_head rcu;
  
  	/** The user id for this mount */
-@@ -1282,6 +1290,30 @@
+@@ -1282,6 +1291,43 @@
  
  void fuse_change_entry_timeout(struct dentry *entry, struct fuse_entry_out *o);
  
@@ -88,6 +86,19 @@
 +	return fuse_fsevents_lease_active(fc) &&
 +	       fi->i_lease_epoch == atomic_read(&fc->epoch) &&
 +	       !time_before64(fi->i_lease_time, now);
++}
++
++/* Advance attr_version and clear any active lease so an in-flight GETATTR or
++ * LOOKUP reply that began before a host FSEvent cannot apply stale attrs. */
++static inline void fuse_bump_attr_version(struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	spin_lock(&fi->lock);
++	fi->attr_version = atomic64_inc_return(&fc->attr_version);
++	fi->i_lease_time = 0;
++	spin_unlock(&fi->lock);
 +}
 +
  /**
@@ -139,7 +150,17 @@
  }
  
  u32 fuse_get_cache_mask(struct inode *inode)
-@@ -1455,6 +1468,11 @@
+@@ -426,6 +439,9 @@
+ 	old_mtime = inode_get_mtime(inode);
+ 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
+ 				      evict_ctr);
++	if (attr_version != 0 &&
++	    attr_version < (u64)atomic64_read(&fc->fsevents_epoch_attr_ver))
++		fi->i_lease_time = 0;
+ 
+ 	oldsize = inode->i_size;
+ 	/*
+@@ -1455,6 +1471,11 @@
  				fc->async_dio = 1;
  			if (flags & FUSE_WRITEBACK_CACHE)
  				fc->writeback_cache = 1;
@@ -151,7 +172,7 @@
  			if (flags & FUSE_PARALLEL_DIROPS)
  				fc->parallel_dirops = 1;
  			if (flags & FUSE_HANDLE_KILLPRIV)
-@@ -1971,6 +1989,8 @@
+@@ -1971,6 +1992,8 @@
  	fc->default_permissions = ctx->default_permissions;
  	fc->allow_other = ctx->allow_other;
  	fc->caller_owner = ctx->caller_owner;
@@ -195,7 +216,7 @@
  	fuse_invalidate_dir_cache(dir);
  	inode_maybe_inc_iversion(dir, false);
  }
-@@ -230,18 +243,19 @@
+@@ -230,16 +243,18 @@
  	struct fuse_mount *fm;
  	struct fuse_conn *fc;
  	struct fuse_inode *fi;
@@ -213,14 +234,11 @@
  	if (inode && fuse_is_bad(inode))
  		goto invalid;
 -	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
--		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
--		 (fc->caller_owner && (flags & LOOKUP_CREATE))) {
 +	else if (READ_ONCE(entry->d_time) < epoch ||
 +		 time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
-+		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
+ 		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
+ 		 (fc->caller_owner && (flags & LOOKUP_CREATE))) {
  		struct fuse_entry_out outarg;
- 		FUSE_ARGS(args);
- 		struct fuse_forget_link *forget;
 @@ -300,6 +314,7 @@
  		fuse_change_attributes(inode, &outarg.attr, NULL,
  				       ATTR_TIMEOUT(&outarg),
@@ -286,7 +304,39 @@
  		}
 --- a/fs/notify/kiri_inject.c
 +++ b/fs/notify/kiri_inject.c
-@@ -288,6 +288,21 @@
+@@ -80,6 +80,7 @@
+ 		if (!dropped) {
+ 			fuse_invalidate_entry_cache(dentry);
+ 			fuse_invalidate_attr(inode);
++			fuse_bump_attr_version(inode);
+ 			if (S_ISDIR(inode->i_mode))
+ 				fuse_invalidate_dir_cache(inode);
+ 			if (inval_data && S_ISREG(inode->i_mode))
+@@ -107,6 +108,7 @@
+ 			if (pdir && S_ISDIR(pdir->i_mode)) {
+ 				fuse_invalidate_dir_cache(pdir);
+ 				fuse_invalidate_attr(pdir);
++				fuse_bump_attr_version(pdir);
+ 			}
+ 		}
+ 
+@@ -143,6 +145,7 @@
+ 		return PTR_ERR(child);
+ 	fuse_invalidate_dir_cache(dir);
+ 	fuse_invalidate_attr(dir);
++	fuse_bump_attr_version(dir);
+ 	if (child)
+ 		kiri_drop_dentry(child, true, false);
+ 	if (child && d_really_is_positive(child)) {
+@@ -201,6 +204,7 @@
+ 
+ 		fuse_invalidate_dir_cache(pdir);
+ 		fuse_invalidate_attr(pdir);
++		fuse_bump_attr_version(pdir);
+ 	}
+ 	if (op == 'M' || op == 'A' || op == 'C') {
+ 		cached = try_lookup_noperm(&name, parent.dentry);
+@@ -288,6 +292,23 @@
  			*next++ = '\0';
  		if (!line[0])
  			continue;
@@ -302,6 +352,8 @@
 +			if (line[0] == 'E') {
 +				atomic64_set(&fc->fsevents_lease_until, 0);
 +				atomic_inc(&fc->epoch);
++				atomic64_set(&fc->fsevents_epoch_attr_ver,
++					     atomic64_inc_return(&fc->attr_version));
 +				continue;
 +			}
 +		}

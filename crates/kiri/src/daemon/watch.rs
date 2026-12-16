@@ -59,6 +59,31 @@ pub fn notify() {
     }
 }
 
+/// Returns true when `path` sits on a local macOS filesystem (`MNT_LOCAL`),
+/// where FSEvents observes all changes. Network volumes (SMB, NFS, WebDAV) can
+/// change from other hosts without FSEvents notifications and must stay on
+/// Apple's 1 s TTL instead of the 15 s lease.
+fn is_local_volume(path: &str) -> bool {
+    let Ok(cpath) = std::ffi::CString::new(path) else { return false };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable storage.
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    (st.f_flags & libc::MNT_LOCAL as u32) != 0
+}
+
+fn format_guest_batch(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[Root], known: &mut Known, lease_ok: bool) -> (Vec<String>, bool) {
+    let (mut lines, lost) = lines_with_lost(first, rx, roots, known);
+    if lost && lease_ok {
+        lines.insert(0, EXPIRE_LINE.to_owned());
+        lines.push(LEASE_LINE.to_owned());
+    } else if lost {
+        lines.insert(0, EXPIRE_LINE.to_owned());
+    }
+    (lines, lost)
+}
+
 pub fn start(engine: Weak<Engine>) {
     let _ = std::thread::Builder::new().name("kiri-watch".into()).spawn(move || run(engine));
 }
@@ -113,8 +138,10 @@ fn run(engine: Weak<Engine>) {
                 stream = Stream::start(&dirs, roots.clone(), tx.clone(), since, cur).inspect_err(|err| crate::diag::warn!("could not watch bind mounts for changes", error = err)).ok();
             }
         }
+        let all_local = !roots.is_empty() && roots.iter().all(|r| is_local_volume(&r.path));
+        let lease_ok = stream.is_some() && all_local && cache_on;
         if let Some(vm) = e.awake_link() {
-            if stream.is_some() && !roots.is_empty() && cache_on {
+            if lease_ok {
                 if roots_added {
                     // Expire any stale pre-watch dentries/attrs for newly added
                     // bind roots, then grant the FSEvents-backed cache lease.
@@ -141,13 +168,7 @@ fn run(engine: Weak<Engine>) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let (mut lines, lost) = lines_with_lost(first, &rx, &roots, &mut known);
-        if lost && cache_on && stream.is_some() {
-            lines.insert(0, EXPIRE_LINE.to_owned());
-            lines.push(LEASE_LINE.to_owned());
-        } else if lost {
-            lines.insert(0, EXPIRE_LINE.to_owned());
-        }
+        let (lines, lost) = format_guest_batch(first, &rx, &roots, &mut known, lease_ok);
         if lines.is_empty() || stream.is_none() {
             continue;
         }
@@ -156,7 +177,7 @@ fn run(engine: Weak<Engine>) {
             for chunk in lines.chunks(BATCH) {
                 let _ = vm.fs_events(chunk);
             }
-            if lost && cache_on {
+            if lost && lease_ok {
                 lease_sent_at = Some(Instant::now());
             }
         }
@@ -924,9 +945,20 @@ mod tests {
         let (_tx, rx) = std::sync::mpsc::channel::<Vec<(String, u32)>>();
         let mut known = Known::new();
         let roots = [root("/tmp/no-such-watch-dir", false, 0)];
-        let (_, lost_normal) = super::lines_with_lost(vec![("/tmp/no-such-watch-dir/a".into(), flag::CREATED)], &rx, &roots, &mut known);
+        let (normal_lines, lost_normal) = super::format_guest_batch(vec![("/tmp/no-such-watch-dir/a".into(), flag::CREATED)], &rx, &roots, &mut known, true);
         assert!(!lost_normal);
-        let (_, lost_dropped) = super::lines_with_lost(vec![("/tmp/no-such-watch-dir".into(), flag::KERNEL_DROPPED)], &rx, &roots, &mut known);
+        assert!(!normal_lines.iter().any(|l| l == super::EXPIRE_LINE));
+
+        let (dropped_lines, lost_dropped) = super::format_guest_batch(vec![("/tmp/no-such-watch-dir".into(), flag::KERNEL_DROPPED)], &rx, &roots, &mut known, true);
         assert!(lost_dropped);
+        assert_eq!(dropped_lines.first().map(String::as_str), Some(super::EXPIRE_LINE));
+        assert_eq!(dropped_lines.last().map(String::as_str), Some(super::LEASE_LINE));
+
+        let (dropped_no_lease, lost_no_lease) = super::format_guest_batch(vec![("/tmp/no-such-watch-dir".into(), flag::KERNEL_DROPPED)], &rx, &roots, &mut known, false);
+        assert!(lost_no_lease);
+        assert_eq!(dropped_no_lease, vec![super::EXPIRE_LINE]);
+
+        assert!(super::is_local_volume("/tmp"));
+        assert!(!super::is_local_volume("/no/such/path/for/statfs"));
     }
 }

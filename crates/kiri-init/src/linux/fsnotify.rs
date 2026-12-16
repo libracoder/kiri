@@ -51,6 +51,10 @@ const SKIP_DIRS: [&str; 2] = ["node_modules", ".git"];
 pub struct Pending {
     lines: VecDeque<String>,
     pins: Pins,
+    /// Set when a `/mnt/mac` line is dropped because `lines` hit `MAX_PENDING`:
+    /// revokes the guest FSEvents lease and bumps `fc->epoch` so dropped events
+    /// can never leave cached entries stale for 15 s (#1441).
+    overflow_expire: bool,
 }
 
 impl Pending {
@@ -62,12 +66,38 @@ impl Pending {
         for line in valid(lines) {
             if self.lines.len() < MAX_PENDING {
                 self.lines.push_back(line);
+            } else if line.contains("\t/mnt/mac") {
+                self.overflow_expire = true;
             }
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.pins.walk.is_empty()
+        !self.overflow_expire && self.lines.is_empty() && self.pins.walk.is_empty()
+    }
+
+    fn flush_to_proc(&mut self, f: &mut impl Write) {
+        let count = PER_TURN.min(self.lines.len());
+        let expired = self.overflow_expire;
+        if expired {
+            // Revoke the lease immediately so paths dropped past MAX_PENDING
+            // cannot stay cached while the backlog drains.
+            let _ = f.write_all(b"E\t/mnt/mac\n");
+        }
+        // One write per line: the kernel answers each with its own result,
+        // and a file gone again by now (ENOENT) must not drop the rest.
+        for line in self.lines.drain(..count) {
+            // Do not re-arm the lease from a stale queued L while an
+            // overflow revocation is pending.
+            if expired && line == "L\t/mnt/mac\n" {
+                continue;
+            }
+            let _ = f.write_all(line.as_bytes());
+        }
+        if expired && self.lines.is_empty() {
+            self.overflow_expire = false;
+            let _ = f.write_all(b"E\t/mnt/mac\n");
+        }
     }
 
     /// Raises up to PER_TURN lines. Uses `/proc/kiri-fsnotify` when present
@@ -75,15 +105,12 @@ impl Pending {
     /// WSL automount paths (`/mnt/<drive>/...`) and pins up to PINS_PER_TURN
     /// directories of watched roots.
     pub fn raise_some(&mut self) {
-        let count = PER_TURN.min(self.lines.len());
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(PROC) {
-            // One write per line: the kernel answers each with its own result,
-            // and a file gone again by now (ENOENT) must not drop the rest.
-            for line in self.lines.drain(..count) {
-                let _ = f.write_all(line.as_bytes());
-            }
+            self.flush_to_proc(&mut f);
             return;
         }
+        let count = PER_TURN.min(self.lines.len());
+        self.overflow_expire = false;
         let root = wsl_automount_root();
         for line in self.lines.drain(..count) {
             raise_vfs_line(&line, root, &mut self.pins);
@@ -586,5 +613,35 @@ mod tests {
         assert_eq!(accepted, vec!["L\t/mnt/mac\n", "E\t/mnt/mac\n"]);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn pending_overflow_triggers_epoch_expire_instead_of_dropping_silently() {
+        let mut p = Pending::default();
+        let mut batch: Vec<String> = (0..super::MAX_PENDING - 1).map(|i| format!("A\t/mnt/mac/tmp/f{i}")).collect();
+        batch.push("L\t/mnt/mac".to_owned());
+        for i in 0..5 {
+            batch.push(format!("A\t/mnt/mac/tmp/overflow{i}"));
+        }
+        p.add(batch.iter().map(String::as_str));
+        assert_eq!(p.lines.len(), super::MAX_PENDING);
+        assert!(p.overflow_expire, "dropping /mnt/mac lines past MAX_PENDING must arm overflow_expire");
+
+        let mut written = Vec::new();
+        while !p.is_empty() {
+            p.flush_to_proc(&mut written);
+        }
+        let text = String::from_utf8(written).unwrap();
+        assert!(text.starts_with("E\t/mnt/mac\n"), "first flush must revoke lease immediately");
+        assert!(text.ends_with("E\t/mnt/mac\n"), "final flush must emit epoch expire");
+        assert!(!text.contains("L\t/mnt/mac\n"), "stale queued lease must be suppressed during overflow drain");
+
+        // An explicit E arriving when full must also arm overflow_expire.
+        let mut p2 = Pending::default();
+        let fill: Vec<String> = (0..super::MAX_PENDING).map(|i| format!("M\t/mnt/mac/tmp/g{i}")).collect();
+        p2.add(fill.iter().map(String::as_str));
+        assert!(!p2.overflow_expire);
+        p2.add(["E\t/mnt/mac"].into_iter());
+        assert!(p2.overflow_expire, "E\\t/mnt/mac dropped on full queue must arm overflow_expire");
     }
 }

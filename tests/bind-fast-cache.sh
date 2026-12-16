@@ -79,6 +79,19 @@ if [ "$d3" != "b.txt," ]; then
   exit 1
 fi
 
+# 2b. Mac-side atomic replace followed IMMEDIATELY (no FSEvents sleep) by O_CREAT
+#     append (>>) in the container must land on the replacement inode, not the
+#     unlinked old inode (#1441).
+printf 'v1\n' > "$bind/replace.txt"
+[ "$($D exec "$container" cat /w/replace.txt)" = "v1" ] || { echo "FAIL replace warm" >&2; exit 1; }
+printf 'v2\n' > "$bind/replace.tmp" && mv -f "$bind/replace.tmp" "$bind/replace.txt"
+$D exec "$container" sh -c 'printf "appended\n" >> /w/replace.txt'
+got_rep=$(cat "$bind/replace.txt")
+if [ "$got_rep" != "$(printf 'v2\nappended')" ]; then
+  echo "FAIL atomic replace + immediate >>: host saw [$got_rep]" >&2
+  exit 1
+fi
+
 # 3. Verify security.capability and system.posix_acl_* short-circuit with EOPNOTSUPP,
 #    verify warm stat on /w/warm stays cached past Apple's 1 s TTL under the FSEvents
 #    lease, then create 500 files in /w/many and verify SQLite WAL commit durability.
