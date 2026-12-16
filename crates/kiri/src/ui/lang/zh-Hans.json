@@ -2149,5 +2149,13 @@
   "Plugins": "插件",
   "Closed beta": "封闭测试",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "插件目前处于封闭测试阶段。开启后会在设置中显示插件并启用已安装的插件。如果遇到任何问题，请向我们反馈。",
-  "Report a problem": "报告问题"
+  "Report a problem": "报告问题",
+  "Nested virtualization": "嵌套虚拟化",
+  "Unavailable on this Mac ({reason}).": "此 Mac 不支持（{reason}）。",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "由 {var} 设置。向使用 {flag} 启动的容器提供 {dev}。重启后生效。",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "在 Linux 虚拟机中暴露 {dev}，让容器（Firecracker、QEMU）可通过 {flag} 运行硬件加速虚拟机。这会以 EL2 启动虚拟机并带来轻微开销。重启后生效。",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} 在 WSL2 中已可用于通过 {flag} 启动的容器。",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} 在此主机上已原生可用于通过 {flag} 启动的容器。",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "在 {file} 中启用 {opt} 并重启 WSL 以暴露 {dev}。",
+  "Unavailable on this host ({dev} not found).": "此主机上不可用（未找到 {dev}）。"
 }

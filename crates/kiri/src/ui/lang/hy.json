@@ -2149,5 +2149,13 @@
   "Plugins": "Հավելվածներ",
   "Closed beta": "Փակ բետա",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Հավելվածները փակ բետա փորձարկման փուլում են։ Միացրեք սա՝ Կարգավորումներում Հավելվածները ցուցադրելու և տեղադրվածները օգտագործելու համար։ Եթե ինչ-որ բան խափանվի, խնդրում ենք հաղորդել։",
-  "Report a problem": "Հաղորդել խնդրի մասին"
+  "Report a problem": "Հաղորդել խնդրի մասին",
+  "Nested virtualization": "Ներդրված վիրտուալիզացիա",
+  "Unavailable on this Mac ({reason}).": "Անհասանելի է այս Mac-ում ({reason})։",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Սահմանված է {var}-ով։ Հասանելի է դարձնում {dev}-ը {flag}-ով գործարկված կոնտեյներներին։ Կիրառվում է վերագործարկումից հետո։",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Հասանելի է դարձնում {dev}-ը Linux VM-ում, որպեսզի կոնտեյներները (Firecracker, QEMU) գործարկեն սարքային արագացմամբ VM-ներ {flag}-ով։ Գործարկում է VM-ը EL2-ում՝ փոքր ծանրաբեռնվածությամբ։ Կիրառվում է վերագործարկումից հետո։",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev}-ը հասանելի է WSL2-ում {flag}-ով գործարկված կոնտեյներների համար։",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev}-ը բնիկ կերպով հասանելի է այս համակարգչում {flag}-ով գործարկված կոնտեյներների համար։",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Միացրեք {opt}-ը {file}-ում և վերագործարկեք WSL-ը՝ {dev}-ը հասանելի դարձնելու համար։",
+  "Unavailable on this host ({dev} not found).": "Այս համակարգչում հասանելի չէ ({dev}-ը չի գտնվել)։"
 }

@@ -4617,18 +4617,7 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         drop(fd);
         drop(pipe_w);
-        // Retry briefly while `sleep 30` is still alive: an unrelated parallel
-        // test using `libc::fork()` without `exec` can briefly hold a copy of
-        // `fd` until that short-lived test child exits, whereas `sleep 30`
-        // would hold the port for the full 30 seconds if FD_CLOEXEC were broken.
-        let mut again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
-        for _ in 0..25 {
-            if again.is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
-        }
+        let again = rebind_while_child_lives(port);
         let mut pipe_file = std::fs::File::from(pipe_r);
         let mut buf = [0u8; 1];
         let eof = pipe_file.read(&mut buf);
@@ -4648,7 +4637,18 @@ mod tests {
         let v4 = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         assert_eq!(dial_loopback(port).unwrap().peer_addr().unwrap().ip(), IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
         drop((v4, v6));
-        assert_eq!(dial_loopback(port).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        // A parallel test's fork can hold copies of the listeners for a
+        // moment: until it execs or exits, a dial still connects or is reset.
+        let refused = |r: &std::io::Result<std::net::TcpStream>| r.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+        let mut gone = dial_loopback(port);
+        for _ in 0..25 {
+            if refused(&gone) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            gone = dial_loopback(port);
+        }
+        assert!(refused(&gone), "nothing listens on port {port}, yet the dial gave {gone:?}");
     }
 
     /// A clash names the other program holding the port, never Kiri itself.
@@ -6818,9 +6818,27 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         panic!("could not bind any free non-ephemeral loopback port in 24100..28100");
     }
 
+    /// Binds `port` again after its socket was dropped, while a `sleep 30`
+    /// started when it was open still runs. Retries for half a second: a
+    /// parallel test's fork can hold a copy of the socket for a moment, until
+    /// that child execs or exits. A `sleep` that inherited the socket (#1089)
+    /// holds it for the full 30 seconds, so a real leak still fails.
+    fn rebind_while_child_lives(port: u16) -> std::io::Result<std::os::fd::OwnedFd> {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut again = super::bind_socket(addr, false);
+        for _ in 0..25 {
+            if again.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            again = super::bind_socket(addr, false);
+        }
+        again
+    }
+
     #[test]
     fn bound_sockets_set_close_on_exec_and_release_port_across_child_spawn() {
-        use std::net::{SocketAddr, TcpListener};
+        use std::net::TcpListener;
         use std::os::fd::AsRawFd;
 
         let has_cloexec = |fd: std::os::fd::RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 };
@@ -6852,11 +6870,12 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             .unwrap();
         drop(listener);
         assert!(child.try_wait().unwrap().is_none());
-        let rebound = super::bind_socket(SocketAddr::from(([127, 0, 0, 1], port)), false)
-            .expect("published port must rebind immediately while child process stays alive");
-        drop((rebound, tcp4, udp4));
+        let rebound = rebind_while_child_lives(port);
+        let still_alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();
+        assert!(still_alive, "the child must outlive the rebind, or it proves nothing");
+        drop((rebound.expect("published port must rebind while child process stays alive"), tcp4, udp4));
     }
 
     #[test]

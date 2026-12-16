@@ -2149,5 +2149,13 @@
   "Plugins": "Приставки",
   "Closed beta": "Затворена бета",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Приставките са в затворен бета тест. Включете това, за да се показват Приставки в Настройки и да използвате инсталираните приставки. Ако нещо се повреди, моля съобщете.",
-  "Report a problem": "Докладвай проблем"
+  "Report a problem": "Докладвай проблем",
+  "Nested virtualization": "Вложена виртуализация",
+  "Unavailable on this Mac ({reason}).": "Не е налична на този Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Зададено от {var}. Предоставя {dev} на контейнери, стартирани с {flag}. Прилага се след рестарт.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Предоставя {dev} в Linux VM, за да могат контейнерите (Firecracker, QEMU) да стартират хардуерно ускорени VM с {flag}. Стартира VM в EL2 с минимално натоварване. Прилага се след рестарт.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} е наличен в WSL2 за контейнери, стартирани с {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} е наличен директно на този хост за контейнери, стартирани с {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Активирайте {opt} в {file} и рестартирайте WSL, за да предоставите {dev}.",
+  "Unavailable on this host ({dev} not found).": "Недостъпно на този хост ({dev} не е намерен)."
 }

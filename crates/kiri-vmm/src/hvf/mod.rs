@@ -75,6 +75,19 @@ pub fn enabled_by_env() -> bool {
     std::env::var("KIRI_VMM").ok().is_some_and(|v| v.eq_ignore_ascii_case("hvf"))
 }
 
+/// Why containers get no `/dev/kvm` with this backend, whatever the Mac.
+pub const NO_NESTED_VIRTUALIZATION: &str = "not available with KIRI_VMM=hvf";
+
+/// What the daemon logs for a stop. `None` for one Kiri asked for itself, as
+/// Virtualization.framework reports none then either.
+fn why_stopped(err: Option<&str>, closing: bool) -> Option<String> {
+    match err {
+        Some(e) => Some(format!("VM stopped with error: {e}")),
+        None if closing => None,
+        None => Some("guest powered off".to_owned()),
+    }
+}
+
 struct GicLayout {
     gic: &'static ffi::GicApi,
     gicd_base: u64,
@@ -173,6 +186,7 @@ pub struct HvfVm {
     ram_bytes: u64,
     memory_target: AtomicU64,
     closing: Arc<AtomicBool>,
+    stop_reason: Arc<Mutex<Option<String>>>,
     destroyed: bool,
 }
 
@@ -197,6 +211,9 @@ impl HvfVm {
         if !is_supported() {
             return Err(io::Error::other("Hypervisor.framework hardware GICv3 requires Apple Silicon and macOS 15+"));
         }
+        if cfg.nested_virtualization {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!("nested virtualization is {NO_NESTED_VIRTUALIZATION}")));
+        }
         if cfg.rosetta_tag.is_some() {
             eprintln!("[kiri-vmm/hvf] note: Apple Rosetta directory share is unavailable under HVF; amd64 containers need binfmt/QEMU or default Virtualization.framework");
         }
@@ -209,6 +226,7 @@ impl HvfVm {
 
         let (events_tx, events_rx) = mpsc::channel();
         let closing = Arc::new(AtomicBool::new(false));
+        let stop_reason = Arc::new(Mutex::new(None));
 
         let res = (|| -> io::Result<Self> {
             let layout = setup_hardware_gic()?;
@@ -372,6 +390,7 @@ impl HvfVm {
             }
 
             let stop_tx = events_tx;
+            let (stop_why, stop_closing) = (Arc::clone(&stop_reason), Arc::clone(&closing));
             let shared = Arc::new(VmShared {
                 stop: AtomicBool::new(false),
                 vcpus_ready: Barrier::new(cpus),
@@ -385,6 +404,8 @@ impl HvfVm {
                 net: net_mmio,
                 fs,
                 on_stop: Mutex::new(Some(Box::new(move |err| {
+                    // Before the event, so whoever it wakes finds the reason.
+                    *stop_why.lock().unwrap_or_else(|e| e.into_inner()) = why_stopped(err.as_deref(), stop_closing.load(Ordering::Acquire));
                     let _ = stop_tx.send(crate::Event::Stopped(err));
                 }))),
             });
@@ -411,6 +432,7 @@ impl HvfVm {
                 ram_bytes,
                 memory_target: AtomicU64::new(ram_bytes),
                 closing,
+                stop_reason,
                 destroyed: false,
             })
         })();
@@ -425,6 +447,11 @@ impl HvfVm {
 
     pub fn next_event(&self, timeout: Duration) -> Option<crate::Event> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Where the reason for a stop goes (see `Vm::stop_reason_handle`).
+    pub(crate) fn stop_reason(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.stop_reason)
     }
 
     pub fn is_running(&self) -> bool {
@@ -701,5 +728,43 @@ impl Phase0Vm {
             let _ = hv_vm_destroy();
         }
         if let Some(e) = first_err { Err(e) } else { Ok(()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As Virtualization.framework's delegate says it (#1444), and nothing
+    /// for a stop Kiri asked for.
+    #[test]
+    fn a_stop_says_why_unless_kiri_asked_for_it() {
+        assert_eq!(why_stopped(None, false).as_deref(), Some("guest powered off"));
+        assert_eq!(why_stopped(Some("vCPU 0: bad exit"), false).as_deref(), Some("VM stopped with error: vCPU 0: bad exit"));
+        assert_eq!(why_stopped(Some("vCPU 0: bad exit"), true).as_deref(), Some("VM stopped with error: vCPU 0: bad exit"));
+        assert_eq!(why_stopped(None, true), None);
+    }
+
+    /// Asking for `/dev/kvm` (#1437) is refused before any VM is made, rather
+    /// than booting without it while Settings says it is on.
+    #[test]
+    fn nested_virtualization_is_refused() {
+        let cfg = crate::Config {
+            cpus: 1,
+            memory_mib: 256,
+            kernel: PathBuf::from("/nonexistent"),
+            initrd: PathBuf::from("/nonexistent"),
+            cmdline: String::new(),
+            console: None,
+            agent_port: 1,
+            disk: None,
+            share: None,
+            rosetta_tag: None,
+            nat_mac: None,
+            nested_virtualization: true,
+        };
+        let e = HvfVm::start(cfg).err().expect("refused");
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+        assert!(e.to_string().contains(NO_NESTED_VIRTUALIZATION), "{e}");
     }
 }

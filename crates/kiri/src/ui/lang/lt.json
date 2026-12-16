@@ -2149,5 +2149,13 @@
   "Plugins": "Papildiniai",
   "Closed beta": "Uždara beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Papildiniai yra uždaroje beta versijoje. Įjunkite tai, kad Nustatymuose būtų rodomi Papildiniai ir galėtumėte naudoti įdiegtus papildinius. Jei kas nors sugestų, praneškite.",
-  "Report a problem": "Pranešti apie problemą"
+  "Report a problem": "Pranešti apie problemą",
+  "Nested virtualization": "Įdėtinė virtualizacija",
+  "Unavailable on this Mac ({reason}).": "Nepasiekiama šiame Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Nustatyta per {var}. Suteikia {dev} konteineriams, paleistiems su {flag}. Taikoma po paleidimo iš naujo.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Atveria {dev} Linux VM viduje, kad konteineriai (Firecracker, QEMU) galėtų paleisti aparatiškai spartinamas VM su {flag}. Paleidžia VM EL2 režimu su nedidelėmis sąnaudomis. Įsigalioja paleidus iš naujo.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} pasiekiamas WSL2 aplinkoje konteineriams, paleistiems su {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} natūraliai pasiekiamas šiame kompiuteryje konteineriams, paleistiems su {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Įjunkite {opt} faile {file} ir iš naujo paleiskite WSL, kad atvertumėte {dev}.",
+  "Unavailable on this host ({dev} not found).": "Nepasiekiama šiame kompiuteryje ({dev} nerastas)."
 }

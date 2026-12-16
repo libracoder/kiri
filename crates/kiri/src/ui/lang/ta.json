@@ -2149,5 +2149,13 @@
   "Plugins": "செருகுநிரல்கள்",
   "Closed beta": "மூடிய பீட்டா",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "செருகுநிரல்கள் மூடிய பீட்டா சோதனையில் உள்ளன. அமைப்புகளில் செருகுநிரல்களைக் காட்டவும் நிறுவப்பட்டவற்றைப் பயன்படுத்தவும் இதை இயக்கவும். ஏதேனும் பழுதானால் புகாரளிக்கவும்.",
-  "Report a problem": "சிக்கலைப் புகாரளி"
+  "Report a problem": "சிக்கலைப் புகாரளி",
+  "Nested virtualization": "உள்ளமைந்த மெய்நிகராக்கம்",
+  "Unavailable on this Mac ({reason}).": "இந்த Mac-இல் கிடைக்கவில்லை ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} மூலம் அமைக்கப்பட்டது. {flag} உடன் தொடங்கப்பட்ட கொள்கலன்களுக்கு {dev}-ஐ வெளிப்படுத்துகிறது. மறுதொடக்கத்தில் பொருந்தும்.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "கன்டெய்னர்கள் (Firecracker, QEMU) {flag} மூலம் வன்பொருள்-விரைவுபடுத்தப்பட்ட VMகளை இயக்க Linux VM-இல் {dev} ஐ வெளிப்படுத்துகிறது. சிறிய சுமையுடன் VM ஐ EL2-இல் தொடங்கும். மறுதொடக்கத்தில் பொருந்தும்.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{flag} உடன் தொடங்கப்பட்ட கன்டெய்னர்களுக்கு WSL2-இல் {dev} கிடைக்கிறது.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{flag} உடன் தொடங்கப்பட்ட கன்டெய்னர்களுக்கு இந்த ஹோஸ்டில் {dev} நேரடியாகக் கிடைக்கிறது.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} ஐ வெளிப்படுத்த {file}-இல் {opt} ஐ இயக்கி WSL ஐ மறுதொடக்கம் செய்யவும்.",
+  "Unavailable on this host ({dev} not found).": "இந்த ஹோஸ்டில் இல்லை ({dev} கிடைக்கவில்லை)."
 }

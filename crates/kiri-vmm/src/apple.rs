@@ -46,6 +46,9 @@ pub struct Config {
     /// Attach a NAT network card (`eth0` in the guest) with this MAC address
     /// (`aa:bb:cc:dd:ee:ff`). A stable address keeps the DHCP lease stable.
     pub nat_mac: Option<String>,
+    /// Enable nested virtualization (EL2 / `/dev/kvm` in the guest) on Apple
+    /// Silicon M3+ / macOS 15+ (#1437).
+    pub nested_virtualization: bool,
 }
 
 #[derive(Debug)]
@@ -54,6 +57,29 @@ pub enum Event {
     GuestConnected(OwnedFd),
     /// The VM stopped, with the reason if it was an error.
     Stopped(Option<String>),
+}
+
+/// Lock-free (from `Vm`) handle that reports why the VM stopped (#1444).
+#[derive(Clone, Debug)]
+pub struct StopReason {
+    reason: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl StopReason {
+    pub fn get(&self) -> Option<String> {
+        if let Some(why) = self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(why);
+        }
+        // `VZVirtualMachineDelegate` callbacks arrive on the VM's serial queue
+        // right beside vsock EOF; wait briefly before giving up.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(2));
+            if let Some(why) = self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Some(why);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -82,6 +108,7 @@ struct VzVm {
     events: Receiver<Event>,
     closing: Arc<AtomicBool>,
     connection: Option<Arc<ConnectionOwner>>,
+    stop_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Virtualization.framework objects, kept alive for as long as the VM runs.
@@ -187,6 +214,17 @@ impl Vm {
         }
     }
 
+    /// Shared handle populated when the backend reports VM stop, so the daemon
+    /// can log the hypervisor error without locking the `Vm`.
+    pub fn stop_reason_handle(&self) -> StopReason {
+        let reason = match &self.0 {
+            VmBackend::Vz(v) => v.stop_reason.clone(),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.stop_reason(),
+        };
+        StopReason { reason }
+    }
+
     /// Stops the VM immediately, like pulling the power cord. Prefer asking the
     /// guest to power off; this is the fallback.
     pub fn force_stop(&self) {
@@ -283,6 +321,7 @@ impl VzVm {
                 share: cfg.share.clone(),
                 rosetta_tag: cfg.rosetta_tag.clone(),
                 nat_mac: cfg.nat_mac.clone(),
+                nested_virtualization: cfg.nested_virtualization,
             };
             match Self::start_once(attempt_cfg) {
                 Ok(vm) => return Ok(vm),
@@ -300,13 +339,15 @@ impl VzVm {
         let queue = DispatchQueue::new("dev.kiri.vm", DispatchQueueAttr::SERIAL);
         let (tx, events) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let stop_reason = Arc::new(std::sync::Mutex::new(None));
 
         let mut built: Option<io::Result<OnQueue<Inner>>> = None;
         let slot = OnQueue(&mut built);
         let q = queue.clone();
+        let sr = stop_reason.clone();
         queue.exec_sync(move || {
             let slot = slot;
-            *slot.0 = Some(build(cfg, &q, tx).map(OnQueue));
+            *slot.0 = Some(build(cfg, &q, tx, sr).map(OnQueue));
             if let Some(Ok(inner)) = slot.0.as_ref() {
                 let started_tx = started_tx.clone();
                 let done = RcBlock::new(move |err: *mut NSError| {
@@ -320,7 +361,7 @@ impl VzVm {
         });
         let inner = built.expect("build ran synchronously")?;
         let connection = Arc::new(ConnectionOwner { queue: queue.clone(), vm: RwLock::new(Some(OnQueue(inner.0.vm.clone()))) });
-        let vm = VzVm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection) };
+        let vm = VzVm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason };
         match started_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => Ok(vm),
             Ok(Err(e)) => Err(io::Error::other(format!("VM failed to start: {e}"))),
@@ -610,6 +651,47 @@ pub fn rosetta_installed() -> bool {
     false
 }
 
+/// Whether Apple's Virtualization.framework supports nested virtualization
+/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+).
+/// Uses a runtime selector check so macOS 12.3-14.x never crashes (#1437).
+/// Never with Kiri's own Hypervisor.framework backend, which has no EL2.
+pub fn nested_virtualization_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::hvf::enabled_by_env() {
+            return false;
+        }
+        use objc2::ClassType;
+        // SAFETY: `respondsToSelector:` and `isNestedVirtualizationSupported`
+        // are class methods with no side effects.
+        unsafe {
+            let cls = VZGenericPlatformConfiguration::class();
+            let has_sel: bool = msg_send![cls, respondsToSelector: objc2::sel!(isNestedVirtualizationSupported)];
+            has_sel && VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Human-readable explanation when nested virtualization cannot be enabled on
+/// this Mac (#1437).
+pub fn nested_virtualization_unsupported_reason() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::hvf::enabled_by_env() {
+            return crate::hvf::NO_NESTED_VIRTUALIZATION;
+        }
+        "requires Apple M3 or newer and macOS 15 or newer"
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        "requires Apple Silicon (M3 or newer) and macOS 15 or newer"
+    }
+}
+
 fn url(path: &std::path::Path) -> io::Result<Retained<NSURL>> {
     if !path.exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} not found", path.display())));
@@ -618,7 +700,12 @@ fn url(path: &std::path::Path) -> io::Result<Retained<NSURL>> {
 }
 
 /// Runs on the VM's queue.
-fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Result<Inner> {
+fn build(
+    cfg: Config,
+    queue: &DispatchQueue,
+    events: Sender<Event>,
+    stop_reason: Arc<std::sync::Mutex<Option<String>>>,
+) -> io::Result<Inner> {
     // SAFETY: plain configuration calls on objects created here, on the queue
     // that will own the VM.
     unsafe {
@@ -630,7 +717,17 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
 
         let conf = VZVirtualMachineConfiguration::new();
         conf.setBootLoader(Some(&boot));
-        conf.setPlatform(&VZGenericPlatformConfiguration::new());
+        let platform = VZGenericPlatformConfiguration::new();
+        if cfg.nested_virtualization {
+            if !nested_virtualization_supported() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("nested virtualization is not supported on this Mac ({})", nested_virtualization_unsupported_reason()),
+                ));
+            }
+            platform.setNestedVirtualizationEnabled(true);
+        }
+        conf.setPlatform(&platform);
         conf.setCPUCount(cfg.cpus);
         conf.setMemorySize(cfg.memory_mib * 1024 * 1024);
 
@@ -724,7 +821,7 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
         conf.validateWithError().map_err(|e| io::Error::other(format!("invalid VM config: {}", describe(&e))))?;
 
         let vm = VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &conf, queue);
-        let vm_delegate = VmDelegate::new(events.clone());
+        let vm_delegate = VmDelegate::new(events.clone(), stop_reason);
         vm.setDelegate(Some(ProtocolObject::from_ref(&*vm_delegate)));
 
         let listener = VZVirtioSocketListener::new();
@@ -741,6 +838,7 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
 
 struct VmDelegateIvars {
     events: Sender<Event>,
+    stop_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 define_class!(
@@ -755,19 +853,22 @@ define_class!(
     unsafe impl VZVirtualMachineDelegate for VmDelegate {
         #[unsafe(method(guestDidStopVirtualMachine:))]
         fn guest_did_stop(&self, _vm: &VZVirtualMachine) {
+            *self.ivars().stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some("guest powered off".to_owned());
             let _ = self.ivars().events.send(Event::Stopped(None));
         }
 
         #[unsafe(method(virtualMachine:didStopWithError:))]
         fn did_stop_with_error(&self, _vm: &VZVirtualMachine, error: &NSError) {
-            let _ = self.ivars().events.send(Event::Stopped(Some(describe(error))));
+            let msg = describe(error);
+            *self.ivars().stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("VM stopped with error: {msg}"));
+            let _ = self.ivars().events.send(Event::Stopped(Some(msg)));
         }
     }
 );
 
 impl VmDelegate {
-    fn new(events: Sender<Event>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(VmDelegateIvars { events });
+    fn new(events: Sender<Event>, stop_reason: Arc<std::sync::Mutex<Option<String>>>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(VmDelegateIvars { events, stop_reason });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }

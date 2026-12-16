@@ -150,6 +150,10 @@ pub struct BootOptions {
     /// The swap file the guest keeps on the data disk, in MiB; 0 removes
     /// it, and `None` leaves it as it is.
     pub swap_mib: Option<u64>,
+    /// Enable nested virtualization (`/dev/kvm` in the guest) on Apple Silicon
+    /// M3+ / macOS 15+ (`None` defaults to `false`; callers resolve
+    /// `KIRI_NESTED_VIRTUALIZATION` / `vm.json` before constructing `BootOptions`).
+    pub nested_virtualization: Option<bool>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -258,6 +262,7 @@ impl Guest {
             share: None,
             rosetta_tag: None,
             nat_mac: None,
+            nested_virtualization: false,
         };
         #[cfg(target_os = "macos")]
         let cfg = Self::vm_config(opts)?;
@@ -302,6 +307,7 @@ impl Guest {
         let dir = guest_dir();
         let cmdline = Self::kernel_cmdline(opts);
         let shared_nat = opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
+        let nested_virtualization = opts.nested_virtualization.unwrap_or(false);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
@@ -315,6 +321,7 @@ impl Guest {
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
             rosetta_tag: opts.data_disk.then(|| "rosetta".to_owned()),
+            nested_virtualization,
         };
         if !cfg.kernel.is_file() {
             return Err(missing_kernel(&cfg.kernel, std::env::current_exe().ok().as_deref()));
