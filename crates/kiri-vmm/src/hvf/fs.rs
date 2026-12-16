@@ -192,7 +192,18 @@ fn fstat_fd(fd: libc::c_int) -> Result<libc::stat, i32> {
     Ok(st)
 }
 
-fn encode_fuse_attr(out: &mut Vec<u8>, ino: u64, st: &libc::stat) {
+/// The uid and gid a request came from, in its FUSE header.
+#[derive(Clone, Copy, Debug, Default)]
+struct Caller {
+    uid: u32,
+    gid: u32,
+}
+
+/// The file's attributes, owned by the caller: Apple's virtiofs server says so
+/// in every reply, and the guest kernel (its `caller_owner` patches) counts on
+/// it. The Mac's own owner (501:20) would show in containers, on a file they
+/// just made or whose kept owner was taken away (#1442).
+fn encode_fuse_attr(out: &mut Vec<u8>, ino: u64, st: &libc::stat, caller: Caller) {
     out.extend_from_slice(&ino.to_le_bytes());
     out.extend_from_slice(&(st.st_size as u64).to_le_bytes());
     out.extend_from_slice(&(st.st_blocks as u64).to_le_bytes());
@@ -204,8 +215,8 @@ fn encode_fuse_attr(out: &mut Vec<u8>, ino: u64, st: &libc::stat) {
     out.extend_from_slice(&(st.st_ctime_nsec as u32).to_le_bytes());
     out.extend_from_slice(&(st.st_mode as u32).to_le_bytes());
     out.extend_from_slice(&(st.st_nlink as u32).to_le_bytes());
-    out.extend_from_slice(&st.st_uid.to_le_bytes());
-    out.extend_from_slice(&st.st_gid.to_le_bytes());
+    out.extend_from_slice(&caller.uid.to_le_bytes());
+    out.extend_from_slice(&caller.gid.to_le_bytes());
     out.extend_from_slice(&(st.st_rdev as u32).to_le_bytes());
     out.extend_from_slice(&(st.st_blksize as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // flags
@@ -230,14 +241,14 @@ fn encode_root_attr(out: &mut Vec<u8>, n_entries: usize) {
     out.extend_from_slice(&0u32.to_le_bytes()); // flags
 }
 
-fn encode_entry_out(out: &mut Vec<u8>, ino: u64, st: &libc::stat) {
+fn encode_entry_out(out: &mut Vec<u8>, ino: u64, st: &libc::stat, caller: Caller) {
     out.extend_from_slice(&ino.to_le_bytes());
     out.extend_from_slice(&1u64.to_le_bytes()); // generation
     out.extend_from_slice(&ENTRY_TTL_SECS.to_le_bytes());
     out.extend_from_slice(&ATTR_TTL_SECS.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    encode_fuse_attr(out, ino, st);
+    encode_fuse_attr(out, ino, st, caller);
 }
 
 fn dtype_from_mode(mode: u32) -> u32 {
@@ -444,6 +455,7 @@ impl VirtioFs {
         let opcode = u32::from_le_bytes(req[4..8].try_into().unwrap());
         let unique = u64::from_le_bytes(req[8..16].try_into().unwrap());
         let nodeid = u64::from_le_bytes(req[16..24].try_into().unwrap());
+        let caller = Caller { uid: u32::from_le_bytes(req[24..28].try_into().unwrap()), gid: u32::from_le_bytes(req[28..32].try_into().unwrap()) };
         let body = &req[40..];
 
         // FORGET / BATCH_FORGET have no reply in FUSE.
@@ -470,7 +482,7 @@ impl VirtioFs {
         }
 
         let mut payload = Vec::new();
-        let res = self.dispatch(opcode, nodeid, body, &mut payload);
+        let res = self.dispatch(opcode, nodeid, caller, body, &mut payload);
         let err = match res {
             Ok(()) => 0i32,
             Err(e) => {
@@ -487,7 +499,7 @@ impl VirtioFs {
         Some(out)
     }
 
-    fn dispatch(&mut self, opcode: u32, nodeid: u64, body: &[u8], out: &mut Vec<u8>) -> Result<(), i32> {
+    fn dispatch(&mut self, opcode: u32, nodeid: u64, caller: Caller, body: &[u8], out: &mut Vec<u8>) -> Result<(), i32> {
         match opcode {
             FUSE_INIT => {
                 if body.len() < 16 {
@@ -524,7 +536,7 @@ impl VirtioFs {
                 let child = self.resolve_child(nodeid, name)?;
                 let st = lstat_path(&child)?;
                 let ino = self.alloc_or_get_ino(&st, child);
-                encode_entry_out(out, ino, &st);
+                encode_entry_out(out, ino, &st, caller);
                 Ok(())
             }
             FUSE_GETATTR => {
@@ -542,7 +554,7 @@ impl VirtioFs {
                         && let Some(fd) = self.open_files.get(&fh)
                     {
                         let st = fstat_fd(fd.as_raw_fd())?;
-                        encode_fuse_attr(out, nodeid, &st);
+                        encode_fuse_attr(out, nodeid, &st, caller);
                         return Ok(());
                     }
                 }
@@ -553,7 +565,7 @@ impl VirtioFs {
                 {
                     return Err(LINUX_ENOENT);
                 }
-                encode_fuse_attr(out, nodeid, &st);
+                encode_fuse_attr(out, nodeid, &st, caller);
                 Ok(())
             }
             FUSE_SETATTR => {
@@ -632,7 +644,7 @@ impl VirtioFs {
                 out.extend_from_slice(&ATTR_TTL_SECS.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes());
-                encode_fuse_attr(out, nodeid, &st);
+                encode_fuse_attr(out, nodeid, &st, caller);
                 Ok(())
             }
             FUSE_READLINK => {
@@ -661,7 +673,7 @@ impl VirtioFs {
                 }
                 let st = lstat_path(&link_path)?;
                 let ino = self.alloc_or_get_ino(&st, link_path);
-                encode_entry_out(out, ino, &st);
+                encode_entry_out(out, ino, &st, caller);
                 Ok(())
             }
             FUSE_MKDIR => {
@@ -682,7 +694,7 @@ impl VirtioFs {
                 }
                 let st = lstat_path(&child)?;
                 let ino = self.alloc_or_get_ino(&st, child);
-                encode_entry_out(out, ino, &st);
+                encode_entry_out(out, ino, &st, caller);
                 Ok(())
             }
             FUSE_MKNOD => {
@@ -717,7 +729,7 @@ impl VirtioFs {
                 }
                 let st = lstat_path(&child)?;
                 let ino = self.alloc_or_get_ino(&st, child);
-                encode_entry_out(out, ino, &st);
+                encode_entry_out(out, ino, &st, caller);
                 Ok(())
             }
             FUSE_UNLINK => {
@@ -894,7 +906,7 @@ impl VirtioFs {
                 }
                 let st = lstat_path(&new_path)?;
                 let ino = self.alloc_or_get_ino(&st, new_path);
-                encode_entry_out(out, ino, &st);
+                encode_entry_out(out, ino, &st, caller);
                 Ok(())
             }
             FUSE_CREATE => {
@@ -922,7 +934,7 @@ impl VirtioFs {
                 let fh = self.next_fh;
                 self.next_fh += 1;
                 self.open_files.insert(fh, owned);
-                encode_entry_out(out, ino, &st);
+                encode_entry_out(out, ino, &st, caller);
                 out.extend_from_slice(&fh.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes()); // open_flags
                 out.extend_from_slice(&0i32.to_le_bytes()); // backing_id
@@ -1057,7 +1069,7 @@ impl VirtioFs {
                                 continue;
                             };
                             let ino = self.alloc_or_get_ino(&st, p);
-                            encode_entry_out(out, ino, &st);
+                            encode_entry_out(out, ino, &st, caller);
                             ino
                         } else {
                             // "." and ".." in READDIRPLUS carry zero nodeid so kernel skips lookup ref.
@@ -1396,6 +1408,41 @@ mod tests {
         v.extend_from_slice(&[0u8; 16]);
         v.extend_from_slice(body);
         v
+    }
+
+    /// Files belong to whoever asks, as Apple's server has it: the one it
+    /// looks up, the one it makes, and the attributes read again later.
+    #[test]
+    fn every_reply_says_the_caller_owns_the_file() {
+        let dir = std::env::temp_dir().join(format!("kiri-hvf-fs-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        let mut fs = VirtioFs::new(Share { tag: "kiri-mac".to_owned(), dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }] });
+        let mut ask = |opcode, nodeid, uid: u32, gid: u32, body: &[u8]| {
+            let mut req = make_hdr(opcode, 1, nodeid, body);
+            req[24..28].copy_from_slice(&uid.to_le_bytes());
+            req[28..32].copy_from_slice(&gid.to_le_bytes());
+            let rep = fs.handle_fuse(&req).unwrap();
+            assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0, "opcode {opcode}");
+            rep[16..].to_vec()
+        };
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        // fuse_entry_out: 40 bytes, then fuse_attr; fuse_attr_out: 16, then it.
+        // uid and gid are 68 and 72 bytes into fuse_attr.
+        let owner = |b: &[u8], attr: usize| (u32_at(b, attr + 68), u32_at(b, attr + 72));
+        let rep = ask(FUSE_LOOKUP, ROOT_INODE, 0, 0, b"proj\0");
+        let proj = u64::from_le_bytes(rep[0..8].try_into().unwrap());
+        let rep = ask(FUSE_LOOKUP, proj, 1000, 1001, b"f\0");
+        assert_eq!(owner(&rep, 40), (1000, 1001));
+        let f = u64::from_le_bytes(rep[0..8].try_into().unwrap());
+        assert_eq!(owner(&ask(FUSE_GETATTR, f, 0, 0, &[0u8; 16]), 16), (0, 0));
+        assert_eq!(owner(&ask(FUSE_GETATTR, f, 33, 34, &[0u8; 16]), 16), (33, 34));
+        let mut mkdir = 0o755u32.to_le_bytes().to_vec();
+        mkdir.extend_from_slice(&[0u8; 4]);
+        mkdir.extend_from_slice(b"d\0");
+        assert_eq!(owner(&ask(FUSE_MKDIR, proj, 5, 6, &mkdir), 40), (5, 6));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
