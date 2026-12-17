@@ -2149,5 +2149,13 @@
   "Plugins": "प्लगइनहरू",
   "Closed beta": "बन्द बीटा",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "प्लगइनहरू बन्द बीटा परीक्षणमा छन्। सेटिङमा प्लगइनहरू देखाउन र स्थापना गरिएका प्लगइनहरू प्रयोग गर्न यसलाई अन गर्नुहोस्। केही बिग्रिएमा कृपया रिपोर्ट गर्नुहोस्।",
-  "Report a problem": "समस्या रिपोर्ट गर्नुहोस्"
+  "Report a problem": "समस्या रिपोर्ट गर्नुहोस्",
+  "Nested virtualization": "नेस्टेड भर्चुअलाइजेशन",
+  "Unavailable on this Mac ({reason}).": "यो Mac मा उपलब्ध छैन ({reason})।",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} द्वारा सेट गरिएको। {flag} सँग सुरु गरिएका कन्टेनरहरूलाई {dev} उपलब्ध गराउँछ। रिस्टार्ट गरेपछि लागू हुन्छ।",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "कन्टेनरहरू (Firecracker, QEMU) ले {flag} प्रयोग गरी हार्डवेयर-त्वरित VM चलाउन सकून् भनेर Linux VM भित्र {dev} उपलब्ध गराउँछ। सानो ओभरहेडसहित VM लाई EL2 मा बुट गर्छ। पुनः सुरु गर्दा लागू हुन्छ।",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{flag} बाट सुरु गरिएका कन्टेनरहरूका लागि WSL2 मा {dev} उपलब्ध छ।",
+  "{dev} is available natively on this host for containers started with {flag}.": "{flag} बाट सुरु गरिएका कन्टेनरहरूका लागि यस होस्टमा {dev} सिधै उपलब्ध छ।",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} उपलब्ध गराउन {file} मा {opt} सक्षम गर्नुहोस् र WSL पुनः सुरु गर्नुहोस्।",
+  "Unavailable on this host ({dev} not found).": "यस होस्टमा उपलब्ध छैन ({dev} फेला परेन)।"
 }

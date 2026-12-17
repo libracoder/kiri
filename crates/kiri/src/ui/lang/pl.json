@@ -2149,5 +2149,13 @@
   "Plugins": "Wtyczki",
   "Closed beta": "Zamknięta beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Wtyczki są w zamkniętych testach beta. Włącz to, aby pokazać Wtyczki w Ustawieniach i korzystać z zainstalowanych wtyczek. Jeśli coś przestanie działać, zgłoś to.",
-  "Report a problem": "Zgłoś problem"
+  "Report a problem": "Zgłoś problem",
+  "Nested virtualization": "Zagnieżdżona wirtualizacja",
+  "Unavailable on this Mac ({reason}).": "Niedostępne na tym Macu ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Ustawione przez {var}. Udostępnia {dev} kontenerom uruchomionym z {flag}. Obowiązuje po restarcie.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Udostępnia {dev} wewnątrz maszyny wirtualnej Linux, aby kontenery (Firecracker, QEMU) mogły uruchamiać maszyny wirtualne ze wsparciem sprzętowym przez {flag}. Uruchamia VM w trybie EL2 z niewielkim narzutem. Zmiana działa po restarcie.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} jest dostępne w WSL2 dla kontenerów uruchamianych z {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} jest dostępne natywnie na tym hoście dla kontenerów uruchamianych z {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Włącz {opt} w pliku {file} i zrestartuj WSL, aby udostępnić {dev}.",
+  "Unavailable on this host ({dev} not found).": "Niedostępne na tym hoście (nie znaleziono {dev})."
 }

@@ -34,8 +34,69 @@ const KEEP_RECENT: Duration = Duration::from_secs(3);
 const LATENCY: f64 = 0.05;
 /// At most this many lines per message to the guest.
 const BATCH: usize = 512;
+/// How often to renew the guest's FSEvents-backed bind-mount cache lease
+/// (guest kernel lease lasts 15 s; renewing every 5 s leaves wide headroom).
+const LEASE_RENEW: Duration = Duration::from_secs(5);
+const LEASE_LINE: &str = "L\t/mnt/mac";
+const EXPIRE_LINE: &str = "E\t/mnt/mac";
+
+/// Set `KIRI_NO_BIND_CACHE=1` to keep Apple's 1 s virtiofs TTL and per-open
+/// GETATTR even while FSEvents watches are active.
+fn bind_cache_enabled() -> bool {
+    std::env::var_os("KIRI_NO_BIND_CACHE").is_none_or(|v| v.is_empty() || v == "0")
+}
 
 static WAKE: OnceLock<Mutex<Option<Sender<Vec<(String, u32)>>>>> = OnceLock::new();
+/// Active host paths currently covered by a live FSEvents stream, so container
+/// start can synchronously expire `/mnt/mac` before spawning a process whose
+/// bind source is not yet watched (#1441).
+static ACTIVE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn set_active_roots(paths: Vec<String>) {
+    if let Ok(mut guard) = ACTIVE_ROOTS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        *guard = paths;
+    }
+}
+
+fn is_under_root(path: &str, root: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    let r = root.trim_end_matches('/');
+    if r.is_empty() {
+        return p.starts_with('/');
+    }
+    p == r || p.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn needs_start_expire(mounts: &[String], watched_container: bool, active: &[String]) -> bool {
+    let mut has_mac = false;
+    for m in mounts {
+        let Some(src) = m.split('\t').next().and_then(crate::guest::mac_host_path) else {
+            continue;
+        };
+        has_mac = true;
+        if !watched_container || !active.iter().any(|r| is_under_root(&src, r)) {
+            return true;
+        }
+    }
+    let _ = has_mac;
+    false
+}
+
+/// Synchronously revokes `/mnt/mac`'s 15 s cache lease before a container's
+/// process starts whenever any of its Mac bind mounts is not currently covered
+/// by an active FSEvents watch (including unwatched containers like `kiri-k8s`
+/// or a newly added/re-mounted bind root), then wakes `kiri-watch` (#1441).
+pub fn prepare_start(vm: &super::vmlink::VmLink, mounts: &[String], watched_container: bool) {
+    let active = ACTIVE_ROOTS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if needs_start_expire(mounts, watched_container, &active) {
+        let _ = vm.fs_events(&[EXPIRE_LINE.to_owned()]);
+        notify();
+    }
+}
 
 /// Wakes `kiri-watch` immediately when a container with Mac bind mounts starts,
 /// so short-lived `docker run --rm -v` containers begin watching right away.
@@ -46,6 +107,31 @@ pub fn notify() {
     {
         let _ = tx.send(Vec::new());
     }
+}
+
+/// Returns true when `path` sits on a local macOS filesystem (`MNT_LOCAL`),
+/// where FSEvents observes all changes. Network volumes (SMB, NFS, WebDAV) can
+/// change from other hosts without FSEvents notifications and must stay on
+/// Apple's 1 s TTL instead of the 15 s lease.
+fn is_local_volume(path: &str) -> bool {
+    let Ok(cpath) = std::ffi::CString::new(path) else { return false };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable storage.
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    (st.f_flags & libc::MNT_LOCAL as u32) != 0
+}
+
+fn format_guest_batch(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[Root], known: &mut Known, lease_ok: bool) -> (Vec<String>, bool) {
+    let (mut lines, lost) = lines_with_lost(first, rx, roots, known);
+    if lost && lease_ok {
+        lines.insert(0, EXPIRE_LINE.to_owned());
+        lines.push(LEASE_LINE.to_owned());
+    } else if lost {
+        lines.insert(0, EXPIRE_LINE.to_owned());
+    }
+    (lines, lost)
 }
 
 pub fn start(engine: Weak<Engine>) {
@@ -76,10 +162,15 @@ fn run(engine: Weak<Engine>) {
     let mut roots: Vec<Root> = Vec::new();
     let mut recent: HashMap<String, Instant> = HashMap::new();
     let mut known = Known::new();
+    let mut lease_sent_at: Option<Instant> = None;
     loop {
         let Some(e) = engine.upgrade() else { return };
         let now = active_sources(e.mac_bind_sources(), &mut recent, Instant::now());
+        let cache_on = bind_cache_enabled();
+        let unwatched = e.has_unwatched_mac_binds();
+        let mut roots_changed = false;
         if !roots.iter().map(|r| &r.path).eq(now.iter()) {
+            roots_changed = true;
             // The new stream picks up where the old one stopped, so changes
             // made in between are not lost; Known is kept with it.
             let last = stream.as_ref().map_or(0, Stream::last_id);
@@ -97,6 +188,31 @@ fn run(engine: Weak<Engine>) {
                 let dirs = watch_dirs(&roots.iter().map(|r| r.path.clone()).collect::<Vec<_>>());
                 stream = Stream::start(&dirs, roots.clone(), tx.clone(), since, cur).inspect_err(|err| crate::diag::warn!("could not watch bind mounts for changes", error = err)).ok();
             }
+            set_active_roots(if stream.is_some() { roots.iter().map(|r| r.path.clone()).collect() } else { Vec::new() });
+        }
+        let all_local = !roots.is_empty() && roots.iter().all(|r| is_local_volume(&r.path));
+        let lease_ok = stream.is_some() && all_local && !unwatched && cache_on;
+        if let Some(vm) = e.awake_link() {
+            if lease_ok {
+                if roots_changed {
+                    // Expire any stale dentries/attrs whenever a root is added
+                    // or dropped, then grant the FSEvents-backed cache lease.
+                    let batch = [EXPIRE_LINE.to_owned(), LEASE_LINE.to_owned()];
+                    if vm.fs_events(&batch).is_ok() {
+                        lease_sent_at = Some(Instant::now());
+                    }
+                } else if lease_sent_at.is_none_or(|t| t.elapsed() >= LEASE_RENEW) {
+                    let batch = [LEASE_LINE.to_owned()];
+                    if vm.fs_events(&batch).is_ok() {
+                        lease_sent_at = Some(Instant::now());
+                    }
+                }
+            } else if lease_sent_at.take().is_some() || roots_changed {
+                let batch = [EXPIRE_LINE.to_owned()];
+                let _ = vm.fs_events(&batch);
+            }
+        } else {
+            lease_sent_at = None;
         }
         drop(e);
         let first = match rx.recv_timeout(RESCAN) {
@@ -104,7 +220,7 @@ fn run(engine: Weak<Engine>) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let lines = lines(first, &rx, &roots, &mut known);
+        let (lines, lost) = format_guest_batch(first, &rx, &roots, &mut known, lease_ok);
         if lines.is_empty() || stream.is_none() {
             continue;
         }
@@ -112,6 +228,9 @@ fn run(engine: Weak<Engine>) {
         if let Some(vm) = e.awake_link() {
             for chunk in lines.chunks(BATCH) {
                 let _ = vm.fs_events(chunk);
+            }
+            if lost && lease_ok {
+                lease_sent_at = Some(Instant::now());
             }
         }
     }
@@ -130,14 +249,18 @@ fn watch_dirs(roots: &[String]) -> Vec<String> {
 }
 
 /// This batch and whatever else is already waiting, as guest lines: each
-/// path looked at once, however many times it changed.
-fn lines(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[Root], known: &mut Known) -> Vec<String> {
+/// path looked at once, however many times it changed. Also reports whether
+/// FSEvents signalled lost events in this batch so the caller can bump the
+/// guest dentry epoch.
+fn lines_with_lost(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[Root], known: &mut Known) -> (Vec<String>, bool) {
     let mut order = Vec::new();
     let mut flags: HashMap<String, u32> = HashMap::new();
     let mut rescan = Vec::new();
+    let mut lost = false;
     for (path, f) in first.into_iter().chain(rx.try_iter().flatten()) {
         // FSEvents lost changes under `path`: look at the files themselves.
         if f & flag::LOST != 0 {
+            lost = true;
             rescan.push(path.clone());
         }
         let Some(path) = under(&path, roots) else { continue };
@@ -166,7 +289,7 @@ fn lines(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[
             out.push(format!("{op}\t{guest}"));
         }
     }
-    out
+    (out, lost)
 }
 
 /// Where a new stream starts: after the last event the old one delivered,
@@ -867,5 +990,38 @@ mod tests {
         assert_eq!(super::active_sources(Vec::new(), &mut recent, t0 + std::time::Duration::from_millis(50)), vec!["/tmp/d"]);
         // Expired past KEEP_RECENT (3 s): dropped.
         assert!(super::active_sources(Vec::new(), &mut recent, t0 + std::time::Duration::from_secs(4)).is_empty());
+    }
+
+    #[test]
+    fn lost_events_flag_triggers_epoch_invalidation() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<(String, u32)>>();
+        let mut known = Known::new();
+        let roots = [root("/tmp/no-such-watch-dir", false, 0)];
+        let (normal_lines, lost_normal) = super::format_guest_batch(vec![("/tmp/no-such-watch-dir/a".into(), flag::CREATED)], &rx, &roots, &mut known, true);
+        assert!(!lost_normal);
+        assert!(!normal_lines.iter().any(|l| l == super::EXPIRE_LINE));
+
+        let (dropped_lines, lost_dropped) = super::format_guest_batch(vec![("/tmp/no-such-watch-dir".into(), flag::KERNEL_DROPPED)], &rx, &roots, &mut known, true);
+        assert!(lost_dropped);
+        assert_eq!(dropped_lines.first().map(String::as_str), Some(super::EXPIRE_LINE));
+        assert_eq!(dropped_lines.last().map(String::as_str), Some(super::LEASE_LINE));
+
+        let (dropped_no_lease, lost_no_lease) = super::format_guest_batch(vec![("/tmp/no-such-watch-dir".into(), flag::KERNEL_DROPPED)], &rx, &roots, &mut known, false);
+        assert!(lost_no_lease);
+        assert_eq!(dropped_no_lease, vec![super::EXPIRE_LINE]);
+
+        assert!(super::is_local_volume("/tmp"));
+        assert!(!super::is_local_volume("/no/such/path/for/statfs"));
+
+        // Start-time expiry triggers for unwatched containers (kiri-k8s) and
+        // uncovered bind roots, while already-covered roots skip the extra RPC.
+        let active = vec!["/Users/alice/app".to_owned()];
+        let covered = vec!["/mnt/mac/Users/alice/app/sub\t/work\trw".to_owned()];
+        let uncovered = vec!["/mnt/mac/Users/alice/app2\t/work\trw".to_owned()];
+        let nomac = vec!["/var/lib/kiri/vols/v1\t/data\trw".to_owned()];
+        assert!(!super::needs_start_expire(&covered, true, &active));
+        assert!(super::needs_start_expire(&uncovered, true, &active));
+        assert!(super::needs_start_expire(&covered, false, &active));
+        assert!(!super::needs_start_expire(&nomac, false, &active));
     }
 }

@@ -1202,6 +1202,17 @@ s.close()
   kill "$HCLOSE_PID" 2>/dev/null || true
   wait "$HCLOSE_PID" 2>/dev/null || true
 fi
+# More than the kernel's 128 inotify instances for one user, as parallel .NET
+# test hosts need (#1454). On a Linux host the limit is the host's own.
+only mac t inotify-instances "held=1500" $D run --rm alpine sh -c '
+  for _ in $(seq 1500); do inotifyd - /tmp >/dev/null 2>&1 & done
+  sleep 2; echo "held=$(pgrep -x inotifyd | wc -l)"'
+# 100 programs watching 1,000 files each: the kernel's own limit goes by the
+# VM's memory, 64,793 with 8 GB. One that can't watch a file ends.
+only mac t inotify-watches "held=100" $D run --rm alpine sh -c '
+  mkdir /w && cd /w && touch $(seq 1000)
+  for _ in $(seq 100); do inotifyd - $(seq 1000) >/dev/null 2>&1 & done
+  sleep 4; echo "held=$(pgrep -x inotifyd | wc -l)"'
 # A port published on 127.0.0.1 or on every address is in the host's own
 # network, as Docker binds it: a --network host container reaches it at
 # 127.0.0.1 and localhost (::1 first in musl) (#732; a host-network
@@ -1359,6 +1370,10 @@ only mac code bind-dir-rename 0 env D="$D" bash "$(dirname "$0")/bind-dir-rename
 # A listing returns every entry that stays put exactly once while others in the
 # directory change (Apple's virtiofs server numbers entries per open handle).
 only mac code bind-readdir-churn 0 env D="$D" bash "$(dirname "$0")/bind-readdir-churn.sh"
+# Fast bind mount optimizations (no_flush, no_statx, SB_NOSEC/S_NOSEC,
+# FSEvents-backed cache lease) preserve mmap close flush, host edit/dir
+# coherence, and SQLite commit durability (#1043, #1044, #1441).
+only mac code bind-fast-cache 0 env D="$D" bash "$(dirname "$0")/bind-fast-cache.sh"
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and
@@ -1387,6 +1402,82 @@ only mac t bind-chown-after-evict "kept=10001:10001/600 other=denied later=10001
   new=$($D run --rm --privileged -v "$BIND/ev:/w" alpine sh -c "rm /w/f; echo new > /w/f; sync; echo 2 > /proc/sys/vm/drop_caches; stat -c %u:%g /w/f")
   rm -rf "$BIND/ev"
   echo "${out}later=$later new=$new"
+'
+# That chown or chgrp outlives the VM: it is kept on the Mac as the file's
+# trusted.kiri.owner attribute (with a "+" marker on its direct parent
+# directory so un-chowned directories pay zero per-file GETXATTRs) and read
+# back after Kiri stops and starts the VM (a new boot_id shows the restart).
+# Covers full chown, gid-only chown(-1, gid) keeping caller-owner uid (*:gid),
+# symlink lchown, and cross-dir rename (guest/kernel/patches/0019, #1442).
+only mac t bind-chown-kept-on-mac "mac=10001:10001 restarted=yes after=10001:10001/600 other=denied chgrp_root=0:10001/644 chgrp_other=10002:10001/644 chgrp_w=ok link=10005:10005 moved=10004:10004" env D="$D" BIND="$BIND" SQ="$SOCK" bash -c '
+  POST="curl -s -o /dev/null --unix-socket $SQ -X POST"
+  mkdir -p "$BIND/km/a" "$BIND/km/b"
+  b1=$($D run --rm -v "$BIND/km:/w" python:3.13-alpine python3 -c "
+import os
+open(\"/w/f\", \"w\").write(\"hi\n\"); os.chown(\"/w/f\", 10001, 10001); os.chmod(\"/w/f\", 0o600)
+open(\"/w/g\", \"w\").write(\"grp\n\"); os.chown(\"/w/g\", -1, 10001); os.chmod(\"/w/g\", 0o644)
+os.symlink(\"f\", \"/w/lnk\"); os.lchown(\"/w/lnk\", 10005, 10005)
+open(\"/w/a/m\", \"w\").write(\"mv\n\"); os.chown(\"/w/a/m\", 10004, 10004)
+print(open(\"/proc/sys/kernel/random/boot_id\").read().strip())
+")
+  mac=$(xattr -p trusted.kiri.owner "$BIND/km/f" 2>&1)
+  $POST http://d/kiri/stop; $POST http://d/kiri/wake
+  $D run --rm -v "$BIND/km:/w" alpine mv /w/a/m /w/b/m
+  $POST http://d/kiri/stop; $POST http://d/kiri/wake
+  set -- $($D run --rm -v "$BIND/km:/w" alpine sh -c "
+    adduser -D -u 10002 other; cat /proc/sys/kernel/random/boot_id
+    stat -c %u:%g/%a /w/f
+    su other -c \"cat /w/f\" >/dev/null 2>&1 && echo read || echo denied
+    stat -c %u:%g/%a /w/g
+    su other -c \"stat -c %u:%g/%a /w/g\"
+    su other -c \"echo w >> /w/g\" >/dev/null 2>&1 && echo ok || echo denied
+    stat -c %u:%g /w/lnk
+    stat -c %u:%g /w/b/m")
+  [ -n "$b1" ] && [ "$b1" != "${1:-}" ] && restarted=yes || restarted=no
+  rm -rf "$BIND/km"
+  echo "mac=$mac restarted=$restarted after=${2:-} other=${3:-} chgrp_root=${4:-} chgrp_other=${5:-} chgrp_w=${6:-} link=${7:-} moved=${8:-}"
+'
+# The owner attribute is Kiri's own: a file's first use in the VM reads one
+# set on the Mac (in a marked directory), malformed values with trailing junk
+# are ignored, listings and exact size-query->read calls (cp -a / listxattr)
+# leave its name out without ERANGE, host-planted setuid bits are stripped,
+# an unprivileged container can't set it, and privileged setxattr/removexattr
+# keeps the cached inode in sync (#1442).
+only mac t bind-chown-owner-attr "read=10003:10003 hidden=yes sz0=match exact=ok cpa=ok nosuid=755 set=denied junk=0:0 sync=2000:2000->0:0" env D="$D" BIND="$BIND" bash -c '
+  mkdir -p "$BIND/ka"; xattr -w trusted.kiri.owner + "$BIND/ka"
+  echo sec > "$BIND/ka/g"; xattr -w trusted.kiri.owner 10003:10003 "$BIND/ka/g"; xattr -w user.kiri_keep yes "$BIND/ka/g"
+  echo bad > "$BIND/ka/j"; xattr -w trusted.kiri.owner 10003:10003junk "$BIND/ka/j"
+  echo suid > "$BIND/ka/s"; chmod 4755 "$BIND/ka/s"; xattr -w trusted.kiri.owner 0:0 "$BIND/ka/s"
+  out=$($D run --rm -v "$BIND/ka:/w" python:3.13-alpine python3 -c "
+import os, ctypes, subprocess
+libc = ctypes.CDLL(\"libc.musl-aarch64.so.1\" if os.uname().machine == \"aarch64\" else \"libc.musl-x86_64.so.1\")
+st = os.stat(\"/w/g\")
+lx = os.listxattr(\"/w/g\")
+sz0 = libc.listxattr(b\"/w/g\", None, 0)
+want_sz = sum(len(x.encode()) + 1 for x in lx)
+buf = ctypes.create_string_buffer(max(sz0, 1))
+got_sz = libc.listxattr(b\"/w/g\", buf, sz0) if sz0 > 0 else 0
+exact = \"ok\" if (sz0 > 0 and got_sz == sz0 and b\"user.kiri_keep\\x00\" in buf.raw[:got_sz] and b\"trusted.kiri.owner\" not in buf.raw[:got_sz]) else f\"fail:{sz0}:{got_sz}\"
+cpa = \"ok\" if subprocess.run([\"cp\", \"-a\", \"/w/g\", \"/tmp/g_copy\"]).returncode == 0 else \"fail\"
+sts = os.stat(\"/w/s\")
+nosuid = oct(sts.st_mode & 0o7777)[2:]
+stj = os.stat(\"/w/j\")
+print(\"read=%d:%d\" % (st.st_uid, st.st_gid), \"hidden=\" + (\"no\" if \"trusted.kiri.owner\" in lx else \"yes\"), \"sz0=\" + (\"match\" if sz0 == want_sz else f\"{sz0}!={want_sz}\"), f\"exact={exact}\", f\"cpa={cpa}\", f\"nosuid={nosuid}\", end=\" \")
+try:
+    os.setxattr(\"/w/g\", \"trusted.kiri.owner\", b\"0:0\"); print(\"set=allowed\", end=\" \")
+except PermissionError:
+    print(\"set=denied\", end=\" \")
+print(\"junk=%d:%d\" % (stj.st_uid, stj.st_gid))")
+  sync=$($D run --rm --privileged -v "$BIND/ka:/w" python:3.13-alpine python3 -c "
+import os
+os.stat(\"/w/g\")
+os.setxattr(\"/w/g\", \"trusted.kiri.owner\", b\"2000:2000\")
+s2 = os.stat(\"/w/g\")
+os.removexattr(\"/w/g\", \"trusted.kiri.owner\")
+s3 = os.stat(\"/w/g\")
+print(\"sync=%d:%d->%d:%d\" % (s2.st_uid, s2.st_gid, s3.st_uid, s3.st_gid))")
+  rm -rf "$BIND/ka"
+  echo "$out $sync"
 '
 # On an exFAT volume, opening an existing file with O_TRUNC overwrites it: it
 # used to empty the file and then fail with ESTALE (guest/kernel/patches/0012,
@@ -3551,6 +3642,55 @@ $D rm -f ans ans0 ans-n ans-r >/dev/null 2>&1; $D network rm ansnet >/dev/null 2
 section "errors"
 t bad-image-name "invalid" $D run --rm 'UPPER/case' true
 code no-such-image-pull 125 $D run --rm "$KIRI_REG/kiri-test/no-such-image:none" true
+
+# Live guest RAM reclaim under HVF (#1439): allocating 512 MiB of random data
+# in a container tmpfs and releasing it must reclaim >= 250 MiB of the macOS
+# daemon's resident RSS while keeping phys_footprint compact and the VM awake
+# (gated on KIRI_VMM=hvf so default Virtualization.framework runs skip cleanly).
+if [ "${KIRI_VMM:-}" = "hvf" ]; then
+  only mac t vm-hvf-live-reclaim "reclaimed=ok" env D="$D" SOCK="$SOCK" bash -c '
+    dpid=$(lsof -t "$SOCK" 2>/dev/null | head -1)
+    [ -n "$dpid" ] || dpid=$(pgrep -f "kiri daemon" | head -1)
+    [ -n "$dpid" ] || { echo "no daemon pid"; exit 1; }
+    rss_mib() {
+      local kb; kb=$(ps -o rss= -p "$dpid" 2>/dev/null | tr -d " ")
+      [ -n "$kb" ] && echo $((kb / 1024)) || echo -1
+    }
+    fp_mib() {
+      footprint -p "$dpid" 2>/dev/null | python3 -c "
+import re, sys
+s = sys.stdin.read()
+m = re.search(r\"Footprint:\s*([0-9.]+)\s*([KMG]?B)\", s)
+if not m: print(-1); sys.exit(0)
+v, u = float(m.group(1)), m.group(2)
+mult = {\"B\": 1/(1024*1024), \"KB\": 1/1024, \"MB\": 1, \"GB\": 1024}.get(u, 1)
+print(int(v * mult))
+"
+    }
+    before_rss=$(rss_mib)
+    before_fp=$(fp_mib)
+    cid=$($D run -d --tmpfs /ram:rw,size=600m alpine sh -c "dd if=/dev/urandom of=/ram/balloon.bin bs=1M count=512 2>/dev/null; echo ready > /ram/ready; sleep 60")
+    for _ in $(seq 60); do
+      $D exec "$cid" test -f /ram/ready 2>/dev/null && break
+      sleep 0.2
+    done
+    peak_rss=$(rss_mib)
+    $D rm -f "$cid" >/dev/null 2>&1
+    after_rss=$peak_rss
+    for _ in $(seq 30); do
+      sleep 1
+      cur=$(rss_mib)
+      [ "$cur" -gt 0 ] && [ "$cur" -lt "$after_rss" ] && after_rss=$cur
+      [ $((peak_rss - after_rss)) -ge 250 ] && break
+    done
+    after_fp=$(fp_mib)
+    if [ "$before_rss" -gt 0 ] && [ $((peak_rss - before_rss)) -ge 300 ] && [ $((peak_rss - after_rss)) -ge 250 ] && [ "$after_fp" -gt 0 ] && [ "$after_fp" -le $((before_fp + 256)) ]; then
+      echo "reclaimed=ok before_rss=${before_rss}MiB peak_rss=${peak_rss}MiB after_rss=${after_rss}MiB before_fp=${before_fp}MiB after_fp=${after_fp}MiB"
+    else
+      echo "before_rss=${before_rss}MiB peak_rss=${peak_rss}MiB after_rss=${after_rss}MiB delta_rss=$((peak_rss - after_rss))MiB before_fp=${before_fp}MiB after_fp=${after_fp}MiB"
+    fi
+  '
+fi
 
 cleanup
 

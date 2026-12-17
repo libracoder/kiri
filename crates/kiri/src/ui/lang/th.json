@@ -2149,5 +2149,13 @@
   "Plugins": "ปลั๊กอิน",
   "Closed beta": "เบต้าแบบปิด",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "ปลั๊กอินอยู่ในช่วงทดสอบเบต้าแบบปิด เปิดตัวเลือกนี้เพื่อแสดงปลั๊กอินในการตั้งค่าและใช้งานปลั๊กอินที่ติดตั้งไว้ หากพบปัญหาโปรดแจ้งให้เราทราบ",
-  "Report a problem": "รายงานปัญหา"
+  "Report a problem": "รายงานปัญหา",
+  "Nested virtualization": "การจำลองเสมือนแบบซ้อน",
+  "Unavailable on this Mac ({reason}).": "ไม่พร้อมใช้งานบน Mac เครื่องนี้ ({reason})",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "ตั้งค่าโดย {var} เปิดให้คอนเทนเนอร์ที่เริ่มด้วย {flag} เข้าถึง {dev} มีผลเมื่อรีสตาร์ท",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "เปิดให้ใช้งาน {dev} ภายใน Linux VM เพื่อให้คอนเทนเนอร์ (Firecracker, QEMU) รัน VM ที่เร่งความเร็วด้วยฮาร์ดแวร์ด้วย {flag} บูต VM ที่ EL2 โดยมีภาระเพิ่มเล็กน้อย มีผลเมื่อรีสตาร์ท",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} พร้อมใช้งานใน WSL2 สำหรับคอนเทนเนอร์ที่เริ่มด้วย {flag}",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} พร้อมใช้งานโดยตรงบนโฮสต์นี้สำหรับคอนเทนเนอร์ที่เริ่มด้วย {flag}",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "เปิดใช้ {opt} ใน {file} แล้วรีสตาร์ท WSL เพื่อเปิดใช้งาน {dev}",
+  "Unavailable on this host ({dev} not found).": "ไม่พร้อมใช้งานบนโฮสต์นี้ (ไม่พบ {dev})"
 }

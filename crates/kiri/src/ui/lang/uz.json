@@ -2149,5 +2149,13 @@
   "Plugins": "Plaginlar",
   "Closed beta": "Yopiq beta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Plaginlar yopiq beta sinovida. Sozlamalarda Plaginlarni koʻrsatish va oʻrnatilgan plaginlardan foydalanish uchun buni yoqing. Biror narsa ishlamay qolsa, xabar bering.",
-  "Report a problem": "Muammo haqida xabar berish"
+  "Report a problem": "Muammo haqida xabar berish",
+  "Nested virtualization": "Ichma-ich virtuallashtirish",
+  "Unavailable on this Mac ({reason}).": "Bu Macda mavjud emas ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} orqali belgilangan. {flag} bilan ishga tushirilgan konteynerlarga {dev} taqdim etadi. Qayta ishga tushirilganda qo'llanadi.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Konteynerlar (Firecracker, QEMU) {flag} yordamida apparat tezlashtirilgan VMlarni ishga tushirishi uchun Linux VM ichida {dev} ni ochadi. VMni kam qo'shimcha yuk bilan EL2 rejimida ishga tushiradi. Qayta ishga tushirilganda qo'llanadi.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} WSL2 da {flag} bilan ishga tushirilgan konteynerlar uchun mavjud.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} ushbu xostda {flag} bilan ishga tushirilgan konteynerlar uchun bevosita mavjud.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} ni ochish uchun {file} faylida {opt} ni yoqing va WSLni qayta ishga tushiring.",
+  "Unavailable on this host ({dev} not found).": "Ushbu xostda mavjud emas ({dev} topilmadi)."
 }

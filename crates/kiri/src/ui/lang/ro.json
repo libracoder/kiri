@@ -2149,5 +2149,13 @@
   "Plugins": "Pluginuri",
   "Closed beta": "Beta închis",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Pluginurile sunt în testare beta închisă. Activează această opțiune pentru a afișa Pluginuri în Setări și a folosi pluginurile instalate. Dacă ceva nu funcționează, raportează problema.",
-  "Report a problem": "Raportează o problemă"
+  "Report a problem": "Raportează o problemă",
+  "Nested virtualization": "Virtualizare imbricată",
+  "Unavailable on this Mac ({reason}).": "Indisponibil pe acest Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Setat prin {var}. Expune {dev} containerelor pornite cu {flag}. Se aplică la repornire.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Expune {dev} în VM-ul Linux pentru ca containerele (Firecracker, QEMU) să ruleze VM-uri accelerate hardware cu {flag}. Pornește VM-ul în EL2 cu un cost minim. Se aplică la repornire.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} este disponibil în WSL2 pentru containerele pornite cu {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} este disponibil nativ pe această gazdă pentru containerele pornite cu {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Activați {opt} în {file} și reporniți WSL pentru a expune {dev}.",
+  "Unavailable on this host ({dev} not found).": "Indisponibil pe această gazdă ({dev} nu a fost găsit)."
 }

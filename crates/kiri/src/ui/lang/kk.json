@@ -2149,5 +2149,13 @@
   "Plugins": "Плагиндер",
   "Closed beta": "Жабық бета",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Плагиндер жабық бета сынағында. Баптауларда Плагиндерді көрсету және орнатылған плагиндерді пайдалану үшін мұны қосыңыз. Бірдеңе бұзылса, хабарлаңыз.",
-  "Report a problem": "Мәселе туралы хабарлау"
+  "Report a problem": "Мәселе туралы хабарлау",
+  "Nested virtualization": "Ішкі виртуализация",
+  "Unavailable on this Mac ({reason}).": "Бұл Mac құрылғысында қолжетімді емес ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "{var} арқылы орнатылған. {flag} көмегімен іске қосылған контейнерлерге {dev} қолжетімді етеді. Қайта іске қосқанда қолданылады.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Контейнерлер (Firecracker, QEMU) {flag} арқылы аппараттық үдетілген VM іске қосуы үшін Linux VM ішінде {dev} құрылғысын ашады. VM-ді шағын жүктемемен EL2 деңгейінде іске қосады. Қайта іске қосқанда қолданылады.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} WSL2 ішінде {flag} арқылы іске қосылған контейнерлер үшін қолжетімді.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} осы хостта {flag} арқылы іске қосылған контейнерлер үшін тікелей қолжетімді.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} құрылғысын ашу үшін {file} файлында {opt} параметрін қосып, WSL-ді қайта іске қосыңыз.",
+  "Unavailable on this host ({dev} not found).": "Бұл хостта қолжетімді емес ({dev} табылмады)."
 }

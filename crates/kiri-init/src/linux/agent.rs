@@ -508,9 +508,11 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
 
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             if !read_frame(&mut conn, &mut frame)? {
-                // The host went away: on a Linux host, the daemon died. Its
-                // containers do not outlive it (there is no live restore).
+                // The host went away: on a Linux host, the daemon died or
+                // closed the control link. Log so guest-console.log is never
+                // blank on an unexpected disconnect (#1444).
                 if host_process {
+                    eprintln!("kiri-init: control connection closed by daemon; stopping {} container(s)", procs.len());
                     stop_containers(procs);
                 }
                 return Ok(());
@@ -691,15 +693,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 }
                 Ok(Msg::Kill { id, signal }) => {
                     if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.exited.is_none()) {
-                        // A child still filling a new volume finishes first
-                        // (see `Process::wait_root`); one that ended before
-                        // its root was ready has failed its start, and is
-                        // torn down by `settle_roots`, not signalled.
-                        if p.run.wait_root() != Root::Ended {
-                            // SAFETY: signalling a child we started and have not
-                            // reaped, so its pid can't belong to another process.
-                            unsafe { libc::kill(p.run.pid, signal as libc::c_int) };
-                        }
+                        // Never block single-threaded kiri-init waiting for a
+                        // volume fill here: defer the signal until `settle_roots`
+                        // sees `Root::Ready` (#1444).
+                        p.run.kill_or_defer(signal as libc::c_int);
                     }
                     continue; // no reply: the exit, if any, is reported as Exited
                 }
@@ -1249,11 +1246,17 @@ fn settle_roots(procs: &mut HashMap<libc::pid_t, Proc>, dns: &mut super::dns::Dn
     for (pid, p) in procs.iter_mut().filter(|(_, p)| !p.run.entered()) {
         match p.run.root() {
             Root::Ended => ended.push(*pid),
-            // Its start was cancelled while it filled a volume: the fill is
-            // done, so it goes now (see `Process::cancel`).
-            Root::Ready if p.run.take_cancel() && p.exited.is_none() => {
-                // SAFETY: SIGKILL to our own child, not reaped yet.
-                unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
+            // Its start was cancelled or signalled while it filled a volume:
+            // the fill is done, so deliver now without having stalled the loop.
+            Root::Ready if p.exited.is_none() => {
+                if p.run.take_cancel() {
+                    let _ = p.run.take_pending_kill();
+                    // SAFETY: SIGKILL to our own child, not reaped yet.
+                    unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
+                } else if let Some(sig) = p.run.take_pending_kill() {
+                    // SAFETY: signal to our own child, not reaped yet.
+                    unsafe { libc::kill(p.run.pid, sig) };
+                }
             }
             _ => {}
         }

@@ -2149,5 +2149,13 @@
   "Plugins": "Connectors",
   "Closed beta": "Beta tancada",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Els connectors estan en proves beta tancades. Activa això per mostrar Connectors a Configuració i fer servir els connectors instal·lats. Si alguna cosa falla, informa-ho.",
-  "Report a problem": "Informa d'un problema"
+  "Report a problem": "Informa d'un problema",
+  "Nested virtualization": "Virtualització imbricada",
+  "Unavailable on this Mac ({reason}).": "No disponible en aquest Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Establert per {var}. Exposa {dev} als contenidors iniciats amb {flag}. S'aplica en reiniciar.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Exposa {dev} dins la VM Linux perquè els contenidors (Firecracker, QEMU) puguin executar VMs accelerades per maquinari amb {flag}. Arrenca la VM en EL2 amb una sobrecàrrega mínima. S'aplica en reiniciar.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} està disponible a WSL2 per als contenidors iniciats amb {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} està disponible de manera nativa en aquest equip per als contenidors iniciats amb {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Activeu {opt} a {file} i reinicieu WSL per exposar {dev}.",
+  "Unavailable on this host ({dev} not found).": "No disponible en aquest equip (no s'ha trobat {dev})."
 }

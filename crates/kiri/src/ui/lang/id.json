@@ -2149,5 +2149,13 @@
   "Plugins": "Plugin",
   "Closed beta": "Beta tertutup",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Plugin sedang dalam pengujian beta tertutup. Aktifkan ini untuk menampilkan Plugin di Pengaturan dan menggunakan plugin terpasang. Jika ada yang bermasalah, harap laporkan.",
-  "Report a problem": "Laporkan masalah"
+  "Report a problem": "Laporkan masalah",
+  "Nested virtualization": "Virtualisasi bersarang",
+  "Unavailable on this Mac ({reason}).": "Tidak tersedia di Mac ini ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Diatur oleh {var}. Menyediakan {dev} untuk kontainer yang dijalankan dengan {flag}. Berlaku setelah dimulai ulang.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Menyediakan {dev} di dalam VM Linux agar kontainer (Firecracker, QEMU) dapat menjalankan VM berakselerasi perangkat keras dengan {flag}. Menjalankan VM pada EL2 dengan sedikit beban tambahan. Berlaku setelah mulai ulang.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} tersedia di WSL2 untuk kontainer yang dijalankan dengan {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} tersedia secara native di host ini untuk kontainer yang dijalankan dengan {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Aktifkan {opt} di {file} lalu mulai ulang WSL untuk menyediakan {dev}.",
+  "Unavailable on this host ({dev} not found).": "Tidak tersedia di host ini ({dev} tidak ditemukan)."
 }

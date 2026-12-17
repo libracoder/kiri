@@ -690,6 +690,41 @@ pub fn shared_nat() -> bool {
     shared_nat_for(env.as_deref(), vm_shared_nat_config())
 }
 
+/// Configured `nested_virtualization` from `vm.json`, if present (#1437).
+pub fn vm_nested_virtualization_config() -> Option<bool> {
+    resources()["nested_virtualization"].as_bool()
+}
+
+/// Explicit `KIRI_NESTED_VIRTUALIZATION` override from the environment, if valid.
+pub fn nested_virtualization_env() -> Option<bool> {
+    std::env::var("KIRI_NESTED_VIRTUALIZATION").ok().and_then(|v| parse_bool_env(&v))
+}
+
+pub fn nested_virtualization_for(env: Option<&str>, configured: Option<bool>) -> bool {
+    env.and_then(parse_bool_env).or(configured).unwrap_or(false)
+}
+
+/// Whether nested virtualization (`/dev/kvm` in the macOS VM) is configured
+/// (`KIRI_NESTED_VIRTUALIZATION`, else `vm.json`'s `nested_virtualization`,
+/// else `false`).
+pub fn nested_virtualization() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let env = std::env::var("KIRI_NESTED_VIRTUALIZATION").ok();
+    nested_virtualization_for(env.as_deref(), vm_nested_virtualization_config())
+}
+
+/// Whether this host supports nested virtualization for the VM.
+pub fn nested_virtualization_supported() -> bool {
+    kiri_vmm::nested_virtualization_supported()
+}
+
+/// Explanation when nested virtualization is unsupported on this host.
+pub fn nested_virtualization_unsupported_reason() -> &'static str {
+    kiri_vmm::nested_virtualization_unsupported_reason()
+}
+
 /// The most swap Settings → Resources offers, in MiB.
 pub const MAX_SWAP_MIB: u64 = 16 << 10;
 
@@ -2977,6 +3012,8 @@ pub struct Engine {
     swap_mib: std::sync::atomic::AtomicU64,
     /// Whether the running macOS VM booted with `VZNATNetworkDeviceAttachment`.
     shared_nat: std::sync::atomic::AtomicBool,
+    /// Whether the running macOS VM booted with nested virtualization (`/dev/kvm`).
+    nested_virtualization: std::sync::atomic::AtomicBool,
     /// Whether the running macOS VM dynamically adjusts its memory balloon
     /// (`KIRI_NO_BALLOON`, else `vm.json`'s `balloon`, else `true`).
     balloon_enabled: std::sync::atomic::AtomicBool,
@@ -3251,6 +3288,7 @@ impl Engine {
             guest_storage_ro: std::sync::atomic::AtomicBool::new(false),
             swap_mib: std::sync::atomic::AtomicU64::new(vm_swap_mib()),
             shared_nat: std::sync::atomic::AtomicBool::new(shared_nat()),
+            nested_virtualization: std::sync::atomic::AtomicBool::new(false),
             balloon_enabled: std::sync::atomic::AtomicBool::new(balloon_enabled()),
             memory_min: std::sync::atomic::AtomicU64::new(memory_min_bytes(ceiling)),
             pressure_events: std::sync::atomic::AtomicU64::new(0),
@@ -3517,11 +3555,22 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
         let (ceiling, cpus, disk_cfg, shared_nat, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
+        let want_nested = nested_virtualization();
+        let active_nested = if want_nested && !nested_virtualization_supported() {
+            crate::diag::warn!(
+                "nested virtualization requested but not supported on this Mac; booting without /dev/kvm",
+                reason = nested_virtualization_unsupported_reason()
+            );
+            false
+        } else {
+            want_nested
+        };
         let memory_min = memory_min_bytes(ceiling);
         self.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
         self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
         self.swap_mib.store(swap, std::sync::atomic::Ordering::Relaxed);
         self.shared_nat.store(shared_nat, std::sync::atomic::Ordering::Relaxed);
+        self.nested_virtualization.store(active_nested, std::sync::atomic::Ordering::Relaxed);
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
         super::ports::set_shared_nat_active(Some(shared_nat));
@@ -3537,6 +3586,7 @@ impl Engine {
             disk_gb: disk_cfg,
             shared_nat: Some(shared_nat),
             swap_mib: Some(swap),
+            nested_virtualization: Some(active_nested),
             ..Default::default()
         })
         .map_err(|e| {
@@ -3645,10 +3695,13 @@ impl Engine {
         }
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm.clone());
         #[cfg(target_os = "linux")]
-        if crate::node::node_mode() {
-            crate::diag::info!("node agent ready", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20);
-        } else {
-            crate::diag::info!("VM booted", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20, shared_nat = shared_nat);
+        {
+            let host_mem_mib = physical_memory() >> 20;
+            if crate::node::node_mode() {
+                crate::diag::info!("node agent ready", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = host_mem_mib);
+            } else {
+                crate::diag::info!("host agent ready", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = host_mem_mib);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         crate::diag::info!("VM booted", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20, shared_nat = shared_nat);
@@ -4534,6 +4587,11 @@ impl Engine {
         self.shared_nat.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether the running macOS VM booted with nested virtualization (`/dev/kvm`).
+    pub fn nested_virtualization(&self) -> bool {
+        self.nested_virtualization.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The Mac folders and files that running containers bind-mount, as
     /// the Mac keeps them (the guest sees them under /mnt/mac). Excludes the
     /// `kiri-k8s` node container (`dev.kiri.k8s`), which mounts `/Users` and
@@ -4552,6 +4610,19 @@ impl Engine {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// True when any running container (such as `kiri-k8s`) bind-mounts paths
+    /// under `/mnt/mac` while excluded from FSEvents watching. While true, the
+    /// global `/mnt/mac` 15 s cache lease must stay off so unwatched mounts
+    /// remain on Apple's 1 s TTL (#1441).
+    #[cfg(target_os = "macos")]
+    pub fn has_unwatched_mac_binds(&self) -> bool {
+        self.lock()
+            .containers
+            .values()
+            .filter(|c| c.status == Status::Running && !watches_host_binds(c))
+            .any(|c| c.spec.mounts.iter().any(|m| m.split('\t').next().is_some_and(|s| crate::guest::mac_host_path(s).is_some())))
     }
 
     /// Active published port bindings across all running containers, for
@@ -5300,9 +5371,12 @@ impl Engine {
             }
             Event::Lost => {
                 let is_agent = link.is_agent();
-                if !is_agent {
+                let loss_reason = if is_agent {
+                    self.link.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|vm| vm.loss_reason())
+                } else {
                     self.links.lock().unwrap_or_else(|e| e.into_inner()).remove(&link);
-                }
+                    None
+                };
                 let end = if is_agent {
                     vm_end(self.sleeping.load(std::sync::atomic::Ordering::SeqCst), SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst))
                 } else {
@@ -5318,6 +5392,8 @@ impl Engine {
                 let mut closed = Vec::new();
                 let mut owned_lost = Vec::new();
                 let mut affected = HashSet::new();
+                let mut auto_remove_ids = Vec::new();
+                let mut auto_removed_events = Vec::new();
                 let mut save = false;
                 for c in s.containers.values_mut().filter(|c| c.link == link) {
                     affected.insert(c.id.clone());
@@ -5338,8 +5414,10 @@ impl Engine {
                     c.extra_ifs.clear();
                     self.release_ip6s(c);
                     c.paused = false;
+                    let pid = c.pid;
                     c.pid = 0;
                     if c.status == Status::Running {
+                        let start_owed = std::mem::take(&mut c.start_owed);
                         c.status = Status::Exited;
                         c.exits += 1;
                         c.live = false;
@@ -5350,16 +5428,38 @@ impl Engine {
                         c.finished = Some(SystemTime::now());
                         c.attached.clear();
                         lock_log(&c.log).end_follow();
-                        // A crash, not a stop: what the restart policy keeps
-                        // running comes back once a new VM is up. A `docker
-                        // stop` meanwhile takes this away (mark_stopped).
-                        if is_agent && crashed && comes_back(c) {
+                        if c.spec.auto_remove {
+                            // `--rm` containers must be removed on agent/VM loss just
+                            // like on `Event::Exited`, or `docker run --rm`'s
+                            // `POST /wait?condition=removed` hangs forever (#1444).
+                            auto_remove_ids.push(c.id.clone());
+                            if c.spec.owner.is_none() {
+                                auto_removed_events.push((c.id.clone(), c.spec.image.clone(), container_attrs(c), pid, start_owed));
+                            }
+                        } else if is_agent && crashed && comes_back(c) {
+                            // A crash, not a stop: what the restart policy keeps
+                            // running comes back once a new VM is up. A `docker
+                            // stop` meanwhile takes this away (mark_stopped).
                             c.restart_pending = true;
                         }
                     }
                     if is_agent && crashed && recover_after_vm_loss(c) {
                         c.restart_count = c.restart_count.saturating_add(1);
                     }
+                }
+                let mut removed_logs = Vec::new();
+                let mut removed_anon = Vec::new();
+                let mut touched_volumes = Vec::new();
+                for id in &auto_remove_ids {
+                    if let Some(c) = s.containers.remove(id) {
+                        super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
+                        touched_volumes.extend(c.spec.volumes);
+                        touched_volumes.extend(c.spec.anon_volumes.iter().cloned());
+                        removed_anon.extend(c.spec.anon_volumes);
+                        removed_logs.push(c.log);
+                    }
+                    s.execs.retain(|_, e| e.container_id != *id);
+                    note_removed(s, id, 255);
                 }
                 if is_agent {
                     if crashed {
@@ -5393,6 +5493,27 @@ impl Engine {
                 };
                 drop(st);
                 drop(closed);
+                for (id, image, attrs, pid, start_owed) in auto_removed_events {
+                    if start_owed {
+                        self.emit_container_with("start", &id, &image, attrs.clone(), &[], pid);
+                    }
+                    self.emit_container_with("die", &id, &image, attrs.clone(), &[("exitCode", "255".to_owned())], pid);
+                    self.emit_container_with("destroy", &id, &image, attrs, &[], 0);
+                }
+                for log in removed_logs {
+                    lock_log(&log).remove();
+                }
+                if !removed_anon.is_empty() {
+                    for v in self.unshared(removed_anon) {
+                        self.forget_volume(&v);
+                    }
+                }
+                if !touched_volumes.is_empty() {
+                    self.mark_volumes_dirty(&touched_volumes);
+                }
+                if !auto_remove_ids.is_empty() {
+                    self.mark_disk_dirty();
+                }
                 if let Some(h) = self.owned_hooks.get() {
                     for (id, o) in &owned_lost {
                         h.exited(id, o, 255, false);
@@ -5432,21 +5553,34 @@ impl Engine {
                             if crate::node::node_mode() {
                                 crate::diag::info!("the node agent stopped");
                             } else {
-                                crate::diag::info!("the VM stopped");
+                                crate::diag::info!("the host agent stopped");
                             }
                             #[cfg(not(target_os = "linux"))]
                             crate::diag::info!("the VM stopped");
                         }
                         VmEnd::Crashed => {
                             self.save();
+                            let reason = loss_reason.as_deref().unwrap_or("unknown");
                             #[cfg(target_os = "linux")]
                             if crate::node::node_mode() {
-                                crate::diag::error!("the node agent stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
+                                crate::diag::error!(
+                                    "the node agent stopped unexpectedly",
+                                    reason = reason,
+                                    console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default()
+                                );
                             } else {
-                                crate::diag::error!("the VM stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
+                                crate::diag::error!(
+                                    "the host agent stopped unexpectedly",
+                                    reason = reason,
+                                    console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default()
+                                );
                             }
                             #[cfg(not(target_os = "linux"))]
-                            crate::diag::error!("the VM stopped unexpectedly", console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default());
+                            crate::diag::error!(
+                                "the VM stopped unexpectedly",
+                                reason = reason,
+                                console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default()
+                            );
                             // vm() releases this dead link after the reader has
                             // finished exit accounting. Never wait for it here.
                             self.recover_vm();
@@ -7308,6 +7442,11 @@ impl Engine {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        if let Some(agent_vm) = vm.as_vm() {
+            let watched = self.lock().containers.get(&id).is_some_and(watches_host_binds);
+            super::watch::prepare_start(agent_vm, &spec.mounts, watched);
+        }
         let run_once = || {
             let net_args = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
             vm.run(&id, &layers, &argv, &spec.env, &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts, &seccomp, &gate.0.cancel)
@@ -13015,6 +13154,77 @@ mod vm_recovery_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Regression test for #1444: when the agent/VM stops unexpectedly while
+    /// an attached `docker run --rm` container is running, `Event::Lost` must
+    /// remove the `auto_remove` container and wake `wait(condition="removed")`
+    /// with exit code 255 instead of hanging forever, while keeping non-`--rm`
+    /// containers as `Status::Exited`.
+    #[test]
+    fn lost_vm_removes_auto_remove_containers_and_wakes_wait_removed() {
+        let dir = std::env::temp_dir().join(format!("kiri-test-lost-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let engine = Engine::boot(store).unwrap();
+        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let make_spec = |auto_remove: bool| -> Spec {
+            serde_json::from_value(serde_json::json!({
+                "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "300"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": auto_remove, "network_mode": "default", "labels": {}
+            }))
+            .unwrap()
+        };
+        let id_rm = engine.create(Some("rm-running".into()), make_spec(true), &image).unwrap();
+        let id_keep = engine.create(Some("keep-running".into()), make_spec(false), &image).unwrap();
+        let (_aid, _tty, _exits, attach_rx) = engine.attach(&id_rm).unwrap();
+        {
+            let mut st = engine.lock();
+            for id in [&id_rm, &id_keep] {
+                let c = st.containers.get_mut(id).unwrap();
+                c.status = Status::Running;
+                c.pid = 42;
+                c.started = Some(SystemTime::now());
+            }
+        }
+
+        let eng_wait = engine.clone();
+        let wait_id = id_rm.clone();
+        let waiter = std::thread::spawn(move || eng_wait.wait(&wait_id, "removed"));
+        std::thread::sleep(Duration::from_millis(20));
+
+        engine.on_event(LinkId::AGENT, Event::Lost);
+
+        // Attached stream closes immediately on Event::Lost.
+        assert!(attach_rx.recv_timeout(Duration::from_secs(2)).is_err(), "attach channel must close on VM loss");
+        // wait(condition="removed") wakes with exit code 255 instead of hanging forever.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(waiter.join().unwrap());
+        });
+        let code = done_rx.recv_timeout(Duration::from_secs(2)).expect("wait(removed) must not hang on VM loss").unwrap();
+        assert_eq!(code, 255);
+        {
+            let st = engine.lock();
+            assert!(!st.containers.contains_key(&id_rm), "auto_remove container must be removed on Event::Lost");
+            assert_eq!(st.containers[&id_keep].status, Status::Exited);
+            assert_eq!(st.containers[&id_keep].exit_code, 255);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn container_scoped_calls_route_by_link_without_waking_agent() {
         struct RecordingHooks(Mutex<Vec<(String, Owner, i32)>>);
@@ -17231,14 +17441,27 @@ mod exit_forwards_tests {
         }
 
         #[cfg(target_os = "macos")]
-        assert_eq!(engine.mac_bind_sources(), vec!["/Users/alice/app".to_owned()]);
+        {
+            assert_eq!(engine.mac_bind_sources(), vec!["/Users/alice/app".to_owned()]);
+            assert!(engine.has_unwatched_mac_binds(), "running kiri-k8s with /mnt/mac mounts must disable the global bind cache lease");
+        }
         assert_eq!(engine.wsl_bind_sources("/mnt/"), vec!["/mnt/c/Users/alice/app".to_owned()]);
 
         // When only `kiri-k8s` runs, no host bind watcher roots remain at all.
         engine.lock().containers.get_mut(&app_id).unwrap().status = Status::Exited;
         #[cfg(target_os = "macos")]
-        assert!(engine.mac_bind_sources().is_empty());
+        {
+            assert!(engine.mac_bind_sources().is_empty());
+            assert!(engine.has_unwatched_mac_binds());
+        }
         assert!(engine.wsl_bind_sources("/mnt/").is_empty());
+
+        // Stopping `kiri-k8s` clears the unwatched-mounts guard so normal bind mounts can lease again.
+        for c in engine.lock().containers.values_mut() {
+            c.status = Status::Exited;
+        }
+        #[cfg(target_os = "macos")]
+        assert!(!engine.has_unwatched_mac_binds());
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

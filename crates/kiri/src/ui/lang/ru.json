@@ -2149,5 +2149,13 @@
   "Plugins": "Плагины",
   "Closed beta": "Закрытая бета",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "Плагины находятся в закрытом бета-тестировании. Включите этот параметр, чтобы показать Плагины в Настройках и использовать установленные плагины. Если что-то сломается, сообщите нам.",
-  "Report a problem": "Сообщить о проблеме"
+  "Report a problem": "Сообщить о проблеме",
+  "Nested virtualization": "Вложенная виртуализация",
+  "Unavailable on this Mac ({reason}).": "Недоступно на этом Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Задано через {var}. Открывает {dev} для контейнеров, запущенных с {flag}. Применяется после перезапуска.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Пробрасывает {dev} внутрь Linux-ВМ, чтобы контейнеры (Firecracker, QEMU) могли запускать ВМ с аппаратным ускорением через {flag}. Запускает ВМ в режиме EL2 с небольшими накладными расходами. Применяется после перезапуска.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} доступно в WSL2 для контейнеров, запущенных с {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} доступно напрямую на этом хосте для контейнеров, запущенных с {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Включите {opt} в {file} и перезапустите WSL, чтобы открыть {dev}.",
+  "Unavailable on this host ({dev} not found).": "Недоступно на этом хосте ({dev} не найден)."
 }

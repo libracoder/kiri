@@ -2149,5 +2149,13 @@
   "Plugins": "Plugin",
   "Closed beta": "Beta chiusa",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "I plugin sono in beta chiusa. Attiva questa opzione per mostrare Plugin nelle Impostazioni e usare i plugin installati. Se qualcosa non funziona, segnalalo.",
-  "Report a problem": "Segnala un problema"
+  "Report a problem": "Segnala un problema",
+  "Nested virtualization": "Virtualizzazione nidificata",
+  "Unavailable on this Mac ({reason}).": "Non disponibile su questo Mac ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "Impostato da {var}. Espone {dev} ai container avviati con {flag}. Si applica al riavvio.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Espone {dev} nella VM Linux affinché i container (Firecracker, QEMU) possano eseguire VM con accelerazione hardware tramite {flag}. Avvia la VM in EL2 con un minimo sovraccarico. Si applica al riavvio.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "{dev} è disponibile in WSL2 per i container avviati con {flag}.",
+  "{dev} is available natively on this host for containers started with {flag}.": "{dev} è disponibile nativamente su questo host per i container avviati con {flag}.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Abilita {opt} in {file} e riavvia WSL per esporre {dev}.",
+  "Unavailable on this host ({dev} not found).": "Non disponibile su questo host ({dev} non trovato)."
 }

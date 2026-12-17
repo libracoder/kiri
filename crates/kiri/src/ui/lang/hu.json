@@ -2149,5 +2149,13 @@
   "Plugins": "Bővítmények",
   "Closed beta": "Zárt béta",
   "Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.": "A bővítmények zárt béta tesztelés alatt állnak. Kapcsold be ezt, hogy a Bővítmények megjelenjenek a Beállításokban és használd a telepített bővítményeket. Ha valami elromlik, kérjük jelezd.",
-  "Report a problem": "Probléma jelentése"
+  "Report a problem": "Probléma jelentése",
+  "Nested virtualization": "Beágyazott virtualizáció",
+  "Unavailable on this Mac ({reason}).": "Nem érhető el ezen a Macen ({reason}).",
+  "Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.": "A(z) {var} állította be. Elérhetővé teszi a(z) {dev} eszközt a(z) {flag} kapcsolóval indított konténerek számára. Újraindításkor lép életbe.",
+  "Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.": "Elérhetővé teszi a(z) {dev} eszközt a Linux VM-ben, hogy a konténerek (Firecracker, QEMU) hardveresen gyorsított VM-eket futtathassanak a(z) {flag} kapcsolóval. A VM-et EL2 szinten indítja csekély többletterheléssel. Újraindítás után lép életbe.",
+  "{dev} is available in WSL2 for containers started with {flag}.": "A(z) {dev} elérhető a WSL2-ben a(z) {flag} kapcsolóval indított konténerek számára.",
+  "{dev} is available natively on this host for containers started with {flag}.": "A(z) {dev} natívan elérhető ezen a gépen a(z) {flag} kapcsolóval indított konténerek számára.",
+  "Enable {opt} in {file} and restart WSL to expose {dev}.": "Engedélyezze a(z) {opt} beállítást a(z) {file} fájlban, majd indítsa újra a WSL-t a(z) {dev} eléréséhez.",
+  "Unavailable on this host ({dev} not found).": "Nem érhető el ezen a gépen ({dev} nem található)."
 }
