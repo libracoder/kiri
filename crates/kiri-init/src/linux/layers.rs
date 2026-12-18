@@ -117,9 +117,12 @@ pub fn recorded_diff_id(root: &Path, digest: &str) -> Option<String> {
 /// record their size yet. Measuring walks every file of a layer; on a slow or
 /// cold disk a store of a few hundred layers took minutes, and the host gives
 /// the inventory 30 s at boot, so every boot was abandoned and retried and
-/// none got through. What is measured is recorded in the marker, so each
-/// boot measures more and later boots measure nothing.
-const INVENTORY_MEASURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// none got through. What is measured is recorded in the marker; what the
+/// budget leaves is measured by a `kiri-measure` child, so the next
+/// inventory reads every figure. A single layer can take longer than any
+/// budget (one with a package manager's cache took over 30 s), so cutting
+/// the walk short at each boot alone would never get through it.
+const INVENTORY_MEASURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The marker line that records a layer's measured disk usage. Layers never
 /// change once committed, so the figure stays true; the diff_id stays on the
@@ -170,16 +173,28 @@ fn record_bytes(root: &Path, hex: &str, raw: &str, bytes: u64) -> io::Result<()>
 /// empty if the `.done` marker has no verified `sha256:<64 hex>` diff_id.
 /// `unpacked_bytes` comes from the marker when recorded there; otherwise the
 /// layer is measured and the figure recorded, within
-/// [`INVENTORY_MEASURE_BUDGET`], and is 0 (not known yet) past it.
+/// [`INVENTORY_MEASURE_BUDGET`], and is 0 (not known yet) past it, while a
+/// `kiri-measure` child measures the rest.
 pub fn inventory(root: &Path) -> io::Result<Vec<(String, String, u64)>> {
-    inventory_within(root, INVENTORY_MEASURE_BUDGET)
+    let (entries, unmeasured) = inventory_until(root, Instant::now() + INVENTORY_MEASURE_BUDGET)?;
+    if unmeasured {
+        measure_in_background(root);
+    }
+    Ok(entries)
 }
 
+#[cfg(test)]
 fn inventory_within(root: &Path, budget: std::time::Duration) -> io::Result<Vec<(String, String, u64)>> {
-    let deadline = Instant::now() + budget;
+    inventory_until(root, Instant::now() + budget).map(|(entries, _)| entries)
+}
+
+/// The inventory, measuring until `deadline`; also says whether a layer was
+/// left unmeasured.
+fn inventory_until(root: &Path, deadline: Instant) -> io::Result<(Vec<(String, String, u64)>, bool)> {
+    let mut unmeasured = false;
     let read = match fs::read_dir(root) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
         Err(e) => return Err(e),
     };
     let mut entries = Vec::new();
@@ -217,13 +232,69 @@ fn inventory_within(root: &Path, budget: std::time::Duration) -> io::Result<Vec<
                     }
                     bytes
                 }
-                None => 0,
+                None => {
+                    unmeasured = true;
+                    0
+                }
             },
         };
         entries.push((h.to_owned(), diff_id, unpacked_bytes));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(entries)
+    Ok((entries, unmeasured))
+}
+
+thread_local! {
+    /// The `kiri-measure` child, while it runs.
+    static MEASURER: std::cell::Cell<Option<libc::pid_t>> = const { std::cell::Cell::new(None) };
+}
+
+/// Measures every layer the inventory had no time for in a forked child, at
+/// low priority, recording each figure in its marker; one child at a time.
+/// A child, not a thread: the agent stays single-threaded, as clone3 needs.
+fn measure_in_background(root: &Path) {
+    if MEASURER.get().is_some() {
+        return;
+    }
+    // SAFETY: `kiri-init` is single-threaded. The child closes every inherited
+    // descriptor but the standard ones, measures, and leaves by `_exit`.
+    match unsafe { libc::fork() } {
+        0 => {
+            // SAFETY: setup in the single-threaded forked child.
+            unsafe {
+                sys::close_fds_from(3, -1, 1 << 16);
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut empty);
+                libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                libc::prctl(libc::PR_SET_NAME, c"kiri-measure".as_ptr());
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            }
+            let ok = inventory_until(root, Instant::now() + std::time::Duration::from_secs(86_400)).is_ok();
+            // SAFETY: leaving without running the parent's destructors.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) }
+        }
+        pid if pid < 0 => eprintln!("kiri-init: layer sizes: fork: {}", io::Error::last_os_error()),
+        pid => MEASURER.set(Some(pid)),
+    }
+}
+
+/// Called from `agent::reap` for every reaped child.
+pub fn measurer_exited(pid: libc::pid_t) {
+    if MEASURER.get() == Some(pid) {
+        MEASURER.set(None);
+    }
+}
+
+/// Stops and reaps the `kiri-measure` child, so nothing holds the layer
+/// store open at shutdown. Its figures so far are kept; the rest are
+/// measured after the next boot.
+pub fn stop_measuring() {
+    let Some(pid) = MEASURER.take() else { return };
+    // SAFETY: killing and reaping our own child.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
 }
 
 /// Disk bytes allocated under `root` on `root`'s own filesystem, deduplicating
@@ -3650,6 +3721,32 @@ mod tests {
         assert_eq!(fs::read(root.join(format!("{hex}.done"))).unwrap(), b"");
         // The next one, with time, measures it.
         assert!(inventory(&root).unwrap()[0].2 >= 8192);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What the boot inventory had no time for is measured by a child, which
+    /// records it, so the next inventory reads it without walking the layer.
+    #[test]
+    fn layers_left_unmeasured_are_measured_by_a_child() {
+        let root = scratch("inventory-child");
+        let hex = "e".repeat(64);
+        fs::create_dir_all(root.join(&hex)).unwrap();
+        fs::write(root.join(&hex).join("f"), vec![b'x'; 8192]).unwrap();
+        fs::write(root.join(format!("{hex}.done")), b"").unwrap();
+
+        assert_eq!(inventory_within(&root, std::time::Duration::ZERO).unwrap()[0].2, 0);
+        measure_in_background(&root);
+        let pid = MEASURER.get().expect("a kiri-measure child");
+        let mut status = 0;
+        // SAFETY: waiting for the child this test made.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        measurer_exited(pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_eq!(MEASURER.get(), None);
+        let raw = fs::read_to_string(root.join(format!("{hex}.done"))).unwrap();
+        assert!(recorded_bytes(&raw).is_some_and(|b| b >= 8192), "{raw:?}");
+        assert!(inventory_within(&root, std::time::Duration::ZERO).unwrap()[0].2 >= 8192);
 
         let _ = fs::remove_dir_all(&root);
     }
