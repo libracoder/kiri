@@ -5,6 +5,8 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::sys;
 
@@ -37,17 +39,48 @@ pub fn listen_vsock(port: u32) -> io::Result<OwnedFd> {
     super::transport::listen(port)
 }
 
+/// How long a half-closed TCP relay may stay idle before it is retired. A
+/// peer that only ACKs our FIN (FIN_WAIT2) is not obliged to send its own FIN,
+/// so without this bound one client holds two descriptors forever until the
+/// worker's RLIMIT_NOFILE starves every other connection (#1412).
+pub const HALF_CLOSED_IDLE: Duration = Duration::from_secs(60);
+
+/// Cap on concurrent relay sessions: two descriptors each, with room to
+/// spare under the worker's raised descriptor limit. A single client that
+/// opens connections faster than they close cannot take the whole worker.
+const MAX_RELAYS: usize = 1024;
+
+/// Throttle the "out of descriptors" warning so a busy loop cannot flood
+/// the guest console.
+static LAST_FD_WARN: AtomicU64 = AtomicU64::new(0);
+
+/// Report descriptor exhaustion once every 30s: silently closing an accepted
+/// client sends it an RST, and without this the guest console gives no clue.
+fn note_fd_error(what: &str, e: &io::Error) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let last = LAST_FD_WARN.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 30
+        || LAST_FD_WARN.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    eprintln!("kiri-relay: {what}: {e} (descriptor limit; check RLIMIT_NOFILE and half-closed sessions)");
+}
+
 /// One direction of a relay.
 struct Pipe {
     buf: Vec<u8>,
     /// The reading side reached EOF; once `buf` drains, shut the writer.
     eof: bool,
     shut: bool,
+    /// Last time bytes moved in this direction, or EOF was read. The
+    /// half-close deadline runs from the newer of the two directions.
+    last_io: Instant,
 }
 
 impl Pipe {
     fn new() -> Pipe {
-        Pipe { buf: Vec::with_capacity(BUF), eof: false, shut: false }
+        Pipe { buf: Vec::with_capacity(BUF), eof: false, shut: false, last_io: Instant::now() }
     }
 }
 
@@ -90,6 +123,7 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
+        note_fd_error("accept forwarded client", &io::Error::last_os_error());
         return None;
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
@@ -184,9 +218,16 @@ impl Relay {
         !self.dead && !self.udp && self.target.is_some() && (self.up.shut != self.down.shut)
     }
 
+    /// How long this relay has carried no bytes in either direction.
+    pub fn idle(&self) -> Duration {
+        self.up.last_io.max(self.down.last_io).elapsed()
+    }
+
     /// Re-checks whether the already-EOF side of a half-closed relay has now
     /// closed its read half completely (e.g. delayed full close while the
-    /// opposite side is silent) and retires the relay if so (#1412).
+    /// opposite side is silent), and retires the relay if so (#1412). A peer
+    /// that never sends its own FIN must not keep both descriptors forever:
+    /// once the half-closed relay has been idle long enough, close it too.
     pub fn poll_peer_close(&mut self) {
         if !self.is_half_closed() {
             return;
@@ -196,6 +237,8 @@ impl Relay {
         } else if self.down.shut
             && self.target.as_ref().is_some_and(|t| peer_closed(t.as_raw_fd()))
         {
+            self.dead = true;
+        } else if self.idle() >= HALF_CLOSED_IDLE {
             self.dead = true;
         }
     }
@@ -253,6 +296,7 @@ impl Relay {
         if 2 + datagram.len() <= BUF * 2 - self.down.buf.len() {
             self.down.buf.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
             self.down.buf.extend_from_slice(datagram);
+            self.down.last_io = Instant::now();
         }
     }
 
@@ -283,6 +327,7 @@ impl Relay {
                 return Err(io::Error::last_os_error());
             }
             self.header.extend_from_slice(&b[..n as usize]);
+            self.up.last_io = Instant::now();
             if self.header.len() < 6 {
                 return Ok(());
             }
@@ -294,6 +339,7 @@ impl Relay {
             } else {
                 self.target = Some(connect(ip, port)?);
             }
+            self.down.last_io = Instant::now();
             return Ok(());
         }
         if self.udp {
@@ -322,6 +368,7 @@ impl Relay {
                 return Ok(());
             }
             self.connected = true;
+            self.down.last_io = Instant::now();
         }
         let host = self.host.as_raw_fd();
         pump(host, target, &mut self.up, false)?;
@@ -344,17 +391,25 @@ fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()>
     let cap = if framed { BUF.saturating_sub(4) } else { BUF };
     if !pipe.eof && pipe.buf.len() < cap {
         let read = if framed { read_frame_into(from, &mut pipe.buf, BUF) } else { read_into(from, &mut pipe.buf, BUF) };
+        let mut moved = false;
         match read {
-            Ok(0) => pipe.eof = true,
-            Ok(_) => {}
+            Ok(0) => { pipe.eof = true; moved = true; }
+            Ok(_) => moved = true,
             Err(e) if would_block(&e) => {}
             Err(e) => return Err(e),
         }
+        if moved {
+            pipe.last_io = Instant::now();
+        }
     }
+    let before = pipe.buf.len();
     match write_from(to, &mut pipe.buf) {
         Ok(()) => {}
         Err(e) if would_block(&e) => {}
         Err(e) => return Err(e),
+    }
+    if pipe.buf.len() != before {
+        pipe.last_io = Instant::now();
     }
     if pipe.eof && pipe.buf.is_empty() && !pipe.shut {
         // SAFETY: half-closing a socket we own.
@@ -369,8 +424,8 @@ fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()>
 fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::Result<()> {
     if !up.eof && up.buf.len() < BUF {
         match read_into(host, &mut up.buf, BUF) {
-            Ok(0) => up.eof = true,
-            Ok(_) => {}
+            Ok(0) => { up.eof = true; up.last_io = Instant::now(); }
+            Ok(_) => up.last_io = Instant::now(),
             Err(e) if would_block(&e) => {}
             Err(e) => return Err(e),
         }
@@ -390,6 +445,7 @@ fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::R
         // SAFETY: sending from a buffer we own on a connected socket.
         unsafe { libc::send(target, up.buf[2..].as_ptr().cast(), len, libc::MSG_DONTWAIT) };
         up.buf.drain(..2 + len);
+        up.last_io = Instant::now();
     }
     if up.eof {
         // The host ended the session (idle, or the client went away).
@@ -406,12 +462,18 @@ fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::R
         }
         down.buf.extend_from_slice(&(n as u16).to_be_bytes());
         down.buf.extend_from_slice(&d[..n as usize]);
+        down.last_io = Instant::now();
     }
-    match write_from(host, &mut down.buf) {
+    let before = down.buf.len();
+    let out = match write_from(host, &mut down.buf) {
         Ok(()) => Ok(()),
         Err(e) if would_block(&e) => Ok(()),
         Err(e) => Err(e),
+    };
+    if down.buf.len() != before {
+        down.last_io = Instant::now();
     }
+    out
 }
 
 fn connect_udp(ip: [u8; 4], port: u16) -> io::Result<OwnedFd> {
@@ -525,6 +587,7 @@ pub fn accept_egress_with(
         )
     };
     if fd < 0 {
+        note_fd_error("accept egress client", &io::Error::last_os_error());
         return None;
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
@@ -585,8 +648,12 @@ pub fn accept_egress_with(
     if !egress_dst_allowed(ip, port, host_addr) {
         return Some(Relay::dead_one(client));
     }
-    let Ok(host) = dial() else {
-        return Some(Relay::dead_one(client));
+    let host = match dial() {
+        Ok(host) => host,
+        Err(e) => {
+            note_fd_error("egress dial", &e);
+            return Some(Relay::dead_one(client));
+        }
     };
     let mut header = [ip[0], ip[1], ip[2], ip[3], 0, 0];
     header[4..].copy_from_slice(&port.to_be_bytes());
@@ -627,6 +694,7 @@ pub fn accept_host_bound_with(
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
+        note_fd_error("accept host-bound client", &io::Error::last_os_error());
         return None;
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
@@ -634,7 +702,13 @@ pub fn accept_host_bound_with(
     let Some(port) = original_dst_port(client.as_raw_fd(), host_addr, relay_port) else {
         return Some(Relay::dead_one(client));
     };
-    let Ok(host) = dial() else { return Some(Relay::dead_one(client)) };
+    let host = match dial() {
+        Ok(host) => host,
+        Err(e) => {
+            note_fd_error("host-bound dial", &e);
+            return Some(Relay::dead_one(client));
+        }
+    };
     // The Mac connects to its own loopback: services bound to 127.0.0.1 work.
     let mut header = [127, 0, 0, 1, 0, 0];
     header[4..].copy_from_slice(&port.to_be_bytes());
@@ -952,7 +1026,8 @@ fn recv_datagram(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<(usize, std::ne
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = control.len() as u32;
+        // socklen_t on musl, size_t on glibc: let the target decide.
+        msg.msg_controllen = control.len() as _;
         let n = libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT);
         if n < 0 {
             let e = io::Error::last_os_error();
@@ -1024,6 +1099,12 @@ impl HostUdp<'_> {
                 continue;
             }
             let Some(port) = self.loopback_port(dst, peer) else { continue };
+            // Drain the datagram but do not open a session while the cap is
+            // reached; the listener must stay drained so poll does not spin.
+            if relays.len() >= MAX_RELAYS {
+                note_fd_error("relay session cap reached (UDP)", &io::Error::from_raw_os_error(libc::EMFILE));
+                continue;
+            }
             // The client's earlier session (the host ended it) holds the
             // address the new one binds: gone first.
             relays.retain(|r| r.udp_peer() != Some(peer));
@@ -1143,6 +1224,9 @@ pub fn start_vm_relays_with(
                 // SAFETY: exiting child without running parent destructors.
                 unsafe { libc::_exit(1) };
             }
+            // The worker owns one descriptor pair per relay, so it needs more
+            // than the agent's soft descriptor limit: raise it to the hard one.
+            raise_nofile();
             // Restore default signal mask (the parent blocks SIGCHLD for signalfd)
             // and name the worker process for ps / diagnostics.
             // SAFETY: valid zeroed sigset and static NUL-terminated name in single-threaded child.
@@ -1179,6 +1263,39 @@ pub fn start_vm_relays_with(
             Ok(VmRelays { pid, _alive: alive_w })
         }
     }
+}
+
+/// Raise the worker's soft descriptor limit to its hard limit. Each relay
+/// holds two descriptors, and the agent's inherited soft limit (1024 here)
+/// is far below what a busy VM's published ports, egress and UDP sessions
+/// need. This buys headroom; HALF_CLOSED_IDLE is what keeps the sessions
+/// from piling up in the first place.
+fn raise_nofile() {
+    // SAFETY: getrlimit/setrlimit on a zeroed rlimit of this process.
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 || rl.rlim_cur >= rl.rlim_max {
+            return;
+        }
+        rl.rlim_cur = rl.rlim_max;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+            eprintln!("kiri-relay: raise RLIMIT_NOFILE: {}", io::Error::last_os_error());
+        }
+    }
+}
+
+/// At the session cap, retire the half-closed relay idle for the longest.
+/// New clients stay in the listen backlog until a slot is free: accepting one
+/// and then failing to dial the host would reset it instead.
+fn retire_stalest_half_closed(relays: &mut [Relay]) -> bool {
+    let Some((i, _)) = relays.iter().enumerate()
+        .filter(|(_, r)| r.is_half_closed())
+        .max_by(|a, b| a.1.idle().cmp(&b.1.idle()))
+    else {
+        return false;
+    };
+    relays[i].dead = true;
+    true
 }
 
 fn close_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
@@ -1239,14 +1356,22 @@ fn vm_relays_loop(
         if fds[0].revents != 0 {
             return;
         }
-        if fds[1].revents != 0 {
+        // Leave new clients in the listen backlog while the session cap is
+        // reached, and free the stalest half-closed session first. Accepting
+        // and then failing to dial the host would reset the client instead.
+        let at_cap = relays.len() >= MAX_RELAYS;
+        if at_cap {
+            retire_stalest_half_closed(&mut relays);
+            note_fd_error("relay session cap reached", &io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        if !at_cap && fds[1].revents != 0 {
             while let Some(r) = accept_host_bound_with(host_listener, host_addr, host_port, &mut *dial_host_bound) {
                 if !r.dead {
                     relays.push(r);
                 }
             }
         }
-        if fds[2].revents != 0 {
+        if !at_cap && fds[2].revents != 0 {
             while let Some(r) = accept_egress_with(egress_listener, host_addr, &mut *dial_egress) {
                 if !r.dead {
                     relays.push(r);
@@ -1274,6 +1399,8 @@ fn vm_relays_loop(
 #[cfg(test)]
 mod tests {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
 
     /// The host relay takes connections redirected from the host's address
     /// and from the VM's loopback (`127.0.0.1` and `::1`) on another port
@@ -2432,5 +2559,111 @@ mod tests {
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         let _ = std::fs::remove_dir_all(&sock_dir);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed with status {status}");
+    }
+
+    /// A relay whose peer only ACKs our FIN (FIN_WAIT2) must not keep both
+    /// descriptors forever: the worker's descriptor limit is shared by every
+    /// published port, egress connection and UDP session.
+    fn stalled_relay() -> (UnixStream, UnixStream, super::Relay) {
+        use std::io::Write;
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let (mut host_peer, host_fd) = UnixStream::pair().unwrap();
+        let (target_peer, target_fd) = UnixStream::pair().unwrap();
+        host_fd.set_nonblocking(true).unwrap();
+        target_fd.set_nonblocking(true).unwrap();
+        let mut relay = super::Relay {
+            host: OwnedFd::from(host_fd),
+            target: Some(OwnedFd::from(target_fd)),
+            connected: true,
+            header: Vec::new(),
+            up: super::Pipe::new(),
+            down: super::Pipe::new(),
+            dead: false,
+            udp: false,
+            framed: false,
+            udp_peer: None,
+        };
+        host_peer.write_all(b"hi").unwrap();
+        host_peer.shutdown(Shutdown::Write).unwrap();
+        for _ in 0..4 {
+            relay.step();
+        }
+        assert!(relay.is_half_closed(), "fixture must be half-closed");
+        (host_peer, target_peer, relay)
+    }
+
+    fn fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+
+    #[test]
+    fn stalled_half_closed_relay_is_retired_and_frees_its_descriptors() {
+        let (_host_peer, _target_peer, mut relay) = stalled_relay();
+        relay.poll_peer_close();
+        assert!(!relay.dead, "a fresh half-close keeps serving the client's upload");
+
+        let stale = Instant::now() - super::HALF_CLOSED_IDLE - Duration::from_secs(1);
+        relay.up.last_io = stale;
+        relay.down.last_io = stale;
+        let before = fd_count();
+        relay.poll_peer_close();
+        assert!(relay.dead, "a stalled half-closed relay must be retired after HALF_CLOSED_IDLE");
+        drop(relay);
+        assert!(fd_count() <= before - 2, "both descriptors must go back to the worker");
+    }
+
+    #[test]
+    fn bytes_moving_in_a_half_closed_relay_reset_the_idle_deadline() {
+        use std::io::{Read, Write};
+
+        let (mut host_peer, mut target_peer, mut relay) = stalled_relay();
+        let stale = Instant::now() - super::HALF_CLOSED_IDLE - Duration::from_secs(1);
+        relay.up.last_io = stale;
+        relay.down.last_io = stale;
+
+        // The client's upload is still flowing: pump() must refresh the clock.
+        target_peer.write_all(b"upload").unwrap();
+        relay.step();
+        assert!(relay.idle() < super::HALF_CLOSED_IDLE, "activity must reset the idle clock");
+        relay.poll_peer_close();
+        assert!(!relay.dead, "a half-closed relay carrying bytes must not be cut off");
+        let mut got = [0u8; 6];
+        host_peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"upload");
+    }
+
+    #[test]
+    fn a_pile_of_stalled_half_closed_relays_gives_its_descriptors_back() {
+        // The incident in the guest: hundreds of FIN_WAIT2 peers never send
+        // their FIN, and the worker's 1024 descriptors are all held by them.
+        // Other tests in this process open descriptors too, so measure the
+        // difference immediately before and after the relays are dropped.
+        let mut relays: Vec<_> = (0..300).map(|_| stalled_relay().2).collect();
+        let before = fd_count();
+
+        let stale = Instant::now() - super::HALF_CLOSED_IDLE - Duration::from_secs(1);
+        for r in &mut relays {
+            r.up.last_io = stale;
+            r.down.last_io = stale;
+            r.poll_peer_close();
+        }
+        assert!(relays.iter().all(|r| r.dead), "every stalled relay must be retired");
+        drop(relays);
+        assert!(fd_count() <= before - 600, "both descriptors of every relay must be released");
+    }
+
+    #[test]
+    fn session_cap_retires_the_stalest_half_closed_relay() {
+        let (_ah, _at, a) = stalled_relay();
+        let (_bh, _bt, mut b) = stalled_relay();
+        let (_ch, _ct, c) = stalled_relay();
+        let stale = Instant::now() - super::HALF_CLOSED_IDLE - Duration::from_secs(10);
+        b.up.last_io = stale;
+        b.down.last_io = stale;
+        let mut relays = vec![a, b, c];
+        assert!(super::retire_stalest_half_closed(&mut relays));
+        assert!(!relays[0].dead && relays[1].dead && !relays[2].dead, "only the stalest is retired");
     }
 }
