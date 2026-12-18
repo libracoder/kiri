@@ -813,3 +813,5 @@ crates/kiri-init/src/linux/container.rs::an_exec_into_a_frozen_container_is_not_
 exec-frozen-no-stall	#1122	an exec entering a container as docker pause or commit froze it made execs in every other container wait up to 2 s
 inotify-instances	#1454	containers in the VM shared the kernel's 128 inotify instances a user, so parallel .NET test hosts failed with "the configured user limit (128) on the number of inotify instances has been reached"
 inotify-watches	#1454	containers in the VM shared an inotify watch limit set by its memory (64,793 with 8 GB), which many containers watching many files went over
+bind-watch-retire	#1043	retiring or deleting an unrelated FSEvents bind root evicted warm metadata on other mounts and flaked bind-fast-cache
+crates/kiri/src/daemon/watch.rs::retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire	#1043	retiring a continuously covered FSEvents root or deleting a local root during KEEP_RECENT must not send E\t/mnt/mac while new uncovered roots and remote mounts still expire
