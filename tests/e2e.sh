@@ -1240,6 +1240,14 @@ s.close()
   kill "$HCLOSE_PID" 2>/dev/null || true
   wait "$HCLOSE_PID" 2>/dev/null || true
 fi
+# The guest's relay worker raises its soft descriptor limit to the hard one:
+# a half-closed session whose peer never sends its own FIN otherwise holds two
+# descriptors each until RLIMIT_NOFILE is spent, and every outbound TCP in the VM
+# is reset when the worker cannot dial the host for a new connection.
+only mac t relay-worker-nofile "nofile=raised" $D run --rm --network host --pid host --privileged busybox:1.37 sh -c '
+  pid=$(ps | grep kiri-relay | grep -v grep | awk "{print \$1}" | head -1)
+  [ -z "$pid" ] && { echo "kiri-relay missing"; exit 1; }
+  grep "Max open files" /proc/$pid/limits | awk "{print (\$4 == \$5 ? \"nofile=raised\" : \"nofile=soft=\" \$4 \" hard=\" \$5)}"'
 # More than the kernel's 128 inotify instances for one user, as parallel .NET
 # test hosts need (#1454). On a Linux host the limit is the host's own.
 only mac t inotify-instances "held=1500" $D run --rm alpine sh -c '
