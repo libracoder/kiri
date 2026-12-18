@@ -4088,7 +4088,7 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .volume_list()
         .iter()
         .filter(|v| {
-            f.name(&v.name)
+            f.stored_name(&v.name)
                 && f.labels(&v.labels)
                 && f.any("driver", |d| d == "local")
                 && dangling.is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
@@ -5617,7 +5617,7 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
 
 fn network_matches(f: &Filters, dangling: Option<bool>, engine: &Engine, n: &super::network::Network) -> bool {
     let labels = if n.labels.is_object() { n.labels.clone() } else { json!({}) };
-    f.name(&n.name)
+    f.stored_name(&n.name)
         && f.network_id(&n.id)
         && f.any("driver", |v| v == n.driver)
         && f.labels(&labels)
@@ -5632,6 +5632,15 @@ fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
     if f.values("type").is_some_and(|vals| vals.iter().any(|v| !matches!(v.as_str(), "builtin" | "custom"))) {
         return Err(Error::BadRequest("invalid value for filter 'type': must be 'builtin' or 'custom'".into()));
+    }
+    // Docker's network list (moby daemon/network/filter.go) rejects more than
+    // one distinct value (a set, so a repeated string counts once) before parsing.
+    if f.values("dangling")
+        .is_some_and(|v| v.iter().any(|s| s != &v[0]))
+    {
+        return Err(Error::BadRequest(
+            "got more than one value for filter key \"dangling\"".into(),
+        ));
     }
     let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
@@ -6908,6 +6917,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn network_and_volume_name_filters_see_names_without_a_leading_slash() {
+        // Docker matches network and volume names as stored, with no `/`;
+        // only container names are tried with and without one.
+        let (root, engine) = engine_in("net-vol-names", false);
+        engine
+            .lock_net()
+            .create("custom-net", Default::default())
+            .unwrap();
+        engine.volume_ensure("data", json!({}), false).unwrap();
+        let rows = |v: Value, key: &str| {
+            let mut got: Vec<String> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[key].as_str().unwrap().to_owned())
+                .collect();
+            got.sort();
+            got
+        };
+        let net = |f: &str| {
+            rows(
+                networks(
+                    &Request::internal("GET", "/networks", &[("filters", f)], Vec::new()),
+                    &engine,
+                )
+                .unwrap(),
+                "Name",
+            )
+        };
+        let vol = |f: &str| {
+            let v = volumes(
+                &Request::internal("GET", "/volumes", &[("filters", f)], Vec::new()),
+                &engine,
+            )
+            .unwrap();
+            rows(v["Volumes"].clone(), "Name")
+        };
+        assert!(net(r#"{"name":["^/"]}"#).is_empty());
+        assert!(net(r#"{"name":["^/bridge$"]}"#).is_empty());
+        assert_eq!(net(r#"{"name":["^bridge$"]}"#), ["bridge"]);
+        assert_eq!(net(r#"{"name":["^/?custom-net$"]}"#), ["custom-net"]);
+        assert_eq!(net(r#"{"name":["^/host$","^none$"]}"#), ["none"]);
+        assert!(vol(r#"{"name":["^/"]}"#).is_empty());
+        assert!(vol(r#"{"name":["^/data$"]}"#).is_empty());
+        assert_eq!(vol(r#"{"name":["^data$"]}"#), ["data"]);
+        assert_eq!(vol(r#"{"name":["^[/]?data$","a["]}"#), ["data"]);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn engine_in(name: &str, damaged: bool) -> (std::path::PathBuf, std::sync::Arc<Engine>) {
         let root = std::env::temp_dir().join(format!("kiri-rm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -6917,6 +6978,71 @@ mod tests {
         }
         let engine = super::super::engine::boot_without_vm(&root);
         (root, engine)
+    }
+
+    /// Docker's network list rejects a `dangling` key holding more than one
+    /// distinct value on `GET /networks`, even when
+    /// they mean the same boolean (`true` and `1`); one value, or the same
+    /// string twice, still filters.
+    #[test]
+    fn network_list_refuses_more_than_one_dangling_value() {
+        let (root, engine) = engine_in("net-dangling-multi", false);
+        engine
+            .lock_net()
+            .create("unused-net", Default::default())
+            .unwrap();
+        let net_names = |f: &str| {
+            let req = Request::internal("GET", "/networks", &[("filters", f)], Vec::new());
+            networks(&req, &engine).map(|v| {
+                let mut got: Vec<String> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["Name"].as_str().unwrap().to_owned())
+                    .collect();
+                got.sort();
+                got
+            })
+        };
+        let many = "got more than one value for filter key \"dangling\"";
+        for bad in [
+            r#"{"dangling":["true","1"]}"#,
+            r#"{"dangling":["false","0"]}"#,
+            r#"{"dangling":["true","false"]}"#,
+        ] {
+            assert!(
+                matches!(net_names(bad), Err(Error::BadRequest(m)) if m == many),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            net_names(r#"{"dangling":["true"]}"#).unwrap(),
+            ["unused-net"]
+        );
+        assert_eq!(net_names(r#"{"dangling":["1"]}"#).unwrap(), ["unused-net"]);
+        assert_eq!(
+            net_names(r#"{"dangling":["true","true"]}"#).unwrap(),
+            ["unused-net"]
+        );
+        assert_eq!(
+            net_names(r#"{"dangling":["false"]}"#).unwrap(),
+            ["bridge", "host", "none"]
+        );
+        assert_eq!(
+            net_names(r#"{"dangling":["0"]}"#).unwrap(),
+            ["bridge", "host", "none"]
+        );
+        assert_eq!(
+            net_names("{}").unwrap(),
+            ["bridge", "host", "none", "unused-net"]
+        );
+        for bad in [r#"{"dangling":["bogus"]}"#, r#"{"dangling":["yes"]}"#] {
+            assert!(
+                matches!(net_names(bad), Err(Error::BadRequest(m)) if m.starts_with("invalid filter 'dangling")),
+                "{bad}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn test_image(name: &str) -> kiri_image::Image {

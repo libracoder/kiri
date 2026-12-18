@@ -13,15 +13,27 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
+- Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)
+- Caused: none known
+- Caused by: #1449 (`kiri-watch` expired `/mnt/mac` on every root-set change and treated `ENOENT` in `is_local_volume()` as a non-local mount)
+- Check: `bind-watch-retire`, `crates/kiri/src/daemon/watch.rs::retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire`
+
+### #1373 Compose view resolves YAML aliases in `env_file` (unreleased)
+- Fixes: #1373 (Kiri treated anchor and alias names as paths. Windows rejected the asterisk, and the Compose view could show secrets from files it missed. The preflight check, redaction and cache now use the same YAML scan. It resolves each alias where it appears and visits shared values once, including in drafts and local includes.)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files`, `crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden`, `crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings`, `crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once`, `crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files`, `crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose`
+
 ### #1454 Guest: allow at least 8,192 inotify instances and 1,048,576 watches per user in the Mac VM and Kiri's WSL distro (unreleased)
 - Fixes: #1454 (the kernel default of 128 is shared by every container, and parallel .NET test hosts used it up. The default number of watches goes by the VM's memory, about 32,000 with 4 GB. A Linux host keeps its own limit.)
 - Caused: none known
 - Caused by: -
 - Check: `inotify-instances`, `inotify-watches`, `crates/kiri-init/src/linux/sys.rs::raise_sysctl_min_raises_only_below_threshold`, `tests/kiri-start.sh`
 
-### #1043, #1441 macOS: eliminate avoidable virtiofs FUSE requests and add FSEvents-backed bind-mount cache lease (unreleased)
-- Fixes: #1043, #1441 (macOS bind mounts repeatedly asked the host for metadata on writes, closes, directory changes and opens. Patch 0020 skips redundant capability, ACL, flush and stat requests while preserving dirty page writeback. It caches metadata for up to 15 seconds while FSEvents covers all local bind roots. Changes to watched roots or lost events revoke the lease. Symlinks and negative entries retain Apple's one-second timeout. Set `KIRI_NO_BIND_CACHE=1` to disable the extended lease. The guest keeps `LOOKUP_CREATE` revalidation from #1002 so an append after a host-side replacement writes to the new file.)
-- Caused: none known
+### #1043 macOS: eliminate avoidable virtiofs FUSE requests and add FSEvents-backed bind-mount cache lease (unreleased)
+- Fixes: #1043 (partially addresses #1441, which proposes replacing Apple's virtiofs with `kirifs` + `macfs` and stays open. macOS bind mounts repeatedly asked the host for metadata on writes, closes, directory changes and opens. Patch 0020 skips redundant capability, ACL, flush and stat requests while preserving dirty page writeback. It caches metadata for up to 15 seconds while FSEvents covers all local bind roots. New uncovered roots, unwatched mounts, remote volumes, or lost events revoke the lease. Symlinks and negative entries retain Apple's one-second timeout. Set `KIRI_NO_BIND_CACHE=1` to disable the extended lease. The guest keeps `LOOKUP_CREATE` revalidation from #1002 so an append after a host-side replacement writes to the new file.)
+- Caused: retiring or deleting an unrelated bind root during its 3 s `KEEP_RECENT` window evicted warm metadata on active mounts and caused back-to-back `bind-fast-cache` flakes (fixed in #1449 follow-up)
 - Caused by: #382, #415 (unconditional `fuse_do_getattr()` on warm `open()`/`opendir()` in patch 0009)
 - Check: `bind-fast-cache`, `crates/kiri/src/daemon/watch.rs::lost_events_flag_triggers_epoch_invalidation`, `crates/kiri-init/src/linux/fsnotify.rs::pins_hold_a_roots_directories_but_not_symlinks_or_skipped_trees`, `guest/kernel/patches/0020-virtiofs-fast-bind-mounts.patch`
 

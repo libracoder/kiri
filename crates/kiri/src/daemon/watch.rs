@@ -37,6 +37,8 @@ const BATCH: usize = 512;
 /// How often to renew the guest's FSEvents-backed bind-mount cache lease
 /// (guest kernel lease lasts 15 s; renewing every 5 s leaves wide headroom).
 const LEASE_RENEW: Duration = Duration::from_secs(5);
+/// Guest kernel FSEvents cache lease duration (`KIRI_FSEVENTS_LEASE_SECS`).
+const LEASE_TTL: Duration = Duration::from_secs(15);
 const LEASE_LINE: &str = "L\t/mnt/mac";
 const EXPIRE_LINE: &str = "E\t/mnt/mac";
 
@@ -51,6 +53,17 @@ static WAKE: OnceLock<Mutex<Option<Sender<Vec<(String, u32)>>>>> = OnceLock::new
 /// start can synchronously expire `/mnt/mac` before spawning a process whose
 /// bind source is not yet watched (#1441).
 static ACTIVE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// Incremented whenever `prepare_start` revokes the guest lease. Checked under
+/// `LEASE_LOCK` before `kiri-watch` sends `L\t/mnt/mac` so a stale watcher
+/// snapshot cannot re-arm the lease right after `prepare_start` revokes it.
+static START_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Serializes guest lease control (`E\t/mnt/mac` vs `L\t/mnt/mac`) between
+/// `prepare_start` and `kiri-watch`.
+static LEASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lease_lock() -> &'static Mutex<()> {
+    LEASE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn set_active_roots(paths: Vec<String>) {
     if let Ok(mut guard) = ACTIVE_ROOTS.get_or_init(|| Mutex::new(Vec::new())).lock() {
@@ -87,13 +100,16 @@ fn needs_start_expire(mounts: &[String], watched_container: bool, active: &[Stri
 /// by an active FSEvents watch (including unwatched containers like `kiri-k8s`
 /// or a newly added/re-mounted bind root), then wakes `kiri-watch` (#1441).
 pub fn prepare_start(vm: &super::vmlink::VmLink, mounts: &[String], watched_container: bool) {
+    let _lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
     let active = ACTIVE_ROOTS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
     if needs_start_expire(mounts, watched_container, &active) {
+        START_EXPIRE_SEQ.fetch_add(1, Ordering::Release);
         let _ = vm.fs_events(&[EXPIRE_LINE.to_owned()]);
+        drop(_lease);
         notify();
     }
 }
@@ -109,18 +125,82 @@ pub fn notify() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VolumeLocality {
+    Local,
+    Missing,
+    RemoteOrError,
+}
+
+/// Probes whether `path` sits on a local macOS filesystem (`MNT_LOCAL`),
+/// distinguishing a deleted path (`ENOENT`/`ENOTDIR`) from a network volume
+/// (SMB, NFS, WebDAV) or statfs failure.
+fn probe_local_volume(path: &str) -> VolumeLocality {
+    let Ok(cpath) = std::ffi::CString::new(path) else { return VolumeLocality::RemoteOrError };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable storage.
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => VolumeLocality::Missing,
+            _ => VolumeLocality::RemoteOrError,
+        };
+    }
+    if (st.f_flags & libc::MNT_LOCAL as u32) != 0 {
+        VolumeLocality::Local
+    } else {
+        VolumeLocality::RemoteOrError
+    }
+}
+
 /// Returns true when `path` sits on a local macOS filesystem (`MNT_LOCAL`),
 /// where FSEvents observes all changes. Network volumes (SMB, NFS, WebDAV) can
 /// change from other hosts without FSEvents notifications and must stay on
 /// Apple's 1 s TTL instead of the 15 s lease.
+#[cfg(test)]
 fn is_local_volume(path: &str) -> bool {
-    let Ok(cpath) = std::ffi::CString::new(path) else { return false };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable storage.
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
-        return false;
+    probe_local_volume(path) == VolumeLocality::Local
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LeaseAction {
+    /// Leave the guest lease untouched.
+    None,
+    /// Renew the 15 s guest lease without bumping `fc->epoch`.
+    Renew,
+    /// Bump `fc->epoch` and clear the lease, then grant a fresh 15 s lease.
+    ExpireAndRenew,
+    /// Bump `fc->epoch` and clear the lease.
+    ExpireOnly,
+}
+
+fn roots_covered_by(new_roots: &[Root], old_roots: &[Root]) -> bool {
+    !new_roots.is_empty()
+        && new_roots
+            .iter()
+            .all(|r| old_roots.iter().any(|o| o.local && is_under_root(&r.path, &o.path)))
+}
+
+fn decide_lease_action(
+    lease_ok: bool,
+    had_live_lease: bool,
+    had_any_lease: bool,
+    renew_due: bool,
+    roots_changed: bool,
+    continuous_coverage: bool,
+) -> LeaseAction {
+    if lease_ok {
+        if !had_live_lease || (roots_changed && !continuous_coverage) {
+            LeaseAction::ExpireAndRenew
+        } else if renew_due {
+            LeaseAction::Renew
+        } else {
+            LeaseAction::None
+        }
+    } else if had_any_lease || roots_changed {
+        LeaseAction::ExpireOnly
+    } else {
+        LeaseAction::None
     }
-    (st.f_flags & libc::MNT_LOCAL as u32) != 0
 }
 
 fn format_guest_batch(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[Root], known: &mut Known, lease_ok: bool) -> (Vec<String>, bool) {
@@ -153,6 +233,65 @@ fn active_sources(now: Vec<String>, recent: &mut HashMap<String, Instant>, at: I
     all
 }
 
+/// Reconciles retiring roots against `ACTIVE_ROOTS` before tearing down the
+/// stream: shrinks `ACTIVE_ROOTS` to the kept subset, re-reads live sources so
+/// a concurrent container start on a retiring root either appears in `now` or
+/// sees itself uncovered in `prepare_start`, and restores `ACTIVE_ROOTS` if the
+/// retiring root became live again.
+fn reconcile_retiring_roots(
+    roots: &[Root],
+    has_stream: bool,
+    recent: &mut HashMap<String, Instant>,
+    at: Instant,
+    mut now: Vec<String>,
+    mut reread_live: impl FnMut() -> Vec<String>,
+) -> Vec<String> {
+    if has_stream && roots.iter().any(|r| !now.iter().any(|p| p == &r.path)) {
+        let kept: Vec<String> = roots
+            .iter()
+            .filter(|r| now.iter().any(|p| p == &r.path))
+            .map(|r| r.path.clone())
+            .collect();
+        set_active_roots(kept);
+        now = active_sources(reread_live(), recent, at);
+        if roots.iter().map(|r| &r.path).eq(now.iter()) {
+            set_active_roots(roots.iter().map(|r| r.path.clone()).collect());
+        }
+    }
+    now
+}
+
+/// Sends a lease control action while serialized with `prepare_start` under
+/// `LEASE_LOCK`. Returns `false` if `prepare_start` incremented
+/// `START_EXPIRE_SEQ` after `seen_start_expire`, signaling the caller to drop
+/// `lease_sent_at` and re-scan before arming a lease.
+fn send_lease_action_serialized(
+    action: LeaseAction,
+    seen_start_expire: u64,
+    mut send: impl FnMut(&[String]) -> std::io::Result<()>,
+) -> Option<bool> {
+    let _lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if START_EXPIRE_SEQ.load(Ordering::Acquire) != seen_start_expire {
+        return None;
+    }
+    match action {
+        LeaseAction::ExpireAndRenew => {
+            let batch = [EXPIRE_LINE.to_owned(), LEASE_LINE.to_owned()];
+            Some(send(&batch).is_ok())
+        }
+        LeaseAction::Renew => {
+            let batch = [LEASE_LINE.to_owned()];
+            Some(send(&batch).is_ok())
+        }
+        LeaseAction::ExpireOnly => {
+            let batch = [EXPIRE_LINE.to_owned()];
+            let _ = send(&batch);
+            Some(false)
+        }
+        LeaseAction::None => Some(false),
+    }
+}
+
 fn run(engine: Weak<Engine>) {
     let (tx, rx) = channel::<Vec<(String, u32)>>();
     if let Ok(mut slot) = WAKE.get_or_init(|| Mutex::new(None)).lock() {
@@ -163,53 +302,78 @@ fn run(engine: Weak<Engine>) {
     let mut recent: HashMap<String, Instant> = HashMap::new();
     let mut known = Known::new();
     let mut lease_sent_at: Option<Instant> = None;
+    let mut seen_start_expire = START_EXPIRE_SEQ.load(Ordering::Acquire);
     loop {
         let Some(e) = engine.upgrade() else { return };
-        let now = active_sources(e.mac_bind_sources(), &mut recent, Instant::now());
+        let start_seq = START_EXPIRE_SEQ.load(Ordering::Acquire);
+        if start_seq != seen_start_expire {
+            lease_sent_at = None;
+            seen_start_expire = start_seq;
+        }
+        let now_at = Instant::now();
+        let now = active_sources(e.mac_bind_sources(), &mut recent, now_at);
+        let now = reconcile_retiring_roots(&roots, stream.is_some(), &mut recent, now_at, now, || e.mac_bind_sources());
         let cache_on = bind_cache_enabled();
         let unwatched = e.has_unwatched_mac_binds();
         let mut roots_changed = false;
+        let mut continuous_coverage = false;
         if !roots.iter().map(|r| &r.path).eq(now.iter()) {
             roots_changed = true;
-            // The new stream picks up where the old one stopped, so changes
-            // made in between are not lost; Known is kept with it.
-            let last = stream.as_ref().map_or(0, Stream::last_id);
-            drop(stream.take()); // stops the old one
+            let had_stream = stream.is_some();
+            let last = stream.as_ref().map_or(0, |s| s.1.load(Ordering::Relaxed));
             // A source new to this stream has nothing from before now: the
             // resumed stream would replay its folder's whole history.
             let cur = current_event_id();
-            roots = now.into_iter().map(|path| roots.iter().find(|r| r.path == path).cloned().unwrap_or_else(|| Root::new(path, cur))).collect();
+            let old_roots = roots;
+            roots = now
+                .into_iter()
+                .map(|path| old_roots.iter().find(|r| r.path == path).cloned().unwrap_or_else(|| Root::new(path, cur)))
+                .collect();
             let since = since_for(last);
             if since == SINCE_NOW {
                 known = Known::new();
             }
             known.sync(&roots);
+            // Start the replacement stream before flushing and stopping the
+            // old one so kept roots have overlapped live coverage with no
+            // blind gap during stream swap.
+            let old_stream = stream.take();
             if !roots.is_empty() {
                 let dirs = watch_dirs(&roots.iter().map(|r| r.path.clone()).collect::<Vec<_>>());
                 stream = Stream::start(&dirs, roots.clone(), tx.clone(), since, cur).inspect_err(|err| crate::diag::warn!("could not watch bind mounts for changes", error = err)).ok();
             }
+            if let Some(old) = old_stream {
+                if stream.is_some() {
+                    old.flush_sync();
+                }
+                drop(old);
+            }
             set_active_roots(if stream.is_some() { roots.iter().map(|r| r.path.clone()).collect() } else { Vec::new() });
+            continuous_coverage = had_stream && since != SINCE_NOW && stream.is_some() && roots_covered_by(&roots, &old_roots);
         }
-        let all_local = !roots.is_empty() && roots.iter().all(|r| is_local_volume(&r.path));
+        for r in &mut roots {
+            r.refresh_local();
+        }
+        let all_local = !roots.is_empty() && roots.iter().all(|r| r.local);
         let lease_ok = stream.is_some() && all_local && !unwatched && cache_on;
         if let Some(vm) = e.awake_link() {
-            if lease_ok {
-                if roots_changed {
-                    // Expire any stale dentries/attrs whenever a root is added
-                    // or dropped, then grant the FSEvents-backed cache lease.
-                    let batch = [EXPIRE_LINE.to_owned(), LEASE_LINE.to_owned()];
-                    if vm.fs_events(&batch).is_ok() {
-                        lease_sent_at = Some(Instant::now());
-                    }
-                } else if lease_sent_at.is_none_or(|t| t.elapsed() >= LEASE_RENEW) {
-                    let batch = [LEASE_LINE.to_owned()];
-                    if vm.fs_events(&batch).is_ok() {
-                        lease_sent_at = Some(Instant::now());
+            let had_any_lease = lease_sent_at.is_some();
+            let had_live_lease = lease_sent_at.is_some_and(|t| t.elapsed() < LEASE_TTL);
+            let renew_due = lease_sent_at.is_none_or(|t| t.elapsed() >= LEASE_RENEW);
+            let action = decide_lease_action(lease_ok, had_live_lease, had_any_lease, renew_due, roots_changed, continuous_coverage);
+            match send_lease_action_serialized(action, seen_start_expire, |batch| vm.fs_events(batch)) {
+                None => {
+                    lease_sent_at = None;
+                    continue;
+                }
+                Some(true) => {
+                    lease_sent_at = Some(Instant::now());
+                }
+                Some(false) => {
+                    if matches!(action, LeaseAction::ExpireOnly) {
+                        lease_sent_at = None;
                     }
                 }
-            } else if lease_sent_at.take().is_some() || roots_changed {
-                let batch = [EXPIRE_LINE.to_owned()];
-                let _ = vm.fs_events(&batch);
             }
         } else {
             lease_sent_at = None;
@@ -220,17 +384,30 @@ fn run(engine: Weak<Engine>) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let (lines, lost) = format_guest_batch(first, &rx, &roots, &mut known, lease_ok);
+        let (mut lines, lost) = format_guest_batch(first, &rx, &roots, &mut known, lease_ok);
         if lines.is_empty() || stream.is_none() {
             continue;
         }
         let Some(e) = engine.upgrade() else { return };
         if let Some(vm) = e.awake_link() {
-            for chunk in lines.chunks(BATCH) {
-                let _ = vm.fs_events(chunk);
-            }
             if lost && lease_ok {
-                lease_sent_at = Some(Instant::now());
+                let _lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let rearm = START_EXPIRE_SEQ.load(Ordering::Acquire) == seen_start_expire;
+                if !rearm && lines.last().is_some_and(|l| l == LEASE_LINE) {
+                    lines.pop();
+                }
+                for chunk in lines.chunks(BATCH) {
+                    let _ = vm.fs_events(chunk);
+                }
+                if rearm {
+                    lease_sent_at = Some(Instant::now());
+                } else {
+                    lease_sent_at = None;
+                }
+            } else {
+                for chunk in lines.chunks(BATCH) {
+                    let _ = vm.fs_events(chunk);
+                }
             }
         }
     }
@@ -307,12 +484,29 @@ struct Root {
     sensitive: bool,
     /// Events at or below this id happened before the source was added.
     start_id: u64,
+    /// True once `statfs` has confirmed a local (`MNT_LOCAL`) volume. Preserved
+    /// across `ENOENT`/`ENOTDIR` so deleting an unrelated bind directory during
+    /// its `KEEP_RECENT` window does not revoke the global lease.
+    local: bool,
 }
 
 impl Root {
     fn new(path: String, start_id: u64) -> Root {
         let sensitive = case_sensitive(&path);
-        Root { path, sensitive, start_id }
+        let local = probe_local_volume(&path) == VolumeLocality::Local;
+        Root { path, sensitive, start_id, local }
+    }
+
+    fn apply_locality(&mut self, probe: VolumeLocality) {
+        match probe {
+            VolumeLocality::Local => self.local = true,
+            VolumeLocality::Missing => {}
+            VolumeLocality::RemoteOrError => self.local = false,
+        }
+    }
+
+    fn refresh_local(&mut self) {
+        self.apply_locality(probe_local_volume(&self.path));
     }
 }
 
@@ -574,6 +768,7 @@ unsafe extern "C" {
     fn FSEventStreamCreate(alloc: CFRef, cb: Callback, ctx: *const FSEventStreamContext, paths: CFRef, since: u64, latency: f64, flags: u32) -> FSEventStreamRef;
     fn FSEventStreamSetDispatchQueue(stream: FSEventStreamRef, queue: *mut c_void);
     fn FSEventStreamStart(stream: FSEventStreamRef) -> u8;
+    fn FSEventStreamFlushSync(stream: FSEventStreamRef);
     fn FSEventStreamStop(stream: FSEventStreamRef);
     fn FSEventStreamInvalidate(stream: FSEventStreamRef);
     fn FSEventStreamRelease(stream: FSEventStreamRef);
@@ -611,13 +806,6 @@ struct Info {
 
 /// A running FSEvents stream; dropping it stops it.
 struct Stream(FSEventStreamRef, Arc<AtomicU64>);
-
-impl Stream {
-    /// The last event id the stream delivered, 0 if none.
-    fn last_id(&self) -> u64 {
-        self.1.load(Ordering::Relaxed)
-    }
-}
 
 // SAFETY: the stream is only started and torn down from the thread that
 // owns this, and FSEvents' calls are thread-safe.
@@ -668,6 +856,12 @@ fn queue() -> *mut c_void {
 }
 
 impl Stream {
+    fn flush_sync(&self) {
+        // Must only be called from `kiri-watch`, never from `queue()`.
+        // SAFETY: `self.0` is a started FSEvents stream owned by this thread.
+        unsafe { FSEventStreamFlushSync(self.0) };
+    }
+
     fn start(dirs: &[String], roots: Vec<Root>, tx: Sender<Vec<(String, u32)>>, since: u64, cur: u64) -> std::io::Result<Stream> {
         // Until an event comes, a restart resumes from where this one began.
         let last = Arc::new(AtomicU64::new(if since == SINCE_NOW { cur } else { since }));
@@ -722,7 +916,7 @@ mod tests {
     use super::{Known, Meta, Root, flag, ops, since_for, stale, trimmed, under, SINCE_NOW};
 
     fn root(path: &str, sensitive: bool, start_id: u64) -> Root {
-        Root { path: path.to_owned(), sensitive, start_id }
+        Root { path: path.to_owned(), sensitive, start_id, local: true }
     }
 
     fn file(size: u64, mtime: i64, ctime: i64, mode: u32) -> Option<Meta> {
@@ -1023,5 +1217,119 @@ mod tests {
         assert!(super::needs_start_expire(&uncovered, true, &active));
         assert!(super::needs_start_expire(&covered, false, &active));
         assert!(!super::needs_start_expire(&nomac, false, &active));
+    }
+
+    #[test]
+    fn retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire() {
+        use super::{LeaseAction, VolumeLocality, decide_lease_action, roots_covered_by};
+
+        let old = [root("/tmp/live", false, 10), root("/tmp/old", false, 20)];
+        let after_retire = [root("/tmp/live", false, 10)];
+        let with_sub = [root("/tmp/live", false, 10), root("/tmp/live/sub", false, 30)];
+        let with_new = [root("/tmp/live", false, 10), root("/tmp/other", false, 30)];
+        let with_parent = [root("/tmp", false, 30)];
+
+        assert!(roots_covered_by(&after_retire, &old));
+        assert!(roots_covered_by(&with_sub, &old));
+        assert!(!roots_covered_by(&with_new, &old));
+        assert!(!roots_covered_by(&with_parent, &old));
+        assert!(!roots_covered_by(&[], &old));
+
+        // A non-local old root never counts as continuous lease coverage.
+        let mut remote_old = old.clone();
+        remote_old[0].local = false;
+        assert!(!roots_covered_by(&after_retire, &remote_old));
+
+        // Pure retirement with an active lease and continuous stream avoids EXPIRE.
+        assert_eq!(decide_lease_action(true, true, true, false, true, true), LeaseAction::None);
+        assert_eq!(decide_lease_action(true, true, true, true, true, true), LeaseAction::Renew);
+        // Adding an uncovered root, starting without a live lease, or non-continuous stream must EXPIRE.
+        assert_eq!(decide_lease_action(true, true, true, false, true, false), LeaseAction::ExpireAndRenew);
+        assert_eq!(decide_lease_action(true, false, false, true, true, true), LeaseAction::ExpireAndRenew);
+        assert_eq!(decide_lease_action(true, false, true, true, true, true), LeaseAction::ExpireAndRenew);
+        // Losing lease eligibility revokes the lease.
+        assert_eq!(decide_lease_action(false, true, true, false, false, false), LeaseAction::ExpireOnly);
+        assert_eq!(decide_lease_action(false, false, false, false, true, false), LeaseAction::ExpireOnly);
+        assert_eq!(decide_lease_action(false, false, false, false, false, false), LeaseAction::None);
+
+        // Deleting a previously confirmed local directory (`ENOENT`) preserves
+        // locality through `KEEP_RECENT`, while remote/unknown roots stay non-local.
+        let dir = std::env::temp_dir().join(format!("kiri-watch-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut local_root = Root::new(dir.display().to_string(), 1);
+        assert!(local_root.local);
+        std::fs::remove_dir(&dir).unwrap();
+        local_root.refresh_local();
+        assert!(local_root.local, "deleting a local root must not flip local to false");
+        local_root.apply_locality(VolumeLocality::RemoteOrError);
+        assert!(!local_root.local, "remote mount or statfs error must clear local");
+        local_root.apply_locality(VolumeLocality::Missing);
+        assert!(!local_root.local, "missing path must not promote a non-local root to local");
+
+        let nonexistent = Root::new("/no/such/path/for/statfs".to_owned(), 1);
+        assert!(!nonexistent.local);
+
+        // Retiring-root reconciliation shrinks ACTIVE_ROOTS only when a stream
+        // is running, and restores it if a concurrent start revives the root.
+        let active_now = || {
+            super::ACTIVE_ROOTS
+                .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .clone()
+        };
+        let t0 = std::time::Instant::now();
+        let mut recent = std::collections::HashMap::new();
+        super::set_active_roots(Vec::new());
+        let out_no_stream = super::reconcile_retiring_roots(&old, false, &mut recent, t0, vec!["/tmp/live".into()], || vec!["/tmp/live".into()]);
+        assert_eq!(out_no_stream, vec!["/tmp/live"]);
+        assert!(active_now().is_empty(), "must not publish ACTIVE_ROOTS when stream is None");
+
+        super::set_active_roots(vec!["/tmp/live".into(), "/tmp/old".into()]);
+        let mut saw_shrunk_during_reread = false;
+        let out_revived = super::reconcile_retiring_roots(&old, true, &mut recent, t0, vec!["/tmp/live".into()], || {
+            saw_shrunk_during_reread = active_now() == vec!["/tmp/live".to_owned()];
+            vec!["/tmp/live".into(), "/tmp/old".into()]
+        });
+        assert!(saw_shrunk_during_reread, "ACTIVE_ROOTS must drop retiring root before re-reading live mounts");
+        assert_eq!(out_revived, vec!["/tmp/live", "/tmp/old"]);
+        assert_eq!(active_now(), vec!["/tmp/live".to_owned(), "/tmp/old".to_owned()]);
+
+        let out_retired = super::reconcile_retiring_roots(
+            &old,
+            true,
+            &mut recent,
+            t0 + super::KEEP_RECENT + std::time::Duration::from_secs(1),
+            vec!["/tmp/live".into()],
+            || vec!["/tmp/live".into()],
+        );
+        assert_eq!(out_retired, vec!["/tmp/live"]);
+        assert_eq!(active_now(), vec!["/tmp/live".to_owned()]);
+        super::set_active_roots(Vec::new());
+
+        // Serialized lease send aborts without sending L if prepare_start
+        // incremented START_EXPIRE_SEQ since the watcher's snapshot.
+        let seq = super::START_EXPIRE_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        let mut sent = Vec::new();
+        assert_eq!(
+            super::send_lease_action_serialized(LeaseAction::Renew, seq, |b| {
+                sent.extend_from_slice(b);
+                Ok(())
+            }),
+            Some(true)
+        );
+        assert_eq!(sent, vec![super::LEASE_LINE]);
+
+        sent.clear();
+        super::START_EXPIRE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            super::send_lease_action_serialized(LeaseAction::Renew, seq, |b| {
+                sent.extend_from_slice(b);
+                Ok(())
+            }),
+            None
+        );
+        assert!(sent.is_empty(), "stale watcher snapshot must not send L after prepare_start");
     }
 }
