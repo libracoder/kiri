@@ -134,9 +134,12 @@ fn recorded_bytes(raw: &str) -> Option<u64> {
 }
 
 /// Adds the measured size to a layer's marker, by a rename of a flushed copy
-/// so the marker is never seen half written. Best effort: without it the
-/// layer is only measured again.
-fn record_bytes(root: &Path, hex: &str, raw: &str, bytes: u64) -> io::Result<()> {
+/// so the marker is never seen half written. Requires the marker's inode to
+/// still equal `expected_ino` so a concurrent `record_diff_id` or layer
+/// reinstall is never overwritten with stale content. Best effort: without it
+/// the layer is only measured again.
+fn record_bytes(root: &Path, hex: &str, expected_ino: u64, raw: &str, bytes: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let mut text = raw.to_owned();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -155,9 +158,10 @@ fn record_bytes(root: &Path, hex: &str, raw: &str, bytes: u64) -> io::Result<()>
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        // A marker removed meanwhile (its layer retired) is not brought back.
-        if !fs::symlink_metadata(&mark).is_ok_and(|m| m.file_type().is_file()) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "marker removed while measuring"));
+        // A marker removed or replaced meanwhile (layer retired, diff_id
+        // updated, or layer reinstalled) is not revived or clobbered.
+        if !fs::symlink_metadata(&mark).is_ok_and(|m| m.file_type().is_file() && m.ino() == expected_ino) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "marker replaced or removed while measuring"));
         }
         fs::rename(&tmp, &mark)
     })();
@@ -191,6 +195,7 @@ fn inventory_within(root: &Path, budget: std::time::Duration) -> io::Result<Vec<
 /// The inventory, measuring until `deadline`; also says whether a layer was
 /// left unmeasured.
 fn inventory_until(root: &Path, deadline: Instant) -> io::Result<(Vec<(String, String, u64)>, bool)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut unmeasured = false;
     let read = match fs::read_dir(root) {
         Ok(rd) => rd,
@@ -207,19 +212,23 @@ fn inventory_until(root: &Path, deadline: Instant) -> io::Result<(Vec<(String, S
             continue;
         }
         let done_path = entry.path();
-        let Ok(done_meta) = fs::symlink_metadata(&done_path) else { continue };
+        let Ok(mut done_file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&done_path) else {
+            continue;
+        };
+        let Ok(done_meta) = done_file.metadata() else { continue };
         if !done_meta.file_type().is_file() {
             continue;
         }
+        let done_ino = done_meta.ino();
         let layer_dir = root.join(h);
         let Ok(dir_meta) = fs::symlink_metadata(&layer_dir) else { continue };
         if !dir_meta.file_type().is_dir() {
             continue;
         }
-        let raw = match fs::read_to_string(&done_path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let mut raw = String::new();
+        if done_file.read_to_string(&mut raw).is_err() {
+            continue;
+        }
         let diff_id = parse_recorded_diff_id(&raw).unwrap_or_default();
         let unpacked_bytes = match recorded_bytes(&raw) {
             Some(bytes) => bytes,
@@ -227,7 +236,7 @@ fn inventory_until(root: &Path, deadline: Instant) -> io::Result<(Vec<(String, S
             // manager's cache), so the walk itself stops at the deadline too.
             None => match layer_disk_usage(&layer_dir, deadline) {
                 Some(bytes) => {
-                    if let Err(e) = record_bytes(root, h, &raw, bytes) {
+                    if let Err(e) = record_bytes(root, h, done_ino, &raw, bytes) {
                         eprintln!("kiri-init: layer {h}: size not recorded: {e}");
                     }
                     bytes
@@ -256,6 +265,9 @@ fn measure_in_background(root: &Path) {
     if MEASURER.get().is_some() {
         return;
     }
+    // SAFETY: `getpid` is always safe; captured before fork so the child can
+    // detect parent death even if the parent exited before `PR_SET_PDEATHSIG`.
+    let parent = unsafe { libc::getpid() };
     // SAFETY: `kiri-init` is single-threaded. The child closes every inherited
     // descriptor but the standard ones, measures, and leaves by `_exit`.
     match unsafe { libc::fork() } {
@@ -266,8 +278,14 @@ fn measure_in_background(root: &Path) {
                 let mut empty: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut empty);
                 libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != parent {
+                    libc::_exit(0);
+                }
                 libc::prctl(libc::PR_SET_NAME, c"kiri-measure".as_ptr());
                 libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                // Best-effort idle I/O scheduling class (IOPRIO_WHO_PROCESS=1, IOPRIO_CLASS_IDLE=3).
+                let _ = libc::syscall(libc::SYS_ioprio_set, 1 as libc::c_int, 0 as libc::c_int, 3i32 << 13);
             }
             let ok = inventory_until(root, Instant::now() + std::time::Duration::from_secs(86_400)).is_ok();
             // SAFETY: leaving without running the parent's destructors.
@@ -290,24 +308,31 @@ pub fn measurer_exited(pid: libc::pid_t) {
 /// measured after the next boot.
 pub fn stop_measuring() {
     let Some(pid) = MEASURER.take() else { return };
-    // SAFETY: killing and reaping our own child.
+    // SAFETY: killing and reaping our own child within a bounded wait so a
+    // wedged disk read cannot stall shutdown indefinitely.
     unsafe {
         libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
+        for _ in 0..200 {
+            if libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
 /// Disk bytes allocated under `root` on `root`'s own filesystem, deduplicating
-/// hard links and never following symbolic links. `None` when `deadline`
-/// passes before the walk ends: a partial figure is never reported.
+/// hard links and never following symbolic links. Returns `None` when `deadline`
+/// passes or any directory/entry cannot be inspected, so a partial or failed
+/// walk is never persisted into a `.done` marker.
 fn layer_disk_usage(root: &Path, deadline: Instant) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     if Instant::now() >= deadline {
         return None;
     }
-    let Ok(top) = fs::symlink_metadata(root) else { return Some(0) };
+    let Ok(top) = fs::symlink_metadata(root) else { return None };
     if !top.file_type().is_dir() {
-        return Some(0);
+        return None;
     }
     let dev = top.dev();
     let mut seen = std::collections::HashSet::new();
@@ -315,14 +340,15 @@ fn layer_disk_usage(root: &Path, deadline: Instant) -> Option<u64> {
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0u32;
     while let Some(dir) = stack.pop() {
-        let Ok(read) = fs::read_dir(&dir) else { continue };
-        for entry in read.flatten() {
+        let Ok(read) = fs::read_dir(&dir) else { return None };
+        for entry in read {
+            let Ok(entry) = entry else { return None };
             visited = visited.wrapping_add(1);
             if visited.is_multiple_of(256) && Instant::now() >= deadline {
                 return None;
             }
             let path = entry.path();
-            let Ok(m) = fs::symlink_metadata(&path) else { continue };
+            let Ok(m) = fs::symlink_metadata(&path) else { return None };
             if m.dev() != dev {
                 continue;
             }
@@ -441,15 +467,21 @@ pub fn keep_opts(root: &Path, digest: &str, folder: &Path, diff_id: &str, sync: 
 }
 
 /// Writes `diff_id` into a whole layer's marker (by a rename, so the marker
-/// is never seen half written).
+/// is never seen half written), preserving any already-recorded `unpacked_bytes`.
 pub fn record_diff_id(root: &Path, digest: &str, diff_id: &str) -> io::Result<()> {
     if !present(root, digest) || recorded_diff_id(root, digest).as_deref() == Some(diff_id) {
         return Ok(());
     }
     let m = marker(root, digest)?;
+    let existing_bytes = fs::read_to_string(&m).ok().and_then(|s| recorded_bytes(&s));
     let tmp = root.join(format!(".tmp-mark-{}-{}", hex(digest)?, std::process::id()));
     let mut f = fs::File::create(&tmp)?;
-    io::Write::write_all(&mut f, diff_id.as_bytes())?;
+    let mut text = diff_id.to_owned();
+    if let Some(bytes) = existing_bytes {
+        text.push('\n');
+        text.push_str(&format!("{BYTES_LINE}{bytes}\n"));
+    }
+    io::Write::write_all(&mut f, text.as_bytes())?;
     f.sync_all()?;
     fs::rename(&tmp, &m)
 }
@@ -3752,24 +3784,65 @@ mod tests {
     }
 
     /// Recording a size never brings back a marker removed while the layer
-    /// was measured, and never writes through a link left at its temporary
-    /// name.
+    /// was measured, never overwrites a marker replaced concurrently (new inode),
+    /// and never writes through a link left at its temporary name.
     #[test]
     fn recording_a_size_neither_revives_a_marker_nor_follows_a_link() {
+        use std::os::unix::fs::MetadataExt;
         let root = scratch("inventory-record");
         let hex = "d".repeat(64);
         fs::create_dir_all(root.join(&hex)).unwrap();
-        assert!(record_bytes(&root, &hex, "", 4096).is_err());
+        assert!(record_bytes(&root, &hex, 0, "", 4096).is_err());
         assert!(!root.join(format!("{hex}.done")).exists(), "a retired layer's marker must stay gone");
 
-        fs::write(root.join(format!("{hex}.done")), b"").unwrap();
+        let done = root.join(format!("{hex}.done"));
+        fs::write(&done, b"").unwrap();
+        let old_ino = fs::symlink_metadata(&done).unwrap().ino();
+        // Simulate a concurrent `record_diff_id` replacing the marker via rename (new inode).
+        let diff_id = format!("sha256:{}", "9".repeat(64));
+        let fresh = root.join(".fresh-done");
+        fs::write(&fresh, diff_id.as_bytes()).unwrap();
+        fs::rename(&fresh, &done).unwrap();
+        let new_ino = fs::symlink_metadata(&done).unwrap().ino();
+        assert_ne!(old_ino, new_ino);
+        assert!(record_bytes(&root, &hex, old_ino, "", 4096).is_err(), "replaced marker must not be clobbered");
+        assert_eq!(fs::read_to_string(&done).unwrap(), diff_id);
+
         let outside = root.join("outside");
         fs::write(&outside, b"keep").unwrap();
         std::os::unix::fs::symlink(&outside, root.join(format!(".tmp-mark-{hex}-{}", std::process::id()))).unwrap();
-        record_bytes(&root, &hex, "", 4096).unwrap();
+        record_bytes(&root, &hex, new_ino, &diff_id, 4096).unwrap();
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
-        assert_eq!(fs::read_to_string(root.join(format!("{hex}.done"))).unwrap(), "\nunpacked_bytes=4096\n");
+        assert_eq!(fs::read_to_string(&done).unwrap(), format!("{diff_id}\nunpacked_bytes=4096\n"));
         assert!(fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-mark")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A failed or incomplete walk returns `None` rather than `Some(0)` or a
+    /// partial byte count, so a transient error is never persisted forever.
+    #[test]
+    fn failed_or_non_dir_layer_walk_returns_none() {
+        let root = scratch("inventory-incomplete");
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        assert_eq!(layer_disk_usage(&root.join("missing"), deadline), None);
+        let file = root.join("not-a-dir");
+        fs::write(&file, b"hello").unwrap();
+        assert_eq!(layer_disk_usage(&file, deadline), None);
+
+        // When running unprivileged, verify an unreadable subdir returns None
+        // rather than silently dropping its bytes.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let layer = root.join("unreadable-layer");
+            let secret = layer.join("sub");
+            fs::create_dir_all(&secret).unwrap();
+            fs::write(secret.join("big"), vec![b'x'; 16 * 1024]).unwrap();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+            let got = layer_disk_usage(&layer, deadline);
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(got, None, "partial walk with unreadable dir must return None");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
