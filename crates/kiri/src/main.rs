@@ -178,7 +178,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri builder [use forge|buildkit | check | update]   which builder kiri build uses, and Forge updates",
     #[cfg(any(unix, windows))]
     "       kiri forge [check | update | ARGS...]   Forge (kiri-forge) updates and standalone CLI",
-    "       kiri domains [set [--http N] [--https N] | reset]   the *.kiri.local routers' ports",
+    "       kiri domains [set [--http N] [--https N] | reset | mode legacy|isolated]   local domain routing",
     "       kiri storage [status | reclaim]   storage location, disk usage, and reclaiming VM disk space",
     "       kiri proxy [status | set ... | system | off | import PATH | example]   proxy settings (proxy.json)",
     "       kiri addresses [status | set CIDR | reset]   container network address pool (addresses.json)",
