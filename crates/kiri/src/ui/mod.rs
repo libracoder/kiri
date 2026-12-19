@@ -2089,17 +2089,23 @@ fn update_check(manual: bool) {
     if let Some(v) = crate::client::request("GET", "/version", None).ok().filter(|r| r.ok()).and_then(|r| crate::client::kiri_version(&r.json()).map(str::to_owned))
         && update::newer(env!("CARGO_PKG_VERSION"), &v)
     {
-        // An update went in and the engine still runs the old build: move it
-        // over now, rather than asking. The card shows only if that fails.
-        if manual {
-            emit(serde_json::json!({"type": "enginestale", "version": v}).to_string());
-        } else {
+        // An update went in and the engine still runs the old build: on macOS
+        // move it over automatically; on Linux restarting kiri.service triggers
+        // a pkexec password prompt, so show the non-blocking restart card
+        // instead of ambushing every launch with an admin dialog.
+        if should_auto_restart_stale_engine(manual, cfg!(target_os = "linux")) {
             diag::info!("the engine runs an older Kiri; restarting it", engine = v, app = env!("CARGO_PKG_VERSION"));
             restart_engine_now();
+        } else {
+            emit(serde_json::json!({"type": "enginestale", "version": v}).to_string());
         }
     }
     std::thread::spawn(move || forge_check_bg(manual));
     feed_check_inner(manual);
+}
+
+fn should_auto_restart_stale_engine(manual: bool, is_linux: bool) -> bool {
+    !manual && !is_linux
 }
 
 /// Restarts the engine on this build, and tells the page: the engine toast
@@ -4704,5 +4710,13 @@ mod webview_reload_tests {
         assert_eq!(q.len(), MAX_QUEUED);
         assert_eq!(q.front().map(String::as_str), Some("s5"));
         assert_eq!(q.back().map(String::as_str), Some("s68"));
+    }
+
+    #[test]
+    fn should_auto_restart_stale_engine_skips_linux_auto_pkexec() {
+        assert!(!super::should_auto_restart_stale_engine(false, true), "Linux must not auto-invoke pkexec on window open");
+        assert!(!super::should_auto_restart_stale_engine(true, true));
+        assert!(!super::should_auto_restart_stale_engine(true, false));
+        assert!(super::should_auto_restart_stale_engine(false, false), "macOS auto-restarts silently on background update check");
     }
 }

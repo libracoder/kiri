@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1500 Linux: avoid auto-pkexec loop on window open and replace AppImage shadow service on package install (unreleased)
+- Fixes: no issue (installing the Linux `.deb`/`.rpm` after previously running the AppImage left `/etc/systemd/system/kiri.service` pointing at `/usr/local/bin/kiri daemon`, which shadowed `/lib/systemd/system/kiri.service`; opening the newer window then auto-triggered `pkexec kiri host-access --restart` on every launch in an infinite loop. `crates/kiri/src/ui/mod.rs` now shows the non-blocking `enginestale` card on Linux instead of auto-launching `pkexec` on window open, `crates/kiri/src/ui/linux.rs` names `/etc/systemd/system/kiri.service` when it overrides the packaged unit, and `packaging/linux/deb/postinst` and `packaging/linux/rpm/kiri.spec` cleanly replace an AppImage-generated `/etc/systemd/system/kiri.service` and AppImage-owned `/usr/local` copies before reloading, reenabling, and restarting)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/mod.rs::should_auto_restart_stale_engine_skips_linux_auto_pkexec`, `crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package`
+
 ### #1485 BuildKit: set `[worker.oci]` `networkMode = "bridge"` in `buildkitd.toml` (unreleased)
 - Fixes: #1479 (`buildkitd.toml` omitted `networkMode = "bridge"` under `[worker.oci]`, so BuildKit's default `auto` mode fell back to the host network namespace when CNI was not configured and let parallel Docker build `RUN` steps share a network namespace and collide on bound ports. `crates/kiri/src/daemon/builder.rs` now writes `networkMode = "bridge"` under `[worker.oci]` when the builder starts)
 - Caused: none known
