@@ -143,6 +143,9 @@ api-too-old-status	#612	an API version older than 1.24 was not a 400
 api-min-served	#612	the oldest supported API version must still be served
 api-newer-served	#612	an API version newer than the engine's must still be served
 cp-proc-by-link	#612	docker cp walked into the kernel's /proc through a link to /
+crates/kiri/src/ui/linux_activation.rs::second_launch_forwards_options_to_the_one_window_and_release_hands_over	#1323	each Linux `kiri ui` launch in a session opened another window and registered a second tray icon instead of showing the first window with its --start/--view
+crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window	#1323	a later Linux `kiri ui` whose launch the open window did not answer opened a second window and tray icon
+crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags	#1323	a `--start`/`--view` handed to a Linux window stalled in fontconfig was lost when the watchdog restarted it
 cp-sys-by-link	#612	docker cp walked into the kernel's /sys through a link to /
 cp-link-still-copies	#612	the /proc and /sys fix must still copy through links
 cp-tar-mode	#612	docker cp archives put file type bits in the mode field
@@ -826,6 +829,8 @@ crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_incl
 crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
 exec-workdir-missing-fails	#1461	docker exec -w with a missing directory created it as root and ran the command instead of failing with no such file or directory
 exec-workdir-missing-not-made	#1461	docker exec -w with a missing directory left that directory behind, owned by root, in the container
-crates/kiri/src/ui/linux_activation.rs::second_launch_forwards_options_to_the_one_window_and_release_hands_over	#1323	each Linux `kiri ui` launch in a session opened another window and registered a second tray icon instead of showing the first window with its --start/--view
-crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window	#1323	a later Linux `kiri ui` whose launch the open window did not answer opened a second window and tray icon
-crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags	#1323	a `--start`/`--view` handed to a Linux window stalled in fontconfig was lost when the watchdog restarted it
+crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once	#1476	The boot layer inventory walked every file of every layer each time; a large store took minutes, past the host's 30 s timeout, so no VM boot ever finished
+crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero	#1476	Measuring layers not yet recorded had no time limit, even inside one layer of hundreds of thousands of files, so the inventory could outlast the host's timeout
+crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link	#1476	Recording a layer's size must not bring back the marker of a layer retired meanwhile, clobber a concurrently replaced marker inode, or write through a link at the temporary name
+crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
+crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
