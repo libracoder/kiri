@@ -168,10 +168,13 @@ fn on_launch(launch: Launch) {
     } else {
         PENDING.with(|p| {
             let mut p = p.borrow_mut();
-            let prev = p.take();
-            let autostart = launch.autostart || prev.as_ref().is_some_and(|l| l.autostart);
-            let view = launch.view.or(prev.and_then(|l| l.view));
-            let startup_id = launch.startup_id.or(prev.and_then(|l| l.startup_id));
+            let (prev_autostart, prev_view, prev_startup_id) = match p.take() {
+                Some(l) => (l.autostart, l.view, l.startup_id),
+                None => (false, None, None),
+            };
+            let autostart = launch.autostart || prev_autostart;
+            let view = launch.view.or(prev_view);
+            let startup_id = launch.startup_id.or(prev_startup_id);
             *p = Some(Launch { autostart, view, startup_id });
         });
     }
