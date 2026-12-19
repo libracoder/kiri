@@ -283,6 +283,7 @@ layer-retype-across-layers	#716	a path named again as another kind in a later la
 layer-retype-whiteout	#716	a retyped path removed by a whiteout in the next layer, and a path given a whiteout then a new kind
 layer-retype-deep	#716	a retyped path deep in a tree, and a parent folder retyped over its subtree
 layer-retype-hardlink	#716	hard links to a retyped path
+crates/kiri-win/src/setup.rs::remaking_the_context_keeps_the_current_one	#1472	running the Windows setup again left docker on the default context instead of kiri
 rename-dns-reused-name	#467	a container renamed to a name an earlier container had held did not get that name
 rename-dns-reused-name-extra-net	#467	the same on a network the container was connected to
 dns-user-net-three-refused-servfail-at-once	#455	with three refusing --dns servers on a user network the lookup was not answered until the client gave up
