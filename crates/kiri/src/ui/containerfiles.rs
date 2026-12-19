@@ -86,13 +86,35 @@ pub fn read_text(name: &str, path: &str, max: u64) -> io::Result<Option<String>>
     Ok(String::from_utf8(bytes).ok().filter(|t| !t.contains('\0')))
 }
 
+/// Strips control characters, Unicode bidi override/isolate characters (such as
+/// U+202E right-to-left override), and path separators from a container filename
+/// before saving it into Downloads.
+fn sanitize_download_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && c != '/'
+                && c != '\0'
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "file".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Saves the file into `downloads` under its own name, or `name 2.ext`
 /// (then 3…) when one is there already, and says where.
 pub fn download(name: &str, path: &str, downloads: &Path) -> io::Result<PathBuf> {
-    let leaf = container_path(path)?.rsplit('/').next().unwrap_or_default().to_owned();
-    if leaf.is_empty() {
+    let raw_leaf = container_path(path)?.rsplit('/').next().unwrap_or_default().to_owned();
+    if raw_leaf.is_empty() {
         return Err(io::Error::other("not a file"));
     }
+    let leaf = sanitize_download_name(&raw_leaf);
     let (mut body, size) = open(name, path)?;
     std::fs::create_dir_all(downloads)?;
     let (to, mut file) = free_file(downloads, &leaf)?;
@@ -210,12 +232,13 @@ enum Entry {
 /// field must not make one allocate without bound.
 const MAX_META: u64 = 1 << 20;
 
-/// The archive's first real entry. PAX headers and GNU long names (a name
-/// or a link past 100 bytes) come before it and are read past; a long link
-/// they give is the entry's.
+/// The archive's first real entry. PAX headers and GNU long names (a name,
+/// size, or link past 100 bytes) come before it and are read past; a PAX `size`
+/// or long link they give overrides the ustar header field.
 fn entry(r: &mut impl Read) -> io::Result<Entry> {
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_owned());
     let mut long_link = None;
+    let mut pax_size: Option<u64> = None;
     loop {
         let mut h = [0u8; 512];
         r.read_exact(&mut h)?;
@@ -233,11 +256,14 @@ fn entry(r: &mut impl Read) -> io::Result<Entry> {
                 meta.truncate(size as usize);
                 match kind {
                     b'K' => long_link = Some(text(&meta)),
-                    b'x' => long_link = pax(&meta, "linkpath").or(long_link),
+                    b'x' => {
+                        long_link = pax(&meta, "linkpath").or(long_link);
+                        pax_size = pax(&meta, "size").and_then(|s| s.parse::<u64>().ok()).or(pax_size);
+                    }
                     _ => {}
                 }
             }
-            b'0' | 0 | b'7' => return Ok(Entry::File(size)),
+            b'0' | 0 | b'7' => return Ok(Entry::File(pax_size.unwrap_or(size))),
             b'5' => return Ok(Entry::Dir),
             b'2' => return Ok(Entry::Link(long_link.unwrap_or_else(|| text(&h[157..257])))),
             _ => return Ok(Entry::Other),
@@ -409,5 +435,27 @@ mod tests {
         assert_eq!(free_file(&d, ".hidden").unwrap().0, d.join(".hidden"));
         assert_eq!(std::fs::read_to_string(d.join("app.log")).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn download_names_strip_bidi_and_control_chars_and_pax_size_overrides_ustar() {
+        assert_eq!(sanitize_download_name("invoice\u{202E}txt.sh"), "invoicetxt.sh");
+        assert_eq!(sanitize_download_name("bad\nname\r\t.log"), "badname.log");
+        assert_eq!(sanitize_download_name(".."), "file");
+        assert_eq!(sanitize_download_name("\u{202E}"), "file");
+        assert_eq!(sanitize_download_name("report.pdf"), "report.pdf");
+
+        let rec = |k: &str, v: &str| {
+            let body = format!(" {k}={v}\n");
+            let mut n = body.len() + 1;
+            while format!("{n}{body}").len() != n {
+                n += 1;
+            }
+            format!("{n}{body}")
+        };
+        let meta = rec("size", "9000000000");
+        let mut a = with_body(header("PaxHeaders/big", b'x', meta.len() as u64, ""), meta.as_bytes());
+        a.extend(header("big.bin", b'0', 0, ""));
+        assert_eq!(entry(&mut &a[..]).unwrap(), Entry::File(9_000_000_000));
     }
 }

@@ -4,7 +4,7 @@ What Kiri supports today, through the `kiri` Docker context.
 
 ## Platforms
 
-Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, through WSL 2), and Linux (.deb and .rpm, tested on Ubuntu and Fedora). 
+Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, through WSL 2), and Linux (.deb and .rpm, tested on Ubuntu and Fedora).
 ## What works
 
 - **Containers**: `run` (`--rm`, `-d`, `-it`, `-e`, `-u`, `-w`, `--name`,
@@ -106,6 +106,13 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
   insecure|mirror add|remove` edit the same file; Docker Desktop's
   daemon.json is never read or changed. A registry with a self-signed
   certificate is reached only once it is listed, as with Docker
+- **Proxy**: Settings → Network and `kiri proxy` (`status`, `set`, `system`,
+  `off`, `import PATH`, `example`) manage the daemon's `proxy.json`
+  (`~/.kiri/proxy.json` on macOS or a user-run daemon;
+  `/var/lib/kiri-daemon/.kiri/proxy.json` under Linux `kiri.service` and
+  Windows WSL). Changes apply at once without restarting `kiri.service`, and
+  startup logs report the `proxy.json` path, active proxy settings (with
+  credentials stripped), and any validation problems
 - **Builds**: `docker build` / `buildx build` through BuildKit running in a
   Kiri container (buildx's docker-container driver), stopped when idle;
   `--platform` for one platform at a time; on Apple silicon, amd64 build
@@ -144,7 +151,12 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
 - **Compose**: `up` (with `--build` and `--wait`), `down`, `ps`, `logs`,
   `exec`, `build:`, healthchecks, `depends_on` conditions
   (`service_healthy`, `service_completed_successfully`), `platform:`,
-  multiple networks, events
+  multiple networks, events; a project's **Variables** tab (turned on
+  there, off by default) defines `KEY=VALUE` pairs that Kiri hands to every
+  `docker compose` run of that project, so `${NAME}` in the file resolves to
+  them. They take precedence over the folder's `.env` and `--env-file`, are
+  kept with the opened-file list in Kiri's state folder in plain text, and
+  are cleared when the project is removed or forgotten
 - **USB devices (beta)**: the USB tab hands a device (a serial adapter, a
   Zigbee stick, a development board) to your containers on Mac, Windows and
   Linux, and shows where it is inside Linux with the `--device` line to
@@ -308,6 +320,17 @@ To trust a private certificate authority at a Kiri Share edge only, set `KIRI_SH
   to BuildKit for now, with a line saying why. Everything else is built
   by Forge as before. Forge will fetch git addresses itself in a later
   release.
+
+- **Mac: ICMP (`ping`) from containers to external hosts can receive no
+  replies.** Kiri's macOS VM uses Apple's `VZNATNetworkDeviceAttachment`
+  (`vmnet` shared NAT). When shared NAT is turned off, the VM has no `eth0`
+  NIC, so outbound TCP and DNS are relayed through the Mac host over vsock
+  while ICMP has no external relay or NAT path. When a VPN tunnel or network
+  extension is active, Kiri relays routed TCP destinations and DNS over vsock
+  while ICMP still goes out `eth0` instead of the tunnel. On some macOS 15+
+  configurations, `InternetSharing` also drops guest ICMP echo packets even
+  when TCP and DNS work. Use TCP or HTTP probes for reachability checks inside
+  macOS containers for now (#1413).
 
 - **Linux: a stale user fontconfig cache (`~/.cache/fontconfig`) can stall
   WebKit2GTK on first window launch.** On some Ubuntu-based desktops, stale

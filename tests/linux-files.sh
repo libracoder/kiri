@@ -20,7 +20,7 @@ $D run --rm -v "$ROOT:/src" -v kiri-cargo-deb:/usr/local/cargo/registry -w /src 
   apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends pkg-config libwebkit2gtk-4.1-dev >/dev/null &&
   mkdir -p /src/target/linux-window-test &&
   cargo test -p kiri --features window --no-run --message-format=json 2>/src/target/linux-window-test/build.log |
-    grep "\"executable\":\"[^\"]*/out/kiri-[0-9a-f]*\"" | sed "s/.*\"executable\":\"\([^\"]*\)\".*/\1/" > /src/target/linux-window-test/test-bin'
+    grep "\"executable\":\"[^\"]*/deps/kiri-[0-9a-f]*\"" | sed "s/.*\"executable\":\"\([^\"]*\)\".*/\1/" > /src/target/linux-window-test/test-bin'
 TEST=$(head -1 "$ROOT/target/linux-window-test/test-bin")
 [ -n "$TEST" ] || { echo "linux-files: no test binary"; exit 1; }
 

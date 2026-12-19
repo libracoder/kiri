@@ -94,6 +94,30 @@ await tick();
 const fails = [];
 const check = (cond, msg) => { if (!cond) fails.push("FAIL " + msg); };
 
+// Default off: closed-beta gate hides Plugins tab, status notes, columns and pinned sidebar rows.
+check(!document.querySelector('#statusbar [data-plnote="kafka-ui"]'), "status bar note must stay hidden while plugins are disabled");
+check(!document.querySelector('th.plcol[data-plcolp="kafka-ui"]'), "containers custom column must stay hidden while plugins are disabled");
+show("settings");
+await tick();
+check(!document.querySelector('[data-plset="__manager__"]'), "Plugins settings tab must stay hidden while plugins are disabled");
+const plOff = document.querySelector('[data-plugins-enabled="0"]');
+const plOn = document.querySelector('[data-plugins-enabled="1"]');
+check(plOff?.getAttribute("aria-pressed") === "true" && plOn?.getAttribute("aria-pressed") === "false", "Plugins setting should default to Off");
+check(plOff?.closest(".seg.sqrail")?.dataset.on === "false", "Plugins toggle should render as square sliding rail in Off state");
+const plRow = plOff?.closest(".pref");
+check(plRow?.textContent.includes("Closed beta") && plRow?.textContent.includes("closed beta testing"), "Plugins setting missing closed beta notice");
+check(!!plRow?.querySelector('button.link[data-open-site*="github.com/libracoder/kiri/issues/new"]'), "Plugins setting missing report a problem link");
+
+// Enable Plugins from Settings -> Appearance and verify setpref + Settings tab appears.
+plOn?.click();
+await tick();
+check(document.querySelector('[data-plugins-enabled="1"]')?.getAttribute("aria-pressed") === "true", "Plugins toggle should read On after click");
+check(document.querySelector('[data-plugins-enabled="1"]')?.closest(".seg.sqrail")?.dataset.on === "true", "Plugins square rail should flip to data-on=true");
+check(plSent.some((s) => s.cmd === "setpref" && s.name === "pluginsEnabled" && s.value === true), "enabling plugins must send setpref");
+check(!!document.querySelector('[data-plset="__manager__"]'), "enabling plugins must show Plugins tab in Settings");
+show("containers");
+await tick();
+
 // A: status bar note + popover panel
 const note = document.querySelector('#statusbar [data-plnote="kafka-ui"]');
 check(!!note && note.textContent.includes("12 lagging"), "status bar note missing");
@@ -140,12 +164,12 @@ check([...document.querySelectorAll(".plx-tabs button")].map((b) => b.textConten
 check(document.querySelector(".plx-tabs button.on")?.dataset.plxtab === "overview", "a set-up plugin should open on Overview");
 check(document.querySelector(".plx-adds")?.textContent.includes("Show lag"), "Overview should list what the plugin adds");
 check(document.querySelector(".plx-pill")?.textContent.includes("Running"), "plugin page should say it is running");
-// In Kiri: a place switch waits for Save.
+// In Kiri: a place switch takes effect at once, with no Save strip.
 document.querySelector('[data-plxtab="settings"]')?.click();
 document.querySelector('[data-plxplace="pin"]')?.click();
-check(saveBar()?.classList.contains("show") && saveBar().textContent.includes("1 change not saved"), "a switched place should show as one unsaved change");
-check(!document.querySelector('aside [data-plview="kafka-ui:topics"]'), "a place switch must wait for Save");
-submitSettings();
+check(!saveBar() && !document.querySelector("[data-plxdiscard]"), "there is no Save strip: settings save as they change");
+check(!!document.querySelector('aside [data-plview="kafka-ui:topics"]'), "a place switch takes effect at once");
+check([...document.querySelectorAll("#toasts .toast")].some((t) => t.textContent.includes("Saved")), "a saved change says Saved");
 check(!plSent.some((s) => s.cmd === "plugin" && s.action === "set"), "saving only a place must not send settings to the plugin");
 const secPageBtn = document.querySelector('aside [data-plview="kafka-ui:topics"]');
 check(!!secPageBtn, "pinned plugin did not appear in Kiri sidebar nav");
@@ -180,18 +204,18 @@ document.querySelector('[data-plxeditx="broker"]')?.click();
 check(!document.querySelector('[data-plfield="broker"]') && brokerVal() === "kafka:9092" && !saveBar()?.classList.contains("show"), "Cancel puts the saved value back and leaves nothing to save");
 document.querySelector('[data-plxedit="broker"]')?.click();
 typeIn("broker", "kafka:9093");
-check(saveBar()?.classList.contains("show"), "typing should show the save bar");
+check(document.querySelector('[data-plfield="broker"]')?.parentElement.querySelector('button[type="submit"]')?.disabled === false, "typing should switch on the Save beside the field");
 render();
 check(document.querySelector('[data-plfield="broker"]')?.value === "kafka:9093", "a redraw must keep what was typed");
 submitSettings();
 await tick();
 const sets = plSent.filter((s) => s.cmd === "plugin" && s.action === "set" && s.id === "kafka-ui");
 check(sets.length === 1 && JSON.stringify(sets[0].value) === JSON.stringify({ broker: "kafka:9093" }), "Save should send only what changed: " + JSON.stringify(sets.map((s) => s.value)));
-check(saveBar()?.textContent.includes("Checking"), "the save bar should say it is checking");
+check(document.querySelector(".settings-body .plx-saving")?.textContent.includes("Saving") && document.querySelector('[data-plfield="broker"]')?.parentElement.querySelector('button[type="submit"]')?.disabled === true, "the field should say it is saving");
 // The plugin turns a value down: the reason shows by the field and nothing is lost.
 kiri.on({ type: "plugin-settings-error", id: "kafka-ui", errors: { broker: "No broker answers there" } });
 check(document.querySelector(".settings-body .plerr")?.textContent.includes("No broker answers there"), "the plugin's reason should show by the field");
-check(saveBar()?.textContent.includes("turned down 1 setting"), "the save bar should say a setting was turned down");
+check([...document.querySelectorAll("#toasts .toast.error")].some((t) => t.textContent.includes("No broker answers there")), "a notice should say the setting was turned down");
 check(document.querySelector('[data-plfield="broker"]')?.value === "kafka:9093", "a refused value stays in the field");
 // Saved: the draft goes, and the bar with it.
 submitSettings();
@@ -232,14 +256,14 @@ document.querySelector('[data-plset="__manager__"]')?.click();
 document.querySelector('[data-plopen="kafka-ui"]')?.click();
 document.querySelector('[data-plxtab="settings"]')?.click();
 check(!document.querySelector('.settings-body input[type="password"]'), "back on Settings, the secret is dots again");
-// Replace a secret, then Discard: nothing is sent.
+// Replace a secret, then Cancel: nothing is sent.
 document.querySelector('[data-plxreplace="token"]')?.click();
 typeIn("token", "s3cret");
-check(saveBar()?.classList.contains("show"), "a typed secret is a change");
+check(document.querySelector('.settings-body input[type="password"]')?.parentElement.querySelector('button[type="submit"]')?.disabled === false, "a typed secret has a Save beside it");
 const nSets = plSent.filter((s) => s.action === "set").length;
-document.querySelector("[data-plxdiscard]")?.click();
-check(!document.querySelector('.settings-body input[type="password"]') && !saveBar()?.classList.contains("show"), "Discard should put the dots back");
-check(plSent.filter((s) => s.action === "set").length === nSets, "Discard must send nothing");
+document.querySelector('[data-plxreplace=""]')?.click();
+check(!document.querySelector('.settings-body input[type="password"]'), "Cancel should put the dots back");
+check(plSent.filter((s) => s.action === "set").length === nSets, "Cancel must send nothing");
 // A typed secret is never in the page's markup, and doesn't outlive leaving the tab.
 document.querySelector('[data-plxreplace="token"]')?.click();
 typeIn("token", "s3cret-typed");
@@ -248,23 +272,18 @@ check(!document.querySelector(".settings-body").innerHTML.includes("s3cret-typed
 document.querySelector('[data-plxtab="permissions"]')?.click();
 check(!KIRI_PLUGINS.state.draft["kafka-ui"]?.token, "a typed secret must be dropped when its tab is left");
 document.querySelector('[data-plxtab="settings"]')?.click();
-check(!document.querySelector('.settings-body input[type="password"]') && !saveBar()?.classList.contains("show"), "back on Settings the secret shows as dots, with nothing to save");
+check(!document.querySelector('.settings-body input[type="password"]'), "back on Settings the secret shows as dots, with nothing to save");
 // In Kiri: a place switched off is hidden once saved, and comes back when switched on.
 const sbNote = () => document.querySelector('#statusbar [data-plnote="kafka-ui"]');
 check(!!sbNote(), "the status bar note should be there to start with");
 document.querySelector('[data-plxplace="note"]')?.click();
-check(!!sbNote(), "the note stays until Save");
-submitSettings();
-check(!sbNote(), "a place switched off and saved should be hidden");
+check(!sbNote(), "a place switched off should be hidden at once");
 check(document.querySelector('[data-plxplace="note"]')?.getAttribute("aria-checked") === "false", "the switch should show the place is off");
 document.querySelector('[data-plxplace="note"]')?.click();
-submitSettings();
 check(!!sbNote(), "switching the place on again brings it back");
 document.querySelector('[data-plxplace="menu"]')?.click();
-submitSettings();
 check(KIRI_PLUGINS.state.hidden.has("kafka-ui:menu"), "the menu place should be recorded as hidden");
 document.querySelector('[data-plxplace="menu"]')?.click();
-submitSettings();
 check(!KIRI_PLUGINS.state.hidden.has("kafka-ui:menu"), "and shown again");
 // Permissions and Activity are tabs of the plugin.
 document.querySelector('[data-plxtab="permissions"]')?.click();
@@ -313,7 +332,19 @@ check(document.querySelector(".plx-connect .lnk")?.dataset.plgo === "url:https:/
 check(!document.querySelector('[data-plfield="domain"]'), "a setting whose `when` doesn't hold stays hidden");
 document.querySelector('[data-plxset="zone"][data-v="named"]')?.click();
 check(!!document.querySelector('[data-plfield="domain"]'), "choosing Named should show Domain");
-document.querySelector("[data-plxdiscard]")?.click();
+check(!plSent.some((s) => s.action === "set" && s.id === "needy"), "a choice that brings up an empty setting waits for it: nothing is sent yet");
+typeIn("domain", "example.com");
+document.querySelector('form[data-plsettings="needy"]')?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+check(plSent.some((s) => s.action === "set" && s.id === "needy" && s.value?.zone === "named" && s.value?.domain === "example.com"), "the choice and its new setting are saved together");
+kiri.on({ type: "plugin-settings-error", id: "needy", errors: { domain: "Not one of your zones" } });
+check(!!document.querySelector('[data-plfield="domain"]') && document.querySelector(".settings-body .plerr")?.textContent.includes("Not one of your zones"), "a refusal about the new setting keeps it on screen with the reason");
+document.querySelector('[data-plxset="zone"][data-v="quick"]')?.click();
+kiri.on({ type: "plugins", plugins: [pluginFixture, { ...needy, settings: needy.settings.map((f) => (f.key === "domain" ? { ...f, value: "example.com" } : f)) }] });
+document.querySelector('[data-plxset="zone"][data-v="named"]')?.click();
+check(plSent.some((s) => s.action === "set" && s.id === "needy" && s.value?.zone === "named" && Object.keys(s.value).length === 1), "with the setting filled in, the choice saves itself and sends nothing else");
+kiri.on({ type: "plugin-settings-error", id: "needy", errors: { zone: "Named needs an account" } });
+check(document.querySelector('[data-plxset="zone"][data-v="quick"]')?.getAttribute("aria-checked") === "true" && !document.querySelector('[data-plfield="domain"]'), "a choice the plugin turned down goes back to what is saved");
+check([...document.querySelectorAll("#toasts .toast.error")].some((t) => t.textContent.includes("Named needs an account")), "and the reason is shown");
 kiri.on({ type: "plugins", plugins: [pluginFixture] });
 document.querySelector('[data-plset="__manager__"]')?.click();
 // Four rows show; the rest are named in one line. A plugin that is off says so.
@@ -423,6 +454,71 @@ document.querySelector('[data-plset="__manager__"]')?.click();
 document.querySelector('[data-plxact="page"]')?.click();
 kiri.on({ type: "plugin-prompt", plugin: pluginFixture, path: "/tmp/kafka-ui" });
 check(!!document.querySelector("#pldlg .plprompt"), "Install prompt dialog did not open");
+document.querySelector("#pldlg [data-plclose]")?.click();
+
+// Directory catalog install flow: clicking Add to Kiri fetches & prompts, then Install sends { id, sha256 }.
+kiri.on({
+  type: "plugin-catalog",
+  plugins: [
+    {
+      id: "cloudflare-tunnel",
+      name: "Cloudflare Tunnel",
+      publisher: "kiri",
+      verified: true,
+      status: "preview",
+      category: "Sharing",
+      version: "0.3.0",
+      description: "Share container ports on Cloudflare.",
+      runs: "container",
+      mark: { letters: "CF", colour: "#F38020", svg: "" },
+      perms: ["Be a way to share"],
+      sites: ["api.cloudflare.com"],
+      source: "directory",
+    },
+  ],
+});
+show("settings");
+KIRI_PLUGINS.state.set = "cloudflare-tunnel";
+render();
+await tick();
+const addBtn = document.querySelector('[data-plcatprompt="cloudflare-tunnel"]');
+check(!!addBtn, "Add to Kiri button missing on directory plugin page");
+addBtn?.click();
+await tick();
+const promptMsg = plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop();
+check(promptMsg?.id === "cloudflare-tunnel" && promptMsg?.value?.id === "cloudflare-tunnel" && !!promptMsg?.value?.req, "clicking Add to Kiri on directory plugin must request prompt with id and req: " + JSON.stringify(promptMsg));
+check(!!document.querySelector("#pldlg [data-plloading]"), "loading dialog missing while fetching directory bundle");
+kiri.on({
+  type: "plugin-prompt",
+  req: promptMsg?.value?.req,
+  id: "cloudflare-tunnel",
+  path: "",
+  plugin: {
+    id: "cloudflare-tunnel",
+    name: "Cloudflare Tunnel",
+    publisher: "kiri",
+    signed: true,
+    version: "0.3.0",
+    runs: "container",
+    digest: "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6",
+    mark: { letters: "CF", colour: "#F38020", svg: "" },
+    perms: ["Be a way to share"],
+  },
+});
+const dirDlg = document.querySelector("#pldlg .plprompt");
+check(!!dirDlg && dirDlg.textContent.includes("kiri (verified)"), "directory prompt must show verified publisher: " + dirDlg?.textContent);
+const dirInstallBtn = dirDlg?.querySelector("[data-plinstall]");
+check(!!dirInstallBtn && dirInstallBtn.textContent.trim() === "Install" && dirInstallBtn.dataset.plid === "cloudflare-tunnel", "directory prompt must show Install button with data-plid");
+dirInstallBtn?.click();
+await tick();
+const installMsg = plSent.filter((m) => m.cmd === "plugin" && m.action === "install").pop();
+check(installMsg?.id === "cloudflare-tunnel" && installMsg?.value?.id === "cloudflare-tunnel" && installMsg?.value?.sha256 === "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6" && !installMsg?.value?.path, "clicking Install on directory prompt must send { id, sha256 }: " + JSON.stringify(installMsg));
+// Cancelling a loading prompt drops a late plugin-prompt reply.
+addBtn?.click();
+const cancelReq = plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop()?.value?.req;
+document.querySelector("#pldlg [data-plclose]")?.click();
+kiri.on({ type: "plugin-prompt", req: cancelReq, id: "cloudflare-tunnel", path: "", plugin: { id: "cloudflare-tunnel", name: "Cloudflare Tunnel", digest: "sha256:aaa" } });
+check(!document.querySelector("#pldlg"), "cancelled directory prompt must ignore late reply");
 
 // N: plugin notice toast
 kiri.on({ type: "plugin-notice", id: "kafka-ui", text: "Consumer lag recovered", tone: "good" });
@@ -507,5 +603,18 @@ if (moreBtn2) {
 }
 window.open = origOpen;
 
-report(fails.length ? fails : ["PASS all plugin places (A-N, settings, forms, manager, install prompt) + security boundaries"]);
+// Turning Plugins back off hides the Settings tab, status notes and pinned sidebar rows.
+show("settings");
+document.querySelector('[data-stab="appearance"]')?.click();
+await tick();
+document.querySelector('[data-plugins-enabled="0"]')?.click();
+await tick();
+check(document.querySelector('[data-plugins-enabled="0"]')?.getAttribute("aria-pressed") === "true", "Plugins toggle should return to Off after clicking Off");
+check(document.querySelector('[data-plugins-enabled="0"]')?.closest(".seg.sqrail")?.dataset.on === "false", "Plugins square rail should return to data-on=false");
+check(plSent.some((s) => s.cmd === "setpref" && s.name === "pluginsEnabled" && s.value === false), "disabling plugins must send setpref");
+check(!document.querySelector('[data-plset="__manager__"]'), "disabling plugins must hide Plugins tab in Settings");
+check(!document.querySelector('#statusbar [data-plnote="kafka-ui"]'), "disabling plugins must hide status bar notes");
+check(!document.querySelector('aside [data-plview]'), "disabling plugins must hide pinned sidebar rows");
+
+report(fails.length ? fails : ["PASS all plugin places (A-N, settings, forms, manager, install prompt) + closed-beta toggle + security boundaries"]);
 })();
