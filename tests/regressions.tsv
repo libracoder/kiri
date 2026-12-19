@@ -108,6 +108,7 @@ image-inspect-rootfs-diffid	#596	image inspect gave compressed blob digests as R
 image-labels-inspect	#596	image labels were missing from inspect
 image-labels-filter	#596	the label filter on the image list did not match image labels
 image-labels-filter-not	#596	the label! filter on the image list did not exclude labelled images
+tests/ui/empty-chips.js	#1380	an empty list's command chips (docker run, the context name) were taller than the 16.8px text line, so when the text wrapped a chip ran into the one on the line above
 image-labels-api-empty	#596	an image without labels did not show Docker's empty Labels shape
 container-labels-inherited	#596	a container did not inherit its image's labels
 container-labels-override	#596	a container's own --label did not win over its image's
