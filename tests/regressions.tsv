@@ -143,6 +143,9 @@ api-too-old-status	#612	an API version older than 1.24 was not a 400
 api-min-served	#612	the oldest supported API version must still be served
 api-newer-served	#612	an API version newer than the engine's must still be served
 cp-proc-by-link	#612	docker cp walked into the kernel's /proc through a link to /
+crates/kiri/src/ui/linux_activation.rs::second_launch_forwards_options_to_the_one_window_and_release_hands_over	#1323	each Linux `kiri ui` launch in a session opened another window and registered a second tray icon instead of showing the first window with its --start/--view
+crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window	#1323	a later Linux `kiri ui` whose launch the open window did not answer opened a second window and tray icon
+crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags	#1323	a `--start`/`--view` handed to a Linux window stalled in fontconfig was lost when the watchdog restarted it
 cp-sys-by-link	#612	docker cp walked into the kernel's /sys through a link to /
 cp-link-still-copies	#612	the /proc and /sys fix must still copy through links
 cp-tar-mode	#612	docker cp archives put file type bits in the mode field
