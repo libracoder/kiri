@@ -759,6 +759,7 @@ mod tests {
             agent_port: 1,
             disk: None,
             share: None,
+            emulator: None,
             rosetta_tag: None,
             nat_mac: None,
             nested_virtualization: true,
