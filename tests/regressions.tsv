@@ -73,6 +73,10 @@ crates/kiri/src/daemon/ops.rs::events_until_without_since_replays_matching_histo
 connection-close-said	#588	the answer to Connection: close did not say Connection: close
 http10-ping-closes	#588	an HTTP/1.0 ping stayed open after its answer (#479)
 pid-mode-inspect	#588	--pid was accepted and ignored; inspect lost HostConfig.PidMode (#347)
+crates/kiri/src/ui/detail.rs::live_linux_files_tab	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container (run by tests/linux-files.sh against the Linux engine)
+crates/kiri/src/ui/containerfiles.rs::a_listing_reads_every_kind_of_name_and_sorts_folders_first	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container; a folder is now listed with stat in the container
+crates/kiri/src/ui/containerfiles.rs::long_names_and_links_are_read_past	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container; a file is now read from the engine's archive API, past PAX and GNU long-name headers
+crates/kiri/src/ui/containerfiles.rs::paths_and_links_stay_in_the_container	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container; the paths and links the Files tab now reads through the engine stay inside the container
 pid-container-sees	#588	--pid container:NAME did not join that container's PID namespace (#347)
 pid-container-pid1	#588	--pid container:NAME did not see the other container's PID 1 (#347)
 pid-host-sees-more	#588	--pid host did not show the host's processes (#347)
