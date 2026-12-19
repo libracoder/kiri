@@ -353,6 +353,8 @@ internal-first-second-external	#381	attaching a second external network after an
 disconnect-hands-default-on	#381	disconnecting the external network that holds the IPv4 default route must hand the default route over to the next remaining external network
 internal-first-ipv6-no-default	#381	an --internal IPv6 network on eth0 must never supply an IPv6 default route
 disconnect-hands-ipv6-default-on	#381	disconnecting the external IPv6 network that holds the IPv6 default route must hand the default route over to the next remaining external IPv6 network
+crates/kiri-init/src/linux/container.rs::rootfs_rshared_makes_sys_and_run_shared_without_leaking_to_host	#1420	kiri-k8s mounted /, /sys, /run, and /var/run privately after restarts so Cilium failed with "/sys/fs/bpf is mounted on /sys but it is not a shared mount"
+k8s-rootfs-rshared	#1420	kiri-k8s lost shared mount propagation on /sys, /run, and /var/run after restart, breaking Cilium agent and Envoy pods
 inspect-exposed-udp	#620	docker inspect dropped non-TCP exposed ports (such as 53/udp or 132/sctp) from Config.ExposedPorts and NetworkSettings.Ports
 userns-run	#597	when the Linux engine runs inside a user namespace (nested Docker, Coder, Sysbox), container start failed on mknod /dev/null (EPERM) and on raising the default nofile rlimit past the engine's hard limit
 userns-run-privileged	#597	when the Linux engine runs inside a user namespace, --privileged containers skipped standard /dev nodes after copy_host_devices failed mknod with EPERM

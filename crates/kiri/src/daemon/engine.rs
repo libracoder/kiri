@@ -7376,6 +7376,9 @@ impl Engine {
         if let Some(opt) = k8s_timer_slack_opt(&container_name, &spec) {
             host_opts.push(opt);
         }
+        if let Some(opt) = k8s_rootfs_rshared_opt(&container_name, &spec) {
+            host_opts.push(opt);
+        }
         if let Some(opt) = machine_devsync_opt(&container_name, &spec) {
             host_opts.push(opt);
         }
@@ -17385,6 +17388,7 @@ mod exit_forwards_tests {
                 "/mnt/c/Users/alice/app\t/win\t".into(),
             ];
             assert_eq!(super::k8s_timer_slack_opt(&app.name, &app.spec), None);
+            assert_eq!(super::k8s_rootfs_rshared_opt(&app.name, &app.spec), None);
 
             let mut k8s = Container {
                 lifecycle: Arc::new(Mutex::new(0)),
@@ -17439,18 +17443,24 @@ mod exit_forwards_tests {
             assert!(!super::is_k8s_node(&k8s));
             assert!(super::watches_host_binds(&k8s));
             assert_eq!(super::k8s_timer_slack_opt(&k8s.name, &k8s.spec), None);
+            assert_eq!(super::k8s_rootfs_rshared_opt(&k8s.name, &k8s.spec), None);
 
             k8s.spec.privileged = true;
             k8s.name = "not-kiri-k8s".into();
             assert!(!super::is_k8s_node(&k8s));
             assert!(super::watches_host_binds(&k8s));
             assert_eq!(super::k8s_timer_slack_opt(&k8s.name, &k8s.spec), None);
+            assert_eq!(super::k8s_rootfs_rshared_opt(&k8s.name, &k8s.spec), None);
 
             k8s.name = "kiri-k8s".into();
             assert!(super::is_k8s_node(&k8s));
             assert_eq!(
                 super::k8s_timer_slack_opt(&k8s.name, &k8s.spec).as_deref(),
                 Some("timerslack\t10000000")
+            );
+            assert_eq!(
+                super::k8s_rootfs_rshared_opt(&k8s.name, &k8s.spec).as_deref(),
+                Some("rootfs_prop\trshared")
             );
 
             st.containers.insert(k8s.id.clone(), k8s);
@@ -17629,6 +17639,10 @@ fn watches_host_binds(c: &Container) -> bool {
 
 fn k8s_timer_slack_opt(name: &str, spec: &Spec) -> Option<String> {
     is_k8s_node_spec(name, spec).then(|| format!("timerslack\t{K8S_TIMER_SLACK_NS}"))
+}
+
+fn k8s_rootfs_rshared_opt(name: &str, spec: &Spec) -> Option<String> {
+    is_k8s_node_spec(name, spec).then(|| "rootfs_prop\trshared".to_owned())
 }
 
 fn is_privileged_machine_spec(name: &str, spec: &Spec) -> bool {
