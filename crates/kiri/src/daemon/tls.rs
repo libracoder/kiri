@@ -1,7 +1,7 @@
 //! HTTPS for container names: `https://myapp.kiri.local`. Kiri keeps its own
 //! certificate authority in `~/.kiri/tls`, made once, whose name constraints
-//! let it vouch for `*.kiri.local` and `*.kiri.localhost` only, so even its
-//! key could not impersonate any other site. The router (domains.rs) asks
+//! permit `kiri.local` and names below `kiri.local` or `kiri.localhost`.
+//! The router (domains.rs) asks
 //! for a certificate per name as browsers connect (SNI), signed here on
 //! first use. macOS trusts the authority once the user says so in Settings
 //! → Domains (`security add-trusted-cert`, which asks for the password).
@@ -162,7 +162,7 @@ pub fn ours(host: &str) -> bool {
         return false;
     }
     let h = h.to_ascii_lowercase();
-    SUFFIXES.iter().any(|s| h.ends_with(&format!(".{s}")))
+    (h == "kiri.local" || SUFFIXES.iter().any(|s| h.ends_with(&format!(".{s}"))))
         && h.split('.').all(|l| {
             !l.is_empty()
                 && l.len() <= 63
@@ -484,7 +484,7 @@ mod tests {
         assert!(super::ours("myapp.kiri.local"));
         assert!(super::ours("myapp.kiri.local."));
         assert!(super::ours("web.shop.kiri.localhost"));
-        assert!(!super::ours("kiri.local"));
+        assert!(super::ours("kiri.local"));
         assert!(!super::ours("example.com"));
         assert!(!super::ours("evil.kiri.local.example.com"));
         for bad in [

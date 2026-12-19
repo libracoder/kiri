@@ -93,6 +93,47 @@ when no other engine has it, after macOS asks for an administrator password,
 and installs `/Library/LaunchDaemons/dev.kiri.docker-socket.plist` to put the
 link back after a restart. A socket another engine owns is never replaced.
 
+## Isolated domain ingress (macOS)
+
+Opt in with `kiri domains mode isolated` and restart Kiri. The default
+`legacy` mode is unchanged; `KIRI_DOMAIN_MODE` can override the saved mode.
+The mode switch preserves custom ports. Use `kiri domains reset` to restore
+80 and 443 if no environment variables override them.
+Isolated names use the VM's shared NAT uplink instead of listening on the
+Mac's ports. The HTTP/TLS router and certificates stay on the host.
+
+The guest's host-scoped forwarding rules admit access to the domain ports.
+Both data connections use private TCP sockets in the guest; their one-use
+tokens are exchanged over the existing vsock control channel. Carrying
+both data legs over vsock stalled bulk transfers on Apple Silicon. No
+extra host listener, process, entitlement or dependency is needed.
+
+The mode requires a reachable shared NAT uplink, macOS local network access, and the scoped
+`/etc/resolver/kiri.local` resolver from `kiri setup`. It never falls back
+to binding host ports when the uplink is unavailable. On macOS, the live
+index at `kiri.local` uses a DNS-SD LocalOnly A record. When the VM is
+asleep, `index.kiri.local` wakes it. A container using that name keeps its
+normal routing. The record is removed when the VM or
+its route disappears. Some dual-stack system lookups for the apex wait for
+the multicast AAAA timeout; the scoped alias avoids that delay.
+`*.kiri.localhost` still resolves to host loopback and
+is not routed in this mode. Linux and WSL retain legacy behavior.
+
+For an isolated macOS test engine, give the daemon
+`KIRI_TEST_DOMAIN_DNS_PORT=15353` and optionally
+`KIRI_TEST_DOMAIN_APEX=kiri-probe-1311.local`. The latter exercises the
+native resolver using a temporary local-only record for an unused name,
+not the installed Kiri's apex:
+
+```sh
+KIRI_TEST_SOCKET=/path/to/dev/docker.sock \
+KIRI_TEST_DOMAIN_DNS_PORT=15353 \
+KIRI_TEST_DOMAIN_APEX=kiri-probe-1311.local \
+KIRI_TEST_CA=/path/to/dev/state/tls/ca.pem \
+bash tests/domain-ingress.sh
+```
+
+
 ## Architecture
 
 ```

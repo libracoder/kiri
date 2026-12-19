@@ -717,6 +717,12 @@ pub enum Msg<'a> {
     /// reporting after `Attach` + `Inventory` adoption checks complete (Piece 3c-1).
     /// Answered by `Ack`.
     Resume,
+    /// Configure private HTTP and HTTPS ingress on the VM uplink.
+    /// Answered by Ack or Error; the existing ingress stays on error.
+    DomainIngress { http: u16, https: u16 },
+    /// Prepare a private TCP connection to the selected container.
+    DomainTarget { ip: [u8; 4], port: u16, tokens: [u8; DOMAIN_TOKEN_LEN * 2] },
+    DomainBackend { port: u16 },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -744,6 +750,12 @@ pub const USB_PORT: u32 = 1040;
 pub const BUILD_SSH_PORT: u32 = 1041;
 
 pub mod crilog;
+/// Vsock ports for domain requests admitted by the guest.
+pub const DOMAIN_HTTP_PORT: u32 = 1042;
+pub const DOMAIN_HTTPS_PORT: u32 = 1043;
+pub const DOMAIN_TOKEN_LEN: usize = 32;
+pub const MAX_DOMAIN_SESSIONS: usize = 128;
+
 pub mod layertar;
 
 pub mod copy_op {
@@ -1559,6 +1571,9 @@ pub mod kind {
     pub const NETNS_UNPIN: u16 = 101;
     pub const REOPEN_LOG: u16 = 102;
     pub const RESUME: u16 = 103;
+    pub const DOMAIN_INGRESS: u16 = 104;
+    pub const DOMAIN_TARGET: u16 = 105;
+    pub const DOMAIN_BACKEND: u16 = 106;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2164,6 +2179,16 @@ impl Msg<'_> {
                 put_u32(o, u32::from(p.to_port));
             }),
             Msg::Unpublish { id } => frame(out, kind::UNPUBLISH, |o| put_str(o, id)),
+            Msg::DomainIngress { http, https } => frame(out, kind::DOMAIN_INGRESS, |o| {
+                put_u32(o, u32::from(http));
+                put_u32(o, u32::from(https));
+            }),
+            Msg::DomainTarget { ip, port, tokens } => frame(out, kind::DOMAIN_TARGET, |o| {
+                o.extend_from_slice(&ip);
+                put_u32(o, u32::from(port));
+                o.extend_from_slice(&tokens);
+            }),
+            Msg::DomainBackend { port } => frame(out, kind::DOMAIN_BACKEND, |o| put_u32(o, u32::from(port))),
             Msg::Exited(e) => frame(out, kind::EXITED, |o| {
                 put_str(o, e.id);
                 put_u32(o, e.code as u32);
@@ -2490,6 +2515,9 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             to_port: r.u32()? as u16,
         }),
         kind::UNPUBLISH => Msg::Unpublish { id: r.str()? },
+        kind::DOMAIN_INGRESS => Msg::DomainIngress { http: r.u32()? as u16, https: r.u32()? as u16 },
+        kind::DOMAIN_TARGET => Msg::DomainTarget { ip: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)?, port: r.u32()? as u16, tokens: r.take(DOMAIN_TOKEN_LEN * 2)?.try_into().map_err(|_| DecodeError::Truncated)? },
+        kind::DOMAIN_BACKEND => Msg::DomainBackend { port: r.u32()? as u16 },
         other => return Err(DecodeError::UnknownKind(other)),
     })
 }
@@ -2607,6 +2635,9 @@ mod tests {
         round(Msg::InputConsumed { id: "c1", bytes: 65_536 });
         round(Msg::Publish(Publish { id: "c1", udp: true, host_ip: [0, 0, 0, 0], host_port: 8080, to_ip: [172, 17, 0, 2], to_port: 80 }));
         round(Msg::Unpublish { id: "c1" });
+        round(Msg::DomainIngress { http: 80, https: 443 });
+        round(Msg::DomainTarget { ip: [172, 17, 0, 2], port: 80, tokens: [1; DOMAIN_TOKEN_LEN * 2] });
+        round(Msg::DomainBackend { port: 40000 });
     }
 
     #[test]
@@ -2920,6 +2951,8 @@ mod tests {
             kind::NET_ATTACH,
             kind::NET_DETACH,
             kind::PUBLISH,
+            kind::DOMAIN_INGRESS,
+            kind::DOMAIN_TARGET,
             kind::LISTEN_QUERY,
             kind::ROUTE,
             kind::UPLINK_QUERY,
@@ -2933,6 +2966,7 @@ mod tests {
             kind::LAYER_INVENTORY_QUERY,
         ];
         let guest_to_host = [
+            kind::DOMAIN_BACKEND,
             kind::HELLO,
             kind::PONG,
             kind::ERROR,
@@ -2975,7 +3009,7 @@ mod tests {
             cut[4..6].copy_from_slice(&k.to_le_bytes());
             assert!(!takes_no_reply(&cut), "kind {k} gets a reply");
         }
-        assert_eq!(seen.len(), 71, "every defined protocol kind must be classified");
+        assert_eq!(seen.len(), 74, "every defined protocol kind must be classified");
         assert!(!takes_no_reply(&[]), "a frame shorter than its header has no kind");
         assert!(!takes_no_reply(&[0u8; HEADER - 1]), "a partial header has no kind");
     }

@@ -1,8 +1,7 @@
 //! `*.kiri.local`: a tiny DNS server on loopback that answers every name
-//! under `kiri.local` with 127.0.0.1, where the domain router (domains.rs)
-//! picks the container from the Host header. macOS sends these lookups here
-//! because of `/etc/resolver/kiri.local`, which `kiri setup` installs once
-//! (it needs an administrator). Anything else is refused.
+//! under `kiri.local` with the router address. `kiri setup` installs
+//! /etc/resolver/kiri.local so macOS sends these lookups here.
+//! Names outside that domain are refused.
 //!
 //! Also the relay for container lookups the VM's gateway resolver fails
 //! (`serve_relay`): the guest agent sends them here over vsock, and they're
@@ -20,14 +19,57 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 53535;
 pub const RESOLVER: &str = "/etc/resolver/kiri.local";
 pub const SUFFIX: &str = "kiri.local";
+pub const INDEX_ALIAS: &str = "index.kiri.local";
 
-pub fn start() -> io::Result<()> {
-    let sock = UdpSocket::bind(("127.0.0.1", PORT))?;
+pub fn index_name(name: &str) -> bool {
+    matches!(name, SUFFIX | INDEX_ALIAS)
+}
+
+pub fn start(engine: std::sync::Arc<super::engine::Engine>, port: u16) -> io::Result<()> {
+    let sock = UdpSocket::bind(("127.0.0.1", port))?;
+    let isolated = super::domains::isolated();
+    let ttl = if isolated { 0 } else { 60 };
+    #[cfg(target_os = "macos")]
+    if isolated && (!crate::flavor::dev() || std::env::var_os("KIRI_TEST_DOMAIN_APEX").is_some()) {
+        sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+    }
+    let wake = if isolated {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, SocketAddr, bool)>(16);
+        let sock = sock.try_clone()?;
+        let engine = engine.clone();
+        std::thread::Builder::new().name("kiri-dns-wake".into()).spawn(move || {
+            while let Ok((q, from, index)) = rx.recv() {
+                let _awake = engine.hold_awake();
+                if index || engine.has_awake_vm() { super::domains::prepare_dns(&engine); }
+                if let Some(reply) = answer(&q, |_| super::domains::dns_address(&engine), ttl) {
+                    let _ = sock.send_to(&reply, from);
+                }
+            }
+        })?;
+        Some(tx)
+    } else {
+        None
+    };
     std::thread::Builder::new().name("kiri-dns".into()).spawn(move || {
+        #[cfg(target_os = "macos")]
+        let mut apex = isolated.then(apex::Monitor::new).flatten();
         let mut buf = [0u8; 512];
         loop {
+            #[cfg(target_os = "macos")]
+            if let Some(apex) = &mut apex {
+                apex.tick();
+            }
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-            if let Some(reply) = answer(&buf[..n]) {
+            let mut needs_wake = false;
+            let mut index = false;
+            if let Some(reply) = answer(&buf[..n], |name| {
+                index = index_name(name);
+                needs_wake = super::domains::dns_needs_work(&engine, name);
+                super::domains::dns_address(&engine)
+            }, ttl) {
+                if needs_wake && wake.as_ref().is_some_and(|w| w.try_send((buf[..n].to_vec(), from, index)).is_ok()) {
+                    continue;
+                }
                 let _ = sock.send_to(&reply, from);
             }
         }
@@ -40,9 +82,163 @@ pub fn installed() -> bool {
     std::fs::read_to_string(RESOLVER).is_ok_and(|s| s.contains(&format!("port {PORT}")))
 }
 
-/// One reply for one query: A → 127.0.0.1 under kiri.local, an empty answer
-/// for other types there (so AAAA falls back to A), REFUSED elsewhere.
-fn answer(q: &[u8]) -> Option<Vec<u8>> {
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct DnsServiceRefOpaque {
+    _priv: [u8; 0],
+}
+
+#[cfg(target_os = "macos")]
+type DnsServiceRef = *mut DnsServiceRefOpaque;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn DNSServiceRefSockFD(sd_ref: DnsServiceRef) -> libc::c_int;
+    fn DNSServiceProcessResult(sd_ref: DnsServiceRef) -> i32;
+    fn DNSServiceRefDeallocate(sd_ref: DnsServiceRef);
+}
+
+// macOS treats two-label .local names as multicast host names. Registering
+// the index's live A record locally avoids advertising it on the LAN.
+#[cfg(target_os = "macos")]
+mod apex {
+    use std::ffi::{CString, c_char, c_void};
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    use super::{DnsServiceRef as ServiceRef, DNSServiceRefSockFD, DNSServiceProcessResult, DNSServiceRefDeallocate};
+
+    type RecordRef = *mut c_void;
+    type Reply = unsafe extern "C" fn(ServiceRef, RecordRef, u32, i32, *mut c_void);
+
+    unsafe extern "C" {
+        fn DNSServiceCreateConnection(service: *mut ServiceRef) -> i32;
+        fn DNSServiceRegisterRecord(
+            service: ServiceRef, record: *mut RecordRef, flags: u32, interface: u32,
+            name: *const c_char, rrtype: u16, rrclass: u16, rdlen: u16, rdata: *const c_void,
+            ttl: u32, reply: Reply, context: *mut c_void,
+        ) -> i32;
+    }
+
+    unsafe extern "C" fn registered(_: ServiceRef, _: RecordRef, _: u32, error: i32, context: *mut c_void) {
+        // SAFETY: the boxed status is owned until the service is deallocated.
+        unsafe { *context.cast::<i32>() = error };
+    }
+
+    struct Record {
+        service: ServiceRef,
+        status: Box<i32>,
+        ip: [u8; 4],
+    }
+
+    impl Record {
+        fn new(name: &CString, ip: [u8; 4]) -> io::Result<Self> {
+            let mut service = std::ptr::null_mut();
+            // SAFETY: the output points to a local ServiceRef.
+            let error = unsafe { DNSServiceCreateConnection(&mut service) };
+            if error != 0 || service.is_null() {
+                return Err(io::Error::other(format!("DNSServiceCreateConnection: {error}")));
+            }
+            let mut record = Self { service, status: Box::new(0), ip };
+            let mut rr = std::ptr::null_mut();
+            // The LocalOnly interface never advertises the name on the LAN.
+            const UNIQUE: u32 = 0x20;
+            const LOCAL_ONLY: u32 = u32::MAX;
+            // SAFETY: valid DNS-SD connection, name, four-byte A record and
+            // boxed callback context. DNS-SD copies name and record data.
+            let error = unsafe {
+                DNSServiceRegisterRecord(
+                    service, &mut rr, UNIQUE, LOCAL_ONLY, name.as_ptr(), 1, 1, 4,
+                    ip.as_ptr().cast(), 1, registered, (&mut *record.status as *mut i32).cast(),
+                )
+            };
+            if error != 0 {
+                return Err(io::Error::other(format!("DNSServiceRegisterRecord: {error}")));
+            }
+            Ok(record)
+        }
+
+        fn process(&mut self) -> io::Result<()> {
+            // SAFETY: the service is live and used only by this thread.
+            let fd = unsafe { DNSServiceRefSockFD(self.service) };
+            if fd < 0 { return Err(io::Error::other("local DNS connection closed")); }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: polling one valid DNS-SD descriptor without waiting.
+            let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if n < 0 { return Err(io::Error::last_os_error()); }
+            if pfd.revents & libc::POLLIN != 0 {
+                // SAFETY: DNS-SD has a result ready; its callback runs here.
+                let error = unsafe { DNSServiceProcessResult(self.service) };
+                if error != 0 { return Err(io::Error::other(format!("DNSServiceProcessResult: {error}"))); }
+            }
+            if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 || *self.status != 0 {
+                return Err(io::Error::other(format!("local DNS registration: {}", *self.status)));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Record {
+        fn drop(&mut self) {
+            // SAFETY: this releases the owned service and deregisters its
+            // record before the callback context is dropped.
+            unsafe { DNSServiceRefDeallocate(self.service) };
+        }
+    }
+
+    pub(super) struct Monitor {
+        name: CString,
+        test: bool,
+        record: Option<Record>,
+        next: Instant,
+    }
+
+    impl Monitor {
+        pub(super) fn new() -> Option<Self> {
+            let test = crate::flavor::dev();
+            let name = if test {
+                let name = std::env::var("KIRI_TEST_DOMAIN_APEX").ok()?;
+                let label = name.strip_suffix(".local")?;
+                if !label.starts_with("kiri-probe-") || label.len() > 63 || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                    return None;
+                }
+                name
+            } else {
+                super::SUFFIX.to_owned()
+            };
+            Some(Self { name: CString::new(format!("{name}.")).ok()?, test, record: None, next: Instant::now() })
+        }
+
+        pub(super) fn tick(&mut self) {
+            if Instant::now() < self.next { return; }
+            self.next = Instant::now() + Duration::from_secs(1);
+            let address = if self.test || super::installed() { super::super::domains::advertised_address() } else { None };
+            if self.record.as_ref().map(|r| r.ip) != address {
+                self.record = None;
+                if let Some(ip) = address {
+                    match Record::new(&self.name, ip) {
+                        Ok(record) => self.record = Some(record),
+                        Err(e) => {
+                            crate::diag::warn!("local index DNS unavailable", error = e);
+                            self.next = Instant::now() + Duration::from_secs(10);
+                        }
+                    }
+                }
+            }
+            if let Some(record) = &mut self.record
+                && let Err(e) = record.process()
+            {
+                crate::diag::warn!("local index DNS unavailable", error = e);
+                self.record = None;
+                self.next = Instant::now() + Duration::from_secs(10);
+            }
+        }
+    }
+}
+
+/// Scoped A queries get the router address, or SERVFAIL if unavailable.
+/// Other record types get no data; unrelated names are refused.
+fn answer(q: &[u8], address: impl FnOnce(&str) -> Option<[u8; 4]>, ttl: u32) -> Option<Vec<u8>> {
     if q.len() < 12 || q[2] & 0x80 != 0 || u16::from_be_bytes([q[4], q[5]]) != 1 {
         return None;
     }
@@ -68,16 +264,21 @@ fn answer(q: &[u8]) -> Option<Vec<u8>> {
     let qtype = u16::from_be_bytes([*q.get(i)?, *q.get(i + 1)?]);
     let question = q.get(12..i + 4)?;
     let ours = name == SUFFIX || name.ends_with(&format!(".{SUFFIX}"));
-    let a = ours && qtype == 1;
+    let wants_a = ours && qtype == 1;
+    let ip = if wants_a { address(&name) } else { None };
+    let a = ip.is_some();
     let mut r = Vec::with_capacity(question.len() + 28);
     r.extend_from_slice(&q[..2]);
     // QR, AA, RD copied; RCODE 5 (REFUSED) when the name is not ours.
-    r.extend_from_slice(&[0x84 | (q[2] & 0x01), if ours { 0 } else { 5 }]);
+    r.extend_from_slice(&[0x84 | (q[2] & 0x01), if !ours { 5 } else if wants_a && !a { 2 } else { 0 }]);
     r.extend_from_slice(&[0, 1, 0, a as u8, 0, 0, 0, 0]);
     r.extend_from_slice(question);
-    if a {
-        // A pointer to the question name, class IN, TTL 60, 127.0.0.1.
-        r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    if let Some(ip) = ip {
+        // A pointer to the question name, class IN, TTL, IPv4 address.
+        r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
+        r.extend_from_slice(&ttl.to_be_bytes());
+        r.extend_from_slice(&[0, 4]);
+        r.extend_from_slice(&ip);
     }
     Some(r)
 }
@@ -662,11 +863,6 @@ where
 fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
     use std::ffi::{CString, c_char, c_void};
 
-    #[repr(C)]
-    struct DnsServiceRefOpaque {
-        _priv: [u8; 0],
-    }
-    type DnsServiceRef = *mut DnsServiceRefOpaque;
     type DnsServiceGetAddrInfoReply = Option<
         unsafe extern "C" fn(
             sd_ref: DnsServiceRef,
@@ -698,9 +894,6 @@ fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
             callback: DnsServiceGetAddrInfoReply,
             context: *mut c_void,
         ) -> i32;
-        fn DNSServiceRefSockFD(sd_ref: DnsServiceRef) -> libc::c_int;
-        fn DNSServiceProcessResult(sd_ref: DnsServiceRef) -> i32;
-        fn DNSServiceRefDeallocate(sd_ref: DnsServiceRef);
     }
 
     struct SdGuard(DnsServiceRef);
@@ -1138,14 +1331,30 @@ mod tests {
 
     #[test]
     fn answers_kiri_local_only() {
-        let r = answer(&query("Web.kiri.local", 1)).unwrap();
+        let local = |_: &str| Some([127, 0, 0, 1]);
+        let r = answer(&query("Web.kiri.local", 1), local, 60).unwrap();
         assert_eq!((&r[..2], r[3], r[7]), (&[0x12, 0x34][..], 0, 1));
         assert_eq!(&r[r.len() - 4..], &[127, 0, 0, 1]);
-        let aaaa = answer(&query("web.kiri.local", 28)).unwrap();
+        let aaaa = answer(&query("web.kiri.local", 28), local, 60).unwrap();
         assert_eq!((aaaa[3], aaaa[7]), (0, 0));
-        assert_eq!(answer(&query("example.com", 1)).unwrap()[3], 5);
-        assert_eq!(answer(&query("notkiri.local", 1)).unwrap()[3], 5);
-        assert!(answer(&[0; 5]).is_none());
+        assert_eq!(answer(&query("example.com", 1), local, 60).unwrap()[3], 5);
+        assert_eq!(answer(&query("notkiri.local", 1), local, 60).unwrap()[3], 5);
+        assert!(answer(&[0; 5], local, 60).is_none());
+    }
+
+    #[test]
+    fn isolated_dns_advertises_only_the_live_endpoint() {
+        let ip = [192, 0, 2, 10];
+        for host in ["kiri.local", "web.kiri.local", "web.shop.kiri.local"] {
+            let r = answer(&query(host, 1), |_| Some(ip), 0).unwrap();
+            assert_eq!((r[3], r[7]), (0, 1));
+            assert_eq!(&r[r.len() - 4..], &ip);
+            assert_eq!(&r[r.len() - 10..r.len() - 6], &0u32.to_be_bytes());
+            let r = answer(&query(host, 1), |_| None, 0).unwrap();
+            assert_eq!((r[3], r[7]), (2, 0));
+        }
+        let r = answer(&query("example.com", 1), |_| panic!("not a Kiri name"), 0).unwrap();
+        assert_eq!((r[3], r[7]), (5, 0));
     }
 
     #[test]

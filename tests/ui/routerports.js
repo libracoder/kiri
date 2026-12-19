@@ -80,6 +80,19 @@ t("localUrl hides dead domain links when the router is off or paused, keeping pu
   if (!document.querySelector(".sub-addr")) throw new Error("domain link not restored");
   kiri.on({ type: "lists", containers: [], images: [], volumes: [], networks: [] });
 });
+t("isolated mode requires scoped DNS and does not claim host ports", () => {
+  kiri.on({ ...rpEvent(80, 443, { http: { running: false, serving: false }, https: { running: false, serving: false } }), mode: "isolated", address: null });
+  kiri.on({ type: "domains", on: false, isolated: true, suffix: "kiri.local", https: false });
+  domains();
+  if (localUrl({ Labels: {} }, "web")) throw new Error("unusable domain link");
+  const notes = document.querySelector("#content .rp-notes").textContent;
+  if (notes.includes("port 80 is in use") || notes.includes("pause until")) throw new Error(notes);
+  kiri.on({ ...rpEvent(80, 443), mode: "isolated", address: "192.0.2.10" });
+  kiri.on({ type: "domains", on: true, isolated: true, suffix: "kiri.local", https: false });
+  if (localUrl({ Labels: {} }, "web") !== "http://web.kiri.local") throw new Error("wrong isolated URL");
+  kiri.on({ ...rpEvent(80, 443), mode: "legacy" });
+  kiri.on({ type: "domains", on: false, isolated: false, suffix: "kiri.localhost", https: false });
+});
 t("with no engine, the row says to start Kiri", () => {
   kiri.on({ type: "routerports", error: "connection refused" });
   domains();
