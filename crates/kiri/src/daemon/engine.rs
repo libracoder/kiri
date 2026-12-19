@@ -8885,22 +8885,6 @@ impl Engine {
         self.awake_container_link(id).and_then(|l| l.as_vm().cloned()).map(Some)
     }
 
-    fn vm_or_test(&self) -> Result<Option<Arc<VmLink>>, Error> {
-        #[cfg(test)]
-        if self.guest_net_fixture.get().is_some() {
-            return Ok(None);
-        }
-        Ok(self.vm().map(Some)?)
-    }
-
-    fn awake_or_test(&self) -> Option<Option<Arc<VmLink>>> {
-        #[cfg(test)]
-        if self.guest_net_fixture.get().is_some() {
-            return Some(None);
-        }
-        self.awake().map(Some)
-    }
-
     fn is_vm_disconnected(&self, vm: Option<&Arc<VmLink>>) -> bool {
         #[cfg(test)]
         if self.guest_net_fixture.get().is_some() {

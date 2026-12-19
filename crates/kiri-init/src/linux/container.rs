@@ -1804,11 +1804,6 @@ pub(super) fn mount_rootfs(paths: &Paths, id: &str, image_layers: &[&str], writa
     mount_rootfs_opts_labeled(paths, id, image_layers, writable, false, None)
 }
 
-#[allow(dead_code)]
-pub(super) fn mount_rootfs_opts(paths: &Paths, id: &str, image_layers: &[&str], writable: bool, volatile: bool) -> io::Result<PathBuf> {
-    mount_rootfs_opts_labeled(paths, id, image_layers, writable, volatile, None)
-}
-
 pub(super) fn mount_rootfs_opts_labeled(
     paths: &Paths,
     id: &str,
