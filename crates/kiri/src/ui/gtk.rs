@@ -69,9 +69,10 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     // app id, which is how the dock finds Kiri's launcher and icon.
     glib::set_prgname(Some("kiri"));
     glib::set_application_name(crate::flavor::APP.get());
-    // One window per session: a later launch hands its options to the first
-    // and exits, before making a second window or tray icon (#1323).
-    if !claim_window(&Launch::new(autostart, view.clone()))? {
+    // One window per session: a later launch hands its options (and Wayland/X11
+    // activation token) to the first and exits, before making a second window
+    // or tray icon (#1323).
+    if matches!(claim_window(&Launch::from_env(autostart, view.clone()))?, ClaimOutcome::Forwarded) {
         return Ok(());
     }
     gtk::init().map_err(|e| io::Error::other(format!("no display to open the window on ({e})")))?;
@@ -128,33 +129,40 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// False when another `kiri ui` holds the window and took this launch; an
-/// error when it holds the window but did not take it.
-fn claim_window(launch: &Launch) -> io::Result<bool> {
+enum ClaimOutcome {
+    Primary,
+    NoBus,
+    Forwarded,
+}
+
+/// Claims the session window name or forwards this launch to an existing owner.
+/// Returns `NoBus` when the session bus is unavailable so callers can keep a
+/// standalone window open instead of exiting without a replacement.
+fn claim_window(launch: &Launch) -> io::Result<ClaimOutcome> {
     let conn = match gtk::gio::bus_get_sync(gtk::gio::BusType::Session, None::<&gtk::gio::Cancellable>) {
         Ok(c) => c,
         Err(e) => {
             crate::diag::warn!("session bus not reached; window not kept to one", error = e.to_string());
-            return Ok(true);
+            return Ok(ClaimOutcome::NoBus);
         }
     };
     match linux_activation::claim(&conn, &linux_activation::bus_name(), launch, on_launch) {
         Ok(Claim::Primary(owner)) => {
             OWNER.with(|o| *o.borrow_mut() = Some(owner));
-            Ok(true)
+            Ok(ClaimOutcome::Primary)
         }
-        Ok(Claim::Forwarded) => Ok(false),
+        Ok(Claim::Forwarded) => Ok(ClaimOutcome::Forwarded),
         Ok(Claim::Unanswered(e)) => Err(io::Error::other(format!("the open Kiri window did not answer ({e})"))),
         Err(e) => {
             crate::diag::warn!("window name not claimed; opening alone", error = e.to_string());
-            Ok(true)
+            Ok(ClaimOutcome::NoBus)
         }
     }
 }
 
 /// Another launch, on GTK's main thread: show this window and do as it asked.
 fn on_launch(launch: Launch) {
-    show();
+    show_with_startup_id(launch.startup_id.clone());
     if PAGE_READY.with(Cell::get) {
         apply_launch(launch);
     } else {
@@ -163,7 +171,8 @@ fn on_launch(launch: Launch) {
             let prev = p.take();
             let autostart = launch.autostart || prev.as_ref().is_some_and(|l| l.autostart);
             let view = launch.view.or(prev.and_then(|l| l.view));
-            *p = Some(Launch { autostart, view });
+            let startup_id = launch.startup_id.or(prev.and_then(|l| l.startup_id));
+            *p = Some(Launch { autostart, view, startup_id });
         });
     }
 }
@@ -213,14 +222,13 @@ fn recover_from_fontconfig_stall(scan: &crate::fontconfig::CacheScan) {
     let replay = pending.as_ref().map(replay_args).unwrap_or_default();
     if let Err(e) = crate::fontconfig::record_bypass_and_spawn(scan, &replay) {
         crate::diag::warn!("failed to restart window with isolated fontconfig cache", error = e);
-        // Staying only if the name is ours again. A launch that took it while
-        // it was free owns the window now: hand it the pending flags and close.
+        // Stay open if we reclaimed the name OR if the session bus became
+        // unavailable (no replacement started, so closing would leave no window).
+        // Only close when another window took the name and accepted our launch.
+        let _ = held_name;
         match claim_window(&pending.unwrap_or_else(|| Launch::new(false, None))) {
-            // A window that never held the name stays alone, as it started;
-            // one that held it stays only with the name confirmed again.
-            Ok(true) if !held_name || OWNER.with(|o| o.borrow().is_some()) => return,
-            Ok(true) => crate::diag::warn!("window name not confirmed again; closing this window"),
-            Ok(false) => {}
+            Ok(ClaimOutcome::Primary | ClaimOutcome::NoBus) => return,
+            Ok(ClaimOutcome::Forwarded) => {}
             Err(e) => crate::diag::warn!("pending launch not handed to the new window", error = e.to_string()),
         }
     }
@@ -515,7 +523,11 @@ pub(super) fn eval(js: String) {
 /// Shows the window again (from the tray's click or Open Kiri), making the
 /// page again if closing the window let go of it.
 pub(super) fn show() {
-    glib::MainContext::default().invoke(|| {
+    show_with_startup_id(None);
+}
+
+fn show_with_startup_id(startup_id: Option<String>) {
+    glib::MainContext::default().invoke(move || {
         WINDOW.with(|v| {
             if let Some(window) = v.borrow().as_ref() {
                 if WEBVIEW.with(|w| w.borrow().is_none())
@@ -535,6 +547,9 @@ pub(super) fn show() {
                         q.borrow_mut().get_or_insert_with(VecDeque::new);
                     });
                     load_page(&webview);
+                }
+                if let Some(id) = startup_id.as_deref() {
+                    window.set_startup_id(id);
                 }
                 window.show();
                 window.present();

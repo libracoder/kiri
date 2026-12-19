@@ -13,7 +13,7 @@ use gtk::prelude::*;
 
 const OBJECT_PATH: &str = "/dev/kiri/Window";
 const IFACE: &str = "dev.kiri.Window";
-const XML: &str = r#"<node><interface name="dev.kiri.Window"><method name="Launch"><arg type="b" name="autostart" direction="in"/><arg type="s" name="view" direction="in"/></method></interface></node>"#;
+const XML: &str = r#"<node><interface name="dev.kiri.Window"><method name="Launch"><arg type="b" name="autostart" direction="in"/><arg type="s" name="view" direction="in"/><arg type="a{sv}" name="platform_data" direction="in"/></method></interface></node>"#;
 /// `RequestName` flag: fail rather than wait in the bus's queue.
 const DO_NOT_QUEUE: u32 = 4;
 const PRIMARY_OWNER: u32 = 1;
@@ -23,33 +23,61 @@ const CALL_TIMEOUT_MS: i32 = 5000;
 const CLAIM_TRIES: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_VIEW_LEN: usize = 64;
+const MAX_STARTUP_ID_LEN: usize = 512;
 
-/// What a launch asked for: `kiri ui --start --view NAME`.
+/// What a launch asked for: `kiri ui --start --view NAME`, plus any desktop
+/// activation token (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`) so Wayland
+/// and X11 compositors raise the existing window instead of showing a passive
+/// "is ready" notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Launch {
     pub autostart: bool,
     pub view: Option<String>,
+    pub startup_id: Option<String>,
+}
+
+fn valid_startup_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_STARTUP_ID_LEN && !s.chars().any(char::is_control)
 }
 
 impl Launch {
     /// A view that isn't a plain name is dropped here, as the owner would refuse it.
     pub(super) fn new(autostart: bool, view: Option<String>) -> Self {
-        Self { autostart, view: view.filter(|v| valid_view(v)) }
+        Self { autostart, view: view.filter(|v| valid_view(v)), startup_id: None }
+    }
+
+    /// Captures the current launch's Wayland/X11 activation token from the
+    /// process environment when present.
+    pub(super) fn from_env(autostart: bool, view: Option<String>) -> Self {
+        let startup_id = std::env::var("XDG_ACTIVATION_TOKEN")
+            .ok()
+            .filter(|s| valid_startup_id(s))
+            .or_else(|| std::env::var("DESKTOP_STARTUP_ID").ok().filter(|s| valid_startup_id(s)));
+        Self { autostart, view: view.filter(|v| valid_view(v)), startup_id }
     }
 
     fn to_variant(&self) -> glib::Variant {
-        (self.autostart, self.view.clone().unwrap_or_default()).to_variant()
+        let mut platform: std::collections::HashMap<String, glib::Variant> = std::collections::HashMap::new();
+        if let Some(id) = self.startup_id.as_deref().filter(|s| valid_startup_id(s)) {
+            platform.insert("activation-token".to_owned(), id.to_variant());
+        }
+        (self.autostart, self.view.clone().unwrap_or_default(), platform).to_variant()
     }
 
     /// The parameters a `Launch` call carried, or `None` if they are not ours.
     fn from_variant(v: &glib::Variant) -> Option<Self> {
-        let (autostart, view) = v.get::<(bool, String)>()?;
+        let (autostart, view, platform) = v.get::<(bool, String, std::collections::HashMap<String, glib::Variant>)>()?;
         let view = match view.as_str() {
             "" => None,
             v if valid_view(v) => Some(view),
             _ => return None,
         };
-        Some(Self { autostart, view })
+        let startup_id = platform
+            .get("activation-token")
+            .or_else(|| platform.get("desktop-startup-id"))
+            .and_then(glib::Variant::get::<String>)
+            .filter(|s| valid_startup_id(s));
+        Some(Self { autostart, view, startup_id })
     }
 }
 
@@ -271,16 +299,17 @@ mod tests {
         let ctx = glib::MainContext::default();
         let _guard = ctx.acquire().unwrap();
         let first = bus.connect();
-        let none = Launch { autostart: false, view: None };
+        let none = Launch { autostart: false, view: None, startup_id: None };
         let Ok(Claim::Primary(owner)) = claim(&first, &bus_name(), &none, record) else { panic!("first launch must own the window") };
 
-        let images = Launch { autostart: true, view: Some("images".into()) };
+        let images = Launch { autostart: true, view: Some("images".into()), startup_id: Some("tok-123".into()) };
         assert!(launch_from_other(&bus, &ctx, images.clone()), "second launch must forward, not open a window");
         assert!(launch_from_other(&bus, &ctx, none.clone()));
         assert_eq!(*GOT.lock().unwrap(), vec![images, none.clone()]);
 
         // Options that aren't a view name are refused, not passed to the page.
-        assert_eq!(Launch::from_variant(&(false, "x\"}").to_variant()), None);
+        let empty_platform: std::collections::HashMap<String, glib::Variant> = std::collections::HashMap::new();
+        assert_eq!(Launch::from_variant(&(false, "x\"}", empty_platform).to_variant()), None);
 
         // Fontconfig recovery: once released, the replacement owns the window.
         owner.release();
@@ -298,7 +327,7 @@ mod tests {
         assert_eq!(request_name(&owner, &name).unwrap(), PRIMARY_OWNER);
         let other = bus.connect();
         let started = Instant::now();
-        let got = claim(&other, &name, &Launch { autostart: true, view: None }, record);
+        let got = claim(&other, &name, &Launch { autostart: true, view: None, startup_id: None }, record);
         assert!(matches!(got, Ok(Claim::Unanswered(_))), "must not claim a second window");
         assert!(started.elapsed() < Duration::from_secs(2), "no retries against a live owner");
         assert_eq!(request_name(&bus.connect(), &name).unwrap(), 3, "the first process still holds the name");
