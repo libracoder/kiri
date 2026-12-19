@@ -697,7 +697,7 @@ fn strip_win32_prefix(path: &str) -> &str {
     path
 }
 
-/// Matches `path` only when it lies inside one of `roots` (Program Files) with
+/// Matches `path` only when it lies inside one of `roots` (`engine_dirs`) with
 /// no `..` components and its file name is in `OTHER_ENGINES`.
 fn engine_at_path(path: &str, roots: &[String]) -> Option<&'static str> {
     let norm = strip_win32_prefix(path).replace('/', "\\");
@@ -790,8 +790,10 @@ unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
     }
 }
 
-/// Trusted Program Files install directories from the Windows shell API.
-fn program_files_dirs() -> &'static [String] {
+/// Where other engines are installed machine-wide, from the Windows shell API
+/// (Program Files). Kept strictly to admin-writable roots so unverified
+/// user-writable paths never match system services or bypass Authenticode.
+fn engine_dirs() -> &'static [String] {
     static DIRS: OnceLock<Vec<String>> = OnceLock::new();
     DIRS.get_or_init(|| {
         use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -815,6 +817,73 @@ fn program_files_dirs() -> &'static [String] {
         }
         dirs
     })
+}
+
+/// Where a per-user Docker Desktop install lives (`%LOCALAPPDATA%\Programs\DockerDesktop`).
+/// Because this folder is writable without elevation, processes here are only
+/// accepted when validly Authenticode-signed by Docker Inc.
+fn user_docker_desktop_dir() -> &'static [String] {
+    static DIRS: OnceLock<Vec<String>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+        let mut dirs = Vec::new();
+        let mut ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: known folder GUID; `ptr` is freed with `CoTaskMemFree`.
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, 0, &mut ptr) };
+        if hr == 0 && !ptr.is_null() {
+            // SAFETY: `SHGetKnownFolderPath` returned a NUL-terminated path.
+            if let Some(s) = unsafe { wide_to_string(ptr) }
+                && !s.is_empty()
+            {
+                dirs.push(s + r"\Programs\DockerDesktop");
+            }
+            // SAFETY: allocated by `SHGetKnownFolderPath`.
+            unsafe { CoTaskMemFree(ptr.cast()) };
+        }
+        dirs
+    })
+}
+
+/// Whether an Authenticode signer display name belongs to Docker Inc.
+fn is_docker_signer_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("Docker Inc")
+}
+
+/// Verifies that `path` carries a Windows-trusted Authenticode signature from
+/// Docker Inc, without blocking on network revocation checks.
+fn signed_by_docker(path: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let p = std::path::Path::new(path);
+    // Open with `FILE_SHARE_READ` (1) only so the file cannot be written,
+    // deleted, or renamed between trust verification and signer extraction.
+    let Ok(file) = std::fs::OpenOptions::new().read(true).share_mode(1).open(p) else {
+        return false;
+    };
+    if !matches!(crate::update::win_verify_trust(p, Some(&file), false), Ok(true)) {
+        return false;
+    }
+    crate::update::authenticode_signer_name(p).is_ok_and(|name| is_docker_signer_name(&name))
+}
+
+fn signed_by_docker_cached(pid: u32, created: Option<u64>, path: &str) -> bool {
+    static CACHE: std::sync::LazyLock<Mutex<HashMap<(u32, u64), bool>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(t) = created {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&ok) = cache.get(&(pid, t)) {
+            return ok;
+        }
+    }
+    let ok = signed_by_docker(path);
+    if let Some(t) = created {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert((pid, t), ok);
+    }
+    ok
 }
 
 fn current_user_sid_cached() -> Option<&'static str> {
@@ -992,13 +1061,32 @@ fn inspect_process(pid: u32) -> ProcessInfo {
         }
         let created = handle_created_at(h);
         let info = match handle_image_path(h) {
-            Ok(path) => match engine_at_path(&path, program_files_dirs()) {
-                Some(engine) => resolve_engine_token(engine, created, check_process_token(h), || {
-                    let targets = HashSet::from([pid]);
-                    service_engine_for_pids(Some(&targets), None).is_some() || is_wts_system_session0(pid)
-                }),
-                None => ProcessInfo::Known { engine: None, created },
-            },
+            Ok(path) => {
+                let (matched, needs_docker_sig) = match engine_at_path(&path, engine_dirs()) {
+                    Some(engine) => (Some(engine), false),
+                    None => (engine_at_path(&path, user_docker_desktop_dir()), true),
+                };
+                match matched {
+                    Some(engine) => {
+                        let resolved = resolve_engine_token(engine, created, check_process_token(h), || {
+                            if needs_docker_sig {
+                                return false;
+                            }
+                            let targets = HashSet::from([pid]);
+                            service_engine_for_pids(Some(&targets), None).is_some() || is_wts_system_session0(pid)
+                        });
+                        if needs_docker_sig
+                            && matches!(resolved, ProcessInfo::Known { engine: Some(_), .. })
+                            && !signed_by_docker_cached(pid, created, &path)
+                        {
+                            ProcessInfo::Known { engine: None, created }
+                        } else {
+                            resolved
+                        }
+                    }
+                    None => ProcessInfo::Known { engine: None, created },
+                }
+            }
             Err(err) if err == ERROR_ACCESS_DENIED => ProcessInfo::Denied,
             Err(_) => ProcessInfo::Gone,
         };
@@ -1113,7 +1201,7 @@ fn service_engine_for_pids(target_pids: Option<&HashSet<u32>>, seen_services: Op
                     if let (Some(account), Some(bin)) = (wide_to_string(cfg.lpServiceStartName), wide_to_string(cfg.lpBinaryPathName))
                         && is_system_service_account(&account)
                         && let Some(exe) = service_binary_path(&bin)
-                        && let Some(engine) = engine_at_path(exe, program_files_dirs())
+                        && let Some(engine) = engine_at_path(exe, engine_dirs())
                     {
                         found = Some(engine);
                     }
@@ -3579,6 +3667,22 @@ mod tests {
         assert_eq!(super::engine_at_path(r"\\?\UNC\server\share\Program Files\Docker\dockerd.exe", &roots), None);
         assert_eq!(super::engine_at_path(r"C:\Program Files\Docker\docker.exe", &roots), None);
 
+        // A Docker Desktop installed for this user only, and nothing beside it.
+        // `engine_dirs()` stays strictly Program Files; per-user installs live in
+        // `user_docker_desktop_dir()` and require a valid Docker Authenticode signature.
+        let own = vec![r"C:\Users\me\AppData\Local\Programs\DockerDesktop".to_owned()];
+        assert_eq!(super::engine_at_path(r"C:\Users\me\AppData\Local\Programs\DockerDesktop\resources\com.docker.backend.exe", &own), Some("com.docker.backend.exe"));
+        assert_eq!(super::engine_at_path(r"C:\Users\me\AppData\Local\Programs\Other\Docker Desktop.exe", &own), None);
+        assert!(!super::engine_dirs().iter().any(|d| d.ends_with(r"\AppData\Local\Programs\DockerDesktop")));
+        assert!(super::user_docker_desktop_dir().iter().any(|d| d.ends_with(r"\AppData\Local\Programs\DockerDesktop")));
+        assert!(super::is_docker_signer_name("Docker Inc"));
+        assert!(super::is_docker_signer_name("Docker Inc."));
+        assert!(super::is_docker_signer_name("docker inc"));
+        assert!(!super::is_docker_signer_name("Evil Docker Inc"));
+        assert!(!super::is_docker_signer_name(""));
+        let self_exe = std::env::current_exe().unwrap();
+        assert!(!super::signed_by_docker(&self_exe.to_string_lossy()), "unsigned test binary must not pass Docker Authenticode check");
+
         // Token trust: current user, SYSTEM, or elevated Administrators at >= Medium IL.
         let me = Some("S-1-5-21-1-2-3-1000");
         let other = "S-1-5-21-1-2-3-1001";
@@ -3609,7 +3713,7 @@ mod tests {
         assert!(!super::is_system_service_account(r".\otheruser"));
 
         // Live Windows queries succeed in this process.
-        assert!(!super::program_files_dirs().is_empty());
+        assert!(!super::engine_dirs().is_empty());
         assert!(super::current_user_sid_cached().is_some());
     }
 

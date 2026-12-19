@@ -248,6 +248,8 @@ user-boundaries	#664	a numeric user not in /etc/passwd did not get group 0
 ncpu-engine-cpus	#659	on a Linux host docker info's NCPU was the Mac VM's default of 2, not the CPUs the engine may run on
 ncpu-affinity	#659	an engine under a three-CPU affinity mask must say NCPU 3 (the old count said 2)
 auth-null-fields	#654	POST /auth with JSON null fields (docker-java) was refused as invalid JSON
+crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one	#1471	a Docker Desktop installed for one user was not found, so Kiri switched the docker context from desktop-linux to kiri
+crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner	#1471	Kiri did not know a Docker Desktop installed for one user, kept docker_engine, and Docker Desktop crashed at startup
 auth-null-fields-wrong	#654	a wrong password with null fields must still say incorrect username or password
 pull-auth-null-fields	#654	X-Registry-Auth with JSON null fields (Testcontainers) was dropped, so a private pull went anonymous and got 401
 pull-auth-null-std-b64	#654	X-Registry-Auth with null fields in standard padded base64 must sign in too
