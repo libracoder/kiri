@@ -13,7 +13,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
 use kiri_proto::FsEntry;
@@ -25,30 +25,18 @@ pub const MAX_ENTRIES: usize = 5000;
 /// Bytes per read at most.
 pub const MAX_READ: usize = 512 * 1024;
 
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-const RESOLVE_IN_ROOT: u64 = 0x10;
-
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
-
 /// Opens `path` under `root`, every symlink resolved inside `root`.
 pub(super) fn open_in(root: RawFd, path: &str, flags: i32) -> io::Result<OwnedFd> {
     let rel = path.trim_start_matches('/');
     let c = CString::new(if rel.is_empty() { "." } else { rel }).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let how = OpenHow { flags: (flags | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
     let mut last_err = None;
     for _ in 0..8 {
-        // SAFETY: openat2 with a valid dirfd, path and open_how of the stated size.
-        let fd = unsafe { libc::syscall(libc::SYS_openat2, root, c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
-        if fd >= 0 {
-            // SAFETY: openat2 returned a fresh descriptor.
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
-        }
-        let err = io::Error::last_os_error();
+        // SAFETY: the caller's descriptor is open for the whole call.
+        let root = unsafe { BorrowedFd::borrow_raw(root) };
+        let err = match sys::openat2(root, &c, flags | libc::O_CLOEXEC, 0, libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS) {
+            Ok(fd) => return Ok(fd),
+            Err(e) => e,
+        };
         if err.raw_os_error() != Some(libc::EAGAIN) {
             last_err = Some(err);
             break;
@@ -84,13 +72,6 @@ impl From<&libc::stat> for Meta {
     }
 }
 
-fn stat_fd(fd: RawFd) -> io::Result<libc::stat> {
-    // SAFETY: fstat into a zeroed stat.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    sys::check(unsafe { libc::fstat(fd, &mut st) } as _, "stat")?;
-    Ok(st)
-}
-
 /// Whether `fd` is on one of the kernel's own filesystems: proc, sysfs and
 /// what is mounted under them (cgroup, debugfs, tracefs, securityfs, bpf,
 /// pstore, configfs, binfmt_misc, fusectl), devpts and mqueue.
@@ -119,7 +100,7 @@ fn open_shown(root: RawFd, path: &str, flags: i32) -> io::Result<OwnedFd> {
 pub fn stat(rootfs: &Path, path: &str) -> io::Result<Meta> {
     let root = root_of(rootfs)?;
     let fd = open_shown(root.as_raw_fd(), path, libc::O_PATH | libc::O_NOFOLLOW)?;
-    Ok(Meta::from(&stat_fd(fd.as_raw_fd())?))
+    Ok(Meta::from(&sys::fstat(fd.as_raw_fd())?))
 }
 
 /// Where the link `path` points, as it says it.
@@ -139,7 +120,7 @@ pub fn read_link(rootfs: &Path, path: &str, buf: &mut Vec<u8>) -> io::Result<()>
 pub fn list(rootfs: &Path, path: &str) -> io::Result<Vec<(String, Meta)>> {
     let root = root_of(rootfs)?;
     let dir = open_shown(root.as_raw_fd(), path, libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let dev = stat_fd(dir.as_raw_fd())?.st_dev;
+    let dev = sys::fstat(dir.as_raw_fd())?.st_dev;
     let mut out = Vec::new();
     // /proc/self/fd/N names the directory we already resolved safely.
     for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
@@ -181,7 +162,7 @@ pub fn list(rootfs: &Path, path: &str) -> io::Result<Vec<(String, Meta)>> {
 pub fn read(rootfs: &Path, path: &str, offset: u64, len: usize, buf: &mut Vec<u8>) -> io::Result<()> {
     let root = root_of(rootfs)?;
     let found = open_shown(root.as_raw_fd(), path, libc::O_PATH)?;
-    if stat_fd(found.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
+    if sys::fstat(found.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     // The file found, opened by its descriptor: no path is resolved again.

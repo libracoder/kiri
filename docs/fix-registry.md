@@ -640,7 +640,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Fixes: #768 follow-up (when Mac SSD low free space caused sparse `vm/data.img` block allocation to fail and remounted `/var/lib/kiri` read-only inside the VM, macOS showed Linux `dmesg`/`fsck` instructions instead of Mac low-disk and `kiri engine restart` guidance), #590 follow-up (`Response::error()` returned `""` on empty error bodies and UI container `stop` surfaced `404` on an already auto-removed `--rm` container), plus macOS split-brain second daemon startup race (`daemon.lock`, 30 s LaunchAgent wait, and single-flight update guards) and guest `Netlink` `ENOBUFS` (`os error 105`) under `k3s` and multi-bridge dumps
 - Caused: none known
 - Caused by: #590, #602, #768
-- Check: `crates/kiri/src/daemon/mod.rs::exclusive_daemon_lock_prevents_second_daemon_from_stealing_socket`, `crates/kiri/src/update.rs::start_engine_waits_for_slow_launch_agent_and_held_daemon_lock`, `crates/kiri/src/update.rs::single_flight_guard_blocks_overlapping_update_and_releases_on_drop`, `crates/kiri/src/daemon/rofs.rs::macos_readonly_message_distinguishes_host_low_disk_and_ignores_container_ro_rootfs`, `crates/kiri-init/src/linux/netlink.rs::netlink_open_enlarges_rcvbuf_enables_cap_ack_and_retries_enobufs_dump`, `crates/kiri/src/client.rs::response_error_falls_back_to_http_status_when_message_or_body_is_empty`, `crates/kiri/src/ui/mod.rs::stop_treats_404_as_done_while_other_actions_keep_404_error`
+- Check: `crates/kiri/src/daemon/mod.rs::exclusive_daemon_lock_prevents_second_daemon_from_stealing_socket`, `crates/kiri/src/update.rs::start_engine_waits_for_slow_launch_agent_and_held_daemon_lock`, `crates/kiri/src/update.rs::single_flight_guard_blocks_overlapping_update_and_releases_on_drop`, `crates/kiri/src/daemon/rofs.rs::macos_readonly_message_distinguishes_host_low_disk_and_ignores_container_ro_rootfs`, `crates/kiri-init/src/linux/netlink.rs::netlink_open_enlarges_rcvbuf_enables_cap_ack_and_retries_enobufs_dump`, `crates/kiri/src/client/http.rs::response_error_falls_back_to_http_status_when_message_or_body_is_empty`, `crates/kiri/src/ui/mod.rs::stop_treats_404_as_done_while_other_actions_keep_404_error`
 
 ### #1083 Mac VM: deflate `KiriMemoryTarget` to live usage plus headroom after startup spikes (unreleased)
 - Fixes: #1083 (on macOS VMs running multi-service Compose stacks, `KiriMemoryTarget` stayed pinned at the memory ceiling indefinitely because unfaulted virtual `Committed_AS` added up to 4 GiB on top of `U_live + H(C)` and `ws_peak` grew above `ceiling - H(C)` during startup bursts)
@@ -682,7 +682,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Fixes: no issue (Windows diagnostic reports: `ports.rs` retried `WSAEACCES` `10013` excluded ports every 3 s across every host interface without `winnat` guidance, bare `std::thread::spawn` panicked `kiri-win` under `ERROR_COMMITMENT_LIMIT` `1455`, legacy `setup.json` `"distro"` values with UTF-16 NUL bytes failed `wsl.exe` invocation, and `client::Response::error()` / `engine::expect_done` could surface empty errors or fail `stop` on vanished `--rm` containers as a follow-up to #590)
 - Caused: none known
 - Caused by: -
-- Check: `crates/kiri-win/src/ports.rs::excluded_port_errors_explain_winnat_and_collapse_interfaces`, `crates/kiri-win/src/ports.rs::failed_binds_back_off_deduplicate_logs_prune_and_log_recovery`, `crates/kiri-win/src/win.rs::spawn_helpers_run_named_threads_and_report_os_exhaustion_without_panicking`, `crates/kiri-win/src/setup.rs::clean_distro_name_strips_utf16_nuls_and_heals_setup_json`, `crates/kiri-win/src/client.rs::response_error_trims_and_falls_back_to_http_status_when_empty`, `crates/kiri-win/src/engine.rs::idempotent_stop_accepts_304_and_404_while_start_keeps_404_error`
+- Check: `crates/kiri-win/src/ports.rs::excluded_port_errors_explain_winnat_and_collapse_interfaces`, `crates/kiri-win/src/ports.rs::failed_binds_back_off_deduplicate_logs_prune_and_log_recovery`, `crates/kiri-win/src/win.rs::spawn_helpers_run_named_threads_and_report_os_exhaustion_without_panicking`, `crates/kiri-win/src/setup.rs::clean_distro_name_strips_utf16_nuls_and_heals_setup_json`, `crates/kiri/src/client/http.rs::response_error_falls_back_to_http_status_when_message_or_body_is_empty`, `crates/kiri-win/src/engine.rs::idempotent_stop_accepts_304_and_404_while_start_keeps_404_error`
 
 ### #1141 Keep the VM awake during container layer preparation and copy/commit/export streams (unreleased)
 - Fixes: #1140 (the VM could sleep as idle while `POST /containers/create` unpacked image layers or while stopped-container `cp`, `export`, `commit`, `upper`, `pull`, `system df`, or disk-trim operations ran with zero running containers)
@@ -922,7 +922,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Fixes: #938 Windows: `/etc/localtime` is a directory in Kiri WSL, breaking common bind mounts
 - Caused: none known
 - Caused by: -
-- Check: `crates/kiri/src/daemon/localtime.rs`, `crates/kiri-init/src/linux/localtime.rs`, `scripts/kiri-linux.sh`
+- Check: `crates/kiri-common/src/localtime.rs`, `scripts/kiri-linux.sh`
 
 ### #935 Machines: use local images before pulling and mount `--systemd` `/tmp` and `/run` with `exec` (unreleased)
 - Fixes: #935 `kiri machine create`: `--systemd` machines get a `noexec` `/tmp`, and `--image` always pulls instead of using a local image
@@ -994,7 +994,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Fixes: #768 Windows (WSL 2) / Linux: when `ext4.vhdx` or `/var/lib/kiri` is remounted read-only (`emergency_ro`), overlayfs mounts container rootfs read-only or daemon startup fails with opaque `EROFS` errors instead of actionable `e2fsck` / storage recovery guidance
 - Caused: #1132, guest `/var/lib/kiri` read-only errors inside the macOS VM surfaced Linux `dmesg` / `fsck` instructions instead of detecting Mac host low free disk space and guiding `kiri engine restart` (found in 0.3.0 diagnostic report `3f7deb87`)
 - Caused by: -
-- Check: `crates/kiri/src/daemon/rofs.rs`, `crates/kiri-init/src/linux/sys.rs`, `crates/kiri-win/src/wslsync.rs`, `crates/kiri-win/src/refuse.rs`
+- Check: `crates/kiri-common/src/mounts.rs`, `crates/kiri/src/daemon/rofs.rs`, `crates/kiri-init/src/linux/sys.rs`, `crates/kiri-win/src/wslsync.rs`, `crates/kiri-win/src/refuse.rs`
 
 ### #783 Engine: serialize `containers.json` by reference without cloning container specs (unreleased)
 - Fixes: no issue

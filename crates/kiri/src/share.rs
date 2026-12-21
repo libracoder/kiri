@@ -765,25 +765,13 @@ fn parse_discovery(v: &Value) -> Discovery {
     Discovery { sso: v["sso"].as_bool() == Some(true) && team.is_some(), provider: plain_text(&v["provider"], 40).filter(|_| team.is_some()), team }
 }
 
-fn encode_query_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The discover request for `email`: the server is the one this person
 /// signs in to (`server(cfg)`: Kiri Cloud's edge by default, or their own
 /// server from `KIRI_SHARE_SERVER` or the config's `server`), since that is
 /// the Kiri Cloud that knows their company. It is asked anonymously: never a
 /// token, signed in or not, so looking up an email can't tie it to an account.
 fn discover_request(cfg: &Config, email: &str) -> (Server, String, Option<String>) {
-    (server(cfg), format!("/v1/sso/discover?email={}", encode_query_component(email.trim())), None)
+    (server(cfg), format!("/v1/sso/discover?email={}", kiri_common::url::escape_query(email.trim())), None)
 }
 
 /// Finds the company a work email belongs to (Kiri Cloud's verified
@@ -3652,7 +3640,7 @@ mod tests {
         for bad in ["ada", "@acme.dev", "ada@acme", "ada@.acme.dev", "ada@acme.dev.", "a da@acme.dev", "ada@@acme.dev"] {
             assert!(!super::plausible_email(bad), "{bad}");
         }
-        assert_eq!(super::encode_query_component("ada+x@acme.dev"), "ada%2Bx%40acme.dev");
+        assert_eq!(kiri_common::url::escape_query("ada+x@acme.dev"), "ada%2Bx%40acme.dev");
         let e = super::sso_discover("not an email").unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
@@ -4029,20 +4017,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn encode_b64(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in input.chunks(3) {
-            let b0 = chunk[0];
-            let b1 = chunk.get(1).copied().unwrap_or(0);
-            let b2 = chunk.get(2).copied().unwrap_or(0);
-            out.push(TABLE[(b0 >> 2) as usize] as char);
-            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            out.push(if chunk.len() > 1 { TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
-            out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3f) as usize] as char } else { '=' });
-        }
-        out
-    }
+    use kiri_common::b64::encode as encode_b64;
 
     fn basic_header(user: &str, pass: &str) -> String {
         format!("Basic {}", encode_b64(format!("{user}:{pass}").as_bytes()))

@@ -23,6 +23,9 @@
 // kiri-win. The tests run both.
 #![allow(dead_code)]
 
+use kiri_common::frame::{header, read_frame};
+#[cfg(unix)]
+use kiri_common::proc::read_pid_file;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -77,20 +80,6 @@ const HOST_LOCK_FILE: &str = "/run/kiri-hostrelay.lock";
 #[cfg(unix)]
 const HOST_PID_FILE: &str = "/run/kiri-hostrelay.pid";
 
-/// Checks whether a Linux `/proc/<pid>/cmdline` (NUL-separated argv) belongs
-/// to `kiri hostrelay` (empty cmdline also excludes unreaped zombies).
-fn is_hostrelay_cmdline(cmdline: &[u8]) -> bool {
-    let mut args = cmdline.split(|&b| b == 0);
-    let Some(argv0) = args.next() else { return false };
-    let Some(argv1) = args.next() else { return false };
-    !argv0.is_empty() && argv1 == b"hostrelay"
-}
-
-#[cfg(unix)]
-fn read_pid_file(path: &std::path::Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|&p| p > 0)
-}
-
 #[cfg(unix)]
 fn write_pid_file(path: &std::path::Path, pid: u32) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -132,7 +121,7 @@ fn pid_file_alive(path: &std::path::Path, verify: impl FnOnce(u32) -> bool) -> b
 
 #[cfg(target_os = "linux")]
 fn hostrelay_pid_matches(pid: u32) -> bool {
-    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| is_hostrelay_cmdline(&c))
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| kiri_common::proc::is_hostrelay_cmdline(&c))
 }
 
 /// True when running on WSL 2 with a live `kiri hostrelay` process owning
@@ -149,10 +138,8 @@ pub fn wsl_host_active() -> bool {
     }
 }
 
-/// Neither end sends more data than this in a frame; a longer one is refused
-/// before it is allocated.
+/// Neither end sends more data than this in a frame.
 const CHUNK: usize = 64 * 1024;
-const MAX_FRAME: usize = 1 << 20;
 /// Frames waiting for one connection's writer. When it is full the reader
 /// waits, which slows the other connections too; a proxy relay has a few
 /// connections that all keep reading, and nothing grows without bound.
@@ -162,31 +149,11 @@ pub type Out = Arc<Mutex<dyn Write + Send>>;
 
 pub fn send(out: &Out, kind: u8, id: u32, data: &[u8]) -> io::Result<()> {
     let mut frame = Vec::with_capacity(9 + data.len());
-    frame.push(kind);
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&header(kind, id, data.len()));
     frame.extend_from_slice(data);
     let mut w = out.lock().unwrap_or_else(PoisonError::into_inner);
     w.write_all(&frame)?;
     w.flush()
-}
-
-/// The next frame, or None when the other end has gone.
-pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
-    let mut h = [0u8; 9];
-    match r.read_exact(&mut h) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let id = u32::from_be_bytes([h[1], h[2], h[3], h[4]]);
-    let len = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
-    if len > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
-    }
-    let mut data = vec![0u8; len];
-    r.read_exact(&mut data)?;
-    Ok(Some((h[0], id, data)))
 }
 
 fn port_of(data: &[u8], at: usize) -> Option<u16> {
@@ -1666,6 +1633,7 @@ mod tests {
         assert!(!pid_file_alive(&pid_path, |_| true), "dead PID must be treated as inactive");
 
         // Cmdline matching: accepts `kiri hostrelay`, rejects zombies and reused PIDs.
+        use kiri_common::proc::is_hostrelay_cmdline;
         assert!(is_hostrelay_cmdline(b"/usr/local/bin/kiri\0hostrelay\0"));
         assert!(is_hostrelay_cmdline(b"kiri\0hostrelay"));
         assert!(!is_hostrelay_cmdline(b"/usr/local/bin/kiri\0daemon\0"));

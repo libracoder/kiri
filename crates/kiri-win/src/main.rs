@@ -61,6 +61,12 @@ mod setup;
 // The built-in terminal's shells, on ConPTY.
 #[cfg(windows)]
 mod term;
+// What it and the page say to each other, and base64: the Mac's and Linux's
+// own crates/kiri/src/ui/termwire.rs.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../kiri/src/ui/termwire.rs"]
+mod termwire;
 #[cfg(windows)]
 mod hub;
 #[cfg(windows)]
@@ -299,7 +305,7 @@ fn main() -> std::process::ExitCode {
         engine::send(engine::Cmd::Launch);
         update::start_background_recheck();
     }
-    engine::seed_last_seen();
+    engine::last_seen();
     let result = app::run(
         !background || setup,
         setup,

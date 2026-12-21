@@ -687,7 +687,8 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
                 d.host_path
             )));
         }
-        let perms = check_device_permissions(&d.permissions)?;
+        let perms = super::cdi::device_perms(&d.permissions)
+            .ok_or_else(|| invalid(format!("device permissions {:?}: must be a non-empty subset of rwm", d.permissions)))?;
         devices.push(json!({"path": container_path, "type": "c"}));
         device_specs.push((d.host_path.clone(), container_path.to_owned(), perms));
     }
@@ -902,26 +903,6 @@ fn resolve_existing_mount_path(host_path: &str) -> String {
     }
 }
 
-fn unescape_mountinfo_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
-        {
-            let v = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(v);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Checks `/proc/self/mountinfo` optional fields for the deepest mount
 /// containing `resolved_path`: `shared:` for Bidirectional (`require_shared`),
 /// or `shared:`/`master:` for HostToContainer.
@@ -939,7 +920,7 @@ fn ensure_mount_propagation_in_mountinfo(resolved_path: &str, mountinfo: &str, r
             continue;
         }
         let Some(sep) = fields.iter().position(|f| *f == "-") else { continue };
-        let mp = unescape_mountinfo_path(fields[4]);
+        let mp = kiri_common::mounts::unescape_mount_path(fields[4]);
         let mp_norm = if mp.len() > 1 { mp.trim_end_matches('/') } else { mp.as_str() };
         let matches = mp_norm == "/"
             || target == mp_norm
@@ -962,25 +943,6 @@ fn ensure_mount_propagation_in_mountinfo(resolved_path: &str, mountinfo: &str, r
         return Err(format!("path {resolved_path:?} is mounted on a private mount (requires shared or slave propagation)"));
     }
     Ok(())
-}
-
-/// Validates CRI `Device.permissions`: empty defaults to `"rwm"`, otherwise
-/// 1–3 unique characters from `{r, w, m}` (C1).
-#[allow(clippy::result_large_err)]
-fn check_device_permissions(raw: &str) -> Result<String, Status> {
-    if raw.is_empty() {
-        return Ok("rwm".to_owned());
-    }
-    let (mut r, mut w, mut m) = (false, false, false);
-    for ch in raw.chars() {
-        match ch {
-            'r' if !r => r = true,
-            'w' if !w => w = true,
-            'm' if !m => m = true,
-            _ => return Err(invalid(format!("device permissions {raw:?}: must be a non-empty subset of rwm"))),
-        }
-    }
-    Ok(raw.to_owned())
 }
 
 /// Validates a CRI `ContainerConfig.log_path` (must be relative, non-empty,

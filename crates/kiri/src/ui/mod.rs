@@ -29,6 +29,7 @@ mod sni;
 #[cfg(target_os = "linux")]
 use gtk as window;
 pub use window::run;
+use window::pick_folder;
 #[cfg(target_os = "macos")]
 use crate::{import, setup, update};
 #[cfg(target_os = "linux")]
@@ -58,7 +59,12 @@ mod containerfiles;
 mod hub;
 mod k8s;
 mod lastlogs;
+mod live;
 mod storage_prune;
+mod engine_cmds;
+use engine_cmds::{brand, builder_settings, event_changes_state, expect_ok, forge_check, forge_check_bg, forge_update, native_build, path_escape, published, set_env, spawn_volume_sizes};
+mod plugin_cmds;
+use plugin_cmds::handle_plugin_cmd;
 mod logins;
 mod weblogin;
 mod needs;
@@ -233,8 +239,14 @@ fn may_navigate(host_load: bool, main_frame: bool, url: &str) -> bool {
     host_load && main_frame && url == "about:blank"
 }
 
+/// What the page was sent, for the tests.
+#[cfg(test)]
+static EMITTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Delivers one JSON event to the page. Callable from any thread.
 fn emit(json: String) {
+    #[cfg(test)]
+    EMITTED.lock().unwrap_or_else(|e| e.into_inner()).push(json.clone());
     window::eval(format!("window.kiri && kiri.on({json})"));
 }
 
@@ -264,6 +276,17 @@ fn json_str(out: &mut String, v: &str) {
     }
     out.push('"');
 }
+
+fn spawn_logged(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+    std::thread::Builder::new().name(name.into()).spawn(f).is_ok()
+}
+
+/// A background request neither starts the engine nor wakes the VM here.
+fn asking_starts_it() -> bool {
+    false
+}
+
+const NO_ENV: &str = "This engine can't change a container's environment yet. Restart the engine (Settings → Engine) and try again.";
 
 fn spawn_op(f: impl FnOnce() + Send + 'static) {
     let op = diag::op();
@@ -456,12 +479,6 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
     }
 }
 
-/// Whether an engine `/events` line can alter container, image, volume or
-/// network state shown in the window (`exec_*` lifecycle events never do).
-fn event_changes_state(ev: &serde_json::Value) -> bool {
-    !ev["Action"].as_str().is_some_and(|a| a.starts_with("exec_"))
-}
-
 /// Follows the daemon's event stream on its own thread; each state-changing
 /// event asks the engine for a refresh. Reconnects when the daemon comes back.
 fn watch(tx: Sender<Cmd>) {
@@ -490,216 +507,6 @@ fn watch_plugins() {
     });
 }
 
-fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
-    if action == "pick" {
-        window::pick_folder(&tr("Choose a plugin folder"), |path| {
-            if let Some(p) = path {
-                let p_str = p.to_string_lossy().into_owned();
-                std::thread::spawn(move || {
-                    let body = serde_json::json!({ "path": p_str });
-                    let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
-                        Ok(r) if r.ok() => {
-                            let v = r.json();
-                            serde_json::json!({ "type": "plugin-prompt", "plugin": v["plugin"], "path": p_str })
-                        }
-                        Ok(r) => serde_json::json!({ "type": "plugin-prompt", "error": r.error() }),
-                        Err(e) => serde_json::json!({ "type": "plugin-prompt", "error": e.to_string() }),
-                    };
-                    emit(ev.to_string());
-                });
-            }
-        });
-        return;
-    }
-    std::thread::spawn(move || match action.as_str() {
-        "list" => {
-            if let Ok(r) = client::request("GET", "/kiri/plugins", None) {
-                if r.ok() {
-                    let v = r.json();
-                    emit(serde_json::json!({ "type": "plugins", "plugins": v["plugins"] }).to_string());
-                }
-            }
-        }
-        "job" => {
-            let req = value["req"].as_str().unwrap_or("").to_owned();
-            if !crate::plugins::manifest::valid_id(&id) {
-                emit(serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": "invalid plugin id" }).to_string());
-                return;
-            }
-            let ev = match client::request("POST", &format!("/kiri/plugins/{id}/job"), Some(&value)) {
-                Ok(r) if r.ok() => {
-                    let v = r.json();
-                    if let Some(err) = v.get("error").and_then(serde_json::Value::as_str) {
-                        serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": err })
-                    } else {
-                        serde_json::json!({ "type": "plugin-result", "req": req, "ok": true, "result": v["result"] })
-                    }
-                }
-                Ok(r) => serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": r.error() }),
-                Err(e) => serde_json::json!({ "type": "plugin-result", "req": req, "ok": false, "error": e.to_string() }),
-            };
-            emit(ev.to_string());
-        }
-        "on" | "off" => {
-            if crate::plugins::manifest::valid_id(&id) {
-                let _ = client::request("POST", &format!("/kiri/plugins/{id}/{action}"), None);
-            }
-        }
-        "remove" => {
-            if crate::plugins::manifest::valid_id(&id) {
-                let _ = client::request("DELETE", &format!("/kiri/plugins/{id}"), None);
-            }
-        }
-        "set" => {
-            if !crate::plugins::manifest::valid_id(&id) {
-                emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
-                return;
-            }
-            // The window waits for one of the two answers before it lets
-            // go of what was typed, so every outcome sends one.
-            match client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
-                Ok(r) if r.ok() => emit(serde_json::json!({ "type": "plugin-settings-saved", "id": id }).to_string()),
-                Ok(r) => {
-                    let v = r.json();
-                    if let Some(errs) = v.get("errors").filter(|e| e.is_object()) {
-                        emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
-                    } else {
-                        emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
-                        emit(toast("error", &r.error()));
-                    }
-                }
-                Err(e) => {
-                    emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
-                    emit(toast("error", &e.to_string()));
-                }
-            }
-        }
-        "prompt" => {
-            let req = value["req"].as_str().unwrap_or("").to_owned();
-            let path = value["path"].as_str().unwrap_or("").to_owned();
-            let dir_id = if path.is_empty() {
-                value["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned()
-            } else {
-                String::new()
-            };
-            if path.is_empty() && !crate::plugins::manifest::valid_id(&dir_id) {
-                emit(serde_json::json!({ "type": "plugin-prompt", "req": req, "error": "invalid plugin id" }).to_string());
-                return;
-            }
-            let mut body = value.clone();
-            if path.is_empty() {
-                body["id"] = serde_json::json!(dir_id);
-            }
-            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
-                Ok(r) if r.ok() => serde_json::json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path, "id": dir_id }),
-                Ok(r) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
-                Err(e) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
-            };
-            emit(ev.to_string());
-        }
-        "install" => {
-            let mut body = value;
-            let path = body["path"].as_str().unwrap_or("");
-            if path.is_empty() {
-                let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
-                if !crate::plugins::manifest::valid_id(&dir_id) {
-                    emit(toast("error", "invalid plugin id"));
-                    return;
-                }
-                body["id"] = serde_json::json!(dir_id);
-            }
-            match client::request("POST", "/kiri/plugins/install", Some(&body)) {
-                Ok(r) if r.ok() => {}
-                Ok(r) => emit(toast("error", &r.error())),
-                Err(e) => emit(toast("error", &e.to_string())),
-            }
-        }
-        "open" => {
-            let url = value["url"].as_str().unwrap_or("");
-            if !url.is_empty() && crate::plugins::is_safe_url(url) {
-                if let Ok(r) = client::request("GET", "/kiri/plugins", None) {
-                    if r.ok() {
-                        let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
-                            arr.iter().any(|p| {
-                                p["id"] == id
-                                    && crate::plugins::manifest::url_host(url).is_some_and(|h| {
-                                        // The page a setting says its value comes from: that exact
-                                        // address, on a public host. A plugin that is switched off
-                                        // still needs its key made, so this one doesn't ask for `on`.
-                                        setting_link(p, url, &h)
-                                            || (p["on"] == true
-                                                && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
-                                                    || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
-                                                    || plugin_share_host(p, &id, &h)))
-                                    })
-                            })
-                        });
-                        if allowed {
-                            open(url);
-                        }
-                    }
-                }
-            }
-        }
-        "activity" => {
-            let mut qs: Vec<String> = Vec::new();
-            if !id.is_empty() {
-                if !crate::plugins::manifest::valid_id(&id) {
-                    return;
-                }
-                qs.push(format!("id={id}"));
-            }
-            let filter = value.get("filter").and_then(serde_json::Value::as_str).filter(|s| matches!(*s, "all" | "http" | "problems"));
-            if let Some(f) = filter {
-                qs.push(format!("filter={f}"));
-            }
-            let offset = value.get("offset").and_then(serde_json::Value::as_u64).map(|n| n as usize);
-            if let Some(o) = offset {
-                qs.push(format!("offset={o}"));
-            }
-            let limit = value.get("limit").and_then(serde_json::Value::as_u64).map(|n| n as usize);
-            if let Some(l) = limit {
-                qs.push(format!("limit={l}"));
-            }
-            // Echoed back, so the window can tell which of its requests a reply answers.
-            let seq = value.get("seq").and_then(serde_json::Value::as_u64);
-            let path = if qs.is_empty() {
-                "/kiri/plugins/activity".to_owned()
-            } else {
-                format!("/kiri/plugins/activity?{}", qs.join("&"))
-            };
-            if let Ok(r) = client::request("GET", &path, None) {
-                if r.ok() {
-                    let j = r.json();
-                    emit(serde_json::json!({
-                        "type": "plugin-activity",
-                        "id": id,
-                        "filter": filter.unwrap_or("all"),
-                        "offset": j["offset"].as_u64().unwrap_or(0),
-                        "total": j["total"].as_u64(),
-                        "seq": seq,
-                        "counts": j["counts"],
-                        "lines": j["lines"],
-                    }).to_string());
-                }
-            }
-        }
-        "catalog" => {
-            if let Ok(r) = client::request("GET", "/kiri/plugins/catalog", None) {
-                if r.ok() {
-                    emit(serde_json::json!({ "type": "plugin-catalog", "plugins": r.json()["plugins"] }).to_string());
-                }
-            }
-        }
-        _ => {}
-    });
-}
-
-fn expect_ok(r: io::Result<client::Response>) -> io::Result<()> {
-    let r = r?;
-    if r.ok() { Ok(()) } else { Err(io::Error::other(r.error())) }
-}
-
 /// A container action's answer. Docker's 304 is "already so": Stop on a
 /// stopped container, or Start on a running one, as a second click while a
 /// stop waits its turn, or `docker` getting there first. Stop on a `--rm`
@@ -721,10 +528,6 @@ fn act(what: &str, result: io::Result<()>) {
         diag::warn!("action failed", action = what, error = e);
         emit(toast("error", &e.to_string()));
     }
-}
-
-fn path_escape(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~:/@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// Opens a URL, file or folder the way the system would on a double-click.
@@ -1073,6 +876,34 @@ pub(crate) fn set_linux_autostart_exec(config_dir: &std::path::Path, on: bool, e
     }
 }
 
+/// Opens `url` if plugin `id` may have the window open it.
+fn open_link(id: &str, url: &str) {
+    if !url.is_empty() && crate::plugins::is_safe_url(url) {
+        if let Ok(r) = client::request("GET", "/kiri/plugins", None) {
+            if r.ok() {
+                let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
+                    arr.iter().any(|p| {
+                        p["id"] == id
+                            && crate::plugins::manifest::url_host(url).is_some_and(|h| {
+                                // The page a setting says its value comes from: that exact
+                                // address, on a public host. A plugin that is switched off
+                                // still needs its key made, so this one doesn't ask for `on`.
+                                setting_link(p, url, &h)
+                                    || (p["on"] == true
+                                        && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
+                                            || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
+                                            || plugin_share_host(p, id, &h)))
+                            })
+                    })
+                });
+                if allowed {
+                    open(url);
+                }
+            }
+        }
+    }
+}
+
 /// `url` is, to the letter, the link one of plugin `p`'s settings declares, on a public host.
 fn setting_link(p: &serde_json::Value, url: &str, host: &str) -> bool {
     crate::plugins::manifest::public_host(host)
@@ -1393,69 +1224,16 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// In-memory `lastSeen` seeded once at startup so the AppKit main thread never
-/// reads `ui.json`, spawns `launchctl`, or takes the file lock in [`window_shown`].
+/// `lastSeen`, read from ui.json at startup (away.rs).
 #[cfg(target_os = "macos")]
-static LAST_SEEN: std::sync::Mutex<Option<Option<u64>>> = std::sync::Mutex::new(None);
-#[cfg(target_os = "macos")]
-static PENDING_LAST_SEEN: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-#[cfg(target_os = "macos")]
-static LAST_SEEN_SAVING: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "macos")]
-pub(super) fn seed_last_seen() {
-    static SEEDED: std::sync::Once = std::sync::Once::new();
-    SEEDED.call_once(|| {
-        let val = prefs_raw()["lastSeen"].as_u64();
-        let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(val);
-        }
-    });
+pub(super) fn last_seen() -> &'static away::LastSeen {
+    static SEEN: away::LastSeen = away::LastSeen::new();
+    SEEN.seed(|| prefs_raw()["lastSeen"].as_u64())
 }
 
 #[cfg(target_os = "macos")]
-fn current_last_seen() -> Option<u64> {
-    seed_last_seen();
-    LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flatten()
-}
-
-#[cfg(target_os = "macos")]
-fn swap_last_seen(now: u64) -> Option<u64> {
-    seed_last_seen();
-    let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prev = slot.flatten();
-    *slot = Some(Some(now));
-    prev
-}
-
-/// Persists `lastSeen` asynchronously through a coalescing single-flight worker
-/// so UI threads stay non-blocking and later timestamps never get overwritten by earlier ones.
-#[cfg(target_os = "macos")]
-fn enqueue_last_seen(now: u64) {
-    *PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
-    if LAST_SEEN_SAVING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if std::thread::Builder::new()
-        .name("kiri-last-seen".into())
-        .spawn(|| loop {
-            let next = PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            let Some(ts) = next else {
-                LAST_SEEN_SAVING.store(false, Ordering::Release);
-                if PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
-                    && !LAST_SEEN_SAVING.swap(true, Ordering::AcqRel)
-                {
-                    continue;
-                }
-                return;
-            };
-            save_last_seen(ts);
-        })
-        .is_err()
-    {
-        LAST_SEEN_SAVING.store(false, Ordering::Release);
-    }
+fn save_last_seen_soon(now: u64) {
+    last_seen().save_soon(now, save_last_seen, |f| std::thread::Builder::new().name("kiri-last-seen".into()).spawn(f).is_ok());
 }
 
 /// The window came on screen (mac.rs: at launch and in show_window). Keeps
@@ -1469,9 +1247,9 @@ pub(super) fn window_shown(page_kept: bool) {
         return;
     }
     let now = now_ms();
-    let before = swap_last_seen(now);
+    let before = last_seen().swap(now);
     let away = away::shown(before, now);
-    enqueue_last_seen(now);
+    save_last_seen_soon(now);
     if away && page_kept {
         std::thread::spawn(|| feed_check(false));
     }
@@ -1491,28 +1269,7 @@ fn save_last_seen(now: u64) {
     let Some(path) = prefs_path() else { return };
     // A first start is told apart before the file first exists.
     fresh();
-    save_last_seen_at(&path, now);
-}
-
-/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
-/// valid JSON object; leaves corrupted, unreadable, or non-object files untouched.
-#[cfg(target_os = "macos")]
-fn save_last_seen_at(path: &std::path::Path, now: u64) {
-    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
-    if let Some(e) = unlocked {
-        diag::warn!("lastSeen: saved without the file lock", error = e);
-    }
-    let mut all = match crate::star::read(path) {
-        Ok(v) => v,
-        Err(e) => {
-            diag::warn!("lastSeen: not saved so existing settings stay untouched", path = path.display(), error = e);
-            return;
-        }
-    };
-    all["lastSeen"] = now.into();
-    if let Err(e) = crate::star::write(path, &all) {
-        diag::warn!("lastSeen: could not write settings", path = path.display(), error = e);
-    }
+    away::save_at(&path, now, |m| diag::warn!("settings: the last time seen", detail = m));
 }
 
 /// An automatic check's `away`: the whole days since the window was last on
@@ -1526,13 +1283,13 @@ fn away_now() -> Option<u64> {
     }
     let p = prefs_raw();
     let now = now_ms();
-    let saved = current_last_seen().or_else(|| p["lastSeen"].as_u64());
+    let saved = last_seen().get().or_else(|| p["lastSeen"].as_u64());
     let days = away::days(away::since(saved, now), now);
     if !ON_SCREEN.load(Ordering::SeqCst) {
         return None;
     }
-    let _ = swap_last_seen(now);
-    enqueue_last_seen(now);
+    let _ = last_seen().swap(now);
+    save_last_seen_soon(now);
     days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
 }
 
@@ -1594,79 +1351,6 @@ fn registry_config(save: Option<serde_json::Value>) {
     emit(v.to_string());
 }
 
-/// Settings → Builds: whether `kiri build` uses Forge, Kiri's own build engine (the
-/// engine's setting, as `kiri builder use` sets it); with a value, switches
-/// it first.
-fn native_build(set: Option<bool>) {
-    if let Some(on) = set
-        && let Err(e) = expect_ok(client::request("POST", "/kiri/builder", Some(&serde_json::json!({"native": on}))))
-    {
-        emit(notice("error", &trf("Couldn't change the builder kiri build uses: {error}", &[("error", &e)])));
-    }
-    let mut v = client::get("/kiri/builder").unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
-    v["type"] = "nativebuild".into();
-    emit(v.to_string());
-}
-
-fn forge_check() {
-    match client::request("GET", "/kiri/builder/check", None) {
-        Ok(r) if r.ok() => {
-            let mut v = r.json();
-            let has_upd = v["update_available"].as_bool() == Some(true);
-            v["type"] = "forgecheck".into();
-            v["manual"] = true.into();
-            emit(v.to_string());
-            if has_upd {
-                native_build(None);
-            }
-        }
-        Ok(r) => emit(serde_json::json!({"type": "forgecheck", "manual": true, "error": r.error()}).to_string()),
-        Err(e) => emit(serde_json::json!({"type": "forgecheck", "manual": true, "error": e.to_string()}).to_string()),
-    }
-}
-
-/// Checks for a standalone `kiri-forge` update in the background without waking
-/// an idle VM or showing transient errors when the daemon isn't running.
-fn forge_check_bg(manual: bool) {
-    if !manual && (prefs()["updateAuto"] == false || crate::update::no_update_check_env()) {
-        return;
-    }
-    if let Ok(mut v) = client::get_background("/kiri/builder/check") {
-        let has_upd = v["update_available"].as_bool() == Some(true);
-        v["type"] = "forgecheck".into();
-        v["manual"] = manual.into();
-        emit(v.to_string());
-        if has_upd && let Ok(mut nv) = client::get_background("/kiri/builder") {
-            nv["type"] = "nativebuild".into();
-            emit(nv.to_string());
-        }
-    }
-}
-
-fn forge_update() {
-    let began = std::time::Instant::now();
-    match client::request("POST", "/kiri/builder/update", None) {
-        Ok(r) if r.ok() => {
-            let mut v = r.json();
-            let ver = v["updated_to"].as_str().or_else(|| v["forge"]["version"].as_str()).unwrap_or_default().to_owned();
-            v["type"] = "nativebuild".into();
-            emit(v.to_string());
-            emit(serde_json::json!({"type": "forgeupdated", "updated_to": ver, "ms": began.elapsed().as_millis() as u64}).to_string());
-            emit(notice("ok", &format!("Forge {ver} · {}", tr("Installed"))));
-        }
-        Ok(r) => {
-            let err = r.error();
-            emit(serde_json::json!({"type": "forgeupdated", "error": err}).to_string());
-            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
-        }
-        Err(e) => {
-            let err = e.to_string();
-            emit(serde_json::json!({"type": "forgeupdated", "error": err}).to_string());
-            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
-        }
-    }
-}
-
 /// Settings → Domains: reads (or moves, then reads) the routers' ports.
 fn router_ports(set: Option<serde_json::Value>) {
     if let Some(body) = set {
@@ -1698,40 +1382,6 @@ fn disk_usage() {
     let mut v = client::get_background("/kiri/disk-usage").unwrap_or_else(|_| serde_json::json!({}));
     v["type"] = "diskusage".into();
     emit(v.to_string());
-}
-
-/// Volumes view: reads each volume's disk usage asynchronously without waking
-/// a sleeping VM or blocking `refresh()`. Single-flight with coalesced re-run
-/// so repeated UI messages never accumulate background threads.
-fn spawn_volume_sizes() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    static RERUN: AtomicBool = AtomicBool::new(false);
-
-    if BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        RERUN.store(true, Ordering::Release);
-        return;
-    }
-    std::thread::spawn(|| {
-        struct Guard<'a>(&'a AtomicBool);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _guard = Guard(&BUSY);
-        loop {
-            RERUN.store(false, Ordering::Release);
-            let sizes = client::get_background("/kiri/volumes/sizes")
-                .ok()
-                .and_then(|v| v.get("sizes").filter(|s| s.is_object()).cloned())
-                .unwrap_or_else(|| serde_json::json!({}));
-            emit(serde_json::json!({"type": "volumesizes", "sizes": sizes}).to_string());
-            if !RERUN.swap(false, Ordering::AcqRel) {
-                break;
-            }
-        }
-    });
 }
 
 static BUILDS: crate::builds::singleflight::SingleFlight =
@@ -1929,25 +1579,6 @@ fn storage_prune(tx: Sender<Cmd>) {
     emit(ev.to_string());
     storage_status();
     let _ = tx.send(Cmd::Refresh);
-}
-
-fn builder_settings(save: Option<serde_json::Value>) {
-    if let Some(body) = save {
-        match client::request("POST", "/kiri/builder", Some(&body)) {
-            Ok(r) if r.ok() => {
-                let mut v = r.json();
-                v["type"] = "buildersettings".into();
-                emit(v.to_string());
-                emit(notice("ok", &tr("Builder settings saved")));
-                return;
-            }
-            Ok(r) => emit(notice("error", &trf("Could not save builder settings: {error}", &[("error", &r.error())]))),
-            Err(e) => emit(notice("error", &trf("Could not save builder settings: {error}", &[("error", &e)]))),
-        }
-    }
-    let mut v = client::get_background("/kiri/builder").unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
-    v["type"] = "buildersettings".into();
-    emit(v.to_string());
 }
 
 #[cfg(target_os = "macos")]
@@ -2215,7 +1846,7 @@ fn feed_check_inner(manual: bool) {
         emit(with_away(serde_json::json!({"type": "updateready", "version": v}), away));
         return;
     }
-    if !manual && (prefs()["updateAuto"] == false || crate::update::no_update_check_env()) {
+    if !manual && (prefs()["updateAuto"] == false || crate::version::no_update_check_env()) {
         return;
     }
     recheck::checked();
@@ -2421,17 +2052,6 @@ fn about() {
     );
 }
 
-/// Where a published port answers: `localhost:<port>`, the handy URL, noting
-/// that the bind is every interface (the default, as Docker's), or else the
-/// address it was bound to (`-p 127.0.0.1:8080:80`).
-fn published(b: &serde_json::Value) -> Option<String> {
-    let p = b["HostPort"].as_str()?;
-    Some(match b["HostIp"].as_str().unwrap_or("") {
-        "" | "0.0.0.0" | "::" => format!("localhost:{p} (all interfaces)"),
-        ip => format!("{ip}:{p}"),
-    })
-}
-
 /// Saves a container's ports and says where it is reachable now.
 fn set_ports(id: &str, ports: serde_json::Value) -> io::Result<()> {
     expect_ok(client::request("POST", &format!("/kiri/containers/{id}/ports"), Some(&serde_json::json!({"ports": ports}))))?;
@@ -2448,22 +2068,6 @@ fn set_ports(id: &str, ports: serde_json::Value) -> io::Result<()> {
     }
     let text = if now.is_empty() { tr("Ports removed") } else { trf("Ports saved: {ports}", &[("ports", &now.join(", "))]) };
     emit(notice("ok", &text));
-    Ok(())
-}
-
-/// A container's new environment. The engine keeps the container, files and
-/// all, and restarts it if it was running.
-fn set_env(id: &str, env: Vec<String>) -> io::Result<()> {
-    let r = client::request("POST", &format!("/kiri/containers/{id}/env"), Some(&serde_json::json!({"env": env})))?;
-    if r.status == 404 && !r.error().contains("No such container") {
-        return Err(io::Error::other("This engine can't change a container's environment yet. Restart the engine (Settings → Engine) and try again."));
-    }
-    expect_ok(Ok(r))?;
-    let info = client::get(&format!("/containers/{id}/json"))?;
-    let name = info["Name"].as_str().unwrap_or_default().trim_start_matches('/');
-    let text = if info["State"]["Running"].as_bool() == Some(true) { trf("{name} restarted with the new environment", &[("name", &name)]) } else { trf("{name} has the new environment", &[("name", &name)]) };
-    emit(notice("ok", &text));
-    emit(serde_json::json!({"type": "inspect", "id": id, "info": info}).to_string());
     Ok(())
 }
 
@@ -2766,23 +2370,6 @@ fn compose_cli() -> io::Result<std::process::Command> {
 /// The compose files opened in the window: ~/.kiri/compose.json.
 fn compose_store() -> Option<std::path::PathBuf> {
     state_dir().map(|d| d.join("compose.json"))
-}
-
-/// Looks up the brand logo for an image name like `bitnami/redis:7`: first by
-/// the whole repository path, then by its last component.
-fn brand(name: &str) -> Option<[&'static str; 2]> {
-    let name = name.split_once('@').map_or(name, |(n, _)| n);
-    let repo = match name.rfind(':') {
-        Some(i) if !name[i..].contains('/') => &name[..i],
-        _ => name,
-    };
-    let last = repo.rsplit('/').next().unwrap_or(repo);
-    let slug = [repo, last]
-        .into_iter()
-        .find_map(|key| brands::IMAGES.binary_search_by_key(&key, |(k, _)| k).ok().map(|i| brands::IMAGES[i].1))?;
-    let i = brands::BRANDS.binary_search_by_key(&slug, |(s, _, _)| s).ok()?;
-    let (_, hex, path) = brands::BRANDS[i];
-    Some([hex, path])
 }
 
 /// The "it's here" event after a pull: the name, how long it took and the
@@ -3186,15 +2773,15 @@ mod tests {
             let p = super::prefs();
             assert_eq!((p["lastSeen"].as_u64(), p["updateAway"].as_bool(), p["font"].as_str()), (Some(1_800_000_000_000), Some(false), Some("Georgia")), "the other settings stay");
 
-            // Corrupted or non-object ui.json must never be wiped by save_last_seen_at.
+            // Corrupted or non-object ui.json must never be wiped by away::save_at.
             let bad = dir.join("bad-ui.json");
             std::fs::write(&bad, b"not json").unwrap();
-            super::save_last_seen_at(&bad, 1_900_000_000_000);
+            super::away::save_at(&bad, 1_900_000_000_000, |_| {});
             assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
 
             let non_obj = dir.join("arr-ui.json");
             std::fs::write(&non_obj, b"[1,2]").unwrap();
-            super::save_last_seen_at(&non_obj, 1_900_000_000_000);
+            super::away::save_at(&non_obj, 1_900_000_000_000, |_| {});
             assert_eq!(std::fs::read(&non_obj).unwrap(), b"[1,2]");
 
             // Off-screen recheck must never emit away.

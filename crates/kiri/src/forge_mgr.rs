@@ -146,7 +146,7 @@ fn random_hex(bytes: usize) -> io::Result<String> {
     ring::rand::SystemRandom::new()
         .fill(&mut buf)
         .map_err(|_| io::Error::other("no random source"))?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(kiri_image::hex(&buf))
 }
 
 /// Managed directory where `kiri builder update` installs `bin/kiri-forge`.
@@ -300,7 +300,7 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::fdclean::close_extra_fds(&mut cmd);
-    let out = cmd.output().ok()?;
+    let out = crate::tools::once_written(|| cmd.output()).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -373,11 +373,6 @@ pub fn best_binary() -> Option<ForgeBinary> {
     resolve_binaries().0
 }
 
-#[allow(dead_code)]
-pub fn best_binary_path() -> Option<PathBuf> {
-    best_binary().map(|b| b.path)
-}
-
 /// Computes the worker Unix domain socket path for `state_dir`, falling back to
 /// a short `0700` directory in `/private/tmp` or `/tmp` when `state_dir` would
 /// overflow `sun_path`.
@@ -388,7 +383,7 @@ pub fn socket_path(state_dir: &Path) -> io::Result<PathBuf> {
     }
     let canon = state_dir.canonicalize().unwrap_or_else(|_| state_dir.to_path_buf());
     let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
-    let short_hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let short_hash: String = kiri_image::hex(&digest[..8]);
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let base = if cfg!(target_os = "macos") { Path::new("/private/tmp") } else { Path::new("/tmp") };
@@ -788,17 +783,6 @@ fn decode_hex(s: &str) -> io::Result<Vec<u8>> {
         .collect()
 }
 
-fn is_valid_version(v: &str) -> bool {
-    let s = v.strip_prefix('v').unwrap_or(v);
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (s, None),
-    };
-    let numeric = |seg: &str| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
-    let ident = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    !s.is_empty() && core.split('.').all(numeric) && pre.is_none_or(|p| p.split('.').all(ident))
-}
-
 fn validate_feed_or_download_url(url: &str, feed_override: Option<&str>) -> io::Result<()> {
     if url.starts_with("https://") {
         return Ok(());
@@ -832,7 +816,7 @@ pub fn fetch_latest_release() -> io::Result<ForgeRelease> {
     let mut rel: ForgeRelease = serde_json::from_slice(&body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{feed_url}: {e}")))?;
     rel.version = rel.version.trim().trim_start_matches('v').to_owned();
-    if !is_valid_version(&rel.version) {
+    if !crate::version::is_version(&rel.version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid kiri-forge release version {:?}", rel.version),
@@ -1606,7 +1590,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
     out.sync_all()?;
     drop(out);
 
-    let got_sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let got_sha: String = kiri_image::hex(&hasher.finalize());
     if !got_sha.eq_ignore_ascii_case(rel.sha256.trim()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1859,6 +1843,22 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Any child started while the binary is written has it open for a moment.
+    #[test]
+    fn a_forge_just_written_is_found_though_its_file_is_busy() {
+        let tmp = std::env::temp_dir().join(format!("kiri-forge-busy-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bin = write_mock_forge(&tmp, "f", "0.2.0");
+        let open = fs::OpenOptions::new().append(true).open(&bin).unwrap();
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(open);
+        });
+        assert_eq!(probe_binary_uncached(&bin).map(|b| b.version).as_deref(), Some("0.2.0"));
+        child.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn picks_highest_version_and_verifies_ed25519_signed_update_while_refusing_unsigned() {
         let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1878,10 +1878,10 @@ mod tests {
 
         let script = b"#!/bin/sh\nif [ \"$1\" = \"version\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"name\":\"kiri-forge\",\"version\":\"0.3.2\",\"protocol\":1}\\n'\n  exit 0\nfi\nexit 1\n";
         let archive = make_tgz("bin/kiri-forge", script);
-        let sha256: String = Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
+        let sha256: String = kiri_image::hex(&Sha256::digest(&archive));
         let good_sig = b64::encode(kp.sign(&archive).as_ref());
         let bad_sig = b64::encode(other_kp.sign(&archive).as_ref());
-        let pub_hex: String = kp.public_key().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let pub_hex: String = kiri_image::hex(kp.public_key().as_ref());
 
         // Placeholder port patched via two-step listener or relative URL — let's bind feed server with exact port:
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2229,11 +2229,11 @@ aZpjwjTqlQim0SoR4FehVGlZ
         let rng = ring::rand::SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_hex: String = kp.public_key().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let pub_hex: String = kiri_image::hex(kp.public_key().as_ref());
 
         let script = b"#!/bin/sh\nif [ \"$1\" = \"version\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"name\":\"kiri-forge\",\"version\":\"0.4.1\",\"protocol\":1}\\n'\n  exit 0\nfi\nexit 1\n";
         let archive = make_tgz("bin/kiri-forge", script);
-        let sha256: String = Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
+        let sha256: String = kiri_image::hex(&Sha256::digest(&archive));
         let sig = b64::encode(kp.sign(&archive).as_ref());
 
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();

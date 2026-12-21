@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -52,9 +52,9 @@ pub fn start(id: &str, dir: &Path, token: &str, uid: u32, gid: u32, mode: u32) -
         sys::check(libc::chown(c.as_ptr(), uid, gid) as _, "ssh socket owner")?;
         sys::check(libc::chmod(c.as_ptr(), (mode & 0o7777) as libc::mode_t) as _, "ssh socket mode")?;
     }
-    let (r, w) = pipe()?;
+    let (r, w) = sys::pipe()?;
     // the child says on this whether it closed the agent's descriptors
-    let (ready_r, ready_w) = pipe()?;
+    let (ready_r, ready_w) = sys::pipe()?;
     let line = format!("{token}\n");
     let ranges = sys::close_ranges(&[listener.as_raw_fd(), r.as_raw_fd(), ready_w.as_raw_fd()]);
     // SAFETY: the agent is single-threaded, so the child is a consistent
@@ -63,7 +63,7 @@ pub fn start(id: &str, dir: &Path, token: &str, uid: u32, gid: u32, mode: u32) -
         0 => {
             drop(w);
             drop(ready_r);
-            let ok = only_fds(&ranges);
+            let ok = sys::close_fds(&ranges);
             let b = [if ok { b'1' } else { b'0' }];
             // SAFETY: one byte to the parent on a pipe this child holds.
             unsafe { libc::write(ready_w.as_raw_fd(), b.as_ptr().cast(), 1) };
@@ -111,53 +111,6 @@ pub fn start(id: &str, dir: &Path, token: &str, uid: u32, gid: u32, mode: u32) -
 /// or it was removed.
 pub fn forget(id: &str) {
     ALIVE.with(|a| a.borrow_mut().remove(id));
-}
-
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut p = [0; 2];
-    // SAFETY: pipe2 fills two descriptors, owned immediately.
-    sys::check(unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } as _, "pipe")?;
-    // SAFETY: fresh descriptors from pipe2.
-    Ok(unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) })
-}
-
-/// Closes every descriptor above 2 in `ranges` (from `sys::close_ranges`,
-/// made before the fork): the child must hold none of the agent's
-/// (another container's pipes, the agent's own sockets). Without
-/// close_range (before Linux 5.9) each one up to the highest open is
-/// closed. False when that cannot be done or found: the caller then does
-/// not serve.
-fn only_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
-    for &(first, last) in ranges {
-        // SAFETY: closing descriptors of this process, which owns no Rust
-        // object for them any more (the child never returns).
-        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } == 0 {
-            continue;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
-            return false;
-        }
-        let Some(high) = highest_fd() else { return false };
-        for fd in first..=last.min(high) {
-            // SAFETY: as above; EBADF for one not open is fine.
-            unsafe { libc::close(fd as RawFd) };
-        }
-    }
-    true
-}
-
-/// The highest descriptor that may be open: from /proc/self/fd, else the
-/// descriptor limit.
-fn highest_fd() -> Option<libc::c_uint> {
-    if let Ok(list) = std::fs::read_dir("/proc/self/fd") {
-        return list.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok())).max();
-    }
-    // SAFETY: getrlimit into a local struct.
-    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
-        return None;
-    }
-    libc::c_uint::try_from(rl.rlim_cur).ok()
 }
 
 /// Connections relayed at once for one step, at most: each takes two
@@ -271,7 +224,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let host = dir.join("host");
         let host_l = UnixListener::bind(&host).unwrap();
-        let (r, w) = pipe().unwrap();
+        let (r, w) = sys::pipe().unwrap();
         let hp = host.clone();
         let server = std::thread::spawn(move || serve(&listener, &r, b"0123456789abcdef0123456789abcdef\n", std::sync::Arc::new(move || Ok(UnixStream::connect(&hp)?.into()))));
         let echo = std::thread::spawn(move || {
@@ -329,7 +282,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         // a connection that waits: the listener stays readable throughout
         let _pending = UnixStream::connect(&sock).unwrap();
-        let (r, w) = pipe().unwrap();
+        let (r, w) = sys::pipe().unwrap();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = std::sync::Arc::clone(&calls);
         let server = std::thread::spawn(move || {
@@ -354,14 +307,14 @@ mod tests {
     /// it cannot list them.
     #[test]
     fn the_child_keeps_only_its_own_descriptors() {
-        let (keep_r, keep_w) = pipe().unwrap();
-        let (other_r, other_w) = pipe().unwrap();
+        let (keep_r, keep_w) = sys::pipe().unwrap();
+        let (other_r, other_w) = sys::pipe().unwrap();
         let ranges = sys::close_ranges(&[keep_w.as_raw_fd()]);
         // SAFETY: the child only makes syscalls on descriptors it holds
         // (and, without close_range, reads /proc) then leaves with _exit.
         match unsafe { libc::fork() } {
             0 => {
-                let ok = only_fds(&ranges);
+                let ok = sys::close_fds(&ranges);
                 // SAFETY: F_GETFD on descriptors that must be closed.
                 let gone = unsafe { libc::fcntl(other_r.as_raw_fd(), libc::F_GETFD) == -1 && libc::fcntl(other_w.as_raw_fd(), libc::F_GETFD) == -1 && libc::fcntl(keep_r.as_raw_fd(), libc::F_GETFD) == -1 };
                 let b = [if ok && gone { b'1' } else { b'0' }];
@@ -395,7 +348,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("s");
         let listener = UnixListener::bind(&sock).unwrap();
-        let (r, w) = pipe().unwrap();
+        let (r, w) = sys::pipe().unwrap();
         let dials = std::sync::Arc::new(AtomicUsize::new(0));
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));

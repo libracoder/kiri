@@ -23,10 +23,10 @@
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::{HashMap, HashSet};
-    use std::fs::{DirBuilder, File, OpenOptions};
-    use std::io::{self, Read};
+    use std::fs::{File, OpenOptions};
+    use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +35,8 @@ mod imp {
 
     use kiri_api_proto::runtime::v1 as pb;
     use kiri_proto::{
-        DAEMON_LOCK_FILE, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperInventoryEntry, KeeperProtocolMismatch,
+        DAEMON_LOCK_FILE, KEEPER_CTL_SOCK_FILE as CTL_SOCK_FILE, KEEPER_LOCK_FILE as LOCK_FILE, KEEPER_PROTOCOL,
+        KEEPER_RECORD_FILE as RECORD_FILE, KEEPER_ROOT, MAX_KEEPER_RECORD_BYTES, KeeperInventoryEntry, KeeperProtocolMismatch,
         KeeperRecord, check_keeper_protocol, is_valid_pod_id,
     };
     use serde_json::{Value, json};
@@ -45,12 +46,9 @@ mod imp {
     use crate::daemon::engine::Engine;
     use crate::daemon::keeperlink::{KeeperEvent, KeeperLink};
     use crate::daemon::vmlink::LinkId;
+    pub use kiri_common::proc::starttime as proc_starttime;
 
-    const LOCK_FILE: &str = "lock";
-    const RECORD_FILE: &str = "keeper";
-    const CTL_SOCK_FILE: &str = "ctl.sock";
     const PROCS_DIR: &str = "procs";
-    const MAX_RECORD_BYTES: usize = 16 * 1024;
     const CONNECT_IO_TIMEOUT: Duration = Duration::from_secs(10);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
     const PENDING_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -1411,33 +1409,8 @@ mod imp {
     }
 
     pub fn read_record(dir: &Path) -> io::Result<Option<KeeperRecord>> {
-        let path = dir.join(RECORD_FILE);
-        let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let mut buf = Vec::new();
-        f.take((MAX_RECORD_BYTES + 1) as u64).read_to_end(&mut buf)?;
-        if buf.len() > MAX_RECORD_BYTES {
-            return Ok(None);
-        }
-        let Ok(text) = std::str::from_utf8(&buf) else { return Ok(None) };
-        Ok(KeeperRecord::parse(text))
-    }
-
-    pub fn proc_starttime(pid: u32) -> Option<u64> {
-        if pid == 0 {
-            return None;
-        }
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let tail = stat.rsplit_once(')')?.1;
-        let mut fields = tail.split_whitespace();
-        let state = fields.next()?;
-        if matches!(state, "Z" | "X" | "x") {
-            return None;
-        }
-        fields.nth(18)?.parse().ok()
+        let text = kiri_common::smallfile::read_text(&dir.join(RECORD_FILE), libc::O_NOFOLLOW | libc::O_CLOEXEC, MAX_KEEPER_RECORD_BYTES)?;
+        Ok(text.and_then(|t| KeeperRecord::parse(&t)))
     }
 
     pub fn pods_data_root() -> PathBuf {
@@ -1468,31 +1441,15 @@ mod imp {
     }
 
     fn ensure_keeper_root(root: &Path) -> io::Result<()> {
-        match DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        let md = std::fs::symlink_metadata(root)?;
-        if !md.file_type().is_dir() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a directory", root.display())));
-        }
         // SAFETY: geteuid has no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if md.uid() != euid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{}: owned by uid {}, expected {euid}", root.display(), md.uid()),
-            ));
-        }
-        if md.mode() & 0o077 != 0 {
-            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+        kiri_common::proc::ensure_private_dir(root, unsafe { libc::geteuid() })
     }
 
     #[cfg(test)]
     mod tests {
+        use std::fs::DirBuilder;
+        use std::os::unix::fs::DirBuilderExt;
+
         use super::*;
         use std::os::unix::net::UnixListener;
 
