@@ -1,9 +1,12 @@
 //! Descriptor hygiene for long-lived and helper child processes spawned by the
 //! daemon (#1089): marks every file descriptor above `stderr` (`>= 3`)
-//! `FD_CLOEXEC` between `fork` and `exec`, without closing Rust's own internal
-//! `CLOEXEC_MSG_FOOTER` error pipe before `execvp` runs.
+//! `FD_CLOEXEC` before `exec` without closing Rust's own internal
+//! `CLOEXEC_MSG_FOOTER` error pipe before `execvp` runs. On macOS this runs in
+//! the parent before `posix_spawnp` so `Command::spawn` does not fall back to
+//! `fork()`. Elsewhere it runs in `pre_exec` between `fork` and `exec`.
 
 use std::os::fd::RawFd;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
@@ -33,6 +36,23 @@ fn snapshot_open_fds_above_stderr() -> Vec<RawFd> {
 
 /// Ensures the spawned child closes every inherited file descriptor `>= 3` at
 /// `exec`, even if a descriptor in the parent was opened without `FD_CLOEXEC`.
+#[cfg(target_os = "macos")]
+pub fn close_extra_fds(_cmd: &mut Command) {
+    // On macOS, registering `CommandExt::pre_exec` disables Rust std's
+    // `posix_spawnp` path and forces `fork()`, which can segfault in
+    // `Network.framework`'s atfork child handler (`nw_settings_child_has_forked`
+    // -> `NEFlowDirectorDestroy` -> `_os_log_preferences_refresh`). Marking
+    // descriptors `FD_CLOEXEC` in the parent before spawning keeps
+    // `posix_spawnp` while preventing descriptor leaks across exec.
+    for fd in snapshot_open_fds_above_stderr() {
+        // SAFETY: setting FD_CLOEXEC does not close descriptors in the parent.
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn close_extra_fds(cmd: &mut Command) {
     let open_fds = snapshot_open_fds_above_stderr();
     let sweep_to = open_fds
@@ -171,8 +191,12 @@ mod tests {
         close_extra_fds(&mut cmd);
         let mut child = cmd.spawn().expect("spawn sleep");
 
+        #[cfg(not(target_os = "macos"))]
         // Parent's own descriptors were not mutated across fork.
         assert_eq!(unsafe { libc::fcntl(low_sock.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        #[cfg(target_os = "macos")]
+        // On macOS, close_extra_fds marks parent descriptors FD_CLOEXEC to avoid pre_exec/fork.
+        assert_ne!(unsafe { libc::fcntl(low_sock.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
 
         // Close parent copies while the child stays alive: both ports must be free immediately.
         drop(low_sock);
