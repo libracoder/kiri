@@ -230,4 +230,37 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert_eq!(out, "hello-stdio\n");
     }
+
+    #[test]
+    fn close_extra_fds_marks_parent_fds_cloexec_on_macos_without_pre_exec() {
+        // Run in an isolated subprocess because raw_uncloexec_listener strips FD_CLOEXEC.
+        const CHILD: &str = "KIRI_TEST_FDCLEAN_MACOS_NO_PRE_EXEC";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fdclean::tests::close_extra_fds_marks_parent_fds_cloexec_on_macos_without_pre_exec",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (sock, _port) = raw_uncloexec_listener();
+        let mut cmd = Command::new("/usr/bin/true");
+        close_extra_fds(&mut cmd);
+
+        // Before spawn() is even called: on macOS, close_extra_fds must have already
+        // marked open FDs >= 3 with FD_CLOEXEC in the parent (avoiding pre_exec/fork).
+        // On non-macOS Unix, it defers to pre_exec so parent FDs stay untouched.
+        let flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "fcntl(F_GETFD) failed");
+        #[cfg(target_os = "macos")]
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "macOS must mark parent FD_CLOEXEC directly instead of using pre_exec/fork");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "non-macOS defers FD_CLOEXEC to pre_exec");
+    }
 }
