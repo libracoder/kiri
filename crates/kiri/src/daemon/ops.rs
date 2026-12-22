@@ -1098,7 +1098,9 @@ mod events_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Docker fuzzy-matches these filters: a prefix of the actor's ID or name, within the filter's own type.
+    /// Kiri matches container, network, volume and daemon filters against prefixes
+    /// of the actor's ID or name (as in Docker's fuzzy match), while keeping each
+    /// filter scoped to its own event type.
     #[test]
     fn events_name_filters_match_prefixes_like_docker() {
         use super::event_matches;
@@ -1117,10 +1119,10 @@ mod events_tests {
             (typ, ev)
         });
         for (typ, ev) in &actors {
-            for value in ["web-front", "web-", "0123abcd", "0123"] {
+            for value in ["web-front", "web-", "0123abcd", "0123", ""] {
                 assert!(matches(typ, value, ev), "{typ}={value}");
             }
-            for value in ["front", "abcd", "web-front-2"] {
+            for value in ["front", "abcd", "web-front-2", "/web-front", "Web-"] {
                 assert!(!matches(typ, value, ev), "{typ}={value}");
             }
             for (other, _) in actors.iter().filter(|(other, _)| other != typ) {
@@ -1130,7 +1132,9 @@ mod events_tests {
         // A volume's ID is its name, and its events carry no `name` attribute.
         let volume = json!({"Type": "volume", "Action": "create", "Actor": {"ID": "pgdata", "Attributes": {"driver": "local"}}});
         assert!(matches("volume", "pg", &volume));
+        assert!(matches("volume", "", &volume));
         assert!(!matches("volume", "data", &volume));
+        assert!(!matches("volume", "Pg", &volume));
         // `image` stays exact.
         assert!(!matches("image", "busy", &actors[0].1));
     }
