@@ -811,9 +811,25 @@ fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Er
 }
 
 /// Seconds since the epoch, from `--since`/`--until` (the CLI sends
-/// `1700000000.000000000`).
+/// `1700000000.000000000`). A signed fraction is no `f64`, but Docker takes it.
 fn epoch(v: Option<&str>) -> Option<f64> {
-    v.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
+    v.filter(|s| !s.is_empty())
+        .and_then(|s| s.parse().ok())
+        .or_else(|| epoch_nanos(v).map(|n| n as f64 / 1e9))
+}
+
+/// The same bound in whole nanoseconds, which an `f64` cannot tell apart.
+/// Docker reads the fraction as a signed integer and scales it by its length,
+/// sign included, so `.+5` is .05; -1 seconds is a bound that was not given.
+fn epoch_nanos(v: Option<&str>) -> Option<i128> {
+    const NANOS_PER_SEC: i128 = 1_000_000_000;
+    let v = v?;
+    let (secs, frac) = v.split_once('.').unwrap_or((v, "0"));
+    let secs = secs.parse::<i64>().ok().filter(|s| *s != -1)?;
+    let value = frac.parse::<i64>().ok()? as f64;
+    // Docker scales the fraction as a float, which rounds a long one.
+    let nanos = (value * 10_f64.powi(9 - i32::try_from(frac.len()).ok()?)) as i128;
+    Some(i128::from(secs) * NANOS_PER_SEC + nanos)
 }
 
 /// Strips any tag or digest from an image reference and drops canonical Docker Hub
@@ -909,8 +925,21 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
             return Ok(Next::KeepAlive);
         }
     };
-    let since = epoch(req.query("since"));
-    let until = epoch(req.query("until"));
+    let (raw_since, raw_until) = (req.query("since"), req.query("until"));
+    if let (Some(s), Some(u)) = (raw_since, raw_until)
+        && let (Some(from), Some(to)) = (epoch_nanos(raw_since), epoch_nanos(raw_until))
+        && from > to
+    {
+        error(
+            w,
+            Error::BadRequest(format!(
+                "`since` time ({s}) cannot be after `until` time ({u})"
+            )),
+        )?;
+        return Ok(Next::KeepAlive);
+    }
+    let since = epoch(raw_since);
+    let until = epoch(raw_until);
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let (recent, rx) = engine.subscribe();
     http::begin_stream(w, 200, "application/json")?;
@@ -957,6 +986,97 @@ mod events_tests {
         v.into_iter()
             .map(|e| e["Actor"]["ID"].as_str().unwrap())
             .collect()
+    }
+
+    /// `GET /events` answers 400 when `since` is after `until`, to the
+    /// nanosecond, as Docker does; every other pair of bounds still streams.
+    #[test]
+    fn events_time_range_that_ends_before_it_starts_is_a_bad_request() {
+        use super::{Request, events};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let root = std::env::temp_dir().join(format!("kiri-events-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let ask = |query: &[(&str, &str)]| {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            // Without `until` the stream is live: it ends once the client is gone.
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            events(
+                &Request::internal("GET", "/events", query, Vec::new()),
+                &engine,
+                &mut server,
+            )
+            .unwrap();
+            drop(server);
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        for (since, until) in [
+            ("1700000001", "1700000000"),
+            ("1700000000.000000001", "1700000000.000000000"),
+            ("1700000000.000000001", "1700000000"),
+            ("1700000000.5", "1700000000.499999999"),
+            // Docker counts a fraction's sign as a digit: these are .05 and -.05.
+            ("1700000000.1", "1700000000.+5"),
+            ("1700000000", "1700000000.-5"),
+            ("1700000000.0000000010000", "1700000000"),
+            // Docker rounds a long fraction up to the next whole second.
+            ("1700000000.999999999999999999", "1700000000.999999999"),
+        ] {
+            let answer = ask(&[("since", since), ("until", until)]);
+            assert!(
+                answer.starts_with("HTTP/1.1 400 "),
+                "{since} {until}: {answer}"
+            );
+            let message = format!("`since` time ({since}) cannot be after `until` time ({until})");
+            assert!(answer.contains(&message), "{answer}");
+        }
+        for query in [
+            &[("since", "1700000000"), ("until", "1700000000.000000000")][..],
+            &[("since", "1700000000"), ("until", "1700000001")],
+            &[
+                ("since", "1700000000.000000000"),
+                ("until", "1700000000.000000001"),
+            ],
+            &[("since", "1700000000.05"), ("until", "1700000000.5")],
+            // Digits past the nanosecond do not count, however many there are.
+            &[
+                (
+                    "since",
+                    "1700000000.00000000000000000000000000000000000000000000000001",
+                ),
+                ("until", "1700000000"),
+            ],
+            &[
+                ("since", "1700000001"),
+                ("until", "1700000000.999999999999999999"),
+            ],
+            &[("since", "1700000000")],
+            &[("until", "1700000000")],
+            &[("since", ""), ("until", "1700000000")],
+            // Docker reads -1 as a bound that was not given.
+            &[("since", "1700000000"), ("until", "-1")],
+        ] {
+            let answer = ask(query);
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{query:?}: {answer}");
+        }
+        // A signed fraction still bounds the stream: it ends by itself, with
+        // the last chunk, instead of staying open until the client hangs up.
+        for (since, until) in [
+            ("1700000000.+5", "1700000000.1"),
+            ("1700000000", "1700000000.+5"),
+            ("1700000000.-5", "1700000000.-5"),
+        ] {
+            let answer = ask(&[("since", since), ("until", until)]);
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert!(answer.ends_with("0\r\n\r\n"), "{since} {until}: {answer}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `docker events --until` alone replays the kept events up to it, as
