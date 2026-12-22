@@ -957,3 +957,5 @@ crates/kiri/src/daemon/gpu_bridge.rs::inference_server_probe_discovers_loopback_
 crates/kiri/src/dra_plugin.rs::dra_plugin_handles_registration_prepare_checkpoint_and_unprepare	#356	Built-in Kubernetes 1.37 DRA kubelet plugin must handle Registration, NodePrepareResources, atomic checkpoint reload, and NodeUnprepareResources
 crates/kiri/src/dra_plugin.rs::dra_manifest_parses_cleanly_as_valid_yaml_documents	#356	kiri gpu dra-manifest must emit valid multi-document Kubernetes DRA DeviceClass and ResourceSlice YAML without stripped indentation
 tests/ui/gpu.js	#356	Settings GPU tab must ship with macOS, Windows, and Linux parity and wire toggle, live GPU test, inference server detection, and DRA commands
+connect-twice-created	#1569	Connecting a created container to a network it was already on answered 409, where Docker succeeds, so Testcontainers exposeHostPorts failed
+crates/kiri/src/daemon/engine.rs::connecting_a_stopped_container_to_its_network_again_changes_nothing	#1569	A container that is not running, connected again to a network it is on, must stay as it was, without an event; a running one is still refused
