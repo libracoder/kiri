@@ -944,6 +944,15 @@ fn valid_wsl_device_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
+/// The name of the whole GPU in the distro's own CDI specs, which then say how a
+/// container gets it, as they do for Docker. A spec that cannot be applied (one
+/// whose hooks Kiri does not run) leaves the request to the built-in edits.
+fn whole_gpu_in_specs(driver: &str, spec_dirs: &[PathBuf]) -> Option<String> {
+    let registry = cdi::Registry::load_in(spec_dirs).ok()?;
+    let name = format!("{}=all", driver_kind(driver).unwrap_or("nvidia.com/gpu"));
+    registry.resolve(std::slice::from_ref(&name)).is_ok().then_some(name)
+}
+
 fn resolve_wsl2(
     cdi_from_devices: &[String],
     requests: &[Value],
@@ -982,6 +991,12 @@ fn resolve_wsl2(
         }
         if r.count == 0 && r.device_ids.is_empty() {
             return Err("invalid GPU device request: specify Count or DeviceIDs".to_owned());
+        }
+        if (r.count == -1 || r.device_ids.iter().any(|id| id == "all"))
+            && let Some(name) = whole_gpu_in_specs(&r.driver, spec_dirs)
+        {
+            explicit_cdi.push(name);
+            continue;
         }
         want_dxg = true;
         if r.count == -1 {
@@ -1983,6 +1998,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("/dev/dxg"), "{err}");
+    }
+
+    #[test]
+    fn wsl2_leaves_the_whole_gpu_to_a_usable_spec_of_the_distros() {
+        let dir = std::env::temp_dir().join(format!("kiri-wsl-spec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = Target::Wsl2 { dxg_exists: true, wsl_lib_exists: true, spec_dirs: vec![dir.clone()] };
+        let ask = |count: i64| {
+            let body = json!({"DeviceRequests": [{"Driver": "", "Count": count, "Capabilities": [["gpu"]]}]});
+            resolve_request(&body, false, &target).unwrap()
+        };
+        let spec = |hooks: &str| {
+            let text = format!(
+                "cdiVersion: \"0.5.0\"\nkind: nvidia.com/gpu\ndevices:\n  - name: all\n    containerEdits:\n      deviceNodes:\n        - path: /dev/null\ncontainerEdits:\n  env:\n    - DRIVER_AT=/usr/lib/wsl/lib\n  mounts:\n    - hostPath: /etc\n      containerPath: /usr/bin/nvidia-smi\n      options: [ro, nosuid, nodev, bind]\n{hooks}"
+            );
+            fs::write(dir.join("gpu.yaml"), text).unwrap();
+        };
+        let path = |edits: &GpuEdits| !edits.env_append_path.is_empty();
+
+        assert!(path(&ask(-1)), "no spec: the built-in edits");
+        spec("");
+        let all = ask(-1);
+        assert!(all.env.contains(&"DRIVER_AT=/usr/lib/wsl/lib".to_owned()), "{all:?}");
+        assert!(all.mounts.iter().any(|m| m.contains("/usr/bin/nvidia-smi")), "{all:?}");
+        assert!(!path(&all), "the spec says it all: {all:?}");
+        assert!(path(&ask(1)), "a part of the GPU is not in the spec");
+        spec("  hooks:\n    - hookName: createContainer\n      path: /usr/bin/nvidia-cdi-hook\n");
+        assert!(path(&ask(-1)), "a spec with hooks is not applied");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
