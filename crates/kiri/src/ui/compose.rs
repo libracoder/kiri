@@ -17,7 +17,7 @@
 //! hands to [`open_file`]. Those are kept in Kiri's state folder
 //! (compose.json), so a project that has never run is listed too.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -925,7 +925,7 @@ pub fn included_in(p: &Project, draft: Option<&str>) -> (Vec<PathBuf>, Vec<PathB
     let (mut files, mut envs) = (Vec::<PathBuf>::new(), Vec::<PathBuf>::new());
     let first = p.files.first().map(PathBuf::from);
     let mut todo: Vec<(PathBuf, usize)> = p.files.iter().map(|f| (PathBuf::from(f), 0)).collect();
-    let mut seen: BTreeSet<PathBuf> = todo.iter().map(|(f, _)| f.clone()).collect();
+    let mut seen: HashSet<PathBuf> = todo.iter().map(|(f, _)| f.clone()).collect();
     while let Some((f, depth)) = todo.pop() {
         let edited = draft.filter(|_| depth == 0 && first.as_ref() == Some(&f));
         if depth >= 16 || (edited.is_none() && !local_file(&f)) {

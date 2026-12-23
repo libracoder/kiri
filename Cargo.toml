@@ -36,5 +36,12 @@ lto = "off"
 codegen-units = 16
 incremental = true
 
+[profile.fast-release]
+inherits = "release"
+opt-level = 2
+codegen-units = 256
+lto = false
+incremental = true
+
 [profile.dev]
 panic = "abort"
