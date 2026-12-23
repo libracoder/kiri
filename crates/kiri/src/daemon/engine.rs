@@ -15189,26 +15189,36 @@ mod leave_first_network_tests {
 
     /// Connecting a container that is not running to a network it is already
     /// on succeeds and changes nothing, as with Docker: Testcontainers does
-    /// so for its `exposeHostPorts`. A running one is still refused.
+    /// so for its `exposeHostPorts`. A running or paused one is still refused.
     #[test]
     fn connecting_a_stopped_container_to_its_network_again_changes_nothing() {
-        let (engine, id, dir) = engine("again", &[("probe-net", false)]);
-        connect(&engine, "probe-net", &id, &["web"], "");
-        let again = |net: &str| engine.connect(net, &id, vec!["other".into()], String::new(), String::new(), String::new());
+        let (engine, id, dir) = engine("connect-stopped-again", &[("probe-net", false)]);
+        connect(&engine, "probe-net", &id, &["web"], "10.98.0.10");
+        let again_bridge = || engine.connect("bridge", &id, Vec::new(), String::new(), String::new(), String::new());
+        let again_custom = || engine.connect("probe-net", &id, vec!["other".into()], "10.98.0.20".into(), String::new(), String::new());
         let (_, events) = engine.subscribe();
         for status in [Status::Created, Status::Exited] {
             engine.lock().containers.get_mut(&id).unwrap().status = status;
-            again("bridge").unwrap();
-            again("probe-net").unwrap();
+            again_bridge().unwrap();
+            again_custom().unwrap();
             let s = spec(&engine, &id);
             assert_eq!(s.network_mode, "bridge");
             assert!(s.aliases.is_empty(), "{:?}", s.aliases);
-            assert_eq!(s.extra_networks.iter().map(|x| (x.name.as_str(), x.aliases.as_slice())).collect::<Vec<_>>(), [("probe-net", &["web".to_owned()][..])]);
+            assert_eq!(
+                s.extra_networks
+                    .iter()
+                    .map(|x| (x.name.as_str(), x.aliases.as_slice(), x.ipv4_address.as_str()))
+                    .collect::<Vec<_>>(),
+                [("probe-net", &["web".to_owned()][..], "10.98.0.10")]
+            );
         }
         assert_eq!(events.try_iter().filter(|e| e["Type"] == "network").count(), 0);
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
-        assert!(matches!(again("bridge"), Err(Error::Conflict(_))));
-        assert!(matches!(again("probe-net"), Err(Error::Conflict(_))));
+        assert!(matches!(again_bridge(), Err(Error::Conflict(_))));
+        assert!(matches!(again_custom(), Err(Error::Conflict(_))));
+        engine.lock().containers.get_mut(&id).unwrap().paused = true;
+        assert!(matches!(again_custom(), Err(Error::Conflict(_))));
+        engine.lock().containers.get_mut(&id).unwrap().paused = false;
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
         done(engine, dir);
     }
