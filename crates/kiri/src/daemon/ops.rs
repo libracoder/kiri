@@ -811,25 +811,21 @@ fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Er
 }
 
 /// Seconds since the epoch, from `--since`/`--until` (the CLI sends
-/// `1700000000.000000000`). A signed fraction is no `f64`, but Docker takes it.
+/// `1700000000.000000000`).
 fn epoch(v: Option<&str>) -> Option<f64> {
-    v.filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok())
-        .or_else(|| epoch_nanos(v).map(|n| n as f64 / 1e9))
+    v.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
 }
 
-/// The same bound in whole nanoseconds, which an `f64` cannot tell apart.
-/// Docker reads the fraction as a signed integer and scales it by its length,
-/// sign included, so `.+5` is .05; -1 seconds is a bound that was not given.
-fn epoch_nanos(v: Option<&str>) -> Option<i128> {
-    const NANOS_PER_SEC: i128 = 1_000_000_000;
-    let v = v?;
-    let (secs, frac) = v.split_once('.').unwrap_or((v, "0"));
-    let secs = secs.parse::<i64>().ok().filter(|s| *s != -1)?;
-    let value = frac.parse::<i64>().ok()? as f64;
-    // Docker scales the fraction as a float, which rounds a long one.
-    let nanos = (value * 10_f64.powi(9 - i32::try_from(frac.len()).ok()?)) as i128;
-    Some(i128::from(secs) * NANOS_PER_SEC + nanos)
+/// The same bound as whole seconds and nanoseconds, which an `f64` cannot tell
+/// apart. Digits past the ninth are dropped; -1 is a bound that was not given.
+fn epoch_nanos(value: &str) -> Option<(i64, u32)> {
+    let (secs, frac) = value.split_once('.').unwrap_or((value, "0"));
+    let secs = secs.parse().ok().filter(|s| *s != -1)?;
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = frac.bytes().chain(std::iter::repeat(b'0')).take(9);
+    Some((secs, digits.fold(0, |n, b| n * 10 + u32::from(b - b'0'))))
 }
 
 /// Strips any tag or digest from an image reference and drops canonical Docker Hub
@@ -927,7 +923,7 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
     };
     let (raw_since, raw_until) = (req.query("since"), req.query("until"));
     if let (Some(s), Some(u)) = (raw_since, raw_until)
-        && let (Some(from), Some(to)) = (epoch_nanos(raw_since), epoch_nanos(raw_until))
+        && let (Some(from), Some(to)) = (epoch_nanos(s), epoch_nanos(u))
         && from > to
     {
         error(
@@ -1020,12 +1016,8 @@ mod events_tests {
             ("1700000000.000000001", "1700000000.000000000"),
             ("1700000000.000000001", "1700000000"),
             ("1700000000.5", "1700000000.499999999"),
-            // Docker counts a fraction's sign as a digit: these are .05 and -.05.
-            ("1700000000.1", "1700000000.+5"),
-            ("1700000000", "1700000000.-5"),
-            ("1700000000.0000000010000", "1700000000"),
-            // Docker rounds a long fraction up to the next whole second.
-            ("1700000000.999999999999999999", "1700000000.999999999"),
+            // Digits past the nanosecond are dropped, never rounded up.
+            ("1700000001", "1700000000.999999999999999999"),
         ] {
             let answer = ask(&[("since", since), ("until", until)]);
             assert!(
@@ -1043,17 +1035,9 @@ mod events_tests {
                 ("until", "1700000000.000000001"),
             ],
             &[("since", "1700000000.05"), ("until", "1700000000.5")],
-            // Digits past the nanosecond do not count, however many there are.
             &[
-                (
-                    "since",
-                    "1700000000.00000000000000000000000000000000000000000000000001",
-                ),
-                ("until", "1700000000"),
-            ],
-            &[
-                ("since", "1700000001"),
-                ("until", "1700000000.999999999999999999"),
+                ("since", "1700000000.999999999999999999"),
+                ("until", "1700000000.999999999"),
             ],
             &[("since", "1700000000")],
             &[("until", "1700000000")],
@@ -1063,17 +1047,6 @@ mod events_tests {
         ] {
             let answer = ask(query);
             assert!(answer.starts_with("HTTP/1.1 200 "), "{query:?}: {answer}");
-        }
-        // A signed fraction still bounds the stream: it ends by itself, with
-        // the last chunk, instead of staying open until the client hangs up.
-        for (since, until) in [
-            ("1700000000.+5", "1700000000.1"),
-            ("1700000000", "1700000000.+5"),
-            ("1700000000.-5", "1700000000.-5"),
-        ] {
-            let answer = ask(&[("since", since), ("until", until)]);
-            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
-            assert!(answer.ends_with("0\r\n\r\n"), "{since} {until}: {answer}");
         }
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
