@@ -533,6 +533,144 @@ fn service_env_ok(p: &Project, draft: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// [`service_env_ok`], plus any `env_file` Compose itself resolves (through
+/// `extends:`, `${VAR}` interpolation, or profiles) via `--no-env-resolution`.
+fn service_env_ok_with(cli: Cli, p: &Project, draft: Option<&str>) -> Result<(), String> {
+    service_env_ok(p, draft)?;
+    if let Some(paths) = compose_env_files(cli, p, draft) {
+        for path in paths {
+            if remote_path(&path.to_string_lossy()) || !regular_or_none(&path) {
+                return Err(bad_env(&path.to_string_lossy()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoEnvResolution {
+    Direct,
+    Bundled,
+    Unsupported,
+}
+
+/// Probe whether `cli` (or Kiri's bundled Compose) supports
+/// `config --no-env-resolution --format json` without opening service env files.
+/// Older Compose releases (such as v2.x) still stat/open `env_file` entries and
+/// omit `env_file` from the JSON output, which would both miss paths and hang on
+/// a named pipe.
+fn no_env_resolution_mode(cli: Cli) -> NoEnvResolution {
+    static MODE: LazyLock<Mutex<HashMap<usize, NoEnvResolution>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = cli as usize;
+    if let Some(&mode) = MODE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return mode;
+    }
+    const PROBE_NAME: &str = "kiri-probe-nonexistent.env";
+    const PROBE_YAML: &str = "services:\n  p:\n    image: x\n    env_file:\n      - ./kiri-probe-nonexistent.env\n";
+    let probe = |mut cmd: Command| -> bool {
+        let Ok(empty) = EmptyDir::new() else { return false };
+        cmd.current_dir(&empty.0);
+        cmd.args(["compose", "--ansi", "never", "-f", "-", "config", "--no-env-resolution", "--format", "json"]);
+        run_cli(cmd, Some(PROBE_YAML), 15)
+            .ok()
+            .and_then(|o| env_files_json(&o, ""))
+            .is_some_and(|v| v.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some(PROBE_NAME)))
+    };
+    let mode = if cli().ok().is_some_and(probe) {
+        NoEnvResolution::Direct
+    } else if cli().ok().and_then(|c| bundled(&c)).is_some_and(probe) {
+        NoEnvResolution::Bundled
+    } else {
+        NoEnvResolution::Unsupported
+    };
+    MODE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, mode);
+    mode
+}
+
+/// Service `env_file` paths as Compose itself resolves them via
+/// `docker compose --profile * config --no-env-resolution --format json`,
+/// without opening the env files. Cached by the project's base file stamp.
+/// Returns `None` when Compose can't run or an interpolation env file isn't safe,
+/// so callers fall back to the YAML reader.
+fn compose_env_files(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<PathBuf>> {
+    type EnvCache = HashMap<String, (Stamp, Option<Vec<PathBuf>>)>;
+    static COMPOSE_ENVS: LazyLock<Mutex<EnvCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if p.files.is_empty() && draft.is_none() {
+        return None;
+    }
+    // Check interpolation inputs and literal YAML candidates before spawning
+    // Compose, so a named pipe in `.env`, `--env-file`, or `include:` never stalls it.
+    let waits = !p.dir.is_empty() && !regular_or_none(&Path::new(&p.dir).join(".env"))
+        || !p.env_files.iter().all(|f| regular_or_none(Path::new(f)))
+        || service_env_ok(p, draft).is_err();
+    if waits {
+        return None;
+    }
+    let mode = no_env_resolution_mode(cli);
+    if mode == NoEnvResolution::Unsupported {
+        return None;
+    }
+    let key = format!(
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        cli as usize,
+        p.name,
+        p.dir,
+        p.env_files.join("\0"),
+        p.files.join("\0"),
+        serde_json::to_string(&p.vars).unwrap_or_default(),
+        draft.map(|d| file_hash(d.as_bytes())).unwrap_or_default(),
+    );
+    let st = stamp_in(p, draft);
+    if let Some((_, v)) = COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).filter(|(s, _)| *s == st) {
+        return v.clone();
+    }
+    let mut args = project_args(p, draft.map(|_| "-"));
+    args.extend(["--profile".into(), "*".into(), "config".into(), "--no-env-resolution".into(), "--format".into(), "json".into()]);
+    let files = (|| {
+        let base = cli_for(cli, p).ok()?;
+        let mut cmd = match mode {
+            NoEnvResolution::Direct => base,
+            NoEnvResolution::Bundled => bundled(&base)?,
+            NoEnvResolution::Unsupported => return None,
+        };
+        cmd.args(args);
+        run_cli(cmd, draft, 30).ok().and_then(|o| env_files_json(&o, &p.dir))
+    })();
+    let mut m = COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 256 {
+        m.clear();
+    }
+    m.insert(key, (st, files.clone()));
+    files
+}
+
+/// Extract every service's `env_file` paths from `docker compose config
+/// --no-env-resolution --format json`.
+fn env_files_json(out: &[u8], dir: &str) -> Option<Vec<PathBuf>> {
+    let v: Value = serde_json::from_slice(out).ok()?;
+    let obj = v.as_object()?;
+    let mut paths = BTreeSet::new();
+    let resolve = |s: &str| if dir.is_empty() { PathBuf::from(s) } else { Path::new(dir).join(s) };
+    if let Some(services) = obj.get("services").and_then(Value::as_object) {
+        for svc in services.values() {
+            match svc.get("env_file") {
+                Some(Value::String(s)) if !s.is_empty() => {
+                    paths.insert(resolve(s));
+                }
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        if let Some(s) = item.as_str().or_else(|| item["path"].as_str()).filter(|s| !s.is_empty()) {
+                            paths.insert(resolve(s));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(paths.into_iter().collect())
+}
+
 /// Literal paths for preflight, redaction and cache stamps. Compose still
 /// interprets the project and expands variables. Read YAML events here so
 /// no Compose process has to open a possible pipe to tell us its name.
@@ -1463,12 +1601,12 @@ fn compose_names(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<Var>>
         return None;
     }
     let key = format!("{}\0{}\0{}\0{}\0{}", p.name, p.dir, p.env_files.join("\0"), p.files.join("\0"), draft.map(|d| file_hash(d.as_bytes())).unwrap_or_default());
-    let st = stamp_in(p, draft);
+    let st = stamp_for(cli, p, draft);
     if let Some((_, _, v)) = NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).filter(|(s, at, _)| *s == st && at.elapsed() < std::time::Duration::from_secs(3)) {
         return v.clone();
     }
     // An env file that isn't a regular one would hold Compose and Kiri.
-    let waits = !p.dir.is_empty() && !regular_or_none(&Path::new(&p.dir).join(".env")) || !p.env_files.iter().all(|f| regular_or_none(Path::new(f))) || service_env_ok(p, draft).is_err();
+    let waits = !p.dir.is_empty() && !regular_or_none(&Path::new(&p.dir).join(".env")) || !p.env_files.iter().all(|f| regular_or_none(Path::new(f))) || service_env_ok_with(cli, p, draft).is_err();
     let names = (|| {
         if waits {
             return None;
@@ -1676,13 +1814,32 @@ fn stands_for(cli: Cli, p: &Project, draft: Option<&str>) -> Vec<Stand> {
 /// The secrets of the env files the project's services name (`env_file:`),
 /// read roughly ([`rough_env`]) from regular local files only: what `up`
 /// or the engine may say of them is hidden too.
-fn service_env_secrets(p: &Project, draft: Option<&str>) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+fn service_env_secrets_with(cli: Cli, p: &Project, draft: Option<&str>) -> Vec<(String, String)> {
     // A draft's plan can mention the old containers as well as new ones.
+    let mut paths = project_files(p, None).candidates;
+    if let Some(files) = compose_env_files(cli, p, None) {
+        paths.extend(files);
+    }
+    if draft.is_some() {
+        paths.extend(project_files(p, draft).candidates);
+        if let Some(files) = compose_env_files(cli, p, draft) {
+            paths.extend(files);
+        }
+    }
+    env_secrets_in(paths)
+}
+
+#[cfg(test)]
+fn service_env_secrets(p: &Project, draft: Option<&str>) -> Vec<(String, String)> {
     let mut paths = project_files(p, None).candidates;
     if draft.is_some() {
         paths.extend(project_files(p, draft).candidates);
     }
+    env_secrets_in(paths)
+}
+
+fn env_secrets_in(paths: BTreeSet<PathBuf>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     for path in paths {
         let Some(t) = read_text(&path) else { continue };
         out.extend(rough_env(&t).into_iter().filter(|(k, v)| secret_name(k) && !plain_shape(v)).map(|(k, v)| (format!("${{{k}}}"), v)));
@@ -1913,7 +2070,7 @@ impl Hider {
         let mut keep: Vec<String> = p.members.iter().map(|m| m.service.clone()).collect();
         keep.push(p.name.clone());
         // Compose reads only files that can't hold it (no pipe for an env file).
-        let safe = !p.dir.is_empty() && regular_or_none(&Path::new(&p.dir).join(".env")) && p.env_files.iter().all(|f| regular_or_none(Path::new(f))) && service_env_ok(p, None).is_ok();
+        let safe = !p.dir.is_empty() && regular_or_none(&Path::new(&p.dir).join(".env")) && p.env_files.iter().all(|f| regular_or_none(Path::new(f))) && service_env_ok_with(cli, p, None).is_ok();
         let saved = if model.is_none() && !p.files.is_empty() && safe { saved_config(cli, p, &[]).ok() } else { None };
         keep.extend(model.or(saved.as_ref()).map(model_names).unwrap_or_default());
         if let Some(f) = p.files.first() {
@@ -1922,7 +2079,7 @@ impl Hider {
         let vars = vars_for(cli, p, draft);
         let stands = stands_for(cli, p, draft);
         let mut secrets = secret_values(vars);
-        secrets.extend(service_env_secrets(p, draft));
+        secrets.extend(service_env_secrets_with(cli, p, draft));
         let mut h = Self::with(secrets, &stands, keep);
         h.project = p.name.clone();
         h
@@ -2607,7 +2764,7 @@ pub fn open_file(cli: Cli, store: Store, path: &Path) -> String {
 /// docker compose up. With an env file Compose would wait on, the `name:` as
 /// written, and Compose isn't asked (the list then says why).
 fn opened_name(cli: Cli, p: &Project) -> String {
-    let waits = !regular_or_none(&Path::new(&p.dir).join(".env")) || service_env_ok(p, None).is_err();
+    let waits = !regular_or_none(&Path::new(&p.dir).join(".env")) || service_env_ok_with(cli, p, None).is_err();
     if waits {
         return yaml_name(&std::fs::read_to_string(&p.files[0]).unwrap_or_default()).unwrap_or_else(|| p.name.clone());
     }
@@ -2741,7 +2898,7 @@ fn config(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]) -> Re
 /// then Kiri reads nothing of the file but where a YAML error is
 /// ([`unlisted`]), and the project is managed by name ([`CfgErr::by_name`]).
 fn config_state(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]) -> (Result<Value, CfgErr>, bool) {
-    if let Err(e) = service_env_ok(p, draft) {
+    if let Err(e) = service_env_ok_with(cli, p, draft) {
         return (Err(CfgErr::own(e)), false);
     }
     // Only the YAML error's shape leaves [`unlisted`]: it needs no stand-in,
@@ -3152,7 +3309,7 @@ thread_local! {
 /// Compose's own words come back unkeyed; a timeout is Kiri's ([`CfgErr::own`]).
 fn config_with(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String], stands: &[Stand]) -> Result<Value, CfgErr> {
     // Also guard the diagnostic run when Compose could not list variables.
-    service_env_ok(p, draft).map_err(CfgErr::own)?;
+    service_env_ok_with(cli, p, draft).map_err(CfgErr::own)?;
     let mut cmd = standing(cli_for(cli, p).map_err(|e| CfgErr::own(e.to_string()))?, stands);
     cmd.args(project_args(p, draft.map(|_| "-"))).args(profile_args(profiles)).args(["config", "--format", "json"]);
     let out = match run_ran(cmd, draft, 30) {
@@ -3360,6 +3517,23 @@ fn stamp_in(p: &Project, draft: Option<&str>) -> Stamp {
     out
 }
 
+/// [`stamp_in`], plus the service `env_file`s Compose resolves via
+/// `--no-env-resolution` (such as through `extends:` or `${VAR}` paths).
+fn stamp_for(cli: Cli, p: &Project, draft: Option<&str>) -> Stamp {
+    let t = |f: &Path| std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok();
+    let mut out = stamp_in(p, draft);
+    if let Some(paths) = compose_env_files(cli, p, draft) {
+        let mut seen: std::collections::HashSet<String> = out.iter().map(|(k, _)| k.clone()).collect();
+        for path in paths {
+            let s = path.to_string_lossy().into_owned();
+            if !remote_path(&s) && seen.insert(s.clone()) {
+                out.push((s, t(&path)));
+            }
+        }
+    }
+    out
+}
+
 /// `v` with each `${VAR}`, `${VAR:-x}` or `${VAR-x}` filled from `vars` (the
 /// last one wins), else its default; none when a variable is secret-named,
 /// required, or has neither.
@@ -3432,7 +3606,7 @@ fn saved_reading(cli: Cli, p: &Project, profiles: &[String], name: bool) -> Read
     let key = reading_key(p, profiles);
     let lock = READING.lock().unwrap_or_else(|e| e.into_inner()).entry(PathBuf::from(&key)).or_default().clone();
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let stamp = stamp(p);
+    let stamp = stamp_for(cli, p, None);
     let kept = READ.lock().unwrap_or_else(|e| e.into_inner()).get(&key).filter(|r| if r.loose { r.stamp.first() == stamp.first() && r.at.elapsed() < BY_NAME_FOR } else { r.stamp == stamp }).cloned();
     let mut r = kept.unwrap_or_else(|| {
         let (read, loose) = config_state(cli, p, None, profiles);
@@ -7858,6 +8032,103 @@ include: &inc
         assert_eq!(config.matches("s3cr3t-value-1373").count(), 2, "{config}{}", String::from_utf8_lossy(&out.stderr));
         let shown = Hider::for_project(dcli, &p, None).hide(&config);
         assert!(!shown.contains("s3cr3t-value-1373"), "{shown}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn env_file_from_extends_and_interpolated_path_hides_secrets() {
+        let d = tdir("env1469");
+        std::fs::write(d.join(".env"), "STAGE=prod\n").unwrap();
+        std::fs::write(d.join("base.env"), "BASE_API_TOKEN=base-secret-1469\n").unwrap();
+        std::fs::write(d.join("prod.env"), "PROD_DB_PASSWORD=prod-secret-1469\n").unwrap();
+        std::fs::write(d.join("debug.env"), "DEBUG_SECRET=debug-secret-1469\n").unwrap();
+        std::fs::write(d.join("base.yaml"), "services:\n  base:\n    image: alpine\n    env_file:\n      - ./base.env\n").unwrap();
+        let f = d.join("compose.yaml");
+        let yaml = "services:\n  app:\n    extends:\n      file: base.yaml\n      service: base\n    env_file:\n      - ./${STAGE}.env\n  dbg:\n    image: alpine\n    profiles: [debug]\n    env_file:\n      - path: ./debug.env\n        required: false\n";
+        std::fs::write(&f, yaml).unwrap();
+        let p = Project { name: "x".into(), dir: d.to_string_lossy().into(), files: vec![f.to_string_lossy().into_owned()], ..Project::default() };
+
+        // Compose lists every service's env_file (including extends, ${STAGE}, and profiles).
+        let files = compose_env_files(dcli, &p, None).expect("compose --no-env-resolution");
+        for name in ["base.env", "prod.env", "debug.env"] {
+            assert!(files.iter().any(|path| path.file_name().and_then(|n| n.to_str()) == Some(name)), "missing {name} in {files:?}");
+        }
+
+        // Compose prints all three secrets; Hider hides all of them.
+        let out = dcli().unwrap().args(["compose", "--profile", "*", "-f"]).arg(&f).arg("config").output().unwrap();
+        let rendered = String::from_utf8_lossy(&out.stdout);
+        for secret in ["base-secret-1469", "prod-secret-1469", "debug-secret-1469"] {
+            assert!(rendered.contains(secret), "expected {secret} in compose config: {rendered}{}", String::from_utf8_lossy(&out.stderr));
+        }
+        let shown = Hider::for_project(dcli, &p, None).hide(&rendered);
+        for secret in ["base-secret-1469", "prod-secret-1469", "debug-secret-1469"] {
+            assert!(!shown.contains(secret), "{secret} leaked in {shown}");
+        }
+
+        // Cache invalidation tracks Compose-resolved env files.
+        let before = stamp_for(dcli, &p, None);
+        std::fs::write(d.join("base.env"), "BASE_API_TOKEN=base-secret-1469-updated\n").unwrap();
+        assert_ne!(before, stamp_for(dcli, &p, None));
+        let before_prod = stamp_for(dcli, &p, None);
+        std::fs::write(d.join("prod.env"), "PROD_DB_PASSWORD=prod-secret-1469-updated\n").unwrap();
+        assert_ne!(before_prod, stamp_for(dcli, &p, None));
+
+        // Draft (-f -) also resolves extends and interpolated env_file paths.
+        std::fs::write(d.join("draft.env"), "DRAFT_API_TOKEN=draft-secret-1469\n").unwrap();
+        let draft = "services:\n  app:\n    extends:\n      file: base.yaml\n      service: base\n    env_file:\n      - ./${STAGE}.env\n      - ./draft.env\n";
+        let shown_draft = Hider::for_draft(dcli, &p, None, Some(draft)).hide("base-secret-1469-updated prod-secret-1469-updated draft-secret-1469");
+        for secret in ["base-secret-1469-updated", "prod-secret-1469-updated", "draft-secret-1469"] {
+            assert!(!shown_draft.contains(secret), "{secret} leaked in draft: {shown_draft}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_pipe_from_extends_or_interpolated_path_is_refused_before_config() {
+        let d = tdir("envpipe1469");
+        std::fs::write(d.join(".env"), "STAGE=prod\n").unwrap();
+        assert!(Command::new("mkfifo").arg(d.join("prod.env")).status().unwrap().success());
+        let f = d.join("compose.yaml");
+        std::fs::write(&f, "services:\n  app:\n    image: alpine\n    env_file:\n      - ./${STAGE}.env\n").unwrap();
+        let p = Project { name: "x".into(), dir: d.to_string_lossy().into(), files: vec![f.to_string_lossy().into_owned()], ..Project::default() };
+        let t = std::time::Instant::now();
+        let err = config(dcli, &p, None, &[]).unwrap_err();
+        assert!(!err.by_name);
+        assert_eq!(err.key.unwrap().0, "badEnv");
+        assert!(err.text.contains("prod.env"), "{}", err.text);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "refused without waiting: {:?}", t.elapsed());
+
+        // Also catch a pipe introduced via `extends:` in another file.
+        std::fs::remove_file(d.join("prod.env")).unwrap();
+        assert!(Command::new("mkfifo").arg(d.join("base.env")).status().unwrap().success());
+        std::fs::write(d.join("base.yaml"), "services:\n  base:\n    image: alpine\n    env_file: ./base.env\n").unwrap();
+        std::fs::write(&f, "services:\n  app:\n    extends:\n      file: base.yaml\n      service: base\n").unwrap();
+        let err = config(dcli, &p, None, &[]).unwrap_err();
+        assert!(!err.by_name);
+        assert_eq!(err.key.unwrap().0, "badEnv");
+        assert!(err.text.contains("base.env"), "{}", err.text);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn env_files_json_parses_compose_config_and_falls_back_when_cli_fails() {
+        let sample = br#"{"services":{"a":{"env_file":[{"path":"/tmp/a.env"},{"path":"rel.env","required":false}]},"b":{"env_file":"single.env"}}}"#;
+        let parsed = env_files_json(sample, "/proj").unwrap();
+        assert_eq!(parsed, vec![Path::new("/proj").join("rel.env"), Path::new("/proj").join("single.env"), PathBuf::from("/tmp/a.env")]);
+        assert_eq!(env_files_json(br#"{"services":{}}"#, "/proj").unwrap(), Vec::<PathBuf>::new());
+        assert!(env_files_json(b"not json", "/proj").is_none());
+
+        // When Compose can't run, YAML fallback still hides literal env_file secrets.
+        let d = tdir("envfallback1469");
+        std::fs::write(d.join("local.env"), "API_TOKEN=fallback-secret-1469\n").unwrap();
+        let f = d.join("compose.yaml");
+        std::fs::write(&f, "services:\n  app:\n    image: alpine\n    env_file: ./local.env\n").unwrap();
+        let p = Project { name: "x".into(), dir: d.to_string_lossy().into(), files: vec![f.to_string_lossy().into_owned()], ..Project::default() };
+        let missing: Cli = || Err(io::Error::other("no docker cli"));
+        assert!(compose_env_files(missing, &p, None).is_none());
+        let secrets = service_env_secrets_with(missing, &p, None);
+        assert!(secrets.iter().any(|(k, v)| k == "${API_TOKEN}" && v == "fallback-secret-1469"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
