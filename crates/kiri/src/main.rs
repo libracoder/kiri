@@ -217,7 +217,7 @@ const USAGE_LINES: &[&str] = &[
     #[cfg(target_os = "macos")]
     "       kiri boot [--console] [--pings N]",
     #[cfg(unix)]
-    "       kiri raw run [--rm] [-e KEY=VALUE]... IMAGE [COMMAND...]   (its own guest, no daemon)",
+    "       kiri raw run [--rm] [-e KEY=VALUE]... [-p [HOST_IP:]HOST_PORT:GUEST_PORT]... [--network bridge|host|none] IMAGE [COMMAND...]   (its own guest, no daemon)",
     #[cfg(unix)]
     "       kiri raw pull <image> | raw images | raw rmi <image>...",
 ];
@@ -233,7 +233,7 @@ const START_USAGE: &str = "usage: kiri start                 start Kiri after a 
 #[cfg(unix)]
 const DAEMON_USAGE: &str = "usage: kiri daemon";
 #[cfg(unix)]
-const RAW_USAGE: &str = "usage: kiri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [--timings] IMAGE [COMMAND...]\n       kiri raw pull <image> | raw images | raw rmi <image>...";
+const RAW_USAGE: &str = "usage: kiri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [-p [HOST_IP:]HOST_PORT:GUEST_PORT]... [--network bridge|host|none] [--timings] IMAGE [COMMAND...]\n       kiri raw pull <image> | raw images | raw rmi <image>...";
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 const UI_USAGE: &str = "usage: kiri ui [--start] [--view containers|images|volumes|networks|builds]";
 const STAR_PROMPT_USAGE: &str = "usage: kiri star-prompt off|on";

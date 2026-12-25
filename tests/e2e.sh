@@ -3404,6 +3404,58 @@ else:
     raise RuntimeError("Landlock did not deny file access")
 '
 t seccomp-unconfined-io-uring-blocked "-1 1" $D run --rm --security-opt seccomp=unconfined python:3.13-alpine python -c 'import ctypes; libc = ctypes.CDLL(None, use_errno=True); r = libc.syscall(425, 1, ctypes.create_string_buffer(120)); print(r, ctypes.get_errno())'
+# Explicit per-container io_uring opt-in (#1238): blocked by default, enabled
+# with --security-opt io_uring=allow (or io_uring:allow) or label
+# kiri.io_uring=true, while both direct socket(AF_VSOCK) and
+# IORING_OP_SOCKET(AF_VSOCK) stay blocked.
+IO_URING_PROBE='import ctypes, mmap, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+params = ctypes.create_string_buffer(120)
+r = libc.syscall(425, 1, params)
+e1 = ctypes.get_errno()
+uv = "na"
+if r >= 0:
+    sq_entries, cq_entries, _, _, _, features = struct.unpack_from("<IIIIII", params.raw, 0)
+    sq_tail_off, sq_array_off = struct.unpack_from("<I16xI", params.raw, 44)
+    cq_tail_off, cq_cqes_off = struct.unpack_from("<I12xI", params.raw, 84)
+    sq_sz = sq_array_off + sq_entries * 4
+    cq_sz = cq_cqes_off + cq_entries * 16
+    single = bool(features & 1)
+    sq_mm = mmap.mmap(r, max(sq_sz, cq_sz) if single else sq_sz, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+    cq_mm = sq_mm if single else mmap.mmap(r, cq_sz, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x08000000)
+    sqes_mm = mmap.mmap(r, sq_entries * 64, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x10000000)
+    sqes_mm[0:64] = struct.pack("<BBHiQQII", 45, 0, 0, 40, 1, 0, 0, 0) + b"\x00" * 32
+    struct.pack_into("<I", sq_mm, sq_array_off, 0)
+    struct.pack_into("<I", sq_mm, sq_tail_off, 1)
+    er = libc.syscall(426, r, 1, 1, 1, 0, 0)
+    if er >= 0:
+        _, cres, _ = struct.unpack_from("<QiI", cq_mm, cq_cqes_off)
+        if cres >= 0:
+            os.close(cres)
+            uv = "open"
+        elif -cres in (97, 13, 1, 22, 95):
+            uv = "blocked"
+        else:
+            uv = f"err:{-cres}"
+    else:
+        uv = f"enter:{ctypes.get_errno()}"
+    sqes_mm.close()
+    if not single:
+        cq_mm.close()
+    sq_mm.close()
+    os.close(r)
+s = libc.socket(40, 1, 0)
+e2 = ctypes.get_errno()
+if s >= 0: os.close(s)
+r_s = "ok" if r >= 0 else f"err:{e1}"
+s_s = "open" if s >= 0 else f"err:{e2}"
+print(f"io_uring={r_s} vsock={s_s} uring_vsock={uv}")'
+t seccomp-default-io-uring-blocked "io_uring=err:1 vsock=err:97 uring_vsock=na" $D run --rm python:3.13-alpine python -c "$IO_URING_PROBE"
+t seccomp-io-uring-opt-in-security-opt "io_uring=ok vsock=err:97 uring_vsock=blocked" $D run --rm --security-opt io_uring=allow python:3.13-alpine python -c "$IO_URING_PROBE"
+t seccomp-io-uring-opt-in-colon "io_uring=ok vsock=err:97 uring_vsock=blocked" $D run --rm --security-opt io_uring:allow python:3.13-alpine python -c "$IO_URING_PROBE"
+t seccomp-io-uring-opt-in-label "io_uring=ok vsock=err:97 uring_vsock=blocked" $D run --rm --label kiri.io_uring=true python:3.13-alpine python -c "$IO_URING_PROBE"
+t seccomp-unconfined-io-uring-opt-in "io_uring=ok vsock=err:97 uring_vsock=blocked" $D run --rm --security-opt seccomp=unconfined --security-opt io_uring=allow python:3.13-alpine python -c "$IO_URING_PROBE"
 t seccomp-privileged-boundary "Seccomp:	2" $D run --rm --privileged alpine grep Seccomp: /proc/self/status
 # 32-bit compat (`AUDIT_ARCH_I386`) on x86-64 Linux and WSL: `mmap2` and normal
 # 32-bit syscalls pass in default, `seccomp=unconfined`, and `--privileged`

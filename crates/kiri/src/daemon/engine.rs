@@ -1081,6 +1081,11 @@ pub struct Spec {
     /// boundary keep it always.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seccomp_flags_as_listed: bool,
+    /// Explicit per-container `io_uring` opt-in derived strictly from the
+    /// create request's `--security-opt io_uring=allow` or request label
+    /// `kiri.io_uring=true` (never from historical persisted image labels).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_io_uring: bool,
     /// `--read-only`.
     #[serde(default)]
     pub readonly_rootfs: bool,
@@ -1429,6 +1434,9 @@ impl Spec {
             let loaded = |name: &str| super::apparmor::listed(&super::apparmor::loaded_profiles(), name);
             if let Some(p) = super::apparmor::profile_for(&self.security_opt, self.privileged, host, loaded).map_err(Error::BadRequest)? {
                 lines.push(super::apparmor::guest_line(&p));
+                if self.should_send_apparmor_vsock_deny(&p, super::apparmor::enforces_vsock_deny()) {
+                    lines.push(super::apparmor::guest_vsock_deny_line());
+                }
             }
         }
         if !self.process_label.is_empty() {
@@ -1455,14 +1463,32 @@ impl Spec {
         if host.confines() {
             match super::apparmor::profile_for(&self.security_opt, self.privileged, host, |_| true) {
                 Ok(None) => {}
-                Ok(Some(p)) => lines.push(super::apparmor::guest_line(&p)),
-                Err(_) => lines.push(super::apparmor::guest_line(super::apparmor::DEFAULT_PROFILE)),
+                Ok(Some(p)) => {
+                    if self.should_send_apparmor_vsock_deny(&p, super::apparmor::enforces_vsock_deny()) {
+                        lines.push(super::apparmor::guest_vsock_deny_line());
+                    }
+                    lines.push(super::apparmor::guest_line(&p));
+                }
+                Err(_) => {
+                    if self.should_send_apparmor_vsock_deny(super::apparmor::DEFAULT_PROFILE, super::apparmor::enforces_vsock_deny()) {
+                        lines.push(super::apparmor::guest_vsock_deny_line());
+                    }
+                    lines.push(super::apparmor::guest_line(super::apparmor::DEFAULT_PROFILE));
+                }
             }
         }
         if !self.process_label.is_empty() {
             lines.push(super::selinux::guest_process_line(&self.process_label));
         }
         lines
+    }
+
+    /// Sends `apparmor-vsock-deny\t1` ONLY for non-privileged containers that
+    /// explicitly opted into `io_uring` under `kiri-default` with verified
+    /// enforcement. Keeping it off containers without `allow_io_uring` preserves
+    /// wire compatibility with pre-upgrade Kubernetes pod keepers (#1238).
+    pub(crate) fn should_send_apparmor_vsock_deny(&self, profile: &str, host_enforces: bool) -> bool {
+        self.allow_io_uring && !self.privileged && host_enforces && profile == super::apparmor::DEFAULT_PROFILE
     }
 
     /// The security flags for the guest: seccomp, no-new-privileges, read-only root.
@@ -1482,6 +1508,9 @@ impl Spec {
             && !super::seccomp::lists_spec_allow(json)
         {
             f |= run_flags::PROFILE_NO_SPEC_ALLOW;
+        }
+        if self.allow_io_uring {
+            f |= run_flags::ALLOW_IO_URING;
         }
         f
     }
@@ -19273,6 +19302,7 @@ mod volume_remove_tests {
             cap_drop: vec!["MKNOD".into()],
             security_opt: vec!["no-new-privileges:true".into()],
             seccomp_flags_as_listed: true,
+            allow_io_uring: false,
             readonly_rootfs: true,
             hostname: "api-node-1".into(),
             stop_signal: Some(15),

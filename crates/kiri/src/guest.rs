@@ -187,6 +187,16 @@ fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
     }
 }
 
+/// Network settings for one standalone `Guest::run` container.
+#[derive(Debug, Default)]
+pub struct NetConfig<'a> {
+    pub bridge: &'a str,
+    pub ip: [u8; 4],
+    pub prefix: u8,
+    pub gateway: [u8; 4],
+    pub extra_hosts: &'a [String],
+}
+
 /// One container run, as the host asks for it.
 #[derive(Debug)]
 pub struct RunRequest<'a> {
@@ -199,6 +209,7 @@ pub struct RunRequest<'a> {
     pub user: &'a str,
     pub hostname: &'a str,
     pub flags: u32,
+    pub net: NetConfig<'a>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -484,19 +495,102 @@ impl Guest {
         }
     }
 
+    /// Registers a host-side vsock listener on `port` for guest-initiated relays.
+    pub fn listen(&self, port: u32, handler: kiri_vmm::Handler) -> io::Result<()> {
+        self.vm.listen(port, handler)
+    }
+
+    /// Returns a shareable handle for opening vsock streams to the guest.
+    pub fn connector(&self) -> kiri_vmm::Connector {
+        self.vm.connector()
+    }
+
+    /// Queries the VM uplink's IPv4 address and gateway (macOS VM DHCP lease),
+    /// enforcing a bounded I/O timeout so a stalled agent never hangs `raw run`.
+    /// Returns `Ok(None)` on a complete protocol error reply (e.g. `"no uplink lease"`),
+    /// and `Err(_)` on any timeout, transport, or framing error so the caller does
+    /// not reuse a potentially desynchronized control stream.
+    pub fn uplink_within(&mut self, timeout: Duration) -> io::Result<Option<([u8; 4], [u8; 4])>> {
+        set_conn_timeouts(&self.conn, Some(timeout))?;
+        let res = (|| {
+            self.send(Msg::UplinkQuery)?;
+            match self.read_reply()? {
+                Msg::Uplink { ip, gateway } => Ok(Some((ip, gateway))),
+                Msg::Error(_) => Ok(None),
+                other => Err(unexpected("Uplink", &other)),
+            }
+        })();
+        let clear = set_conn_timeouts(&self.conn, None);
+        res.and_then(|v| clear.map(|()| v))
+    }
+
+    /// Configures the VM uplink (`eth0`) directly when DHCP did not answer,
+    /// enforcing a bounded I/O timeout.
+    pub fn set_uplink(&mut self, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns: [u8; 4]) -> io::Result<()> {
+        set_conn_timeouts(&self.conn, Some(Duration::from_secs(2)))?;
+        let res = (|| {
+            self.send(Msg::SetUplink { ip, prefix, gateway, dns })?;
+            match self.read_reply()? {
+                Msg::Ack => Ok(()),
+                Msg::Error(e) => Err(io::Error::other(e.to_owned())),
+                other => Err(unexpected("Ack", &other)),
+            }
+        })();
+        let clear = set_conn_timeouts(&self.conn, None);
+        res.and_then(|()| clear)
+    }
+
+    /// Sends outbound TCP egress redirect CIDRs (VPN / host-egress) to the guest.
+    pub fn set_egress_routes(&mut self, routes: &[String]) -> io::Result<()> {
+        self.out.clear();
+        kiri_proto::encode_set_egress_routes(&mut self.out, routes);
+        self.conn.write_all(&self.out)
+    }
+
+    /// Deletes a temporary bridge created for a standalone container run.
+    pub fn remove_bridge(&mut self, bridge: &str) -> io::Result<()> {
+        self.send(Msg::RemoveBridge { bridge })
+    }
+
     /// Runs one container to completion, passing its output to `on_output`.
-    pub fn run(&mut self, req: &RunRequest<'_>, mut on_output: impl FnMut(Stream, &[u8])) -> io::Result<RunResult> {
+    pub fn run(&mut self, req: &RunRequest<'_>, on_output: impl FnMut(Stream, &[u8])) -> io::Result<RunResult> {
+        self.run_with_started(req, || Ok(()), on_output)
+    }
+
+    /// Runs one container to completion, invoking `on_started` once the agent
+    /// reports `Msg::Started { starting: false }` (after the container's bridge
+    /// and network namespace exist) and streaming output to `on_output`.
+    pub fn run_with_started(
+        &mut self,
+        req: &RunRequest<'_>,
+        mut on_started: impl FnMut() -> io::Result<()>,
+        mut on_output: impl FnMut(Stream, &[u8]),
+    ) -> io::Result<RunResult> {
         self.out.clear();
         let none: &[String] = &[];
-        let net = kiri_proto::Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: none, dns_names: none, opts: none };
+        let net = kiri_proto::Net {
+            bridge: req.net.bridge,
+            ip: req.net.ip,
+            prefix: req.net.prefix,
+            gateway: req.net.gateway,
+            extra_hosts: req.net.extra_hosts,
+            dns_names: none,
+            opts: none,
+        };
         kiri_proto::encode_run(
             &mut self.out, req.id, req.layers, req.argv, req.env, req.cwd, req.user, req.hostname, req.flags, net, none, &kiri_proto::Limits::default(), 0, none, &[],
         );
         let t = Instant::now();
         self.conn.write_all(&self.out)?;
+        let mut started_notified = false;
         loop {
             match self.read()? {
-                Msg::Started { starting: false, .. } => {}
+                Msg::Started { starting: false, .. } => {
+                    if !started_notified {
+                        started_notified = true;
+                        on_started()?;
+                    }
+                }
                 // Its root is still being made (a new volume filled): ask
                 // again until it is, as the daemon's link does. A start that
                 // fails meanwhile answers with an error, and sends no exit.
@@ -547,6 +641,26 @@ impl Guest {
         self.out.clear();
         msg.encode(&mut self.out);
         self.conn.write_all(&self.out)
+    }
+
+    /// Reads the next synchronous reply frame, skipping unsolicited async
+    /// notifications (such as `MemoryPressure`) from the agent.
+    fn read_reply(&mut self) -> io::Result<Msg<'_>> {
+        loop {
+            self.frame.resize(4, 0);
+            self.conn.read_exact(&mut self.frame[..4])?;
+            let len = kiri_proto::frame_len(self.frame[..4].try_into().unwrap())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+            self.frame.resize(len.max(HEADER), 0);
+            self.conn.read_exact(&mut self.frame[4..])?;
+            let skip = matches!(
+                kiri_proto::decode(&self.frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?,
+                Msg::MemoryPressure { .. }
+            );
+            if !skip {
+                return kiri_proto::decode(&self.frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")));
+            }
+        }
     }
 
     fn read(&mut self) -> io::Result<Msg<'_>> {

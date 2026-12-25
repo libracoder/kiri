@@ -1235,7 +1235,7 @@ const NO_FREE_SUBNET: &str = "no free subnet for the default bridge: 172.17.0.0/
 /// The first free subnet from the pool in Settings, skipping ones Kiri
 /// already uses, ones on the host's own links/interfaces, and this
 /// computer's networks and VPNs.
-fn free_subnet(taken: &[([u8; 4], u8)], default_bridge: bool) -> Option<([u8; 4], u8)> {
+pub(crate) fn free_subnet(taken: &[([u8; 4], u8)], default_bridge: bool) -> Option<([u8; 4], u8)> {
     let mut routes = host_routes_from(&host_networks());
     routes.extend(super::pool::avoid());
     pick(super::pool::custom(), taken, default_bridge, &routes)
