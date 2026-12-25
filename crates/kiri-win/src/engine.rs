@@ -620,15 +620,18 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
             if path.is_empty() {
                 let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
                 if !valid_plugin_id(&dir_id) {
-                    emit(notice("error", "invalid plugin id"));
+                    emit(json!({ "type": "plugin-install", "error": "invalid plugin id" }).to_string());
                     return;
                 }
                 body["id"] = json!(dir_id);
             }
+            // A refusal goes to the window as its own event: the add box shows it in place,
+            // and the window makes it a toast when no box is open.
+            let failed = |error: String| json!({ "type": "plugin-install", "error": error }).to_string();
             match client::request("POST", "/kiri/plugins/install", Some(&body)) {
                 Ok(r) if r.ok() => {}
-                Ok(r) => emit(notice("error", &r.error())),
-                Err(e) => emit(notice("error", &e.to_string())),
+                Ok(r) => emit(failed(r.error())),
+                Err(e) => emit(failed(e.to_string())),
             }
         }
         "open" => {
