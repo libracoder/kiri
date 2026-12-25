@@ -81,6 +81,23 @@ t("only another computer sharing: the item still shows, purple", () => {
   eq([text(b), b.classList.contains("ext-only"), b.title], ["1 external", true, "1 shared, on paul-desktop"], "ext only");
   sh.items.set(1, web); list([WEB, FLOWER, API]); renderStatus();
 });
+t("folded sidebar: one count on Share's corner instead of the globes, clear of the icon", () => {
+  setRail(true); shNav();
+  const b = document.querySelector('nav [data-view="share"]'), icon = b.querySelector("svg.i");
+  eq([text(b.querySelector(".sh-count")), b.querySelector(".sh-count").className, getComputedStyle(b.querySelector(".sh-globes")).display], ["3", "sh-count", "none"], "green count, no globes");
+  eq(b.title, "Share · 3 shared · 2 on this Mac, 1 on paul-desktop", "hover");
+  list([WEB, FLOWER, ...Array.from({ length: 120 }, (_, i) => ({ ...API, name: `x${i}-ab12cd`, label: `x${i}` }))]); shNav();
+  const c = b.querySelector(".sh-count").getBoundingClientRect(), i = icon.getBoundingClientRect(), side = document.querySelector("aside").getBoundingClientRect();
+  eq(text(b.querySelector(".sh-count")), "99+", "capped");
+  const over = Math.max(0, Math.min(c.right, i.right) - Math.max(c.left, i.left)) * Math.max(0, Math.min(c.bottom, i.bottom) - Math.max(c.top, i.top));
+  eq([over < i.width * i.height / 4, c.right <= side.right], [true, true], "a corner of the icon at most, inside the rail");
+  const web = sh.items.get(1); sh.items.delete(1);
+  list([API]); shNav();
+  eq(b.querySelector(".sh-count").className, "sh-count ext", "only another computer: purple");
+  sh.items.set(1, web); list([WEB, FLOWER, API]); setRail(false); shNav();
+  eq([getComputedStyle(b.querySelector(".sh-count")).display, getComputedStyle(b.querySelector(".sh-globes")).display !== "none", b.hasAttribute("title")], ["none", true, false], "open: the globes again");
+  try { localStorage.removeItem("kiri.rail"); } catch {}
+});
 t("a container whose port kiri share already shares is green Live with the CLI tag", () => {
   show("containers");
   const cell = [...document.querySelectorAll("tr.row")].find((r) => r.querySelector(".link")?.textContent === "flower").querySelector("td.col-share");
