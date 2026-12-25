@@ -470,7 +470,7 @@ kiri.on({
       version: "0.3.0",
       description: "Share container ports on Cloudflare.",
       runs: "container",
-      mark: { letters: "CF", colour: "#F38020", svg: "" },
+      mark: { letters: "CF", colour: "#F38020", svg: '<path d="M1 2h3z"/>', vb: "0 0 256 117" },
       perms: ["Be a way to share"],
       sites: ["api.cloudflare.com"],
       source: "directory",
@@ -483,6 +483,8 @@ render();
 await tick();
 const addBtn = document.querySelector('[data-plcatprompt="cloudflare-tunnel"]');
 check(!!addBtn, "Add to Kiri button missing on directory plugin page");
+const dirMark = document.querySelector(".plx-dhead .plmark");
+check(dirMark?.querySelector("svg")?.getAttribute("viewBox") === "0 0 256 117" && !dirMark.querySelector("b"), "a directory plugin's page must show its icon, not its letters: " + dirMark?.innerHTML);
 addBtn?.click();
 await tick();
 const promptMsg = plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop();
