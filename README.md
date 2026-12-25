@@ -9,7 +9,7 @@
 
 <h1>Kiri: a tiny, fast container runtime for macOS, Windows and Linux</h1>
 
-<p>Docker Desktop is slow to start and heavy when idle. Kiri is a lightweight replacement written in Rust. It runs your Docker images and works with the <code>docker</code> CLI, Compose and buildx you already use.</p>
+<p>Kiri is an open source container runtime written in Rust. It implements the Docker Engine API and works with the <code>docker</code> CLI, Compose and buildx.</p>
 
 <p align="center">
   <a href="https://github.com/libracoder/kiri/actions/workflows/ui-tests.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/libracoder/kiri/ui-tests.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
@@ -38,37 +38,37 @@
 
 ---
 
-> **Kiri 0.3.4 is out!** GPU passthrough (Beta) across macOS, Windows and Linux (`--gpus`, CDI, Apple Silicon Metal bridge & inference proxy, Kubernetes 1.37 DRA), faster macOS bind mounts with persistent ownership, opt-in nested virtualization (`/dev/kvm`), built-in `docker-credential-osxkeychain`, and Docker API 1.48. Read the [release post](https://runkiri.com/blog/posts/kiri-0-3-4/), [release notes](docs/releases/0.3.4.md), or download from [GitHub Releases](https://github.com/libracoder/kiri/releases/tag/v0.3.4).
+> **Latest release: Kiri 0.3.4.** It adds GPU passthrough (beta) on macOS, Windows and Linux, faster macOS bind mounts with persistent ownership, opt-in nested virtualization (`/dev/kvm`), a built-in `docker-credential-osxkeychain`, and Docker Engine API 1.48. See the [release post](https://runkiri.com/blog/posts/kiri-0-3-4/), [release notes](docs/releases/0.3.4.md) and [downloads](https://github.com/libracoder/kiri/releases/tag/v0.3.4).
+
+This README describes `main`. Items marked **(unreleased)** are merged but are not part of 0.3.4.
 
 ## Before you begin
 
-Make sure you have one of:
+Kiri requires one of:
 
 - macOS 12.3 or later, on Apple silicon or Intel
 - Windows 10 or 11 with WSL 2, on x86-64 or Arm
-- Linux (Ubuntu, Fedora and others)
+- Linux on x86-64 or arm64 (packages are tested on Ubuntu and Fedora)
 
 ## Step 1: Install and start Kiri
 
-macOS, with Homebrew:
+On macOS, with Homebrew:
 
 ```bash
 brew install --cask libracoder/kiri/kiri   # desktop app in /Applications
-# or headless CLI + daemon service:
+# or the headless CLI and daemon service:
 brew install libracoder/kiri/kiri && brew services start kiri && kiri setup
 ```
 
-Or download the installer for your system:
+Or download an installer:
 
-| Platform | Get it |
-|----------|--------|
-| macOS 12.3+ (Apple silicon or Intel) | `.dmg` from [runkiri.com/releases](https://runkiri.com/releases/), or Homebrew: `brew install --cask libracoder/kiri/kiri` (app) / `brew install libracoder/kiri/kiri` (CLI formula) |
-| Windows 10 and 11 (x86-64 or Arm, through WSL 2) | `.msi` from [runkiri.com/releases](https://runkiri.com/releases/) |
-| Linux (Ubuntu, Fedora, NixOS and others) | `.deb`, `.rpm`, or `.AppImage` from [runkiri.com/releases](https://runkiri.com/releases/), or `github:libracoder/kiri` Nix flake (`services.kiri.enable = true;`) |
+| Platform | Package |
+|----------|---------|
+| macOS 12.3 or later (Apple silicon or Intel) | `.dmg` from [runkiri.com/releases](https://runkiri.com/releases/) |
+| Windows 10 and 11 (x86-64 or Arm, with WSL 2) | `.msi` from [runkiri.com/releases](https://runkiri.com/releases/) |
+| Linux | `.deb`, `.rpm` or `.AppImage` from [runkiri.com/releases](https://runkiri.com/releases/), or the Nix flake `github:libracoder/kiri` (`services.kiri.enable = true;`) |
 
-The first time you open Kiri, it sets up a `kiri` Docker context. Kiri updates itself, and checks each new release's signature first.
-
-Then run your first container:
+On first launch, Kiri creates a Docker context named `kiri`. Run a container with it:
 
 ```bash
 docker --context kiri run --rm alpine echo hello
@@ -97,17 +97,16 @@ docker --context kiri run --rm alpine echo hello
 
 ## Why Kiri?
 
-Kiri runs containers in one small Linux VM (or straight on the kernel on
-Linux) and speaks the Docker Engine API, so your tools just work. The name
-comes from the Igbo word *ntakịrị*, "small".
+On macOS and Windows, Kiri runs containers in one Linux environment: a VM on macOS
+and a WSL 2 distribution on Windows. On Linux, containers run directly on the host
+kernel. The name comes from the Igbo word *ntakịrị*, "small".
 
-- **Fast**: a container starts and exits in about 2.5 ms through the Docker API. That's around 80 times faster than Docker Desktop.
-- **Light**: the VM sleeps after 60 s idle, the daemon stays at about 15 MB, and it wakes in about 0.15 s.
-- **Compatible**: `docker`, Compose, buildx, `docker login` and amd64 images through Rosetta.
-- **Local domains**: `http://<name>.kiri.local`, with HTTPS from Kiri's own certificate authority.
-- **More than containers**: a one-command Kubernetes cluster and Linux machines.
-- **A native window** for containers, images, volumes and networks, plus a menu bar item.
-- **In your language**: the window comes in 42 languages, on macOS, Windows and Linux alike.
+- **Startup time**: a container starts and exits in about 2.5 ms (median) through the Docker API on Apple silicon, compared with 213 ms for Docker Desktop. See [Benchmarks](#benchmarks).
+- **Idle usage**: the macOS VM stops after 60 seconds with no running containers or API requests, and restarts in about 0.15 seconds. The daemon uses about 15 MB while the VM is stopped.
+- **Compatibility**: Docker Engine API 1.48, `docker login` credentials, Compose and buildx.
+- **Local domains**: `http://<name>.kiri.local`, with HTTPS from a local certificate authority.
+- **Kubernetes and Linux machines**: a single-node k3s cluster and persistent Linux environments, managed with the `kiri` CLI.
+- **Desktop application**: a window and menu bar or tray item on macOS, Windows and Linux, in 42 languages.
 
 ---
 
@@ -116,52 +115,53 @@ comes from the Igbo word *ntakịrị*, "small".
 ```sh
 docker --context kiri run --rm alpine echo hello
 docker --context kiri compose up -d
-kiri k8s start                      # single-node Kubernetes as the `kiri` kubectl context
+kiri k8s start                      # single-node Kubernetes, kubectl context `kiri`
 kiri machine create dev --distro ubuntu && kiri machine shell dev
-kiri import                         # bring images, volumes and containers over from OrbStack or Docker Desktop (macOS and Windows)
+kiri import                         # copy images, volumes and containers from OrbStack or Docker Desktop (macOS and Windows)
 ```
-
-Docker's commands also work as `kiri` commands (`kiri run`, `kiri ps`,
-`kiri compose up`, and so on), and always target Kiri.
 
 ---
 
 ## Features
 
-| Area | What you get |
-|------|--------------|
-| **Containers** | The full lifecycle: `run`, `exec`, `logs`, `attach`, `stop`, `kill`, `restart`, `pause`, `update`, `stats`, `top`, `diff`, `export`, `commit` and `cp` both ways. Records survive a daemon restart. |
-| **Limits and security** | `--memory`, `--cpus`, `--pids-limit`, `--shm-size`. Docker's default capabilities and a default seccomp filter, `--cap-add`/`--cap-drop`, `--privileged`, `--read-only`, `no-new-privileges`. |
-| **Networking** | A default bridge, user networks with DNS by name and alias, `-p`/`-P` for TCP and UDP, `--network host\|none\|container:<name>`, IPAM (`--subnet`, `--gateway`, `--ip`), IPv6, `host.docker.internal`. |
-| **Local domains** | `http://<name>.kiri.local` for every container and `<service>.<project>.kiri.local` for Compose, with HTTPS from Kiri's own certificate authority. |
-| **Storage** | Named and anonymous volumes, bind mounts of host paths, `--tmpfs`, `--mount`. |
-| **Images** | `pull`, `push`, `tag`, `save`, `load`, `history`, `search`, with `docker login` credentials. amd64 images run through Rosetta on Apple silicon. |
-| **Builds** | `docker build` and `buildx build` through BuildKit, which stops when idle. |
-| **Compose** | `up`, `down`, `ps`, `logs`, `exec`, multiple networks, events. Projects are grouped in the window. |
-| **Kubernetes** | `kiri k8s start`: a single-node k3s cluster, ready in about 20 s, as the `kiri` kubectl context. LoadBalancer services are published on `localhost`. |
-| **Linux machines** | `kiri machine create dev --distro ubuntu`: your user, sudo and your home folder at the same path, with systemd if you want it. |
-| **Share** | `kiri share 3000` puts a local port or a container on the internet. |
-| **GPU passthrough (beta)** | Pass host GPUs with `--gpus` or CDI: Apple Silicon Metal bridge & local inference proxy on macOS, WSL 2 DirectX/CUDA on Windows, and CDI + Kubernetes 1.37 DRA on Linux. |
-| **USB devices (beta)** | Hand a serial adapter, a Zigbee stick or a development board to your containers. |
-| **Memory** | A balloon gives unused memory back while running, and the VM sleeps after 60 s idle. |
-| **The window** | Containers, images, volumes and networks, each container with live logs, a command line and its files. A menu bar item shows what's running. |
-| **Import** | `kiri import` brings images, volumes and containers over from OrbStack or Docker Desktop (macOS and Windows). |
-| **Updates** | Kiri updates itself after checking each release's SHA-256 and signature. |
+| Area | Support |
+|------|---------|
+| **Containers** | `run`, `exec`, `logs`, `attach`, `stop`, `kill`, `restart`, `pause`, `update`, `stats`, `top`, `diff`, `export`, `commit`, and `cp` in both directions. Records persist across daemon restarts. |
+| **Limits and security** | `--memory`, `--cpus`, `--pids-limit`, `--shm-size`, Docker's default capabilities, a default seccomp filter, `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `no-new-privileges`. |
+| **macOS VM** | Two backends: Hypervisor.framework (`hvf`) and Apple Virtualization.framework (`vz`). On `main`, `hvf` is the default on Apple silicon with macOS 15 or later **(unreleased)**. See [How Kiri Works](#how-kiri-works). |
+| **Networking** | A default bridge, user-defined networks with DNS by name and alias, `-p` and `-P` for TCP and UDP, `--network host\|none\|container:<name>`, IPAM (`--subnet`, `--gateway`, `--ip`), IPv6, `--internal` networks, `host.docker.internal`. |
+| **Local domains** | `http://<name>.kiri.local` for containers and `<service>.<project>.kiri.local` for Compose services, with HTTPS. |
+| **Storage** | Named and anonymous volumes, bind mounts, `--tmpfs`, `--mount`, NFS volumes. On macOS, bind mounts use an FSEvents-backed metadata cache and preserve `chown` and `chgrp` across VM restarts. |
+| **Images** | `pull`, `push`, `tag`, `save`, `load`, `history`, `search`. Built-in credential helpers for the macOS Keychain and Windows Credential Manager (Windows: unreleased). |
+| **amd64 images on Apple silicon** | Supported through Rosetta with the `vz` backend. Not supported with `hvf`. |
+| **Builds** | `kiri build` uses Forge, Kiri's build engine, and BuildKit for builds that Forge does not support. `docker build` and `docker buildx build` use BuildKit. |
+| **Compose** | `up`, `down`, `ps`, `logs`, `exec`, multiple networks, events. |
+| **Kubernetes** | `kiri k8s start` runs a single-node k3s cluster, ready in about 20 seconds. LoadBalancer services are published on `localhost`. |
+| **Linux machines** | `kiri machine create dev --distro ubuntu` creates an environment with your user, `sudo` and home folder, and optional systemd. |
+| **Share** | `kiri share 3000` publishes a local port or container at a public URL. |
+| **GPU passthrough (beta)** | `--gpus` and CDI. macOS on Apple silicon uses a Metal compute bridge and an inference proxy, Windows uses CUDA and DirectX through WSL 2, and Linux uses CDI specs. Includes a Kubernetes 1.37 DRA plugin. |
+| **Nested virtualization** | Opt-in `/dev/kvm` on macOS. Requires an Apple M3 or later, macOS 15 or later, and the `vz` backend. |
+| **USB devices (beta)** | Attaches host USB devices, such as serial adapters, Zigbee adapters and development boards, to containers. |
+| **Memory** | The macOS VM stops when idle and releases its memory. With `hvf`, unused memory is also returned to macOS while the VM runs. |
+| **State storage** | Container, network, volume and image metadata is stored in embedded `redb` databases, with automatic migration from the earlier JSON files **(unreleased)**. |
+| **Desktop application** | Views for containers, images, volumes, networks and builds, with live logs, a terminal and a file browser for each container. |
+| **Import** | `kiri import` copies images, volumes and containers from OrbStack (macOS) or Docker Desktop (macOS and Windows). |
+| **Updates** | On macOS and Windows, Kiri downloads new releases and verifies them before installation. On Linux, it reports new versions and you install the package. |
 
-Every flag and the known issues are in **[docs/features.md](docs/features.md)**.
+See [docs/features.md](docs/features.md) for options, limits and known issues.
 
 ---
 
 ## Docker commands
 
-Kiri speaks the Docker Engine API, so the `docker` CLI you already have works
-against it. Pick the context once and nothing else changes:
+Kiri implements the Docker Engine API, so the standard `docker` CLI works with it.
+To make Kiri the default context:
 
 ```bash
 docker context use kiri
 ```
 
-| Area | Commands that work |
+| Area | Supported commands |
 |------|--------------------|
 | Containers | `run` `create` `start` `stop` `kill` `restart` `rm` `exec` `logs` `attach` `wait` `rename` `pause` `unpause` `update` `stats` `top` `diff` `export` `commit` `cp` `ps` `inspect` `container prune` |
 | Images | `pull` `push` `tag` `images` `rmi` `save` `load` `history` `search` `login` `image prune` |
@@ -171,7 +171,7 @@ docker context use kiri
 | Compose | `compose up` `down` `ps` `logs` `exec` |
 | System | `system df` `events` `info` `version` |
 
-The same commands work as `kiri` commands and always target Kiri:
+The same commands are available through `kiri`, which always targets Kiri regardless of the active Docker context:
 
 ```bash
 kiri run -d --name web -p 8080:80 nginx     # then open http://web.kiri.local
@@ -182,34 +182,42 @@ kiri compose up -d
 kiri build -t myapp .
 ```
 
-Kiri's own commands:
+Kiri-specific commands:
 
-| Command | What it does |
-|---------|--------------|
-| `kiri start` | Start Kiri again after a Stop, as Start in the window does |
-| `kiri k8s start \| stop \| status [--json] \| delete` | A single-node Kubernetes cluster |
-| `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop \| delete NAME` | Linux machines |
-| `kiri share PORT\|CONTAINER [--name N]` | Share a local port or container on the internet |
-| `kiri import [orbstack \| desktop-linux]` | Bring images, volumes and containers over (macOS and Windows) |
-| `kiri domains [set --http N --https N \| reset] [--json]` | The ports local domains answer on |
-| `kiri gpu status [--json] \| enable \| disable \| test \| setup \| dra-plugin \| dra-manifest` | GPU passthrough (beta), Linux CDI setup, and Kubernetes 1.37 DRA plugin |
-| `kiri usb [list [--json]] \| attach DEVICE \| detach DEVICE` | USB devices for containers (beta) |
-| `kiri build-with [docker \| kiri]` | Which builder `docker build` uses |
-| `kiri builder use [kiri \| buildkit]` | Which builder `kiri build` uses: Kiri's own builder in the engine (`kiri`, off by default; a build it cannot do yet goes to BuildKit), or Kiri's BuildKit (`buildkit`). `kiri build --builder kiri\|buildkit` picks for one build. It does not change `docker build` |
-| `kiri update [--check]` | Install the newest release |
-| `kiri doctor [--json]` | Whether Kiri works here, one line per part, and what to run when one doesn't |
-| `kiri diag logs \| report` | Logs, and a report file to send with a bug |
-| `kiri bench [--runs N] [--network none\|bridge]` | Measure container start on your machine |
+| Command | Description |
+|---------|-------------|
+| `kiri start` | Start Kiri after it was stopped |
+| `kiri engine start \| stop \| restart \| status [--json]` | Control or inspect the engine |
+| `kiri vm [status \| set OPTIONS]` | Show or change the macOS VM settings: `--vmm auto\|hvf\|vz` (unreleased), `--shared-nat on\|off`, `--userspace-nat on\|off`, `--nested-virtualization on\|off`, `--fast-cores on\|off` (unreleased) |
+| `kiri k8s start \| stop \| status [--json] \| delete \| set OPTIONS` | Manage the single-node Kubernetes cluster |
+| `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop \| delete NAME` | Manage Linux machines |
+| `kiri share PORT\|CONTAINER [--name N]` | Publish a local port or container at a public URL |
+| `kiri import [orbstack \| desktop-linux]` | Import images, volumes and containers (macOS and Windows; `orbstack` on macOS only) |
+| `kiri domains [set --http N --https N \| reset] [--json]` | Show or change the local domain router ports |
+| `kiri registry [insecure \| mirror] [list \| add X \| remove X]` | Manage insecure registries and Docker Hub mirrors |
+| `kiri proxy [status \| set OPTIONS \| system \| off \| import PATH \| example]` | Manage proxy settings |
+| `kiri gpu [status \| enable \| disable \| setup \| inference \| test \| dra-plugin \| dra-manifest]` | Manage GPU passthrough (beta), Linux CDI specs and the Kubernetes DRA plugin |
+| `kiri usb [list [--json]] \| attach DEVICE \| detach DEVICE` | Manage USB devices for containers (beta) |
+| `kiri scan [--json] [--history] IMAGE` | Scan an image for known vulnerabilities |
+| `kiri storage [status \| reclaim]` | Show disk usage or return unused VM disk space to the host |
+| `kiri build-with [docker \| kiri]` | Select the engine whose BuildKit runs `docker build` |
+| `kiri builder use [forge \| buildkit]` | Select the builder for `kiri build`. The default is `forge`. Use `kiri build --builder forge\|buildkit` for one build |
+| `kiri update [--check]` | Install the latest release (macOS), or check for one with `--check` (all platforms) |
+| `kiri doctor [--json]` | Check the installation and print a fix for each failed check |
+| `kiri diag logs \| report` | Show logs, or create a report file for a bug report |
+| `kiri bench [--runs N] [--network none\|bridge]` | Measure container start time (macOS) |
 | `kiri ui` | Open the window |
 
-`--json` prints one line of JSON for scripts, as the window gets it; `kiri registry` and `kiri share status` take it too.
+`--json` prints machine-readable output on one line. `kiri registry` and
+`kiri share status` also accept it.
 
 ---
 
 ## Benchmarks
 
 All figures are medians, measured with the same `docker` CLI and the same
-images for every engine, in one session on one machine.
+images for every engine, in one session on one machine. The macOS figures were
+recorded before `hvf` became the default VM backend on `main`.
 
 ### macOS
 
@@ -221,18 +229,18 @@ images for every engine, in one session on one machine.
 | Docker Desktop | 213 ms      | 774 ms      | 243 ms      | 351 ms      |
 | OrbStack       | 380 ms      | 829 ms      | 442 ms      | 2383 ms     |
 
-Most of Kiri's 14 ms through the `docker` CLI is the CLI itself starting up.
+Most of the 14 ms measured through the `docker` CLI is the CLI's own startup time.
 
-What the engine costs you while it runs:
+Engine overhead:
 
 | Metric | Kiri |
 |--------|-----:|
 | VM cold boot to ready | 112 ms |
 | Guest kernel boot to PID 1 | 8 ms |
 | Clean VM shutdown | 2.2 ms |
-| Wake from sleep | about 150 ms |
-| Daemon memory while the VM sleeps | about 15 MB |
-| Memory per container for a shim | 0 MB (there is no shim) |
+| VM restart after idle stop | about 150 ms |
+| Daemon memory while the VM is stopped | about 15 MB |
+| Shim memory per container | 0 MB (Kiri has no shim process) |
 | Daemon CPU when idle | 0.0 % |
 | Host to guest round trip, p50 / p99 | 31 µs / 62 µs |
 | Guest kernel image | 10 MB |
@@ -251,11 +259,11 @@ Six engines on one 16-core x86-64 Ubuntu 24.04 machine:
 | Colima         | 635 ms  | 20 MB/s  | 493 MB/s | 1496 MB/s | 2472 ms | 0.8 Gbit/s |
 | Docker Desktop | 714 ms  | 114 MB/s | 826 MB/s | 1283 MB/s | 2008 ms | 87.8 Gbit/s |
 
-Kiri starts a container 3.4 times faster than Docker Engine and reads a
-bind mount 2.9 times faster. It is slower on bulk traffic through a published
-port, which Kiri relays in user space: fine for a web app, visible for large
-transfers. The full write-up is in
-[`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md).
+In this test, Kiri's median container start took 188 ms, compared with 697 ms for
+Docker Engine, and its bind mount read throughput was 2.9 times higher. Published
+port throughput was lower (10.3 Gbit/s compared with 100.7 Gbit/s), because Kiri
+relayed this traffic in user space. See
+[`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md) for the full report.
 
 ### Windows
 
@@ -267,16 +275,16 @@ Windows 11 on a 16-core x86-64 PC, both engines on WSL 2:
 | `docker exec … true` | **57 ms** | 89 ms |
 | 200 MB container → host | **255 MB/s** | 40 MB/s |
 
-The full write-up is in [`bench/windows-2026-10-25.md`](bench/windows-2026-10-25.md).
+See [`bench/windows-2026-10-25.md`](bench/windows-2026-10-25.md) for the full report.
 
-### Run them yourself
+### Run the benchmarks
 
 ```bash
-kiri bench --network bridge --runs 30     # container start, on your machine
+kiri bench --network bridge --runs 30     # container start (macOS)
 bench/suite.sh                            # the full Linux comparison
 ```
 
-Method and every other figure are in [`bench/results.json`](bench/results.json).
+The method and remaining figures are in [`bench/results.json`](bench/results.json).
 
 ---
 
@@ -290,12 +298,12 @@ Method and every other figure are in [`bench/results.json`](bench/results.json).
 | Windows | ✅ | ✅ | ❌ | ❌ |
 | Linux | ✅ | ✅ | ❌ | ✅ |
 | Works with the `docker` CLI, Compose and buildx | ✅ | ✅ | ✅ | ✅ |
-| A window for containers, images, volumes and networks | ✅ | ✅ | ✅ | ❌ |
+| Desktop application | ✅ | ✅ | ✅ | ❌ |
 | Kubernetes | ✅ | ✅ | ✅ | ✅ |
 | Linux machines | ✅ | ❌ | ✅ | ❌ |
 | Local domains with HTTPS | ✅ | ❌ | ✅ | ❌ |
-| VM sleeps when idle | ✅ | ✅ | ❌ | ❌ |
-| Import from the others | ✅ | ❌ | ✅ | ❌ |
+| VM stops when idle | ✅ | ✅ | ❌ | ❌ |
+| Import from other engines | ✅ | ❌ | ✅ | ❌ |
 | Container start on macOS (Docker API, p50) | **2.55 ms** | 213 ms | 380 ms | not measured |
 
 ---
@@ -309,36 +317,54 @@ buildx ─────┤                         owns the VM           clone3 �
 kiri UI ────┘
 ```
 
-The VM uses a custom 10 MB kernel, and its PID 1 is a ~900 KB Rust agent.
-That agent starts containers with a single `clone3` into namespaces and a
-cgroup. There's no runc, no shim and no dockerd. More detail is in
-[docs/development.md](docs/development.md#architecture).
+The diagram shows macOS. The VM boots a custom 10 MB kernel, and its PID 1 is a
+~900 KB Rust agent. The agent starts each container with a single `clone3` call into
+new namespaces and a cgroup, without runc, a shim process or dockerd. On Linux and in
+WSL 2, the same agent runs on the existing kernel.
+
+macOS has two VM backends:
+
+| | `hvf` | `vz` |
+|---|---|---|
+| Framework | Hypervisor.framework | Virtualization.framework |
+| Default on `main` (unreleased) | Apple silicon with macOS 15 or later | Intel Macs, macOS earlier than 15, or nested virtualization enabled |
+| amd64 images on Apple silicon | Not supported | Rosetta |
+| VM network | Kiri's userspace NAT | macOS shared NAT, or Kiri's userspace NAT |
+
+In 0.3.4, `vz` is the default on every Mac. To select a backend on `main`, run
+`kiri vm set --vmm auto|hvf|vz`, then `kiri engine restart`.
+
+See [docs/development.md](docs/development.md#architecture) for the architecture and
+[docs/features.md](docs/features.md#macos-vm-backends) for all VM settings.
 
 ---
 
 ## Documentation
 
-- [docs.runkiri.com](https://docs.runkiri.com): guides for every feature
-- [Features](docs/features.md): everything supported today, release files and known issues
-- [Development](docs/development.md): building, running from source, architecture and repository layout
+- [docs.runkiri.com](https://docs.runkiri.com): user guides
+- [Features](docs/features.md): supported features, settings, release files and known issues
+- [Development](docs/development.md): building and running from source, architecture and repository layout
+- [Kubernetes node runtime](docs/kubernetes-node.md): Kiri as a CRI runtime on Linux nodes
 - [Release notes](docs/releases)
 
 ---
 
 ## Roadmap
 
-Next are more ways to share (Tailscale and Cloudflare Tunnel, in 0.3.0) and
-Coolify support (0.4.0). See [ROADMAP.md](ROADMAP.md) for what's in each
-release.
+The latest release is [0.3.4](docs/releases/0.3.4.md). Work merged on `main` since
+then includes the `hvf` default on macOS, `redb` state storage, a built-in Windows
+credential helper, and security hardening. The next milestone is
+[0.4.0](https://github.com/libracoder/kiri/milestone/8), which covers Coolify
+support. See [ROADMAP.md](ROADMAP.md).
 
 ---
 
 ## Community
 
-Kiri is built in the open. Issues and pull requests are welcome: see
+Issues and pull requests are welcome. See
 **[CONTRIBUTING.md](CONTRIBUTING.md)** and the [Code of Conduct](CODE_OF_CONDUCT.md).
-Looking for a first contribution? Browse the
-[`good first issue`](https://github.com/libracoder/kiri/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets.
+For a first contribution, see the
+[`good first issue`](https://github.com/libracoder/kiri/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) issues.
 
 <p>
   <a href="https://discord.gg/K5A8wuqcC">
@@ -355,7 +381,7 @@ Looking for a first contribution? Browse the
   </a>
 </p>
 
-Thanks goes to these amazing people:
+Contributors:
 
 <a href="https://github.com/libracoder/kiri/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=libracoder/kiri&max=200" alt="Contributors" />
@@ -365,16 +391,16 @@ Thanks goes to these amazing people:
 
 ## Security
 
-Kiri updates itself, and checks each new release's signature first. To report
-a vulnerability privately, see **[SECURITY.md](SECURITY.md)**.
+To report a vulnerability privately, see **[SECURITY.md](SECURITY.md)**. For release
+signing and verification, see [RELEASES.md](RELEASES.md).
 
 ---
 
 ## License
 
-[Apache-2.0](LICENSE). Third-party licences are in [NOTICE](NOTICE). The guest
+[Apache-2.0](LICENSE). Third-party licenses are in [NOTICE](NOTICE). The guest
 kernel is Linux (GPL-2.0); its config, patches and the source offer are in
 [`guest/kernel`](guest/kernel).
 
-The name "Kiri" and the Kiri logo are not covered by the licence. Forks are
-welcome, under a different name and logo.
+The name "Kiri" and the Kiri logo are not covered by the license. Forks must use a
+different name and logo.
