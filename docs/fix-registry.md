@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1561 Builder: fetch base images through the proxy `docker pull` uses (unreleased)
+- Fixes: #1531 (Kiri's BuildKit builder got the proxy only with "Pass to containers" on, so behind a proxy `docker pull` worked and `docker build` timed out on the base image; the builder now gets it at each start, with Kiri's mirror in `NO_PROXY`, and an idle one restarts at the next build when the proxy has changed)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/proxy.rs::the_builder_gets_the_proxy_pulls_use_when_it_can_reach_it`
+
 ### #1570 Networking: connecting a stopped container to its network again succeeds, as with Docker (unreleased)
 - Fixes: #1569 (`network connect` to a network the container was already on answered 409 for a created or exited container too, where Docker succeeds and changes nothing, so Testcontainers `exposeHostPorts` failed)
 - Caused: none known

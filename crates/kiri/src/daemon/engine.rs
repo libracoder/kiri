@@ -7838,6 +7838,7 @@ impl Engine {
             spec.mounts.extend(gpu_edits.mounts.iter().cloned());
             super::gpu::merge_env(&mut spec.env, &gpu_edits);
         }
+        super::builder::add_proxy(self, &id, &mut spec.env);
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.runtime_gpu = (!gpu_edits.is_empty()).then(|| gpu_edits.clone());
         }
@@ -11004,6 +11005,8 @@ impl Engine {
             exec_security.2.extend(gpu.exec_group_lines());
             super::gpu::merge_env(&mut env, gpu);
         }
+        // A classic build's `buildctl` asks for the registry token itself.
+        super::builder::add_proxy(self, &container_id, &mut env);
         for e in &config.env {
             let key = e.split('=').next().unwrap_or_default();
             env.retain(|x| x.split('=').next() != Some(key));

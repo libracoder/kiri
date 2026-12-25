@@ -112,7 +112,10 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   `/var/lib/kiri-daemon/.kiri/proxy.json` under Linux `kiri.service` and
   Windows WSL). Changes apply at once without restarting `kiri.service`, and
   startup logs report the `proxy.json` path, active proxy settings (with
-  credentials stripped), and any validation problems
+  credentials stripped), and any validation problems. Kiri's own BuildKit
+  builder fetches base images through the same proxy as `docker pull`,
+  whether or not it is passed to containers; a changed proxy reaches it at
+  the next build
 - **Builds**: `docker build` / `buildx build` through BuildKit running in a
   Kiri container (buildx's docker-container driver), stopped when idle;
   `--platform` for one platform at a time; on Apple silicon, amd64 build

@@ -5086,8 +5086,10 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     }
     let mut env = image.config.env.clone();
     // Settings → Network → "Pass to containers": the proxy, unless set here.
+    // Kiri's builder gets today's at each start instead (`builder::add_proxy`).
     let given = strings(&body["Env"]).unwrap_or_default();
-    for p in super::proxy::container_env() {
+    let is_builder = req.query("name") == Some(super::builder::container_name().as_str());
+    for p in if is_builder { Vec::new() } else { super::proxy::container_env() } {
         let key = p.split('=').next().unwrap_or_default();
         if !given.iter().chain(&env).any(|e| e.split('=').next() == Some(key)) {
             env.push(p);
