@@ -1464,6 +1464,27 @@ const ALL_CAPS: u64 = (1u64 << 41) - 1;
 /// A container on a network: (id, name, ip, IPv6 ip).
 pub type Member = (String, String, Option<[u8; 4]>, Option<[u8; 16]>);
 
+/// A container's endpoint on `canonical`, if it has one. Docker's
+/// containers only (a containerd task is not Docker's), and one that left
+/// all networks has none. The addresses are runtime-only: a stopped
+/// container is still a member, with no address, as Docker's inspect shows.
+/// This is the one place that says what "attached to a network" means, for
+/// both `network_members` and the check before removing a network.
+fn member_of(c: &Container, nets: &super::network::Networks, canonical: &str) -> Option<Member> {
+    if c.spec.owner.is_some() || c.spec.left_all_networks {
+        return None;
+    }
+    let theirs = nets.find(&c.spec.network_mode).map(|n| n.name.as_str()).unwrap_or_default();
+    if theirs == canonical {
+        return Some((c.id.clone(), c.name.clone(), c.ip, c.ip6));
+    }
+    c.spec.extra_networks.iter().find(|x| x.name == canonical).map(|_| {
+        let ip = c.extra_ips.iter().find(|(n, _)| *n == canonical).map(|(_, ip)| *ip);
+        let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == canonical).map(|(_, ip)| *ip);
+        (c.id.clone(), c.name.clone(), ip, ip6)
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtraNetwork {
     pub name: String,
@@ -8155,7 +8176,10 @@ impl Engine {
 
     fn emit_network(&self, action: &str, net: &super::network::Network, container: &str) {
         let mut attrs = serde_json::Map::new();
-        attrs.insert("container".into(), container.into());
+        // connect/disconnect name the container; create/destroy do not, as Docker doesn't.
+        if !container.is_empty() {
+            attrs.insert("container".into(), container.into());
+        }
         attrs.insert("name".into(), net.name.clone().into());
         attrs.insert("type".into(), net.driver.clone().into());
         self.emit("network", action, &net.id, attrs, None);
@@ -9071,20 +9095,14 @@ impl Engine {
         out
     }
 
-    /// Containers attached to a network.
+    /// Containers attached to a network. State first, then networks: the
+    /// same order as `each_with_networks`, so a removal can decide and act
+    /// under the same locks.
     pub fn network_members(&self, network: &str) -> Vec<Member> {
-        let canonical = self.lock_networks().find(network).map(|n| n.name.clone()).unwrap_or_default();
-        self.each(|c| {
-            let theirs = self.lock_networks().find(&c.spec.network_mode).map(|n| n.name.clone()).unwrap_or_default();
-            if !c.spec.left_all_networks && theirs == canonical {
-                return Some((c.id.clone(), c.name.clone(), c.ip, c.ip6));
-            }
-            c.spec.extra_networks.iter().any(|x| x.name == canonical).then(|| {
-                let ip = c.extra_ips.iter().find(|(n, _)| *n == canonical).map(|(_, ip)| *ip);
-                let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == canonical).map(|(_, ip)| *ip);
-                (c.id.clone(), c.name.clone(), ip, ip6)
-            })
-        })
+        let st = self.lock();
+        let nets = self.lock_networks();
+        let canonical = nets.find(network).map(|n| n.name.clone()).unwrap_or_default();
+        st.containers.values().filter_map(|c| member_of(c, &nets, &canonical)).collect()
     }
 
     fn sync_internal_subnets(&self) {
@@ -9113,8 +9131,19 @@ impl Engine {
     /// `DELETE /networks/{id}`: the network goes, and with it its bridge in
     /// the guest (addresses, routes, DNS, the IPv6 NAT rule), if the VM is up.
     pub fn network_remove(&self, key: &str) -> Result<(), String> {
-        let n = self.lock_networks().find(key).cloned();
-        self.lock_networks().remove(key)?;
+        let n = {
+            // State first, then networks: a container created or connected
+            // meanwhile cannot slip between the membership check and the
+            // removal. A stopped container is a member too, so a network
+            // cannot go while `docker network inspect` would still list it.
+            let st = self.lock();
+            let mut nets = self.lock_networks();
+            let n = nets.find(key).cloned();
+            let canonical = n.as_ref().map(|n| n.name.clone()).unwrap_or_default();
+            let has_members = n.is_some() && st.containers.values().any(|c| member_of(c, &nets, &canonical).is_some());
+            nets.remove(key, has_members)?;
+            n
+        };
         self.sync_internal_subnets();
         if let Some(ref n) = n {
             self.emit_network_lifecycle("destroy", n);
@@ -15233,6 +15262,23 @@ mod leave_first_network_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A stopped container is still listed by `docker network inspect`, so
+    /// its network must not go: the address pool empties on exit, but the
+    /// endpoint membership is what decides a removal.
+    #[test]
+    fn a_stopped_container_keeps_its_network_from_being_removed() {
+        let (engine, id, dir) = engine("rm-stopped", &[("front", false)]);
+        connect(&engine, "front", &id, &[], "");
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
+        assert_eq!(engine.network_members("front").len(), 1);
+        assert!(engine.network_remove("front").unwrap_err().contains("active endpoints"));
+        // Once no container has an endpoint here, the network can go.
+        engine.lock().containers.get_mut(&id).unwrap().spec.extra_networks.clear();
+        assert!(engine.network_members("front").is_empty());
+        engine.network_remove("front").unwrap();
+        done(engine, dir);
+    }
+
     /// The names a rename puts in the guest: the container's own, its
     /// aliases on each network, whether a network has IPv4 addresses, and
     /// nothing for a stopped container or the default bridge.
@@ -15612,7 +15658,7 @@ mod leave_first_network_tests {
         assert_eq!(engine.lock().containers[&id].ip, None);
         engine.lock_networks().reserve("left", [10, 98, 0, 50]).expect("the address went back to the pool");
         engine.lock_networks().release("left", [10, 98, 0, 50]);
-        engine.lock_networks().remove("left").expect("the left network can be removed");
+        engine.lock_networks().remove("left", false).expect("the left network can be removed");
         done(engine, dir);
     }
 

@@ -842,6 +842,11 @@ t network-members "db" $D network inspect appnet -f '{{range .Containers}}{{.Nam
 $D run -d --name dnsbad --network appnet --sysctl net.ipv4.kiri_no_such_key=1 alpine sleep 60 >/dev/null 2>&1
 t dns-failed-start-gone "none" $D run --rm --network appnet alpine sh -c 'nslookup dnsbad 2>&1 | grep -qE "^Address: [0-9.]+$" && echo answered || echo none'
 code network-rm-in-use 1 $D network rm appnet
+# A stopped container is still an endpoint: its address went back to the
+# pool, but `network inspect` still lists it, so the network must not go (#1550).
+$D stop -t 1 db svc >/dev/null
+t network-rm-stopped-members "db" $D network inspect appnet -f '{{range .Containers}}{{.Name}} {{end}}'
+code network-rm-stopped-in-use 1 $D network rm appnet
 code network-dup 1 $D network create appnet
 $D rm -f db svc dnsbad >/dev/null
 t network-rm "appnet" $D network rm appnet

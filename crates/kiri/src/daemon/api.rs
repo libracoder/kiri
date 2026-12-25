@@ -6791,7 +6791,20 @@ mod tests {
             got
         };
         engine.network_create("example", Default::default()).unwrap();
-        let ip = engine.lock_net().allocate_avoiding("example", &[]).unwrap();
+        // A container's endpoint, not an allocated address, is what makes a
+        // network in use: this one is created (never started), as Docker's
+        // inspect still lists it under .Containers.
+        let image = kiri_image::Image { mirror: None,
+            name: "test:1".into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
+            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
+        };
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": "test:1", "image_id": "sha256:0123", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let id = engine.create(Some("holder".into()), spec, &image).unwrap();
+        engine.connect("example", &id, Vec::new(), String::new(), String::new(), String::new()).unwrap();
         for (path, message) in [("/networks/example", "active endpoints"), ("/networks/bridge", "pre-defined network")] {
             let got = request("DELETE", path, Vec::new());
             assert!(got.starts_with("HTTP/1.1 403") && got.contains(message), "{got}");
@@ -6801,7 +6814,7 @@ mod tests {
         assert!(got.starts_with("HTTP/1.1 404"), "{got}");
         let got = request("POST", "/networks/create", br#"{"Name":"example","CheckDuplicate":true}"#.to_vec());
         assert!(got.starts_with("HTTP/1.1 409"), "{got}");
-        engine.lock_net().release("example", ip);
+        engine.disconnect("example", &id).unwrap();
         let got = request("DELETE", "/networks/example", Vec::new());
         assert!(got.starts_with("HTTP/1.1 204"), "{got}");
         assert!(engine.lock_net().find("example").is_none());

@@ -1070,3 +1070,4 @@ crates/kiri/src/plugins/mod.rs::a_failure_to_write_the_secrets_file_is_told	#156
 crates/kiri/src/daemon/access.rs::a_failed_clear_of_the_list_is_tried_again_until_it_is_done	#1564	a failure to clear the access list of a group too large for one, or gone, was taken for done, so the old entries stayed
 crates/kiri/src/daemon/access.rs::a_failure_that_may_pass_is_told_before_one_that_will_not	#1564	a socket on a filesystem without access lists hid another socket's failed write, which was then never tried again
 crates/kiri/src/daemon/containerd/mod.rs::an_engine_client_that_does_not_start_http2_is_closed	#1564	a guest connection to the containerd vsock port that named its container and then never started HTTP/2 kept its place, thread and descriptors for good
+network-rm-stopped-in-use	#1550	The runtime address pool empties when a container stops, so a network still listed by network inspect .Containers could be removed and its container could no longer start

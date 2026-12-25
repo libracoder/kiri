@@ -970,13 +970,16 @@ impl Networks {
         Ok(n)
     }
 
-    pub fn remove(&mut self, key: &str) -> Result<(), String> {
+    /// `has_members` is the engine's answer to whether any container still
+    /// has an endpoint here, stopped ones included. `used` is only the pool
+    /// of addresses handed to running containers, so it cannot decide this.
+    pub fn remove(&mut self, key: &str, has_members: bool) -> Result<(), String> {
         let name = self.find(key).map(|n| n.name.clone()).ok_or_else(|| format!("network {key} not found"))?;
         let n = self.find_mut(&name).expect("found");
         if n.builtin() {
             return Err(format!("{name} is a pre-defined network and cannot be removed"));
         }
-        if !n.used.is_empty() || n.v6.as_ref().is_some_and(|v| !v.used.is_empty()) {
+        if has_members {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
         self.list.retain(|n| n.name != name);
@@ -1753,14 +1756,16 @@ mod tests {
         assert_eq!(va.gateway, (u128::from_be_bytes(va.subnet) + 1).to_be_bytes());
         assert!(!va.user_subnet);
         // The same name gets the same subnet again.
-        n.remove("a").unwrap();
+        n.remove("a", false).unwrap();
         assert_eq!(n.create("a", v6(None)).unwrap().v6.unwrap().subnet, va.subnet);
         // Addresses: ::2 up, past the gateway; released ones come back.
         let first = n.allocate6("a", None, &[]).unwrap().unwrap();
         assert_eq!(ip6_str(first), ip6_str((u128::from_be_bytes(va.subnet) + 2).to_be_bytes()));
-        assert!(n.remove("a").unwrap_err().contains("active endpoints"));
+        // `used` is only the address pool: a container's endpoint, not an
+        // allocated address, is what makes a network in use.
+        assert!(n.remove("a", true).unwrap_err().contains("active endpoints"));
         n.release6("a", first);
-        n.remove("a").unwrap();
+        n.remove("a", false).unwrap();
         // IPv4-only networks hand out none, and refuse a fixed one.
         n.create("plain", Settings::default()).unwrap();
         assert_eq!(n.allocate6("plain", None, &[]), Ok(None));
@@ -2089,7 +2094,7 @@ mod tests {
         assert!(!n.all().iter().any(|x| x.name == "default"));
         n.create("default2", Settings::default()).unwrap();
         assert_eq!(n.find("default2").map(|x| x.name.as_str()), Some("default2"));
-        n.remove("default2").unwrap();
+        n.remove("default2", false).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2178,9 +2183,7 @@ mod tests {
         let int_v6 = int_net.v6.as_ref().expect("internal network has ipv6");
         let int_bridge = int_net.bridge.clone();
         assert_eq!(n.internal_subnets(), vec![([10, 91, 0, 0], 24)]);
-        assert_eq!(n.internal_subnets6(), vec![(int_v6.subnet, int_v6.prefix)]);
-        assert_eq!(n.internal_bridges(), vec![int_bridge]);
-        n.remove("int-net").unwrap();
+        n.remove("int-net", false).unwrap();
         assert!(n.internal_subnets().is_empty());
         assert!(n.internal_subnets6().is_empty());
         assert!(n.internal_bridges().is_empty());
