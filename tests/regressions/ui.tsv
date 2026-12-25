@@ -43,6 +43,7 @@ tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt 
 tests/ui/detail-terminal-focus.js	#1344	pressing Tab or Shift+Tab in a container's Terminal prompt moved focus out of #term-in to the search box and other controls
 tests/ui/domain-label.js	#1013	localUrl accepted non-plain hostnames or rendered non-HTTP domain URLs
 tests/ui/empty-chips.js	#1380	an empty list's command chips (docker run, the context name) were taller than the 16.8px text line, so when the text wrapped a chip ran into the one on the line above
+tests/ui/extshares.js	#1631	folded sidebar Share globes overlapped the icon from three links up, clipped 99+ outside the 60px rail, double-flipped in RTL, and dropped the folded button's accessible name
 tests/ui/gpu.js	#356	Settings GPU tab must ship with macOS, Windows, and Linux parity and wire toggle, live GPU test, inference server detection, and DRA commands
 tests/ui/html-template.js	#1364	untracked template interpolations in Compose and environment views risked HTML injection or double-escaped markup via raw() boundaries
 tests/ui/images-columns.js	#1259	Images table starved Repository and Tag while compact ID, Size, Created, Pulled, and Actions columns held excess whitespace
