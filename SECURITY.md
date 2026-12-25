@@ -44,6 +44,10 @@ The following access is by design:
   `docker` group.
 - A container with access to the Docker API socket can create privileged containers,
   as with Docker.
+- Host paths passed in API requests (such as bind-mount sources and `POST /kiri/build`
+  contexts) are resolved on the engine's host, as with `dockerd`; Forge reads build
+  paths under the calling user's UID and falls back when a client's mount namespace
+  sees a different folder.
 - By default, containers can reach services on the Mac's loopback interface through
   `host.docker.internal`. Set `KIRI_HOST_LOOPBACK=off` in the daemon's environment to
   disable this.

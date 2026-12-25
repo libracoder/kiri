@@ -37,6 +37,7 @@ pub struct ForgeBinary {
     pub path: PathBuf,
     pub version: String,
     pub protocol: u32,
+    pub supports_verified_inodes: bool,
 }
 
 /// Release feed document at `latest-forge-<os>-<arch>.json`.
@@ -315,10 +316,12 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
     if version.is_empty() {
         return None;
     }
+    let supports_verified_inodes = v["verified_inodes"].as_bool().unwrap_or(false);
     Some(ForgeBinary {
         path: path.to_path_buf(),
         version,
         protocol,
+        supports_verified_inodes,
     })
 }
 
@@ -446,21 +449,35 @@ pub fn worker_running(state_dir: &Path) -> bool {
 /// Connects to the persistent `kiri-forge worker` for `state_dir`, spawning it
 /// on demand or hot-swapping an older worker if the active binary changed.
 pub fn connect_worker(state_dir: &Path) -> Result<UnixStream, ConnectError> {
+    connect_worker_with_caps(state_dir).map(|(sock, _)| sock)
+}
+
+/// Like [`connect_worker`], also returning whether the connected worker
+/// supports strict `verified_inodes` enforcement (`"verified_inodes": true`).
+pub fn connect_worker_with_caps(state_dir: &Path) -> Result<(UnixStream, bool), ConnectError> {
     let bin = best_binary().ok_or(ConnectError::NotInstalled)?;
-    connect_worker_with(&bin, state_dir).map_err(ConnectError::Io)
+    connect_worker_with_inner(&bin, state_dir).map_err(ConnectError::Io)
 }
 
 fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixStream> {
+    connect_worker_with_inner(bin, state_dir).map(|(sock, _)| sock)
+}
+
+fn connect_worker_with_inner(bin: &ForgeBinary, state_dir: &Path) -> io::Result<(UnixStream, bool)> {
     let sock_path = socket_path(state_dir)?;
     let build_state = state_dir.join("build");
+    let worker_matches = |pong: &Value| {
+        pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
+            && pong["version"].as_str() == Some(bin.version.as_str())
+            && pong["verified_inodes"].as_bool().unwrap_or(false) == bin.supports_verified_inodes
+    };
 
     // Fast path without holding the spawn lock when the current worker already matches.
     if let Ok(sock) = UnixStream::connect(&sock_path)
         && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
-        && pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-        && pong["version"].as_str() == Some(bin.version.as_str())
+        && worker_matches(&pong)
     {
-        return Ok(sock);
+        return Ok((sock, bin.supports_verified_inodes));
     }
 
     let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
@@ -469,10 +486,8 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
     if let Ok(sock) = UnixStream::connect(&sock_path)
         && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
     {
-        if pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-            && pong["version"].as_str() == Some(bin.version.as_str())
-        {
-            return Ok(sock);
+        if worker_matches(&pong) {
+            return Ok((sock, bin.supports_verified_inodes));
         }
         crate::diag::info!(
             "hot-swapping kiri-forge worker",
@@ -509,15 +524,14 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
     loop {
         if let Ok(sock) = UnixStream::connect(&sock_path)
             && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
-            && pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-            && pong["version"].as_str() == Some(bin.version.as_str())
+            && worker_matches(&pong)
         {
             *guard = Some(ManagedWorker {
                 socket: sock_path,
                 version: bin.version.clone(),
                 child,
             });
-            return Ok(sock);
+            return Ok((sock, bin.supports_verified_inodes));
         }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(io::Error::other(format!(
@@ -1689,6 +1703,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
             path: final_bin.clone(),
             version: probed.version.clone(),
             protocol: probed.protocol,
+            supports_verified_inodes: probed.supports_verified_inodes,
         };
         let _ = connect_worker_with(&installed_meta, &state);
     }
@@ -1697,6 +1712,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
         path: final_bin,
         version: probed.version,
         protocol: probed.protocol,
+        supports_verified_inodes: probed.supports_verified_inodes,
     })
 }
 
