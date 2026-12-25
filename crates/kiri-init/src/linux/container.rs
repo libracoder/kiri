@@ -961,16 +961,13 @@ pub fn spawn_with_rootfs(
                 std::thread::sleep(std::time::Duration::from_millis((pass as u64) * 5));
             }
             let fd = prepare_container_cgroup(&cgroup, is_systemd_scope, || match host.cgroup_parent.as_deref() {
-                None => {
-                    super::containers_cgroup(&paths.cgroup);
-                    Ok(())
-                }
+                None => super::containers_cgroup_checked(&paths.cgroup_root, &paths.cgroup, false),
                 Some(parent) => super::ensure_cgroup_parent(&paths.cgroup_root, parent)
                     .map(|_| ())
                     .map_err(|e| io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}"))),
             })?;
             if spec.limits != kiri_proto::Limits::default() {
-                if let Err(e) = super::cgroup::apply_limits(&cgroup, &limits) {
+                if let Err(e) = super::cgroup::apply_limits_in(&cgroup, Some(&paths.cgroup_root), &limits) {
                     if !is_systemd_scope && is_cgroup_vanished_err(&e) {
                         last_err = Some(e);
                         continue;
@@ -2049,10 +2046,15 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
     let cgroup_fd = fs::File::open(cgroup)?;
     // A container that manages its own cgroups (Docker in Docker, BuildKit)
     // moves its processes into sub-cgroups, after which its own cgroup takes
-    // no processes. Join the one its init lives in, as runc does. Looked up
-    // now: the setup child no longer sees the agent's /proc.
-    let (init_rel, init_dir) = proc_cgroup(&paths.cgroup_root, target_pid);
-    let init_cgroup = fs::File::open(&init_dir).ok();
+    // no processes. Join the one its init lives in, as runc does, only if it
+    // is still inside `cgroup` (never fall back to the hierarchy root when
+    // `target_pid` has already exited). Looked up now: the setup child no
+    // longer sees the agent's /proc.
+    let (init_rel, init_cgroup) = match proc_cgroup(&paths.cgroup_root, target_pid) {
+        Ok((rel, dir)) if is_within_container_cgroup(cgroup, &dir) => (rel, fs::File::open(&dir).ok()),
+        Ok((rel, _)) => (format!("{rel} (outside container cgroup)"), None),
+        Err(_) => ("<init exited>".to_owned(), None),
+    };
 
     let mut prepared = prepare(spec.argv, spec.env, spec.cwd, spec.user, None, spec.flags, spec.caps)?;
     // The container's ulimits, groups, AppArmor profile, and SELinux process
@@ -2246,16 +2248,27 @@ fn exec_refused(fd: RawFd, wait: std::time::Duration, frozen: impl Fn() -> bool)
 }
 
 /// The cgroup v2 directory (under `cgroup_root`) where `pid` lives, and
-/// its hierarchy-relative path for error messages.
-fn proc_cgroup(cgroup_root: &Path, pid: libc::pid_t) -> (String, PathBuf) {
-    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
-    cgroup_of_proc(cgroup_root, &text)
+/// its hierarchy-relative path for error messages. Fails closed if `/proc`
+/// cannot be read or contains no cgroup v2 (`0::`) entry, so a dead init PID
+/// can never resolve to the cgroup hierarchy root (#1615).
+fn proc_cgroup(cgroup_root: &Path, pid: libc::pid_t) -> io::Result<(String, PathBuf)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    cgroup_of_proc(cgroup_root, &text).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("/proc/{pid}/cgroup has no cgroup v2 entry"))
+    })
 }
 
-fn cgroup_of_proc(cgroup_root: &Path, proc_cgroup: &str) -> (String, PathBuf) {
-    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").trim().trim_start_matches('/').to_owned();
+fn cgroup_of_proc(cgroup_root: &Path, proc_cgroup: &str) -> Option<(String, PathBuf)> {
+    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/').to_owned();
     let dir = if rel.is_empty() { cgroup_root.to_path_buf() } else { cgroup_root.join(&rel) };
-    (rel, dir)
+    Some((rel, dir))
+}
+
+/// Whether `init_dir` is the container's own cgroup or a sub-cgroup beneath it.
+/// Prevents `exec` / `move_child` from ever placing a process outside the
+/// container's cgroup (for example at the hierarchy root if init exited).
+fn is_within_container_cgroup(container_cgroup: &Path, init_dir: &Path) -> bool {
+    init_dir.starts_with(container_cgroup)
 }
 
 /// Moves a child started with clone(2) into `cgroup`, then lets it go on.
@@ -2267,7 +2280,13 @@ fn move_child(cgroup: &Path, cgroup_root: &Path, pid: libc::pid_t, init_pid: lib
         if e.kind() != io::ErrorKind::ResourceBusy {
             return Err(e);
         }
-        let (rel, dir) = proc_cgroup(cgroup_root, init_pid);
+        let (rel, dir) = proc_cgroup(cgroup_root, init_pid)?;
+        if !is_within_container_cgroup(cgroup, &dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("container init cgroup {rel} is outside {}", cgroup.display()),
+            ));
+        }
         fs::write(dir.join("cgroup.procs"), pid.to_string()).map_err(|e| io::Error::new(e.kind(), format!("joining cgroup {rel}: {e}")))?;
     }
     // SAFETY: one byte to a pipe we own: "you are in your cgroup".
@@ -2401,7 +2420,7 @@ fn prepare_container_cgroup(
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 5));
         }
-        if cgroup.parent().is_some_and(|p| !p.is_dir()) {
+        if cgroup.parent().is_some_and(|p| !p.is_dir() || super::cgroup_missing_core_subtree_controllers(p)) {
             if let Err(e) = recreate_parent() {
                 let wrapped = io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display()));
                 if retryable_parent_err(&e) {
@@ -8951,17 +8970,23 @@ mod tests {
         let unified = Path::new("/sys/fs/cgroup");
         assert_eq!(
             super::cgroup_of_proc(unified, "0::/kiri/c1/init\n"),
-            ("kiri/c1/init".to_owned(), unified.join("kiri/c1/init"))
+            Some(("kiri/c1/init".to_owned(), unified.join("kiri/c1/init")))
         );
         let hybrid = Path::new("/sys/fs/cgroup/unified");
         assert_eq!(
             super::cgroup_of_proc(hybrid, "2:devices:/\n1:name=systemd:/\n0::/kiri/c1/sub\n"),
-            ("kiri/c1/sub".to_owned(), hybrid.join("kiri/c1/sub"))
+            Some(("kiri/c1/sub".to_owned(), hybrid.join("kiri/c1/sub")))
         );
         assert_eq!(
             super::cgroup_of_proc(hybrid, "1:name=systemd:/\n0::/\n"),
-            (String::new(), hybrid.to_path_buf())
+            Some((String::new(), hybrid.to_path_buf()))
         );
+        assert_eq!(super::cgroup_of_proc(hybrid, ""), None);
+        let c1 = unified.join("kiri/c1");
+        assert!(super::is_within_container_cgroup(&c1, &c1));
+        assert!(super::is_within_container_cgroup(&c1, &c1.join("init")));
+        assert!(!super::is_within_container_cgroup(&c1, unified));
+        assert!(!super::is_within_container_cgroup(&c1, &unified.join("kiri/c10")));
     }
 
     /// In a user namespace or nested container whose hard `nofile` limit is

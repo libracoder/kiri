@@ -911,7 +911,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 Ok(Msg::Update { id, limits }) => match live_pid(procs, id) {
                     Some(pid) => {
                         let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
-                        match super::cgroup::apply_limits(&cg, &limits) {
+                        match super::cgroup::apply_limits_in(&cg, Some(&paths.cgroup_root), &limits) {
                             Ok(()) => Msg::Ack.encode(&mut out),
                             Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
                         }

@@ -2679,7 +2679,7 @@ fn serve_ctl_inner(
                                             Some(p) => {
                                                 let cg = p.run.cgroup().map(Path::to_path_buf).or_else(|| paths.map(|pa| pa.cgroup.join(id)));
                                                 match cg {
-                                                    Some(cg) => match cgroup::apply_limits(&cg, &limits) {
+                                                    Some(cg) => match cgroup::apply_limits_in(&cg, paths.map(|pa| pa.cgroup_root.as_path()), &limits) {
                                                         Ok(()) => {
                                                             reply_buf.clear();
                                                             Msg::Ack.encode(&mut reply_buf);
