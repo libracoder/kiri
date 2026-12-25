@@ -1,0 +1,594 @@
+# The shell of a `kiri debug` session at a terminal, in Kiri's toolbox
+# (/etc/kiri/zsh/.zshrc: the prelude starts zsh with ZDOTDIR there, and only
+# when no command was given). Nothing of the target's is read as configuration:
+# no git or direnv in the prompt, completions fixed when the toolbox was made,
+# and what the target names (folders, programs) is shown, never run or expanded.
+export LANG=${LANG:-C.UTF-8} LESSHISTFILE=- PAGER=less
+# What `pkg` kept of Alpine's takes root to bring back.
+(( ! EUID )) || path=(${path:#/kiri-tools/kept})
+setopt auto_cd auto_pushd pushd_ignore_dups pushd_silent interactive_comments no_nomatch no_beep no_flow_control
+setopt hist_ignore_dups hist_ignore_space hist_reduce_blanks inc_append_history hist_fcntl_lock
+# Written in place: sessions that trim it at once can't rename over each other.
+unsetopt hist_save_by_copy
+typeset -g _kiri_root=${KIRI_DEBUG_ROOT:-/proc/1/root}
+typeset -g _kiri_name=${${KIRI_DEBUG_TARGET-}//[^A-Za-z0-9._\/:@-]/_}
+
+# The terminal's own 16 colours, so its theme decides and dark and light ones
+# both read well, and one grey (244) for what matters less. NO_COLOR: none.
+typeset -gA _k
+if [[ -z ${NO_COLOR-} && $TERM != dumb ]]; then
+  _k=(brand '%B%F{magenta}' name '%F{cyan}' real '%F{yellow}' copy '%F{green}' path '%B%F{blue}' dim '%F{244}'
+    bad '%F{red}' ok '%F{green}' theirs '%F{magenta}' off '%f%b')
+  export LS_COLORS='di=1;34:ln=36:or=31:mi=31:so=35:pi=33:bd=33:cd=33:ex=32:su=4;31:sg=4;33:tw=4;34:ow=4;34:st=34'
+  export LESS='-RiMF --use-color -Dd+b -Du+c' JQ_COLORS='2;39:0;33:0;33:0;36:0;32:0;39:0;39:34'
+  ls() { command ls --color=auto "$@" }
+  grep() { command grep --color=auto "$@" }
+  ip() { command ip -color=auto "$@" }
+else
+  export LESS='-RiMF'
+  zle_highlight=(none)
+fi
+l() { ls -lAh --group-directories-first "$@" }
+ll() { ls -lh --group-directories-first "$@" }
+la() { ls -A "$@" }
+..() { cd .. }
+...() { cd ../.. }
+# The target's files, from anywhere: `target etc/nginx`.
+target() { cd -- /target/${1#/} }
+export EDITOR=nano VISUAL=nano
+
+# REPLY: where the target's own links lead $1, a path of its own, never out of
+# its root; fails on a loop. _kiri_out: one of them would lead the toolbox, which
+# has another root, elsewhere.
+zmodload -F zsh/stat b:zstat
+_kiri_inside() {
+  local rest=$1 part at= links=0
+  local -a to
+  _kiri_out=0
+  while [[ -n $rest ]]; do
+    part=${rest%%/*} rest=${rest#"$part"} rest=${rest#/}
+    case $part in
+      '' | .) ;;
+      ..)
+        [[ -n $at ]] || _kiri_out=1
+        at=${at%/*} ;;
+      *)
+        if [[ -h $_kiri_root$at/$part ]]; then
+          (( ++links <= 40 )) && zstat -A to -L +link -- $_kiri_root$at/$part 2>/dev/null || return 1
+          [[ $to != /* ]] || at= _kiri_out=1
+          rest=$to/$rest
+        else
+          at+=/$part
+        fi ;;
+    esac
+  done
+  REPLY=$at
+}
+# A folder under /target that a link of the target's makes another one: there, as
+# the target would take it, not wherever the toolbox has that path.
+_kiri_follow() { [[ $1 == /target/* ]] && _kiri_inside ${1#/target} && (( _kiri_out )) && [[ -d $_kiri_root$REPLY ]] }
+
+# Where the shell is is where the prompt says. zsh can't ask the system the name
+# of a folder under /target, and where it tries (`..` out of a folder that is
+# gone, `cd -P`, `pwd -P`, `:a`, `:A` or `:P` of a relative path) it leaves the
+# shell in the target's root. So the builtins get a path with nothing left to
+# work out, and the real folder is checked, by device and inode: after each
+# move, before and during what is typed, and at each prompt.
+#
+# The real folder as a move that worked left it, and its name then.
+typeset -g _kiri_at= _kiri_pwd= _kiri_lost=
+zmodload -F zsh/files b:zf_mkdir b:zf_rmdir
+# $1: at a prompt, where nothing is about to run.
+_kiri_still() {
+  setopt local_options no_xtrace no_auto_pushd no_chase_links
+  local -a is named
+  zstat -A is -- . 2>/dev/null
+  # It moved, and nothing said so: back, where the old folder has its name yet.
+  if ! [[ $PWD == /* && . -ef $PWD || "$is[1]:$is[2]" == $_kiri_at ]] &&
+    ! { zstat -A named -- $PWD 2>/dev/null && [[ "$named[1]:$named[2]" == $_kiri_at ]] && builtin cd -q -- $PWD 2>/dev/null }; then
+    # Gone. The rest of a line must find nothing, in the target's folders least
+    # of all: an empty folder of the toolbox's, removed once the shell is in it.
+    local empty=/tmp/kiri-gone.$$
+    { zf_mkdir -p $empty/_ && builtin cd -q -- $empty/_ && zf_rmdir $empty/_ $empty } 2>/dev/null || builtin cd -q -- /var/empty
+    _kiri_lost=1
+  fi
+  if [[ -n ${1-} && -n $_kiri_lost ]]; then
+    _kiri_lost=
+    # (Unless the line has gone somewhere itself since.)
+    [[ . -ef $PWD ]] || builtin cd -q -- /target 2>/dev/null || builtin cd -q -- /
+    print -ru2 -- "kiri: the folder the shell was in is gone: now in $PWD"
+  fi
+  zstat -A is -- . 2>/dev/null
+  _kiri_at="$is[1]:$is[2]" _kiri_pwd=$PWD
+}
+# `cd`, `pushd` and `popd`: $1 is which.
+_kiri_move() {
+  local how=$1 to= named= why REPLY part at
+  local _kiri_out _kiri_moving=1
+  local -a flags args
+  local -i physical=0 shown=0 code=0
+  shift
+  [[ ! -o chase_links ]] || physical=1
+  setopt local_options extended_glob no_chase_links no_chase_dots
+  while [[ $1 == -[qsLP]## ]]; do
+    [[ $1 != *P* ]] || physical=1
+    [[ $1 != *L* ]] || physical=0
+    at=${1//[LP]/}
+    [[ $at == - ]] || flags+=($at)
+    shift
+  done
+  args=("$@")
+  [[ $1 != -- ]] || shift
+  # Where to, unless it is a place in the list of folders, which are whole paths.
+  case $how:$# in
+    cd:0) to=$HOME ;;
+    (cd|pushd):1)
+      if [[ $1 == - ]]; then to=$OLDPWD shown=1
+      elif [[ $1 != [-+]<-> ]]; then to=$1
+      fi ;;
+    (cd|pushd):2)
+      [[ $PWD == *"$1"* ]] || { print -ru2 -- "$how: string not in pwd: $1"; return 1 }
+      to=${PWD/"$1"/$2} shown=1 ;;
+  esac
+  if [[ -n $to ]]; then
+    named=$to
+    if [[ $to != /* ]]; then
+      if [[ $to != (.|..)(|/*) && ! -d $PWD/$to ]]; then
+        for part in $cdpath; do
+          [[ -d $part/$to ]] || continue
+          [[ $part == /* ]] || part=$PWD/$part
+          to=$part/$to shown=1
+          break
+        done
+      fi
+      [[ $to == /* ]] || to=$PWD/$to
+    fi
+    # `.` and `..` by the names, as the builtin would: up only from what is
+    # there, or from the way the shell is on, which may be gone.
+    at=
+    for part in ${(s:/:)to}; do
+      case $part in
+        .) ;;
+        ..)
+          [[ $PWD/ == "$at"/* || -d ${at:-/} ]] || { print -ru2 -- "$how: no such file or directory: $named"; return 1 }
+          at=${at%/*} ;;
+        *) at+=/$part ;;
+      esac
+    done
+    to=${at:-/}
+    if [[ $to == /target(|/*) ]] && _kiri_inside ${to#/target} && (( _kiri_out || physical )); then to=/target$REPLY; fi
+    if [[ ! -d $to ]]; then
+      why='no such file or directory'
+      [[ ! -e $to ]] || why='not a directory'
+      print -ru2 -- "$how: $why: $named"
+      return 1
+    fi
+    (( ! physical )) || [[ $to == (/target|$_kiri_root)(|/*) ]] || flags+=(-P)
+    args=(-- $to)
+  fi
+  # What it can't do, said as it says it: not `cd:cd:6:`, a function's way.
+  local said=/tmp/kiri-cd.$$
+  # (`always`: some of its errors end the whole line.)
+  { builtin $how $flags "${(@)args}" 2>|$said; code=$? } always {
+    [[ ! -s $said ]] || print -ru2 -- ${"$(<$said)"//(_kiri_move|$how):($how:|)<->: /$how: }
+    _kiri_still
+  }
+  (( code || ! shown )) || print -r -- ${(D)PWD}
+  return code
+}
+cd() { _kiri_move cd "$@" }
+pushd() { _kiri_move pushd "$@" }
+popd() { _kiri_move popd "$@" }
+pwd() {
+  local REPLY _kiri_out
+  if [[ ( $* == *-[rP]* || -o chase_links ) && $PWD/ == /target/* ]] && _kiri_inside ${PWD#/target}; then print -r -- /target$REPLY
+  else builtin pwd "$@"; fi
+}
+# The same for a folder typed alone, which no function of the shell's runs.
+_kiri_chpwd() {
+  setopt local_options no_auto_pushd
+  local REPLY _kiri_out old=$OLDPWD _kiri_moving=1
+  ! _kiri_follow $PWD || {
+    # (By way of where it was, so that `cd -` goes back there: setting OLDPWD
+    # doesn't do that.)
+    builtin cd -q -- $old 2>/dev/null
+    builtin cd -q -- /target$REPLY
+  }
+  _kiri_still
+}
+
+# One history for every session, in the tools' volume, which no target reaches.
+# Through no link, and for its owner alone. A line that starts with a space, or
+# reads like a secret, is this shell's only.
+() {
+  local dir=/kiri-tools/history file=/kiri-tools/history/zsh
+  [[ -d /kiri-tools && ! -L /kiri-tools && -w /kiri-tools && ! -L $dir && ! -L $file && ( ! -e $file || -f $file ) ]] || return 0
+  # zsh calls a file with a NUL in it corrupt, at every command: put aside.
+  [[ ! -f $file || "$(<$file)" != *$'\0'* ]] 2>/dev/null || mv -f -- $file $file.damaged 2>/dev/null
+  ( umask 077 && mkdir -p $dir && : >>$file && chmod 700 $dir && chmod 600 $file ) 2>/dev/null && HISTFILE=$file
+}
+HISTSIZE=10000 SAVEHIST=10000
+# Patterns of what is often secret, not a promise: a line that looks so stays in
+# this shell.
+zshaddhistory() {
+  setopt local_options extended_glob
+  local secret='passw(or|)d|pass=|_pwd=|secret|token|credential|api[_-]#key|auth[_-]#key|private[ _-]#key|authorization|bearer '
+  # A password in a URL or an argument, and the keys that say what they are.
+  secret+='|://[^/[:space:]]#:[^/[:space:]]##@| (-u|--user)[ =]#[^ :]##:[^[:space:]]|(mysql|mariadb)[^;|&]# -p[^[:space:]]|redis-cli[^;|&]# -a '
+  secret+='|akia[0-9a-z](#c12)|(gh[opsu]|github_pat)_[a-z0-9]|glpat-|xox[a-z]-|[^a-z0-9]sk-[a-z0-9_-](#c16)'
+  [[ ${1:l} != *(${~secret})* ]] || return 2
+}
+
+# Keys: emacs', and what macOS Terminal, iTerm, Ghostty, Windows Terminal and
+# xterm.js send for the same ones.
+bindkey -e
+WORDCHARS='*?_-.[]~=&;!#$%^(){}<>'
+autoload -Uz up-line-or-beginning-search down-line-or-beginning-search edit-command-line
+zle -N up-line-or-beginning-search; zle -N down-line-or-beginning-search; zle -N edit-command-line
+() {
+  local key
+  for key in '^[[A' '^[OA' '^P'; do bindkey $key up-line-or-beginning-search; done
+  for key in '^[[B' '^[OB' '^N'; do bindkey $key down-line-or-beginning-search; done
+  for key in '^[[H' '^[OH' '^[[1~' '^[[7~'; do bindkey $key beginning-of-line; done
+  for key in '^[[F' '^[OF' '^[[4~' '^[[8~'; do bindkey $key end-of-line; done
+  for key in '^[[1;5D' '^[[1;3D' '^[[1;9D' '^[^[[D' '^[[5D'; do bindkey $key backward-word; done
+  # A whole word of a suggestion at once, the space before it included.
+  for key in '^[[1;5C' '^[[1;3C' '^[[1;9C' '^[^[[C' '^[[5C' '^[f'; do bindkey $key emacs-forward-word; done
+  for key in '^[[3;5~' '^[[3;3~' '^[[3;9~' '^[^[[3~'; do bindkey $key kill-word; done
+}
+bindkey '^[[3~' delete-char '^U' backward-kill-line '^[[Z' reverse-menu-complete '^X^E' edit-command-line
+# PageUp and PageDown type nothing.
+bindkey -s '^[[5~' '' '^[[6~' ''
+
+# Completion with a menu: zsh's own functions, as listed when the toolbox was
+# made, and only for programs it had then. One for a tool installed since could
+# run it in this folder, which is the target's.
+zmodload zsh/complist
+autoload -Uz compinit && compinit -C -d /etc/kiri/zsh/zcompdump
+() {
+  local -A own; local c
+  for c in ${(f)"$(</etc/kiri/zsh/own)"}; do own[$c]=1; done 2>/dev/null
+  for c in ${(k)_comps}; do [[ $c == -* || -n ${own[$c]-} || -n ${builtins[$c]-} ]] || unset "_comps[$c]"; done
+  _patcomps=() _postpatcomps=()
+}
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-z}={A-Za-z}' 'r:|[._-]=* r:|=*'
+zstyle ':completion:*' group-name ''
+zstyle ':completion:*' use-cache false
+zstyle ':completion:*:descriptions' format "$_k[dim]── %d ──$_k[off]"
+zstyle ':completion:*:warnings' format "$_k[dim]nothing matches$_k[off]"
+[[ -z ${LS_COLORS-} ]] || zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}
+bindkey -M menuselect '^[' send-break
+
+# A command that isn't there: the target's own if it has one by now, else what
+# `pkg install` would take is offered, on one line.
+command_not_found_handler() {
+  local name=$1 dir kind what answer group front stat bold= dim= red= magenta= off=
+  [[ -n ${NO_COLOR-} || $TERM == dumb ]] || bold=$'\e[1m' dim=$'\e[38;5;244m' red=$'\e[31m' magenta=$'\e[35m' off=$'\e[0m'
+  # As any shell answers, unless someone is at a terminal, at the prompt.
+  setopt local_options extended_glob
+  zmodload -F zsh/system p:sysparams b:sysread
+  stat=(${=${"$(</proc/${sysparams[pid]}/stat)"##*\) }}) 2>/dev/null
+  group=${stat[3]-} front=${stat[6]-}
+  if ! [[ -t 0 && -t 1 && -t 2 && -n $group && $group == $front &&
+    $name == [A-Za-z0-9_][A-Za-z0-9._+-]# && ${#name} -le 64 && ! -e /kiri-tools/no-offer ]]; then
+    print -ru2 -- "zsh: command not found: ${(V)name}"
+    return 127
+  fi
+  local REPLY _kiri_out
+  for dir in $_kiri_dirs; do
+    if _kiri_inside $dir/$name && [[ -f $_kiri_root$REPLY && -x $_kiri_root$REPLY ]]; then
+      in-target "$@"
+      return
+    fi
+  done
+  read -r kind what < <(command pkg which $name 2>/dev/null)
+  case $kind in
+    mise) what="mise's $what" ;;
+    apk) what="Alpine's $what" ;;
+    several)
+      print -ru2 -- "$red✗$off $bold$name$off is not installed. Several of Alpine's packages have it: ${bold}pkg install$off one of $what"
+      return 127 ;;
+    no)
+      print -ru2 -- "$red✗$off $bold$name$off: $what, and Alpine has no package of that name"
+      return 127 ;;
+    *)
+      print -ru2 -- "$red✗$off $bold$name$off: command not found $dim(not in the toolbox, the target, mise or Alpine)$off"
+      return 127 ;;
+  esac
+  # pkg needs root. And lines pasted after this one are commands, not the answer.
+  zmodload zsh/zselect
+  if (( EUID )); then
+    print -ru2 -- "$red✗$off $bold$name$off is not installed, and ${bold}pkg$off needs root $dim($what)$off"
+    return 127
+  fi
+  if [[ -e /kiri-tools && ! -w /kiri-tools ]] || zselect -t 0 -r 0 2>/dev/null; then
+    print -ru2 -- "$red✗$off $bold$name$off is not installed: ${bold}pkg install $name$off $dim($what)$off"
+    return 127
+  fi
+  read -r "answer?$magenta?$off $bold$name$off is not installed. Install $what? ${dim}[Y/n]$off " || { print -u2; return 127 }
+  # Lines pasted while it asked are no answer, and none of them runs.
+  if zselect -t 5 -r 0 2>/dev/null; then
+    while sysread -t 0.05 answer; do :; done
+    print -ru2 -- "$red✗$off more than an answer was pasted: ${bold}$name$off was not installed, and the rest was dropped"
+    return 127
+  fi
+  [[ $answer == (|[yY]|[yY][eE][sS]) ]] || return 127
+  KIRI_PKG_OFFERED=1 command pkg install $name || return 127
+  rehash
+  (( $+commands[$name] )) || { print -ru2 -- "$red✗$off what was installed has no $name command"; return 127 }
+  "$@"
+}
+
+# Suggestions from the history as one types, and colours on the line: Alpine's
+# packages, and neither runs anything.
+if [[ $TERM != dumb ]]; then
+  ZSH_AUTOSUGGEST_STRATEGY=(history) ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE=200 ZSH_AUTOSUGGEST_MANUAL_REBIND=1
+  ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE=${${_k[off]:+fg=244}:-underline}
+  source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh 2>/dev/null
+fi
+if [[ -n $_k[off] ]]; then
+  typeset -gA ZSH_HIGHLIGHT_STYLES
+  ZSH_HIGHLIGHT_HIGHLIGHTERS=(main) ZSH_HIGHLIGHT_MAXLENGTH=400
+  ZSH_HIGHLIGHT_STYLES=(command fg=green builtin fg=green function fg=green hashed-command fg=green precommand fg=green,underline
+    alias fg=magenta unknown-token fg=red reserved-word fg=yellow path underline path_prefix none globbing fg=cyan
+    comment fg=244 autodirectory fg=blue,underline single-quoted-argument fg=yellow double-quoted-argument fg=yellow
+    dollar-quoted-argument fg=yellow redirection fg=cyan commandseparator fg=244 dollar-double-quoted-argument fg=cyan
+    back-double-quoted-argument fg=cyan back-dollar-quoted-argument fg=cyan)
+  source /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh 2>/dev/null
+fi
+
+# The prompt, two lines: the target (a long name keeps its two ends), whether
+# changes are real or on a copy, and the folder as the target sees it (one of
+# the toolbox's own says so); then a failed command's code. Every word from
+# outside goes through psvar, which the prompt never expands.
+zmodload zsh/datetime
+# The editors to be, once installed, reading no file's modeline: what a file of
+# the target's says to run is not.
+_kiri_editors() {
+  local name
+  for name in vim nvim; do
+    # (One kept and not back yet leaves the name to the target's own.)
+    if (( $+commands[$name] )) && ! [[ $commands[$name] == /kiri-tools/kept/* && -n ${_kiri_theirs[(r)$name]} ]]; then
+      functions[$name]="command $name --cmd 'set nomodeline noexrc' \"\$@\""
+    else unfunction $name 2>/dev/null; fi
+  done
+  [[ $EDITOR == (nano|vim|nvim) ]] || return 0
+  EDITOR=nano
+  (( ! $+commands[vim] )) || EDITOR=vim
+  (( ! $+commands[nvim] )) || EDITOR=nvim
+  export EDITOR VISUAL=$EDITOR
+  # The shell's own change, not the person's: no program of the target's gets it.
+  [[ -z ${KIRI_DEBUG_BASE-} ]] || print -rN -- EDITOR=$EDITOR VISUAL=$EDITOR >>$KIRI_DEBUG_BASE
+}
+# While what is typed runs, the folder is checked before each of its commands
+# too: `eval` and `source` go on after the errors that move the shell (with what
+# follows their `||` unchecked: zsh runs no trap there). The same keeps up with
+# `builtin cd`.
+_kiri_preexec() {
+  _kiri_since=$EPOCHSECONDS _kiri_ran=1
+  _kiri_still
+  # (A test and no more when all is well: any command here would be what
+  # `$pipestatus` then tells of.)
+  trap '[[ -n ${_kiri_moving-} || . -ef $PWD && $PWD == $_kiri_pwd ]] || _kiri_still' DEBUG
+}
+_kiri_precmd() {
+  local code=$?
+  trap - DEBUG
+  _kiri_still prompt
+  local dir=$PWD name=$_kiri_name took= own= REPLY _kiri_out
+  # A Ctrl-C at the prompt is no command that failed.
+  (( code != 130 || ${_kiri_ran:-0} )) || code=0
+  _kiri_ran=0
+  # What was installed or removed since is on PATH, and no longer the target's.
+  local -a bins
+  zstat -A bins +mtime /usr/local/bin /usr/bin /bin /usr/sbin /sbin /kiri-tools/bin(N) /kiri-tools/kept(N) 2>/dev/null
+  # (Times are to the second: the names in kiri's two tell of one within it.)
+  bins+=(/kiri-tools/bin/*(N:t) /kiri-tools/kept/*(N:t))
+  if [[ "$bins" != "${_kiri_bins-}" ]]; then
+    typeset -g _kiri_bins="$bins"
+    rehash
+    _kiri_editors
+    _kiri_aliases
+  fi
+  # The prompt says where the shell is, not where $PWD once was.
+  [[ . -ef $PWD ]] || own=gone:
+  case $dir in
+    /target | $_kiri_root) dir=/ ;;
+    /target/* | $_kiri_root/*)
+      dir=${${dir#/target}#$_kiri_root}
+      # A link led out of /target: the folder is one of the toolbox's.
+      [[ -n $own ]] || { _kiri_inside $dir && [[ . -ef $_kiri_root$REPLY ]] } || own=toolbox: ;;
+    *) own=${own:-toolbox:} ;;
+  esac
+  dir=${(V)dir}
+  if (( ${_kiri_since:-0} )); then
+    local -i secs=EPOCHSECONDS-_kiri_since
+    _kiri_since=0
+    (( secs < 5 )) || took=$(( secs / 60 ))m$(( secs % 60 ))s
+    took=${took#0m}
+  fi
+  # `kiri  NAME  ● real  FOLDER  not root  took 5s` in one window's width: when
+  # it won't go, `kiri` goes first, then the time, then more of the name.
+  local -i most room need brand=6 root=0
+  (( most = (COLUMNS - 18) / 2, most = most > 32 ? 32 : most < 8 ? 8 : most ))
+  (( ${#name} <= most )) || name=${name[1,most/2]}…${name[-(most-most/2-1),-1]}
+  local unroot='  not root'
+  (( ! EUID )) || root=10
+  (( room = COLUMNS - 11 - ${#name} - ${#own} - root, need = ${(m)#dir} < 8 ? ${(m)#dir} : 8 ))
+  (( room - brand - (${#took} ? 7 + ${#took} : 0) >= need )) || brand=0
+  (( room -= brand ))
+  (( ! ${#took} || room - 7 - ${#took} >= need )) || took=
+  (( ! ${#took} )) || (( room -= 7 + ${#took} ))
+  if (( room < need && ${#name} > 6 )); then
+    (( room += ${#name} - 6 ))
+    name=${name[1,3]}…${name[-2,-1]}
+  fi
+  (( room >= need || ! root )) || { unroot=' !root'; (( room += 4 )) }
+  if (( ${(m)#dir} > room )); then
+    dir=…${dir[-(room > 1 ? room - 1 : 1),-1]}
+    while (( ${(m)#dir} > room && ${#dir} > 2 )); do dir=…${dir[3,-1]}; done
+  fi
+  psvar=("$name" "$dir" '' "$took" "$own" '' '')
+  (( brand )) || psvar[6]=1
+  (( ! EUID )) || psvar[7]=$unroot
+  if (( code )); then
+    (( code > 128 && code < 160 )) && psvar[3]="$code SIG${signals[code-127]}" || psvar[3]=$code
+  fi
+  [[ $TERM != (xterm|screen|tmux)* ]] || print -rn -- $'\e]2;kiri debug · '"$_kiri_name"$'\a'
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec _kiri_preexec
+add-zsh-hook precmd _kiri_precmd
+add-zsh-hook chpwd _kiri_chpwd
+() {
+  local state="$_k[real]● real"
+  [[ ${KIRI_DEBUG_MODE-} != copy ]] || state="$_k[copy]○ copy"
+  PROMPT=$'\n'"%(6V..$_k[brand]kiri$_k[off]  )$_k[name]%1v$_k[off]  $state$_k[off]  %(5V.$_k[dim]%5v$_k[off].)$_k[path]%2v$_k[off]$_k[real]%7v$_k[off]%(4V.  $_k[dim]took %4v$_k[off].)"$'\n'"%(3V.$_k[bad]%3v .$_k[ok])❯$_k[off] "
+  PROMPT2="$_k[dim]…$_k[off] "
+  PROMPT_EOL_MARK="$_k[dim]⏎$_k[off]"
+}
+
+# The target's own programs, by name: an alias for each name the toolbox has
+# nothing for, so `psql` is its psql, in-target. Only names are read, and only
+# plain ones; in-target finds the program again, inside the target's root. It
+# takes root. The list is made once all this file defines is there, and the
+# first prompt makes the aliases: an alias rewrites what is parsed after it, so
+# none may be there while this file is read.
+typeset -ga _kiri_theirs _kiri_dirs
+# The toolbox's own wins, also one installed since this line was read.
+theirs() {
+  # (A program `pkg` keeps and hasn't brought back is not the toolbox's yet.)
+  local -a found=(${^path:#/kiri-tools/kept}/$1(N-*))
+  if (( $#found )); then command "$@"; else in-target "$@"; fi
+}
+# Aliases for the names nothing else has, made and dropped all at once: there can
+# be thousands.
+_kiri_aliases() {
+  setopt local_options extended_glob
+  local -a taken ours off want
+  taken=(${(k)commands[(R)^/kiri-tools/kept/*]} ${(k)functions} ${(k)builtins})
+  ours=(${(k)aliases[(R)theirs *]})
+  off=(${ours:*taken})
+  (( ! $#off )) || unalias -- $off
+  taken+=(${(k)aliases})
+  want=(${_kiri_theirs:|taken})
+  (( ! $#want )) || alias -- ${want/(#m)*/$MATCH=theirs $MATCH}
+}
+(( EUID )) || () {
+  setopt local_options extended_glob
+  local file entry dir list= to at REPLY _kiri_out
+  local -a names links leads taken from=(/proc/1/environ /.kiri-target-env)
+  local -A runs under
+  local head found
+  # Under `--init`, PID 1 is Kiri's init, with an environment of its own.
+  [[ "$(</proc/1/cmdline)" != */kiri-init$'\0'* ]] 2>/dev/null || from=(/.kiri-target-env)
+  for file in $from; do
+    [[ -z $list && -r $file ]] || continue
+    for entry in ${(0)"$(<$file)"}; do [[ $entry != PATH=* ]] || { list=${entry#PATH=}; break }; done
+  done 2>/dev/null
+  taken=(${(k)commands[(R)^/kiri-tools/kept/*]} ${(k)builtins} ${(k)functions} ${(k)aliases} $reswords)
+  for dir in ${(s.:.)${list:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}; do
+    [[ $dir == /[A-Za-z0-9._/+-]# ]] && _kiri_inside $dir || continue
+    dir=$REPLY
+    (( ! $_kiri_dirs[(Ie)$dir] )) || continue
+    _kiri_dirs+=($dir)
+    # What can run: executable files, and links that lead to one, in the target.
+    names=($_kiri_root$dir/*(N*:t)) links=($_kiri_root$dir/*(N@:t)) leads=()
+    (( ! $#links )) || zstat -A leads -L +link -- $_kiri_root$dir/${^links} 2>/dev/null
+    for entry to in ${links:^leads}; do
+      [[ $to == /* ]] || to=$dir/$to
+      at=${runs[$to]-}
+      if [[ -z $at ]]; then
+        # Links are many, and lead to few folders: each is walked to once.
+        head=${to%/*}
+        if (( ! ${+under[$head]} )); then
+          _kiri_inside $head && under[$head]=$REPLY || under[$head]=/proc
+        fi
+        found=${under[$head]}/${to##*/}
+        [[ ! -h $_kiri_root$found ]] || { _kiri_inside $to && found=$REPLY || found=/proc }
+        [[ -f $_kiri_root$found && -x $_kiri_root$found ]] && at=1 || at=0
+        runs[$to]=$at
+      fi
+      [[ $at == 0 ]] || names+=($entry)
+    done
+    # Plain names only: nothing else becomes a word of this shell's.
+    names=(${(M)names:#[A-Za-z0-9_][A-Za-z0-9._+-]#})
+    names=(${(M)names:#*[A-Za-z]*})
+    names=(${names:#?(#c65,)})
+    _kiri_theirs+=(${names:|taken})
+  done
+  _kiri_theirs=(${(u)_kiri_theirs})
+  _kiri_theirs=(${_kiri_theirs[1,4000]})
+}
+
+# The greeting, once, where kiri leaves it to this shell. What comes from
+# outside is plain characters, so none of it is a prompt's to read.
+if [[ -n ${KIRI_DEBUG_GREET-} ]]; then
+  unset KIRI_DEBUG_GREET
+  () {
+    local O=$_k[off] D=$_k[dim] image=${${KIRI_DEBUG_IMAGE-}//[^A-Za-z0-9._\/:@-]/_} name=$_kiri_name
+    local state='your changes are made in the running container' files="the container's own /" word="$_k[real]● real" tools
+    case ${KIRI_DEBUG_KIND-} in
+      paused) state='your changes are made in the container, which is paused' ;;
+      snapshot) state='a copy of the stopped container: changes are discarded when you leave' files="the copy's /" ;;
+      image) state='a copy of the image: changes are discarded when you leave' files="the image's /" ;;
+    esac
+    [[ ${KIRI_DEBUG_MODE-} != copy ]] || word="$_k[copy]○ copy"
+    image=${image%@sha256*}
+    (( ${#name} <= COLUMNS - 14 || COLUMNS < 30 )) || name=${name[1,COLUMNS-15]}…
+    [[ $image != ${_kiri_name%@sha256*} ]] && (( 16 + ${#name} + ${#image} <= COLUMNS )) || image=
+    # A label of 11 columns, then words, wrapped under themselves.
+    row() {
+      setopt local_options extended_glob
+      local out=$1 gap= text plain
+      local -i used=11
+      for text in ${=2}; do
+        plain=${${(%)text}//$'\e'\[[0-9;]#m/}
+        if (( used > 11 && used + ${#gap} + ${#plain} > COLUMNS )); then
+          print -P -- "$out"
+          out='           ' used=11 gap=
+        fi
+        out+=$gap$text used+=$(( ${#gap} + ${#plain} )) gap=' '
+      done
+      print -P -- "$out"
+    }
+    print
+    print -P -- "  $_k[brand]kiri debug$O  $_k[name]$name$O${image:+  $D$image$O}"
+    row "  $word$O   " "$state"
+    print
+    row "  ${D}files$O    " "/target is $files"
+    tools="strace tcpdump dig ss lsof htop jq curl"
+    if (( EUID )); then
+      row "  $_k[real]not root$O " "here: pkg and the target's own programs are out of reach"
+    else
+      # The ones a person would know first, then the others.
+      local -a known=(psql mysql mariadb redis-cli mongosh node python python3 ruby php java nginx postgres pg_dump rails npm) show
+      show=(${known:*_kiri_theirs})
+      show+=(${_kiri_theirs:|known})
+      show=(${show[1,4]})
+      local more=$(( ${#_kiri_theirs} - ${#show} ))
+      (( ! ${#show} )) || row "  ${D}programs$O " "$_k[theirs]$show$O $D${${more:#0}:+and $more more }of its own, just type the name$O"
+      tools+=", and $_k[path]pkg install NAME$O for more"
+      # The names `pkg` keeps Alpine's packages under.
+      local -a kept
+      local record
+      for record in /kiri-tools/state/*(N.); do [[ "$(<$record)" != apk\ * ]] || kept+=(${record:t}); done
+      more=$(( $#kept - 4 ))
+      (( more > 0 )) || more=0
+      (( ! $#kept )) || row "  ${D}kept$O     " "${kept[1,4]} $D${${more:#0}:+and $more more }from earlier sessions$O"
+    fi
+    row "  ${D}tools$O    " "$tools"
+    unfunction row
+  }
+fi
+
+# What there is now: `in-target` gives the target's programs what is set or
+# changed from here on.
+[[ -n ${KIRI_DEBUG_BASE-} ]] || () {
+  local name file=/tmp/kiri-env.$$
+  { for name in ${(k)parameters[(R)*export*]}; do print -rN -- "$name=${(P)name}"; done } >$file 2>/dev/null && export KIRI_DEBUG_BASE=$file
+}
+# A folder that was gone before the shell could name it: its root then.
+[[ $PWD == /* && . -ef $PWD ]] || { builtin cd -q -- /target; print -ru2 -- "kiri: the folder the shell started in is gone: now in /target" }
+() { local -a is; zstat -A is -- . && _kiri_at="$is[1]:$is[2]" _kiri_pwd=$PWD }

@@ -191,6 +191,7 @@ Kiri-specific commands:
 | `kiri vm [status \| set OPTIONS]` | Show or change the macOS VM settings: `--vmm auto\|hvf\|vz` (unreleased), `--shared-nat on\|off`, `--userspace-nat on\|off`, `--nested-virtualization on\|off`, `--fast-cores on\|off` (unreleased) |
 | `kiri k8s start \| stop \| status [--json] \| delete \| set OPTIONS` | Manage the single-node Kubernetes cluster |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop \| delete NAME` | Manage Linux machines |
+| `kiri debug CONTAINER \| IMAGE` | Open a shell with tools in a container or image, even a stopped one |
 | `kiri share PORT\|CONTAINER [--name N]` | Publish a local port or container at a public URL |
 | `kiri import [orbstack \| desktop-linux]` | Import images, volumes and containers (macOS and Windows; `orbstack` on macOS only) |
 | `kiri domains [set --http N --https N \| reset] [--json]` | Show or change the local domain router ports |

@@ -22,6 +22,7 @@ but are not part of 0.3.4.
 - [Compose](#compose)
 - [Kubernetes](#kubernetes)
 - [Linux machines](#linux-machines)
+- [Debugging](#debugging)
 - [GPU passthrough (beta)](#gpu-passthrough-beta)
 - [USB devices (beta)](#usb-devices-beta)
 - [Persistent state](#persistent-state)
@@ -439,6 +440,40 @@ and `kiri machine shell dev` opens a shell in it.
   directory outside `/Users`, that user keeps its name and home directory.
 - `docker container prune` and `docker system prune` skip stopped machines. Use
   `kiri machine delete NAME` to remove one.
+
+## Debugging
+
+`kiri debug CONTAINER|IMAGE [-- CMD...]` opens a shell with tools, even when the
+target has no shell. A name picks a container first, then a local image, then an
+image to pull; `container://NAME` or `image://REF` chooses. A command after `--`
+runs in the toolbox.
+
+- A running or paused container is joined: its processes, its network, and its
+  files at `/target`, where writes change the container. A container sharing the
+  host's or another container's PID namespace is refused.
+- A stopped container stays stopped, and an image's entrypoint never runs: either
+  opens as a copy with no network and read-only volumes, and changes to it are
+  discarded.
+- The toolbox runs as root. `in-target CMD`, or at the zsh prompt the program's
+  name, runs one of the target's programs with its environment. Links under
+  `/target` resolve in the toolbox. If zsh loses the current folder during
+  `source x || cmd`, `cmd` can run in the target's root.
+- Kiri builds the toolbox on first use from Alpine (about 36 MB to download, 94 MB
+  stored); it works offline afterwards. `--rebuild` refreshes it. `--toolbox REF`
+  uses another image with `/bin/sh`, whose `in-target` keeps the session's
+  rights; stopped containers and images still need Kiri's toolbox for its static
+  busybox.
+- `pkg install NAME[@VERSION]` installs from mise or Alpine, and the prompt offers
+  a missing command. `--tools NAME`, repeatable, installs before joining the
+  target, even one without a network.
+- The `kiri-debug-tools` volume keeps tools and shell history between sessions;
+  Alpine packages come back from its cache on first use. `pkg list` shows them,
+  `pkg remove NAME` removes one, `kiri volume rm kiri-debug-tools` clears them
+  all. Privileged targets, and those given `SYS_PTRACE`, `SYS_ADMIN` or `ALL`,
+  get no volume and no `--tools`: their installs last one session.
+- Helper containers and snapshots go at the end of a session, and a later run
+  cleans up after a killed one. The exit code is the command's, or 125 for
+  Kiri's own errors.
 
 ## GPU passthrough (beta)
 

@@ -3772,6 +3772,338 @@ if [ "${SLOW:-0}" = 1 ] && [ -x "$KIRI" ]; then
   $D rmi "$KIRI_REG/ubuntu:24.04" >/dev/null 2>&1
 fi
 
+section "kiri debug"
+# The toolbox here is alpine (--toolbox), never Docker Hub's. Kiri's own, built
+# from Alpine's servers, holds stopped containers and images open; the last
+# checks install tools in it. Both need the network.
+# shellcheck disable=SC2034 # read through `missing`
+NO_NETWORK=''
+# shellcheck disable=SC2034
+curl -fsS -m 10 -o /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/ 2>/dev/null || NO_NETWORK="dl-cdn.alpinelinux.org can't be reached"
+DEBUG_TESTS="debug-targets-running debug-joins debug-target-link debug-scratch-root debug-network debug-pids debug-nonroot-target debug-privileged-target debug-in-target debug-in-target-folder debug-shell-folders debug-toolbox-folder debug-exit-code debug-piped-script debug-stdout-clean debug-stopped-snapshot debug-stopped-symlink debug-stopped-environ debug-stopped-volume debug-stopped-note debug-stopped-exit-code debug-stopped-discarded debug-stopped-stays debug-paused debug-killed-removes debug-killed-swept debug-pid-host-refused debug-pid-host-code debug-no-such debug-no-such-code debug-crash-loop debug-name-prefers-container debug-container-or-image debug-image-root debug-image-id debug-image-scratch debug-image-broken debug-image-volume debug-image-unchanged debug-image-pulled debug-nothing-left debug-tty debug-tty-colours debug-tty-exit-code debug-tty-prompt debug-toolbox-built debug-tools-install debug-tools-kept debug-tools-version debug-tools-offline debug-offer-which debug-offer-yes debug-keep-offered debug-keep-removed debug-keep-installs debug-keep-one-record debug-keep-shared debug-keep-toolbox debug-keep-offline debug-keep-psql debug-keep-cwd debug-keep-xargs debug-keep-login debug-keep-missing debug-keep-damaged debug-offer-no debug-offer-unknown debug-offer-target debug-offer-no-terminal debug-offer-unfit debug-shell-prompt debug-shell-copy debug-shell-by-name debug-shell-list debug-shell-given debug-shell-history debug-shell-quiet-pkg debug-shell-no-color debug-shell-piped debug-keep-prompt debug-keep-same-second debug-keep-target debug-keep-remove-offline debug-keep-forgotten debug-tools-planted debug-in-target-caps debug-tools-privileged debug-env-dash debug-default-platform debug-interrupted debug-network-container debug-network-container-gone debug-stopped-lost-bind"
+if [ -x "$KIRI" ]; then
+KQ=$(printf %q "$KIRI")
+DBG="$KQ debug --toolbox alpine:latest"
+dbg_toolboxes() { $D image ls --format '{{.Repository}}:{{.Tag}}' kiri.invalid/debug-toolbox | grep -v '<none>'; }
+DBG_HAD=$(dbg_toolboxes)
+dbg_keep() { local i n=0; for i in $DBG_HAD; do $D tag "$i" "e2e-debug-kept:$$-$((n += 1))"; done; }
+dbg_restore() {
+  local i n=0
+  for i in $(dbg_toolboxes); do case " $(echo $DBG_HAD) " in *" $i "*) ;; *) $D rmi "$i" >/dev/null 2>&1 ;; esac; done
+  for i in $DBG_HAD; do $D tag "e2e-debug-kept:$$-$((n += 1))" "$i" && $D rmi "e2e-debug-kept:$$-$n" >/dev/null; done
+}
+dbg_keep
+# shellcheck disable=SC2034 # read through `missing`
+NO_KIRI_TOOLBOX=''
+# shellcheck disable=SC2034
+[ -n "$DBG_HAD" ] || NO_KIRI_TOOLBOX=$NO_NETWORK
+# Tools someone keeps are not written to.
+# shellcheck disable=SC2034
+NO_OWN_TOOLS=$NO_NETWORK
+DBG_HAD_TOOLS=$($D volume ls -q | grep -x kiri-debug-tools)
+# shellcheck disable=SC2034
+[ -z "$DBG_HAD_TOOLS" ] || NO_OWN_TOOLS="the volume kiri-debug-tools is there already, and is left alone"
+DBG_VOLUMES=$($D volume ls -q | grep -cvx kiri-debug-tools)
+$D rm -f e2e-dbg e2e-dbg-bb e2e-dbg-web e2e-dbg-user e2e-dbg-priv e2e-dbg-old e2e-dbg-host e2e-dbg-same e2e-dbg-offline e2e-dbg-own e2e-dbg-env e2e-dbg-side e2e-dbg-orphan e2e-dbg-bind e2e-dbg-net >/dev/null 2>&1
+# A scratch image: busybox's binary and nothing else. The musl one: it is
+# static, where busybox:1.37's needs glibc's loader and never starts alone.
+$D create --name e2e-dbg-bb busybox:1.37-musl >/dev/null
+$D cp e2e-dbg-bb:/bin/busybox - | $D import -c 'CMD ["/busybox","sleep","600"]' - e2e-debug-scratch:1 >/dev/null
+# The same with nothing that could start it: no such entrypoint, a user and a
+# variable of its own, and a volume.
+$D cp e2e-dbg-bb:/bin/busybox - | $D import -c 'ENTRYPOINT ["/no-such-program"]' -c 'USER 1234' -c 'ENV DBG_IMG=from-image' -c 'VOLUME /data' - e2e-debug-broken:1 >/dev/null
+$D rm e2e-dbg-bb >/dev/null
+# An image and a container of one name.
+DBG_DIR=$(mktemp -d); echo of-the-image > "$DBG_DIR/marker"
+tar -C "$DBG_DIR" -c marker | $D import - e2e-dbg-same >/dev/null; rm -rf "$DBG_DIR"
+$D run -d --name e2e-dbg-same alpine sh -c 'echo of-the-container > /marker; exec sleep 600' >/dev/null
+for _ in $(seq 50); do $D exec e2e-dbg-same test -s /marker && break; sleep 0.1; done
+$D run -d --name e2e-dbg e2e-debug-scratch:1 >/dev/null
+$D run -d --name e2e-dbg-web nginx:alpine >/dev/null; nginx_up e2e-dbg-web
+$D run -d --name e2e-dbg-user -u 1234 alpine sh -c 'echo only-mine > /tmp/mine; chmod 600 /tmp/mine; exec sleep 600' >/dev/null
+for _ in $(seq 50); do $D exec e2e-dbg-user test -s /tmp/mine && break; sleep 0.1; done
+$D run -d --name e2e-dbg-priv --privileged alpine sh -c 'echo priv-marker > /marker; exec sleep 600' >/dev/null
+for _ in $(seq 50); do $D exec e2e-dbg-priv test -s /marker && break; sleep 0.1; done
+$D run -d --name e2e-dbg-host --pid host alpine sleep 600 >/dev/null
+$D run --name e2e-dbg-old -e DBG_ENV=from-target -v e2e-dbg-vol:/data alpine sh -c 'echo wrote-before-exit > /root/note; chown 1234:1234 /root/note; ln -s /root/note /root/link; echo kept > /data/in-volume'
+DBG_OLD=$($D inspect -f '{{.State.StartedAt}} {{.State.FinishedAt}}' e2e-dbg-old)
+# A target that isn't running would be snapshotted instead, and most checks
+# here would pass without joining anything.
+t debug-targets-running "running running running running running " bash -c "$D inspect -f '{{.State.Status}}' e2e-dbg e2e-dbg-web e2e-dbg-user e2e-dbg-priv e2e-dbg-host | tr '\n' ' '"
+# Kiri's own toolbox, built from Alpine unless this engine has it.
+needs network t debug-toolbox-built "bash curl strace tcpdump dig less jq ps ss lsof htop nano file socat / from-the-target" bash -c "$KQ debug e2e-dbg-web -- sh -c 'for c in bash curl strace tcpdump dig less jq ps ss lsof htop nano file socat; do command -v \$c >/dev/null && printf \"%s \" \$c; done; echo / \$(in-target sh -c \"test -n \\\"\\\$NGINX_VERSION\\\" && echo from-the-target\")' < /dev/null"
+# What the target's program may not do there: reach the session's processes, and
+# through them the tools every later session runs.
+needs kiri-toolbox t debug-tools-planted "kept" bash -c "$KQ debug e2e-dbg-web -- sh -c 'in-target sh -c \"echo x >/proc/\$\$/root/tmp/planted\" 2>/dev/null; test -e /tmp/planted && echo written || echo kept' < /dev/null"
+needs kiri-toolbox t debug-in-target-caps "CapEff: 00000000a80025fb CapBnd: 00000000a80025fb" bash -c "$KQ debug e2e-dbg-web -- in-target grep -E '^Cap(Eff|Bnd)' /proc/self/status < /dev/null | tr '\t\n' '  '"
+needs kiri-toolbox t debug-tools-privileged "not-mounted" bash -c "$KQ debug e2e-dbg-priv -- sh -c 'mountpoint -q /kiri-tools && echo mounted || echo not-mounted' < /dev/null"
+# Joined, not held: PID 1 there is the target's.
+t debug-joins "/busybox sleep 600" bash -c "$DBG e2e-dbg -- sh -c 'tr \"\\000\" \" \" < /proc/1/cmdline' < /dev/null"
+# A shell starts in /target.
+t debug-target-link "/target /proc/1/root e2e-dbg busybox" bash -c "echo 'echo \$(pwd) \$(readlink /target) \$KIRI_DEBUG_TARGET \$(ls | grep busybox)' | $DBG e2e-dbg"
+t debug-scratch-root "busybox" bash -c "$DBG e2e-dbg -- ls /proc/1/root < /dev/null"
+t debug-network "Welcome to nginx" bash -c "$DBG e2e-dbg-web -- wget -qO- -T 5 http://127.0.0.1/ < /dev/null"
+t debug-pids "nginx: master process" bash -c "$DBG e2e-dbg-web -- ps -o args < /dev/null"
+t debug-nonroot-target "only-mine" bash -c "$DBG e2e-dbg-user -- cat /proc/1/root/tmp/mine < /dev/null"
+# Without an AppArmor profile of its own where the target has none.
+t debug-privileged-target "priv-marker" bash -c "$DBG e2e-dbg-priv -- cat /proc/1/root/marker < /dev/null"
+# The target's own program, with its environment; the toolbox has no nginx.
+t debug-in-target "nginx version: nginx/ set" bash -c "$DBG e2e-dbg-web -- sh -c 'echo \$(in-target nginx -v 2>&1 | cut -d/ -f1)/ \$(in-target sh -c \"test -n \\\"\\\$NGINX_VERSION\\\" && echo set\")' < /dev/null"
+# In a folder that is gone nothing runs, and NAME=VALUE is taken as `env` does.
+needs kiri-toolbox t debug-in-target-folder "given=1 gone=126" bash -c "$KQ debug e2e-dbg-web -- sh -c 'cd /target/tmp && echo given=\$(in-target E2E=1 sh -c \"echo \\\$E2E\"); mkdir gone && cd gone && rmdir ../gone; in-target pwd 2>/dev/null; echo gone=\$?' < /dev/null | tr '\n' ' ' | sed 's/ \$//'"
+# The shell is in the folder its prompt says, after every way of moving, in one
+# that was removed, renamed or replaced under it too: lines for an interactive
+# zsh, which compares the folder's device and inode with the prompt after each.
+dbg_folders() {
+  cat <<'ZSH'
+unsetopt prompt_sp prompt_cr; unset HISTFILE; PROMPT= PROMPT2= PROMPT_EOL_MARK=; COLUMNS=250
+t=/target/tmp/kiri-folders n=0 bad=0 armed=0
+_id() { local -a s; zstat -A s -- $1 2>/dev/null; print -r -- "$s[1]:$s[2]" }
+_check() {
+  local code=$? claim=$psvar[5] dir=$psvar[2] real=$(_id /proc/self/cwd) said
+  (( armed )) || return 0
+  case $claim in
+    '') said=$(_id /target$dir) ;;
+    toolbox:) said=$(_id $dir) ;;
+    gone:) said=$held ;;
+  esac
+  [[ $real == $said ]] || { print -r -- "WRONG $how: $op: says $claim$dir, is $(readlink /proc/$$/cwd)"; (( bad++ )) }
+  # A move that failed changed nothing, or went to /target.
+  (( ! code )) || [[ $real == $held || $real == $(_id /target) ]] || { print -r -- "MOVED $how: $op: by failing, to $(readlink /proc/$$/cwd)"; (( bad++ )) }
+  (( n++ ))
+}
+# (Or nowhere at all, the folder being gone in the middle of a line.)
+_inline() { local real=$(_id /proc/self/cwd); [[ $real == $held || $real == $(_id $PWD) || $(readlink /proc/$$/cwd) == /tmp/kiri-gone.*deleted* ]] || { print -r -- "WRONG $how: $op: in the line, is $(readlink /proc/$$/cwd)"; (( bad++ )) }; }
+add-zsh-hook precmd _check
+ZSH
+  local how change op
+  for how in intact removed renamed replaced; do
+    case $how in
+      intact) change=true ;;
+      removed) change='rm -rf $t/p/b' ;;
+      renamed) change='mv $t/p $t/q' ;;
+      replaced) change='mv $t/p/b $t/p/old; mkdir -p $t/p/b/sub' ;;
+    esac
+    for op in true 'cd ..' 'cd .' cd 'cd -' 'cd nope' 'cd ../nope' 'cd /nope' 'cd sub' 'cd ../c' 'cd ./..' 'cd ../..' 'cd -P .' 'cd -P ..' \
+      'pushd ..' 'pushd .' 'pushd nope' pushd 'pushd +1' popd .. ... ../ ./.. ../c sub /nope/x \
+      'builtin cd ..' 'builtin cd .' 'builtin cd -P .' 'builtin pushd ..' 'pwd -P' 'x=${:-.}; x=${x:A}' 'x=y; x=${x:a}' 'x=(*(N:A))' \
+      "eval 'builtin cd ..'; _inline" "eval 'builtin cd -P .'; _inline" "eval 'pwd -P'; _inline" "eval 'x=y; x=\${x:a}'; _inline" \
+      'setopt chase_links; cd ..; unsetopt chase_links' 'cd ..; _inline' 'cd ..; cd ..; cd -' '(cd ..; pwd -P)' 'f() { builtin cd -P . }; f'; do
+      # (`op`: the line's name in what goes wrong, without its quotes.)
+      printf '%s\n' "armed=0 how=$how op='${op//\'/}'; dirs -c; builtin cd -q /target; rm -rf \$t; mkdir -p \$t/p/b/sub \$t/p/c" \
+        'cd $t/p' 'cd $t/p/b' "held=\$(_id .) armed=1; $change" "$op" ''
+    done
+  done
+  # A line that zsh's own error could carry on in the target's `/`: nothing of it
+  # may land there, or anywhere but in the folder it was typed in. Each is what
+  # changed, the line, where its `touch landed` is to end up, and the folder the
+  # next prompt is in (`-`: the same one).
+  cat <<'ZSH'
+armed=0
+_land() {
+  local -a found; local at=none in=$PWD
+  found=(/target/landed(N) /target/tmp/kiri-folders/**/landed(N))
+  (( ! $#found )) || at=${found:h}
+  [[ $at == $1 && ( $2 == - || $in == $2 ) && -z $_kiri_lost ]] || { print -r -- "WRONG line $op: landed $at, then in $in"; (( bad++ )) }
+  (( n++ ))
+}
+ZSH
+  local b=/target/tmp/kiri-folders/p/b walk='eval "x=f1; echo \${x:A}"' line at after i=0
+  while IFS='^' read -r change line at after; do
+    printf '%s\n' "armed=0 op=$((++i)); builtin cd -q /target; rm -rf \$t /target/landed; mkdir -p \$t/p/b/sub" \
+      "print 'x=f1; echo \${x:A}' >$b/walk.sh; print 'builtin cd ..' >\$t/up" \
+      'cd $t/p/b' "$change" "${line//WALK/$walk}" "_land $at $after"
+  done <<CASES
+true^WALK || { touch landed }^$b^$b
+true^WALK; touch landed^$b^$b
+true^source ./walk.sh; touch landed^$b^$b
+true^{ WALK } always { touch landed }^$b^$b
+true^grep -qs source . || touch landed^$b^$b
+true^x=f1; touch landed \${x:A}^none^$b
+true^touch landed >\${\${:-f1}:a}^none^$b
+in-target rm -rf /tmp/kiri-folders/p/b^source \$t/up; touch landed^none^-
+in-target rm -rf /tmp/kiri-folders/p/b^{ builtin cd .. } always { touch landed }^none^-
+true^builtin cd -q sub; in-target rm -rf /tmp/kiri-folders/p/b; touch landed^none^-
+mv \$t/p \$t/q^WALK; touch landed^none^/target
+mv \$t/p \$t/q^WALK; in-target touch landed^none^/target
+mv \$t/p \$t/q^WALK || { touch landed }^none^/target
+mv \$t/p \$t/q^source ./walk.sh; theirs touch landed^none^/target
+mv \$t/p \$t/q^WALK; cd /tmp^none^/tmp
+CASES
+  # A folder that is gone as the shell starts.
+  for change in 'rm -rf $t/p/b' 'mv $t/p $t/q'; do
+    printf '%s\n' "armed=0; builtin cd -q /target; rm -rf \$t; mkdir -p \$t/p/b; cd \$t/p/b; $change" \
+      "zsh -ic '[[ \$PWD == /* && . -ef \$PWD ]] || print -r -- \"WRONG start: \$PWD\"; print -r -- \"start=\$PWD\"'"
+  done
+  printf '%s\n' 'armed=0; builtin cd -q /target; rm -rf $t; print -r -- "folders: $n checked, $bad wrong"'
+}
+needs kiri-toolbox t debug-shell-folders "start=/target start=/target folders: 543 checked, 0 wrong " bash -c "printf '%s\n' \"\$1\" | $KQ debug e2e-dbg-web -- sh -c 'ZDOTDIR=/etc/kiri/zsh exec zsh -i 2>&1' | grep -oE '(WRONG|MOVED).*|folders:.*|start=.*' | tr '\n' ' '" _ "$(dbg_folders)"
+# In another toolbox too, in-target starts where it is typed, and nowhere else.
+needs network t debug-toolbox-folder "/usr/share rc=126" bash -c "$KQ debug --toolbox alpine e2e-dbg-web -- sh -c 'cd /target/usr/share && in-target pwd; ln -sfn /usr/bin /target/tmp/kiri-out; cd /target/tmp/kiri-out && in-target pwd 2>/dev/null; echo rc=\$?; rm /target/tmp/kiri-out' < /dev/null 2>/dev/null | tr '\n' ' ' | sed 's/ \$//'"
+code debug-exit-code 7 bash -c "$DBG e2e-dbg -- sh -c 'exit 7' < /dev/null"
+t debug-piped-script "piped-42" bash -c "echo 'echo piped-\$((6*7))' | $DBG e2e-dbg"
+t debug-stdout-clean "[from-the-command]" bash -c "echo \"[\$($DBG e2e-dbg -- echo from-the-command < /dev/null 2>/dev/null)]\""
+needs kiri-toolbox t debug-stopped-snapshot "wrote-before-exit 1234:1234" bash -c "$DBG e2e-dbg-old -- sh -c 'echo \$(cat /target/root/note) \$(stat -c %u:%g /target/root/note)' < /dev/null"
+needs kiri-toolbox t debug-stopped-symlink "/root/note" bash -c "$DBG e2e-dbg-old -- readlink /target/root/link < /dev/null"
+needs kiri-toolbox t debug-stopped-environ "from-target" bash -c "$DBG e2e-dbg-old -- in-target sh -c 'echo \$DBG_ENV' < /dev/null"
+needs kiri-toolbox t debug-stopped-volume "kept read-only" bash -c "$DBG e2e-dbg-old -- sh -c 'cat /target/data/in-volume; touch /target/data/written 2>/dev/null || echo read-only' < /dev/null 2>/dev/null | tr '\n' ' '"
+needs kiri-toolbox t debug-stopped-note "noted-and-opened" bash -c "o=\$($DBG e2e-dbg-old -- echo opened-stopped < /dev/null 2>&1); [[ \$o == *'with its volumes read-only'* && \$o == *opened-stopped* ]] && echo noted-and-opened || echo \"\$o\""
+needs kiri-toolbox code debug-stopped-exit-code 7 bash -c "$DBG e2e-dbg-old -- sh -c 'exit 7' < /dev/null"
+needs kiri-toolbox t debug-stopped-discarded "new=0" bash -c "$DBG e2e-dbg-old -- touch /target/root/new < /dev/null >/dev/null 2>&1 && echo \"new=\$($D diff e2e-dbg-old | grep -c /root/new)\""
+# Never started, and its volume still there.
+t debug-stopped-stays "exited $DBG_OLD kept" bash -c "echo \$($D inspect -f '{{.State.Status}} {{.State.StartedAt}} {{.State.FinishedAt}}' e2e-dbg-old) \$($D run --rm -v e2e-dbg-vol:/data alpine cat /data/in-volume)"
+$D pause e2e-dbg-web >/dev/null
+t debug-paused "is paused and read" bash -c "o=\$($DBG e2e-dbg-web -- cat /proc/1/root/etc/nginx/nginx.conf < /dev/null 2>&1); [[ \$o == *'is paused'* && \$o == *worker_processes* ]] && echo 'is paused and read' || echo \"\$o\""
+$D unpause e2e-dbg-web >/dev/null
+t debug-killed-removes "code=143 left=[]" bash -c "$DBG e2e-dbg -- sleep 30 < /dev/null >/dev/null 2>&1 & p=\$!; sleep 3; kill -TERM \$p; wait \$p; c=\$?; sleep 1; echo \"code=\$c left=[\$($D ps -aq --filter label=dev.kiri.debug)]\""
+# Killed outright, what it made is removed by the next run.
+t debug-killed-swept "left=1 then=[]" bash -c "$DBG e2e-dbg -- sleep 4 < /dev/null >/dev/null 2>&1 & p=\$!; sleep 3; kill -KILL \$p; wait \$p 2>/dev/null; sleep 3; l=\$($D ps -aq --filter label=dev.kiri.debug | wc -l | tr -d ' '); $DBG e2e-dbg -- true < /dev/null; echo \"left=\$l then=[\$($D ps -aq --filter label=dev.kiri.debug)]\""
+t debug-pid-host-refused "host's PID namespace" bash -c "$DBG e2e-dbg-host -- true < /dev/null"
+code debug-pid-host-code 125 bash -c "$DBG e2e-dbg-host -- true < /dev/null"
+t debug-no-such "No such container" bash -c "$DBG container://e2e-dbg-nope -- true < /dev/null"
+code debug-no-such-code 125 bash -c "$DBG container://e2e-dbg-nope -- true < /dev/null"
+# Crash loops, caught running or between two runs: joined or snapshotted, never
+# a failure of kiri's own, and nothing waits for ever. 137: joined, and the
+# target's end took the debug container with it.
+needs kiri-toolbox t debug-crash-loop "5 of 5" bash -c "f=\$(mktemp -d); for i in 1 2 3 4 5; do ( $D run -d --restart always --name e2e-dbg-loop\$i alpine sh -c 'echo loop > /loop; exit 1' >/dev/null; sleep 0.\$((i * 2 - 1)); o=\$(perl -e 'alarm 45; exec @ARGV' $DBG e2e-dbg-loop\$i -- sh -c 'cat /target/loop' < /dev/null 2>&1); c=\$?; case \$c:\$o in 0:*loop* | 137:*) : > \$f/\$i ;; *) echo \"try \$i: exit \$c: \$o\" ;; esac; $D rm -f e2e-dbg-loop\$i >/dev/null ) & done; wait; echo \"\$(ls \$f | wc -l | tr -d ' ') of 5\"; rm -rf \$f"
+# A name is a container's before an image's; the two forms say which.
+t debug-name-prefers-container "of-the-container" bash -c "$DBG e2e-dbg-same -- cat /target/marker < /dev/null"
+needs kiri-toolbox t debug-container-or-image "of-the-image of-the-container" bash -c "echo \$($DBG image://e2e-dbg-same -- cat /target/marker < /dev/null) \$($DBG container://e2e-dbg-same -- cat /target/marker < /dev/null)"
+DBG_IMAGE=$($D image inspect -f '{{.Id}} {{json .RootFS.Layers}}' nginx:alpine)
+needs kiri-toolbox t debug-image-root "worker_processes" bash -c "$DBG nginx:alpine -- cat /target/etc/nginx/nginx.conf < /dev/null"
+needs kiri-toolbox t debug-image-id "found-by-id" bash -c "$DBG \$($D image inspect -f '{{.Id}}' nginx:alpine) -- sh -c 'test -f /target/etc/nginx/nginx.conf && echo found-by-id' < /dev/null"
+needs kiri-toolbox t debug-image-scratch "busybox" bash -c "$DBG e2e-debug-scratch:1 -- ls /target < /dev/null"
+needs kiri-toolbox t debug-image-broken "0 from-image" bash -c "echo \$($DBG e2e-debug-broken:1 -- sh -c 'id -u; in-target /busybox sh -c \"echo \\\$DBG_IMG\"' < /dev/null)"
+needs kiri-toolbox t debug-image-volume "writable" bash -c "$DBG e2e-debug-broken:1 -- sh -c 'echo writable > /target/data/f && cat /target/data/f' < /dev/null"
+# What a session writes is gone with it.
+needs kiri-toolbox t debug-image-unchanged "wrote same gone" bash -c "$DBG nginx:alpine -- sh -c 'touch /target/etc/written && echo wrote' < /dev/null 2>/dev/null | tr '\n' ' '; [ \"\$($D image inspect -f '{{.Id}} {{json .RootFS.Layers}}' nginx:alpine)\" = '$DBG_IMAGE' ] && printf 'same '; $DBG nginx:alpine -- sh -c 'test -e /target/etc/written || echo gone' < /dev/null 2>/dev/null"
+# A word that names nothing here is pulled, as `docker debug` does.
+DBG_PULL=$KIRI_REG/busybox:1.36
+if $D image inspect "$DBG_PULL" >/dev/null 2>&1; then
+  # On a warm engine the same command should open the local image without a pull.
+  needs kiri-toolbox t debug-image-pulled "opened-from-cache" bash -c "o=\$($DBG $DBG_PULL -- sh -c 'test -x /target/bin/busybox && echo opened' < /dev/null 2>&1); [[ \$o != *'pulling $DBG_PULL'* && \$o == *opened* ]] && echo opened-from-cache || echo \"\$o\""
+else
+  needs kiri-toolbox t debug-image-pulled "pulled-and-opened" bash -c "o=\$($DBG $DBG_PULL -- sh -c 'test -x /target/bin/busybox && echo opened' < /dev/null 2>&1); [[ \$o == *'pulling $DBG_PULL'* && \$o == *opened* ]] && echo pulled-and-opened || echo \"\$o\""
+  [ -n "$NO_KIRI_TOOLBOX" ] || $D rmi "$DBG_PULL" >/dev/null 2>&1
+fi
+# The engine's other architecture asked for: the toolbox is still this one's.
+case $($D version --format '{{.Server.Arch}}') in arm64) DBG_OTHER=amd64 ;; *) DBG_OTHER=arm64 ;; esac
+needs kiri-toolbox t debug-default-platform "joined held" bash -c "export DOCKER_DEFAULT_PLATFORM=linux/$DBG_OTHER; echo \$($DBG e2e-dbg -- echo joined < /dev/null) \$($DBG e2e-dbg-old -- echo held < /dev/null)"
+# Ctrl-C with no terminal, to a command that takes it: not a success. A job of
+# its own, as a shell without one ignores INT.
+t debug-interrupted "code=130" bash -c "set -m; $DBG e2e-dbg -- sleep 30 < /dev/null >/dev/null 2>&1 & p=\$!; sleep 3; kill -INT \$p; wait \$p; echo code=\$?"
+# An entry of the target's environment is never an option.
+$D run -d --name e2e-dbg-env -e DBG_A=1 -e -x=1 alpine sleep 600 >/dev/null
+t debug-env-dash "ran-1" bash -c "$DBG e2e-dbg-env -- in-target sh -c 'echo ran-\$DBG_A' < /dev/null"
+# A target on another container's network, that one there and gone.
+$D run -d --name e2e-dbg-side --network container:e2e-dbg-web alpine sleep 600 >/dev/null
+t debug-network-container "Welcome to nginx" bash -c "$DBG e2e-dbg-side -- wget -qO- -T 5 http://127.0.0.1/ < /dev/null"
+$D run -d --name e2e-dbg-net alpine sleep 600 >/dev/null
+$D run -d --name e2e-dbg-orphan --network container:e2e-dbg-net alpine sleep 600 >/dev/null
+$D rm -f e2e-dbg-net >/dev/null
+t debug-network-container-gone "noted-and-opened" bash -c "o=\$($DBG e2e-dbg-orphan -- echo opened < /dev/null 2>&1); [[ \$o == *'no longer runs'* && \$o == *opened* ]] && echo noted-and-opened || echo \"\$o\""
+# A stopped container whose bind source is gone: opened without its volumes.
+# (--mount: a -v folder that is gone is made again at start, as with Docker.)
+DBG_DIR=$(mktemp -d)
+$D run --name e2e-dbg-bind --mount "type=bind,source=$DBG_DIR,target=/d" alpine true
+rmdir "$DBG_DIR"
+needs kiri-toolbox t debug-stopped-lost-bind "noted-and-opened" bash -c "o=\$($DBG e2e-dbg-bind -- echo opened < /dev/null 2>&1); [[ \$o == *'without them (/d)'* && \$o == *opened* ]] && echo noted-and-opened || echo \"\$o\""
+$D rm -f e2e-dbg-env e2e-dbg-side e2e-dbg-orphan e2e-dbg-bind >/dev/null 2>&1
+t debug-nothing-left "containers=[] images=[] volumes=same" bash -c "for _ in 1 2 3 4 5; do c=\$($D ps -aq --filter label=dev.kiri.debug); [ -z \"\$c\" ] && break; sleep 1; done; i=\$($D image ls -a -q --filter label=dev.kiri.debug=snapshot; $D image ls -a -q --filter label=dev.kiri.debug=base); v=\$($D volume ls -q | grep -vx kiri-debug-tools | grep -cvx e2e-dbg-vol); [ \$v = $DBG_VOLUMES ] && v=same; echo \"containers=[\$c] images=[\$i] volumes=\$v\""
+needs tty t debug-tty "/dev/pts" bash -c "(sleep 3; printf 'tty\nexit\n') | $PTY $DBG e2e-dbg"
+needs tty t debug-tty-colours "T=xterm-256color" bash -c "(sleep 3; printf 'echo T=\$TERM\nexit\n') | $PTY $DBG e2e-dbg"
+needs tty code debug-tty-exit-code 5 bash -c "(sleep 3; printf 'exit 5\n') | $PTY $DBG e2e-dbg"
+needs tty t debug-tty-prompt "banner [kiri debug e2e-dbg] /target" bash -c "o=\$( (sleep 3; printf 'exit\n') | $PTY $DBG e2e-dbg); [[ \$o == *'in-target CMD'* ]] && printf 'banner '; printf %s \"\$o\" | grep -o '\[kiri debug e2e-dbg\] /target' | head -1"
+# `pkg`, in that toolbox: node from mise, sqlite from Alpine's packages. The
+# volume they are kept in is left as it was found.
+needs own-tools t debug-tools-install "mise alpine v20 3" bash -c "o=\$($KQ debug e2e-dbg-web -- sh -c 'pkg install node@20 sqlite && echo \$(node -v | cut -d. -f1) \$(sqlite3 --version | cut -c1)' < /dev/null 2>&1); [[ \$o == *'installed from mise'* ]] && printf 'mise '; [[ \$o == *\"installed from Alpine's\"* ]] && printf 'alpine '; echo \"\$o\" | tail -1"
+# What mise installed stays for the next session, as does Alpine's package: a
+# stub until it is run.
+needs own-tools t debug-tools-kept "v20 /kiri-tools/kept/sqlite3" bash -c "$KQ debug e2e-dbg-web -- sh -c 'echo \$(node -v | cut -d. -f1) \$(command -v sqlite3 || echo gone)' < /dev/null"
+needs own-tools t debug-tools-version "mise can't give node@0.0.1" bash -c "$KQ debug e2e-dbg-web -- pkg install node@0.0.1 < /dev/null"
+# --tools reaches a target with no network, and the target's own mise files,
+# which ask for other versions, are never read: neither in /target nor from a
+# copy of one, where mise would find it.
+$D run -d --name e2e-dbg-offline --network none alpine sh -c 'mkdir /sub; printf "[tools]\nnode = \"18\"\n[env]\nDBG_HOSTILE = \"1\"\n" >/mise.toml; cp /mise.toml /sub/.mise.toml; echo "nodejs 18.0.0" | tee /.tool-versions >/sub/.tool-versions; exec sleep 600' >/dev/null
+needs own-tools t debug-tools-offline "v20 3 /etc/kiri/mise.toml hostile= end" bash -c "$KQ debug --tools node@20 --tools sqlite e2e-dbg-offline -- sh -c 'mkdir /tmp/c && cp /target/sub/.mise.toml /tmp/c && cd /tmp/c && echo \$(node -v | cut -d. -f1) \$(sqlite3 --version | cut -c1) \$(mise config ls 2>/dev/null | cut -d\" \" -f1) hostile=\$(mise env 2>/dev/null | grep -c DBG_HOSTILE | grep -v ^0) end' < /dev/null 2>/dev/null"
+# A command that isn't there offers its package, from the table made with the
+# toolbox, so with no network to look it up.
+needs network t debug-offer-which "apk bind-tools" bash -c "$KQ debug e2e-dbg-offline -- pkg which dig < /dev/null"
+# Typed at the prompt of Kiri's shell: LINE once it is up, ANSWER once asked.
+# Printed without colours, and with what moves the cursor taken out.
+DBG_TYPED='o=$(mktemp); e=$(printf "\033"); b=$(printf "\007"); w() { for _ in $(seq 500); do grep -q "$1" "$o" && return; sleep 0.1; done; }; { w "❯"; printf "%s\n" "$2"; [ $# -lt 3 ] || { w "Y/n"; printf "$3"; }; w "rc=[0-9]"; printf "exit\n"; } | NO_COLOR=1 '"$PTY $KQ"' debug "$1" > "$o"; tr -d "\r" < "$o" | sed "s/$e][^$b]*$b//g; s/$e\[[0-9;?]*[a-zA-Z]//g; s/$e[=>]//g"; rm -f "$o"'
+# shellcheck disable=SC2034 # read through `missing`
+NO_TTY_NETWORK=${NO_TTY:-$NO_NETWORK}
+# shellcheck disable=SC2034
+NO_TTY_OWN_TOOLS=${NO_TTY:-$NO_OWN_TOOLS}
+needs tty-own-tools t debug-offer-yes "Install Alpine's ncdu? ncdu 1 rc=0" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'ncdu --version; echo rc=\$?' '\\n' | grep -o \"Install Alpine's ncdu?\\|^ncdu [0-9]\\|rc=[0-9]*\" | tr '\n' ' '" "$DBG_TYPED"
+# What the offer installed is kept too, until removed.
+needs tty-own-tools t debug-keep-offered "/kiri-tools/kept/ncdu removed ncdu" bash -c "$KQ debug e2e-dbg-web -- sh -c 'command -v ncdu; pkg remove ncdu' < /dev/null 2>&1 | sed 's/^pkg: //' | tr '\n' ' ' | sed 's/ \$//'"
+needs tty-own-tools t debug-keep-removed "none" bash -c "$KQ debug e2e-dbg-web -- sh -c 'command -v ncdu || echo none' < /dev/null"
+# Alpine's packages, installed once, run in later sessions: from the volume's
+# cache, with no network, and nothing of kiri's in their output.
+needs own-tools t debug-keep-installs "2" bash -c "$KQ debug e2e-dbg-web -- pkg install nvim psql < /dev/null 2>&1 | grep -c 'kept for later sessions'"
+# Under another of its names, or installed again: one record, every program.
+needs own-tools t debug-keep-one-record "1 1" bash -c "$KQ debug e2e-dbg-web -- sh -c 'pkg install psql postgresql18-client >/dev/null 2>&1; echo \$(ls /kiri-tools/state | grep -c -x \"psql\\|postgresql18-client\") \$(ls /kiri-tools/kept | grep -c -x pg_dump)' < /dev/null"
+# mosh brings openssh's programs too: removing it leaves those openssh keeps.
+needs own-tools t debug-keep-shared "OpenSSH" bash -c "$KQ debug e2e-dbg-web -- sh -c 'pkg install openssh-client-default; pkg install mosh; pkg remove mosh' < /dev/null >/dev/null 2>&1; $KQ debug e2e-dbg-offline -- ssh -V < /dev/null 2>&1 | grep -o '^OpenSSH'; $KQ debug e2e-dbg-web -- pkg remove openssh-client-default < /dev/null >/dev/null 2>&1"
+# What the toolbox has comes first on PATH: nothing to keep.
+needs own-tools t debug-keep-toolbox "pkg: tcpdump is in the toolbox already rc=0 session-only none" bash -c "$KQ debug e2e-dbg-web -- sh -c 'pkg install tcpdump; echo rc=\$?; pkg install findutils 2>&1 | grep -o \"for this session only\" | sed \"s/for this session only/session-only/\"; ls /kiri-tools/state/findutils 2>/dev/null || echo none' < /dev/null 2>&1 | tr '\n' ' ' | sed 's/ \$//'"
+needs own-tools t debug-keep-offline "NVIM v0 quiet" bash -c "e=\$(mktemp); o=\$($KQ debug e2e-dbg-offline -- nvim --version < /dev/null 2>\$e); echo \"\$(echo \"\$o\" | head -n 1 | cut -d. -f1) \$([ -s \$e ] && cat \$e || echo quiet)\"; rm -f \$e"
+needs own-tools t debug-keep-psql "psql (PostgreSQL) quick=1" bash -c "$KQ debug e2e-dbg-offline -- bash -c 'a=\$EPOCHSECONDS; psql --version | cut -d\" \" -f1-2; echo quick=\$((EPOCHSECONDS - a < 5))' < /dev/null 2>&1 | tr '\n' ' ' | sed 's/ \$//'"
+# The folder it runs in, which only the target has, its input and status stay.
+needs own-tools t debug-keep-cwd "['of-sub'] typed rc=3" bash -c "$KQ debug e2e-dbg-offline -- sh -c 'echo of-sub >/target/sub/marker; cd /target/sub && echo typed | nvim --headless -c \"echo readfile(\\\"marker\\\")\" -c %print -c \"cq 3\" - >/tmp/o 2>&1; rc=\$?; echo \$(grep -ow \"..of-sub..\\|typed\" /tmp/o) rc=\$rc' < /dev/null"
+needs own-tools t debug-keep-xargs "4" bash -c "$KQ debug e2e-dbg-offline -- sh -c 'seq 4 | xargs -P 4 -I{} pg_dump --version' < /dev/null 2>/dev/null | grep -c PostgreSQL"
+# `sh -l`, and tmux's panes, run /etc/profile, which sets PATH anew.
+needs own-tools t debug-keep-login "/kiri-tools/kept/nvim 1" bash -c "$KQ debug e2e-dbg-offline -- sh -l -c 'echo \$(command -v nvim) \$(echo \$PATH | tr : \"\\n\" | grep -c -x /kiri-tools/kept)' < /dev/null"
+# A download that is gone and no network: said at once.
+needs own-tools t debug-keep-missing "no-network rc=127 quick=1" bash -c "$KQ debug e2e-dbg-offline -- sh -c 'mkdir /tmp/aside && mv /kiri-tools/apk/neovim-[0-9]* /tmp/aside/; a=\$(date +%s); nvim --version 2>&1 | grep -o \"has no network\" | sed \"s/has no network/no-network/\"; nvim --version >/dev/null 2>&1; echo rc=\$? quick=\$((\$(date +%s) - a < 20)); mv /tmp/aside/* /kiri-tools/apk/' < /dev/null | tr '\n' ' ' | sed 's/ \$//'"
+# One damaged, its size the same, is fetched again where there is a network.
+needs own-tools t debug-keep-damaged "NVIM v0 NVIM v0" bash -c "$KQ debug e2e-dbg-web -- sh -c 'f=\$(ls /kiri-tools/apk/neovim-[0-9]*); head -c \$(stat -c %s \$f) /dev/urandom >\$f; nvim --version | head -n 1 | cut -d. -f1' < /dev/null 2>/dev/null | tr '\n' ' '; $KQ debug e2e-dbg-offline -- nvim --version < /dev/null | head -n 1 | cut -d. -f1"
+needs tty-network t debug-offer-no "[Y/n] n rc=127" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'ncdu --version; echo rc=\$?' 'n\\n' | grep -o '\[Y/n\] n\|rc=[0-9]*' | tr '\n' ' '" "$DBG_TYPED"
+needs tty-network t debug-offer-unknown "kiri-no-such: command not found rc=127 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'kiri-no-such; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o 'kiri-no-such: command not found\|rc=127' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
+# A tool this machine can't have is refused in a line, with nothing asked.
+needs tty-network t debug-offer-unfit "kirifake: mise has kirifake for darwin only rc=127 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'echo \"kirifake mise has kirifake for darwin only\" >>/etc/kiri/mise-unready; kirifake; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o '^✗ kirifake: mise has kirifake for darwin only\|^rc=127' | sed 's/^✗ //' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
+# The target's own program runs by its name, in the folder one is in.
+$D run -d --name e2e-dbg-own -w /srv alpine sh -c 'printf "#!/bin/sh\necho of-the-target in \$(pwd)\n" >/usr/bin/ncdu; printf "#!/bin/sh\necho of-the-target psql\n" >/usr/bin/psql; chmod 755 /usr/bin/ncdu /usr/bin/psql; exec sleep 600' >/dev/null
+needs tty-network t debug-offer-target "of-the-target in /srv rc=0 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-own 'ncdu; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o '^of-the-target in /srv\|^rc=0' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
+# Without a terminal at the prompt, as any shell: a command, and a piped one.
+needs network t debug-offer-no-terminal "command=127 piped=127 asked=0" bash -c "a=\$($KQ debug e2e-dbg-web -- ncdu < /dev/null 2>&1); c=\$?; b=\$(echo 'ncdu; echo piped=\$?' | $KQ debug e2e-dbg-web 2>&1); echo \"command=\$c \$(echo \"\$b\" | grep -o 'piped=[0-9]*') asked=\$(echo \"\$a\$b\" | grep -c 'Y/n')\""
+# Kiri's shell at a terminal: where it starts, what its prompt says, and in a
+# pipe none of it.
+needs tty-network t debug-shell-prompt "kiri  e2e-dbg-own  ● real  /srv" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'echo rc=\$?' | grep -m 1 -o 'kiri  e2e-dbg-own  ● real  /srv'" "$DBG_TYPED"
+needs tty-network t debug-shell-list "rw-r--r-- alpine-release" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'l /target/etc/; echo rc=\$?' | awk '/ alpine-release/ { print substr(\$1, 2), \"alpine-release\"; exit }'" "$DBG_TYPED"
+needs tty-network t debug-shell-by-name "of-the-target in /etc" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'cd /target/etc && ncdu; echo rc=\$?' | grep -o '^of-the-target in /etc'" "$DBG_TYPED"
+$D create --name e2e-dbg-copy -w /etc alpine true >/dev/null
+needs tty-network t debug-shell-copy "kiri  e2e-dbg-copy  ○ copy  /etc" bash -c "bash -c \"\$0\" _ e2e-dbg-copy 'echo rc=\$?' | grep -m 1 -o 'kiri  e2e-dbg-copy  ○ copy  /etc'" "$DBG_TYPED"
+# What was set in this shell reaches the target's own programs.
+needs tty-network t debug-shell-given "given=a,b" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'export E2E_ONE=a; E2E_TWO=b in-target sh -c \"echo given=\\\$E2E_ONE,\\\$E2E_TWO\"; echo rc=\$?' | grep -o '^given=a,b'" "$DBG_TYPED"
+# One history for every session, without the lines that look like a secret.
+needs tty-own-tools t debug-shell-history "kept=1 secrets=0" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'echo kiri-kept; echo rc=\$?' >/dev/null; bash -c \"\$0\" _ e2e-dbg-web 'echo token=kiri-secret; echo rc=\$?' >/dev/null; h=\$($KQ debug e2e-dbg-web -- cat /kiri-tools/history/zsh < /dev/null); echo \"kept=\$(echo \"\$h\" | grep -c kiri-kept) secrets=\$(echo \"\$h\" | grep -c kiri-secret)\"" "$DBG_TYPED"
+# At a terminal an install is one line, not apk's account of it.
+needs tty-own-tools t debug-shell-quiet-pkg "from Alpine's packages noise=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'pkg install ncdu; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -m 1 -o \"from Alpine's packages\") noise=\$(echo \"\$o\" | grep -c 'fetch http\|Installing ncdu')\"" "$DBG_TYPED"
+needs tty-network t debug-shell-no-color "greeted colours=0" bash -c "o=\$( (sleep 4; printf 'l /target/etc; nosuch\n'; sleep 2; printf 'exit\n') | NO_COLOR=1 $PTY $KQ debug e2e-dbg-own); e=\$(printf '\033'); [[ \$o == *'kiri debug'* ]] && printf 'greeted '; echo \"colours=\$(printf %s \"\$o\" | grep -cE \"\$e\\[([0-9;]*;)?(3[0-7]|38|4[0-7]|48|9[0-7])(;[0-9;]*)?m\")\""
+needs network t debug-shell-piped same bash -c "o=\$(mktemp) e=\$(mktemp); printf 'echo hi; echo \$0; command -v zle || echo none\n' | $KQ debug e2e-dbg-web >\$o 2>\$e && printf 'hi\nbash\nnone\n' | cmp - \$o && [ ! -s \$e ] && echo same || cat \$o \$e; rm -f \$o \$e"
+# At a prompt: named in the greeting, run with nothing asked, the editor from
+# the start; the target's own program of a name still wins until it is back.
+needs tty-own-tools t debug-keep-prompt "kept nvim psql EDITOR=nvim NVIM asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-offline 'echo EDITOR=\$EDITOR; nvim --version; echo rc=\$?'); echo \$(echo \"\$o\" | grep -m 1 '^ *kept ' | grep -ow 'kept\\|nvim\\|psql') \$(echo \"\$o\" | grep -m 1 -o '^EDITOR=nvim') \$(echo \"\$o\" | grep -m 1 -o 'NVIM') asked=\$(echo \"\$o\" | grep -c 'Y/n')" "$DBG_TYPED"
+needs tty-own-tools t debug-keep-same-second "left=0" bash -c "bash -c \"\$0\" _ e2e-dbg-offline 'd=/kiri-tools/kept; echo exit 0 >\$d/zz-e2e; chmod 755 \$d/zz-e2e; m=\$(stat -c %Y \$d)
+rm \$d/zz-e2e; touch -d @\$m \$d
+echo left=\$+commands[zz-e2e] rc=0' | grep -m 1 -o '^left=[01]'" "$DBG_TYPED"
+needs tty-own-tools t debug-keep-target "of-the-target psql" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'psql; echo rc=\$?' | grep -m 1 -o '^of-the-target psql'" "$DBG_TYPED"
+# Removing needs no network, and waits for none.
+needs own-tools t debug-keep-remove-offline "removed quick=1" bash -c "$KQ debug e2e-dbg-offline -- bash -c 'psql --version >/dev/null; a=\$EPOCHSECONDS; pkg remove psql 2>&1 | grep -o removed | head -n 1; echo quick=\$((EPOCHSECONDS - a < 5))' < /dev/null | tr '\n' ' ' | sed 's/ \$//'"
+needs own-tools t debug-keep-forgotten "none 0" bash -c "$KQ debug e2e-dbg-web -- pkg remove nvim psql sqlite ncdu < /dev/null >/dev/null 2>&1; $KQ debug e2e-dbg-web -- sh -c 'echo \$(command -v nvim psql pg_dump sqlite3 || echo none) \$(ls /kiri-tools/apk | grep -c apk\$)' < /dev/null"
+$D rm -f e2e-dbg-copy >/dev/null 2>&1
+$D rm -f e2e-dbg-offline e2e-dbg-own >/dev/null 2>&1
+[ -n "$DBG_HAD_TOOLS" ] || $D volume rm kiri-debug-tools >/dev/null 2>&1
+dbg_restore
+$D rm -f e2e-dbg e2e-dbg-web e2e-dbg-user e2e-dbg-priv e2e-dbg-old e2e-dbg-host e2e-dbg-same >/dev/null 2>&1
+$D rmi e2e-debug-scratch:1 e2e-debug-broken:1 e2e-dbg-same >/dev/null 2>&1; $D volume rm e2e-dbg-vol >/dev/null 2>&1
+else
+  for n in $DEBUG_TESTS; do skip_setup "$n" "no kiri CLI found: set KIRI=/path/to/kiri"; done
+fi
+
 if [ "${K8S:-0}" = 1 ]; then
   section "Kubernetes (K8S=1)"
   KH=$(mktemp -d); mkdir -p "$KH/.kube"

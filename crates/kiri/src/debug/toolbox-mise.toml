@@ -1,0 +1,20 @@
+# The only configuration mise reads in the debug toolbox (toolbox.rs). Alpine's
+# mise would build everything from source: python and node have musl builds.
+[settings]
+# A tool's name means a download that is ready to run. The other backends are
+# other people's scripts (asdf, vfox) or build and install with a language's own
+# tools: a name only they know goes on to Alpine, as does what `pkg` knows not
+# to be ready (pkg.sh).
+disable_backends = ["asdf", "vfox", "cargo", "pipx", "gem", "npm", "go", "spm", "dotnet", "conda"]
+all_compile = false
+auto_install = false
+exec_auto_install = false
+not_found_auto_install = false
+idiomatic_version_file_enable_tools = []
+python.compile = false
+python.precompiled_flavor = "install_only_stripped"
+node.compile = false
+node.flavor = "musl"
+# Those builds are not signed; their checksums are still checked.
+node.gpg_verify = false
+node.mirror_url = "https://unofficial-builds.nodejs.org/download/release/"

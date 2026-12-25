@@ -250,6 +250,24 @@ pub fn win_arm64_buildx_url(v: &str) -> String {
     format!("https://github.com/docker/buildx/releases/download/{v}/buildx-{v}.windows-arm64.exe")
 }
 
+/// `kiri debug`'s toolbox is made on the engine from this Alpine release (the
+/// one scripts/kiri-linux.sh pins) and these packages of its branch, which apk
+/// checks against the keys in the release.
+pub const DEBUG_ALPINE: &str = "3.24.3";
+pub const DEBUG_PACKAGES: &str = "bash curl strace tcpdump bind-tools less jq procps-ng iproute2-ss lsof htop nano file socat ca-certificates busybox-static libcap-utils mise libstdc++ zsh zsh-autosuggestions zsh-syntax-highlighting coreutils grep iproute2-minimal nano-syntax";
+
+/// Per engine architecture: Docker's name for it, Alpine's, and the SHA-256 of
+/// the gunzipped minirootfs, which is the id of the layer the engine imports.
+pub const DEBUG_ALPINE_LAYERS: [(&str, &str, &str); 2] = [
+    ("amd64", "x86_64", "467b9451efe6ac1bc5b63f004e7f19f1631480079483ca37a86907cb85333ae0"),
+    ("arm64", "aarch64", "5ff121962afa95d5325a8e6a18bfea6d30c1399a90ce682e1d419eb9e3f6b72d"),
+];
+
+pub fn alpine_minirootfs_url(v: &str, arch: &str) -> String {
+    let branch = v.rsplit_once('.').map_or(v, |(branch, _)| branch);
+    format!("https://dl-cdn.alpinelinux.org/alpine/v{branch}/releases/{arch}/alpine-minirootfs-{v}-{arch}.tar.gz")
+}
+
 /// Guest ext4 repair and offline resize tools (`e2fsck` and `resize2fs`) and
 /// their minimal musl runtime closure from Alpine v3.24, packed into
 /// `initramfs.cpio` by `cargo xtask guest` and unlinked once `/var/lib/kiri`

@@ -44,7 +44,7 @@ mod fontconfig;
 // Linux only (WSL's end of kiri-win's proxy relay); its tests run anywhere.
 #[cfg(unix)]
 mod hostrelay;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
@@ -60,6 +60,9 @@ mod daemon_time;
 mod daemon {
     pub(crate) use super::daemon_time as time;
 }
+// `kiri debug`: a toolbox shell for containers and images.
+#[cfg(any(unix, windows))]
+mod debug;
 #[cfg(unix)]
 mod diag;
 #[cfg(any(unix, windows))]
@@ -200,6 +203,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri diag report [--out PATH] [--send]   (a file to send us, tokens taken out)",
     "       kiri PORT [NAME]           share a local port on the internet (same as kiri share PORT)",
     "       kiri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
+    "       kiri debug CONTAINER|IMAGE [-- CMD...]   a shell with tools",
     "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       kiri gpu [status | enable | disable | setup | inference | test]   GPU passthrough, Metal bridge, and Linux CDI setup",
@@ -349,6 +353,8 @@ enum Command<'a> {
     Docker(&'a [String]),
     #[cfg(windows)]
     Wsl(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Debug(&'a [String]),
     /// `kiri star-prompt off|on`: whether the window may ask for a star.
     StarPrompt(bool),
     StarPromptInvalid,
@@ -449,6 +455,8 @@ impl<'a> Command<'a> {
             Some("builder") if builderswitch::parse(&args[1..]).is_some() => Some(Command::Builder(&args[1..])),
             #[cfg(any(unix, windows))]
             Some("forge") => Some(Command::Forge(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("debug") => Some(Command::Debug(&args[1..])),
             #[cfg(any(unix, windows))]
             Some(c) if docker::handles(c) => Some(Command::Docker(args)),
             // Windows: the engine's commands, by the `kiri` in WSL.
@@ -743,6 +751,9 @@ fn main() -> ExitCode {
         }
         #[cfg(windows)]
         Some(Command::Wsl(all)) => wsl::run(all),
+        // Its exit code is the shell's, 125 for its own failures.
+        #[cfg(any(unix, windows))]
+        Some(Command::Debug(rest)) => std::process::exit(debug::run(rest)),
         // Opening Kiri.app: set up on first launch, then the window.
         #[cfg(target_os = "macos")]
         None if args.is_empty() && setup::launched_from_app() => {
@@ -823,13 +834,22 @@ fn missing_window_libs_message(missing: &[String]) -> String {
     )
 }
 
+/// The directory where Kiri keeps its data on this system.
+#[cfg(any(unix, windows))]
+fn data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    { std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Kiri")) }
+    #[cfg(unix)]
+    { kiri_image::Store::default_root().ok() }
+}
+
 /// `kiri star-prompt off|on`: kept in the window's settings (ui.json),
 /// as its Dismiss keeps it. Off never asks; on asks again once Kiri has been
 /// used enough (star.rs).
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
 fn star_prompt(on: bool) -> std::io::Result<()> {
     #[cfg(windows)]
-    let path = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Kiri").join("ui.json"));
+    let path = data_dir().map(|d| d.join("ui.json"));
     #[cfg(not(windows))]
     let path = ui::prefs_file();
     let path = path.ok_or_else(|| std::io::Error::other("no folder for Kiri's settings"))?;
@@ -911,7 +931,7 @@ mod tests {
     fn usage_lists_only_commands_for_this_os() {
         let help = usage();
         let cmds = advertised_subcommands(&help);
-        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
+        for common in ["COMMAND", "debug", "start", "engine", "doctor", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
             assert!(cmds.contains(&common), "help missing `{common}`:\n{help}");
         }
         assert!(help.contains("kiri storage [status | reclaim]"), "help missing `kiri storage`:\n{help}");
@@ -1191,7 +1211,7 @@ mod tests {
         }
         #[cfg(any(unix, windows))]
         {
-            subcommands.extend([&["builder"][..], &["forge"]]);
+            subcommands.extend([&["builder"][..], &["forge"], &["debug"]]);
         }
         #[cfg(unix)]
         {
