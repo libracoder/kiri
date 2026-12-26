@@ -1782,6 +1782,17 @@ fn star_unsaved(e: &std::io::Error) {
     crate::serve::log(&format!("star prompt: the answer was not saved: {e}"));
 }
 
+fn valid_layout_pref(name: &str, value: &Value) -> bool {
+    match name {
+        "listLayout" => matches!(value.as_str(), Some("table" | "split")),
+        "listLayoutSeen" => value.is_boolean(),
+        "drawerWidth" | "splitLeftWidth" => {
+            value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+        }
+        _ => true,
+    }
+}
+
 fn set_pref(name: &str, value: Value) {
     if name == "watchBindMounts" {
         let on = value.as_bool().unwrap_or(false);
@@ -1794,7 +1805,10 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+        return;
+    }
+    if !valid_layout_pref(name, &value) {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -2347,7 +2361,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             }
         }
         "restartvm" => crate::wslconfig::restart(),
-        "inspect" => detail::inspect(c.id),
+        "inspect" => detail::inspect(c.id, c.value.as_u64()),
         "logs" => detail::logs(c.id),
         "logsstop" => detail::stop_logs(),
         // Registries signed in to, signing in (checked by the engine first) and out.

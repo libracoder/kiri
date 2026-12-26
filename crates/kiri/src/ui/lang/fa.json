@@ -2221,5 +2221,22 @@
   "GPU access": "دسترسی به GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "عبور مستقیم GPU به Apple Silicon در macOS، به WSL2 در Windows یا به یک GPU سازگار با CDI در Linux نیاز دارد.",
   "Filter GPU containers ({devices})": "فیلتر کانتینرهای GPU ({devices})",
-  "General": "عمومی"
+  "General": "عمومی",
+  "Table": "جدول",
+  "Split": "دوبخشی",
+  "No selection": "موردی انتخاب نشده",
+  "Select an item to inspect its details.": "یک مورد را برای مشاهده جزئیات انتخاب کنید.",
+  "Open full page": "باز کردن صفحه کامل",
+  "Back to drawer": "بازگشت به کشو",
+  "Back to split view": "بازگشت به نمای دوبخشی",
+  "Scope": "دامنه",
+  "Mountpoint": "نقطه اتصال",
+  "Gateway": "دروازه",
+  "Internal": "داخلی",
+  "List layout": "چیدمان فهرست",
+  "New": "جدید",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "جدولی انتخاب کنید که با کلیک پنل کناری باز کند، یا نمای دوبخشی دائمی.",
+  "Drawer opens on row click": "پنل با کلیک روی ردیف باز می‌شود",
+  "List and details side by side": "فهرست و جزئیات در کنار هم",
+  "Inspired by {name}": "الهام‌گرفته از {name}"
 }

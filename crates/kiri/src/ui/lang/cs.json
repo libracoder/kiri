@@ -2221,5 +2221,22 @@
   "GPU access": "Přístup k GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Předávání GPU vyžaduje Apple Silicon na macOS, WSL2 ve Windows nebo GPU s podporou CDI v Linuxu.",
   "Filter GPU containers ({devices})": "Filtrovat kontejnery s GPU ({devices})",
-  "General": "Obecné"
+  "General": "Obecné",
+  "Table": "Tabulka",
+  "Split": "Rozděleno",
+  "No selection": "Nic není vybráno",
+  "Select an item to inspect its details.": "Vyberte položku pro zobrazení podrobností.",
+  "Open full page": "Otevřít na celou stránku",
+  "Back to drawer": "Zpět do panelu",
+  "Back to split view": "Zpět do rozděleného zobrazení",
+  "Scope": "Rozsah",
+  "Mountpoint": "Přípojný bod",
+  "Gateway": "Brána",
+  "Internal": "Interní",
+  "List layout": "Rozvržení seznamu",
+  "New": "Nové",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Vyberte tabulku, která po kliknutí otevře boční panel, nebo trvalé rozdělené zobrazení.",
+  "Drawer opens on row click": "Panel se otevře kliknutím na řádek",
+  "List and details side by side": "Seznam a podrobnosti vedle sebe",
+  "Inspired by {name}": "Inspirováno {name}"
 }

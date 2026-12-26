@@ -2221,5 +2221,22 @@
   "GPU access": "Accesso GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Il passthrough GPU richiede Apple Silicon su macOS, WSL2 su Windows o una GPU compatibile con CDI su Linux.",
   "Filter GPU containers ({devices})": "Filtra container GPU ({devices})",
-  "General": "Generale"
+  "General": "Generale",
+  "Table": "Tabella",
+  "Split": "Diviso",
+  "No selection": "Nessuna selezione",
+  "Select an item to inspect its details.": "Seleziona un elemento per vederne i dettagli.",
+  "Open full page": "Apri pagina intera",
+  "Back to drawer": "Torna al pannello",
+  "Back to split view": "Torna alla vista divisa",
+  "Scope": "Ambito",
+  "Mountpoint": "Punto di montaggio",
+  "Gateway": "Gateway",
+  "Internal": "Interna",
+  "List layout": "Layout elenco",
+  "New": "Nuovo",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Scegli una tabella che apre un pannello laterale al clic o una vista divisa fissa.",
+  "Drawer opens on row click": "Il pannello si apre al clic sulla riga",
+  "List and details side by side": "Elenco e dettagli affiancati",
+  "Inspired by {name}": "Ispirato a {name}"
 }

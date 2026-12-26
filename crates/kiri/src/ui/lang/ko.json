@@ -2221,5 +2221,22 @@
   "GPU access": "GPU 액세스",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU 패스스루를 사용하려면 macOS의 Apple Silicon, Windows의 WSL2 또는 Linux의 CDI 지원 GPU가 필요합니다.",
   "Filter GPU containers ({devices})": "GPU 컨테이너 필터링 ({devices})",
-  "General": "일반"
+  "General": "일반",
+  "Table": "테이블",
+  "Split": "분할",
+  "No selection": "선택 없음",
+  "Select an item to inspect its details.": "세부 정보를 보려면 항목을 선택하세요.",
+  "Open full page": "전체 페이지로 열기",
+  "Back to drawer": "드로어로 돌아가기",
+  "Back to split view": "분할 보기로 돌아가기",
+  "Scope": "범위",
+  "Mountpoint": "마운트 지점",
+  "Gateway": "게이트웨이",
+  "Internal": "내부",
+  "List layout": "목록 레이아웃",
+  "New": "새 기능",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "행을 클릭할 때 사이드 서랍을 여는 테이블 또는 고정 분할 보기를 선택하세요.",
+  "Drawer opens on row click": "행 클릭 시 서랍 열림",
+  "List and details side by side": "목록과 상세 정보를 나란히 표시",
+  "Inspired by {name}": "{name}에서 영감을 받음"
 }

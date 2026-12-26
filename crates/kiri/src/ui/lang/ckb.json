@@ -2221,5 +2221,22 @@
   "GPU access": "دەستگەیشتن بە GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "تێپەڕاندنی GPU پێویستی بە Apple Silicon لەسەر macOS، WSL2 لەسەر Windows، یان GPU ی پشتگیریکەری CDI لەسەر Linux هەیە.",
   "Filter GPU containers ({devices})": "فلتەرکردنی کۆنتەینەرەکانی GPU ({devices})",
-  "General": "گشتی"
+  "General": "گشتی",
+  "Table": "خشتە",
+  "Split": "دابەشکراو",
+  "No selection": "هیچ هەڵنەبژێردراوە",
+  "Select an item to inspect its details.": "بڕگەیەک هەڵبژێرە بۆ بینینی وردەکارییەکانی.",
+  "Open full page": "کردنەوەی پەڕەی تەواو",
+  "Back to drawer": "گەڕانەوە بۆ پانێڵ",
+  "Back to split view": "گەڕانەوە بۆ دیمەنی دابەشکراو",
+  "Scope": "مەودا",
+  "Mountpoint": "خاڵی بەستنەوە",
+  "Gateway": "دەروازە",
+  "Internal": "ناوخۆیی",
+  "List layout": "شێوازی لیست",
+  "New": "نوێ",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "خشتەیەک هەڵبژێرە کە بە کرتەکردن پەنجەرەیەکی لاوەکی دەکاتەوە، یان پیشاندانی دابەشکراوی هەمیشەیی.",
+  "Drawer opens on row click": "پەنجەرەی لاوەکی بە کرتەکردن لە ڕیز دەکرێتەوە",
+  "List and details side by side": "لیست و وردەکاری لە تەنیشت یەک",
+  "Inspired by {name}": "سەرچاوەگرتوو لە {name}"
 }

@@ -2221,5 +2221,22 @@
   "GPU access": "Dostop do GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Posredovanje GPU zahteva Apple Silicon v macOS, WSL2 v Windows ali GPU s podporo CDI v Linuxu.",
   "Filter GPU containers ({devices})": "Filtriraj kontejnerje z GPU ({devices})",
-  "General": "Splošno"
+  "General": "Splošno",
+  "Table": "Tabela",
+  "Split": "Razdeljeno",
+  "No selection": "Ni izbire",
+  "Select an item to inspect its details.": "Izberite element za ogled podrobnosti.",
+  "Open full page": "Odpri na celotni strani",
+  "Back to drawer": "Nazaj v predal",
+  "Back to split view": "Nazaj v razdeljeni pogled",
+  "Scope": "Obseg",
+  "Mountpoint": "Točka priklopa",
+  "Gateway": "Prehod",
+  "Internal": "Notranje",
+  "List layout": "Postavitev seznama",
+  "New": "Novo",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Izberite tabelo, ki ob kliku odpre stranski podokvir, ali stalni razdeljeni pogled.",
+  "Drawer opens on row click": "Podokvir se odpre ob kliku vrstice",
+  "List and details side by side": "Seznam in podrobnosti drug ob drugem",
+  "Inspired by {name}": "Navdihnjeno z {name}"
 }

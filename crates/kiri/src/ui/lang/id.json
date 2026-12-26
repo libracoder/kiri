@@ -2221,5 +2221,22 @@
   "GPU access": "Akses GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Passthrough GPU memerlukan Apple Silicon di macOS, WSL2 di Windows, atau GPU yang mendukung CDI di Linux.",
   "Filter GPU containers ({devices})": "Filter kontainer GPU ({devices})",
-  "General": "Umum"
+  "General": "Umum",
+  "Table": "Tabel",
+  "Split": "Bagi",
+  "No selection": "Tidak ada yang dipilih",
+  "Select an item to inspect its details.": "Pilih item untuk melihat detailnya.",
+  "Open full page": "Buka halaman penuh",
+  "Back to drawer": "Kembali ke laci",
+  "Back to split view": "Kembali ke tampilan terbagi",
+  "Scope": "Cakupan",
+  "Mountpoint": "Titik kait",
+  "Gateway": "Gateway",
+  "Internal": "Internal",
+  "List layout": "Tata letak daftar",
+  "New": "Baru",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Pilih tabel yang membuka panel samping saat diklik, atau tampilan bagi permanen.",
+  "Drawer opens on row click": "Panel terbuka saat baris diklik",
+  "List and details side by side": "Daftar dan detail berdampingan",
+  "Inspired by {name}": "Terinspirasi oleh {name}"
 }

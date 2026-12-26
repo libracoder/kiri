@@ -2221,5 +2221,22 @@
   "GPU access": "Quyền truy cập GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Truyền thẳng GPU yêu cầu Apple Silicon trên macOS, WSL2 trên Windows hoặc GPU hỗ trợ CDI trên Linux.",
   "Filter GPU containers ({devices})": "Lọc container có GPU ({devices})",
-  "General": "Chung"
+  "General": "Chung",
+  "Table": "Bảng",
+  "Split": "Chia đôi",
+  "No selection": "Chưa chọn",
+  "Select an item to inspect its details.": "Chọn một mục để xem chi tiết.",
+  "Open full page": "Mở toàn trang",
+  "Back to drawer": "Quay lại ngăn kéo",
+  "Back to split view": "Quay lại chế độ chia đôi",
+  "Scope": "Phạm vi",
+  "Mountpoint": "Điểm gắn kết",
+  "Gateway": "Cổng mạng",
+  "Internal": "Nội bộ",
+  "List layout": "Bố cục danh sách",
+  "New": "Mới",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Chọn bảng mở ngăn bên khi nhấp, hoặc chế độ chia đôi cố định.",
+  "Drawer opens on row click": "Ngăn bên mở khi nhấp vào hàng",
+  "List and details side by side": "Danh sách và chi tiết cạnh nhau",
+  "Inspired by {name}": "Lấy cảm hứng từ {name}"
 }

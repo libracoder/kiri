@@ -2221,5 +2221,22 @@
   "GPU access": "GPU அணுகல்",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU பாஸ்த்ரூவுக்கு macOS-இல் Apple Silicon, Windows-இல் WSL2 அல்லது Linux-இல் CDI ஆதரவுள்ள GPU தேவை.",
   "Filter GPU containers ({devices})": "GPU கன்டெய்னர்களை வடிகட்டு ({devices})",
-  "General": "பொது"
+  "General": "பொது",
+  "Table": "அட்டவணை",
+  "Split": "பிரித்த காட்சி",
+  "No selection": "தேர்வு இல்லை",
+  "Select an item to inspect its details.": "விவரங்களைப் பார்க்க ஒரு உருப்படியைத் தேர்ந்தெடுக்கவும்.",
+  "Open full page": "முழுப் பக்கமாகத் திற",
+  "Back to drawer": "பலகத்திற்குத் திரும்பு",
+  "Back to split view": "பிரித்த காட்சிக்குத் திரும்பு",
+  "Scope": "வரம்பு",
+  "Mountpoint": "இணைப்பு இடம்",
+  "Gateway": "நுழைவாயில்",
+  "Internal": "உள்ளமைப்பு",
+  "List layout": "பட்டியல் அமைப்பு",
+  "New": "புதியது",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "கிளிக் செய்தால் பக்கப் பலகையைத் திறக்கும் அட்டவணை அல்லது நிலையான பிரித்த காட்சியைத் தேர்ந்தெடுக்கவும்.",
+  "Drawer opens on row click": "வரிசையை கிளிக் செய்தால் பலகை திறக்கும்",
+  "List and details side by side": "பட்டியலும் விவரங்களும் அருகருகே",
+  "Inspired by {name}": "{name} மூலம் ஈர்க்கப்பட்டது"
 }

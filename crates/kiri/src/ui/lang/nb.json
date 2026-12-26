@@ -2221,5 +2221,22 @@
   "GPU access": "GPU-tilgang",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU-gjennomstrømning krever Apple Silicon på macOS, WSL2 på Windows eller en CDI-kompatibel GPU på Linux.",
   "Filter GPU containers ({devices})": "Filtrer GPU-containere ({devices})",
-  "General": "Generelt"
+  "General": "Generelt",
+  "Table": "Tabell",
+  "Split": "Delt",
+  "No selection": "Ingenting valgt",
+  "Select an item to inspect its details.": "Velg et element for å se detaljer.",
+  "Open full page": "Åpne i full side",
+  "Back to drawer": "Tilbake til panelet",
+  "Back to split view": "Tilbake til delt visning",
+  "Scope": "Omfang",
+  "Mountpoint": "Monteringspunkt",
+  "Gateway": "Gateway",
+  "Internal": "Internt",
+  "List layout": "Listeoppsett",
+  "New": "Ny",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Velg en tabell som åpner en sideskuff ved klikk, eller en fast delt visning.",
+  "Drawer opens on row click": "Skuffen åpnes ved radklikk",
+  "List and details side by side": "Liste og detaljer side om side",
+  "Inspired by {name}": "Inspirert av {name}"
 }

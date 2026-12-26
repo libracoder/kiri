@@ -2221,5 +2221,22 @@
   "GPU access": "GPU অ্যাক্সেস",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU পাসথ্রুর জন্য macOS-এ Apple Silicon, Windows-এ WSL2, অথবা Linux-এ CDI-সক্ষম GPU প্রয়োজন।",
   "Filter GPU containers ({devices})": "GPU কন্টেইনার ফিল্টার করুন ({devices})",
-  "General": "সাধারণ"
+  "General": "সাধারণ",
+  "Table": "টেবিল",
+  "Split": "বিভক্ত",
+  "No selection": "কোনো নির্বাচন নেই",
+  "Select an item to inspect its details.": "বিস্তারিত দেখতে একটি আইটেম নির্বাচন করুন।",
+  "Open full page": "সম্পূর্ণ পৃষ্ঠা খুলুন",
+  "Back to drawer": "ড্রয়ারে ফিরে যান",
+  "Back to split view": "বিভক্ত দৃশ্যে ফিরে যান",
+  "Scope": "পরিসর",
+  "Mountpoint": "মাউন্টপয়েন্ট",
+  "Gateway": "গেটওয়ে",
+  "Internal": "অভ্যন্তরীণ",
+  "List layout": "তালিকার বিন্যাস",
+  "New": "নতুন",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "ক্লিক করলে পাশের ড্রয়ার খোলে এমন টেবিল অথবা স্থায়ী বিভক্ত দৃশ্য বেছে নিন।",
+  "Drawer opens on row click": "সারিতে ক্লিক করলে ড্রয়ার খোলে",
+  "List and details side by side": "তালিকা ও বিবরণ পাশাপাশি",
+  "Inspired by {name}": "{name} থেকে অনুপ্রাণিত"
 }

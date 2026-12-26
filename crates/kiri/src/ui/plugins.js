@@ -1494,20 +1494,22 @@ function decorateView() {
   if (P.page || !enabled().length) return;
   const c = $("content");
   if (!c) return;
+  const dr = $("dr-pane");
+  const detailRoot = ui.drawer && !ui.drawer.full && dr && !dr.hidden ? dr : c;
 
-  if (ui.detail && c.querySelector("#dbody")) {
+  if (ui.detail && detailRoot.querySelector("#dbody")) {
     const ctr = ctrOf(ui.detail.id);
-    renderFacts(c.querySelector(".dfacts"), "container", ctr, false);
-    renderTabBar(c.querySelector(".dtabs"), "container", ctr, () => c.querySelector("#dbody"), "dtab");
-    return;
+    renderFacts(detailRoot.querySelector(".dfacts"), "container", ctr, false);
+    renderTabBar(detailRoot.querySelector(".dtabs"), "container", ctr, () => detailRoot.querySelector("#dbody"), "dtab");
+    if (detailRoot === c) return;
   }
-  if (ui.view === "images" && ui.imgd) {
+  if (ui.view === "images" && ui.imgd && detailRoot.querySelector(".bl-tabs")) {
     const ref = ui.imgd.name;
     const img = (ui.images || []).find((i) => i.RepoTags?.includes(ref) || i.Id === ref);
     const target = { ref, Id: img?.Id || "", Size: img?.Size || 0 };
-    renderFacts(c.querySelector(".dhead"), "image", target, true);
-    renderTabBar(c.querySelector(".bl-tabs"), "image", target, null, "imgtab");
-    return;
+    renderFacts(detailRoot.querySelector(".dhead"), "image", target, true);
+    renderTabBar(detailRoot.querySelector(".bl-tabs"), "image", target, null, "imgtab");
+    if (detailRoot === c) return;
   }
   if (ui.view === "compose" && typeof cmp !== "undefined" && cmp.open && c.querySelector("#cmp-tabs")) {
     const target = { name: cmp.open };
@@ -2377,6 +2379,7 @@ window.showMenu = function (button, items) {
 const render0 = window.render;
 window.render = function () {
   if (P.page) {
+    window.syncDrawerShell?.(false);
     window.renderStatus();
     document.querySelectorAll("aside nav button[data-view]").forEach((b) => b.removeAttribute("aria-current"));
     drawPluginPage();
