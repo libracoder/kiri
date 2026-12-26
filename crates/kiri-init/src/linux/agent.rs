@@ -120,6 +120,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         {
             eprintln!("kiri-init: localtime: {e}");
         }
+    } else {
+        // Warm up the guest kernel IORING_OP_SOCKET(AF_VSOCK) boundary probe
+        // once before any container forks (#1238).
+        let _ = super::seccomp::warm_guest_io_uring_vsock_probe();
     }
     let mut dhcp: Option<Dhcp> = if host_process {
         if let Err(e) = net::host_uplink() {

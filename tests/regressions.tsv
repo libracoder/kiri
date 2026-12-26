@@ -1169,3 +1169,19 @@ crates/kiri/src/machine.rs::shell_exec_args_passes_user_and_logname	#976	kiri ma
 crates/kiri/src/machine.rs::machine_state_and_lifecycle_return_clear_errors	#1556	kiri machine shell/start/stop/delete must return machine-level errors for missing or stopped machines
 crates/kiri/src/machine.rs::shell_probe_falls_back_to_home_when_cwd_missing_in_machine	#976	kiri machine shell must fall back to HOME when host cwd does not exist inside the machine
 crates/kiri/src/wsl.rs::windows_machine_shell_validates_name_label_and_running_state	#1556	Windows kiri machine shell bypassed machine name, label, and running-state checks before docker exec
+crates/kiri-proto/src/lib.rs::allow_io_uring_flag_is_known_and_survives_encoding	#1238	kiri-proto lacked run_flags::ALLOW_IO_URING in ALL_KNOWN and RunSpec/ExecSpec wire encoding for explicit per-container io_uring opt-in
+crates/kiri-init/src/linux/seccomp.rs::io_uring_opt_in_allows_only_io_uring_and_keeps_vsock_blocked	#1238	kiri-init seccomp unconditionally blocked io_uring with no explicit per-container opt-in that keeps AF_VSOCK and default profile protections intact
+crates/kiri-init/src/linux/seccomp.rs::io_uring_vsock_boundary_checks_guest_kernel_and_allows_host	#1238	enabling io_uring on an unpatched macOS guest kernel could allow IORING_OP_SOCKET(AF_VSOCK) to bypass seccomp unless kiri-init fails closed when the kernel does not refuse AF_VSOCK in io_socket_prep
+crates/kiri-init/src/linux/container.rs::allow_io_uring_follows_the_run_flag	#1238	kiri-init container and exec preparation did not propagate run_flags::ALLOW_IO_URING into seccomp installation
+crates/kiri/src/daemon/seccomp.rs::io_uring_opt_in_parses_security_opt_and_label_with_strict_validation	#1238	daemon lacked --security-opt io_uring=allow and label kiri.io_uring=true parsing and validation for explicit per-container io_uring opt-in
+seccomp-default-io-uring-blocked	#1238	io_uring_setup must remain blocked with EPERM in default containers without explicit opt-in
+seccomp-io-uring-opt-in-security-opt	#1238	--security-opt io_uring=allow must enable io_uring_setup while keeping socket(AF_VSOCK) and IORING_OP_SOCKET(AF_VSOCK) blocked
+seccomp-io-uring-opt-in-colon	#1238	--security-opt io_uring:allow must enable io_uring_setup while keeping socket(AF_VSOCK) and IORING_OP_SOCKET(AF_VSOCK) blocked
+seccomp-io-uring-opt-in-label	#1238	--label kiri.io_uring=true must enable io_uring_setup while keeping socket(AF_VSOCK) and IORING_OP_SOCKET(AF_VSOCK) blocked
+seccomp-unconfined-io-uring-opt-in	#1238	combining seccomp=unconfined with io_uring=allow must allow io_uring_setup while keeping socket(AF_VSOCK) and IORING_OP_SOCKET(AF_VSOCK) blocked
+seccomp-io-uring-default-linux	#1238	Linux-host containers must block io_uring by default and under plain seccomp=unconfined while keeping AF_VSOCK blocked
+seccomp-io-uring-opt-in-linux	#1238	Linux-host containers with io_uring=allow or kiri.io_uring=true must enable io_uring while keeping AF_VSOCK blocked
+raw-run-bridge-net	#1238	kiri raw run must default to bridged networking with host aliases and -p TCP forwarding and remove its kirir* bridge on exit
+crates/kiri/src/run.rs::parse_publish_and_network_flags	#1238	kiri raw run hardcoded --network none and lacked bridged networking, --network host|bridge|none, and repeatable -p HOST:GUEST parsing
+crates/kiri/src/run.rs::pick_raw_bridge_chooses_valid_name_and_avoids_colliding_subnets	#1238	kiri raw run lacked isolated bridge allocation that avoids colliding host IPv4 subnets
+crates/kiri/src/run.rs::port_forwarder_relays_tcp_and_stops_cleanly	#1238	kiri raw run lacked host TCP port forwarding into the standalone guest and clean listener teardown

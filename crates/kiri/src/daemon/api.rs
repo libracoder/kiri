@@ -1019,6 +1019,7 @@ fn is_image_reserved_label(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "dev.kiri"
         || lower.starts_with("dev.kiri.")
+        || lower == "kiri.io_uring"
         || lower == "kiri.plugin"
         || lower.starts_with("kiri.plugin.")
         || lower == "com.docker.compose"
@@ -4406,6 +4407,21 @@ fn inspect_bindings(ports: &[super::ports::Binding]) -> Value {
     Value::Object(m)
 }
 
+/// Returns `Config.Labels` for container inspect. Strips any historical
+/// `kiri.io_uring` label when `spec.allow_io_uring` is false so an
+/// inspect-and-recreate cycle on a pre-upgrade container cannot promote an
+/// untrusted image label into an explicit `io_uring` opt-in (#1238).
+fn inspected_labels(spec: &super::engine::Spec) -> Value {
+    let mut map = match &spec.labels {
+        Value::Object(m) => m.clone(),
+        _ => return json!({}),
+    };
+    if !spec.allow_io_uring {
+        map.retain(|k, _| !k.eq_ignore_ascii_case("kiri.io_uring"));
+    }
+    Value::Object(map)
+}
+
 /// Config.ExposedPorts: the image's and `--expose`'s ports, and every
 /// published one, as Docker lists them (`"80/tcp": {}`); null with none,
 /// as Docker leaves it out.
@@ -4781,9 +4797,18 @@ pub(super) fn restart_policy(v: &Value, creating: bool) -> Result<RestartPolicy,
 /// the default syscall filter there, but `kiri-init` still installs the host
 /// boundary on both VM and Linux-host containers (no `io_uring`, no `AF_VSOCK`
 /// sockets), so workloads that ask for `seccomp=unconfined` to get `io_uring`
-/// are told up front instead of failing silently with `EPERM` (#516).
+/// are told up front instead of failing silently with `EPERM` (#516, #1238).
 const SECCOMP_UNCONFINED_WARNING: &str =
-    "seccomp=unconfined lifts the default syscall filter, but Kiri keeps its host boundary: io_uring and vsock sockets stay blocked";
+    "seccomp=unconfined lifts the default syscall filter, but Kiri keeps its host boundary: io_uring and vsock sockets stay blocked (pass --security-opt io_uring=allow or label kiri.io_uring=true to opt in to io_uring)";
+
+/// Returned in `POST /containers/create`'s `Warnings` when the caller asks for
+/// `seccomp=unconfined` together with the explicit `io_uring` opt-in: `io_uring`
+/// is enabled, while `AF_VSOCK` sockets still remain blocked (#1238).
+const SECCOMP_UNCONFINED_IO_URING_WARNING: &str =
+    "seccomp=unconfined lifts the default syscall filter and io_uring is enabled; vsock sockets stay blocked by the guest kernel on macOS or by kernel/AppArmor enforcement on Linux";
+
+const SECCOMP_CUSTOM_IO_URING_WARNING: &str =
+    "custom seccomp profile is active alongside io_uring=allow: if the custom profile denies io_uring syscalls, io_uring calls will still fail with EPERM, and io_uring operations bypass syscall rules in the custom profile";
 
 pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     create_by(req, engine, &super::caller::Caller::Host)
@@ -4903,16 +4928,18 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     }
     let host = &body["HostConfig"];
     let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
+    let req_labels = sanitize_request_labels(&body["Labels"], caller);
     // A seccomp profile Kiri cannot apply fails the create, before anything
     // (volumes) is made for it.
-    let seccomp_unconfined = match super::seccomp::choice(&security_opt).map_err(Error::BadRequest)? {
+    let (seccomp_unconfined, seccomp_custom) = match super::seccomp::choice(&security_opt).map_err(Error::BadRequest)? {
         super::seccomp::Choice::Profile(json) => {
             super::seccomp::compile(json, profile_caps(caps_from(host)?, host["Privileged"].as_bool().unwrap_or(false))).map_err(Error::BadRequest)?;
-            false
+            (false, true)
         }
-        super::seccomp::Choice::Unconfined => true,
-        super::seccomp::Choice::Default => false,
+        super::seccomp::Choice::Unconfined => (true, false),
+        super::seccomp::Choice::Default => (false, false),
     };
+    let allow_io_uring = super::seccomp::allow_io_uring(&security_opt, &req_labels).map_err(Error::BadRequest)?;
     // So is an AppArmor profile name or SELinux label option the kernel could not be asked for.
     super::apparmor::choice(&security_opt).map_err(Error::BadRequest)?;
     super::selinux::parse_label_opts(&security_opt).map_err(Error::BadRequest)?;
@@ -4995,7 +5022,9 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     let extra_hosts = extra_hosts_from(&strings(&host["ExtraHosts"]).unwrap_or_default())?;
     let mut warnings: Vec<&str> = Vec::new();
     if seccomp_unconfined {
-        warnings.push(SECCOMP_UNCONFINED_WARNING);
+        warnings.push(if allow_io_uring { SECCOMP_UNCONFINED_IO_URING_WARNING } else { SECCOMP_UNCONFINED_WARNING });
+    } else if seccomp_custom && allow_io_uring {
+        warnings.push(SECCOMP_CUSTOM_IO_URING_WARNING);
     }
     // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add,
     // --cgroupns, --ipc, --uts: refused now with Docker's error rather than at start.
@@ -5106,7 +5135,6 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         env.retain(|x| x.split('=').next() != Some(key.as_str()));
         env.push(e);
     }
-    let req_labels = sanitize_request_labels(&body["Labels"], caller);
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
@@ -5124,6 +5152,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         cap_drop: strings(&host["CapDrop"]).unwrap_or_default(),
         security_opt,
         seccomp_flags_as_listed: false,
+        allow_io_uring,
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
         hostname,
         stop_signal: body["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal).or_else(|| {
@@ -5642,7 +5671,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             "KiriVmStopped": c.vm_stopped,
             "KiriStoppedByUser": c.stopped_by_user,
             "Ports": ports_list(c),
-            "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
+            "Labels": inspected_labels(&c.spec),
             "HostConfig": {"NetworkMode": c.spec.network_mode},
             "NetworkSettings": {"Networks": endpoints(c, networks)},
             "Mounts": c.spec.mount_info,
@@ -5720,7 +5749,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             "OpenStdin": c.spec.open_stdin,
             "AttachStdout": true,
             "AttachStderr": true,
-            "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
+            "Labels": inspected_labels(&c.spec),
             "ExposedPorts": inspect_exposed(&c.spec.ports, &c.spec.exposed),
         },
         "HostConfig": {
@@ -11543,6 +11572,90 @@ mod network_option_tests {
         assert_eq!(warnings_for(json!({"SecurityOpt": ["seccomp=unconfined", r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW"}"#]})), json!([]));
         assert_eq!(warnings_for(json!({"Privileged": true})), json!([]));
         assert_eq!(warnings_for(json!({"Privileged": true, "SecurityOpt": ["seccomp=unconfined"]})), expected);
+        // Explicit io_uring opt-in: no warning with default seccomp; tailored warnings with seccomp=unconfined or a custom profile.
+        assert_eq!(warnings_for(json!({"SecurityOpt": ["io_uring=allow"]})), json!([]));
+        assert_eq!(warnings_for(json!({"SecurityOpt": ["seccomp=unconfined", "io_uring=allow"]})), json!([super::SECCOMP_UNCONFINED_IO_URING_WARNING]));
+        assert_eq!(
+            warnings_for(json!({"SecurityOpt": [r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW"}"#, "io_uring=allow"]})),
+            json!([super::SECCOMP_CUSTOM_IO_URING_WARNING])
+        );
+        let labeled_unconfined = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "Labels": {"kiri.io_uring": "true"},
+                "HostConfig": {"SecurityOpt": ["seccomp=unconfined"]}
+            })).unwrap()),
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(labeled_unconfined["Warnings"], json!([super::SECCOMP_UNCONFINED_IO_URING_WARNING]));
+        // Invalid io_uring options/labels (including non-string JSON values) fail create with 400 Bad Request.
+        let bad_opt = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "HostConfig": {"SecurityOpt": ["io_uring=bogus"]}
+            })).unwrap()),
+            &engine,
+        );
+        assert!(matches!(bad_opt, Err(Error::BadRequest(_))));
+        let bad_label = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "Labels": {"kiri.io_uring": "maybe"}
+            })).unwrap()),
+            &engine,
+        );
+        assert!(matches!(bad_label, Err(Error::BadRequest(_))));
+        let non_string_label = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "Labels": {"kiri.io_uring": true}
+            })).unwrap()),
+            &engine,
+        );
+        assert!(matches!(non_string_label, Err(Error::BadRequest(_))));
+        // Untrusted image LABEL kiri.io_uring=true is stripped by merge_labels and cannot opt in.
+        let img_cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"], "Labels": {"kiri.io_uring": "true", "app": "ok"}}});
+        let mut w2 = engine.store.ingest().unwrap();
+        io::Write::write_all(&mut w2, &serde_json::to_vec(&img_cfg).unwrap()).unwrap();
+        let (digest2, _) = w2.finish().unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("demo:smuggle".into(), &digest2, &img_cfg, Vec::new())).unwrap();
+        let smuggled_id = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({"Image": "demo:smuggle"})).unwrap()),
+            &engine,
+        )
+        .unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let smuggled_inspect = container_inspect(&engine, &smuggled_id).unwrap();
+        assert!(smuggled_inspect["Config"]["Labels"].get("kiri.io_uring").is_none());
+        assert_eq!(smuggled_inspect["Config"]["Labels"]["app"], "ok");
+
+        // A legacy persisted container whose labels still carry an image's
+        // `kiri.io_uring=true` (while `allow_io_uring == false`) must not
+        // expose that label in inspect or gain io_uring on inspect-and-recreate.
+        let mut legacy_spec = super::super::engine::Spec::default();
+        legacy_spec.image = "demo:local".into();
+        legacy_spec.cmd = vec!["true".into()];
+        legacy_spec.labels = json!({"kiri.io_uring": "true", "app": "legacy"});
+        legacy_spec.allow_io_uring = false;
+        let legacy_img = engine.store.find("demo:local").unwrap().unwrap();
+        let legacy_id = engine.create(None, legacy_spec, &legacy_img).unwrap();
+        let legacy_inspect = container_inspect(&engine, &legacy_id).unwrap();
+        assert!(legacy_inspect["Config"]["Labels"].get("kiri.io_uring").is_none());
+        assert_eq!(legacy_inspect["Config"]["Labels"]["app"], "legacy");
+        let mut recreate = legacy_inspect["Config"].clone();
+        recreate["HostConfig"] = legacy_inspect["HostConfig"].clone();
+        let recreated_id = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&recreate).unwrap()),
+            &engine,
+        )
+        .unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!engine.with(&recreated_id, |c| c.spec.allow_io_uring).unwrap());
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

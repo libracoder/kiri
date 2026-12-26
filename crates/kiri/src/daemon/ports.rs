@@ -299,10 +299,10 @@ pub fn vm_has_uplink() -> bool {
 
 static HOST_PORT_53_BINDS: AtomicUsize = AtomicUsize::new(0);
 
-struct HostPort53Guard;
+pub(crate) struct HostPort53Guard;
 
 impl HostPort53Guard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         HOST_PORT_53_BINDS.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         kiri_vmm::usernet::enter_skip_loopback_dns();
@@ -387,7 +387,7 @@ fn take_budget(state: Option<(f64, Instant)>, now: Instant) -> ((f64, Instant), 
 }
 
 /// One relayed connection; `peer` is set for one from another machine.
-struct TcpPermit {
+pub(crate) struct TcpPermit {
     peer: Option<IpAddr>,
 }
 
@@ -404,6 +404,10 @@ impl Drop for TcpPermit {
             }
         }
     }
+}
+
+pub(crate) fn acquire_tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
+    tcp_permit(peer)
 }
 
 fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
@@ -2366,6 +2370,46 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
     let _ = client_write.shutdown(pass_on(down));
     let _ = up.join();
     // `guest` drops here: the vsock connection is released on the VM's queue.
+    drop(guest);
+    Ok(())
+}
+
+/// Relays one host TCP connection for `kiri raw run -p HOST:GUEST` to
+/// `ip:port` inside the raw guest. On Linux the host reaches the bridge IP
+/// directly via `splice(2)`; on macOS it dials the guest agent's framed vsock
+/// relay (`RELAY_FRAMED_PORT`, falling back to `RELAY_PORT` if needed).
+pub(crate) fn relay_raw_tcp(client: TcpStream, connector: &kiri_vmm::Connector, ip: [u8; 4], port: u16) -> io::Result<()> {
+    if let Err(e) = client.set_nonblocking(false).and_then(|()| relayed_tcp(&client)) {
+        crate::diag::debug!("raw published port client left before relay", port = port, error = e);
+        return Ok(());
+    }
+    if cfg!(target_os = "linux") {
+        return relay_direct(client, ip, port);
+    }
+    let (guest, framed) = match dial_framed(&FRAMED_RELAY_SEEN, &NO_FRAMED_RELAY, || connector.connect(RELAY_FRAMED_PORT))? {
+        Some(g) => (g, true),
+        None => (connector.connect(RELAY_PORT)?, false),
+    };
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&ip);
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    vsock_stall(guest.fd.as_raw_fd())?;
+    let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut client_read = client.try_clone()?;
+    let mut client_write = client;
+    let up = std::thread::Builder::new().name("kiri-raw-up".into()).spawn(move || {
+        let how = match pass_on(copy(&mut client_read, &mut to_guest)) {
+            Shutdown::Write => libc::SHUT_WR,
+            _ => libc::SHUT_RDWR,
+        };
+        // SAFETY: shutting down a socket we own.
+        unsafe { libc::shutdown(to_guest.as_raw_fd(), how) };
+    })?;
+    let down = if framed { copy_frames(&mut from_guest, &mut client_write) } else { copy(&mut from_guest, &mut client_write) };
+    let _ = client_write.shutdown(pass_on(down));
+    let _ = up.join();
     drop(guest);
     Ok(())
 }

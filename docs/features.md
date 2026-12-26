@@ -53,6 +53,11 @@ but are not part of 0.3.4.
 - **API**: Docker Engine API 1.48 (minimum 1.24).
 - Container records persist across daemon restarts. See
   [Persistent state](#persistent-state).
+- **Standalone raw mode (`kiri raw run`)**: runs a single container in its own
+  guest without the daemon (`kiri raw run [--rm] [-e KEY=VALUE]...
+  [-p [HOST_IP:]HOST_PORT:GUEST_PORT]... [--network bridge|host|none] IMAGE
+  [COMMAND...]`), defaulting to bridged networking with outbound internet, DNS,
+  and repeatable `-p` TCP port forwarding (binding `127.0.0.1` by default).
 
 ## Resource limits and isolation
 
@@ -64,7 +69,18 @@ but are not part of 0.3.4.
   `--security-opt apparmor=unconfined|<profile>`.
 - **Other options**: `--read-only`, `--security-opt no-new-privileges`.
 - **Always enforced**: privileged and unconfined containers still cannot open
-  vsock sockets (the host transport on macOS) or use `io_uring`.
+  vsock sockets (the host transport on macOS), and `io_uring` stays blocked by
+  default. Workloads that need `io_uring` (such as Apache Iggy or TigerBeetle)
+  can opt in per container with `--security-opt io_uring=allow` (or
+  `io_uring:allow`) or label `kiri.io_uring=true`. On macOS, the guest kernel
+  also blocks `IORING_OP_SOCKET(AF_VSOCK)` with `EAFNOSUPPORT` (verified at
+  runtime by `kiri-init`, failing closed on older kernels). On Linux hosts,
+  `io_uring` opt-in requires either kernel-level `AF_VSOCK` denial or Kiri's
+  default AppArmor profile with enforced `deny network vsock,` (`abi/3.0`),
+  failing closed otherwise (for example, under `--privileged` or
+  `apparmor=unconfined` on a host kernel with `AF_VSOCK` enabled). Note that
+  operations submitted through `io_uring` bypass syscall-level rules in custom
+  seccomp profiles.
 
 ### Control sockets
 

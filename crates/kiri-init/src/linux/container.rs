@@ -526,6 +526,10 @@ struct Prepared {
     /// Capabilities kept, one bit each.
     caps: u64,
     seccomp: bool,
+    /// Explicit per-container opt-in (`run_flags::ALLOW_IO_URING`): lifts only
+    /// `io_uring_{setup,enter,register}` while keeping `AF_VSOCK` and the rest
+    /// of the host boundary blocked (#1238).
+    allow_io_uring: bool,
     /// The program the daemon compiled from the container's own profile;
     /// empty for the built-in default.
     profile: Vec<u8>,
@@ -594,6 +598,7 @@ struct HostApplied {
     masked: Option<Vec<CString>>,
     readonly: Option<Vec<CString>>,
     apparmor: Option<String>,
+    apparmor_vsock_deny: bool,
     selinux: Option<String>,
     selinux_mount: Option<String>,
     selinux_shared: Option<String>,
@@ -1073,6 +1078,7 @@ pub fn spawn_with_rootfs(
         masked,
         readonly,
         apparmor: host.apparmor.clone(),
+        apparmor_vsock_deny: host.apparmor_vsock_deny,
         selinux: host.selinux.clone(),
         selinux_mount: host.selinux_mount.clone(),
         selinux_shared: host.selinux_shared.clone(),
@@ -2073,6 +2079,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         groups: host.groups,
         groups_policy: host.groups_policy,
         apparmor: host.apparmor,
+        apparmor_vsock_deny: host.apparmor_vsock_deny,
         selinux: host.selinux,
         ..Default::default()
     };
@@ -2768,6 +2775,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         privileged: flags & run_flags::PRIVILEGED != 0,
         caps: if caps == 0 { default_caps() } else { caps },
         seccomp: flags & (run_flags::PRIVILEGED | run_flags::NO_SECCOMP) == 0,
+        allow_io_uring: flags & run_flags::ALLOW_IO_URING != 0,
         profile: Vec::new(),
         profile_spec_allow: flags & run_flags::PROFILE_NO_SPEC_ALLOW == 0,
         no_new_privs: flags & run_flags::NO_NEW_PRIVS != 0,
@@ -5232,6 +5240,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         privileged: _,
         caps: _,
         seccomp: _,
+        allow_io_uring: _,
         profile: _,
         profile_spec_allow: _,
         no_new_privs: _,
@@ -5257,6 +5266,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
             masked: _,
             readonly: _,
             apparmor: _,
+            apparmor_vsock_deny: _,
             selinux: _,
             selinux_mount: _,
             selinux_shared: _,
@@ -6191,13 +6201,18 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // before execve, after the user switch and the capability drop. The host
     // boundary always goes first: vsock is not namespaced, and privileges
     // inside the VM are no reason to reach the host.
+    if p.allow_io_uring {
+        let apparmor_blocks_vsock = p.host.apparmor.is_some() && p.host.apparmor_vsock_deny;
+        super::seccomp::check_io_uring_vsock_boundary(super::transport::is_host_process(), apparmor_blocks_vsock)
+            .unwrap_or_else(|e| fail("seccomp", e));
+    }
     let late_profile = p.no_new_privs && !p.profile.is_empty();
     if p.profile.is_empty() {
-        super::seccomp::install(p.seccomp.then_some(p.caps))
+        super::seccomp::install(p.seccomp.then_some(p.caps), p.allow_io_uring)
     } else if late_profile {
-        super::seccomp::install_boundary()
+        super::seccomp::install_boundary(p.allow_io_uring)
     } else {
-        super::seccomp::install_profile(&p.profile, p.profile_spec_allow)
+        super::seccomp::install_profile(&p.profile, p.profile_spec_allow, p.allow_io_uring)
     }
     .unwrap_or_else(|e| fail("seccomp", e));
     // Enter the working directory while still root (as runc does) so images
@@ -10081,6 +10096,25 @@ mod tests {
             let p = super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap();
             assert_eq!(p.profile_spec_allow, allow);
             assert_eq!(super::prepare(spec.argv, spec.env, spec.cwd, spec.user, None, flags, 0).unwrap().profile_spec_allow, allow, "an exec");
+        }
+    }
+
+    #[test]
+    fn allow_io_uring_follows_the_run_flag() {
+        let net = Net { bridge: "kiri1", ip: [10, 5, 0, 2], prefix: 24, gateway: [10, 5, 0, 1], extra_hosts: &[], dns_names: &[], opts: &[] };
+        for (flags, allow) in [
+            (0, false),
+            (run_flags::NO_SECCOMP, false),
+            (run_flags::PRIVILEGED, false),
+            (run_flags::ALLOW_IO_URING, true),
+            (run_flags::NO_SECCOMP | run_flags::ALLOW_IO_URING, true),
+        ] {
+            let mut buf = Vec::new();
+            encode_run(&mut buf, "c1", &[], &["sh"], &[], "/", "", "c1", flags, net, &[], &Limits::default(), 0, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
+            let p = super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap();
+            assert_eq!(p.allow_io_uring, allow);
+            assert_eq!(super::prepare(spec.argv, spec.env, spec.cwd, spec.user, None, flags, 0).unwrap().allow_io_uring, allow, "an exec");
         }
     }
 
