@@ -256,10 +256,10 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & (Join-Path $binDir 'docker.exe') --version
           & (Join-Path $binDir 'docker.exe') compose version
-      - name: Build and unit tests on Windows
-        run: |
-          cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
-          cargo test --locked --target x86_64-pc-windows-msvc -p kiri-image --lib
+      - name: Build and unit tests on Windows (kiri-win and kiri)
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+      - name: Unit tests on Windows (kiri-image)
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-image --lib
 
   mac-build:
     needs: scope

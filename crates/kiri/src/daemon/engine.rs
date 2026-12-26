@@ -2119,6 +2119,10 @@ struct Damage {
     unsaved: Option<String>,
     /// Why the folder could not be listed: copies there can't be ruled out.
     unlistable: Option<String>,
+    /// Legacy JSON files (`containers.json`, `volumes.json`, `networks.json`)
+    /// that could not be read during rollback checks: normal saves continue,
+    /// while deletion protection stays active.
+    unreadable_legacy: Vec<String>,
     /// Unreadable records kept in memory while `state.db` is read-only,
     /// waiting to be exported to `state.db.corrupt-*` copies once writable:
     /// keeps deletion protection active without blocking normal saves.
@@ -2148,6 +2152,7 @@ impl Damage {
         !self.copies.is_empty()
             || self.unsaved.is_some()
             || self.unlistable.is_some()
+            || !self.unreadable_legacy.is_empty()
             || !self.quarantined.is_empty()
     }
 
@@ -2214,6 +2219,12 @@ impl Damage {
         if let Some(e) = &self.unlistable {
             m.push(format!("Kiri cannot list {dir} ({e}), so it cannot tell whether a damaged container list was kept there."));
         }
+        if !self.unreadable_legacy.is_empty() {
+            m.push(format!(
+                "Kiri could not read legacy state file(s) during startup ({}), so it cannot rule out unmerged changes from an earlier version.",
+                self.unreadable_legacy.join("; ")
+            ));
+        }
         if self.unsaved.is_some() || !self.copies.is_empty() {
             if has_state_db_copy {
                 m.push("Containers missing from `docker ps -a` cannot be listed again, and any missing volumes or user networks may need to be recreated, but volume data on disk and container files and logs are kept on disk.".into());
@@ -2233,6 +2244,9 @@ impl Damage {
         }
         if self.unlistable.is_some() {
             until.push("that folder can be listed");
+        }
+        if !self.unreadable_legacy.is_empty() {
+            until.push("those legacy state files can be read");
         }
         if !self.quarantined.is_empty() {
             until.push("the unreadable records are exported and their copies are removed");
@@ -2363,90 +2377,103 @@ fn read_records(
         // again), merge only genuinely new containers (neither in `state.db`
         // nor already seen at migration) so deleted containers never return,
         // and disambiguate any container name clash with existing records.
-        if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_CONTAINERS)
-            && let Ok(bytes) = std::fs::read(legacy_path)
-            && super::statedb::legacy_fingerprint_bytes(Some(&bytes)) != stored_fp
-        {
-            let from_legacy: Vec<Saved> = match serde_json::from_slice(&bytes) {
-                Ok(v) => v,
+        // Non-`NotFound` read errors (e.g. `EACCES`/`EIO`) keep damage
+        // protection active so startup cleanup never sweeps logs/layers.
+        if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_CONTAINERS) {
+            match std::fs::read(legacy_path) {
+                Ok(bytes) if super::statedb::legacy_fingerprint_bytes(Some(&bytes)) != stored_fp => {
+                    let from_legacy: Vec<Saved> = match serde_json::from_slice(&bytes) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let salvaged: Vec<Saved> = jsonfile::salvage(&bytes);
+                            match jsonfile::keep_copy(legacy_path, &bytes) {
+                                Ok(copy) => {
+                                    crate::diag::error!(
+                                        "legacy containers.json unreadable during rollback merge: kept a copy and salvaged readable records",
+                                        file = legacy_path.display(),
+                                        copy = copy.display(),
+                                        recovered = salvaged.len(),
+                                        error = e
+                                    );
+                                    made.push(copy);
+                                }
+                                Err(err) => {
+                                    crate::diag::error!(
+                                        "legacy containers.json unreadable during rollback merge, and no copy could be kept",
+                                        file = legacy_path.display(),
+                                        recovered = salvaged.len(),
+                                        error = e,
+                                        copy_error = err
+                                    );
+                                    damage.unsaved = Some(err.to_string());
+                                    pending_copy = Some(bytes.clone());
+                                }
+                            }
+                            salvaged
+                        }
+                    };
+                    let mut present_ids: HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
+                    let mut present_names: HashSet<String> = out.iter().map(|s| s.name.clone()).collect();
+                    let mut all_seen = seen_legacy;
+                    let mut added = 0usize;
+                    for mut s in from_legacy {
+                        let was_seen = !all_seen.insert(s.id.clone());
+                        if !was_seen && present_ids.insert(s.id.clone()) {
+                            if !present_names.insert(s.name.clone()) {
+                                let orig = s.name.clone();
+                                let short: String = s.id.chars().take(8).collect();
+                                let mut candidate = format!("{orig}-legacy-{short}");
+                                let mut n = 2u32;
+                                while !present_names.insert(candidate.clone()) {
+                                    candidate = format!("{orig}-legacy-{short}-{n}");
+                                    n += 1;
+                                }
+                                crate::diag::warn!(
+                                    "renamed merged legacy container to avoid duplicate name",
+                                    id = short,
+                                    from = orig,
+                                    to = candidate
+                                );
+                                s.name = candidate;
+                            }
+                            out.push(s);
+                            added += 1;
+                        }
+                    }
+                    let seen_vec: Vec<String> = all_seen.into_iter().collect();
+                    if pending_copy.is_none() {
+                        let entries: Vec<(String, Vec<u8>)> = out
+                            .iter()
+                            .filter_map(|s| serde_json::to_vec(s).ok().map(|b| (s.id.clone(), b)))
+                            .collect();
+                        if added > 0 {
+                            crate::diag::info!("merged containers created in legacy containers.json after migration", added = added);
+                        }
+                        if let Err(err) = db.commit_legacy_merge(
+                            KEY_CONTAINERS,
+                            (added > 0).then_some(entries.as_slice()),
+                            Some(&bytes),
+                            &seen_vec,
+                        ) {
+                            crate::diag::error!("persisting merged legacy containers failed", error = err);
+                        }
+                    } else {
+                        // Keep damage protection across restarts if `keep_copy` failed:
+                        // only commit the merged fingerprint/IDs once `keep_damaged_copy()`
+                        // succeeds on a later save.
+                        db.remember_legacy_state(KEY_CONTAINERS, Some(&bytes), &seen_vec);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    let salvaged: Vec<Saved> = jsonfile::salvage(&bytes);
-                    match jsonfile::keep_copy(legacy_path, &bytes) {
-                        Ok(copy) => {
-                            crate::diag::error!(
-                                "legacy containers.json unreadable during rollback merge: kept a copy and salvaged readable records",
-                                file = legacy_path.display(),
-                                copy = copy.display(),
-                                recovered = salvaged.len(),
-                                error = e
-                            );
-                            made.push(copy);
-                        }
-                        Err(err) => {
-                            crate::diag::error!(
-                                "legacy containers.json unreadable during rollback merge, and no copy could be kept",
-                                file = legacy_path.display(),
-                                recovered = salvaged.len(),
-                                error = e,
-                                copy_error = err
-                            );
-                            damage.unsaved = Some(err.to_string());
-                            pending_copy = Some(bytes.clone());
-                        }
-                    }
-                    salvaged
+                    crate::diag::error!(
+                        "legacy containers.json unreadable during rollback check; keeping damage protection active",
+                        file = legacy_path.display(),
+                        error = e
+                    );
+                    damage.unreadable_legacy.push(format!("could not read {}: {e}", legacy_path.display()));
                 }
-            };
-            let mut present_ids: HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
-            let mut present_names: HashSet<String> = out.iter().map(|s| s.name.clone()).collect();
-            let mut all_seen = seen_legacy;
-            let mut added = 0usize;
-            for mut s in from_legacy {
-                let was_seen = !all_seen.insert(s.id.clone());
-                if !was_seen && present_ids.insert(s.id.clone()) {
-                    if !present_names.insert(s.name.clone()) {
-                        let orig = s.name.clone();
-                        let short: String = s.id.chars().take(8).collect();
-                        let mut candidate = format!("{orig}-legacy-{short}");
-                        let mut n = 2u32;
-                        while !present_names.insert(candidate.clone()) {
-                            candidate = format!("{orig}-legacy-{short}-{n}");
-                            n += 1;
-                        }
-                        crate::diag::warn!(
-                            "renamed merged legacy container to avoid duplicate name",
-                            id = short,
-                            from = orig,
-                            to = candidate
-                        );
-                        s.name = candidate;
-                    }
-                    out.push(s);
-                    added += 1;
-                }
-            }
-            let seen_vec: Vec<String> = all_seen.into_iter().collect();
-            if pending_copy.is_none() {
-                let entries: Vec<(String, Vec<u8>)> = out
-                    .iter()
-                    .filter_map(|s| serde_json::to_vec(s).ok().map(|b| (s.id.clone(), b)))
-                    .collect();
-                if added > 0 {
-                    crate::diag::info!("merged containers created in legacy containers.json after migration", added = added);
-                }
-                if let Err(err) = db.commit_legacy_merge(
-                    KEY_CONTAINERS,
-                    (added > 0).then_some(entries.as_slice()),
-                    Some(&bytes),
-                    &seen_vec,
-                ) {
-                    crate::diag::error!("persisting merged legacy containers failed", error = err);
-                }
-            } else {
-                // Keep damage protection across restarts if `keep_copy` failed:
-                // only commit the merged fingerprint/IDs once `keep_damaged_copy()`
-                // succeeds on a later save.
-                db.remember_legacy_state(KEY_CONTAINERS, Some(&bytes), &seen_vec);
             }
         }
         out
@@ -2510,6 +2537,8 @@ fn read_records(
     };
 
     let (recovered_copies, pending_unreadable, _) = db.take_damage_state();
+    let legacy_read_errs = db.take_legacy_read_errors();
+    damage.unreadable_legacy.extend(legacy_read_errs);
     made.extend(recovered_copies);
     damage.quarantined = pending_unreadable;
     damage.copies.extend(made);
@@ -3440,7 +3469,7 @@ pub struct Engine {
     saving: Mutex<()>,
     /// Wakes the thread that syncs `state.db` to disk after a save
     /// (`start_syncer`); none once `shutdown` has stopped it.
-    syncer: Mutex<Option<Sender<()>>>,
+    syncer: Mutex<Option<Sender<super::statedb::SyncWake>>>,
     /// Handle of `kiri-sync`, joined on shutdown/detach/drop so `StateDb`
     /// releases its lock cleanly before another `Engine::boot` on the same dir.
     syncer_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -5387,7 +5416,7 @@ impl Engine {
         let needs_sync = c.save();
         drop(c);
         if needs_sync {
-            self.wake_syncer();
+            self.wake_syncer(super::statedb::SyncWake::Debounced);
         }
     }
 
@@ -5407,7 +5436,7 @@ impl Engine {
         };
         drop(c);
         if needs_sync {
-            self.wake_syncer();
+            self.wake_syncer(super::statedb::SyncWake::Debounced);
         }
     }
 
@@ -5420,7 +5449,7 @@ impl Engine {
         let needs_sync = if c.sizes.remove(name).is_some() { c.save() } else { false };
         drop(c);
         if needs_sync {
-            self.wake_syncer();
+            self.wake_syncer(super::statedb::SyncWake::Debounced);
         }
     }
 
@@ -5467,7 +5496,7 @@ impl Engine {
         let needs_sync = c.save();
         drop(c);
         if needs_sync {
-            self.wake_syncer();
+            self.wake_syncer(super::statedb::SyncWake::Debounced);
         }
     }
 
@@ -5670,20 +5699,36 @@ impl Engine {
         Ok(())
     }
 
-    /// Writes container records to `state.db`. `--rm` containers are left out.
+    /// Writes container records to `state.db` (`Durability::None` + syncer for
+    /// high-frequency status updates). `--rm` containers are left out.
     fn save(&self) {
+        let _ = self.save_inner(false);
+    }
+
+    fn save_inner(&self, force_immediate: bool) -> io::Result<()> {
         // Taken before the snapshot, so saves land in the order their
         // snapshots were taken: two saves racing could otherwise write an
         // older snapshot last and undo a newer one.
-        let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.keep_damaged_copy() {
-            return;
-        }
+        let writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_inner_locked(&writer, None, force_immediate)
+    }
+
+    fn save_inner_locked(
+        &self,
+        _one_writer: &MutexGuard<'_, ()>,
+        exclude_id: Option<&str>,
+        force_immediate: bool,
+    ) -> io::Result<()> {
+        self.keep_damaged_copy_result()?;
         let entries: Vec<(String, Vec<u8>)> = {
             let st = self.lock();
             st.containers
                 .values()
-                .filter(|c| !c.spec.auto_remove && c.spec.owner.is_none())
+                .filter(|c| {
+                    !c.spec.auto_remove
+                        && c.spec.owner.is_none()
+                        && exclude_id.is_none_or(|ex| c.id != ex)
+                })
                 .filter_map(|c| {
                     let saved = SavedRef::from_container(c, st.health.get(&c.id).map(|h| &h.health));
                     serde_json::to_vec(&saved).ok().map(|b| (c.id.clone(), b))
@@ -5691,23 +5736,31 @@ impl Engine {
                 .collect()
         };
         let has_syncer = self.syncer.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        let needs_syncer = match self.db.save_containers(&entries, !has_syncer) {
-            Ok(needs) => needs,
+        let mode = if !has_syncer {
+            super::statedb::SaveDurability::Immediate
+        } else if force_immediate {
+            super::statedb::SaveDurability::PageCache
+        } else {
+            super::statedb::SaveDurability::Deferred
+        };
+        let wake = match self.db.save_containers(&entries, mode) {
+            Ok(w) => w,
             Err(e) => {
                 crate::diag::error!("saving containers failed", error = e);
-                return;
+                return Err(e);
             }
         };
-        if needs_syncer {
-            self.wake_syncer();
+        if wake != super::statedb::SyncWake::None {
+            self.wake_syncer(wake);
         }
+        Ok(())
     }
 
-    /// Wakes `kiri-sync` after a `Durability::None` commit, or flushes inline
-    /// if the syncer thread is not running.
-    fn wake_syncer(&self) {
+    /// Wakes `kiri-sync` after a deferred or page-cache-published commit, or
+    /// flushes inline if the syncer thread is not running.
+    fn wake_syncer(&self, wake: super::statedb::SyncWake) {
         let syncer = self.syncer.lock().unwrap_or_else(|e| e.into_inner());
-        if syncer.as_ref().is_none_or(|tx| tx.send(()).is_err()) {
+        if syncer.as_ref().is_none_or(|tx| tx.send(wake).is_err()) {
             drop(syncer);
             self.sync_records();
         }
@@ -5715,9 +5768,9 @@ impl Engine {
 
     /// Before a save writes after a damaged legacy `containers.json` or
     /// damaged `state.db` whose copy could not be kept at boot, keeps that
-    /// copy now. False while it still cannot: the save then writes nothing.
-    /// Called with the save lock held.
-    fn keep_damaged_copy(&self) -> bool {
+    /// copy now. Returns `Err` while it still cannot: the save then writes
+    /// nothing. Called with the save lock held.
+    fn keep_damaged_copy_result(&self) -> io::Result<()> {
         self.sync_recovered_damage();
         if self.db.has_pending_corrupt_db() {
             match self.db.retry_corrupt_recovery() {
@@ -5733,12 +5786,12 @@ impl Engine {
                         file = self.db.path().display(),
                         error = e
                     );
-                    return false;
+                    return Err(e);
                 }
             }
         }
         let mut pending = self.pending_copy.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(bytes) = pending.as_ref() else { return true };
+        let Some(bytes) = pending.as_ref() else { return Ok(()) };
         match kiri_image::jsonfile::keep_copy(&self.records, bytes) {
             Ok(copy) => {
                 crate::diag::warn!("kept a copy of the damaged container records", copy = copy.display());
@@ -5747,12 +5800,12 @@ impl Engine {
                 damage.copies.push(copy);
                 sort_corrupt_copies(&mut damage.copies);
                 *pending = None;
-                true
+                Ok(())
             }
             Err(e) => {
                 self.records_damage.lock().unwrap_or_else(|e| e.into_inner()).unsaved = Some(e.to_string());
                 crate::diag::error!("container records not saved: the damaged list they would replace could not be kept aside", file = self.records.display(), error = e);
-                false
+                Err(e)
             }
         }
     }
@@ -5780,18 +5833,50 @@ impl Engine {
     /// `shutdown` drops the sender (or the engine goes), and `shutdown` then
     /// syncs one last time itself.
     fn start_syncer(&self) {
+        use super::statedb::SyncWake;
         const SYNC_QUIET: Duration = Duration::from_millis(100);
         const SYNC_AT_MOST: Duration = Duration::from_secs(1);
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<SyncWake>();
         let db = self.db.clone();
         let syncs = self.syncer_syncs.clone();
         let spawned = std::thread::Builder::new().name("kiri-sync".into()).spawn(move || {
-            while rx.recv().is_ok() {
+            let flush_slot = || match db.flush_slot_sync() {
+                Ok(true) => {
+                    syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(e) => crate::diag::error!("syncing containers to disk failed", error = e),
+            };
+            while let Ok(wake) = rx.recv() {
+                let mut need_slot = wake == SyncWake::Immediate;
+                let mut need_debounced = wake == SyncWake::Debounced;
+                while let Ok(w) = rx.try_recv() {
+                    if w == SyncWake::Immediate {
+                        need_slot = true;
+                    } else if w == SyncWake::Debounced {
+                        need_debounced = true;
+                    }
+                }
+                if need_slot {
+                    flush_slot();
+                }
+                if !need_debounced {
+                    continue;
+                }
                 let first = std::time::Instant::now();
                 loop {
                     let left = SYNC_AT_MOST.saturating_sub(first.elapsed());
-                    if left.is_zero() || !matches!(rx.recv_timeout(SYNC_QUIET.min(left)), Ok(())) {
+                    if left.is_zero() {
                         break;
+                    }
+                    match rx.recv_timeout(SYNC_QUIET.min(left)) {
+                        Ok(SyncWake::Debounced) => continue,
+                        Ok(SyncWake::Immediate) => {
+                            flush_slot();
+                            continue;
+                        }
+                        Ok(SyncWake::None) => continue,
+                        Err(_) => break,
                     }
                 }
                 match db.sync() {
@@ -5992,7 +6077,17 @@ impl Engine {
                 // from the list now, their data off this thread (the VM's
                 // reader), since that asks the VM, and vm() waits for this
                 // reader when the VM was just lost.
-                let forgotten: Vec<String> = self.unshared(anon).into_iter().filter(|v| self.forget_volume(v)).collect();
+                let forgotten: Vec<String> = self
+                    .unshared(anon)
+                    .into_iter()
+                    .filter(|v| match self.forget_volume(v) {
+                        Ok(forgot) => forgot,
+                        Err(e) => {
+                            crate::diag::warn!("failed to persist anonymous volume removal; keeping volume data", volume = v, error = e);
+                            false
+                        }
+                    })
+                    .collect();
                 self.mark_volumes_dirty(&touched_volumes);
                 if !forgotten.is_empty() && let Some(me) = self.me.get().and_then(Weak::upgrade) {
                     let _ = std::thread::Builder::new().name("kiri-volume-rm".into()).spawn(move || {
@@ -6199,7 +6294,9 @@ impl Engine {
                 }
                 if !removed_anon.is_empty() {
                     for v in self.unshared(removed_anon) {
-                        self.forget_volume(&v);
+                        if let Err(e) = self.forget_volume(&v) {
+                            crate::diag::warn!("failed to persist anonymous volume removal", volume = v, error = e);
+                        }
                     }
                 }
                 if !touched_volumes.is_empty() {
@@ -7366,7 +7463,10 @@ impl Engine {
             self.prepare_create_layers(image)?;
         }
         let id = random_hex(32);
-        let persist = !spec.auto_remove;
+        let persist = !spec.auto_remove && spec.owner.is_none();
+        // Hold `self.saving` across insertion, durable commit, and rollback so
+        // no concurrent `save()` can snapshot and persist an uncommitted create.
+        let writer = persist.then(|| self.saving.lock().unwrap_or_else(|e| e.into_inner()));
         let (log_dir, log_config) = (super::logfile::dir(self.store.root(), &id), spec.log_config.clone());
         let mut st = self.lock();
         let name = match name.filter(|n| !n.is_empty()) {
@@ -7452,8 +7552,17 @@ impl Engine {
             },
         );
         drop(st);
-        if persist {
-            self.save();
+        if let Some(writer) = writer {
+            if let Err(e) = self.save_inner_locked(&writer, None, true) {
+                let mut st = self.lock();
+                if let Some(c) = st.containers.remove(&id) {
+                    super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
+                }
+                drop(st);
+                drop(writer);
+                let _ = std::fs::remove_dir_all(super::logfile::dir(self.store.root(), &id));
+                return Err(Error::Io(e));
+            }
         }
         drop(_blob_pins);
         self.evict_image_blobs(image);
@@ -7694,7 +7803,9 @@ impl Engine {
         self.changed.notify_all();
         // Only a CRI container's image VOLUMEs: they go with its task.
         for v in anon {
-            self.delete_volume_data(&v);
+            if let Err(e) = self.delete_volume_data(&v) {
+                crate::diag::warn!("failed to persist task anonymous volume removal", volume = v, error = e);
+            }
         }
         Ok(())
     }
@@ -8771,7 +8882,9 @@ impl Engine {
             }
             lock_log(&c.log).remove();
             for v in self.unshared(c.spec.anon_volumes) {
-                self.delete_volume_data(&v);
+                if let Err(e) = self.delete_volume_data(&v) {
+                    crate::diag::warn!("failed to persist auto-remove anonymous volume removal", volume = v, error = e);
+                }
             }
             if let Some((image, attrs)) = actor {
                 self.emit_container_with("destroy", id, &image, attrs, &[], 0);
@@ -10666,19 +10779,57 @@ impl Engine {
                 st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
             }
         }
-        *removing = removing.wrapping_add(1);
-        self.emit_container("destroy", &id, &[]);
-        let mut st = self.lock();
-        let mut removed = st.containers.remove(&id);
-        // A `--rm` container that exited while the kill above waited has
-        // removed itself and noted its code (137 when this kill ended it);
-        // noting it again, with no record to read, told its waiters 0.
-        if let Some(c) = &removed {
-            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
-            note_removed(&mut st, &id, c.exit_code);
+        let needs_persist = {
+            let st = self.lock();
+            st.containers
+                .get(&id)
+                .is_some_and(|c| !c.spec.auto_remove && c.spec.owner.is_none())
+        };
+        let (mut removed, actor) = if needs_persist {
+            // Serialize persistence and in-memory removal under `self.saving`
+            // without holding `self.lock()` during disk I/O. Keeping the record
+            // in memory until the durable commit succeeds ensures concurrent
+            // waiters never observe exit code 0, volume-in-use checks stay
+            // accurate, name reuse cannot race, and a failed commit leaves
+            // in-memory state and lifecycle generation untouched.
+            let writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+            self.save_inner_locked(&writer, Some(&id), true).map_err(Error::Io)?;
+            *removing = removing.wrapping_add(1);
+            let mut st = self.lock();
+            let removed = st.containers.remove(&id);
+            let actor = removed
+                .as_ref()
+                .filter(|c| c.spec.owner.is_none())
+                .map(|c| (c.spec.image.clone(), container_attrs(c)));
+            if let Some(c) = &removed {
+                super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
+                note_removed(&mut st, &id, c.exit_code);
+            }
+            st.execs.retain(|_, e| e.container_id != id);
+            drop(st);
+            drop(writer);
+            (removed, actor)
+        } else {
+            *removing = removing.wrapping_add(1);
+            let mut st = self.lock();
+            let removed = st.containers.remove(&id);
+            let actor = removed
+                .as_ref()
+                .filter(|c| c.spec.owner.is_none())
+                .map(|c| (c.spec.image.clone(), container_attrs(c)));
+            // A `--rm` container that exited while the kill above waited has
+            // removed itself and noted its code (137 when this kill ended it);
+            // noting it again, with no record to read, told its waiters 0.
+            if let Some(c) = &removed {
+                super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
+                note_removed(&mut st, &id, c.exit_code);
+            }
+            st.execs.retain(|_, e| e.container_id != id);
+            (removed, actor)
+        };
+        if let Some((image, attrs)) = actor {
+            self.emit_container_with("destroy", &id, &image, attrs, &[], 0);
         }
-        st.execs.retain(|_, e| e.container_id != id);
-        drop(st);
         // Closing listeners joins their threads: never under the lock, and
         // before waking waiters or returning to callers that may rebind ports.
         drop(removed.as_mut().and_then(|c| c.forwards.take()));
@@ -10687,9 +10838,6 @@ impl Engine {
         let anon = self.unshared(removed.as_ref().map(|c| c.spec.anon_volumes.clone()).unwrap_or_default());
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
-        }
-        if removed.as_ref().is_some_and(|c| !c.spec.auto_remove) {
-            self.save();
         }
         // Its writable layer is on the guest's disk, whether it ran in this
         // boot, the one before a crash, or never started. Removal must not
@@ -10716,7 +10864,9 @@ impl Engine {
         }
         if with_volumes {
             for v in anon {
-                self.delete_volume_data(&v);
+                if let Err(e) = self.delete_volume_data(&v) {
+                    crate::diag::warn!("failed to persist anonymous volume removal", volume = v, error = e);
+                }
             }
         }
         if let Some(c) = &removed {
@@ -10729,11 +10879,19 @@ impl Engine {
         self.volumes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn volume_error(m: String) -> Error {
+        if m.starts_with("failed to persist ") {
+            Error::Io(io::Error::other(m))
+        } else {
+            Error::BadRequest(m)
+        }
+    }
+
     /// Records a volume (creating it if needed). Its directory appears in
     /// the guest on first use.
     pub fn volume_ensure(&self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<super::volumes::Volume, Error> {
         let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure(name, labels, anonymous).map_err(Error::BadRequest)?;
+        let v = self.lock_volumes().ensure(name, labels, anonymous).map_err(Self::volume_error)?;
         if new {
             self.record_new_volume(&v);
             self.emit_volume("create", name);
@@ -10755,7 +10913,7 @@ impl Engine {
         wsl_distro: Option<String>,
     ) -> Result<super::volumes::Volume, Error> {
         let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure_with_distro(name, labels, false, options, wsl_distro).map_err(Error::BadRequest)?;
+        let v = self.lock_volumes().ensure_with_distro(name, labels, false, options, wsl_distro).map_err(Self::volume_error)?;
         if new {
             self.record_new_volume(&v);
             self.emit_volume("create", name);
@@ -10795,7 +10953,7 @@ impl Engine {
         if !force && let Some(why) = self.refusal(&format!("Volume {name} was not removed, because the container list may be missing a container that uses it; `docker volume rm --force` removes it anyway")) {
             return Err(Error::Conflict(why));
         }
-        self.delete_volume_data(name);
+        self.delete_volume_data(name).map_err(Error::Io)?;
         Ok(())
     }
 
@@ -10809,14 +10967,14 @@ impl Engine {
         anon.into_iter().filter(|v| self.volume_users(v).is_empty()).collect()
     }
 
-    fn delete_volume_data(&self, name: &str) {
-        if self.forget_volume(name) {
+    fn delete_volume_data(&self, name: &str) -> io::Result<()> {
+        if self.forget_volume(name)? {
             #[cfg(test)]
             if let Some(fixture) = self.remove_volume_fixture.get() {
                 if fixture(name).is_ok() {
                     self.mark_disk_dirty();
                 }
-                return;
+                return Ok(());
             }
             if let Ok(vm) = self.vm()
                 && vm.remove_volume(name).is_ok()
@@ -10824,17 +10982,18 @@ impl Engine {
                 self.mark_disk_dirty();
             }
         }
+        Ok(())
     }
 
     /// Drops the volume's record and says so; its data stays on the guest's
     /// disk for the caller to remove. False if there was no such volume.
-    fn forget_volume(&self, name: &str) -> bool {
-        let forgot = self.lock_volumes().forget(name);
+    fn forget_volume(&self, name: &str) -> io::Result<bool> {
+        let forgot = self.lock_volumes().forget(name)?;
         if forgot {
             self.forget_volume_size(name);
             self.emit_volume("destroy", name);
         }
-        forgot
+        Ok(forgot)
     }
 
     /// `docker exec` step one: record what to run.
@@ -15481,7 +15640,7 @@ mod records_tests {
         let engine = boot(&root);
         engine.lock().containers.remove(&ids[2]);
         engine.save();
-        assert!(engine.volumes.lock().unwrap().forget("v-deleted"));
+        assert!(engine.volumes.lock().unwrap().forget("v-deleted").unwrap());
         let _ = engine.lock_networks().remove("n-deleted");
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
@@ -15772,6 +15931,135 @@ mod records_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Container create and remove publish to `state.db` in the OS page cache
+    /// immediately (handing off physical `fdatasync` to `kiri-sync`, or syncing
+    /// inline when `kiri-sync` is not running), failed persistence rolls back
+    /// in-memory container/volume/network mutations, and an unreadable
+    /// (`0o000`) rollback `containers.json` keeps damage protection active so
+    /// startup cleanup never sweeps logs.
+    #[cfg(unix)]
+    #[test]
+    fn create_and_remove_persist_durably_and_unreadable_rollback_json_keeps_damage_guard() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _, _) = fixture("durable-create-remove-and-rollback-eacces");
+        let engine = boot(&root);
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+
+        let (_, events) = engine.subscribe();
+        let id = engine.create(Some("durable-ctr".into()), spec.clone(), &image()).unwrap();
+        // With kiri-sync active, create() publishes to the OS page cache and
+        // hands off fdatasync to kiri-sync; snapshot already reflects `id`.
+        assert!(
+            engine.db.read_containers_snapshot().unwrap().iter().any(|(k, _)| k == &id),
+            "created container must be published to state.db before create() returns"
+        );
+        // Ensure the prior slot's fdatasync is complete so remove() does not
+        // have to flush the prior slot inline.
+        let _ = engine.db.flush_slot_sync();
+        let syncs_before_rm = super::super::statedb::syncs_here();
+        engine.remove(&id, false, false).unwrap();
+        assert_eq!(
+            super::super::statedb::syncs_here(),
+            syncs_before_rm,
+            "remove() with kiri-sync active must hand off fdatasync to kiri-sync"
+        );
+        assert!(
+            !engine.db.read_containers_snapshot().unwrap().iter().any(|(k, _)| k == &id),
+            "removed container must be deleted from state.db before remove() returns"
+        );
+        let ctr_events: Vec<(String, String)> = events
+            .try_iter()
+            .filter(|e| e["Type"] == "container")
+            .map(|e| (e["Action"].as_str().unwrap_or("").to_owned(), e["Actor"]["ID"].as_str().unwrap_or("").to_owned()))
+            .collect();
+        assert!(
+            ctr_events.iter().any(|(a, eid)| a == "destroy" && eid == &id),
+            "explicit container removal must still emit destroy event: {ctr_events:?}"
+        );
+
+        // Without kiri-sync, create() and remove() fsync synchronously inline.
+        engine.stop_syncer();
+        let syncs_no_syncer = super::super::statedb::syncs_here();
+        let sync_id = engine.create(Some("sync-inline-ctr".into()), spec.clone(), &image()).unwrap();
+        assert!(
+            super::super::statedb::syncs_here() > syncs_no_syncer,
+            "create() without kiri-sync must fsync inline"
+        );
+        let syncs_no_syncer_rm = super::super::statedb::syncs_here();
+        engine.remove(&sync_id, false, false).unwrap();
+        assert!(
+            super::super::statedb::syncs_here() > syncs_no_syncer_rm,
+            "remove() without kiri-sync must fsync inline"
+        );
+        engine.start_syncer();
+
+        // Seed records to verify failed removal rollbacks after state.db closes.
+        let keep_id = engine.create(Some("keep-ctr".into()), spec.clone(), &image()).unwrap();
+        engine.volume_ensure("keep-vol", serde_json::json!({}), false).unwrap();
+        let keep_net = engine.network_create("keep-net", super::super::network::Settings::default()).unwrap();
+
+        // Close state.db to simulate a hard persistence failure: create and remove
+        // of containers, volumes, and networks must return Err (Io for volume/container)
+        // and leave in-memory state rolled back.
+        engine.db.close();
+        let before_ctrs = engine.lock().containers.len();
+        assert!(matches!(engine.create(Some("fail-ctr".into()), spec, &image()), Err(Error::Io(_))));
+        assert_eq!(engine.lock().containers.len(), before_ctrs);
+        assert!(matches!(engine.remove(&keep_id, false, false), Err(Error::Io(_))));
+        assert!(engine.lock().containers.contains_key(&keep_id), "failed remove must keep container in memory");
+        assert!(matches!(engine.volume_ensure("fail-vol", serde_json::json!({}), false), Err(Error::Io(_))));
+        assert!(engine.volumes.lock().unwrap().get("fail-vol").is_none());
+        assert!(matches!(engine.volume_remove("keep-vol", false), Err(Error::Io(_))));
+        assert!(engine.volumes.lock().unwrap().get("keep-vol").is_some(), "failed volume_remove must keep volume in memory");
+        assert!(engine.lock_networks().create("fail-net", super::super::network::Settings::default()).is_err());
+        assert!(engine.lock_networks().find("fail-net").is_none());
+        assert!(engine.network_remove(&keep_net.id).is_err());
+        assert!(engine.lock_networks().find("keep-net").is_some(), "failed network_remove must keep network in memory");
+        drop(engine);
+
+        // Make legacy containers.json, volumes.json, and networks.json unreadable (0o000)
+        // and plant an unlisted log dir: reboot must set damage protection with accurate
+        // legacy-read wording and preserve the log dir instead of sweeping it.
+        let legacy = root.join("containers.json");
+        let legacy_vols = root.join("volumes.json");
+        let legacy_nets = root.join("networks.json");
+        std::fs::write(&legacy_vols, b"[]").unwrap();
+        std::fs::write(&legacy_nets, b"[]").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&legacy_vols, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&legacy_nets, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&legacy).is_ok() {
+            std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&legacy_vols, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&legacy_nets, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+        let orphan_id = format!("{:064x}", 88_888);
+        let orphan_log = super::super::logfile::dir(&root, &orphan_id);
+        std::fs::create_dir_all(&orphan_log).unwrap();
+        std::fs::write(orphan_log.join("log"), "keep me\n").unwrap();
+
+        let reloaded = boot(&root);
+        assert!(reloaded.keeps_everything(), "unreadable rollback JSON files must keep damage protection active");
+        let msg = reloaded.records_damage().join("\n");
+        assert!(
+            msg.contains("legacy state file(s)") && !msg.contains("changes to containers are not saved"),
+            "damage message should describe unreadable legacy files without claiming saves stopped: {msg}"
+        );
+        assert!(orphan_log.join("log").exists(), "unlisted log dir must not be swept when rollback JSON is unreadable");
+        close_and_drop(reloaded);
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&legacy_vols, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&legacy_nets, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Legacy `volumes.json` and `networks.json` with duplicate names preserve
     /// first-entry-wins semantics during migration.
     #[test]
@@ -15917,7 +16205,9 @@ mod save_speed_tests {
             })).unwrap();
             engine.create(Some(format!("speed{i}")), spec, &image).unwrap();
         }
-        // The creates' own sync, once it has happened: the burst starts quiet.
+        // Flush any in-flight page-cache slot sync from the setup creates so
+        // the burst starts quiet.
+        let _ = engine.db.flush_slot_sync();
         let quiet = |n: u64| {
             let t = std::time::Instant::now();
             while engine.syncer_syncs.load(Ordering::SeqCst) == n && t.elapsed() < Duration::from_secs(30) {
@@ -15925,7 +16215,7 @@ mod save_speed_tests {
             }
             engine.syncer_syncs.load(Ordering::SeqCst)
         };
-        let before = quiet(0);
+        let before = engine.syncer_syncs.load(Ordering::SeqCst);
         let (threads, each) = (8, 100);
         let t = std::time::Instant::now();
         let first_id = engine.lock().containers.keys().next().unwrap().clone();

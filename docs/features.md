@@ -497,7 +497,7 @@ On `main` **(unreleased)**, Kiri stores its metadata in two embedded
 
 | Database | Location | Contents | Replaces |
 |----------|----------|----------|----------|
-| `state.db` | Data folder (`~/Library/Application Support/Kiri` on macOS, `/var/lib/kiri` on Linux/WSL, or `KIRI_DATA_DIR`) | Containers, user networks, volumes and volume sizes | `containers.json`, `networks.json`, `volumes.json`, `volume-sizes.json` |
+| `state.db` | Data folder (`~/Library/Application Support/Kiri` on macOS, `/var/lib/kiri-daemon/.local/share/kiri` for the packaged Linux daemon, `~/.local/share/kiri` for non-packaged Linux/WSL runs, or `KIRI_DATA_DIR`; `/var/lib/kiri` holds the agent's layers, containers and volumes) | Containers, user networks, volumes and volume sizes | `containers.json`, `networks.json`, `volumes.json`, `volume-sizes.json` |
 | `images.db` | Data folder (beside `state.db`) | Image index and guest store ID | `images.json`, `guest-store-id` |
 
 - **Migration**: the first start imports the existing JSON files automatically.

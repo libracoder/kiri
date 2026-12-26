@@ -4340,10 +4340,13 @@ fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .filter(|v| (all || v.anonymous) && v.options.is_empty() && f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
         .collect();
-    for n in &unused {
-        let _ = engine.volume_remove(n, false);
+    let mut deleted = Vec::new();
+    for n in unused {
+        if engine.volume_remove(&n, false).is_ok() {
+            deleted.push(n);
+        }
     }
-    Ok(json!({"VolumesDeleted": unused, "SpaceReclaimed": 0}))
+    Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
 }
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
@@ -5821,7 +5824,9 @@ fn state_word(c: &Container) -> &'static str {
 }
 
 fn net_error(m: String) -> Error {
-    if m.contains("not found") {
+    if m.starts_with("failed to persist ") {
+        Error::Io(std::io::Error::other(m))
+    } else if m.contains("not found") {
         Error::NotFound(m)
     } else if m.contains("active endpoints") || m.contains("already exists") || m.contains("pre-defined") || m.contains("Pool overlaps") {
         Error::Conflict(m)
@@ -5985,10 +5990,13 @@ fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .map(|n| n.name.clone())
         .collect();
     drop(nets);
-    for n in &unused {
-        let _ = engine.network_remove(n);
+    let mut deleted = Vec::new();
+    for n in unused {
+        if engine.network_remove(&n).is_ok() {
+            deleted.push(n);
+        }
     }
-    Ok(json!({"NetworksDeleted": unused}))
+    Ok(json!({"NetworksDeleted": deleted}))
 }
 
 fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
@@ -6966,6 +6974,14 @@ mod tests {
         assert!(matches!(np(r#"{"until":["soon"]}"#), Err(Error::BadRequest(_))));
         assert!(matches!(np(r#"{"until":["1h","2h"]}"#), Err(Error::BadRequest(_))));
         assert_eq!(names(np(r#"{"until":["2999-01-01"],"label":["keep=1"]}"#), "NetworksDeleted"), ["n-keep"]);
+
+        // When persistence fails (state.db closed), prune must not report
+        // rolled-back volumes or networks as deleted.
+        engine.db.close();
+        assert!(names(vp(r#"{"all":["true"]}"#), "VolumesDeleted").is_empty());
+        assert!(engine.volume_get("v-keep").is_some(), "volume must remain after failed prune persist");
+        assert!(names(np("{}"), "NetworksDeleted").is_empty());
+        assert!(engine.lock_net().find("n-plain").is_some(), "network must remain after failed prune persist");
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -7030,7 +7046,7 @@ mod tests {
                 .into_iter()
                 .map(|(id, r)| (id, serde_json::to_vec(&r).unwrap()))
                 .collect();
-            db.save_containers(&entries, true).unwrap();
+            db.save_containers(&entries, super::super::statedb::SaveDurability::Immediate).unwrap();
         }
         let engine = super::super::engine::boot_without_vm(&root);
 
@@ -7108,7 +7124,7 @@ mod tests {
                 .into_iter()
                 .map(|(id, r)| (id, serde_json::to_vec(&r).unwrap()))
                 .collect();
-            db.save_containers(&entries, true).unwrap();
+            db.save_containers(&entries, super::super::statedb::SaveDurability::Immediate).unwrap();
         }
         let engine = super::super::engine::boot_without_vm(&root);
         let id_of = |name: &str| {
