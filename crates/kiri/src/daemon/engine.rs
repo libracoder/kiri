@@ -3443,6 +3443,15 @@ pub struct Engine {
     awake_holds: std::sync::atomic::AtomicUsize,
     /// Set while the VM is being put to sleep, so its stop is not an error.
     sleeping: std::sync::atomic::AtomicBool,
+    /// Monotonic generation for the active agent VM link. Detached reader
+    /// callbacks from an earlier retired/sleeping VM compare their captured
+    /// generation under `agent_loss_mu` and drop stale events (especially late
+    /// `Event::Lost`) so they can never corrupt a replacement VM.
+    agent_gen: std::sync::atomic::AtomicU64,
+    /// Serializes agent-link generation transitions (`sleep_if_idle`, `vm_inner`)
+    /// with agent `Event::Lost` accounting so an old callback cannot pass the
+    /// generation check and then execute after replacement boot.
+    agent_loss_mu: Mutex<()>,
     /// Stopped from the window: the VM stays off, whatever asks for it
     /// (a build, a docker command, a share), until Start. Unlike the idle
     /// sleep, which the next request wakes. Kept across engine restarts by
@@ -3819,6 +3828,8 @@ impl Engine {
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
+            agent_gen: std::sync::atomic::AtomicU64::new(0),
+            agent_loss_mu: Mutex::new(()),
             stopped: std::sync::atomic::AtomicBool::new(start_stopped),
             networks,
             store,
@@ -4209,8 +4220,16 @@ impl Engine {
         self.nested_virtualization.store(active_nested, std::sync::atomic::Ordering::Relaxed);
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
-        super::ports::set_shared_nat_active(Some(shared_nat));
-        super::ports::set_userspace_nat_active(Some(userspace_nat));
+        // Advance `agent_gen` under `agent_loss_mu` BEFORE publishing
+        // boot-scoped NAT flags so a delayed `Event::Lost` from an earlier
+        // failed boot cannot clear this boot's NAT state.
+        let agent_gen = {
+            let _loss_guard = self.agent_loss_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let next_gen = self.agent_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            super::ports::set_shared_nat_active(Some(shared_nat));
+            super::ports::set_userspace_nat_active(Some(userspace_nat));
+            next_gen
+        };
         {
             let nets = self.lock_networks();
             super::ports::set_internal_subnets(nets.internal_subnets());
@@ -4255,7 +4274,7 @@ impl Engine {
         let me = self.me.get().cloned().unwrap_or_default();
         let vm = Arc::new(VmLink::new(vm, conn, hello.store_id, move |link, ev| {
             if let Some(engine) = me.upgrade() {
-                engine.on_event(link, ev);
+                engine.on_agent_event(link, agent_gen, ev);
             }
         })?);
         // host.docker.internal: the guest dials back for each connection.
@@ -5046,7 +5065,22 @@ impl Engine {
             crate::diag::warn!("the VM did not finish stopping", error = e);
             return false;
         }
-        *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Invalidate the retired VM's generation and clear agent-scoped runtime
+        // state under `agent_loss_mu` before clearing `self.link` so any
+        // in-flight `Event::Lost` finishes first, any delayed callback from the
+        // detached reader thread exits cleanly, and sleep cleanup never depends
+        // on a late `Event::Lost`.
+        {
+            let _loss_guard = self.agent_loss_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.agent_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
+            *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
+            super::ports::set_shared_nat_active(None);
+            super::ports::set_userspace_nat_active(None);
+        }
         true
     }
 
@@ -5895,7 +5929,21 @@ impl Engine {
         }
     }
 
+    fn on_agent_event(&self, link: LinkId, agent_gen: u64, ev: Event<'_>) {
+        if link.is_agent() && !matches!(ev, Event::Lost)
+            && self.agent_gen.load(std::sync::atomic::Ordering::Acquire) != agent_gen
+        {
+            crate::diag::debug!("ignoring stale event from retired agent VM", agent_gen = agent_gen);
+            return;
+        }
+        self.on_event_inner(link, Some(agent_gen), ev);
+    }
+
     fn on_event(&self, link: LinkId, ev: Event<'_>) {
+        self.on_event_inner(link, None, ev);
+    }
+
+    fn on_event_inner(&self, link: LinkId, agent_gen: Option<u64>, ev: Event<'_>) {
         match ev {
             Event::Output { id, stream, data } => {
                 let mut st = self.lock();
@@ -6160,6 +6208,17 @@ impl Engine {
             }
             Event::Lost => {
                 let is_agent = link.is_agent();
+                // Serialize agent-link loss accounting with `sleep_if_idle` /
+                // `vm_inner` generation transitions, releasing the guard before
+                // external hooks (`owned_hooks.exited`) or `self.save()`.
+                let loss_guard = is_agent.then(|| self.agent_loss_mu.lock().unwrap_or_else(|e| e.into_inner()));
+                if is_agent
+                    && let Some(expected_gen) = agent_gen
+                    && self.agent_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen
+                {
+                    crate::diag::debug!("ignoring stale Event::Lost from retired agent VM", agent_gen = expected_gen);
+                    return;
+                }
                 let loss_reason = if is_agent {
                     self.link.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|vm| vm.loss_reason())
                 } else {
@@ -6282,6 +6341,32 @@ impl Engine {
                 };
                 drop(st);
                 drop(closed);
+                {
+                    let mut ops = self.stopping_ops.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_agent {
+                        ops.retain(|id, _| surviving_other.contains(id));
+                    } else {
+                        for id in &affected {
+                            ops.remove(id);
+                        }
+                    }
+                }
+                if is_agent {
+                    self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
+                    self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
+                    *self.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
+                    super::ports::set_shared_nat_active(None);
+                    super::ports::set_userspace_nat_active(None);
+                }
+                // Release `agent_loss_mu` before external hooks, file/volume
+                // cleanup, event emission, or `self.save()`.
+                drop(loss_guard);
                 for (id, image, attrs, pid, start_owed) in auto_removed_events {
                     if start_owed {
                         self.emit_container_with("start", &id, &image, attrs.clone(), &[], pid);
@@ -6309,29 +6394,6 @@ impl Engine {
                     for (id, o) in &owned_lost {
                         h.exited(id, o, 255, false);
                     }
-                }
-                {
-                    let mut ops = self.stopping_ops.lock().unwrap_or_else(|e| e.into_inner());
-                    if is_agent {
-                        ops.retain(|id, _| surviving_other.contains(id));
-                    } else {
-                        for id in &affected {
-                            ops.remove(id);
-                        }
-                    }
-                }
-                if is_agent {
-                    self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                    self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                    self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
-                    self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
-                    self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
-                    self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
-                    *self.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
-                    super::ports::set_shared_nat_active(None);
-                    super::ports::set_userspace_nat_active(None);
                 }
                 self.changed.notify_all();
                 if is_agent {
@@ -11408,10 +11470,15 @@ impl Engine {
             lock_log(&log).flush();
         }
         let _ = self.stop_running_per_link(Stopping::Shutdown);
-        if let Some(vm) = self.awake() {
+        // Retire any retained agent VM link even if its RPC channel already
+        // disconnected (`awake()` filters out lost links) so HVF block I/O
+        // and vCPU workers finish flushing and unlocking `data.img` before
+        // daemon exit.
+        let retained_vm = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(vm) = retained_vm {
             vm.shutdown();
-            if !vm.wait_stopped(Duration::from_secs(10)) {
-                crate::diag::warn!("the VM did not power off in 10 s; stopped it");
+            if let Err(e) = vm.retire() {
+                crate::diag::warn!("the VM did not finish stopping cleanly on shutdown", error = e);
             }
         }
         // Stop the syncer, flush all pending writes, and mark `state.db`
@@ -20914,5 +20981,49 @@ mod random_tests {
         assert!(super::fast_cores_for(Some("on"), Some(false)));
         assert!(!super::fast_cores_for(Some("bogus"), Some(false)));
         assert!(super::fast_cores_for(Some("bogus"), None));
+    }
+
+    #[test]
+    fn stale_agent_generation_event_is_ignored() {
+        let root = std::env::temp_dir().join(format!("kiri-agent-gen-{}", super::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        let image = super::Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let id = engine.create(Some("gen-ctr".into()), spec, &image).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = super::Status::Running;
+            c.pid = 42;
+        }
+        // Advance current agent generation to 2, then deliver a delayed Event::Lost from generation 1.
+        engine.agent_gen.store(2, std::sync::atomic::Ordering::Release);
+        engine.on_agent_event(super::LinkId::AGENT, 1, super::Event::Lost);
+
+        let st = engine.lock();
+        let c = st.containers.get(&id).unwrap();
+        assert_eq!(c.status, super::Status::Running, "stale Event::Lost must not mark replacement container exited");
+        assert_eq!(c.pid, 42);
+        drop(st);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

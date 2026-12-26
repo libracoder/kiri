@@ -3875,8 +3875,8 @@ code no-such-image-pull 125 $D run --rm "$KIRI_REG/kiri-test/no-such-image:none"
 # Live guest RAM reclaim under HVF (#1439): allocating 512 MiB of random data
 # in a container tmpfs and releasing it must reclaim >= 250 MiB of the macOS
 # daemon's resident RSS while keeping phys_footprint compact and the VM awake
-# (gated on KIRI_VMM=hvf so default Virtualization.framework runs skip cleanly).
-if [ "${KIRI_VMM:-}" = "hvf" ]; then
+# (runs whenever the active backend from /info is hvf, including auto default).
+if [ "${VM_BACKEND:-}" = "hvf" ] || [ "${KIRI_VMM:-}" = "hvf" ]; then
   only mac t vm-hvf-live-reclaim "reclaimed=ok" env D="$D" SOCK="$SOCK" bash -c '
     dpid=$(lsof -t "$SOCK" 2>/dev/null | head -1)
     [ -n "$dpid" ] || dpid=$(pgrep -f "kiri daemon" | head -1)
