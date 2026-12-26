@@ -138,14 +138,16 @@ link after a restart. Kiri never replaces a socket owned by another engine.
 ## Architecture
 
 ```
-docker CLI ─┐
-compose ────┼─ ~/.kiri/run/docker.sock ─► kiri daemon ── vsock ──► guest agent (PID 1)
-buildx ─────┤     Docker Engine API          owns the VM            clone3 → container
-kiri UI ────┘
+kiri CLI ─────────┐
+kiri UI ──────────┼─ ~/.kiri/run/docker.sock ─► kiri daemon ── vsock ──► guest agent (PID 1)
+docker, compose ──┘    Docker Engine API        owns the VM              clone3 → container
+                                                     │
+                                                Kiri Forge (kiri build)
 ```
 
 The diagram shows macOS. On Linux and in WSL 2 there is no VM: the daemon starts the
-agent as a host process and connects to it over a Unix socket.
+agent as a host process and connects to it over a Unix socket. `kiri build` uses
+Kiri Forge; see [Images and builds](#images-and-builds).
 
 ### macOS VM
 
