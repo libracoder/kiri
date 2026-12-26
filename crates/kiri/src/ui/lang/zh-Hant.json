@@ -2221,5 +2221,22 @@
   "GPU access": "GPU 存取",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU 直通需要 macOS 上的 Apple Silicon、Windows 上的 WSL2，或 Linux 上支援 CDI 的 GPU。",
   "Filter GPU containers ({devices})": "篩選 GPU 容器（{devices}）",
-  "General": "一般"
+  "General": "一般",
+  "Table": "表格",
+  "Split": "分割",
+  "No selection": "未選取",
+  "Select an item to inspect its details.": "選取項目以檢視詳細資訊。",
+  "Open full page": "開啟完整頁面",
+  "Back to drawer": "返回抽屜",
+  "Back to split view": "返回分割檢視",
+  "Scope": "範圍",
+  "Mountpoint": "掛載點",
+  "Gateway": "閘道",
+  "Internal": "內部",
+  "List layout": "列表版面",
+  "New": "新功能",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "選擇點擊列時開啟側邊抽屜的表格檢視，或常駐分割檢視。",
+  "Drawer opens on row click": "點擊列時開啟抽屜",
+  "List and details side by side": "列表與詳細資訊並排顯示",
+  "Inspired by {name}": "靈感來自 {name}"
 }

@@ -2221,5 +2221,22 @@
   "GPU access": "Qasja në GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Kalimi i GPU-së kërkon Apple Silicon në macOS, WSL2 në Windows ose një GPU me mbështetje CDI në Linux.",
   "Filter GPU containers ({devices})": "Filtro kontejnerët me GPU ({devices})",
-  "General": "Të përgjithshme"
+  "General": "Të përgjithshme",
+  "Table": "Tabelë",
+  "Split": "I ndarë",
+  "No selection": "Asnjë zgjedhje",
+  "Select an item to inspect its details.": "Zgjidhni një element për të parë detajet.",
+  "Open full page": "Hap faqen e plotë",
+  "Back to drawer": "Kthehu te paneli",
+  "Back to split view": "Kthehu te pamja e ndarë",
+  "Scope": "Fushëveprimi",
+  "Mountpoint": "Pika e montimit",
+  "Gateway": "Portë dalëse",
+  "Internal": "I brendshëm",
+  "List layout": "Paraqitja e listës",
+  "New": "E re",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Zgjidh një tabelë që hap një panel anësor me klikim ose një pamje të ndarë të përhershme.",
+  "Drawer opens on row click": "Paneli hapet me klikim në rresht",
+  "List and details side by side": "Lista dhe detajet krah për krah",
+  "Inspired by {name}": "Frymëzuar nga {name}"
 }

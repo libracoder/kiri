@@ -2221,5 +2221,22 @@
   "GPU access": "GPU қолжетімділігі",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU өткізу үшін macOS жүйесінде Apple Silicon, Windows жүйесінде WSL2 немесе Linux жүйесінде CDI қолдайтын GPU қажет.",
   "Filter GPU containers ({devices})": "GPU контейнерлерін сүзу ({devices})",
-  "General": "Жалпы"
+  "General": "Жалпы",
+  "Table": "Кесте",
+  "Split": "Бөлінген",
+  "No selection": "Таңдалмаған",
+  "Select an item to inspect its details.": "Мәліметтерін көру үшін элементті таңдаңыз.",
+  "Open full page": "Толық бетте ашу",
+  "Back to drawer": "Панельге оралу",
+  "Back to split view": "Бөлінген көрініске оралу",
+  "Scope": "Ауқым",
+  "Mountpoint": "Қосу нүктесі",
+  "Gateway": "Шлюз",
+  "Internal": "Ішкі",
+  "List layout": "Тізім орналасуы",
+  "New": "Жаңа",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Басқанда бүйірлік панель ашатын кестені немесе тұрақты бөлінген көріністі таңдаңыз.",
+  "Drawer opens on row click": "Жолды басқанда панель ашылады",
+  "List and details side by side": "Тізім мен мәліметтер қатар",
+  "Inspired by {name}": "{name} үлгісімен жасалған"
 }

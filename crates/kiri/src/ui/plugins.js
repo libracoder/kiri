@@ -2377,6 +2377,7 @@ window.showMenu = function (button, items) {
 const render0 = window.render;
 window.render = function () {
   if (P.page) {
+    window.syncDrawerShell?.(false);
     window.renderStatus();
     document.querySelectorAll("aside nav button[data-view]").forEach((b) => b.removeAttribute("aria-current"));
     drawPluginPage();

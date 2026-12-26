@@ -2221,5 +2221,22 @@
   "GPU access": "GPU prieiga",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU perdavimui reikalingas Apple Silicon sistemoje macOS, WSL2 sistemoje Windows arba CDI palaikantis GPU sistemoje Linux.",
   "Filter GPU containers ({devices})": "Filtruoti GPU konteinerius ({devices})",
-  "General": "Bendra"
+  "General": "Bendra",
+  "Table": "Lentelė",
+  "Split": "Padalintas",
+  "No selection": "Nieko nepasirinkta",
+  "Select an item to inspect its details.": "Pasirinkite elementą, kad peržiūrėtumėte informaciją.",
+  "Open full page": "Atidaryti visame puslapyje",
+  "Back to drawer": "Grįžti į skydelį",
+  "Back to split view": "Grįžti į padalintą rodinį",
+  "Scope": "Apimtis",
+  "Mountpoint": "Prijungimo taškas",
+  "Gateway": "Šliuzas",
+  "Internal": "Vidinis",
+  "List layout": "Sąrašo išdėstymas",
+  "New": "Nauja",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Pasirinkite lentelę, spustelėjus atveriančią šoninį skydelį, arba nuolatinį padalintą rodinį.",
+  "Drawer opens on row click": "Skydelis atveriamas spustelėjus eilutę",
+  "List and details side by side": "Sąrašas ir išsami informacija greta",
+  "Inspired by {name}": "Įkvėpta {name}"
 }

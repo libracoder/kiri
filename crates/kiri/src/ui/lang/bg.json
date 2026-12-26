@@ -2221,5 +2221,22 @@
   "GPU access": "Достъп до GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU препращането изисква Apple Silicon под macOS, WSL2 под Windows или GPU с поддръжка на CDI под Linux.",
   "Filter GPU containers ({devices})": "Филтриране на GPU контейнери ({devices})",
-  "General": "Общи"
+  "General": "Общи",
+  "Table": "Таблица",
+  "Split": "Разделен",
+  "No selection": "Няма избран елемент",
+  "Select an item to inspect its details.": "Изберете елемент, за да видите подробности.",
+  "Open full page": "Отвори на цяла страница",
+  "Back to drawer": "Обратно към панела",
+  "Back to split view": "Обратно към разделения изглед",
+  "Scope": "Обхват",
+  "Mountpoint": "Точка на монтиране",
+  "Gateway": "Шлюз",
+  "Internal": "Вътрешна",
+  "List layout": "Оформление на списъка",
+  "New": "Ново",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Изберете таблица, която отваря страничен панел при клик, или постоянен разделен изглед.",
+  "Drawer opens on row click": "Панелът се отваря при клик на ред",
+  "List and details side by side": "Списък и детайли един до друг",
+  "Inspired by {name}": "Вдъхновено от {name}"
 }

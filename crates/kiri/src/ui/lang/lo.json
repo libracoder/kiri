@@ -2221,5 +2221,22 @@
   "GPU access": "ການເຂົ້າເຖິງ GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "ການສົ່ງຜ່ານ GPU ຕ້ອງການ Apple Silicon ໃນ macOS, WSL2 ໃນ Windows ຫຼື GPU ທີ່ຮອງຮັບ CDI ໃນ Linux.",
   "Filter GPU containers ({devices})": "ກັ່ນຕອງຄອນເທນເນີ GPU ({devices})",
-  "General": "ທົ່ວໄປ"
+  "General": "ທົ່ວໄປ",
+  "Table": "ຕາຕະລາງ",
+  "Split": "ແບ່ງໜ້າ",
+  "No selection": "ບໍ່ໄດ້ເລືອກ",
+  "Select an item to inspect its details.": "ເລືອກລາຍການເພື່ອເບິ່ງລາຍລະອຽດ.",
+  "Open full page": "ເປີດເຕັມໜ້າ",
+  "Back to drawer": "ກັບໄປຫາແຖບຂ້າງ",
+  "Back to split view": "ກັບໄປມຸມມອງແບ່ງໜ້າ",
+  "Scope": "ຂອບເຂດ",
+  "Mountpoint": "ຈຸດເຊື່ອມຕໍ່",
+  "Gateway": "ເກດເວ",
+  "Internal": "ພາຍໃນ",
+  "List layout": "ຮູບແບບລາຍການ",
+  "New": "ໃໝ່",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "ເລືອກຕາຕະລາງທີ່ເປີດແຖບຂ້າງເມື່ອຄລິກ ຫຼື ມຸມມອງແບ່ງໜ້າແບບຄົງທີ່.",
+  "Drawer opens on row click": "ເປີດແຖບຂ້າງເມື່ອຄລິກແຖວ",
+  "List and details side by side": "ລາຍການ ແລະ ລາຍລະອຽດຄຽງຄູ່ກັນ",
+  "Inspired by {name}": "ໄດ້ແຮງບັນດານໃຈຈາກ {name}"
 }

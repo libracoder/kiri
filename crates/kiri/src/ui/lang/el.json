@@ -2221,5 +2221,22 @@
   "GPU access": "Πρόσβαση GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Η διέλευση GPU απαιτεί Apple Silicon σε macOS, WSL2 σε Windows ή GPU συμβατή με CDI σε Linux.",
   "Filter GPU containers ({devices})": "Φιλτράρισμα κοντέινερ GPU ({devices})",
-  "General": "Γενικά"
+  "General": "Γενικά",
+  "Table": "Πίνακας",
+  "Split": "Διαχωρισμός",
+  "No selection": "Καμία επιλογή",
+  "Select an item to inspect its details.": "Επιλέξτε ένα στοιχείο για να δείτε λεπτομέρειες.",
+  "Open full page": "Άνοιγμα σε πλήρη σελίδα",
+  "Back to drawer": "Επιστροφή στο συρτάρι",
+  "Back to split view": "Επιστροφή στη διαχωρισμένη προβολή",
+  "Scope": "Εύρος",
+  "Mountpoint": "Σημείο προσάρτησης",
+  "Gateway": "Πύλη",
+  "Internal": "Εσωτερικό",
+  "List layout": "Διάταξη λίστας",
+  "New": "Νέο",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Επιλέξτε πίνακα που ανοίγει πλαϊνό πλαίσιο με κλικ ή μόνιμη διαιρεμένη προβολή.",
+  "Drawer opens on row click": "Το πλαίσιο ανοίγει με κλικ σε γραμμή",
+  "List and details side by side": "Λίστα και λεπτομέρειες δίπλα-δίπλα",
+  "Inspired by {name}": "Εμπνευσμένο από {name}"
 }

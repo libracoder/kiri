@@ -2221,5 +2221,22 @@
   "GPU access": "GPU-käyttö",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU-läpivienti vaatii Apple Siliconin macOS:ssä, WSL2:n Windowsissa tai CDI-yhteensopivan GPU:n Linuxissa.",
   "Filter GPU containers ({devices})": "Suodata GPU-kontit ({devices})",
-  "General": "Yleiset"
+  "General": "Yleiset",
+  "Table": "Taulukko",
+  "Split": "Jaettu",
+  "No selection": "Ei valintaa",
+  "Select an item to inspect its details.": "Valitse kohde nähdäksesi sen tiedot.",
+  "Open full page": "Avaa koko sivulle",
+  "Back to drawer": "Takaisin paneeliin",
+  "Back to split view": "Takaisin jaettuun näkymään",
+  "Scope": "Laajuus",
+  "Mountpoint": "Liitospiste",
+  "Gateway": "Yhdyskäytävä",
+  "Internal": "Sisäinen",
+  "List layout": "Luettelon asettelu",
+  "New": "Uusi",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Valitse taulukko, joka avaa sivupaneelin napsautuksella, tai pysyvä jaettu näkymä.",
+  "Drawer opens on row click": "Sivupaneeli avautuu riviä napsauttamalla",
+  "List and details side by side": "Luettelo ja tiedot rinnakkain",
+  "Inspired by {name}": "Inspiraationa {name}"
 }

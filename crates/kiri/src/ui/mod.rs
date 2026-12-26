@@ -1326,7 +1326,7 @@ fn star_unsaved(e: &std::io::Error) {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -3271,6 +3271,15 @@ mod tests {
         assert_eq!(super::prefs()["updateAway"], false);
         super::set_pref("lastSeen", 5.into());
         assert_eq!(super::prefs().get("lastSeen"), None);
+        super::set_pref("listLayout", "split".into());
+        super::set_pref("listLayoutSeen", true.into());
+        super::set_pref("drawerWidth", 480.into());
+        super::set_pref("splitLeftWidth", 300.into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["listLayout"].as_str(), p["listLayoutSeen"].as_bool(), p["drawerWidth"].as_u64(), p["splitLeftWidth"].as_u64()),
+            (Some("split"), Some(true), Some(480), Some(300))
+        );
         #[cfg(target_os = "macos")]
         {
             super::save_last_seen(1_800_000_000_000);

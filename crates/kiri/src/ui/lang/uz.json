@@ -2221,5 +2221,22 @@
   "GPU access": "GPU ruxsati",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU uzatish uchun macOS-da Apple Silicon, Windows-da WSL2 yoki Linux-da CDI-ni qoʻllab-quvvatlaydigan GPU kerak.",
   "Filter GPU containers ({devices})": "GPU konteynerlarini filtrlash ({devices})",
-  "General": "Umumiy"
+  "General": "Umumiy",
+  "Table": "Jadval",
+  "Split": "Bo'lingan",
+  "No selection": "Tanlanmagan",
+  "Select an item to inspect its details.": "Tafsilotlarni ko'rish uchun element tanlang.",
+  "Open full page": "To'liq sahifada ochish",
+  "Back to drawer": "Panelga qaytish",
+  "Back to split view": "Bo'lingan ko'rinishga qaytish",
+  "Scope": "Doira",
+  "Mountpoint": "Ulash nuqtasi",
+  "Gateway": "Shlyuz",
+  "Internal": "Ichki",
+  "List layout": "Roʻyxat koʻrinishi",
+  "New": "Yangi",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Bosilganda yon panel ochadigan jadvalni yoki doimiy boʻlingan koʻrinishni tanlang.",
+  "Drawer opens on row click": "Qatorga bosilganda panel ochiladi",
+  "List and details side by side": "Roʻyxat va tafsilotlar yonma-yon",
+  "Inspired by {name}": "{name} asosida ilhomlangan"
 }
