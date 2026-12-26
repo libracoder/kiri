@@ -9,7 +9,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - List the linked issue(s) under `Fixes`, or `no issue`.
 - When a later bug or regression is traced to an earlier fix, add it under that earlier fix's `Caused` line (with what broke and how it was found) and point the new fix back to the earlier pull request under `Caused by`, so the link goes both ways.
 - Record a chain only when an issue, pull request, or regression check explicitly traces the bug to the earlier change.
-- Under `Check`, list the check name(s) from `tests/regressions.tsv`, `tests/e2e.sh`, or `tests/linux-host.sh` that guard the fix, or `none`.
+- Under `Check`, list the check name(s) from `tests/regressions/`, `tests/e2e.sh`, or `tests/linux-host.sh` that guard the fix, or `none`.
 
 ## Fixes
 

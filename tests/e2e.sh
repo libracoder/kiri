@@ -13,7 +13,7 @@
 # alone sees what it would in a full run (so a check must not be what undoes
 # a set-up line's change). Its summary says how many it left out.
 #
-# A failing check that guards a known bug (tests/regressions.tsv) prints a
+# A failing check that guards a known bug (tests/regressions/) prints a
 # "guards: #N" line under its FAIL with what broke.
 #
 # Checks for another system's feature are skipped, as are those needing what
@@ -126,12 +126,12 @@ selected() {
   UNSELECTED=$((UNSELECTED + 1))
   return 1
 }
-# Which bug a failing check guards (tests/regressions.tsv): kiri_guard NAME.
+# Which bug a failing check guards (tests/regressions/): kiri_guard NAME.
 # shellcheck source=SCRIPTDIR/lib/regressions.sh
 . "$(dirname "$0")/lib/regressions.sh"
 # A listed check that no longer exists would never print its line: say so.
 command -v python3 >/dev/null && ! python3 "$(dirname "$0")/lib/check-regressions.py" >/dev/null 2>&1 &&
-  echo "e2e: tests/regressions.tsv names a check that is gone; see python3 tests/lib/check-regressions.py"
+  echo "e2e: tests/regressions/ names a check that is gone; see python3 tests/lib/check-regressions.py"
 
 section() { printf '\n== %s\n' "$1"; SEC_ONLY=; SEC_NEEDS=; }
 # skip NAME REASON: not run here, counted by reason in the summary.

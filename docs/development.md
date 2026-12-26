@@ -246,7 +246,7 @@ copy-on-write key-value database.
 | `tests/stress.sh` | Concurrency and load checks |
 | `tests/apparmor-probes.sh` | Compares AppArmor behavior between Kiri and Docker Engine |
 | `tests/finder-mount.sh` | Checks that the Finder mount at `~/Kiri` covers only an empty folder or its own previous mount |
-| `tests/regressions.tsv` | Maps each regression check to its issue |
+| `tests/regressions/` | Maps each regression check to its issue, split by area (`*.tsv`) |
 | `tests/test-data.pin` | Pinned commit of the image builder test data. See [CONTRIBUTING.md](../CONTRIBUTING.md#image-builder-test-data) |
 | `contrib/` | systemd unit, and WSL 2 and Windows install scripts |
 | `installer/windows` | Windows MSI (WiX 5) |

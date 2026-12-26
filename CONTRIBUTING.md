@@ -72,7 +72,9 @@ network also count towards it.
 ### Regression checks
 
 Every bug fix adds a check that fails without the fix and passes with it. Record it in
-`tests/regressions.tsv` with the issue or pull request and one line that describes the
+the matching file under `tests/regressions/` (`daemon.tsv`, `suites.tsv`, `ui.tsv`,
+`linux-init.tsv`, `vmm.tsv`, `image.tsv`, `windows.tsv`, `cli.tsv`, or `kernel.tsv`,
+kept sorted by check name) with the issue or pull request and one line that describes the
 failure. The check can be:
 
 - a named check in a `tests/*.sh` script, such as `tests/e2e.sh`, `tests/linux-host.sh` or
@@ -186,7 +188,7 @@ scripts/perf-run.sh <main build> <your build> <work folder>
 CI selects test jobs from the changed files. It also enforces these rules:
 
 - Each issue that the pull request closes with a keyword such as `Fixes #123` must have an
-  entry in `tests/regressions.tsv`. A maintainer can waive this with the
+  entry in `tests/regressions/`. A maintainer can waive this with the
   `no-regression-needed` label.
 - A unit test must not skip silently when a `KIRI_TEST_*` variable is missing.
 

@@ -27,7 +27,7 @@ $D cp "$(dirname "$0")/lib/images.sh" "$N":/images.sh >/dev/null
 $D exec -e KIRI_TEST_REGISTRY="$KIRI_REG" "$N" sh -c '. /images.sh; export DOCKER_HOST=unix:///root/.kiri/run/docker.sock; kiri_seed_images $KIRI_IMAGES_LINUX_HOST' ||
   echo "linux-host: an image could not be fetched; the checks that run it will fail"
 PASS=0; FAIL=0
-# A failing check that guards a known bug prints which (tests/regressions.tsv).
+# A failing check that guards a known bug prints which (tests/regressions/).
 # shellcheck source=SCRIPTDIR/lib/regressions.sh
 . "$(dirname "$0")/lib/regressions.sh"
 t() {
