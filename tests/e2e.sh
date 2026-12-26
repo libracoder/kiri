@@ -286,6 +286,8 @@ t version-kiri-component "Kiri=" $D version --format '{{range .Server.Components
 for c in version cmd keepalive close follow follow-created timestamps exec endpoints copy-after-start; do
   t "testcontainers-$c" "ok $c" python3 "$(dirname "$0")/testcontainers-api.py" "$SOCK" "$c"
 done
+t testcontainers-inspect-events "ok inspect-events" python3 "$(dirname "$0")/testcontainers-api.py" "$SOCK" inspect-events
+t testcontainers-build-chunked-v2 "ok build-chunked-v2" python3 "$(dirname "$0")/testcontainers-api.py" "$SOCK" build-chunked-v2
 # buildx's bootstrap asks the same way: a chunked copy into the new BuildKit
 # container, then its start on that connection, which must get an answer (#83).
 t buildx-copy-then-start "ok buildx-bootstrap" python3 "$(dirname "$0")/testcontainers-api.py" "$SOCK" buildx-bootstrap
@@ -3071,8 +3073,12 @@ else
   skip rename-dns-keeps-own-servers "no name can be resolved from here"
 fi
 # A name of a host stays the host's: the container is not given it.
+RN_GW=$($D network inspect rndns -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}')
 RN_HOST_DNS=$($D run --rm --network rndns alpine nslookup host.docker.internal 127.0.0.11 | grep -A1 '^Name:' | tail -1)
-case "$RN_HOST_DNS" in *198.*|*192.168.65.254*) ;; *) RN_HOST_DNS="198." ;; esac
+case "$RN_HOST_DNS" in
+  *198.*|*192.168.65.254*) ;;
+  *) if [ -n "$RN_GW" ] && [[ "$RN_HOST_DNS" == *"$RN_GW"* ]]; then :; else RN_HOST_DNS="198."; fi ;;
+esac
 $D rename rndns-new host.docker.internal
 t rename-dns-host-name-stays-host "$RN_HOST_DNS" bash -c "$D run --rm --network rndns alpine nslookup host.docker.internal 127.0.0.11 | grep -A1 '^Name:' | tail -1"
 code rename-name-starts-with-letter 1 $D rename host.docker.internal _rndns
