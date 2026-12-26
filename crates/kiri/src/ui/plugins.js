@@ -165,6 +165,8 @@ th.plcol .plth{display:inline-flex;align-items:center;gap:5px}
 .pladd .trk b{display:flex;align-items:center;gap:4px;font-weight:600;color:var(--faint);min-width:0}
 .pladd .trk b em{font-style:normal;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pladd .trk b svg{width:12px;height:12px;flex:none;fill:currentColor}
+.pladd .trk .wait{width:12px;height:12px;flex:none;border-radius:50%;border:2px solid color-mix(in srgb,var(--blue-light) 30%,transparent);border-top-color:var(--blue-light);animation:spin .9s linear infinite}
+@media (prefers-reduced-motion:reduce){.pladd .trk .wait{animation-duration:2s}}
 .pladd .trk span{display:block;color:var(--muted);font-size:var(--fs-small);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pladd .trk .now b,.pladd .trk .ok b{color:var(--text)}
 .pladd .trk .ok b svg{color:var(--moss)}
@@ -2117,11 +2119,12 @@ function permRows(p) {
     .join("")}</ul><p class="never"><b>It can never</b> remove containers, read your files, or reach the Docker socket or other plugins.</p>`;
 }
 
-/* The four steps: [state, how full, detail]; state is "", "now", "ok", "warn" or "bad". */
+/* The four steps: [state, how full, detail, waiting]; state is "", "now", "ok", "warn" or "bad".
+   A step Kiri is waiting on turns where its tick will be; "Your turn" stays still. */
 function addTrack(...parts) {
   const names = ["Download", "Check", "Approve", "Start"];
   return `<ol class="trk">${parts
-    .map(([st, w, d], i) => `<li class="${st}"${st === "now" ? ' aria-current="step"' : ""}><div class="b"><i style="width:${w}%"></i></div><b>${st === "ok" ? ic("check") : st === "bad" || st === "warn" ? ic("warning") : ""}<em>${names[i]}</em></b><span>${plEsc(d)}</span></li>`)
+    .map(([st, w, d, wait], i) => `<li class="${st}"${st === "now" ? ' aria-current="step"' : ""}><div class="b"><i style="width:${w}%"></i></div><b>${wait ? `<i class="wait" aria-hidden="true"></i>` : st === "ok" ? ic("check") : st === "bad" || st === "warn" ? ic("warning") : ""}<em>${names[i]}</em></b><span>${plEsc(d)}</span></li>`)
     .join("")}</ol>`;
 }
 
@@ -2170,6 +2173,20 @@ function addWatch() {
   drawAdd();
 }
 
+// A step still waiting after ten seconds says so, or a slow network looks like a frozen window.
+const ADD_SLOW_MS = 10000;
+function addSlow(a, p) {
+  clearTimeout(P.addSlow);
+  const step = a.step;
+  const say = step === "get" ? "Still downloading. This takes longer on a slow network."
+    : step === "add" ? `Still starting ${p.runs === "container" ? "its container" : "it"}. The first time takes longer.` : "";
+  if (!say) return;
+  P.addSlow = setTimeout(() => {
+    const st = P.add === a && a.step === step && $("pldlg")?.querySelector(".pladd .st");
+    if (st) st.textContent = say;
+  }, ADD_SLOW_MS);
+}
+
 function drawAdd() {
   const a = P.add;
   if (!a) return;
@@ -2189,8 +2206,8 @@ function drawAdd() {
   const host = a.dirId ? "runkiri.com" : "";
   let h = "";
   if (a.step === "get") {
-    h = hd(ask, by) + addTrack(["now", 0, "Downloading"], W, W, W) + permRows(a.base || p)
-      + `<div class="ft"><div class="st">Downloading and checking it. Nothing runs until you add it.</div><button type="button" class="btn" data-plclose>Cancel</button><button type="button" class="btn primary" disabled>${verb}</button></div>`;
+    h = hd(ask, by) + addTrack(["now", 0, "Downloading", true], W, W, W) + permRows(a.base || p)
+      + `<div class="ft"><div class="st" role="status">Downloading and checking it. Nothing runs until you add it.</div><button type="button" class="btn" data-plclose>Cancel</button><button type="button" class="btn primary" disabled>${verb}</button></div>`;
   } else if (a.step === "ready") {
     const can = !!(a.path || a.dirId);
     h = hd(ask, by) + addTrack(D, C, ["now", 0, "Your turn"], W) + permRows(p)
@@ -2198,8 +2215,8 @@ function drawAdd() {
         ? `<button type="button" class="btn primary" data-plinstall="${plEsc(a.path)}" data-plid="${plEsc(a.dirId)}" data-plsha="${plEsc(p.digest || "")}">${verb}</button>`
         : ""}</div>`;
   } else if (a.step === "add") {
-    h = hd(`${a.update ? "Updating" : "Adding"} ${name}`, by) + addTrack(D, C, ["ok", 100, "By you"], ["now", 50, "Starting"]) + permRows(p)
-      + `<div class="ft"><div class="st">${p.runs === "container" ? "Starting its container" : "Starting it"}</div><button type="button" class="btn primary" disabled>${a.update ? "Updating…" : "Adding…"}</button></div>`;
+    h = hd(`${a.update ? "Updating" : "Adding"} ${name}`, by) + addTrack(D, C, ["ok", 100, "By you"], ["now", 50, "Starting", true]) + permRows(p)
+      + `<div class="ft"><div class="st" role="status">${p.runs === "container" ? "Starting its container" : "Starting it"}</div><button type="button" class="btn primary" disabled>${a.update ? "Updating…" : "Adding…"}</button></div>`;
   } else if (a.step === "done") {
     const live = p.state === "static" ? "Added" : p.on === false ? "Switched off" : p.state === "ready" || p.state === "running" ? "Running" : "Added";
     const next = [];
@@ -2228,6 +2245,7 @@ function drawAdd() {
       + `<div class="ft"><span class="st"></span><button type="button" class="btn" data-pladdgo="${plEsc(a.id)}" data-tab="activity" data-plclose>Open its page</button><button type="button" class="btn primary" data-plclose>Close</button></div>`;
   }
   openDialog(`<div class="pladd" role="dialog" aria-modal="true" aria-labelledby="pladd-t" tabindex="-1" data-pladd="${plEsc(a.id)}"${a.step === "get" ? ` data-plloading="${a.req}"` : ""}>${h}</div>`);
+  addSlow(a, p);
   // Each step redraws the box: keep the keyboard in it, on the button to press next.
   const box = $("pldlg")?.querySelector(".pladd");
   // While it can still be approved, the box itself takes the keyboard, so a key meant for Cancel never approves.

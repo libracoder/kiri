@@ -318,6 +318,19 @@ pub fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<Res
     send(method, path, body, "")
 }
 
+/// [`request`], waiting up to `timeout` for the answer rather than two
+/// minutes: for a call the engine only answers once a download is in.
+pub fn request_within(method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> io::Result<Response> {
+    #[cfg(unix)]
+    return send_on(connect_to(&socket()?, Some(timeout))?, method, path, body, "");
+    // A pipe read has no limit of its own.
+    #[cfg(windows)]
+    {
+        let _ = timeout;
+        send(method, path, body, "")
+    }
+}
+
 /// A GET the window makes on its own (status, lists): it doesn't count as
 /// use, so it never keeps an idle VM awake.
 pub fn get_background(path: &str) -> io::Result<Value> {

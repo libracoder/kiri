@@ -1146,3 +1146,5 @@ crates/kiri-vmm/src/hvf/fs.rs::virtio_fs_fallocate_mode0_returns_eopnotsupp_and_
 crates/kiri-vmm/src/hvf/vsock.rs::vsock_rejects_dup_key_non_stream_single_conn_and_enforces_per_port_cap_and_reset	#1439	HVF vsock must validate TYPE_STREAM, reject duplicate ConnKey and duplicate single-connection agent dials, enforce per-port connection caps, and clear sessions on reset
 crates/kiri/src/guest.rs::hello_handshake_times_out_on_silent_or_partial_peer	#1439	guest Hello handshake must enforce the startup deadline across read_exact and SetTime so a stalled agent cannot wedge daemon boot and shutdown
 crates/kiri/src/daemon/engine.rs::stale_agent_generation_event_is_ignored	#1439	delayed Event::Lost callbacks from a retired sleeping VM must not affect a replacement agent VM generation
+crates/kiri/src/plugins/bundle.rs::a_slow_plugin_download_finishes_and_a_silent_one_stops	#1648	a plugin download that was still arriving was cut off after 30 seconds, so a plugin could not be added on a slow network
+tests/ui/plugins.js	#1648	the add-plugin box looked frozen while a plugin downloaded or started: nothing moved and its text never changed
