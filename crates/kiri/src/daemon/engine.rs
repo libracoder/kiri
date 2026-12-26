@@ -1029,9 +1029,16 @@ pub struct Spec {
     /// `--add-host` lines for /etc/hosts, already as `ip name`.
     #[serde(default)]
     pub extra_hosts: Vec<String>,
+    /// Original normalized `HostConfig.ExtraHosts` entries (`name:ip` or
+    /// `name:host-gateway`) preserved for `inspect` round-trip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_hosts_spec: Vec<String>,
     /// `-p` bindings.
     #[serde(default)]
     pub ports: Vec<super::ports::Binding>,
+    /// `-P` (`HostConfig.PublishAllPorts`): recorded for `inspect` round-trip.
+    #[serde(default)]
+    pub publish_all_ports: bool,
     /// Port/protocol keys the image or `--expose` declares.
     #[serde(default, deserialize_with = "deserialize_exposed")]
     pub exposed: Vec<String>,
@@ -19254,6 +19261,7 @@ mod volume_remove_tests {
             console_size: Some((42, 132)),
             aliases: vec!["api".into(), "api.internal".into()],
             extra_hosts: vec!["10.10.0.5 db.internal".into()],
+            extra_hosts_spec: vec!["db.internal:10.10.0.5".into()],
             ports: vec![
                 ports::Binding {
                     container_port: 8080,
@@ -19268,6 +19276,7 @@ mod volume_remove_tests {
                     host_port: 0,
                 },
             ],
+            publish_all_ports: true,
             exposed: vec!["5353/udp".into(), "8080/tcp".into()],
             mounts: vec!["/host/data\t/data\trw".into()],
             mount_info: vec![serde_json::json!({
@@ -20120,9 +20129,6 @@ fn machine_devsync_opt(name: &str, spec: &Spec) -> Option<String> {
     is_privileged_machine_spec(name, spec).then(|| "devsync\tloop".to_owned())
 }
 
-/// Whether a guest `Run` error reports that an image layer was missing under
-/// `/var/lib/kiri/layers` (`kiri-init`'s `roots::acquire` formats this as
-/// `"layer <digest> is not unpacked"`).
 /// Resolves `(process_label, mount_label)` for an owned (CRI / containerd)
 /// container, inheriting the pod holder's MCS label so containers in the same
 /// pod can share `:Z` (`selinux_relabel`) volumes while privileged / hostPID /
@@ -21060,5 +21066,49 @@ mod random_tests {
         drop(st);
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_socket_mount_preserves_selinux_confinement_unless_opted_out() {
+        let sock = super::super::binds::engine_socket_for_container("/var/run/docker.sock", Some("Ubuntu"), true)
+            .expect("engine socket path");
+        let mut spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "image": "testcontainers/ryuk:0.14.0",
+            "image_id": "sha256:test",
+            "entrypoint": [],
+            "cmd": [],
+            "env": [],
+            "cwd": "/",
+            "user": "",
+            "auto_remove": false,
+            "network_mode": "default",
+            "labels": {},
+            "mounts": [format!("{sock}\t/var/run/docker.sock\trw")]
+        }))
+        .unwrap();
+        let host = super::super::selinux::Host::Loaded(super::super::selinux::Policy {
+            process: super::super::selinux::Context::parse("system_u:system_r:container_t:s0").unwrap(),
+            file: super::super::selinux::Context::parse("system_u:object_r:container_file_t:s0").unwrap(),
+            shared_file: "system_u:object_r:container_file_t:s0".into(),
+            enforcing: true,
+        });
+        // Matching Docker/Moby, mounting the engine socket does not silently
+        // disable default SELinux confinement (tested via the production
+        // `resolve_owned_selinux_labels` helper which inspects `spec`).
+        let (p, m) = super::resolve_owned_selinux_labels(&spec, None, &host).unwrap();
+        assert!(p.contains(":container_t:"), "{p:?}");
+        assert!(!m.is_empty());
+
+        // Explicit `label=disable` disables confinement as usual.
+        spec.security_opt = vec!["label=disable".into()];
+        let (p2, m2) = super::resolve_owned_selinux_labels(&spec, None, &host).unwrap();
+        assert!(p2.is_empty() && m2.is_empty(), "{p2:?} {m2:?}");
+
+        // `--privileged` without explicit override uses SPC/unconfined mode.
+        spec.security_opt.clear();
+        spec.privileged = true;
+        let (p3, m3) = super::resolve_owned_selinux_labels(&spec, None, &host).unwrap();
+        assert!(!p3.contains(":container_t:"), "{p3:?}");
+        assert!(m3.is_empty(), "{m3:?}");
     }
 }

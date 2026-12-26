@@ -710,6 +710,23 @@ fn amd64_only_refusal(image: &str, platforms: &[String]) -> Option<String> {
     ))
 }
 
+fn hvf_amd64_pull_hint(backend: &str, wanted: &Platform, platforms: &[String]) -> Option<&'static str> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return None;
+    }
+    hvf_amd64_pull_hint_for(backend, wanted, platforms)
+}
+
+fn hvf_amd64_pull_hint_for(backend: &str, wanted: &Platform, platforms: &[String]) -> Option<&'static str> {
+    let has_amd64 = platforms.iter().any(|p| p == "linux/amd64" || p.starts_with("linux/amd64/"));
+    let has_arm64 = platforms.iter().any(|p| p == "linux/arm64" || p.starts_with("linux/arm64/"));
+    if backend == "hvf" && wanted.os == "linux" && wanted.architecture == "arm64" && has_amd64 && !has_arm64 {
+        Some("Apple Silicon amd64 emulation requires Rosetta on the vz backend: run `kiri vm set --vmm vz && kiri engine restart`")
+    } else {
+        None
+    }
+}
+
 /// The kernel containers run on, as `uname -r` prints it. On Linux (native
 /// and WSL 2) the engine runs straight on the host kernel, so that is read;
 /// on macOS it is Kiri's own guest kernel in the VM.
@@ -2357,6 +2374,8 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
             if let kiri_image::registry::Error::NoPlatform { available, .. } = &e {
                 if let Some(why) = intel_mac_refusal(&reference.short(), available) {
                     message = why;
+                } else if let Some(why) = hvf_amd64_pull_hint(engine.vmm_backend(), wanted, available) {
+                    message = format!("{message}. {why}");
                 }
             }
             let eff = super::proxy::effective();
@@ -3152,11 +3171,15 @@ fn revalidate_mounts_for_selinux(
                         }
                         continue;
                     }
-                    if engine_socket(src).is_some() {
-                        if guest_share_path(old_src, mac_root) {
-                            return Err(Error::BadRequest(format!("invalid engine socket mount {old_src:?}")));
-                        }
+                    // Once a container's mount has been bound to the VM engine
+                    // socket relay, keep it on the relay across restarts even if
+                    // another engine later creates `~/.docker/run/docker.sock`.
+                    if old_src == super::binds::VM_ENGINE_SOCK {
                         out.push(line.clone());
+                        continue;
+                    }
+                    if let Some(given) = engine_socket(src) {
+                        out.push(format!("{given}\t{dst}\t{words}"));
                         continue;
                     }
                     if ssh_agent_bind_for(src, true).is_some() {
@@ -3343,16 +3366,25 @@ fn revalidate_mounts_for_selinux(
     Ok(out)
 }
 
-/// Parses `--add-host name:ip` entries into `/etc/hosts` lines (`ip\tname`).
-/// `host-gateway` is always stored as `HOST_ADDR` (never baking `192.168.65.254`
-/// into the saved container spec) so `kiri-init`'s `host_etc_target` maps it
-/// dynamically at container start time based on whether the WSL host relay is
-/// live, falling back to the bridge gateway if the relay isn't running later.
-fn extra_hosts_from(raw: &[String]) -> Result<Vec<String>, Error> {
+/// Parses `--add-host name:ip` (or `name=ip`) entries into:
+/// - `/etc/hosts` lines (`ip\tname`), where `host-gateway` is stored as
+///   `HOST_ADDR` so `kiri-init`'s `host_etc_target` maps it dynamically at
+///   container start time across macOS, WSL relay, and plain Linux bridge gateway;
+/// - normalized `HostConfig.ExtraHosts` entries (`name:host-gateway` or `name:ip`)
+///   for faithful `inspect` round-trip.
+fn extra_hosts_with_spec(raw: &[String]) -> Result<(Vec<String>, Vec<String>), Error> {
     let mut extra_hosts = Vec::with_capacity(raw.len());
+    let mut inspect_hosts = Vec::with_capacity(raw.len());
     for h in raw {
-        let Some((name, ip)) = h.split_once(':') else { continue };
-        let ip = if ip == "host-gateway" { super::ports::HOST_ADDR } else { ip };
+        let sep = match (h.find(':'), h.find('=')) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return Err(Error::BadRequest(format!("bad format for add-host: {h}"))),
+        };
+        let (name, raw_ip) = (&h[..sep], &h[sep + 1..]);
+        let is_gateway = raw_ip == "host-gateway";
+        let ip = if is_gateway { super::ports::HOST_ADDR } else { raw_ip };
+        let ip = ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(ip);
         if ip.parse::<std::net::IpAddr>().is_err() {
             return Err(Error::BadRequest(format!("invalid IP address: {ip}")));
         }
@@ -3360,8 +3392,31 @@ fn extra_hosts_from(raw: &[String]) -> Result<Vec<String>, Error> {
             return Err(Error::BadRequest(format!("invalid host name ({name})")));
         }
         extra_hosts.push(format!("{ip}\t{name}"));
+        inspect_hosts.push(if is_gateway {
+            format!("{name}:host-gateway")
+        } else {
+            format!("{name}:{ip}")
+        });
     }
-    Ok(extra_hosts)
+    Ok((extra_hosts, inspect_hosts))
+}
+
+#[cfg(test)]
+fn extra_hosts_from(raw: &[String]) -> Result<Vec<String>, Error> {
+    extra_hosts_with_spec(raw).map(|(h, _)| h)
+}
+
+/// True when a container create request is for Testcontainers' Ryuk reaper
+/// container (by standard Testcontainers label or exact `testcontainers/ryuk`
+/// repository).
+fn is_ryuk_container(body: &Value) -> bool {
+    if body["Labels"]["org.testcontainers.ryuk"].as_str() == Some("true") {
+        return true;
+    }
+    let img = body["Image"].as_str().unwrap_or_default().trim();
+    kiri_image::Reference::parse(img)
+        .ok()
+        .is_some_and(|r| r.repository.eq_ignore_ascii_case("testcontainers/ryuk"))
 }
 
 /// An NFS or CIFS server name as an address the guest kernel can use.
@@ -3903,7 +3958,11 @@ fn mounts_for_selinux(
         };
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Kiri's socket on a Linux host.
-        let engine_sock = if kind == "bind" { super::binds::engine_socket_for_distro(src, wsl_distro) } else { None };
+        let engine_sock = if kind == "bind" {
+            super::binds::engine_socket_for_container(src, wsl_distro, is_ryuk_container(body))
+        } else {
+            None
+        };
         let ssh_sock = if kind == "bind" && engine_sock.is_none() {
             ssh_agent_bind_for(src, cfg!(target_os = "macos"))
         } else {
@@ -5019,7 +5078,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     // `--add-host name:ip` arrives as "name:ip"; /etc/hosts wants "ip name".
     // Both are written into the container's /etc/hosts by the guest, so a
     // newline in either would add lines of its own.
-    let extra_hosts = extra_hosts_from(&strings(&host["ExtraHosts"]).unwrap_or_default())?;
+    let (extra_hosts, extra_hosts_spec) = extra_hosts_with_spec(&strings(&host["ExtraHosts"]).unwrap_or_default())?;
     let mut warnings: Vec<&str> = Vec::new();
     if seccomp_unconfined {
         warnings.push(if allow_io_uring { SECCOMP_UNCONFINED_IO_URING_WARNING } else { SECCOMP_UNCONFINED_WARNING });
@@ -5180,7 +5239,9 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         console_size: console_size(&host["ConsoleSize"]),
         aliases,
         extra_hosts,
+        extra_hosts_spec,
         ports,
+        publish_all_ports: host["PublishAllPorts"].as_bool().unwrap_or(false),
         exposed,
         host_opts,
         volumes_from: strings(&host["VolumesFrom"]).unwrap_or_default(),
@@ -5712,6 +5773,53 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
 fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]) -> Value {
     let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| time::ZERO.to_owned(), time::rfc3339);
     let argv = c.argv();
+    let extra_hosts = if !c.spec.extra_hosts_spec.is_empty() {
+        json!(c.spec.extra_hosts_spec)
+    } else if c.spec.extra_hosts.is_empty() {
+        Value::Null
+    } else {
+        json!(c.spec.extra_hosts.iter().filter_map(|e| e.split_once('\t').map(|(ip, name)| format!("{name}:{ip}"))).collect::<Vec<_>>())
+    };
+    let host_config = json!({
+        "PortBindings": inspect_bindings(&c.spec.ports),
+        "PublishAllPorts": c.spec.publish_all_ports,
+        "ExtraHosts": extra_hosts,
+        "AutoRemove": c.spec.auto_remove,
+        "Privileged": c.spec.privileged,
+        "CapAdd": c.spec.cap_add,
+        "CapDrop": c.spec.cap_drop,
+        "SecurityOpt": c.spec.security_opt,
+        "ReadonlyRootfs": c.spec.readonly_rootfs,
+        "ShmSize": if c.spec.limits.shm_size > 0 { c.spec.limits.shm_size } else { 64 << 20 },
+        "Memory": c.spec.limits.memory_max,
+        "NanoCpus": c.spec.limits.nano_cpus(),
+        "CpuQuota": c.spec.limits.cpu_quota,
+        "CpuPeriod": c.spec.limits.cpu_period,
+        // Containers saved before the shares were kept have only the
+        // weight, from the old straight-line conversion.
+        "CpuShares": if c.spec.limits.cpu_shares > 0 {
+            c.spec.limits.cpu_shares
+        } else if c.spec.limits.cpu_weight > 0 {
+            2 + (u64::from(c.spec.limits.cpu_weight) - 1) * 262_142 / 9999
+        } else {
+            0
+        },
+        "PidsLimit": c.spec.limits.pids_limit(),
+        "NetworkMode": c.spec.network_mode,
+        "PidMode": c.spec.pid_mode,
+        "VolumesFrom": if c.spec.volumes_from.is_empty() { Value::Null } else { json!(c.spec.volumes_from) },
+        "Dns": c.spec.dns,
+        "DnsSearch": c.spec.dns_search,
+        "DnsOptions": c.spec.dns_options,
+        "Links": if c.spec.links.is_empty() { Value::Null } else { json!(c.spec.links.iter().map(|l| format!("/{}:/{}/{}", l.name, c.name, l.alias)).collect::<Vec<_>>()) },
+        "RestartPolicy": {"Name": c.spec.restart.name, "MaximumRetryCount": c.spec.restart.max_retries},
+        "LogConfig": {"Type": c.spec.log_config.kind, "Config": c.spec.log_config.config},
+        "Ulimits": super::hostopts::inspect(&c.spec.host_opts, "Ulimits"),
+        "Sysctls": super::hostopts::inspect(&c.spec.host_opts, "Sysctls"),
+        "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
+        "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
+        "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
+    });
     let mut v = json!({
         "Id": c.id,
         "Created": time::rfc3339(c.created),
@@ -5752,44 +5860,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             "Labels": inspected_labels(&c.spec),
             "ExposedPorts": inspect_exposed(&c.spec.ports, &c.spec.exposed),
         },
-        "HostConfig": {
-            "PortBindings": inspect_bindings(&c.spec.ports),
-            "AutoRemove": c.spec.auto_remove,
-            "Privileged": c.spec.privileged,
-            "CapAdd": c.spec.cap_add,
-            "CapDrop": c.spec.cap_drop,
-            "SecurityOpt": c.spec.security_opt,
-            "ReadonlyRootfs": c.spec.readonly_rootfs,
-            "ShmSize": if c.spec.limits.shm_size > 0 { c.spec.limits.shm_size } else { 64 << 20 },
-            "Memory": c.spec.limits.memory_max,
-            "NanoCpus": c.spec.limits.nano_cpus(),
-            "CpuQuota": c.spec.limits.cpu_quota,
-            "CpuPeriod": c.spec.limits.cpu_period,
-            // Containers saved before the shares were kept have only the
-            // weight, from the old straight-line conversion.
-            "CpuShares": if c.spec.limits.cpu_shares > 0 {
-                c.spec.limits.cpu_shares
-            } else if c.spec.limits.cpu_weight > 0 {
-                2 + (u64::from(c.spec.limits.cpu_weight) - 1) * 262_142 / 9999
-            } else {
-                0
-            },
-            "PidsLimit": c.spec.limits.pids_limit(),
-            "NetworkMode": c.spec.network_mode,
-            "PidMode": c.spec.pid_mode,
-            "VolumesFrom": if c.spec.volumes_from.is_empty() { Value::Null } else { json!(c.spec.volumes_from) },
-            "Dns": c.spec.dns,
-            "DnsSearch": c.spec.dns_search,
-            "DnsOptions": c.spec.dns_options,
-            "Links": if c.spec.links.is_empty() { Value::Null } else { json!(c.spec.links.iter().map(|l| format!("/{}:/{}/{}", l.name, c.name, l.alias)).collect::<Vec<_>>()) },
-            "RestartPolicy": {"Name": c.spec.restart.name, "MaximumRetryCount": c.spec.restart.max_retries},
-            "LogConfig": {"Type": c.spec.log_config.kind, "Config": c.spec.log_config.config},
-            "Ulimits": super::hostopts::inspect(&c.spec.host_opts, "Ulimits"),
-            "Sysctls": super::hostopts::inspect(&c.spec.host_opts, "Sysctls"),
-            "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
-            "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
-            "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
-        },
+        "HostConfig": host_config,
         "NetworkSettings": network_settings(c, nets),
         "Mounts": c.spec.mount_info,
     });
@@ -14171,6 +14242,128 @@ mod ps_port_filter_tests {
         super::image_tag(&tag_unused, &engine, "alpine:3.20").unwrap();
         assert!(super::image_inspect(&engine, &unused_id).is_err(), "unused replaced image should be evicted");
         assert!(!engine.store.has_blob(&unused_layer, unused_layer_sz), "unused replaced layer should be freed");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_hosts_inspect_ryuk_and_hvf_amd64_hint() {
+        let parsed = super::extra_hosts_from(&[
+            "host.docker.internal:host-gateway".into(),
+            "host.testcontainers.internal=198.19.248.254".into(),
+            "v6.local:[2001:db8::1]".into(),
+            "v6eq.local=2001:db8::2".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                format!("{}\thost.docker.internal", super::super::ports::HOST_ADDR),
+                "198.19.248.254\thost.testcontainers.internal".to_owned(),
+                "2001:db8::1\tv6.local".to_owned(),
+                "2001:db8::2\tv6eq.local".to_owned(),
+            ]
+        );
+        assert!(super::extra_hosts_from(&["missing-separator".into()]).is_err());
+        assert!(super::extra_hosts_from(&["bad:not-an-ip".into()]).is_err());
+
+        assert!(super::is_ryuk_container(&json!({"Image": "testcontainers/ryuk:0.14.0"})));
+        assert!(super::is_ryuk_container(&json!({"Image": "quay.io/testcontainers/ryuk:0.11.0"})));
+        assert!(super::is_ryuk_container(&json!({"Image": "registry.internal:5000/testcontainers/ryuk@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"})));
+        assert!(super::is_ryuk_container(&json!({"Image": "mycorp.local/reaper:1", "Labels": {"org.testcontainers.ryuk": "true"}})));
+        assert!(!super::is_ryuk_container(&json!({"Image": "registry.example/team/testcontainers/ryuk:0.14.0", "Labels": {}})));
+        assert!(!super::is_ryuk_container(&json!({"Image": "testcontainers/ryuk-helper:1", "Labels": {}})));
+        assert!(!super::is_ryuk_container(&json!({"Image": "nginx:alpine", "Labels": {}})));
+
+        let arm64_want = kiri_image::Platform { os: "linux".into(), architecture: "arm64".into() };
+        let amd64_want = kiri_image::Platform { os: "linux".into(), architecture: "amd64".into() };
+        let amd64 = vec!["linux/amd64".to_owned()];
+        let both = vec!["linux/amd64".to_owned(), "linux/arm64".to_owned()];
+        let arm64 = vec!["linux/arm64".to_owned()];
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &arm64_want, &amd64).is_some_and(|m| m.contains("kiri vm set --vmm vz")));
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &arm64_want, &both).is_none());
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &amd64_want, &amd64).is_none());
+        assert!(super::hvf_amd64_pull_hint_for("vz", &arm64_want, &amd64).is_none());
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &arm64_want, &arm64).is_none());
+
+        // Inspect exposes PublishAllPorts and ExtraHosts (preserving host-gateway) in HostConfig.
+        let dir = std::env::temp_dir().join(format!("kiri-tc-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        engine.skip_prepare_layers_for_test();
+        let write_blob = |data: &[u8]| -> (String, u64) {
+            let mut w = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w, data).unwrap();
+            w.finish().unwrap()
+        };
+        let (layer_digest, layer_size) = write_blob(b"tc-layer");
+        let cfg = json!({
+            "created": "2026-01-01T00:00:00Z",
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["true"]},
+            "rootfs": {"type": "layers", "diff_ids": [layer_digest]},
+        });
+        let (cfg_digest, _) = write_blob(&serde_json::to_vec(&cfg).unwrap());
+        let img = kiri_image::archive::from_config(
+            "tc-test:1".to_owned(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer::new(layer_digest, layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
+        );
+        engine.store.put_image(img).unwrap();
+        let req = Request::internal(
+            "POST",
+            "/containers/create",
+            &[("name", "tc-inspect")],
+            serde_json::to_vec(&json!({
+                "Image": "tc-test:1",
+                "ExposedPorts": {"80/tcp": {}},
+                "HostConfig": {
+                    "PublishAllPorts": true,
+                    "ExtraHosts": [
+                        "host.docker.internal:host-gateway",
+                        "host.testcontainers.internal=198.19.248.254"
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        let created = super::create(&req, &engine).unwrap();
+        let cid = created["Id"].as_str().unwrap();
+        let inspected = super::container_inspect(&engine, cid).unwrap();
+        assert_eq!(inspected["HostConfig"]["PublishAllPorts"], json!(true));
+        assert_eq!(
+            inspected["HostConfig"]["ExtraHosts"],
+            json!(["host.docker.internal:host-gateway", "host.testcontainers.internal:198.19.248.254"])
+        );
+
+        // macOS restart revalidation:
+        // 1) A container already bound to VM_ENGINE_SOCK keeps the relay even if the
+        //    original source path does not resolve to Kiri anymore.
+        let kept = super::revalidate_mounts_for(
+            &engine,
+            &[format!("{}\t/var/run/docker.sock\t", super::super::binds::VM_ENGINE_SOCK)],
+            &[json!({"Type": "bind", "Source": "/tmp/non-kiri.sock", "Destination": "/var/run/docker.sock"})],
+            |_| None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(kept, vec![format!("{}\t/var/run/docker.sock\t", super::super::binds::VM_ENGINE_SOCK)]);
+
+        // 2) A container previously bound to a `/mnt/mac/...` socket path transitions
+        //    cleanly to VM_ENGINE_SOCK when `engine_socket` now claims that path.
+        let upgraded = super::revalidate_mounts_for(
+            &engine,
+            &["/mnt/mac/Users/me/.docker/run/docker.sock\t/var/run/docker.sock\t".to_owned()],
+            &[json!({"Type": "bind", "Source": "/Users/me/.docker/run/docker.sock", "Destination": "/var/run/docker.sock"})],
+            |s| (s == "/Users/me/.docker/run/docker.sock").then(|| super::super::binds::VM_ENGINE_SOCK.to_owned()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(upgraded, vec![format!("{}\t/var/run/docker.sock\t", super::super::binds::VM_ENGINE_SOCK)]);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

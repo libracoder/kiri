@@ -142,10 +142,14 @@ t cp-in-keeps-dir-and-symlink-owner "dir=1234:1235:750 link=1234:1235 over=1234:
 t cp-in-copy-uidgid "no-a=1234:1235 with-a=1000:1000 default-a=1234:1235" "docker rm -f cpu >/dev/null 2>&1; docker run -d --name cpu -u 1000:1000 alpine sleep 120 >/dev/null && tar -C /tmp/cpo -cf - owned.pem | docker cp - cpu:/tmp/ && docker cp -a /tmp/x cpu:/tmp/x && tar -C /tmp/cpo -cf - owned.pem | docker cp -a - web:/tmp/ && echo \"no-a=\$(docker exec cpu stat -c %u:%g /tmp/owned.pem) with-a=\$(docker exec cpu stat -c %u:%g /tmp/x) default-a=\$(docker exec web stat -c %u:%g /tmp/owned.pem)\"; rm -rf /tmp/cpo; docker rm -f cpu >/dev/null 2>&1"
 t cp-out-dot "hi no-out" "docker exec web sh -c 'mkdir -p /out; echo hi > /out/a.txt' && rm -rf /tmp/cpdot && mkdir -p /tmp/cpdot && docker cp web:/out/. /tmp/cpdot && echo \"\$(cat /tmp/cpdot/a.txt) \$([ ! -e /tmp/cpdot/out ] && echo no-out || echo has-out)\"; rm -rf /tmp/cpdot"
 t archive-directory-contents "PASS stopped docker cp of a parent into new directory" "python3 /archive-directory-contents.py /root/.kiri/run/docker.sock"
-# What Testcontainers needs (#222, #121); see tests/testcontainers-api.py.
+# What Testcontainers needs (#222, #121, #1634); see tests/testcontainers-api.py.
 for c in version cmd keepalive close follow follow-created timestamps endpoints; do
   t "testcontainers-$c" "ok $c" "for i in \$(seq 60); do command -v python3 >/dev/null && break; sleep 1; done; python3 /testcontainers-api.py /root/.kiri/run/docker.sock $c"
 done
+t testcontainers-inspect-events "ok inspect-events" "python3 /testcontainers-api.py /root/.kiri/run/docker.sock inspect-events"
+# Embedded DNS answers host.docker.internal with the querying bridge's gateway
+# on a plain Linux host, matching /etc/hosts rather than macOS HOST_ADDR (#1653).
+t host-docker-internal-dns "same" "net=lhn-hd-\$\$; docker network create \"\$net\" >/dev/null && gw=\$(docker network inspect \"\$net\" -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}') && got=\$(docker run --rm --network \"\$net\" alpine nslookup host.docker.internal 127.0.0.11 2>/dev/null | awk '/^Address:/{ip=\$2} END{print ip}'); docker network rm \"\$net\" >/dev/null 2>&1; [ -n \"\$gw\" ] && [ \"\$got\" = \"\$gw\" ] && echo same || echo \"gw=\$gw got=\$got\""
 # docker-modem sends an RFC 9112 §3.2.2 absolute-form request-target over the
 # socket when configured with a default host and port (#757).
 t absolute-form-ping "200 OK" "python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"/root/.kiri/run/docker.sock\"); s.sendall(b\"GET http://127.0.0.1:2376/_ping HTTP/1.1\\r\\nHost: 127.0.0.1:2376\\r\\nConnection: close\\r\\n\\r\\n\"); r = b\"\".join(iter(lambda: s.recv(4096), b\"\")).decode(); print(r.split()[1], r.splitlines()[-1])'"
@@ -363,6 +367,8 @@ t isolated-names "Welcome to nginx" "for i in \$(seq 30); do docker run --rm --n
 t isolated-cleanup "gone" "docker rm -f lh-isohost lh-isoweb >/dev/null; docker network rm lh-plain lh-iso >/dev/null && echo gone"
 # A build's --add-host host-gateway is the bridge gateway, as for docker run (not the Mac VM's 198.19.248.254).
 t build-host-gateway "GW-OK" "gw=\$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'); mkdir -p /bhg && printf 'FROM $KIRI_REG/alpine:3.21\\nRUN grep -w hgw /etc/hosts\\n' > /bhg/Dockerfile && DOCKER_BUILDKIT=0 docker build --no-cache --add-host hgw:host-gateway /bhg 2>&1 | grep -q \"\$gw\" && echo GW-OK"
+# Chunked POST /build?version=2 spools the full upload before 200 OK (#1653).
+t testcontainers-build-chunked-v2 "ok build-chunked-v2" "python3 /testcontainers-api.py /root/.kiri/run/docker.sock build-chunked-v2"
 # A privileged container must not touch the host's /dev. The kernel has one
 # devtmpfs, so mount it, put ptmx back as the device it should be, run a
 # privileged container and look again: once, ptmx became a link into the
