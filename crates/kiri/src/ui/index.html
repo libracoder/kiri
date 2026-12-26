@@ -185,9 +185,19 @@ h2 .beta { vertical-align: 3px; }
 .usb-beta .link:hover { text-decoration: underline; }
 .usb-beta .x { border: 0; background: none; color: var(--faint); font-size: var(--fs-head); line-height: 1; cursor: pointer; padding: 2px 4px; }
 .usb-beta .x:hover { color: var(--text); }
-/* Share's live-links badge rides on the icon's corner. */
+/* Share's live links, folded: one count on the icon's corner. The stack of globes is
+   wider than a 40 px button and covered the icon from three links up. Green if one here
+   is live, yellow while the only ones are starting, purple if all run on other computers. */
 body.rail nav button { position: relative; }
-body.rail nav .sh-globes { position: absolute; top: 1px; inset-inline-end: 1px; transform: scale(.7); transform-origin: top right; }
+.sh-count { display: none; }
+body.rail nav .sh-globes { display: none; }
+body.rail nav .sh-count { display: block; position: absolute; top: 1px; inset-inline-start: calc(50% + 5px); min-width: 13px; height: 13px; padding: 0 3px; border-radius: 7px;
+  font: 700 var(--fs-small)/13px var(--ui-font); letter-spacing: -.02em; text-align: center; font-variant-numeric: tabular-nums;
+  color: #0F1419; background: var(--moss); box-shadow: 0 0 0 2px var(--side); pointer-events: none; }
+body.rail nav .sh-count.wait { background: var(--sun); animation: sh-blink 1s ease-in-out infinite; }
+body.rail nav .sh-count.ext { background: var(--ext); }
+body.rail nav button[aria-current=page] .sh-count { box-shadow: 0 0 0 2px var(--raised); }
+@media (prefers-reduced-motion: reduce) { body.rail nav .sh-count.wait { animation: none; } }
 body.rail .vm { padding: 12px 0; place-items: center; cursor: pointer; }
 body.rail .vm dl, body.rail .vm-head span, body.rail .vm-fold, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
 /* Folded, the VM is a small dot whose live ring beats with the share dots. */
@@ -2944,7 +2954,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 [dir=rtl] .sh-row:hover .sh-caret { transform: scaleX(-1) translateX(2px); }
 [dir=rtl] :is(.need .disc[aria-expanded=true], .dg-crash[aria-expanded=true] .car, .usb-row.open .usb-caret) svg { transform: rotate(90deg); }
 /* The folded sidebar's small globes shrink toward their own corner. */
-[dir=rtl] body.rail nav .sh-globes { transform-origin: top left; }
+[dir=rtl] body.rail nav .sh-count { inset-inline-start: auto; inset-inline-end: calc(50% + 5px); }
 /* The note beside Run sits on the button's other side, its tip turned to it. */
 [dir=rtl] .run-tip { transform: translate(10px, -50%); }
 [dir=rtl] .run-tip::after { transform: translateY(-50%) rotate(-135deg); }
@@ -12467,6 +12477,7 @@ function setRail(on) {
   const b = $("rail-toggle"), what = on ? tr("Show the sidebar") : tr("Fold the sidebar");
   b.title = `${what} (${WIN ? "Ctrl+B" : "⌘B"})`; b.setAttribute("aria-label", what); b.setAttribute("aria-pressed", String(!on));
   document.querySelectorAll("nav button[data-view]").forEach((x) => (on ? (x.title = x.querySelector(".lbl")?.textContent || "") : x.removeAttribute("title")));
+  shRailTitle(document.querySelector('nav [data-view="share"]'));
   document.querySelector(".vm").title = on ? `${tr(VM)}: ${$("vm-state").textContent}` : "";
 }
 $("rail-toggle").addEventListener("click", () => setRail(!document.body.classList.contains("rail")));
@@ -13243,8 +13254,9 @@ function shNav() {
   const b = document.querySelector('nav [data-view="share"]');
   if (!b) return;
   const n = shLive().length, live = shLive().filter((x) => x.state === "live").length;
-  b.querySelector(".sh-globes")?.remove();
-  if (shInUse()) b.insertAdjacentHTML("beforeend", shGlobes());
+  b.querySelectorAll(".sh-globes, .sh-count").forEach((x) => x.remove());
+  if (shInUse()) b.insertAdjacentHTML("beforeend", shGlobes() + shRailCount());
+  shRailTitle(b);
   $("vm-sh").hidden = $("vm-sh-l").hidden = !n;
   $("vm-sh").innerHTML = `<i class="${live < n ? "busy" : "on sh-calm"}"></i><span title="${live < n ? tr("{live} live, {starting} starting", { live, starting: n - live }) : tr("{n} live", { n: live })}">${live ? tr("{n} live", { n: live }) : tr("Starting")}</span>`;
   if ((n || shCli().length) && !sh.timer) sh.timer = setInterval(shTick, SH_TICK);
@@ -13833,6 +13845,17 @@ function shGlobes() {
   const kinds = [...all.map((x) => (x.state === "live" ? "" : " wait")), ...new Array(cli).fill(""), ...new Array(ext).fill(" ext")];
   const title = ext ? shSplit() : live < all.length ? tr("{live} live, {starting} starting", { live: live + cli, starting: all.length - live }) : tr("{n} live", { n: live + cli });
   return `<span class="sh-globes" title="${esc(title)}" aria-label="${tr("{n} shared", { n })}">${kinds.slice(0, 3).map(g).join("")}${n > 3 ? `<span class="more">+${n - 3}</span>` : ""}</span>`;
+}
+/* The folded sidebar's count of the same links (CSS shows it or the globes, never both). */
+function shRailCount() {
+  const all = shLive(), here = all.filter((x) => x.state === "live").length + shCli().length, n = all.length + shCli().length + shExt().length;
+  return `<span class="sh-count${here ? "" : all.length ? " wait" : " ext"}" aria-label="${tr("{n} shared", { n })}">${n > 99 ? "99+" : n}</span>`;
+}
+/* Folded, Share's name on hover says what's live too: "Share · 3 live". */
+function shRailTitle(b) {
+  if (!b || !document.body.classList.contains("rail")) return;
+  const t = b.querySelector(".sh-globes")?.title;
+  b.title = (b.querySelector(".lbl")?.textContent || "") + (t ? ` · ${t}` : "");
 }
 /* "3 shared · 2 on this Mac, 1 on paul-desktop". */
 function shSplit() {
