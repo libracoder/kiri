@@ -434,6 +434,13 @@ macOS, Windows and Linux. Build pages show the same results.
 and `kiri machine shell dev` opens a shell in it.
 
 - Each machine has your user name, `sudo`, and on macOS `/Users` at the same path.
+- `--home local` puts your home directory on the machine's own disk instead of
+  sharing the host home (`/home/<you>` on macOS, `/var/home/<you>` on Linux).
+  File names that differ only in case stay distinct, git and builds stay off the
+  shared folder, and your host dotfiles are not loaded. `/Users` (`/home` on
+  Linux) remains mounted, the home persists across stop and start, and
+  `--home host` is the default. On Windows the machine user is `root` (`/root`
+  is already on the machine's disk).
 - `--systemd` runs systemd as the machine's init process.
 - `--image` uses a custom image. If the image has a user with your UID and a home
   directory outside `/Users`, that user keeps its name and home directory.

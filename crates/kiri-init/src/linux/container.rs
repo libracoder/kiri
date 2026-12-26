@@ -2011,13 +2011,21 @@ pub(super) fn mount_rootfs_opts_userns(
     Ok(rootfs)
 }
 
+/// One of a running container's namespaces, for an exec to join. The error
+/// says what was being opened: a security module that keeps the engine from
+/// reading its container's processes shows up here first (#1556), and a bare
+/// "Permission denied" said nothing.
+fn open_ns(pid: libc::pid_t, name: &str) -> io::Result<fs::File> {
+    fs::File::open(format!("/proc/{pid}/ns/{name}")).map_err(|e| io::Error::new(e.kind(), format!("open the container's {name} namespace: {e}")))
+}
+
 /// Starts a process inside a running container: same namespaces, same cgroup.
 pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup: &Path, profile: &[u8]) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
     valid_id(spec.exec_id)?;
-    let ns = |name: &str| fs::File::open(format!("/proc/{target_pid}/ns/{name}"));
+    let ns = |name: &str| open_ns(target_pid, name);
     let target_pid_ns = ns("pid")?;
     let target_user_ns = {
         use std::os::unix::fs::MetadataExt;
@@ -8785,7 +8793,7 @@ mod tests {
 
     /// A mount line is three fields, or seven with a volume's driver options.
     /// An image's VOLUME key that carries tabs would otherwise supply the
-    /// driver fields — a device to mount — so a line of any other shape is
+    /// driver fields (a device to mount), so a line of any other shape is
     /// refused here as well as where the host writes it.
     #[test]
     fn a_mount_line_with_forged_fields_is_refused() {

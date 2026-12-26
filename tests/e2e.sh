@@ -3641,7 +3641,7 @@ code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(s
 
 section "Linux machines"
 # The `kiri` CLI is $KIRI, found at the top ($KQ: as one shell word).
-MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-existing-user machine-loop-partitions loop-partscan-keeps-perms machine-bad-name"
+MACHINE_TESTS="machine-create machine-list machine-user machine-shell-env machine-shell-tty machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-shell-stopped machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-shell-missing machine-existing-user machine-home-local machine-home-bad-value machine-bad-flag machine-loop-partitions loop-partscan-keeps-perms machine-bad-name"
 # The binary as one shell word, for commands passed to bash -c (app paths have spaces).
 KQ=$(printf %q "$KIRI")
 if [ -x "$KIRI" ]; then
@@ -3651,6 +3651,10 @@ MACHINE_IMG=$KIRI_REG/alpine:3.22
 t machine-create "is running" "$KIRI" machine create e2e-m --image "$MACHINE_IMG"
 t machine-list "e2e-m" "$KIRI" machine list
 t machine-user "$(whoami) $(id -u)" bash -c "$KQ machine shell e2e-m -- sh -c 'echo \$(whoami) \$(id -u)' < /dev/null"
+t machine-shell-env "$(whoami) $(whoami)" bash -c "$KQ machine shell e2e-m -- sh -c 'echo \$USER \$LOGNAME' < /dev/null"
+# With a terminal, as a person runs it: the docker CLI upgrades the connection,
+# and a refusal there was only "unable to upgrade to tcp, received 500" (#1556).
+needs tty t machine-shell-tty "/dev/pts" bash -c "$PTY $KQ machine shell e2e-m -- tty < /dev/null"
 # Machines see the homes folder (/Users on a Mac, /home on Linux: machine.rs
 # HOMES), not /private/tmp, so these use a folder under it: under $HOME, or
 # under /home itself for root, whose home (/root) is not shared.
@@ -3663,6 +3667,7 @@ needs homes-dir t machine-cwd "$MD" bash -c "cd $MD && $KQ machine shell e2e-m -
 t machine-hostname "e2e-m" bash -c "$KQ machine shell e2e-m -- hostname < /dev/null"
 t machine-sudo "root" bash -c "for i in \$(seq 30); do out=\$($KQ machine shell e2e-m -- sudo -n whoami < /dev/null 2>/dev/null); [ \"\$out\" = root ] && break; sleep 1; done; echo \$out"
 t machine-stop "Exited" bash -c "$KQ machine stop e2e-m && $KQ machine list"
+t machine-shell-stopped "machine e2e-m is stopped: run \`kiri machine start e2e-m\`" bash -c "$KQ machine shell e2e-m -- true < /dev/null"
 # A stopped machine survives a prune, even one aimed at its label (#975).
 t machine-prune-keeps "Exited" bash -c "$D container prune -f --filter label=dev.kiri.machine >/dev/null && $KQ machine list"
 # Stopped already, or running already: done, not an empty `kiri: ` and a failure.
@@ -3670,6 +3675,7 @@ code machine-stop-again 0 "$KIRI" machine stop e2e-m
 t machine-start "Up" bash -c "$KQ machine start e2e-m && $KQ machine list"
 code machine-start-again 0 "$KIRI" machine start e2e-m
 t machine-delete "deleted" "$KIRI" machine delete e2e-m
+t machine-shell-missing "no such machine: e2e-missing" bash -c "$KQ machine shell e2e-missing -- true < /dev/null"
 # An image user that already has the host uid and a home of its own outside
 # the homes folder keeps its name and home, as a machine brought over from
 # OrbStack needs; the host home maps to that home, and sudo is that user's
@@ -3683,6 +3689,12 @@ t machine-existing-user "dev /srv/dev /srv/dev sudo=dev" bash -c "
     cd && echo \$($KQ machine shell e2e-mu -- sh -c 'echo \$(whoami) \$HOME \$(pwd)' < /dev/null) sudo=\$($D exec machine-e2e-mu cut -d' ' -f1 /etc/sudoers.d/kiri)
   $KQ machine rm e2e-mu >/dev/null 2>&1; $D rm -f e2e-mu-seed >/dev/null 2>&1; $D rmi kiri-test/machine-user:1 >/dev/null 2>&1"
 fi
+# `--home local`: the user's home is on the machine's own disk, where a.h and
+# A.h are two files, with the homes folder still beside it (#976). As root
+# (Windows) that home is /root, as it is without the option.
+t machine-home-local "fs=own owner=me case=one,two start=home folder=seen,kept restart=one,two" sh "$(dirname "$0")/lib/machine-home-local.sh" "$KIRI" "$MACHINE_IMG" e2e-mh
+t machine-home-bad-value "--home takes local or host, not \"/srv/me\"" "$KIRI" machine create e2e-mhb --image "$MACHINE_IMG" --home /srv/me
+t machine-bad-flag "unknown option \"--disto\"" "$KIRI" machine create e2e-mbf --disto alpine
 $D rmi "$MACHINE_IMG" >/dev/null 2>&1
 # Privileged machines keep /dev/loopNpM partition nodes synced with the kernel
 # across losetup -P and losetup -d (#977), while regular privileged containers

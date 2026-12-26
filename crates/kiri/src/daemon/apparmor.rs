@@ -436,8 +436,14 @@ mod tests {
             "signal (send, receive) peer=kiri-default//&unconfined,",
             "ptrace (trace, read, tracedby, readby) peer=kiri-default,",
             "ptrace (trace, read, tracedby, readby) peer=kiri-default//&unconfined,",
+            // The engine's own reads, checked only inside an LXC container (#1556).
+            "ptrace (tracedby, readby) peer=unconfined,",
         ] {
             assert!(PROFILE_TEXT.contains(rule), "{rule}");
+        }
+        // A container never gets to trace or read what runs outside it.
+        for l in PROFILE_TEXT.lines().map(str::trim).filter(|l| l.starts_with("ptrace") && l.ends_with("peer=unconfined,")) {
+            assert_eq!(l, "ptrace (tracedby, readby) peer=unconfined,");
         }
     }
 

@@ -6132,6 +6132,37 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
     Ok(json!({"Id": id}))
 }
 
+/// The reason to write on an attached exec's own stream when its process
+/// could not be started, as dockerd does: it upgrades the connection first
+/// and then reports the failure there, and the exec's exit code is in its
+/// inspect. As an HTTP status the docker CLI dropped the reason and said only
+/// "unable to upgrade to tcp, received 500" (#1556). None for a request that
+/// is itself at fault (no such exec, a paused container), which Docker
+/// answers with a status before it upgrades.
+fn attached_start_failure(e: &Error) -> Option<String> {
+    match e {
+        Error::BadRequest(m) if m.starts_with("unable to start container process: ") => Some(m.clone()),
+        Error::Io(e) => {
+            let msg = kiri_proto::fmt_err_chain(e);
+            if msg.contains("is not running") { None } else { Some(msg) }
+        }
+        _ => None,
+    }
+}
+
+/// Answers an attached exec that did not start: the connection it asked for,
+/// with the reason as its only output.
+fn stream_start_failure(req: &Request, tty: bool, why: &str, w: &mut UnixStream) -> io::Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let line = if tty { format!("{why}\r\n") } else { format!("{why}\n") };
+    let _ = tx.send((Stream::Stderr, line.into_bytes()));
+    drop(tx);
+    http::upgrade_if_asked(req, w)?;
+    pump(rx, tty, true, true, w)?;
+    let _ = w.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
 fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     let detach = body["Detach"].as_bool().unwrap_or(false);
@@ -6141,19 +6172,16 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     let (stdin, tty_cfg) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or((false, false));
     let (tty, rx) = match engine.exec_start(id) {
         Ok(v) => v,
-        Err(Error::BadRequest(m)) if !detach && m.starts_with("unable to start container process: ") => {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let line = if tty_cfg { format!("{m}\r\n") } else { format!("{m}\n") };
-            let _ = tx.send((Stream::Stderr, line.into_bytes()));
-            drop(tx);
-            http::upgrade_if_asked(req, w)?;
-            pump(rx, tty_cfg, true, true, w)?;
-            let _ = w.shutdown(std::net::Shutdown::Write);
-            return Ok(Next::Close);
-        }
         Err(e) => {
-            error(w, e)?;
-            return Ok(Next::KeepAlive);
+            let Some(m) = attached_start_failure(&e).filter(|_| !detach) else {
+                error(w, e)?;
+                return Ok(Next::KeepAlive);
+            };
+            if matches!(e, Error::Io(_)) {
+                crate::diag::error!("exec did not start", exec = id, error = m);
+            }
+            stream_start_failure(req, tty_cfg, &m, w)?;
+            return Ok(Next::Close);
         }
     };
     if detach {
@@ -8148,7 +8176,7 @@ mod tests {
     /// On macOS, direct bind mounts of host SSH agent sockets (GnuPG's
     /// `S.gpg-agent.ssh`, 1Password's `agent.sock`, launchd's `Listeners`) map
     /// the guest source to `/run/host-services/ssh-auth.sock` while keeping
-    /// inspect's `Source` intact — and never treat Kiri's `docker.sock` or
+    /// inspect's `Source` intact, and never treat Kiri's `docker.sock` or
     /// symlinks to it as an SSH agent socket (#763).
     #[test]
     fn mac_host_ssh_agent_bind_mounts_translate_and_never_match_kiri_socket() {
@@ -12968,10 +12996,6 @@ mod resources_disk_tests {
         for (tty, upgrade) in [(false, true), (true, false)] {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             let m = "unable to start container process: exec: \"/etc/passwd\": permission denied";
-            let (tx, rx) = std::sync::mpsc::channel();
-            let line = if tty { format!("{m}\r\n") } else { format!("{m}\n") };
-            tx.send((Stream::Stderr, line.into_bytes())).unwrap();
-            drop(tx);
             let hdr = if upgrade {
                 "POST /v1.47/exec/e1/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 16\r\n\r\n{\"Detach\":false}"
             } else {
@@ -12980,8 +13004,7 @@ mod resources_disk_tests {
             client.write_all(hdr.as_bytes()).unwrap();
             let mut br = std::io::BufReader::new(server.try_clone().unwrap());
             let req = http::read_request(&mut br, |_, _| false).unwrap().unwrap();
-            http::upgrade_if_asked(&req, &mut server).unwrap();
-            pump(rx, tty, true, true, &mut server).unwrap();
+            stream_start_failure(&req, tty, m, &mut server).unwrap();
             drop((server, br));
             let mut raw = Vec::new();
             client.read_to_end(&mut raw).unwrap();
@@ -12992,6 +13015,25 @@ mod resources_disk_tests {
                 assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
             }
             assert!(text.contains("exec: \"/etc/passwd\": permission denied"), "{text}");
+        }
+    }
+
+    /// An attached exec the engine could not start says why on its stream:
+    /// as a 500 the docker CLI printed only "unable to upgrade to tcp,
+    /// received 500" (#1556). A request at fault keeps its HTTP status.
+    #[test]
+    fn an_attached_exec_that_cannot_start_says_why_on_its_stream() {
+        let io = |m: &str| Error::Io(std::io::Error::other(m.to_owned()));
+        let denied = "exec in c1: open the container's pid namespace: Permission denied (os error 13)";
+        assert_eq!(attached_start_failure(&io(denied)).as_deref(), Some(denied));
+        let missing = "unable to start container process: exec: \"nope\": executable file not found in $PATH";
+        assert_eq!(attached_start_failure(&Error::BadRequest(missing.into())).as_deref(), Some(missing));
+        for e in [
+            Error::NotFound("No such exec instance: e1".into()),
+            Error::Conflict("Container c1 is paused, unpause the container before exec".into()),
+            Error::BadRequest("unable to find user nosuchuser: no matching entries in passwd file".into()),
+        ] {
+            assert_eq!(attached_start_failure(&e), None, "{e:?}");
         }
     }
 
