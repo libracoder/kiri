@@ -487,7 +487,7 @@ fn host_dirs(node: bool) -> io::Result<container::Paths> {
     if AGENT_LOCK.get().is_none() {
         take_over(&root, || sweep_recorded_cgroup(&root))?;
     }
-    let (cgroup_root, cgroup) = host_cgroup(node, &root)?;
+    let (cgroup_root, cgroup, cgroup_strict) = host_cgroup(node, &root)?;
     let paths = container::Paths {
         layers: root.join("layers"),
         containers: root.join("containers"),
@@ -495,6 +495,7 @@ fn host_dirs(node: bool) -> io::Result<container::Paths> {
         cgroup_root,
         run_dir: PathBuf::from("/run/kiri"),
         record_extra_cgroups: true,
+        cgroup_strict,
     };
     mkdir(&paths.layers, 0o700)?;
     mkdir(&paths.containers, 0o700)?;
@@ -624,6 +625,7 @@ fn sweep_recorded_cgroup(root: &std::path::Path) {
             cgroup_root: old.clone(),
             run_dir: PathBuf::from("/run/kiri"),
             record_extra_cgroups: true,
+            cgroup_strict: false,
         };
         container::sweep(&paths, &old);
     }
@@ -928,11 +930,12 @@ fn strict_cgroup_env() -> Option<bool> {
     }
 }
 
-/// Returns the first finite hard resource limit (`memory.max`, `cpu.max`, or
-/// `io.max`) configured on `dir` or any non-root ancestor below `root`.
-/// Non-`NotFound` read errors also fail closed so an unreadable ancestor
-/// cgroup never looks unlimited. `pids.max` is intentionally excluded because
-/// systemd sets a default `UserTasksMax` on `user-*.slice`.
+/// Returns the first finite hard resource limit (`memory.max`,
+/// `memory.swap.max`, `cpu.max`, or `io.max`) configured on `dir` or any
+/// non-root ancestor below `root`. Non-`NotFound` read errors also fail closed
+/// so an unreadable ancestor cgroup never looks unlimited. `pids.max` is
+/// intentionally excluded because systemd sets a default `UserTasksMax` on
+/// `user-*.slice`.
 fn ancestor_hard_limit(root: &std::path::Path, dir: &std::path::Path) -> Option<String> {
     let mut cur = dir;
     while cur != root {
@@ -945,6 +948,16 @@ fn ancestor_hard_limit(root: &std::path::Path, dir: &std::path::Path) -> Option<
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Some(format!("{}/memory.max unreadable: {e}", cur.display())),
+        }
+        match std::fs::read_to_string(cur.join("memory.swap.max")) {
+            Ok(s) => {
+                let t = s.trim();
+                if !t.is_empty() && t != "max" {
+                    return Some(format!("{}/memory.swap.max={t}", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Some(format!("{}/memory.swap.max unreadable: {e}", cur.display())),
         }
         match std::fs::read_to_string(cur.join("cpu.max")) {
             Ok(s) => {
@@ -989,15 +1002,20 @@ fn recorded_delegated_base(state_root: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-/// Reads `cgroup.procs` inside `dir` as trimmed PID strings.
-fn cgroup_procs(dir: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(dir.join("cgroup.procs"))
-        .unwrap_or_default()
+/// Reads `cgroup.procs` inside `dir` as trimmed PID strings, surfacing read errors.
+fn read_cgroup_procs(dir: &std::path::Path) -> io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(dir.join("cgroup.procs"))?;
+    Ok(text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
-        .collect()
+        .collect())
+}
+
+/// Reads `cgroup.procs` inside `dir` as trimmed PID strings.
+fn cgroup_procs(dir: &std::path::Path) -> Vec<String> {
+    read_cgroup_procs(dir).unwrap_or_default()
 }
 
 /// Moves every process in `own` (if not already `base/kiri-host`) and every
@@ -1014,14 +1032,23 @@ fn drain_to_leaf(base: &std::path::Path, own: &std::path::Path) -> io::Result<()
     for attempt in 0..10 {
         let mut moved_any = false;
         if own != leaf {
-            for pid in cgroup_procs(own) {
+            let own_pids = read_cgroup_procs(own)
+                .map_err(|e| io::Error::new(e.kind(), format!("read {}/cgroup.procs: {e}", own.display())))?;
+            for pid in own_pids {
                 if std::fs::write(leaf.join("cgroup.procs"), &pid).is_ok() {
                     moved_any = true;
                 }
             }
         }
-        let base_pids = cgroup_procs(base);
-        if base_pids.is_empty() {
+        let base_pids = read_cgroup_procs(base)
+            .map_err(|e| io::Error::new(e.kind(), format!("read {}/cgroup.procs: {e}", base.display())))?;
+        let own_left = if own != leaf && own != base {
+            read_cgroup_procs(own)
+                .map_err(|e| io::Error::new(e.kind(), format!("read {}/cgroup.procs: {e}", own.display())))?
+        } else {
+            Vec::new()
+        };
+        if base_pids.is_empty() && own_left.is_empty() {
             return Ok(());
         }
         for pid in base_pids {
@@ -1029,7 +1056,17 @@ fn drain_to_leaf(base: &std::path::Path, own: &std::path::Path) -> io::Result<()
                 moved_any = true;
             }
         }
-        if cgroup_procs(base).is_empty() {
+        let base_empty = read_cgroup_procs(base)
+            .map_err(|e| io::Error::new(e.kind(), format!("read {}/cgroup.procs: {e}", base.display())))?
+            .is_empty();
+        let own_empty = if own != leaf && own != base {
+            read_cgroup_procs(own)
+                .map_err(|e| io::Error::new(e.kind(), format!("read {}/cgroup.procs: {e}", own.display())))?
+                .is_empty()
+        } else {
+            true
+        };
+        if base_empty && own_empty {
             return Ok(());
         }
         if !moved_any && attempt >= 2 {
@@ -1037,15 +1074,25 @@ fn drain_to_leaf(base: &std::path::Path, own: &std::path::Path) -> io::Result<()
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let left = cgroup_procs(base);
-    if left.is_empty() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
+    let left_base = read_cgroup_procs(base)
+        .map_err(|e| io::Error::new(e.kind(), format!("read {}/cgroup.procs: {e}", base.display())))?;
+    if !left_base.is_empty() {
+        return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
-            format!("{} still holds processes ({}) after moving to {}", base.display(), left.join(", "), leaf.display()),
-        ))
+            format!("{} still holds processes ({}) after moving to {}", base.display(), left_base.join(", "), leaf.display()),
+        ));
     }
+    if own != leaf && own != base {
+        let left_own = read_cgroup_procs(own)
+            .map_err(|e| io::Error::new(e.kind(), format!("read {}/cgroup.procs: {e}", own.display())))?;
+        if !left_own.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} still holds processes ({}) after moving to {}", own.display(), left_own.join(", "), leaf.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Decides whether strict (fail-closed) cgroup setup applies on the delegated
@@ -1110,11 +1157,11 @@ fn should_refuse_root_fallback(
 /// layout, with controllers enabled from the root down as the kubelet's
 /// cgroupfs driver does for `kubepods`.
 ///
-/// Returns `(cgroup_root, containers_cgroup)`. On a hybrid cgroup tree
-/// (stock WSL 2, where `/sys/fs/cgroup` is a tmpfs holding v1 mounts and
-/// `cgroup2` is at `/sys/fs/cgroup/unified`), `cgroup_root` is that
+/// Returns `(cgroup_root, containers_cgroup, cgroup_strict)`. On a hybrid
+/// cgroup tree (stock WSL 2, where `/sys/fs/cgroup` is a tmpfs holding v1
+/// mounts and `cgroup2` is at `/sys/fs/cgroup/unified`), `cgroup_root` is that
 /// `cgroup2` mountpoint rather than `/sys/fs/cgroup`.
-fn host_cgroup(node: bool, state_root: &std::path::Path) -> io::Result<(PathBuf, PathBuf)> {
+fn host_cgroup(node: bool, state_root: &std::path::Path) -> io::Result<(PathBuf, PathBuf, bool)> {
     let own = std::fs::read_to_string("/proc/self/cgroup")?;
     let rel = cgroup2_rel(&own);
     let root = cgroup2_root()?;
@@ -1124,7 +1171,7 @@ fn host_cgroup(node: bool, state_root: &std::path::Path) -> io::Result<(PathBuf,
     if node {
         let kiri = root.join("kiri");
         let _ = containers_cgroup_checked(&root, &kiri, false);
-        return Ok((root, kiri));
+        return Ok((root, kiri, false));
     }
     let own = root.join(&rel);
     let mut base = own.clone();
@@ -1209,25 +1256,57 @@ fn host_cgroup(node: bool, state_root: &std::path::Path) -> io::Result<(PathBuf,
     };
     let kiri = chosen_base.join("kiri");
     containers_cgroup_checked(&root, &kiri, strict_setup)?;
-    Ok((root, kiri))
+    Ok((root, kiri, strict_setup))
 }
 
-fn cgroup_controllers(dir: &std::path::Path, file: &str) -> Vec<String> {
-    std::fs::read_to_string(dir.join(file))
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
+fn read_cgroup_controllers(dir: &std::path::Path, file: &str) -> io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(dir.join(file))?;
+    Ok(text.split_whitespace().map(str::to_owned).collect())
 }
 
-/// Whether `dir` has any core controller (`cpu`, `memory`, `pids`) available in
-/// `cgroup.controllers` that is missing from `cgroup.subtree_control`.
-pub fn cgroup_missing_core_subtree_controllers(dir: &std::path::Path) -> bool {
-    let avail = cgroup_controllers(dir, "cgroup.controllers");
+/// Whether `dir` needs parent controller reactivation because any core
+/// controller (`cpu`, `memory`, `pids`) available on its parent (or
+/// `cgroup_root`) is missing from `dir/cgroup.subtree_control`, or because a
+/// controller probe failed to read (surfacing strict errors through
+/// `recreate_parent`).
+pub fn cgroup_missing_core_subtree_controllers(
+    dir: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    strict: bool,
+) -> bool {
+    let parent_res = if dir == cgroup_root {
+        read_cgroup_controllers(dir, "cgroup.controllers")
+    } else if let Some(parent) = dir.parent() {
+        read_cgroup_controllers(parent, "cgroup.controllers")
+    } else {
+        read_cgroup_controllers(cgroup_root, "cgroup.controllers")
+    };
+    let avail = match parent_res {
+        Ok(v) if !v.is_empty() => v,
+        Ok(_) => match read_cgroup_controllers(cgroup_root, "cgroup.controllers") {
+            Ok(v) => v,
+            Err(e) => return strict || e.kind() != io::ErrorKind::NotFound,
+        },
+        Err(e) => {
+            if strict {
+                return true;
+            }
+            if e.kind() != io::ErrorKind::NotFound {
+                return true;
+            }
+            match read_cgroup_controllers(cgroup_root, "cgroup.controllers") {
+                Ok(v) => v,
+                Err(re) => return re.kind() != io::ErrorKind::NotFound,
+            }
+        }
+    };
+    let active = match read_cgroup_controllers(dir, "cgroup.subtree_control") {
+        Ok(v) => v,
+        Err(e) => return strict || e.kind() != io::ErrorKind::NotFound,
+    };
     if avail.is_empty() {
         return false;
     }
-    let active = cgroup_controllers(dir, "cgroup.subtree_control");
     ["cpu", "memory", "pids"]
         .iter()
         .any(|c| avail.iter().any(|a| a == c) && !active.iter().any(|a| a == c))
@@ -1238,9 +1317,9 @@ pub fn cgroup_missing_core_subtree_controllers(dir: &std::path::Path) -> bool {
 /// systemd removes a stopped service's empty cgroups, and on a restart that
 /// can land after the new agent made `kiri` still empty (Fedora 44's systemd
 /// 259 did). When `strict` is true (delegated cgroup or
-/// `KIRI_STRICT_CGROUP=1`), surfaces directory creation failures and missing
-/// core controllers (`cpu`, `memory`, `pids`) that were available on the
-/// parent (#1615).
+/// `KIRI_STRICT_CGROUP=1`), surfaces directory creation failures, unreadable
+/// controller probes, and missing core controllers (`cpu`, `memory`, `pids`)
+/// that were available on the parent (#1615).
 pub fn containers_cgroup_checked(cgroup_root: &std::path::Path, kiri: &std::path::Path, strict: bool) -> io::Result<()> {
     if let Err(e) = std::fs::create_dir(kiri) {
         if e.kind() != io::ErrorKind::AlreadyExists {
@@ -1263,15 +1342,44 @@ pub fn containers_cgroup_checked(cgroup_root: &std::path::Path, kiri: &std::path
             }
         }
     }
-    let base_avail = cgroup_controllers(base, "cgroup.controllers");
-    let root_avail = cgroup_controllers(cgroup_root, "cgroup.controllers");
-    let expected_src = if !base_avail.is_empty() { &base_avail } else { &root_avail };
-    let kiri_active = cgroup_controllers(kiri, "cgroup.subtree_control");
+    let base_avail = read_cgroup_controllers(base, "cgroup.controllers");
+    let root_avail = read_cgroup_controllers(cgroup_root, "cgroup.controllers");
+    let kiri_active = read_cgroup_controllers(kiri, "cgroup.subtree_control");
+    let expected_src: Vec<String> = match (&base_avail, &root_avail) {
+        (Ok(b), _) if !b.is_empty() => b.clone(),
+        (Err(e), _) if strict => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("read {}/cgroup.controllers: {e}", base.display()),
+            ));
+        }
+        (_, Ok(r)) if !r.is_empty() => r.clone(),
+        (_, Err(e)) if strict => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("read {}/cgroup.controllers: {e}", cgroup_root.display()),
+            ));
+        }
+        _ => Vec::new(),
+    };
+    let kiri_active = match kiri_active {
+        Ok(a) => a,
+        Err(e) if strict => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("read {}/cgroup.subtree_control: {e}", kiri.display()),
+            ));
+        }
+        Err(_) => Vec::new(),
+    };
     let missing: Vec<&str> = ["cpu", "memory", "pids"]
         .into_iter()
         .filter(|c| expected_src.iter().any(|a| a == c) && !kiri_active.iter().any(|a| a == c))
         .collect();
     if !missing.is_empty() {
+        let kind = last_core_err
+            .as_ref()
+            .map_or(io::ErrorKind::Other, |(_, e)| e.kind());
         let why = last_core_err
             .map(|(p, e)| format!(" (last error on {p}: {e})"))
             .unwrap_or_default();
@@ -1281,7 +1389,7 @@ pub fn containers_cgroup_checked(cgroup_root: &std::path::Path, kiri: &std::path
             kiri.display()
         );
         if strict {
-            return Err(io::Error::other(msg));
+            return Err(io::Error::new(kind, msg));
         }
         eprintln!("kiri-init: {msg}");
     }
@@ -1438,6 +1546,7 @@ fn data_dirs() -> io::Result<container::Paths> {
         cgroup_root: PathBuf::from("/sys/fs/cgroup"),
         run_dir: PathBuf::from("/run/kiri"),
         record_extra_cgroups: false,
+        cgroup_strict: false,
     };
     std::fs::create_dir_all(&paths.layers)?;
     std::fs::create_dir_all(&paths.containers)?;
@@ -1914,9 +2023,16 @@ mod cgroup_discovery_tests {
 
         // No finite hard limits -> None (pids.max alone does not trigger).
         std::fs::write(slice.join("memory.max"), "max\n").unwrap();
+        std::fs::write(slice.join("memory.swap.max"), "max\n").unwrap();
         std::fs::write(slice.join("cpu.max"), "max 100000\n").unwrap();
         std::fs::write(slice.join("pids.max"), "12288\n").unwrap();
         assert_eq!(super::ancestor_hard_limit(&root, &leaf), None);
+
+        // Finite memory.swap.max=0 on parent slice is detected (#1615).
+        std::fs::write(slice.join("memory.swap.max"), "0\n").unwrap();
+        let swap_hit = super::ancestor_hard_limit(&root, &leaf).expect("finite memory.swap.max detected");
+        assert!(swap_hit.contains("memory.swap.max=0"), "{swap_hit}");
+        std::fs::write(slice.join("memory.swap.max"), "max\n").unwrap();
 
         // Finite memory.max on parent slice is detected, AND a finite limit
         // configured directly on a shared session scope is also detected.
@@ -1938,19 +2054,47 @@ mod cgroup_discovery_tests {
         std::fs::write(state.join("agent.cgroup"), unit.join("kiri").to_string_lossy().as_bytes()).unwrap();
         assert_eq!(super::recorded_delegated_base(&state), Some(unit.clone()));
 
-        // Core subtree controller detector triggers when controllers exist but subtree_control is empty.
+        // Core subtree controller detector compares against parent/root
+        // `cgroup.controllers` so both full and partial controller loss
+        // (e.g. parent has cpu/memory/pids while kiri kept only cpu) trigger recovery.
+        std::fs::write(slice.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
         std::fs::write(unit.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
         std::fs::write(unit.join("cgroup.subtree_control"), "").unwrap();
-        assert!(super::cgroup_missing_core_subtree_controllers(&unit));
+        assert!(super::cgroup_missing_core_subtree_controllers(&unit, &root, true));
         std::fs::write(unit.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
-        assert!(!super::cgroup_missing_core_subtree_controllers(&unit));
+        assert!(!super::cgroup_missing_core_subtree_controllers(&unit, &root, true));
 
-        // Strict containers_cgroup_checked fails closed when core controllers fail to activate.
+        // Strict containers_cgroup_checked fails closed when core controllers fail to activate
+        // or when controller probe files cannot be read (#1615).
         let kiri = unit.join("kiri");
         std::fs::create_dir_all(&kiri).unwrap();
+        std::fs::write(kiri.join("cgroup.controllers"), "cpu\n").unwrap();
         std::fs::write(kiri.join("cgroup.subtree_control"), "cpu\n").unwrap();
+        assert!(super::cgroup_missing_core_subtree_controllers(&kiri, &root, true));
+        assert!(super::cgroup_missing_core_subtree_controllers(&kiri, &root, false));
         assert!(super::containers_cgroup_checked(&root, &kiri, true).is_err());
         assert!(super::containers_cgroup_checked(&root, &kiri, false).is_ok());
+
+        // Missing controller probe files fail closed in strict mode (even when
+        // root has a readable cgroup.controllers), and readable-empty hybrid
+        // cgroup.controllers still succeed in strict mode.
+        let unprobed_base = tmp.join("unprobed");
+        let unprobed_kiri = unprobed_base.join("kiri");
+        std::fs::create_dir_all(&unprobed_kiri).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        assert!(super::cgroup_missing_core_subtree_controllers(&unprobed_kiri, &root, true));
+        assert!(super::containers_cgroup_checked(&root, &unprobed_kiri, true).is_err());
+        assert!(super::containers_cgroup_checked(&unprobed_base, &unprobed_kiri, false).is_ok());
+
+        let hybrid_root = tmp.join("hybrid-root");
+        let hybrid_base = hybrid_root.join("svc.service");
+        let hybrid_kiri = hybrid_base.join("kiri");
+        std::fs::create_dir_all(&hybrid_kiri).unwrap();
+        std::fs::write(hybrid_root.join("cgroup.controllers"), "").unwrap();
+        std::fs::write(hybrid_base.join("cgroup.controllers"), "").unwrap();
+        std::fs::write(hybrid_kiri.join("cgroup.subtree_control"), "").unwrap();
+        assert!(!super::cgroup_missing_core_subtree_controllers(&hybrid_kiri, &hybrid_root, true));
+        assert!(super::containers_cgroup_checked(&hybrid_root, &hybrid_kiri, true).is_ok());
 
         // KIRI_STRICT_CGROUP=0 overrides strict on delegated services and fallback; =1 forces strict.
         let svc = Path::new("/sys/fs/cgroup/system.slice/kiri.service");
@@ -1980,6 +2124,20 @@ mod cgroup_discovery_tests {
         let err = super::drain_to_leaf(&base, &base.join("kiri-host")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
         assert!(err.to_string().contains("12345"), "{err}");
+
+        // Nested own cgroup remaining populated while base is empty must also return ResourceBusy.
+        let nested_own = base.join("kiri-host").join("kiri-host");
+        std::fs::create_dir_all(&nested_own).unwrap();
+        std::fs::write(base.join("cgroup.procs"), "").unwrap();
+        std::fs::write(nested_own.join("cgroup.procs"), "67890\n").unwrap();
+        let nested_err = super::drain_to_leaf(&base, &nested_own).unwrap_err();
+        assert_eq!(nested_err.kind(), std::io::ErrorKind::ResourceBusy);
+        assert!(nested_err.to_string().contains("67890"), "{nested_err}");
+
+        // Missing/unreadable base/cgroup.procs surfaces an error instead of returning Ok(()).
+        std::fs::remove_file(base.join("cgroup.procs")).unwrap();
+        let read_err = super::drain_to_leaf(&base, &base.join("kiri-host")).unwrap_err();
+        assert_eq!(read_err.kind(), std::io::ErrorKind::NotFound);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

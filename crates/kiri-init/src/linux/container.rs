@@ -81,6 +81,9 @@ pub struct Paths {
     /// `agent.cgroups` cleanup file (`true` for the node agent, `false` for pod
     /// keepers which maintain their own `procs/` index on tmpfs).
     pub record_extra_cgroups: bool,
+    /// Whether default cgroup parent recreation (`paths.cgroup`) must fail
+    /// closed on missing core controllers or controller probe errors (#1615).
+    pub cgroup_strict: bool,
 }
 
 /// A process the agent started: a container's PID 1, or an exec.
@@ -965,12 +968,18 @@ pub fn spawn_with_rootfs(
             if pass > 0 {
                 std::thread::sleep(std::time::Duration::from_millis((pass as u64) * 5));
             }
-            let fd = prepare_container_cgroup(&cgroup, is_systemd_scope, || match host.cgroup_parent.as_deref() {
-                None => super::containers_cgroup_checked(&paths.cgroup_root, &paths.cgroup, false),
-                Some(parent) => super::ensure_cgroup_parent(&paths.cgroup_root, parent)
-                    .map(|_| ())
-                    .map_err(|e| io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}"))),
-            })?;
+            let fd = prepare_container_cgroup(
+                &cgroup,
+                &paths.cgroup_root,
+                host.cgroup_parent.is_none() && paths.cgroup_strict,
+                is_systemd_scope,
+                || match host.cgroup_parent.as_deref() {
+                    None => super::containers_cgroup_checked(&paths.cgroup_root, &paths.cgroup, paths.cgroup_strict),
+                    Some(parent) => super::ensure_cgroup_parent(&paths.cgroup_root, parent)
+                        .map(|_| ())
+                        .map_err(|e| io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}"))),
+                },
+            )?;
             if spec.limits != kiri_proto::Limits::default() {
                 if let Err(e) = super::cgroup::apply_limits_in(&cgroup, Some(&paths.cgroup_root), &limits) {
                     if !is_systemd_scope && is_cgroup_vanished_err(&e) {
@@ -2408,6 +2417,8 @@ fn ensure_cgroup_parent_retry(cgroup_root: &Path, parent: &str) -> io::Result<Pa
 /// failures preserves the real path and errno if creation genuinely fails.
 fn prepare_container_cgroup(
     cgroup: &Path,
+    cgroup_root: &Path,
+    strict_parent: bool,
     is_systemd_scope: bool,
     recreate_parent: impl Fn() -> io::Result<()>,
 ) -> io::Result<fs::File> {
@@ -2420,7 +2431,10 @@ fn prepare_container_cgroup(
             .open(p)
     };
     let retryable_parent_err = |e: &io::Error| {
-        e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+        is_cgroup_vanished_err(e)
+            || matches!(e.kind(), io::ErrorKind::ResourceBusy | io::ErrorKind::WouldBlock)
+            || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+            || (e.kind() != io::ErrorKind::PermissionDenied && e.to_string().contains("were not enabled on "))
     };
     if is_systemd_scope {
         return open_dir(cgroup)
@@ -2435,7 +2449,7 @@ fn prepare_container_cgroup(
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 5));
         }
-        if cgroup.parent().is_some_and(|p| !p.is_dir() || super::cgroup_missing_core_subtree_controllers(p)) {
+        if cgroup.parent().is_some_and(|p| !p.is_dir() || super::cgroup_missing_core_subtree_controllers(p, cgroup_root, strict_parent)) {
             if let Err(e) = recreate_parent() {
                 let wrapped = io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display()));
                 if retryable_parent_err(&e) {
@@ -10152,7 +10166,7 @@ mod tests {
         // 1. Missing parent (pruned before mkdir): recreate_parent restores it and open succeeds.
         std::fs::create_dir_all(&base).unwrap();
         let calls = std::cell::Cell::new(0usize);
-        let fd = super::prepare_container_cgroup(&cgroup, false, || {
+        let fd = super::prepare_container_cgroup(&cgroup, &base, false, false, || {
             calls.set(calls.get() + 1);
             std::fs::create_dir_all(&parent)
         })
@@ -10162,21 +10176,30 @@ mod tests {
         assert!(cgroup.is_dir());
 
         // 2. Parent pruned again on the first attempt (including recreate_parent
-        //    itself transiently returning ENOENT, as ensure_cgroup_parent can
-        //    when an ancestor is pruned mid-walk): retry loop recovers cleanly.
+        //    itself transiently returning ENOENT, wrapped ResourceBusy, or wrapped ENODEV):
+        //    retry loop recovers cleanly.
         std::fs::remove_dir_all(&parent).unwrap();
         let calls2 = std::cell::Cell::new(0usize);
-        let fd = super::prepare_container_cgroup(&cgroup, false, || {
+        let fd = super::prepare_container_cgroup(&cgroup, &base, false, false, || {
             let n = calls2.get() + 1;
             calls2.set(n);
             if n == 1 {
                 return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
             }
+            if n == 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "transient busy"));
+            }
+            if n == 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("read cgroup.subtree_control: No such device (os error {})", libc::ENODEV),
+                ));
+            }
             std::fs::create_dir_all(&parent)
         })
-        .expect("transient parent disappearance should recover on retry");
+        .expect("transient parent disappearance, wrapped ResourceBusy, and wrapped ENODEV should recover on retry");
         drop(fd);
-        assert!(calls2.get() >= 2, "expected retry after transient ENOENT, got {}", calls2.get());
+        assert!(calls2.get() >= 4, "expected retries after ENOENT, ResourceBusy, and wrapped ENODEV, got {}", calls2.get());
         assert!(cgroup.is_dir());
 
         // 2b. `is_cgroup_vanished_err` detects wrapped clone3 ENODEV as well as ENOENT.
@@ -10190,16 +10213,28 @@ mod tests {
         // 3. Unrecoverable failure (parent is a regular file -> ENOTDIR) is never swallowed.
         std::fs::remove_dir_all(&parent).unwrap();
         std::fs::write(&parent, b"not-a-dir").unwrap();
-        let err = super::prepare_container_cgroup(&cgroup, false, || Ok(()))
+        let err = super::prepare_container_cgroup(&cgroup, &base, false, false, || Ok(()))
             .expect_err("non-directory parent must return a descriptive error");
         let msg = err.to_string();
         assert!(msg.contains("create cgroup") && msg.contains("abc123"), "unexpected error: {msg}");
 
         // 4. Systemd .scope mode opens the existing scope dir and reports path context if missing.
         let missing_scope = base.join("kiri-missing.scope");
-        let err = super::prepare_container_cgroup(&missing_scope, true, || Ok(()))
+        let err = super::prepare_container_cgroup(&missing_scope, &base, false, true, || Ok(()))
             .expect_err("missing systemd scope must fail");
         assert!(err.to_string().contains("open cgroup"), "unexpected scope error: {err}");
+
+        // 5. Strict parent recreation detects partial controller loss and fails closed (#1615).
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(base.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        std::fs::write(parent.join("cgroup.controllers"), "cpu\n").unwrap();
+        std::fs::write(parent.join("cgroup.subtree_control"), "cpu\n").unwrap();
+        let strict_err = super::prepare_container_cgroup(&cgroup, &base, true, false, || {
+            super::super::containers_cgroup_checked(&base, &parent, true)
+        })
+        .expect_err("strict parent recreation must fail closed on partial controller loss");
+        assert!(strict_err.to_string().contains("controllers ["), "unexpected strict error: {strict_err}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

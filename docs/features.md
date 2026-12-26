@@ -102,7 +102,15 @@ closes open connections of accounts removed from the group.
 ### Hardening on `main` (unreleased)
 
 - **Linux cgroups**: agent recovery inside a delegated cgroup keeps the parent
-  cgroup's resource limits.
+  cgroup's resource limits, and parent cgroup recreation preserves strict
+  controller enforcement. Fallback to `/sys/fs/cgroup/kiri` is refused by
+  default for delegated cgroups and for ancestors with finite hard limits; set
+  `KIRI_STRICT_CGROUP=1` to enforce this everywhere, or `KIRI_STRICT_CGROUP=0`
+  to allow root fallback.
+- **Build context isolation**: on Linux, `POST /kiri/build` verifies that both
+  the client and the persistent `kiri-forge` worker match the daemon's mount
+  namespace and root, hot-swapping mismatched workers and falling back cleanly
+  when a client sees a different folder.
 - **Inter-container traffic**: `enable_icc=false` also drops traffic routed
   between containers through the bridge gateway.
 - **Internal networks**: on Linux hosts and WSL 2, containers on `--internal`
@@ -260,6 +268,11 @@ and the ports of the local domain router, whatever the setting.
 | `<service>.<project>.kiri.local` | Compose services, once `kiri.local` is enabled |
 
 - The label `dev.kiri.domain=api.myapp` sets a container's names explicitly.
+- Selecting `kiri.local` changes the preferred suffix Kiri displays (and
+  manages `/etc/resolver/kiri.local` on macOS); `*.kiri.localhost` continues to
+  route to the same containers. On macOS, browsers that block `.local` lookups
+  (such as Microsoft Edge) need Local Network permission under System Settings ›
+  Privacy & Security › Local Network.
 - HTTPS certificates are issued by a local certificate authority in `~/.kiri/tls`.
   Its name constraints allow only `*.kiri.local` and `*.kiri.localhost`. Settings ›
   Domains › HTTPS adds it to the macOS trust settings.
