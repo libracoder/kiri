@@ -1547,17 +1547,79 @@ fn peer_allowed_for_listener(peer: SocketAddr, loopback_only: bool) -> bool {
     }
 }
 
+/// Whether an accepted TCP connection from `peer` to `local` may reach the
+/// container. With `only_dest` (a low port published on a macOS lo0 alias
+/// such as `192.168.20.1:80`, served by the lo0-bound wildcard, #1534), the
+/// connection must have dialed that alias: the peer is then a lo0 address
+/// too, not necessarily loopback. Otherwise the #473 peer rules apply.
+fn conn_allowed(peer: IpAddr, local: Option<IpAddr>, loopback_only: bool, only_dest: Option<IpAddr>) -> bool {
+    match only_dest {
+        Some(dest) => local.is_some_and(|l| l.to_canonical() == dest.to_canonical()),
+        None => peer_allowed(peer, loopback_only) && (!loopback_only || local.is_some_and(|l| peer_allowed(l, true))),
+    }
+}
+
+/// Whether `ip` is an IPv4 address assigned to `lo0` outside `127.0.0.0/8`
+/// (an alias added with `ifconfig lo0 alias <ip>`, #1534).
+#[cfg(target_os = "macos")]
+fn is_lo0_alias(ip: IpAddr) -> bool {
+    let IpAddr::V4(want) = ip else { return false };
+    if want.is_loopback() || want.is_unspecified() {
+        return false;
+    }
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs allocates `list`, freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return false;
+    }
+    let mut found = false;
+    let mut cur = list;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node from `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is non-null.
+        if i32::from(unsafe { (*ifa.ifa_addr).sa_family }) != libc::AF_INET {
+            continue;
+        }
+        // SAFETY: `ifa_name` is NUL-terminated by `getifaddrs`.
+        if unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_bytes() != b"lo0" {
+            continue;
+        }
+        // SAFETY: `sa_family == AF_INET` guarantees a `sockaddr_in`.
+        let got = unsafe { (*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr }.to_ne_bytes();
+        if got == want.octets() {
+            found = true;
+            break;
+        }
+    }
+    // SAFETY: freed once for the list returned by getifaddrs.
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_lo0_alias(_ip: IpAddr) -> bool {
+    false
+}
+
 fn bind_with_macos_low_loopback_checked(
     addr: SocketAddr,
     port: u16,
     is_udp: bool,
     step_aside: impl FnMut(u16) -> bool,
 ) -> Result<(OwnedFd, bool), (io::Error, bool)> {
+    // Only a low TCP port needs the lookup; UDP has no destination filter
+    // on the shared wildcard, so a UDP alias keeps the plain error.
+    let lo0_alias = !is_udp && (1..1024).contains(&port) && is_lo0_alias(addr.ip());
     let bind = |a: SocketAddr, u: bool| {
-        let bind_lo0 = addr.ip().is_loopback() && a.ip().is_unspecified();
+        let bind_lo0 = (addr.ip().is_loopback() || lo0_alias) && a.ip().is_unspecified();
         bind_socket_on_if(a, u, bind_lo0)
     };
-    bind_with_macos_low_loopback_detail(addr, port, is_udp, cfg!(target_os = "macos"), bind, step_aside)
+    bind_with_macos_low_loopback_detail(addr, port, is_udp, cfg!(target_os = "macos"), lo0_alias, bind, step_aside)
 }
 
 #[cfg(test)]
@@ -1575,6 +1637,7 @@ fn bind_with_macos_low_loopback_detail<T>(
     port: u16,
     is_udp: bool,
     is_macos: bool,
+    lo0_alias: bool,
     mut bind: impl FnMut(SocketAddr, bool) -> io::Result<T>,
     mut step_aside: impl FnMut(u16) -> bool,
 ) -> Result<(T, bool), (io::Error, bool)> {
@@ -1595,10 +1658,12 @@ fn bind_with_macos_low_loopback_detail<T>(
         // `[::]:<port>` (#473). Fall back to the wildcard of the same family
         // (stepping the container-domain router aside on AddrInUse via
         // `try_bind`) and filter non-loopback peers in `accept_loop`/`udp_loop`.
+        // An IPv4 lo0 alias (`lo0_alias`, TCP only) takes the same path;
+        // `accept_loop` then keeps only connections dialed to the alias (#1534).
         Err(e)
             if is_macos
                 && e.kind() == io::ErrorKind::PermissionDenied
-                && addr.ip().is_loopback()
+                && (addr.ip().is_loopback() || (lo0_alias && !is_udp))
                 && (1..1024).contains(&port) =>
         {
             try_bind(wildcard_of(addr)).map(|s| (s, true)).map_err(|e| (e, true))
@@ -1616,7 +1681,7 @@ fn bind_with_macos_low_loopback_with<T>(
     bind: impl FnMut(SocketAddr, bool) -> io::Result<T>,
     step_aside: impl FnMut(u16) -> bool,
 ) -> io::Result<(T, bool)> {
-    bind_with_macos_low_loopback_detail(addr, port, is_udp, is_macos, bind, step_aside).map_err(|(e, _)| e)
+    bind_with_macos_low_loopback_detail(addr, port, is_udp, is_macos, false, bind, step_aside).map_err(|(e, _)| e)
 }
 
 /// Result of attempting Linux-host kernel DNAT publication for a container's
@@ -2015,8 +2080,15 @@ fn start_checked(
         fw.wake.push(wake_w);
         let vm = vm.clone();
         let container_port = b.container_port;
+        // A lo0 alias served by the wildcard fallback (#1534): keep only
+        // connections dialed to that alias.
+        let only_dest = rep_ip
+            .as_deref()
+            .filter(|_| loopback_only)
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
         fw.threads.push(std::thread::Builder::new().name(format!("kiri-port-{port}")).spawn(move || {
-            accept_loop(&listener, &wake_r, &vm, target_ip, container_port, nat, loopback_only);
+            accept_loop(&listener, &wake_r, &vm, target_ip, container_port, nat, loopback_only, only_dest);
         })?);
         if let Some(ip) = rep_ip {
             fw.bound.push((b, ip, port));
@@ -2228,7 +2300,17 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
     })
 }
 
-fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], port: u16, nat: Option<SocketAddr>, loopback_only: bool) {
+#[allow(clippy::too_many_arguments)]
+fn accept_loop(
+    listener: &TcpListener,
+    wake: &OwnedFd,
+    vm: &Arc<VmLink>,
+    ip: [u8; 4],
+    port: u16,
+    nat: Option<SocketAddr>,
+    loopback_only: bool,
+    only_dest: Option<IpAddr>,
+) {
     loop {
         let mut fds = [
             libc::pollfd {
@@ -2253,8 +2335,8 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
             return; // the container stopped
         }
         while let Ok((client, from)) = listener.accept() {
-            if !peer_allowed_for_listener(from, loopback_only)
-                || (loopback_only && !client.local_addr().is_ok_and(|a| peer_allowed(a.ip(), true)))
+            if !conn_allowed(from.ip(), client.local_addr().ok().map(|a| a.ip()), loopback_only, only_dest)
+                || (only_dest.is_none() && !peer_allowed_for_listener(from, loopback_only))
             {
                 continue;
             }
@@ -7715,6 +7797,59 @@ Wireless LAN adapter Wi-Fi:\r\n\
             assert!(!super::peer_allowed(ip, true), "non-loopback {remote} must be rejected under loopback_only");
             assert!(super::peer_allowed(ip, false), "non-loopback {remote} must be allowed when not loopback_only");
         }
+    }
+
+    #[test]
+    fn macos_low_port_lo0_alias_falls_back_to_wildcard_for_tcp_only() {
+        use std::io;
+        use std::net::SocketAddr;
+
+        let alias: SocketAddr = "192.168.20.1:80".parse().unwrap();
+        let eacces_on_alias = |a: SocketAddr, _| if a == alias { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { Ok(a) };
+
+        // TCP on a lo0 alias: EACCES -> 0.0.0.0:80, restricted.
+        let (bound, restricted) =
+            super::bind_with_macos_low_loopback_detail(alias, 80, false, true, true, eacces_on_alias, |_| false).unwrap();
+        assert_eq!(bound, "0.0.0.0:80".parse::<SocketAddr>().unwrap());
+        assert!(restricted);
+
+        // UDP on a lo0 alias keeps the error: no destination filter there.
+        let err = super::bind_with_macos_low_loopback_detail(alias, 80, true, true, true, eacces_on_alias, |_| false).unwrap_err();
+        assert_eq!(err.0.kind(), io::ErrorKind::PermissionDenied);
+
+        // An address not on lo0 (a LAN address) keeps the error.
+        let err = super::bind_with_macos_low_loopback_detail(alias, 80, false, true, false, eacces_on_alias, |_| false).unwrap_err();
+        assert_eq!(err.0.kind(), io::ErrorKind::PermissionDenied);
+
+        // Not macOS: no fallback.
+        let err = super::bind_with_macos_low_loopback_detail(alias, 80, false, false, true, eacces_on_alias, |_| false).unwrap_err();
+        assert_eq!(err.0.kind(), io::ErrorKind::PermissionDenied);
+
+        // A high port binds the alias directly; nothing changes.
+        let high: SocketAddr = "192.168.20.1:8080".parse().unwrap();
+        let (bound, restricted) =
+            super::bind_with_macos_low_loopback_detail(high, 8080, false, true, true, |a, _| Ok::<_, io::Error>(a), |_| false).unwrap();
+        assert_eq!(bound, high);
+        assert!(!restricted);
+    }
+
+    #[test]
+    fn conn_allowed_filters_lo0_alias_fallback_by_destination() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let alias = Some(ip("192.168.20.1"));
+        // Dialed the alias: allowed, whatever lo0 source the kernel picked.
+        assert!(super::conn_allowed(ip("192.168.20.1"), Some(ip("192.168.20.1")), true, alias));
+        assert!(super::conn_allowed(ip("127.0.0.1"), Some(ip("::ffff:192.168.20.1")), true, alias));
+        // Dialed another lo0 address on the same port: dropped.
+        assert!(!super::conn_allowed(ip("127.0.0.1"), Some(ip("127.0.0.1")), true, alias));
+        assert!(!super::conn_allowed(ip("192.168.20.2"), Some(ip("192.168.20.2")), true, alias));
+        // Unknown local address: dropped.
+        assert!(!super::conn_allowed(ip("192.168.20.1"), None, true, alias));
+        // No alias: the #473 rules are unchanged.
+        assert!(super::conn_allowed(ip("127.0.0.1"), Some(ip("127.0.0.1")), true, None));
+        assert!(!super::conn_allowed(ip("192.168.1.10"), Some(ip("127.0.0.1")), true, None));
+        assert!(!super::conn_allowed(ip("127.0.0.1"), Some(ip("192.168.1.10")), true, None));
+        assert!(super::conn_allowed(ip("192.168.1.10"), Some(ip("192.168.1.10")), false, None));
     }
 
     #[test]
