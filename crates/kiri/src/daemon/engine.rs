@@ -7480,12 +7480,13 @@ impl Engine {
                 }
                 n
             }
-            None => loop {
-                let n = super::names::random();
-                if !st.containers.values().any(|c| c.name == n) {
-                    break n;
-                }
-            },
+            // A few draws, then the short id, as Docker does: once every
+            // generated name is taken, drawing until one is free never ends.
+            None => (0..6)
+                .map(|_| super::names::random())
+                .chain([id[..12].to_owned()])
+                .find(|n| !st.containers.values().any(|c| &c.name == n))
+                .unwrap_or_else(|| id.clone()),
         };
         if spec.process_label.is_empty() && spec.mount_label.is_empty() {
             let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
@@ -16129,6 +16130,57 @@ mod records_tests {
             "first"
         );
         close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// With every generated name taken, an unnamed create still gets a name
+    /// (the short id, as Docker falls back to) instead of drawing forever with
+    /// the state lock held.
+    #[test]
+    fn an_unnamed_create_is_named_when_every_generated_name_is_taken() {
+        let root = std::env::temp_dir().join(format!("kiri-records-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let spec = || -> Spec {
+            serde_json::from_value(serde_json::json!({
+                "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap()
+        };
+        let engine = boot(&root);
+        let id = engine.create(None, spec(), &image()).unwrap();
+        let name = engine.lock().containers[&id].name.clone();
+        assert!(name.contains('_') && name != id[..12], "{name}");
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
+        engine.save();
+        drop(engine);
+        let seed: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
+        let mut taken = std::collections::BTreeSet::new();
+        for _ in 0..200_000 {
+            taken.insert(super::super::names::random());
+        }
+        let records: Vec<serde_json::Value> = taken
+            .iter()
+            .map(|name| {
+                let mut r = seed[0].clone();
+                r["id"] = random_hex(32).into();
+                r["name"] = name.as_str().into();
+                r
+            })
+            .collect();
+        std::fs::write(root.join("containers.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+        let engine = boot(&root);
+        assert_eq!(engine.lock().containers.len(), taken.len());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e = engine.clone();
+        std::thread::spawn(move || tx.send(e.create(None, spec(), &image())));
+        let id = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("an unnamed create with every name taken did not return").unwrap();
+        let name = engine.lock().containers[&id].name.clone();
+        assert_eq!(name, id[..12]);
+        assert!(!taken.contains(&name));
+        drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
 }
