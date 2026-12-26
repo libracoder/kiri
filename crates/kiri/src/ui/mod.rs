@@ -1324,7 +1324,7 @@ fn star_unsaved(e: &std::io::Error) {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -3295,9 +3295,6 @@ mod tests {
         super::set_pref("forgeSnoozeUntil", 1700000000000u64.into());
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
-        // The sidebar's "Kiri Forge is out" card stays closed once its × is pressed.
-        super::set_pref("forgeOutClosed", true.into());
-        assert_eq!(super::prefs()["forgeOutClosed"], true);
         // Start at sign-in and Stop engine on quit persist in ui.json.
         assert_eq!(super::prefs()["stopOnQuit"], false);
         super::set_pref("stopOnQuit", true.into());
