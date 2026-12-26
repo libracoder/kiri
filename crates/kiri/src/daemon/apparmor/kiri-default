@@ -37,6 +37,12 @@ profile kiri-default flags=(attach_disconnected, mediate_deleted) {
   signal (send, receive) peer=kiri-default//&unconfined,
   signal (send) set=("exists"),
   ptrace (trace, read, tracedby, readby) peer=kiri-default,
+  # The engine opens /proc/<pid>/ns/* of a container to start an exec in it.
+  # Processes outside any profile may do that without a rule on a plain
+  # host, but not inside an LXC container: its AppArmor namespace stacks the
+  # LXC profile on "unconfined", so the kernel asks this profile, and every
+  # exec there was refused (#1556). A container gains nothing toward them.
+  ptrace (tracedby, readby) peer=unconfined,
   ptrace (trace, read, tracedby, readby) peer=kiri-default//&unconfined,
 
   # The mount table stays as the engine left it.

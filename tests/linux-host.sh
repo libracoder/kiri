@@ -69,6 +69,19 @@ t distribution '"mediaType":"application/vnd.oci.image.index.v1+json"' "curl -s 
 # An engine in a container may not load AppArmor policy: it says so once
 # and its containers start as before, unconfined.
 t apparmor-in-container "absent ran" "docker info --format '{{.SecurityOptions}}' | grep -q apparmor && printf 'listed ' || printf 'absent '; docker run --rm --security-opt apparmor=kiri-no-such-profile alpine echo ran"
+# `kiri machine` against this engine: a shell with a terminal, and a home on
+# the machine's own disk for a user who is not root (root's is there anyway).
+# That user reaches the engine's socket, as the kiri group's members do.
+for f in pty-run.py machine-home-local.sh apparmor-namespace.sh; do $D cp "$(dirname "$0")/lib/$f" "$N":/"$f" >/dev/null; done
+t machine-shell-tty "/dev/pts/0 0" "/opt/kiri/kiri machine create lh-m --image alpine:latest >/dev/null && echo \$(python3 /pty-run.py /opt/kiri/kiri machine shell lh-m -- sh -c 'tty; id -u' </dev/null | tr -d '\\r'); /opt/kiri/kiri machine delete lh-m >/dev/null"
+t machine-home-local "fs=own owner=me case=one,two start=home folder=seen,kept restart=one,two" "adduser -D lh-user 2>/dev/null; chmod 711 /root /root/.kiri /root/.kiri/run; chmod 666 /root/.kiri/run/docker.sock; su lh-user -c 'KIRI_SOCKET=/root/.kiri/run/docker.sock sh /machine-home-local.sh /opt/kiri/kiri alpine:latest lh-mh'; chmod 660 /root/.kiri/run/docker.sock"
+# In an LXC container AppArmor kept the engine out of its own containers, so
+# every exec, and with it `kiri machine shell`, was refused (#1556).
+AA=$($D exec "$N" sh -c 'export DOCKER_HOST=unix:///root/.kiri/run/docker.sock; [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" != Y ] || apk add -q apparmor util-linux util-linux-misc iproute2 >/dev/null 2>&1; sh /apparmor-namespace.sh /opt/kiri/kiri alpine:latest' 2>&1 | tr -d '\r')
+case $AA in
+  skip:*) echo "  SKIP machine-shell-apparmor-namespace: ${AA#skip: }" ;;
+  *) check machine-shell-apparmor-namespace "profile=kiri-default uid=0 tty=/dev/pts/0" "$AA" ;;
+esac
 # A copy into a created container, then its start, mounts the same upper
 # dir twice in a row: kernels with overlayfs index on (Arch) refused the
 # second with EBUSY (#227). A renamed directory must survive a commit.

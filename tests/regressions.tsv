@@ -1148,3 +1148,22 @@ crates/kiri/src/guest.rs::hello_handshake_times_out_on_silent_or_partial_peer	#1
 crates/kiri/src/daemon/engine.rs::stale_agent_generation_event_is_ignored	#1439	delayed Event::Lost callbacks from a retired sleeping VM must not affect a replacement agent VM generation
 crates/kiri/src/plugins/bundle.rs::a_slow_plugin_download_finishes_and_a_silent_one_stops	#1648	a plugin download that was still arriving was cut off after 30 seconds, so a plugin could not be added on a slow network
 tests/ui/plugins.js	#1648	the add-plugin box looked frozen while a plugin downloaded or started: nothing moved and its text never changed
+machine-shell-apparmor-namespace	#1556	in an LXC container with AppArmor, kiri-default refused the engine's own look at a container's namespaces, so every exec failed and kiri machine shell said only "unable to upgrade to tcp, received 500"
+crates/kiri/src/daemon/apparmor.rs::the_profile_is_kiris_own_and_complete	#1556	kiri-default had no ptrace (tracedby, readby) rule for unconfined processes, which an LXC container's stacked AppArmor label needs
+crates/kiri/src/daemon/api.rs::an_attached_exec_that_cannot_start_says_why_on_its_stream	#1556	an attached exec that could not start was answered with a 500, whose reason the docker CLI drops, instead of on its stream as Docker does
+crates/kiri/src/machine.rs::create_says_why_no_command_runs_in_the_machine	#1556	kiri machine create said "exec: HTTP 500" when no command could run in the new machine, without the reason
+machine-shell-tty	#1556	kiri machine shell with a terminal could not open a shell and gave no reason
+machine-home-local	#976	a machine's home was always the host's shared folder, where files whose names differ only in case overwrite each other on a Mac
+crates/kiri/src/machine.rs::local_home_step_is_safe_to_run_again	#976	the --home local step runs on every start of a machine and must neither replace an existing home nor leave a half-made one
+machine-shell-env	#976	kiri machine shell did not export USER and LOGNAME, breaking tools that expect them
+machine-shell-stopped	#1556	kiri machine shell on a stopped machine printed raw Docker errors instead of telling the user to start it
+machine-shell-missing	#1556	kiri machine shell on a missing machine printed raw Docker errors instead of "no such machine"
+machine-bad-flag	#976	kiri machine create silently ignored misspelled or --flag=value options
+crates/kiri/src/machine.rs::parse_create_args_supports_equals_and_rejects_bad_flags	#976	kiri machine create must parse --distro=/--image= and reject unknown flags, missing values, unknown distros, and conflicting --distro + --image
+crates/kiri/src/machine.rs::systemd_init_survives_offline_sudo_install	#976	kiri machine create --systemd failed PID 1 under set -e when the background sudo install failed offline
+crates/kiri/src/machine.rs::create_with_cleans_up_orphan_container_on_start_or_setup_failure	#1556	failed kiri machine create left an orphan container blocking retries
+crates/kiri/src/machine.rs::shell_quoting_protects_special_usernames_and_paths	#976	usernames and paths in machine init and shell probe must be POSIX-quoted
+crates/kiri/src/machine.rs::shell_exec_args_passes_user_and_logname	#976	kiri machine shell must pass USER and LOGNAME alongside HOME
+crates/kiri/src/machine.rs::machine_state_and_lifecycle_return_clear_errors	#1556	kiri machine shell/start/stop/delete must return machine-level errors for missing or stopped machines
+crates/kiri/src/machine.rs::shell_probe_falls_back_to_home_when_cwd_missing_in_machine	#976	kiri machine shell must fall back to HOME when host cwd does not exist inside the machine
+crates/kiri/src/wsl.rs::windows_machine_shell_validates_name_label_and_running_state	#1556	Windows kiri machine shell bypassed machine name, label, and running-state checks before docker exec

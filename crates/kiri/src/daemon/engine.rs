@@ -11735,6 +11735,8 @@ fn exec_start_error(e: io::Error) -> Error {
         || why.starts_with("unable to start container process: ")
     {
         Error::BadRequest(why)
+    } else if why.contains("container ") && why.ends_with(" is not running") {
+        Error::Conflict(why)
     } else {
         Error::Io(e)
     }
@@ -14550,14 +14552,17 @@ mod start_exit_tests {
     }
 
     /// An exec whose user names no entry is refused as Docker refuses it,
-    /// with a 400 (#1121); any other failure to start stays a 500.
+    /// with a 400 (#1121); a stopped container is a 409 Conflict; any other
+    /// failure to start stays a 500.
     #[test]
     fn an_exec_with_an_unknown_user_is_a_bad_request() {
         let err = |m: &str| super::exec_start_error(std::io::Error::other(m.to_owned()));
         assert!(matches!(err("unable to find user nosuchuser: no matching entries in passwd file"), super::Error::BadRequest(m) if m == "unable to find user nosuchuser: no matching entries in passwd file"));
         assert!(matches!(err("unable to find group g: no matching entries in group file"), super::Error::BadRequest(_)));
         assert!(matches!(err("unable to start container process: exec: \"nope\": executable file not found in $PATH"), super::Error::BadRequest(_)));
-        assert!(matches!(err("exec in c1: container c1 is not running"), super::Error::Io(_)));
+        assert!(matches!(err("unable to start container process: exec: \"service is not running\": executable file not found in $PATH"), super::Error::BadRequest(_)));
+        assert!(matches!(err("exec in c1: container c1 is not running"), super::Error::Conflict(_)));
+        assert!(matches!(err("exec in c1: broken pipe"), super::Error::Io(_)));
     }
 
     /// `docker exec -u` is refused when the exec is made, as Docker refuses
