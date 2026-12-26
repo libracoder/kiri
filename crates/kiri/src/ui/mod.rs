@@ -599,7 +599,9 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
             if path.is_empty() {
                 body["id"] = serde_json::json!(dir_id);
             }
-            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+            // The engine answers once the bundle is downloaded: it, not the window, decides when one has stalled.
+            let wait = crate::plugins::bundle::DOWNLOAD_LIMIT + std::time::Duration::from_secs(60);
+            let ev = match client::request_within("POST", "/kiri/plugins/prompt", Some(&body), wait) {
                 Ok(r) if r.ok() => serde_json::json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path, "id": dir_id }),
                 Ok(r) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
                 Err(e) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1648 UI: Plugins, adding a plugin shows it is still working, and a slow download finishes (unreleased)
+- Fixes: no issue (nothing moved in the box while a plugin downloaded or started; a download still arriving was cut off after 30 seconds, and the macOS and Linux windows stopped waiting for the engine after two minutes)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/plugins.js`, `crates/kiri/src/plugins/bundle.rs::a_slow_plugin_download_finishes_and_a_silent_one_stops`
+
 ### #1570 Networking: connecting a stopped container to its network again succeeds, as with Docker (unreleased)
 - Fixes: #1569 (`network connect` to a network the container was already on answered 409 for a created or exited container too, where Docker succeeds and changes nothing, so Testcontainers `exposeHostPorts` failed)
 - Caused: none known
