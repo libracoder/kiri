@@ -958,6 +958,22 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     Some(pid) => kiri_proto::encode_listening(&mut out, &net::listening(pid)),
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
+                // The containers in the VM's own network namespace, each
+                // with its cgroup: what the holder of a socket is looked up in.
+                Ok(Msg::HostListenQuery) => {
+                    let shared: Vec<(libc::pid_t, String, std::path::PathBuf)> = procs
+                        .iter()
+                        .filter(|(_, p)| p.run.container.is_none() && p.exited.is_none() && p.run.netns == 0 && !p.run.joins_netns)
+                        .filter_map(|(pid, p)| p.run.cgroup().map(|c| (*pid, p.run.id.clone(), c.to_path_buf())))
+                        .collect();
+                    let lines = if shared.is_empty() {
+                        Vec::new()
+                    } else {
+                        let containers: Vec<_> = shared.iter().map(|(_, id, cgroup)| (id.clone(), cgroup.clone())).collect();
+                        net::host_listeners(&containers)
+                    };
+                    kiri_proto::encode_host_listening(&mut out, &lines);
+                }
                 Ok(Msg::NetAttach { id, ifname, net: n }) => match netns_pid(procs, id) {
                     Some(pid) => {
                         let num: u32 = ifname.strip_prefix("eth").and_then(|v| v.parse().ok()).unwrap_or(1);

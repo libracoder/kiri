@@ -5,6 +5,7 @@
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -415,8 +416,16 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             return reply(w, super::usb::detach(p.strip_prefix("/kiri/usb/").unwrap_or_default()), 200);
         }
         ("POST", "/kiri/resources") => {
-            engine.sync_vmm_if_asleep();
-            return reply(w, set_resources(req, engine).map(|()| resources(engine)), 200);
+            let saved = set_resources(req, engine);
+            if saved.is_ok() {
+                engine.sync_vmm_if_asleep();
+                // A changed `host_network_ports` (#1405) applies to running
+                // containers now, not at the next round. A bind from the
+                // previous round must not be installed after the change.
+                engine.note_host_network_ports_changed();
+                engine.reconcile_host_network_ports();
+            }
+            return reply(w, saved.map(|()| resources(engine)), 200);
         }
         ("POST", p) if p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/ports")).is_some_and(|id| !id.is_empty()) => {
             let id = p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/ports")).unwrap_or_default();
@@ -1742,7 +1751,22 @@ fn resources(engine: &Engine) -> Value {
         };
         nested_virtualization_payload(&mut v, kvm, kvm, kvm, reason, false, true);
     }
+    host_network_ports_payload(&mut v, e::host_network_ports(), e::host_network_ports_env().is_some(), !cfg!(target_os = "macos"));
     v
+}
+
+/// Which ports of `--network host` containers reach the Mac's localhost for
+/// Settings → Resources (#1405): the setting as it reads, whether an
+/// environment variable sets it in place of the page, and that it is for
+/// macOS only (a Linux host shares its network with such a container).
+fn host_network_ports_payload(v: &mut Value, setting: super::ports::HostNetworkPorts, env_override: bool, readonly: bool) {
+    v["host_network_ports"] = json!(setting.to_string());
+    if env_override {
+        v["host_network_ports_env"] = json!(true);
+    }
+    if readonly {
+        v["host_network_ports_readonly"] = json!(true);
+    }
 }
 
 /// The swap the VM boots with next, what it has now, and the most it may have.
@@ -2033,15 +2057,36 @@ fn save_resources(
         }
         out["nested_virtualization"] = json!(enabled);
     }
+    // Left out, the saved setting stays (#1405).
+    if let Some(val) = body.get("host_network_ports").filter(|v| !v.is_null()) {
+        let raw = val.as_str().ok_or_else(|| Error::BadRequest(HOST_NETWORK_PORTS_HELP.to_owned()))?;
+        let setting = super::ports::host_network_ports_for(Some(raw));
+        if setting == super::ports::HostNetworkPorts::Off && !super::ports::host_network_ports_is_off(raw) {
+            return Err(Error::BadRequest(format!("host_network_ports is {raw:?}: {HOST_NETWORK_PORTS_HELP}")));
+        }
+        out["host_network_ports"] = json!(setting.to_string());
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(Error::Io)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // Two saves at once (a Settings change alongside another) must not
+    // fight over one temp file: one rename would leave the next write with
+    // ENOENT. A per-save name follows gpu_bridge.rs's pattern.
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     std::fs::write(&tmp, out.to_string()).and_then(|()| std::fs::rename(&tmp, path)).map_err(Error::Io)
 }
 
 fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    // Kiri's own: bring the ports of `--network host` containers in line with
+    // what they listen on now (#1405), rather than wait for the next round.
+    if body["auto"].as_bool() == Some(true) {
+        engine.resolve(id)?;
+        engine.reconcile_host_network_ports();
+        return Ok(Value::Null);
+    }
     let mut ports = Vec::new();
     for p in body["ports"].as_array().into_iter().flatten() {
         let container_port = p["container_port"].as_u64().filter(|v| (1..=65535).contains(v)).ok_or_else(|| Error::BadRequest("container_port must be 1 to 65535".into()))? as u16;
@@ -2055,6 +2100,9 @@ fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
     engine.set_ports(id, ports)?;
     Ok(Value::Null)
 }
+
+/// What `host_network_ports` takes, in a POST /kiri/resources error.
+const HOST_NETWORK_PORTS_HELP: &str = "host_network_ports must be \"off\", \"all\", or ports separated by commas, as \"8080,9000\"";
 
 /// Kiri's own: a container's whole environment, `NAME=value` each. A running
 /// container restarts with it; its files are kept.
@@ -4378,15 +4426,12 @@ fn exposed_ports(body: &Value, image_cfg: &Value) -> Vec<String> {
     ports
 }
 
-/// What is published right now: Docker's `Ports` list for `ps`.
-fn ports_list(c: &Container) -> Value {
-    let Some(fw) = &c.forwards else { return json!([]) };
-    Value::Array(
-        fw.bound
-            .iter()
-            .map(|(b, ip, port)| json!({"IP": ip, "PrivatePort": b.container_port, "PublicPort": port, "Type": b.proto}))
-            .collect(),
-    )
+/// What is published right now: Docker's `Ports` list for `ps`, with the
+/// ports the engine forwards for a `--network host` container (#1405).
+fn ports_list(c: &Container, forwarded: &[(super::ports::Binding, String, u16)]) -> Value {
+    let own = c.forwards.as_ref().map_or(&[][..], |fw| fw.bound.as_slice());
+    let both = own.iter().chain(forwarded).map(|(b, ip, port)| json!({"IP": ip, "PrivatePort": b.container_port, "PublicPort": port, "Type": b.proto})).collect::<Vec<_>>();
+    Value::Array(both)
 }
 
 /// What `-p` asked for, as Docker's inspect keeps it in HostConfig: the
@@ -4417,9 +4462,17 @@ fn inspect_exposed(ports: &[super::ports::Binding], exposed: &[String]) -> Value
     if m.is_empty() { Value::Null } else { Value::Object(m) }
 }
 
-/// Docker's `NetworkSettings.Ports` map for inspect and `docker port`.
-fn ports_map(c: &Container) -> Value {
-    let bound: &[(super::ports::Binding, String, u16)] = c.forwards.as_ref().map_or(&[], |fw| &fw.bound);
+/// Docker's `NetworkSettings.Ports` map for inspect and `docker port`, with
+/// the ports the engine forwards for a `--network host` container (#1405).
+fn ports_map(c: &Container, forwarded: &[(super::ports::Binding, String, u16)]) -> Value {
+    let own = c.forwards.as_ref().map_or(&[][..], |fw| fw.bound.as_slice());
+    let both: Vec<(super::ports::Binding, String, u16)>;
+    let bound: &[(super::ports::Binding, String, u16)] = if forwarded.is_empty() {
+        own
+    } else {
+        both = own.iter().chain(forwarded).cloned().collect();
+        &both
+    };
     // Docker lists the exposed ports only while the container has its own
     // network endpoint: running, and not on host, none or another's network.
     let mode = c.spec.network_mode.as_str();
@@ -5396,7 +5449,7 @@ fn container_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
     engine.with(&id, |c| {
         let net = engine.lock_net();
         let networks = net.all();
-        let mut v = inspect(c, networks, &anon_vols);
+        let mut v = inspect(c, networks, &anon_vols, &engine.host_network_ports_bound(&id));
         if !exec_ids.is_empty() {
             v["ExecIDs"] = json!(exec_ids);
         }
@@ -5638,7 +5691,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             "KiriOOMKilled": c.oom_killed,
             "KiriVmStopped": c.vm_stopped,
             "KiriStoppedByUser": c.stopped_by_user,
-            "Ports": ports_list(c),
+            "Ports": ports_list(c, &engine.host_network_ports_bound(&c.id)),
             "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
             "HostConfig": {"NetworkMode": c.spec.network_mode},
             "NetworkSettings": {"Networks": endpoints(c, networks)},
@@ -5677,7 +5730,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(Value::Array(rows))
 }
 
-fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]) -> Value {
+fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String], forwarded: &[(super::ports::Binding, String, u16)]) -> Value {
     let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| time::ZERO.to_owned(), time::rfc3339);
     let argv = c.argv();
     let mut v = json!({
@@ -5758,7 +5811,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
             "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
         },
-        "NetworkSettings": network_settings(c, nets),
+        "NetworkSettings": network_settings(c, nets, forwarded),
         "Mounts": c.spec.mount_info,
     });
     v["ExecIDs"] = Value::Null;
@@ -5787,7 +5840,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
     v
 }
 
-fn network_settings(c: &Container, nets: &[super::network::Network]) -> Value {
+fn network_settings(c: &Container, nets: &[super::network::Network], forwarded: &[(super::ports::Binding, String, u16)]) -> Value {
     // Another container's namespace: nothing of its own, as Docker shows it.
     if c.spec.network_mode.starts_with("container:") || c.spec.left_all_networks {
         return json!({"IPAddress": "", "IPPrefixLen": 0, "MacAddress": "", "Ports": {}, "Networks": {}});
@@ -5812,7 +5865,7 @@ fn network_settings(c: &Container, nets: &[super::network::Network]) -> Value {
         let (xip6, xprefix6, xgateway6) = v6(&x.name, c.extra_ip6s.iter().find(|(n, _)| *n == x.name).map(|(_, a)| *a));
         networks.insert(x.name.clone(), json!({"IPAddress": ip, "IPPrefixLen": prefix, "IPAMConfig": ipam_config(&x.ipv4_address, &x.ipv6_address), "Aliases": x.aliases, "NetworkID": "", "MacAddress": x.mac_address, "GlobalIPv6Address": xip6, "GlobalIPv6PrefixLen": xprefix6, "IPv6Gateway": xgateway6}));
     }
-    json!({"IPAddress": ip, "IPPrefixLen": prefix_of(&c.spec.network_mode, !ip.is_empty()), "MacAddress": c.spec.mac_address, "GlobalIPv6Address": ip6, "GlobalIPv6PrefixLen": prefix6, "IPv6Gateway": gateway6, "Ports": ports_map(c), "Networks": networks})
+    json!({"IPAddress": ip, "IPPrefixLen": prefix_of(&c.spec.network_mode, !ip.is_empty()), "MacAddress": c.spec.mac_address, "GlobalIPv6Address": ip6, "GlobalIPv6PrefixLen": prefix6, "IPv6Gateway": gateway6, "Ports": ports_map(c, forwarded), "Networks": networks})
 }
 
 /// Docker's state word: `paused` is a running container that is frozen.
@@ -10744,7 +10797,7 @@ mod network_option_tests {
         );
         let cid = super::create(&create_req, &engine).unwrap()["Id"].as_str().unwrap().to_owned();
         let inspected = engine
-            .with(&cid, |c| super::inspect(c, &[], &[]))
+            .with(&cid, |c| super::inspect(c, &[], &[], &[]))
             .unwrap();
         assert_eq!(inspected["HostConfig"]["CpuQuota"], -1);
         assert_eq!(inspected["HostConfig"]["CpuPeriod"], 0);
@@ -12339,7 +12392,7 @@ mod leave_first_network_tests {
         let names = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         let networks: Vec<super::super::network::Network> = engine.lock_net().all().to_vec();
         assert_eq!(names(&container_inspect(&engine, &id).unwrap()["NetworkSettings"]["Networks"]), ["probe-net"]);
-        assert_eq!(names(&engine.with(&id, |c| network_settings(c, &networks)).unwrap()["Networks"]), ["probe-net"]);
+        assert_eq!(names(&engine.with(&id, |c| network_settings(c, &networks, &[])).unwrap()["Networks"]), ["probe-net"]);
         let filter_has = |net: &str| {
             let filters = format!(r#"{{"network":["{net}"]}}"#);
             let req = Request::internal("GET", "/containers/json", &[("all", "1"), ("filters", &filters)], Vec::new());
@@ -12349,7 +12402,7 @@ mod leave_first_network_tests {
         assert!(!filter_has("bridge"));
         engine.disconnect("probe-net", &id).unwrap();
         assert!(names(&container_inspect(&engine, &id).unwrap()["NetworkSettings"]["Networks"]).is_empty());
-        assert!(names(&engine.with(&id, |c| network_settings(c, &networks)).unwrap()["Networks"]).is_empty());
+        assert!(names(&engine.with(&id, |c| network_settings(c, &networks, &[])).unwrap()["Networks"]).is_empty());
         assert!(!filter_has("probe-net"));
         assert!(!filter_has("none"));
         assert!(engine.network_members("none").is_empty());
@@ -12385,6 +12438,65 @@ mod leave_first_network_tests {
 #[cfg(test)]
 mod resources_disk_tests {
     use super::*;
+
+    /// #1405: `host_network_ports` is saved as written (`off`, `all`, or the
+    /// ports), kept when a later save leaves it out, and refused when it is
+    /// none of these. The page is told when it is set by the environment or
+    /// is for macOS only.
+    #[test]
+    fn host_network_ports_are_saved_kept_and_checked() {
+        let dir = std::env::temp_dir().join(format!("kiri-res-hostnet-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("vm.json");
+        let save = |extra: Value| {
+            let mut body = json!({"cpus": 4, "memory_mib": 8192});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            save_resources(body.to_string().as_bytes(), &path, 12, 32768, None, None, None, None).map(|()| std::fs::read_to_string(&path).unwrap())
+        };
+        assert_eq!(save(json!({"host_network_ports": "all"})).unwrap(), r#"{"cpus":4,"host_network_ports":"all","memory_mib":8192}"#);
+        assert_eq!(save(json!({"host_network_ports": "9000, 8080,8080"})).unwrap(), r#"{"cpus":4,"host_network_ports":"8080,9000","memory_mib":8192}"#);
+        assert!(save(json!({})).unwrap().contains(r#""host_network_ports":"8080,9000""#), "left out, the setting stays");
+        assert!(save(json!({"host_network_ports": "off"})).unwrap().contains(r#""host_network_ports":"off""#));
+        for junk in [json!("nonsense"), json!(true), json!(["8080"])] {
+            match save(json!({"host_network_ports": junk})) {
+                Err(Error::BadRequest(msg)) => assert!(msg.starts_with("host_network_ports"), "{msg}"),
+                other => panic!("expected BadRequest for {junk}, got {other:?}"),
+            }
+        }
+        let mut v = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, None);
+        host_network_ports_payload(&mut v, super::super::ports::HostNetworkPorts::Only([8080].into_iter().collect()), false, false);
+        assert_eq!((v["host_network_ports"].clone(), v["host_network_ports_env"].clone(), v["host_network_ports_readonly"].clone()), (json!("8080"), Value::Null, Value::Null));
+        host_network_ports_payload(&mut v, super::super::ports::HostNetworkPorts::All, true, true);
+        assert_eq!((v["host_network_ports"].clone(), v["host_network_ports_env"].clone(), v["host_network_ports_readonly"].clone()), (json!("all"), json!(true), json!(true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two Settings saves at once must not fight over one temp file.
+    #[test]
+    fn concurrent_resources_saves_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("kiri-res-concurrent-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("vm.json");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let body = json!({"cpus": 4, "memory_mib": 8192, "host_network_ports": format!("{}", 9000 + i)});
+                    save_resources(body.to_string().as_bytes(), &path, 12, 32768, None, None, None, None)
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        let last: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(last["cpus"], json!(4));
+        assert!(last["host_network_ports"].as_str().unwrap().starts_with("900"));
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp")), "no temp files left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn resources_payload_round_trip_and_disk_bounds() {

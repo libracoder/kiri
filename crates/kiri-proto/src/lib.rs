@@ -612,6 +612,14 @@ pub enum Msg<'a> {
     /// The container's `/proc/net/tcp` and `tcp6` lines in state LISTEN, as
     /// the kernel writes them.
     Listening(StrList<'a>),
+    /// Host → guest: the TCP sockets containers that share the VM's own
+    /// network namespace (`--network host`) listen on, each with its
+    /// container. Answered by `HostListening` or `Error`; an older agent
+    /// answers `Error`.
+    HostListenQuery,
+    /// `container id \t line` for each of those LISTEN sockets, the line as
+    /// `/proc/net/tcp` or `tcp6` writes it.
+    HostListening(StrList<'a>),
     /// Host → guest: where the USB devices passed through to the VM show
     /// up. Answered by `UsbNodes` or `Error`; an older agent answers `Error`.
     UsbNodesQuery,
@@ -1596,6 +1604,8 @@ pub mod kind {
     pub const REOPEN_LOG: u16 = 102;
     pub const RESUME: u16 = 103;
     pub const GUARD_PORTS: u16 = 104;
+    pub const HOST_LISTEN_QUERY: u16 = 105;
+    pub const HOST_LISTENING: u16 = 106;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1814,6 +1824,11 @@ pub fn encode_fs_events<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
 /// Encodes a `Listening` reply from the sender's lines.
 pub fn encode_listening<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
     frame(out, kind::LISTENING, |out| StrList::put_capped(out, lines, MAX_BODY));
+}
+
+/// Encodes a `HostListening` reply from the sender's `id \t line` lines.
+pub fn encode_host_listening<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
+    frame(out, kind::HOST_LISTENING, |out| StrList::put_capped(out, lines, MAX_BODY));
 }
 
 /// Encodes a `Retain` frame from the sender's ids.
@@ -2158,6 +2173,11 @@ impl Msg<'_> {
                 put_u32(o, lines.count);
                 o.extend_from_slice(lines.raw);
             }),
+            Msg::HostListenQuery => frame(out, kind::HOST_LISTEN_QUERY, |_| {}),
+            Msg::HostListening(lines) => frame(out, kind::HOST_LISTENING, |o| {
+                put_u32(o, lines.count);
+                o.extend_from_slice(lines.raw);
+            }),
             Msg::NetAttach { id, ifname, net } => frame(out, kind::NET_ATTACH, |o| {
                 put_str(o, id);
                 put_str(o, ifname);
@@ -2482,6 +2502,8 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::TOP => Msg::Top(r.list()?),
         kind::LISTEN_QUERY => Msg::ListenQuery { id: r.str()? },
         kind::LISTENING => Msg::Listening(r.list()?),
+        kind::HOST_LISTEN_QUERY => Msg::HostListenQuery,
+        kind::HOST_LISTENING => Msg::HostListening(r.list()?),
         kind::USB_NODES_QUERY => Msg::UsbNodesQuery,
         kind::USB_NODES => Msg::UsbNodes(r.list()?),
         kind::FS_EVENTS => Msg::FsEvents(r.list()?),
@@ -2963,6 +2985,7 @@ mod tests {
             kind::NET_DETACH,
             kind::PUBLISH,
             kind::LISTEN_QUERY,
+            kind::HOST_LISTEN_QUERY,
             kind::ROUTE,
             kind::UPLINK_QUERY,
             kind::USB_NODES_QUERY,
@@ -2995,6 +3018,7 @@ mod tests {
             kind::ACK,
             kind::INPUT_CONSUMED,
             kind::LISTENING,
+            kind::HOST_LISTENING,
             kind::UPLINK,
             kind::USAGE,
             kind::USB_NODES,
@@ -3017,7 +3041,7 @@ mod tests {
             cut[4..6].copy_from_slice(&k.to_le_bytes());
             assert!(!takes_no_reply(&cut), "kind {k} gets a reply");
         }
-        assert_eq!(seen.len(), 71, "every defined protocol kind must be classified");
+        assert_eq!(seen.len(), 73, "every defined protocol kind must be classified");
         assert!(!takes_no_reply(&[]), "a frame shorter than its header has no kind");
         assert!(!takes_no_reply(&[0u8; HEADER - 1]), "a partial header has no kind");
     }
@@ -3098,6 +3122,11 @@ mod tests {
         let Msg::Usage(lines) = decode(&buf).unwrap() else { panic!() };
         assert_eq!(lines.iter().collect::<Vec<_>>(), ["l 0a1b 4096", "c c1 0", "v data 12288"]);
         round(Msg::ListenQuery { id: "c1" });
+        round(Msg::HostListenQuery);
+        let mut buf = Vec::new();
+        encode_host_listening(&mut buf, &["c1\t   0: 00000000:1F90 00000000:0000 0A ..."][..]);
+        let Msg::HostListening(lines) = decode(&buf).unwrap() else { panic!() };
+        assert_eq!(lines.iter().collect::<Vec<_>>(), ["c1\t   0: 00000000:1F90 00000000:0000 0A ..."][..]);
         round(Msg::UsbNodesQuery);
         let mut buf = Vec::new();
         encode_usb_nodes(&mut buf, &["0\t/dev/ttyUSB0\tserial port", "0\t/dev/bus/usb/003/002\traw USB"]);

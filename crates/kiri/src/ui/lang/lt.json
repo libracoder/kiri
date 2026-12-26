@@ -2225,5 +2225,8 @@
   "GPU access": "GPU prieiga",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU perdavimui reikalingas Apple Silicon sistemoje macOS, WSL2 sistemoje Windows arba CDI palaikantis GPU sistemoje Linux.",
   "Filter GPU containers ({devices})": "Filtruoti GPU konteinerius ({devices})",
-  "General": "Bendra"
+  "General": "Bendra",
+  "Host network ports": "Pagrindinio kompiuterio tinklo prievadai",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Perduoda prievadus, kuriuos klausosi su {flag} paleistas konteineris, tiems patiems prievadams šio kompiuterio localhost'e, kaip tikisi Linux parašyti įrankiai. Šiame kompiuteryje naudojamas prievadas praleidžiamas, kol jis neužsilaisvins. Taikoma iš karto.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Nustatyta naudojant {var}. Perduoda prievadus, kuriuos klausosi su {flag} paleistas konteineris, tiems patiems prievadams šio kompiuterio localhost'e."
 }

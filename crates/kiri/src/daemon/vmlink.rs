@@ -36,6 +36,9 @@ pub enum Reply {
     ContainerStats(kiri_proto::ContainerStats),
     Top(Vec<String>),
     Listening(Vec<String>),
+    /// `container id \t LISTEN line` for the sockets `--network host`
+    /// containers hold in the VM's own network namespace.
+    HostListening(Vec<String>),
     UsbNodes(Vec<String>),
     Uplink([u8; 4], [u8; 4]),
     DiskUsage { in_use: u64, capacity: u64 },
@@ -475,6 +478,7 @@ impl Channel {
                     Ok(Msg::ContainerStats(s)) => Reply::ContainerStats(s),
                     Ok(Msg::Top(lines)) => Reply::Top(lines.iter().map(str::to_owned).collect()),
                     Ok(Msg::Listening(lines)) => Reply::Listening(lines.iter().map(str::to_owned).collect()),
+                    Ok(Msg::HostListening(lines)) => Reply::HostListening(lines.iter().map(str::to_owned).collect()),
                     Ok(Msg::UsbNodes(lines)) => Reply::UsbNodes(lines.iter().map(str::to_owned).collect()),
                     Ok(Msg::Uplink { ip, gateway }) => Reply::Uplink(ip, gateway),
                     Ok(Msg::DiskUsage { in_use, capacity }) => Reply::DiskUsage { in_use, capacity },
@@ -995,6 +999,25 @@ impl VmLink {
             Reply::Listening(lines) => Ok(lines),
             other => Err(io::Error::other(format!("expected Listening, got {other:?}"))),
         }
+    }
+
+    /// The LISTEN lines of every `--network host` container in the VM, by
+    /// container id; the VM's own listeners are left out. An older agent
+    /// answers `Error`.
+    pub fn host_listening(&self) -> io::Result<Vec<(String, Vec<String>)>> {
+        let lines = match self.call("HostListenQuery", |o| Msg::HostListenQuery.encode(o), None)? {
+            Reply::HostListening(lines) => lines,
+            other => return Err(io::Error::other(format!("expected HostListening, got {other:?}"))),
+        };
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for line in lines {
+            let Some((id, line)) = line.split_once('\t') else { continue };
+            match out.iter_mut().find(|(seen, _)| seen == id) {
+                Some((_, lines)) => lines.push(line.to_owned()),
+                None => out.push((id.to_owned(), vec![line.to_owned()])),
+            }
+        }
+        Ok(out)
     }
 
     /// `PORT\tPATH\tWHAT` for the nodes of the USB devices attached to the

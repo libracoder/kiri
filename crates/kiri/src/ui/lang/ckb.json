@@ -2225,5 +2225,8 @@
   "GPU access": "دەستگەیشتن بە GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "تێپەڕاندنی GPU پێویستی بە Apple Silicon لەسەر macOS، WSL2 لەسەر Windows، یان GPU ی پشتگیریکەری CDI لەسەر Linux هەیە.",
   "Filter GPU containers ({devices})": "فلتەرکردنی کۆنتەینەرەکانی GPU ({devices})",
-  "General": "گشتی"
+  "General": "گشتی",
+  "Host network ports": "پۆرتەکانی تۆڕی میواندار",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "پۆرتەکان کە کۆنتێنەرێک کە بە {flag} دەست پێدەکات گوێیان بۆ دەگرێت دەگوازێتەوە بۆ هەمان پۆرتەکان لە localhostی ئەم کۆمپیوتەرە، وەک چۆن ئامرازەکانی نوسراو بۆ لینوکس چاوەڕوانی دەکەن. پۆرتێک کە لەم کۆمپیوتەرە بەکاردەهێنرێت جێدەهێڵرێتەوە تاوەکوو بەتاڵ دەبێتەوە. دەستبەجێ جێبەجێ دەکرێت.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "بە {var} دیاریکراوە. پۆرتەکان کە کۆنتێنەرێک کە بە {flag} دەست پێدەکات گوێیان بۆ دەگرێت دەگوازێتەوە بۆ هەمان پۆرتەکان لە localhostی ئەم کۆمپیوتەرە."
 }

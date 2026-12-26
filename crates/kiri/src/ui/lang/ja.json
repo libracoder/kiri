@@ -2225,5 +2225,8 @@
   "GPU access": "GPU アクセス",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU パススルーには macOS では Apple Silicon、Windows では WSL2、Linux では CDI 対応 GPU が必要です。",
   "Filter GPU containers ({devices})": "GPU コンテナを絞り込む（{devices}）",
-  "General": "一般"
+  "General": "一般",
+  "Host network ports": "ホストネットワークのポート",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} で起動したコンテナが待ち受けるポートを、このコンピュータの localhost の同じポートに転送します。Linux 向けに書かれたツールが期待する動作です。このコンピュータで使用中のポートは、空くまで転送されません。すぐに適用されます。",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} で設定されています。{flag} で起動したコンテナが待ち受けるポートを、このコンピュータの localhost の同じポートに転送します。"
 }

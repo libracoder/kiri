@@ -2225,5 +2225,8 @@
   "GPU access": "Доступ до GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Для прокидання GPU потрібен Apple Silicon на macOS, WSL2 на Windows або GPU з підтримкою CDI на Linux.",
   "Filter GPU containers ({devices})": "Фільтрувати GPU-контейнери ({devices})",
-  "General": "Загальні"
+  "General": "Загальні",
+  "Host network ports": "Порти хостової мережі",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Переспрямовує порти, які слухає контейнер, запущений з {flag}, на ті самі порти localhost цього комп'ютера, як очікують інструменти, написані для Linux. Порт, зайнятий на цьому комп'ютері, пропускається, доки не звільниться. Застосовується одразу.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Задано змінною {var}. Переспрямовує порти, які слухає контейнер, запущений з {flag}, на ті самі порти localhost цього комп'ютера."
 }

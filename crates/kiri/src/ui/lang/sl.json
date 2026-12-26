@@ -2225,5 +2225,8 @@
   "GPU access": "Dostop do GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Posredovanje GPU zahteva Apple Silicon v macOS, WSL2 v Windows ali GPU s podporo CDI v Linuxu.",
   "Filter GPU containers ({devices})": "Filtriraj kontejnerje z GPU ({devices})",
-  "General": "Splošno"
+  "General": "Splošno",
+  "Host network ports": "Vrata gostiteljskega omrežja",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Posreduje vrata, na katerih posluša vsebnik, zagnan z {flag}, na ista vrata na localhost tega računalnika, kot pričakujejo orodja, napisana za Linux. Vrata, ki so na tem računalniku v uporabi, so izpuščena, dokler niso prosta. Uveljavi se takoj.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Nastavljeno z {var}. Posreduje vrata, na katerih posluša vsebnik, zagnan z {flag}, na ista vrata na localhost tega računalnika."
 }

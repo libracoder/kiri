@@ -2225,5 +2225,8 @@
   "GPU access": "GPU యాక్సెస్",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU పాస్‌త్రూకు macOS లో Apple Silicon, Windows లో WSL2 లేదా Linux లో CDI మద్దతు గల GPU అవసరం.",
   "Filter GPU containers ({devices})": "GPU కంటైనర్లను ఫిల్టర్ చేయి ({devices})",
-  "General": "సాధారణం"
+  "General": "సాధారణం",
+  "Host network ports": "హోస్ట్ నెట్‌వర్క్ పోర్టులు",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} తో ప్రారంభించిన కంటైనర్ వినే పోర్టులను ఈ కంప్యూటర్ localhost లోని అదే పోర్టులకు పంపుతుంది, Linux కోసం రాసిన సాధనాలు ఆశించినట్లు. ఈ కంప్యూటర్‌లో ఉపయోగంలో ఉన్న పోర్టు ఖాళీ అయ్యే వరకు వదిలేయబడుతుంది. వెంటనే వర్తిస్తుంది.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} ద్వారా సెట్ చేయబడింది. {flag} తో ప్రారంభించిన కంటైనర్ వినే పోర్టులను ఈ కంప్యూటర్ localhost లోని అదే పోర్టులకు పంపుతుంది."
 }

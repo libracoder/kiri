@@ -1698,7 +1698,7 @@ fn publish_linux_host<T, U>(
 /// one accept thread per listener. `default_ip` is the address a binding
 /// with none of its own listens on (the network's `host_binding_ipv4`).
 pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
-    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_port, _proto, _ip| None)
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_port, _proto, _ip| None, super::domains::step_aside)
 }
 
 /// `start`, with the engine's answer to which of its containers holds a port
@@ -1711,9 +1711,13 @@ pub fn start_with_holder(
     bindings: &[Binding],
     target_ip: [u8; 4],
     default_ip: Option<IpAddr>,
+    router_step_aside: bool,
     resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
 ) -> io::Result<Forwards> {
-    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder)
+    // An automatic host-network forward never evicts Kiri's domain router:
+    // only an explicit `-p` may ask it to step aside (#1405).
+    let step_aside: fn(u16) -> bool = if router_step_aside { super::domains::step_aside } else { |_| false };
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder, step_aside)
 }
 
 // Test entry: the endpoint check's inputs and the holder resolver stay explicit.
@@ -1727,6 +1731,7 @@ fn start_checked(
     target_internal: bool,
     internal_subnets: &[([u8; 4], u8)],
     resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+    step_aside: fn(u16) -> bool,
 ) -> io::Result<Forwards> {
     check_open_endpoint(target_ip, target_internal, internal_subnets)?;
     let in_wsl = super::binds::wsl().is_some();
@@ -1758,7 +1763,7 @@ fn start_checked(
                 format_bind_error(e, &shown, &ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active())
             };
             let is_udp = b.proto == "udp";
-            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, super::domains::step_aside) {
+            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, step_aside) {
                 Ok((s, true)) => (Ok(s), wildcard_of(addr).ip().to_string(), true),
                 Ok((s, false)) => (Ok(s), ip.clone(), false),
                 Err((e, true)) => (Err(e), wildcard_of(addr).ip().to_string(), true),
@@ -1777,7 +1782,7 @@ fn start_checked(
                     if let Some(fallback_ip) = wsl_eth0 {
                         let fallback_addr = SocketAddr::new(IpAddr::V4(fallback_ip), port);
                         (
-                            bind_with_macos_low_loopback_checked(fallback_addr, port, is_udp, super::domains::step_aside)
+                            bind_with_macos_low_loopback_checked(fallback_addr, port, is_udp, step_aside)
                                 .map(|(s, _)| s)
                                 .map_err(|(e, _)| e),
                             fallback_ip.to_string(),
@@ -1986,6 +1991,74 @@ fn vm_published_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> V
         }
     }
     out
+}
+
+/// Settings → Resources → `host_network_ports` (#1405): which TCP ports of
+/// a `--network host` container are forwarded to the same port on the Mac's
+/// loopback, so a Mac program reaches them on localhost. Off, every port the
+/// container listens on, or the listed ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostNetworkPorts {
+    Off,
+    All,
+    Only(BTreeSet<u16>),
+}
+
+impl HostNetworkPorts {
+    /// Whether the container's `port` is forwarded.
+    pub fn allows(&self, port: u16) -> bool {
+        match self {
+            HostNetworkPorts::Off => false,
+            HostNetworkPorts::All => true,
+            HostNetworkPorts::Only(ports) => ports.contains(&port),
+        }
+    }
+}
+
+impl std::fmt::Display for HostNetworkPorts {
+    /// What `host_network_ports` holds in `vm.json`, which parsing reads back.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostNetworkPorts::Off => write!(f, "off"),
+            HostNetworkPorts::All => write!(f, "all"),
+            HostNetworkPorts::Only(ports) => {
+                for (i, p) in ports.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// `host_network_ports` as written (`KIRI_HOST_NETWORK_PORTS`, or `vm.json`'s
+/// `host_network_ports`): `off` (also when empty or not one of these), `all`
+/// (`1`, `on`, `true`, `yes`), or ports separated by commas. Port 0 and
+/// what is not a port are ignored.
+pub fn host_network_ports_for(raw: Option<&str>) -> HostNetworkPorts {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else { return HostNetworkPorts::Off };
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" | "all" => return HostNetworkPorts::All,
+        "0" | "off" | "false" | "no" => return HostNetworkPorts::Off,
+        _ => {}
+    }
+    let ports: BTreeSet<u16> = raw.split(',').filter_map(|p| p.trim().parse::<u16>().ok()).filter(|p| *p != 0).collect();
+    if ports.is_empty() { HostNetworkPorts::Off } else { HostNetworkPorts::Only(ports) }
+}
+
+/// Whether `raw` asks for `off` in so many words, as a setting may; junk is
+/// not a setting, and `host_network_ports_for` reads it as off all the same.
+pub fn host_network_ports_is_off(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
+}
+
+/// The binding that forwards a `--network host` container's TCP `port` to
+/// the same port on the Mac's loopback, and no other address (#1405).
+pub fn host_network_binding(port: u16) -> Binding {
+    Binding { container_port: port, proto: "tcp".into(), host_ip: "127.0.0.1".into(), host_port: port }
 }
 
 /// The TCP ports (container port, port bound on the Mac) that are on the
@@ -6013,7 +6086,7 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, connected_udp, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
+    use super::{HostNetworkPorts, MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, connected_udp, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, host_network_binding, host_network_ports_for, host_network_ports_is_off, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
     use std::io;
     use std::net::IpAddr;
     use std::os::fd::AsRawFd;
@@ -6069,6 +6142,25 @@ mod tests {
         assert!(!loopback_relayed(false, 5432, mirror), "off: a Mac service is refused");
         assert!(loopback_relayed(false, 5050, mirror), "off: Kiri's own mirror still answers builds");
         assert!(!loopback_relayed(false, 5050, |_| false), "off, with no mirror: nothing");
+    }
+
+    /// #1405: the setting is off, every port, or the listed ones; what is
+    /// written is what is read back.
+    #[test]
+    fn host_network_ports_setting_reads_back_as_written() {
+        assert_eq!(host_network_ports_for(None), HostNetworkPorts::Off);
+        assert_eq!(host_network_ports_for(Some("nonsense")), HostNetworkPorts::Off);
+        assert!(host_network_ports_is_off(" Off "));
+        assert!(!host_network_ports_is_off("nonsense"));
+        for raw in ["all", "8080, 9000", "9000,8080,8080,0,70000"] {
+            let setting = host_network_ports_for(Some(raw));
+            assert_eq!(host_network_ports_for(Some(&setting.to_string())), setting, "{raw}");
+        }
+        assert_eq!(host_network_ports_for(Some("9000,8080,8080,0,70000")).to_string(), "8080,9000");
+        let only = host_network_ports_for(Some("8080"));
+        assert!(only.allows(8080) && !only.allows(9000));
+        assert!(!HostNetworkPorts::Off.allows(8080) && HostNetworkPorts::All.allows(8080));
+        assert_eq!(host_network_binding(8080), super::Binding { container_port: 8080, proto: "tcp".into(), host_ip: "127.0.0.1".into(), host_port: 8080 });
     }
 
     /// A pair standing in for the guest's stream: the relay's side and the test's.

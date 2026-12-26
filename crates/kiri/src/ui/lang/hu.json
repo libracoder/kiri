@@ -2225,5 +2225,8 @@
   "GPU access": "GPU-hozzáférés",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "A GPU-átadáshoz Apple Silicon szükséges macOS-en, WSL2 Windowson, vagy CDI-képes GPU Linuxon.",
   "Filter GPU containers ({devices})": "GPU-konténerek szűrése ({devices})",
-  "General": "Általános"
+  "General": "Általános",
+  "Host network ports": "Hosthálózati portok",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "A(z) {flag} kapcsolóval indított konténer által figyelt portokat ennek a számítógépnek a localhostján ugyanazokra a portokra továbbítja, ahogy azt a Linuxra írt eszközök várják. Az ezen a számítógépen használt portot kihagyja, amíg nem szabadul fel. Azonnal érvényesül.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "A(z) {var} állítja be. A(z) {flag} kapcsolóval indított konténer által figyelt portokat ennek a számítógépnek a localhostján ugyanazokra a portokra továbbítja."
 }

@@ -348,7 +348,7 @@ pub fn stats(dir: &Path, pid: libc::pid_t) -> io::Result<ContainerStats> {
 }
 
 /// Every process in the cgroup and the ones below it.
-fn pids(dir: &Path, out: &mut Vec<libc::pid_t>) {
+pub(super) fn pids(dir: &Path, out: &mut Vec<libc::pid_t>) {
     for line in fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default().lines() {
         if let Ok(p) = line.trim().parse() {
             out.push(p);

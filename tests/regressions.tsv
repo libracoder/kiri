@@ -1138,3 +1138,22 @@ crates/kiri-init/src/linux/mod.rs::drain_to_leaf_returns_busy_when_base_remains_
 crates/kiri-init/src/linux/cgroup.rs::apply_limits_in_fails_closed_when_root_has_controller_but_container_lacks_it	#1615	explicit container limits on a pure cgroup v2 tree must fail closed when delegation fails instead of silently starting unlimited while keeping hybrid WSL 2 skips intact
 crates/kiri/src/daemon/nativebuild.rs::lexical_virtual_fs_and_check_context_root_refuse_proc_magic_links	#1614	POST /kiri/build must reject /proc, /dev, and /sys paths lexically before canonicalize so /proc/<pid>/root magic links are never accepted
 crates/kiri/src/daemon/nativebuild.rs::submounts_under_detects_nested_mounts_inside_context	#1614	POST /kiri/build mount-namespace comparison must detect nested submounts beneath a matching parent directory inode and fall back cleanly
+hostnet-ports-auto-loopback	#1405	A --network host listener stayed unreachable at 127.0.0.1 on the Mac unless the generated container definition declared -p
+hostnet-ports-loopback-only	#1405	Automatic forwards bound more than the Mac's loopback, exposing the service on the Mac's other addresses
+hostnet-ports-no-system	#1405	Host networking shares the VM's network namespace, so automatic discovery republished the engine's own DNS and relay listeners on the Mac
+hostnet-ports-gone	#1405	The forward outlived its container and kept the Mac's loopback port occupied
+hostnet-ports-explicit-wins	#1405	Automatic forwarding overrode an explicit -p mapping instead of leaving it alone
+hostnet-ports-explicit-no-auto	#1405	A container with an explicit -p also got automatic forwards for its other listeners
+hostnet-ports-late-bind	#1405	A server binding after a one-shot discovery window at start never got its forward without a manual API call
+hostnet-ports-busy-skipped	#1405	One Mac port already in use rolled back the whole batch of automatic forwards
+hostnet-ports-busy-others-forwarded	#1405	One Mac port already in use held up the forwards of unrelated ports
+hostnet-ports-busy-not-listed	#1405	A port skipped for being in use on the Mac was still reported as forwarded
+hostnet-ports-busy-retried	#1405	A port the Mac had in use was never forwarded once it was free again
+hostnet-setting-reported	#1405	The host-network port setting was an environment variable only, absent from the engine's settings model
+hostnet-setting-checked	#1405	Saving an invalid host-network port setting was accepted instead of refused
+tests/ui/resources-host-ports.js	#1405	Settings → Resources had no switch for the ports of --network host containers, which only KIRI_HOST_NETWORK_PORTS could set
+crates/kiri/src/daemon/engine.rs::automatic_forwards_do_not_evict_the_domain_router	#1405	Automatic forwarding stepped the container-domain router aside on port 80, breaking every other container's *.kiri.local name
+crates/kiri/src/daemon/engine.rs::automatic_bind_from_an_earlier_setting_is_discarded	#1405	A bind begun before the host-network port setting changed was installed over a narrowed allowlist, and dropped while holding the forwards lock
+crates/kiri/src/daemon/engine.rs::container_exit_releases_automatic_forwards_at_once	#1405	Stopping or removing a --network host container left its automatic forwards bound until the next one-second poll
+crates/kiri-init/src/linux/net.rs::a_host_listen_query_caps_its_fd_walk	#1405	Every HostListenQuery walked all pids and file descriptors of --network host containers on the guest's single-threaded PID 1
+crates/kiri/src/daemon/api.rs::concurrent_resources_saves_all_succeed	#1405	Two simultaneous Settings saves shared one vm.json.tmp, so one rename left the other with ENOENT and a 500

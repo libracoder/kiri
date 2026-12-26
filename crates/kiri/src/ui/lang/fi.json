@@ -2225,5 +2225,8 @@
   "GPU access": "GPU-käyttö",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU-läpivienti vaatii Apple Siliconin macOS:ssä, WSL2:n Windowsissa tai CDI-yhteensopivan GPU:n Linuxissa.",
   "Filter GPU containers ({devices})": "Suodata GPU-kontit ({devices})",
-  "General": "Yleiset"
+  "General": "Yleiset",
+  "Host network ports": "Isäntäverkon portit",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Välittää {flag}-valitsimella käynnistetyn säiliön kuuntelemat portit samoihin portteihin tämän tietokoneen localhostissa, kuten Linuxille kirjoitetut työkalut odottavat. Tämän tietokoneen käytössä oleva portti ohitetaan, kunnes se vapautuu. Voimaan heti.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Asetettu muuttujalla {var}. Välittää {flag}-valitsimella käynnistetyn säiliön kuuntelemat portit samoihin portteihin tämän tietokoneen localhostissa."
 }

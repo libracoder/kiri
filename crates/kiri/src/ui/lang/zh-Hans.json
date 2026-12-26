@@ -2225,5 +2225,8 @@
   "GPU access": "GPU 访问",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU 直通需要 macOS 上的 Apple Silicon、Windows 上的 WSL2 或 Linux 上支持 CDI 的 GPU。",
   "Filter GPU containers ({devices})": "筛选 GPU 容器（{devices}）",
-  "General": "通用"
+  "General": "通用",
+  "Host network ports": "主机网络端口",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "将以 {flag} 启动的容器所监听的端口转发到本机 localhost 的相同端口，就像为 Linux 编写的工具所期望的那样。本机已被占用的端口会先跳过，待空闲后再转发。立即生效。",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "由 {var} 设置。将以 {flag} 启动的容器所监听的端口转发到本机 localhost 的相同端口。"
 }

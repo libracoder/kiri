@@ -2225,5 +2225,8 @@
   "GPU access": "Πρόσβαση GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Η διέλευση GPU απαιτεί Apple Silicon σε macOS, WSL2 σε Windows ή GPU συμβατή με CDI σε Linux.",
   "Filter GPU containers ({devices})": "Φιλτράρισμα κοντέινερ GPU ({devices})",
-  "General": "Γενικά"
+  "General": "Γενικά",
+  "Host network ports": "Θύρες δικτύου κεντρικού υπολογιστή",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Προωθεί τις θύρες στις οποίες ακούει ένα κοντέινερ που ξεκίνησε με {flag} στις ίδιες θύρες του localhost αυτού του υπολογιστή, όπως περιμένουν τα εργαλεία γραμμένα για Linux. Μια θύρα σε χρήση σε αυτόν τον υπολογιστή παραλείπεται μέχρι να ελευθερωθεί. Ισχύει αμέσως.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Ορίζεται από τη {var}. Προωθεί τις θύρες στις οποίες ακούει ένα κοντέινερ που ξεκίνησε με {flag} στις ίδιες θύρες του localhost αυτού του υπολογιστή."
 }

@@ -136,7 +136,23 @@ pub fn step_aside(port: u16) -> bool {
 /// container, whatever network it is on.
 pub fn routes(port: u16) -> bool {
     let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
-    ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|r| r.port == port && !r.serving.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+    let serving = ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|r| r.port == port && !r.serving.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    #[cfg(test)]
+    if !serving {
+        return TEST_ROUTED_PORTS.lock().unwrap_or_else(PoisonError::into_inner).contains(&port);
+    }
+    serving
+}
+
+/// A router without a listener, for engine tests that must not bind the
+/// real 80/443 (#1405).
+#[cfg(test)]
+static TEST_ROUTED_PORTS: Mutex<std::collections::BTreeSet<u16>> = Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+pub(super) fn test_route(port: u16, on: bool) {
+    let mut ports = TEST_ROUTED_PORTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if on { ports.insert(port); } else { ports.remove(&port); }
 }
 
 /// Every few seconds, a router that stepped aside tries its port again.

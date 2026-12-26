@@ -2225,5 +2225,8 @@
   "GPU access": "Qasja në GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Kalimi i GPU-së kërkon Apple Silicon në macOS, WSL2 në Windows ose një GPU me mbështetje CDI në Linux.",
   "Filter GPU containers ({devices})": "Filtro kontejnerët me GPU ({devices})",
-  "General": "Të përgjithshme"
+  "General": "Të përgjithshme",
+  "Host network ports": "Portet e rrjetit të strehuesit",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Përcjell portat në të cilat dëgjon një kontejner i nisur me {flag} te të njëjtat porta në localhost të këtij kompjuteri, siç presin mjetet e shkruara për Linux. Një portë në përdorim në këtë kompjuter lihet mënjanë derisa të jetë e lirë. Zbatohet menjëherë.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Vendosur nga {var}. Përcjell portat në të cilat dëgjon një kontejner i nisur me {flag} te të njëjtat porta në localhost të këtij kompjuteri."
 }

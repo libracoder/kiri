@@ -2225,5 +2225,8 @@
   "GPU access": "ການເຂົ້າເຖິງ GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "ການສົ່ງຜ່ານ GPU ຕ້ອງການ Apple Silicon ໃນ macOS, WSL2 ໃນ Windows ຫຼື GPU ທີ່ຮອງຮັບ CDI ໃນ Linux.",
   "Filter GPU containers ({devices})": "ກັ່ນຕອງຄອນເທນເນີ GPU ({devices})",
-  "General": "ທົ່ວໄປ"
+  "General": "ທົ່ວໄປ",
+  "Host network ports": "ພອດເຄືອຂ່າຍເນັດໂຮສ",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "ສົ່ງພອດທີ່ຄອນເທນເນີທີ່ເລີ່ມດ້ວຍ {flag} ກຳລັງຟັງ ໄປຫາພອດດຽວກັນເທິງ localhost ຂອງຄອມພິວເຕີນີ້, ຕາມທີ່ເຄື່ອງມືທີ່ຂຽນສຳລັບ Linux ຄາດວ່າຈະເປັນ. ພອດທີ່ກຳລັງໃຊ້ຢູ່ໃນຄອມພິວເຕີນີ້ຈະຖືກຂ້າມໄປຈົນກວ່າມັນຈະຫວ່າງ. ນຳໃຊ້ທັນທີ.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "ຕັ້ງໂດຍ {var}. ສົ່ງພອດທີ່ຄອນເທນເນີທີ່ເລີ່ມດ້ວຍ {flag} ກຳລັງຟັງ ໄປຫາພອດດຽວກັນເທິງ localhost ຂອງຄອມພິວເຕີນີ້."
 }

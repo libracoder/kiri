@@ -2225,5 +2225,8 @@
   "GPU access": "Quyền truy cập GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Truyền thẳng GPU yêu cầu Apple Silicon trên macOS, WSL2 trên Windows hoặc GPU hỗ trợ CDI trên Linux.",
   "Filter GPU containers ({devices})": "Lọc container có GPU ({devices})",
-  "General": "Chung"
+  "General": "Chung",
+  "Host network ports": "Cổng mạng máy chủ",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Chuyển tiếp các cổng mà vùng chứa khởi động bằng {flag} đang lắng nghe tới chính các cổng đó trên localhost của máy tính này, như các công cụ viết cho Linux mong đợi. Cổng đang được dùng trên máy tính này sẽ bị bỏ qua cho tới khi trống. Có hiệu lực ngay.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Đặt bởi {var}. Chuyển tiếp các cổng mà vùng chứa khởi động bằng {flag} đang lắng nghe tới chính các cổng đó trên localhost của máy tính này."
 }

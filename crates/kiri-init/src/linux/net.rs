@@ -1809,13 +1809,105 @@ pub fn detach(host_ifname: &str) -> io::Result<()> {
 /// container needs no tools of its own. Only listeners are kept: a busy
 /// server's connections would not fit in a frame.
 pub fn listening(pid: libc::pid_t) -> Vec<String> {
+    listening_in(&format!("/proc/{pid}/net"))
+}
+
+/// The LISTEN lines of one process's network namespace, from `/proc`'s
+/// `net` directory. PID 1 reads its own (`/proc/self/net`) for the VM's
+/// namespace, so a container pid that exits mid-query changes nothing.
+fn listening_in(dir: &str) -> Vec<String> {
     let mut out = Vec::new();
     for file in ["tcp", "tcp6"] {
-        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{file}")) else { continue };
+        let Ok(text) = std::fs::read_to_string(format!("{dir}/{file}")) else { continue };
         // The fourth field is the state; 0A is TCP_LISTEN.
         out.extend(text.lines().filter(|l| l.split_whitespace().nth(3) == Some("0A")).take(512).map(str::to_owned));
     }
     out
+}
+
+/// The LISTEN sockets of the VM's network namespace (the one a
+/// `--network host` container shares) that are held by a process of one of
+/// `containers`, each `(container id, its cgroup directory)`: `id \t line`.
+/// A socket is the container's whose cgroup holds a process with it open,
+/// found from the socket's inode in `/proc/<pid>/fd`. What no container
+/// holds is left out: the agent's own listeners (DNS, the relays), which
+/// share that namespace. So the host has no ports of ours to skip.
+///
+/// PID 1 serves container starts, execs, output, DNS, DHCP and relays on a
+/// single thread, and the host asks every second. One query therefore walks
+/// no more than `HOST_LISTEN_MAX_PIDS` processes / `HOST_LISTEN_MAX_FDS`
+/// descriptors, and stops as soon as every LISTEN socket has an owner.
+const HOST_LISTEN_MAX_PIDS: usize = 256;
+const HOST_LISTEN_MAX_FDS: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ScanBudget {
+    pids: usize,
+    fds: usize,
+}
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self { pids: HOST_LISTEN_MAX_PIDS, fds: HOST_LISTEN_MAX_FDS }
+    }
+}
+
+pub fn host_listeners(containers: &[(String, std::path::PathBuf)]) -> Vec<String> {
+    let lines = listening_in("/proc/self/net");
+    let wanted: std::collections::HashSet<u64> = lines.iter().filter_map(|l| socket_inode(l)).collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut owner: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut budget = ScanBudget::default();
+    'scan: for (id, dir) in containers {
+        let mut pids = Vec::new();
+        super::cgroup::pids(dir, &mut pids);
+        for pid in pids {
+            if budget.pids == 0 || budget.fds == 0 {
+                break 'scan;
+            }
+            budget.pids -= 1;
+            for inode in held_socket_inodes(pid, &mut budget.fds) {
+                if wanted.contains(&inode) {
+                    owner.entry(inode).or_insert_with(|| id.clone());
+                }
+            }
+            // Every listening socket found: no reason to open another fd.
+            if owner.len() == wanted.len() {
+                break 'scan;
+            }
+        }
+    }
+    attributed(&lines, &owner)
+}
+
+/// The inode of a socket line: the tenth field the kernel writes.
+fn socket_inode(line: &str) -> Option<u64> {
+    line.split_whitespace().nth(9).and_then(|i| i.parse().ok())
+}
+
+/// The sockets a process has open, by inode, from at most `budget` of its
+/// `fd` entries (each entry read counts, socket or not).
+fn held_socket_inodes(pid: libc::pid_t, budget: &mut usize) -> Vec<u64> {
+    if *budget == 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.take(*budget) {
+        *budget -= 1;
+        let Ok(target) = entry.and_then(|e| std::fs::read_link(e.path())) else { continue };
+        if let Some(inode) = target.to_str().and_then(|t| t.strip_prefix("socket:[")).and_then(|t| t.strip_suffix(']')).and_then(|t| t.parse().ok()) {
+            out.push(inode);
+        }
+    }
+    out
+}
+
+/// `id \t line` for each line whose socket `owner` names.
+fn attributed(lines: &[String], owner: &std::collections::HashMap<u64, String>) -> Vec<String> {
+    lines.iter().filter_map(|l| socket_inode(l).and_then(|i| owner.get(&i)).map(|id| format!("{id}\t{l}"))).collect()
 }
 
 /// Routes `dst/prefix` through `via` in the VM, or removes that route: how
@@ -1858,6 +1950,45 @@ mod tests {
         let defaults = vec!["eth0".to_owned(), "tailscale0".to_owned(), "vmbr0".to_owned()];
         assert_eq!(collect_foreign_bridges(&dir, &defaults), vec!["br-1234", "docker0", "virbr0"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A LISTEN line is the container's that holds its socket; the agent's
+    /// own listeners in the same namespace have no owner and are left out.
+    #[test]
+    fn host_listeners_name_the_container_holding_each_socket() {
+        let line = |inode: &str| format!("   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {inode} 2");
+        let lines = [line("301"), line("302"), line("303")];
+        let owner = [(301u64, "web".to_owned()), (303, "api".to_owned())].into_iter().collect();
+        assert_eq!(attributed(&lines, &owner), [format!("web\t{}", lines[0]), format!("api\t{}", lines[2])]);
+        assert!(attributed(&lines, &Default::default()).is_empty());
+    }
+
+    /// A process's open sockets are read from its `fd` entries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn held_socket_inodes_lists_what_the_process_has_open() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut budget = 4096;
+        assert!(held_socket_inodes(libc::pid_t::try_from(std::process::id()).unwrap(), &mut budget).iter().any(|inode| {
+            std::fs::read_to_string("/proc/self/net/tcp").unwrap().lines().any(|l| socket_inode(l) == Some(*inode))
+        }));
+        drop(listener);
+    }
+
+    /// A HostListenQuery walks at most its budget of descriptors, so a
+    /// container with thousands of fds cannot stall PID 1 every second.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_listen_query_caps_its_fd_walk() {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        let mut none = 0;
+        assert!(held_socket_inodes(pid, &mut none).is_empty());
+        assert_eq!(none, 0);
+        let mut one = 1;
+        let _ = held_socket_inodes(pid, &mut one);
+        assert_eq!(one, 0);
+        assert_eq!(ScanBudget::default(), ScanBudget { pids: HOST_LISTEN_MAX_PIDS, fds: HOST_LISTEN_MAX_FDS });
+        assert!(HOST_LISTEN_MAX_PIDS > 0 && HOST_LISTEN_MAX_FDS > 0);
     }
 
     fn up(veth: &str, v4: bool, v6: bool) -> Uplink {

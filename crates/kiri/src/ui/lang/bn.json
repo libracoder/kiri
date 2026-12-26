@@ -2225,5 +2225,8 @@
   "GPU access": "GPU অ্যাক্সেস",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU পাসথ্রুর জন্য macOS-এ Apple Silicon, Windows-এ WSL2, অথবা Linux-এ CDI-সক্ষম GPU প্রয়োজন।",
   "Filter GPU containers ({devices})": "GPU কন্টেইনার ফিল্টার করুন ({devices})",
-  "General": "সাধারণ"
+  "General": "সাধারণ",
+  "Host network ports": "হোস্ট নেটওয়ার্ক পোর্ট",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} দিয়ে শুরু করা কনটেইনার যে পোর্টগুলোতে শোনে, সেগুলোকে এই কম্পিউটারের localhost-এর একই পোর্টে পাঠায়, যেমন Linux-এর জন্য লেখা টুলগুলো আশা করে। এই কম্পিউটারে ব্যবহৃত কোনো পোর্ট খালি না হওয়া পর্যন্ত বাদ দেওয়া হয়। সঙ্গে সঙ্গে প্রযোজ্য হয়।",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} দিয়ে সেট করা। {flag} দিয়ে শুরু করা কনটেইনার যে পোর্টগুলোতে শোনে, সেগুলোকে এই কম্পিউটারের localhost-এর একই পোর্টে পাঠায়।"
 }

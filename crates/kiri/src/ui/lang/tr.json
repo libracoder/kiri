@@ -2225,5 +2225,8 @@
   "GPU access": "GPU erişimi",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU geçişi için macOS'ta Apple Silicon, Windows'ta WSL2 veya Linux'ta CDI uyumlu bir GPU gerekir.",
   "Filter GPU containers ({devices})": "GPU konteynerlerini filtrele ({devices})",
-  "General": "Genel"
+  "General": "Genel",
+  "Host network ports": "Ana makine ağ bağlantı noktaları",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} ile başlayan bir kapsayıcının dinlediği bağlantı noktalarını, Linux için yazılmış araçların beklediği gibi bu bilgisayarın localhost'undaki aynı bağlantı noktalarına iletir. Bu bilgisayarda kullanımda olan bir bağlantı noktası boşalana kadar atlanır. Hemen geçerli olur.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} tarafından ayarlandı. {flag} ile başlayan bir kapsayıcının dinlediği bağlantı noktalarını bu bilgisayarın localhost'undaki aynı bağlantı noktalarına iletir."
 }

@@ -2225,5 +2225,8 @@
   "GPU access": "Acesso à GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "O passthrough de GPU requer Apple Silicon no macOS, WSL2 no Windows ou uma GPU compatível com CDI no Linux.",
   "Filter GPU containers ({devices})": "Filtrar contêineres com GPU ({devices})",
-  "General": "Geral"
+  "General": "Geral",
+  "Host network ports": "Portas da rede do host",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Encaminha as portas em que um contêiner iniciado com {flag} escuta para as mesmas portas no localhost deste computador, como esperam as ferramentas escritas para Linux. Uma porta em uso neste computador fica de fora até ficar livre. Aplica-se na hora.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Definido por {var}. Encaminha as portas em que um contêiner iniciado com {flag} escuta para as mesmas portas no localhost deste computador."
 }

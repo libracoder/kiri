@@ -2225,5 +2225,8 @@
   "GPU access": "GPU-tilgang",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU-gjennomstrømning krever Apple Silicon på macOS, WSL2 på Windows eller en CDI-kompatibel GPU på Linux.",
   "Filter GPU containers ({devices})": "Filtrer GPU-containere ({devices})",
-  "General": "Generelt"
+  "General": "Generelt",
+  "Host network ports": "Porter for vertsnettverk",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Videresender portene en beholder startet med {flag} lytter på, til de samme portene på localhost på denne datamaskinen, slik verktøy skrevet for Linux forventer. En port som er i bruk på denne datamaskinen, utelates til den er ledig. Gjelder med en gang.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Satt av {var}. Videresender portene en beholder startet med {flag} lytter på, til de samme portene på localhost på denne datamaskinen."
 }

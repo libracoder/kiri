@@ -171,6 +171,20 @@ Settings › Resources sets the VM's CPUs, memory, swap and disk size in the sam
 file. `KIRI_CPUS`, `KIRI_MEMORY_MIB`, `KIRI_SWAP_MIB` and `KIRI_DISK_GB` override
 them. The disk grows online at boot and never shrinks.
 
+### Host network ports (macOS)
+
+A `--network host` container shares the Linux VM's network, not the Mac's, so a
+port it listens on is not on the Mac's localhost unless it declares `-p` (#1405).
+Settings › Resources › Host network ports has the engine forward what such
+containers listen on to the same ports on `127.0.0.1`: off (the default), every
+port, or the ports listed in `vm.json`'s `host_network_ports`
+(`KIRI_HOST_NETWORK_PORTS` in the daemon's environment sets it instead). The
+engine asks the VM each second what they listen on, so a server that binds late
+is forwarded when it does, and forwards each port on its own: one the Mac already
+uses is left out until it is free. Only the container's own sockets are forwarded
+(not the VM's DNS or relay listeners), and a container with `-p` of its own is
+left alone. It applies at once, with no restart; `docker port` lists the forwards.
+
 ### Nested virtualization
 
 `kiri vm set --nested-virtualization on` exposes `/dev/kvm` to Linux workloads in

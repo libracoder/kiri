@@ -2225,5 +2225,8 @@
   "GPU access": "การเข้าถึง GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "การส่งผ่าน GPU ต้องใช้ Apple Silicon บน macOS, WSL2 บน Windows หรือ GPU ที่รองรับ CDI บน Linux",
   "Filter GPU containers ({devices})": "กรองคอนเทนเนอร์ GPU ({devices})",
-  "General": "ทั่วไป"
+  "General": "ทั่วไป",
+  "Host network ports": "พอร์ตของเครือข่ายโฮสต์",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "ส่งต่อพอร์ตที่คอนเทนเนอร์ซึ่งเริ่มด้วย {flag} กำลังรอรับไปยังพอร์ตเดียวกันบน localhost ของคอมพิวเตอร์เครื่องนี้ ตามที่เครื่องมือที่เขียนสำหรับ Linux คาดหวัง พอร์ตที่ถูกใช้อยู่บนคอมพิวเตอร์เครื่องนี้จะถูกข้ามไปจนกว่าจะว่าง มีผลทันที",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "ตั้งค่าโดย {var} ส่งต่อพอร์ตที่คอนเทนเนอร์ซึ่งเริ่มด้วย {flag} กำลังรอรับไปยังพอร์ตเดียวกันบน localhost ของคอมพิวเตอร์เครื่องนี้"
 }

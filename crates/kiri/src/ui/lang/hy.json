@@ -2225,5 +2225,8 @@
   "GPU access": "GPU հասանելիություն",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "GPU փոխանցման համար անհրաժեշտ է Apple Silicon macOS-ում, WSL2 Windows-ում կամ CDI աջակցող GPU Linux-ում։",
   "Filter GPU containers ({devices})": "Զտել GPU կոնտեյներները ({devices})",
-  "General": "Ընդհանուր"
+  "General": "Ընդհանուր",
+  "Host network ports": "Հյուրընկոլային ցանցի պորտեր",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Պորտերը, որոնց լսում է {flag}-ով գործարկված կոնտեյները, փոխանցում է այս համակարգչի localhost-ի նույն պորտերին, ինչպես ակնկալում են Linux-ի համար գրված գործիքները։ Այս համակարգչում օգտագործվող պորտը բաց է թողնվում, մինչև ազատվի։ Կիրառվում է անմիջապես։",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Սահմանված է {var}-ով։ Պորտերը, որոնց լսում է {flag}-ով գործարկված կոնտեյները, փոխանցում է այս համակարգչի localhost-ի նույն պորտերին։"
 }

@@ -2225,5 +2225,8 @@
   "GPU access": "Přístup k GPU",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "Předávání GPU vyžaduje Apple Silicon na macOS, WSL2 ve Windows nebo GPU s podporou CDI v Linuxu.",
   "Filter GPU containers ({devices})": "Filtrovat kontejnery s GPU ({devices})",
-  "General": "Obecné"
+  "General": "Obecné",
+  "Host network ports": "Porty hostitelské sítě",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Přeposílá porty, na kterých naslouchá kontejner spuštěný s {flag}, na stejné porty localhostu tohoto počítače, jak očekávají nástroje napsané pro Linux. Port, který je na tomto počítači použit, se vynechá, dokud se neuvolní. Platí okamžitě.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Nastaveno pomocí {var}. Přeposílá porty, na kterých naslouchá kontejner spuštěný s {flag}, na stejné porty localhostu tohoto počítače."
 }

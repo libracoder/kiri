@@ -5618,7 +5618,10 @@ const rangeFill = (v, min, max) => {
   const f = max > min ? (v - min) / (max - min) : 0;
   return `calc(13px + (100% - 26px) * ${f.toFixed(4)})`;
 };
-const resChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib) || (ui.res.nested_virtualization != null && !ui.res.nested_virtualization_readonly && !!ui.resDraft.nested_virtualization !== !!ui.res.nested_virtualization));
+/* A restart-requiring field changed (as opposed to #1405's host network
+   ports, which apply at once and must not show the restart banner). */
+const resRestartChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib) || (ui.res.nested_virtualization != null && !ui.res.nested_virtualization_readonly && !!ui.resDraft.nested_virtualization !== !!ui.res.nested_virtualization));
+const resChanged = () => resRestartChanged() || (ui.res && ui.res.host_network_ports != null && !ui.res.host_network_ports_readonly && !ui.res.host_network_ports_env && ui.resDraft.host_network_ports !== ui.res.host_network_ports);
 /* Settings › Resources: the engine's on/off, the same switch as the card. */
 function enginePane() {
   const { shown } = engineShown(), off = shown === "stopped";
@@ -5665,6 +5668,17 @@ function resourcesPane() {
         ? tr("Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.", { var: '<span class="mono">KIRI_NESTED_VIRTUALIZATION</span>', dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' })
         : tr("Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' });
   const diff = r.running_cpus !== r.cpus || Math.abs(r.running_memory_mib - r.memory_mib) > 64 || (hasDisk && r.running_disk_gb != null && r.running_disk_gb !== r.disk_gb) || (hasSwap && r.running_swap_mib != null && r.running_swap_mib !== r.swap_mib) || (hasNested && !nestedReadonly && nestedSupported && r.running_nested_virtualization != null && !!r.running_nested_virtualization !== !!r.nested_virtualization);
+  // #1405: the ports of `--network host` containers on this Mac's localhost. Off takes the listed ports as off; on brings back the list it had, else every port.
+  // On a read-only engine (not macOS) the row stays visible and disabled, as
+  // the nested virtualization row does; a saved allowlist is shown as-is.
+  const hasHostPorts = r.host_network_ports != null;
+  const hostPortsSetting = d.host_network_ports ?? r.host_network_ports ?? "off";
+  const hostPortsOn = hostPortsSetting !== "off";
+  const hostPortsDisabled = !!r.host_network_ports_env || !!r.host_network_ports_readonly;
+  const hostPortsList = hostPortsSetting !== "off" && hostPortsSetting !== "all" ? `<span class="mono">${esc(hostPortsSetting)}</span>` : "";
+  const hostPortsDesc = hostPortsDisabled
+    ? tr("Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.", { var: '<span class="mono">KIRI_HOST_NETWORK_PORTS</span>', flag: '<span class="mono">--network host</span>' })
+    : tr("Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.", { flag: '<span class="mono">--network host</span>' });
   if (r.awake && !diff) ui.resSaved = false;
   const pending = (r.awake || engineShown().on) && (diff || (!r.awake && ui.resSaved));
   return `<div class="pane"><h3>${tr("Resources")}</h3>
@@ -5678,6 +5692,8 @@ function resourcesPane() {
       <div class="range"><input type="range" id="res-disk" min="${minDisk}" max="${maxDisk}" step="${diskStep}" value="${diskVal}" aria-label="${tr("Disk image size")}" style="--fill:${rangeFill(diskVal, minDisk, maxDisk)}"><span class="num" id="res-disk-v">${diskGb(diskVal)}</span></div></div>` : ""}
     ${hasNested ? `<div class="pref"><span class="t">${tr("Nested virtualization")}</span><span class="d">${nestedDesc}</span>
       ${offOn("data-resnested", nestedOn, tr("Nested virtualization"), { disabled: nestedDisabled })}</div>` : ""}
+    ${hasHostPorts ? `<div class="pref"><span class="t">${tr("Host network ports")}</span><span class="d">${hostPortsDesc}${hostPortsList}</span>
+      ${offOn("data-reshostports", hostPortsOn, tr("Host network ports"), { disabled: hostPortsDisabled })}</div>` : ""}
     ${r.overridden ? `<p class="muted">${hasDisk ? tr("KIRI_CPUS, KIRI_MEMORY_MIB or KIRI_DISK_GB is set for the daemon, and it takes precedence over these.") : tr("KIRI_CPUS or KIRI_MEMORY_MIB is set for the daemon, and it takes precedence over these.")}</p>` : ""}
     <div class="res-foot"><span class="muted">${r.awake ? (hasDisk ? tr("Running now with {cpus}, up to {mem}, and a {disk} disk.", { cpus: cpuText(r.running_cpus), mem: gb(r.running_memory_mib), disk: diskGb(r.running_disk_gb ?? r.disk_gb) }) : tr("Running now with {cpus} and up to {mem}.", { cpus: cpuText(r.running_cpus), mem: gb(r.running_memory_mib) })) : LINUX ? tr("The engine is off; it starts with these next time.") : tr("The VM is asleep; it starts with these next time.")}</span>
       <span style="flex:1"></span>
@@ -11237,7 +11253,7 @@ window.kiri = {
         if (ui.view === "settings") render();
         break;
       }
-      case "resources": ui.res = e; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}), ...(e.nested_virtualization != null && !e.nested_virtualization_readonly ? { nested_virtualization: !!e.nested_virtualization } : {}) }; if (ui.view === "settings") render(); break;
+      case "resources": ui.res = e; if (e.host_network_ports != null && e.host_network_ports !== "off" && e.host_network_ports !== "all") ui.resHostPortsList = e.host_network_ports; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}), ...(e.nested_virtualization != null && !e.nested_virtualization_readonly ? { nested_virtualization: !!e.nested_virtualization } : {}), ...(e.host_network_ports != null && !e.host_network_ports_readonly ? { host_network_ports: e.host_network_ports } : {}) }; if (ui.view === "settings") render(); break;
       case "storage": {
         const wasUnavail = ui.storage?.state === "unavailable";
         ui.storage = e;
@@ -11523,7 +11539,18 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-regdel]"))) { const [k, i] = el.dataset.regdel.split(":"); ui.regDraft[k].splice(+i, 1); render(); }
   else if ((el = t("[data-regsave]"))) { ui.regSaving = el.dataset.regsave; send("setregistryconfig", { value: { [REG_KEY[el.dataset.regsave]]: ui.regDraft[el.dataset.regsave] } }); }
   else if ((el = t("[data-saverp]")) && ui.rports && !ui.rports.error) send("setrouterports", { value: { http: +(ui.rpDraft.http ?? ui.rports.http.port), https: +(ui.rpDraft.https ?? ui.rports.https.port) } });
-  else if ((el = t("[data-saveres]"))) { if (engineShown().on) ui.resSaved = true; send("setresources", { value: ui.resDraft }); render(); }
+  else if ((el = t("[data-saveres]"))) { if (engineShown().on && resRestartChanged()) ui.resSaved = true; send("setresources", { value: ui.resDraft }); render(); }
+  else if ((el = t("[data-reshostports]"))) {
+    const on = el.dataset.reshostports === "1";
+    const saved = ui.res?.host_network_ports ?? "off";
+    if (saved !== "off" && saved !== "all") ui.resHostPortsList = saved;
+    // Keeping the list it had across Off -> Save -> On, not resetting to "all".
+    const next = on ? (saved !== "off" ? saved : (ui.resHostPortsList ?? "all")) : "off";
+    if (ui.res && ui.res.host_network_ports != null && !ui.res.host_network_ports_readonly && !ui.res.host_network_ports_env && ui.resDraft.host_network_ports !== next) {
+      ui.resDraft.host_network_ports = next;
+      render();
+    }
+  }
   else if ((el = t("[data-resnested]"))) {
     const on = el.dataset.resnested === "1";
     if (ui.res && !ui.res.nested_virtualization_readonly && ui.res.nested_virtualization_supported !== false && !ui.res.nested_virtualization_env && !!ui.resDraft.nested_virtualization !== on) {

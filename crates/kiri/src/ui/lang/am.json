@@ -2225,5 +2225,8 @@
   "GPU access": "የGPU መዳረሻ",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "የGPU ማለፊያ በmacOS ላይ Apple Silicon፣ በWindows ላይ WSL2 ወይም በLinux ላይ CDI የሚደግፍ GPU ይፈልጋል።",
   "Filter GPU containers ({devices})": "የGPU ኮንቴይነሮችን አጣራ ({devices})",
-  "General": "አጠቃላይ"
+  "General": "አጠቃላይ",
+  "Host network ports": "የማህበር ኔትወርክ መተላለፊያዎች",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "በ{flag} የተጀመረ መቀሪያ የሚያደርገውን የወሰን መተላለፊያ ወደ ዚህ ኮምፒውተር localhost ተመሳሳይ መተላለፊያ ይላካል፣ ለሊነክስ እንደተጻፉ መሣሪያዎች የሚጠብቁት ነው። በዚህ ኮምፒውተር ላይ ጥቅም ላይ የዋለ መተላለፊያ ነፃ እስኪሆን ድረስ ይተላለፋል። ወዲያውኑ ይተገበራል።",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "በ{var} ይወሰናል። በ{flag} የተጀመረ መቀሪያ የሚያደርገውን የወሰን መተላለፊያ ወደ ዚህ ኮምፒውተር localhost ተመሳሳይ መተላለፊያ ይላካል።"
 }
