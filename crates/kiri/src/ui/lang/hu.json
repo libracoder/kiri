@@ -2221,5 +2221,22 @@
   "GPU access": "GPU-hozzáférés",
   "GPU passthrough requires Apple Silicon on macOS, WSL2 on Windows, or a CDI-capable GPU on Linux.": "A GPU-átadáshoz Apple Silicon szükséges macOS-en, WSL2 Windowson, vagy CDI-képes GPU Linuxon.",
   "Filter GPU containers ({devices})": "GPU-konténerek szűrése ({devices})",
-  "General": "Általános"
+  "General": "Általános",
+  "Table": "Táblázat",
+  "Split": "Osztott",
+  "No selection": "Nincs kijelölés",
+  "Select an item to inspect its details.": "Válasszon ki egy elemet a részletek megtekintéséhez.",
+  "Open full page": "Megnyitás teljes oldalon",
+  "Back to drawer": "Vissza a panelhez",
+  "Back to split view": "Vissza az osztott nézethez",
+  "Scope": "Hatókör",
+  "Mountpoint": "Csatolási pont",
+  "Gateway": "Átjáró",
+  "Internal": "Belső",
+  "List layout": "Lista elrendezése",
+  "New": "Új",
+  "Choose a table that opens a side drawer on click, or a persistent Split view.": "Válassz kattintásra oldalsó panelt nyitó táblázatot, vagy állandó osztott nézetet.",
+  "Drawer opens on row click": "A panel sorra kattintva nyílik meg",
+  "List and details side by side": "Lista és részletek egymás mellett",
+  "Inspired by {name}": "{name} ihlette"
 }
