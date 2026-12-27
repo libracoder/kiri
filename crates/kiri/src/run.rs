@@ -149,6 +149,9 @@ fn parse(args: &[String]) -> io::Result<Option<Options>> {
                 }
                 o.publish.push(mapping);
             }
+            s if s.starts_with("--env=") => o.env.push(s["--env=".len()..].to_owned()),
+            s if s.starts_with("--user=") => o.user = Some(s["--user=".len()..].to_owned()),
+            s if s.starts_with("--workdir=") => o.workdir = Some(s["--workdir=".len()..].to_owned()),
             s if s.starts_with("--network=") || s.starts_with("--net=") => {
                 let v = s.split_once('=').map_or("", |(_, v)| v);
                 o.network = parse_network(v).map_err(bad)?;
@@ -680,6 +683,16 @@ mod tests {
 
         assert!(parse(&[]).is_err());
         assert!(parse(&s(&["--unknown", "alpine"])).is_err());
+    }
+
+    #[test]
+    fn env_user_and_workdir_take_their_value_after_an_equals_sign() {
+        let o = parse(&s(&["--env=A=b=c", "--user=1000:1000", "--workdir=/srv", "alpine", "--env=X=y"])).unwrap().unwrap();
+        assert_eq!(o.env, ["A=b=c"]);
+        assert_eq!(o.user.as_deref(), Some("1000:1000"));
+        assert_eq!(o.workdir.as_deref(), Some("/srv"));
+        assert_eq!(o.command, ["--env=X=y"]);
+        assert_eq!(o, parse(&s(&["--env", "A=b=c", "--user", "1000:1000", "--workdir", "/srv", "alpine", "--env=X=y"])).unwrap().unwrap());
     }
 
     #[test]
