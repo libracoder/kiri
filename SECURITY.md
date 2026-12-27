@@ -18,6 +18,11 @@ Include:
 You should receive a reply within a few days, and a fix or a plan after the issue is
 confirmed. Reporters are credited in the release notes unless they ask not to be.
 
+## Security contact
+
+Kiri's security contact is the maintainer, [@libracoder](https://github.com/libracoder).
+Reports sent through private vulnerability reporting go straight to the maintainer.
+
 ## Supported versions
 
 Security fixes are released in the latest version only. Update Kiri before you
