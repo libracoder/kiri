@@ -3287,8 +3287,8 @@ html[dir="rtl"] .ws-split.mode-table .dr-pane { box-shadow: 8px 0 28px rgba(0, 0
     <button data-view="networks"><svg class="i" viewBox="0 0 256 256" data-ph="network"></svg><span class="lbl" data-i18n="Networks">Networks</span><span class="count" id="n-networks">0</span></button>
     <button data-view="builds"><svg class="i" viewBox="0 0 256 256" data-ph="hammer"></svg><span class="lbl" data-i18n="Builds">Builds</span><span class="count" id="n-builds"></span></button>
   </nav>
-  <div class="navlabel" id="k8s-label">Kubernetes<button class="kwrench" id="k8s-settings" aria-label="Kubernetes settings" data-i18n-label="Kubernetes settings" title="Kubernetes settings" data-i18n-title="Kubernetes settings"><svg class="i" viewBox="0 0 256 256" data-ph="wrench"></svg></button><span class="kside" id="k8s-side"></span></div>
-  <nav id="k8s-nav">
+  <div class="navlabel" id="k8s-label" hidden>Kubernetes<button class="kwrench" id="k8s-settings" aria-label="Kubernetes settings" data-i18n-label="Kubernetes settings" title="Kubernetes settings" data-i18n-title="Kubernetes settings"><svg class="i" viewBox="0 0 256 256" data-ph="wrench"></svg></button><span class="kside" id="k8s-side"></span></div>
+  <nav id="k8s-nav" hidden>
     <button data-view="pods"><svg class="i" viewBox="0 0 256 256" data-ph="pods"></svg><span class="lbl" data-i18n="Pods">Pods</span><span class="count" id="n-pods"></span></button>
     <button data-view="services"><svg class="i" viewBox="0 0 256 256" data-ph="services"></svg><span class="lbl" data-i18n="Services">Services</span><span class="count" id="n-services"></span></button>
   </nav>
@@ -10151,7 +10151,12 @@ function setVm(state, error) {
     if (ui.view === "settings" && prefs.tab === "resources") render();
     // Asleep, the VM holds no memory and the vm event says so (0 MB); off, there's nothing to read.
     if (state === "stopped" || state === "stopping") ["vm-mem"].forEach((id) => ($(id).textContent = "—")), ($("vm-meter").style.width = "0");
-    if (state === "stopped") { ui.volSizesInFlight = 0; ui.volSizesLoading = false; ui.volSizesAt = 0; ui.resSaved = false; ui.vmNetSaved = false; }
+    if (state === "stopped") {
+      ui.volSizesInFlight = 0; ui.volSizesLoading = false; ui.volSizesAt = 0; ui.resSaved = false; ui.vmNetSaved = false;
+      const kn = k8sNode(); if (kn && kn.State === "running") kn.State = "exited";
+      k8s.state = kn ? "stopped" : "absent"; k8s.ready = false; k8sCounts();
+    }
+    k8sSide();
     if (state === "running" && was !== "running") { ui.volSizesAt = 0; if (ui.view === "volumes") { requestVolumeSizes(); render(); } }
     if (state === "stopped" || was === "stopped") render();
   }
@@ -11430,12 +11435,15 @@ window.kiri = {
         // the build machinery, not containers anyone ran: neither is listed. Nor is the
         // rest of the builder (its image, its cache volume) in Images and Volumes.
         // A plugin's own container is the plugin, not one of yours: it shows under the plugin in Settings › Plugins.
+        const hadK8sNode = !!k8sNode();
         ui.allContainers = (e.containers || []).filter((c) => !c.Labels?.["io.kiri.probe"] && !isBuildWorker(c)); splitPluginCtrs(true); oomCheck(); starCheck(); ui.builderImage = (e.images || []).find(isBuilderImage) || null; ui.builderVolume = (e.volumes || []).find(isBuilderVolume) || null;
         ui.images = (e.images || []).filter((i) => !isBuilderImage(i)); ui.volumes = (e.volumes || []).filter((v) => !isBuilderVolume(v)); ui.networks = e.networks || [];
         if (!kept("volumes").length) { ui.volSizes = {}; ui.volSizesKey = ""; ui.volSizesAt = 0; ui.volSizesInFlight = 0; ui.volSizesLoading = false; }
         else if (ui.view === "volumes") requestVolumeSizes();
         shPublished(); ctrActed(); groupActed();
         fixWatch();
+        if (hadK8sNode && k8s.state === "running" && k8sNode()?.State !== "running") { k8s.state = k8sNode()?.State || "absent"; k8s.ready = false; k8sCounts(); }
+        k8sSide();
         if (ui.view === "compose") cmpAsk();
         render();
         if (Array.isArray(e.containers) && (e.containers.length > 0 || ui.vm === "running")) pruneTermHistories();
@@ -12227,15 +12235,20 @@ const SIDE_WORDS = { start: "Starting", stop: "Stopping", set: "Starting", delet
 function k8sSide() {
   const el = $("k8s-side"), node = k8sNode();
   if (!el) return;
+  const running = ui.vm !== "stopped" && (node ? node.State === "running" : k8s.state === "running");
+  const visible = !!(k8s.op || running);
+  const lbl = $("k8s-label"), nav = $("k8s-nav");
+  if (lbl) lbl.hidden = !visible;
+  if (nav) nav.hidden = !visible;
   // A dot and a word, in the label's own letters; the context and port are in the card below and in Settings.
-  const html = k8s.op ? `<i class="busy"></i><span>${tr(SIDE_WORDS[k8s.op])}</span>` : node?.State === "running" ? `<i class="on"></i><span>${tr("On")}</span>` : `<i></i><span>${tr("Off")}</span>`;
+  const html = k8s.op ? `<i class="busy"></i><span>${tr(SIDE_WORDS[k8s.op])}</span>` : running ? `<i class="on"></i><span>${tr("On")}</span>` : `<i></i><span>${tr("Off")}</span>`;
   if (el.innerHTML !== html) el.innerHTML = html;
-  el.title = k8s.op ? "" : node?.State === "running" ? tr("Running: {cmd}", { cmd: `kubectl --context ${k8sContext()}` }) : tr("Kubernetes isn't running");
+  el.title = k8s.op ? "" : running ? tr("Running: {cmd}", { cmd: `kubectl --context ${k8sContext()}` }) : tr("Kubernetes isn't running");
   // The VM card's line, while there is a cluster.
-  const vm = $("vm-k8s"), line = k8s.op ? `<i class="busy"></i><span>${tr(OP_WORDS[k8s.op])}</span>` : node?.State === "running" ? `<i class="on"></i><span>${tr("On")}${k8s.port ? ` · :${k8s.port}` : ""}</span>` : node ? `<i></i><span>${tr("Stopped")}</span>` : "";
+  const vm = $("vm-k8s"), line = k8s.op ? `<i class="busy"></i><span>${tr(OP_WORDS[k8s.op])}</span>` : running ? `<i class="on"></i><span>${tr("On")}${k8s.port ? ` · :${k8s.port}` : ""}</span>` : node ? `<i></i><span>${tr("Stopped")}</span>` : "";
   vm.hidden = $("vm-k8s-l").hidden = !line;
   if (vm.innerHTML !== line) vm.innerHTML = line;
-  vm.title = node?.State === "running" && k8s.port ? `${tr("Running")} · ${tr("API on {addr}", { addr: `${k8sApi()}${k8sMoved()}` })} · kubectl --context ${k8sContext()}` : "";
+  vm.title = running && k8s.port ? `${tr("Running")} · ${tr("API on {addr}", { addr: `${k8sApi()}${k8sMoved()}` })} · kubectl --context ${k8sContext()}` : "";
 }
 setInterval(() => {
   k8sSide();
@@ -12287,9 +12300,22 @@ function k8sOn(e) {
       if (e.port) k8s.port = e.port;
       if (e.want_port) k8s.wantPort = e.want_port;
       if (e.state === "error") toast("error", tr("Kubernetes: {error}", { error: e.error }));
-      else if ((e.op === "start" || e.op === "set") && e.port) toast("ok", tr("Kubernetes is running · API on {addr}", { addr: `${k8sApi()}${k8sMoved()}` }));
-      if (e.state === "error" || e.op !== "start") toast("ok", { start: tr("Kubernetes is running: {cmd}", { cmd: `kubectl --context ${e.context}` }), stop: tr("Kubernetes stopped. Its state is kept for the next start."),
-        set: tr("Kubernetes settings saved. They apply when it next starts."), deletecluster: tr("Kubernetes deleted, with its state") }[e.op] || tr("Done"));
+      else {
+        if (e.op === "start") {
+          k8s.state = "running";
+          const n = k8sNode(); if (n) n.State = "running";
+        } else if (e.op === "stop") {
+          k8s.state = "stopped"; k8s.ready = false; k8sCounts();
+          const n = k8sNode(); if (n) n.State = "exited";
+        } else if (e.op === "deletecluster") {
+          k8s.state = "absent"; k8s.ready = false; k8sCounts();
+          ui.containers = ui.containers.filter((c) => !isKiriK8s(c));
+          ui.allContainers = ui.allContainers.filter((c) => !isKiriK8s(c));
+        }
+        if ((e.op === "start" || e.op === "set") && e.port) toast("ok", tr("Kubernetes is running · API on {addr}", { addr: `${k8sApi()}${k8sMoved()}` }));
+        else toast("ok", { start: tr("Kubernetes is running: {cmd}", { cmd: `kubectl --context ${e.context}` }), stop: tr("Kubernetes stopped. Its state is kept for the next start."),
+          set: tr("Kubernetes settings saved. They apply when it next starts."), deletecluster: tr("Kubernetes deleted, with its state") }[e.op] || tr("Done"));
+      }
       k8sSide();
       k8sAsk(true);
       if (k8sShown()) render();
