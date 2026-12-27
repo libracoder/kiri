@@ -32,7 +32,7 @@ mod content;
 mod diff;
 pub mod layerfs;
 mod events;
-mod h2auth;
+pub(crate) mod h2auth;
 mod health;
 pub mod images;
 mod introspection;

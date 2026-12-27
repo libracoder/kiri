@@ -839,7 +839,7 @@ struct PeerAuthUnixStream {
 }
 
 impl tokio_stream::Stream for PeerAuthUnixStream {
-    type Item = io::Result<tokio::net::UnixStream>;
+    type Item = io::Result<crate::daemon::containerd::h2auth::H2AuthStream<tokio::net::UnixStream>>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
@@ -847,7 +847,9 @@ impl tokio_stream::Stream for PeerAuthUnixStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok((stream, _))) => {
                     if peer_uid_allowed(&stream) {
-                        return Poll::Ready(Some(Ok(stream)));
+                        return Poll::Ready(Some(Ok(
+                            crate::daemon::containerd::h2auth::H2AuthStream::new(stream),
+                        )));
                     }
                     // Reject unauthorized peer and keep polling for valid kubelet connections.
                     drop(stream);
@@ -2566,5 +2568,176 @@ mod tests {
         // Unready GPU refuses manifest generation.
         let unready = json!({"backend": "linux-cdi", "enabled": false, "ready": false, "devices": []});
         assert!(render_dra_manifest(&unready, "node-1", DEFAULT_DRIVER).is_err());
+    }
+
+    #[test]
+    fn peer_auth_unix_stream_accepts_percent_encoded_grpc_go_authority() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn encode_lit_str(s: &[u8]) -> Vec<u8> {
+            assert!(s.len() < 127);
+            let mut out = Vec::with_capacity(1 + s.len());
+            out.push(s.len() as u8);
+            out.extend_from_slice(s);
+            out
+        }
+
+        fn h2_frame(ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+            let len = payload.len();
+            let mut f = Vec::with_capacity(9 + len);
+            f.push(((len >> 16) & 0xff) as u8);
+            f.push(((len >> 8) & 0xff) as u8);
+            f.push((len & 0xff) as u8);
+            f.push(ftype);
+            f.push(flags);
+            f.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+            f.extend_from_slice(payload);
+            f
+        }
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // Keep the Unix socket path short so it stays well under macOS's
+        // 104-byte sockaddr_un.sun_path limit and avoids symlinked TMPDIRs.
+        let dir = PathBuf::from(format!("/tmp/kiri-dra-h2auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let sock = dir.join("reg.sock");
+        let state_dir = dir.join("state");
+        let plugin_sock = dir.join("dra.sock");
+
+        let cfg = PluginConfig {
+            driver: DEFAULT_DRIVER.to_owned(),
+            node_name: "node-1".to_owned(),
+            kubeconfig: None,
+            cdi_dir: None,
+            registrar_socket: sock.clone(),
+            plugin_socket: plugin_sock,
+            state_dir,
+        };
+        let state = Arc::new(
+            DraState::new(
+                cfg,
+                Arc::new(|| json!({"backend": "linux-cdi", "enabled": true, "ready": true, "devices": []})),
+                Arc::new(|_, _| Err("unused".to_owned())),
+                Arc::new(|_| Ok(())),
+                Arc::new(|_, _, _| Ok(())),
+            )
+            .unwrap(),
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (listener, _guard) = bind_unix_socket(&sock).unwrap();
+            let incoming = PeerAuthUnixStream { listener };
+            let reg_svc = reg_pb::registration_server::RegistrationServer::new(RegistrationService {
+                state,
+            });
+            let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(reg_svc)
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        let _ = rx_stop.await;
+                    })
+                    .await
+            });
+
+            // Simulate grpc-go 1.70+ (Kubernetes 1.34+ kubelet) dialing a Unix
+            // socket with a percent-encoded socket path in `:authority`.
+            let mut client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            let mut wire = Vec::new();
+            wire.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            // Empty client SETTINGS frame (type 0x04)
+            wire.extend_from_slice(&h2_frame(0x04, 0, 0, &[]));
+            // HEADERS frame (stream 1, END_HEADERS=0x04)
+            let mut hblock = Vec::new();
+            hblock.push(0x83); // :method: POST
+            hblock.push(0x86); // :scheme: http
+            hblock.push(0x04); // :path (without indexing)
+            hblock.extend_from_slice(&encode_lit_str(b"/pluginregistration.Registration/GetInfo"));
+            hblock.push(0x01); // :authority (without indexing, percent-encoded Unix path)
+            hblock.extend_from_slice(&encode_lit_str(
+                b"%2Fvar%2Flib%2Fkubelet%2Fplugins_registry%2Fgpu.runkiri.com-reg.sock",
+            ));
+            hblock.push(0x0f); // content-type (index 31: 0x0f + 16)
+            hblock.push(16);
+            hblock.extend_from_slice(&encode_lit_str(b"application/grpc"));
+            hblock.push(0x00); // literal header name + value: te: trailers
+            hblock.extend_from_slice(&encode_lit_str(b"te"));
+            hblock.extend_from_slice(&encode_lit_str(b"trailers"));
+            wire.extend_from_slice(&h2_frame(0x01, 0x04, 1, &hblock));
+            // Empty gRPC message DATA frame (stream 1, END_STREAM=0x01)
+            wire.extend_from_slice(&h2_frame(0x00, 0x01, 1, &[0, 0, 0, 0, 0]));
+            client.write_all(&wire).await.unwrap();
+            client.flush().await.unwrap();
+
+            // Read server frames until stream 1 ends or RST_STREAM arrives.
+            let mut data_payload = Vec::new();
+            let mut got_rst = false;
+            let mut stream_ended = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !stream_ended && tokio::time::Instant::now() < deadline {
+                let mut hdr = [0u8; 9];
+                tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut hdr))
+                    .await
+                    .expect("timed out reading HTTP/2 frame header")
+                    .unwrap();
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let ftype = hdr[3];
+                let flags = hdr[4];
+                let sid = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
+                let mut payload = vec![0u8; len];
+                if len > 0 {
+                    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut payload))
+                        .await
+                        .expect("timed out reading HTTP/2 frame payload")
+                        .unwrap();
+                }
+                match ftype {
+                    0x04 if (flags & 0x01) == 0 => {
+                        // ACK server SETTINGS.
+                        client.write_all(&h2_frame(0x04, 0x01, 0, &[])).await.unwrap();
+                    }
+                    0x03 if sid == 1 => {
+                        got_rst = true;
+                        break;
+                    }
+                    0x00 if sid == 1 => {
+                        data_payload.extend_from_slice(&payload);
+                        if (flags & 0x01) != 0 {
+                            stream_ended = true;
+                        }
+                    }
+                    0x01 if sid == 1 && (flags & 0x01) != 0 => {
+                        stream_ended = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            drop(client);
+            let _ = tx_stop.send(());
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("timed out waiting for DRA server shutdown")
+                .unwrap()
+                .unwrap();
+            assert!(!got_rst, "percent-encoded grpc-go :authority must not trigger RST_STREAM");
+            assert!(stream_ended, "expected HTTP/2 stream 1 to complete before deadline");
+            assert!(data_payload.len() > 5, "expected gRPC PluginInfo response payload");
+            let body = String::from_utf8_lossy(&data_payload[5..]);
+            assert!(body.contains(DRA_PLUGIN_TYPE), "missing DRAPlugin type in response: {body:?}");
+            assert!(body.contains(DEFAULT_DRIVER), "missing driver name in response: {body:?}");
+        });
     }
 }

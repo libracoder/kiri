@@ -18,7 +18,7 @@ mod caller;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod cgroups;
 pub(crate) mod cni;
-mod containerd;
+pub(crate) mod containerd;
 pub(crate) mod cri;
 mod daemon_json;
 pub mod dns;
