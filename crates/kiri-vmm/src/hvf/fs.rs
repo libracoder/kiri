@@ -267,9 +267,27 @@ fn fstat_fd(fd: libc::c_int) -> Result<libc::stat, i32> {
     Ok(st)
 }
 
-fn pread_retry(fd: libc::c_int, buf: &mut [u8], offset: u64) -> Result<usize, i32> {
+const FUSE_OUT_HDR_LEN: usize = 16;
+const FUSE_MAX_READ_BYTES: usize = 1024 * 1024;
+const FUSE_MAX_PAGES_VAL: u16 = 256; // 256 * 4 KiB = 1 MiB
+// 1,024-slot ring fits three concurrent 1 MiB FUSE_READ direct chains
+// (259 descriptors each: in-header, read args, out-header, and 256 pages = 777 slots)
+// without enabling indirect descriptors.
+const VIRTIO_FS_QUEUE_MAX: u16 = 1024;
+
+/// Reads up to `cap` bytes from `fd` at `offset` directly into `out`'s spare
+/// capacity without zero-filling first, retrying on `EINTR`.
+fn pread_into_vec(fd: libc::c_int, out: &mut Vec<u8>, cap: usize, offset: u64) -> Result<usize, i32> {
+    if cap == 0 {
+        return Ok(0);
+    }
+    let start = out.len();
+    out.reserve(cap);
+    let dst = out.spare_capacity_mut();
     loop {
-        let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset as libc::off_t) };
+        // SAFETY: `dst` has at least `cap` writable uninitialized bytes and
+        // `pread` writes at most `cap` bytes starting at `dst.as_mut_ptr()`.
+        let n = unsafe { libc::pread(fd, dst.as_mut_ptr().cast(), cap, offset as libc::off_t) };
         if n < 0 {
             let err = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
             if err == libc::EINTR {
@@ -277,7 +295,10 @@ fn pread_retry(fd: libc::c_int, buf: &mut [u8], offset: u64) -> Result<usize, i3
             }
             return Err(macos_to_linux_errno(err));
         }
-        return Ok(n as usize);
+        let n = (n as usize).min(cap);
+        // SAFETY: `pread` initialized `n` bytes immediately after `start`.
+        unsafe { out.set_len(start + n) };
+        return Ok(n);
     }
 }
 
@@ -1672,21 +1693,29 @@ impl VirtioFs {
             return None;
         }
 
-        let mut payload = Vec::new();
-        let res = self.dispatch(opcode, nodeid, caller, body, req_epoch, &mut payload);
+        // Reserve the 16-byte FUSE out-header up front so replies (especially
+        // 1 MiB FUSE_READ payloads) are written directly into the final buffer
+        // with no second allocation or copy.
+        let initial_cap = if opcode == FUSE_READ && body.len() >= 20 {
+            let size = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+            FUSE_OUT_HDR_LEN + size.min(FUSE_MAX_READ_BYTES)
+        } else {
+            FUSE_OUT_HDR_LEN
+        };
+        let mut out = Vec::with_capacity(initial_cap);
+        out.resize(FUSE_OUT_HDR_LEN, 0);
+        let res = self.dispatch(opcode, nodeid, caller, body, req_epoch, &mut out);
         let err = match res {
             Ok(()) => 0i32,
             Err(e) => {
-                payload.clear();
+                out.truncate(FUSE_OUT_HDR_LEN);
                 -e
             }
         };
-        let total_len = (16 + payload.len()) as u32;
-        let mut out = Vec::with_capacity(total_len as usize);
-        out.extend_from_slice(&total_len.to_le_bytes());
-        out.extend_from_slice(&err.to_le_bytes());
-        out.extend_from_slice(&unique.to_le_bytes());
-        out.extend_from_slice(&payload);
+        let total_len = out.len() as u32;
+        out[0..4].copy_from_slice(&total_len.to_le_bytes());
+        out[4..8].copy_from_slice(&err.to_le_bytes());
+        out[8..16].copy_from_slice(&unique.to_le_bytes());
         Some(out)
     }
 
@@ -1724,7 +1753,7 @@ impl VirtioFs {
                 out.extend_from_slice(&12u16.to_le_bytes()); // congestion_threshold
                 out.extend_from_slice(&(128 * 1024u32).to_le_bytes()); // max_write
                 out.extend_from_slice(&1u32.to_le_bytes()); // time_gran
-                out.extend_from_slice(&32u16.to_le_bytes()); // max_pages (128 KiB)
+                out.extend_from_slice(&FUSE_MAX_PAGES_VAL.to_le_bytes()); // max_pages (1 MiB)
                 out.extend_from_slice(&0u16.to_le_bytes()); // map_alignment
                 out.extend_from_slice(&[0u8; 28]); // flags2 + max_stack_depth + request_timeout + unused
                 Ok(())
@@ -2715,17 +2744,8 @@ impl VirtioFs {
                     }
                     st.open_files.get(&fh).ok_or(LINUX_EBADF)?.fd.clone()
                 };
-                let cap = size.min(1024 * 1024);
-                let start = out.len();
-                out.resize(start + cap, 0);
-                let n = match pread_retry(fd.as_raw_fd(), &mut out[start..start + cap], offset) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        out.truncate(start);
-                        return Err(e);
-                    }
-                };
-                out.truncate(start + n);
+                let cap = size.min(FUSE_MAX_READ_BYTES);
+                pread_into_vec(fd.as_raw_fd(), out, cap, offset)?;
                 Ok(())
             }
             FUSE_WRITE => {
@@ -2933,12 +2953,13 @@ impl VirtioFs {
                 // cross-directory stat confusion.
                 type VerifiedParent = (usize, PathBuf, Arc<OwnedFd>, u64);
                 let mut live_dir: Option<Result<VerifiedParent, i32>> = None;
+                let base_len = out.len();
                 let mut i = offset;
                 while i < snap.len() {
                     let e = &snap[i];
                     let entry_hdr = if plus { 128 + 24 } else { 24 };
                     let rec_len = (entry_hdr + e.name.len() + 7) & !7;
-                    if out.len() + rec_len > max_size {
+                    if (out.len() - base_len) + rec_len > max_size {
                         break;
                     }
                     let reported_ino = if plus {
@@ -2974,7 +2995,7 @@ impl VirtioFs {
                                     let (cur_ridx, cur_parent_rel, cur_pfd, _cur_g0) = match dir_res {
                                         Ok(v) => v,
                                         Err(e) => {
-                                            if out.is_empty() {
+                                            if out.len() == base_len {
                                                 return Err(*e);
                                             }
                                             break;
@@ -3058,7 +3079,7 @@ impl VirtioFs {
                     out.extend_from_slice(&(e.name.len() as u32).to_le_bytes());
                     out.extend_from_slice(&e.dtype.to_le_bytes());
                     out.extend_from_slice(&e.name);
-                    while !out.len().is_multiple_of(8) {
+                    while !(out.len() - base_len).is_multiple_of(8) {
                         out.push(0);
                     }
                     i += 1;
@@ -3484,6 +3505,10 @@ impl ConcurrentVirtioDevice for VirtioFs {
         2
     }
 
+    fn queue_max(&self) -> u16 {
+        VIRTIO_FS_QUEUE_MAX
+    }
+
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         self.read_config_impl(offset, size)
     }
@@ -3513,6 +3538,10 @@ impl VirtioDevice for VirtioFs {
     fn num_queues(&self) -> usize {
         // 0 = hiprio, 1 = request queue
         2
+    }
+
+    fn queue_max(&self) -> u16 {
+        VIRTIO_FS_QUEUE_MAX
     }
 
     fn read_config(&self, offset: u64, size: usize) -> u64 {
@@ -5106,6 +5135,131 @@ mod tests {
         assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
         let mode2 = std::fs::metadata(base.join("suid.bin")).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode2 & 0o6000, 0, "FUSE_SETATTR must strip S_ISUID/S_ISGID: {mode2:#o}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn virtio_fs_supports_1mib_max_pages_direct_read_and_1024_slot_ring() {
+        use super::super::mem::{GuestMemory, RAM_BASE};
+        use super::super::virtio::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+        let base = std::env::temp_dir().join(format!("kiri-hvf-fs-1mib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1 MiB + 123 KiB file with a deterministic non-zero pattern across every page.
+        let file_len = FUSE_MAX_READ_BYTES + 123 * 1024;
+        let data: Vec<u8> = (0..file_len).map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8).collect();
+        std::fs::write(base.join("big.bin"), &data).unwrap();
+
+        let mut fs = VirtioFs::new(Share {
+            tag: "kiri-mac".to_owned(),
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+        });
+
+        // 1. Both VirtioDevice and ConcurrentVirtioDevice advertise a 1,024-slot ring.
+        assert_eq!(VirtioDevice::queue_max(&fs), 1024);
+        assert_eq!(ConcurrentVirtioDevice::queue_max(&fs), 1024);
+
+        // 2. FUSE_INIT negotiates FUSE_MAX_PAGES with max_pages = 256 (1 MiB).
+        let mut init_in = Vec::new();
+        init_in.extend_from_slice(&7u32.to_le_bytes()); // major
+        init_in.extend_from_slice(&39u32.to_le_bytes()); // minor
+        init_in.extend_from_slice(&(2 * 1024 * 1024u32).to_le_bytes()); // max_readahead
+        init_in.extend_from_slice(&FUSE_MAX_PAGES.to_le_bytes()); // flags
+        let init_rep = fs.handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &init_in)).unwrap();
+        assert_eq!(i32::from_le_bytes(init_rep[4..8].try_into().unwrap()), 0);
+        let init_body = &init_rep[16..];
+        let max_ra = u32::from_le_bytes(init_body[8..12].try_into().unwrap());
+        let out_flags = u32::from_le_bytes(init_body[12..16].try_into().unwrap());
+        let max_pages = u16::from_le_bytes(init_body[28..30].try_into().unwrap());
+        assert_eq!(max_ra, FUSE_MAX_READ_BYTES as u32);
+        assert_ne!(out_flags & FUSE_MAX_PAGES, 0);
+        assert_eq!(max_pages, 256);
+
+        // 3. Direct FUSE_READ reads a full 1 MiB chunk, clamps oversized requests,
+        //    handles partial EOF tail reads, and returns a clean 16-byte header on EBADF.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, ROOT_INODE, b"proj\0")).unwrap();
+        let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 3, proj_ino, b"big.bin\0")).unwrap();
+        let file_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPEN, 4, file_ino, &0u32.to_le_bytes())).unwrap();
+        let fh = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+
+        let make_read = |unique: u64, handle: u64, off: u64, size: u32| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&handle.to_le_bytes());
+            body.extend_from_slice(&off.to_le_bytes());
+            body.extend_from_slice(&size.to_le_bytes());
+            make_hdr(FUSE_READ, unique, file_ino, &body)
+        };
+
+        let rep_full = fs.handle_fuse(&make_read(5, fh, 0, FUSE_MAX_READ_BYTES as u32)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep_full[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(rep_full[0..4].try_into().unwrap()) as usize, 16 + FUSE_MAX_READ_BYTES);
+        assert_eq!(&rep_full[16..], &data[..FUSE_MAX_READ_BYTES]);
+
+        let rep_clamped = fs.handle_fuse(&make_read(6, fh, 0, (2 * FUSE_MAX_READ_BYTES) as u32)).unwrap();
+        assert_eq!(rep_clamped.len(), 16 + FUSE_MAX_READ_BYTES);
+        assert_eq!(&rep_clamped[16..], &data[..FUSE_MAX_READ_BYTES]);
+
+        let rep_tail = fs.handle_fuse(&make_read(7, fh, FUSE_MAX_READ_BYTES as u64, FUSE_MAX_READ_BYTES as u32)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep_tail[4..8].try_into().unwrap()), 0);
+        assert_eq!(&rep_tail[16..], &data[FUSE_MAX_READ_BYTES..]);
+
+        let rep_bad = fs.handle_fuse(&make_read(8, fh + 999, 0, 4096)).unwrap();
+        assert_eq!(rep_bad.len(), 16);
+        assert_eq!(u32::from_le_bytes(rep_bad[0..4].try_into().unwrap()), 16);
+        assert_eq!(i32::from_le_bytes(rep_bad[4..8].try_into().unwrap()), -LINUX_EBADF);
+
+        // 4. End-to-end 259-descriptor direct chain (in-header + read args +
+        //    out-header + 256 x 4 KiB pages, matching Linux 6.18 virtio-fs) on
+        //    a 1,024-slot VirtQueue without indirect descriptors.
+        let mem = GuestMemory::new_for_test(4 * 1024 * 1024);
+        let desc_addr = RAM_BASE;
+        let avail_addr = RAM_BASE + 16 * 1024;
+        let used_addr = RAM_BASE + 32 * 1024;
+        let req_hdr_addr = RAM_BASE + 64 * 1024;
+        let req_args_addr = RAM_BASE + 65 * 1024;
+        let out_hdr_addr = RAM_BASE + 68 * 1024;
+        let pages_base = RAM_BASE + 128 * 1024;
+
+        let req_bytes = make_read(9, fh, 0, FUSE_MAX_READ_BYTES as u32);
+        mem.write_bytes(req_hdr_addr, &req_bytes[..40]).unwrap();
+        mem.write_bytes(req_args_addr, &req_bytes[40..]).unwrap();
+
+        let write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+            let off = desc_addr + (idx as u64) * 16;
+            mem.write_bytes(off, &addr.to_le_bytes()).unwrap();
+            mem.write_u32(off + 8, len).unwrap();
+            mem.write_u16(off + 12, flags).unwrap();
+            mem.write_u16(off + 14, next).unwrap();
+        };
+        write_desc(0, req_hdr_addr, 40, VRING_DESC_F_NEXT, 1);
+        write_desc(1, req_args_addr, (req_bytes.len() - 40) as u32, VRING_DESC_F_NEXT, 2);
+        write_desc(2, out_hdr_addr, 16, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, 3);
+        for p in 0..256u16 {
+            let idx = 3 + p;
+            let flags = if p < 255 { VRING_DESC_F_WRITE | VRING_DESC_F_NEXT } else { VRING_DESC_F_WRITE };
+            write_desc(idx, pages_base + (p as u64) * 4096, 4096, flags, idx + 1);
+        }
+        mem.write_u16(avail_addr + 4, 0).unwrap();
+        mem.write_u16(avail_addr + 2, 1).unwrap();
+
+        let mut q = VirtQueue::new_for_test(1024, desc_addr, avail_addr, used_addr);
+        assert!(fs.handle_queue(1, &mut q, &mem));
+        assert_eq!(mem.read_u16(used_addr + 2).unwrap(), 1);
+        assert_eq!(mem.read_u32(used_addr + 8).unwrap() as usize, 16 + FUSE_MAX_READ_BYTES);
+
+        let mut hdr = [0u8; 16];
+        mem.read_bytes(out_hdr_addr, &mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize, 16 + FUSE_MAX_READ_BYTES);
+        assert_eq!(i32::from_le_bytes(hdr[4..8].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(hdr[8..16].try_into().unwrap()), 9);
+        let mut got = vec![0u8; FUSE_MAX_READ_BYTES];
+        mem.read_bytes(pages_base, &mut got).unwrap();
+        assert_eq!(got, data[..FUSE_MAX_READ_BYTES]);
 
         let _ = std::fs::remove_dir_all(&base);
     }
