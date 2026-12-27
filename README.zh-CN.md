@@ -309,6 +309,24 @@ docker, compose ──┘                       管理虚拟机               cl
 
 ---
 
+## 代码仓库
+
+Kiri 项目由以下仓库组成：
+
+| 仓库 | 用途 | 状态 | 是否包含在 Kiri 发行版中 |
+|------|------|------|--------------------------|
+| [kiri](https://github.com/libracoder/kiri) | 运行时、CLI 和桌面应用（本仓库） | 活跃 | 是 |
+| [kiri-forge](https://github.com/libracoder/kiri-forge) | Dockerfile 构建引擎，也单独发布 | 活跃 | 是，使用固定版本 |
+| [kiri-plugins](https://github.com/libracoder/kiri-plugins) | 官方插件 | 活跃。Cloudflare Tunnel 已发布，其余仍在开发中 | 否，需单独安装 |
+| [homebrew-kiri](https://github.com/libracoder/homebrew-kiri) | 用于安装 Kiri 的 Homebrew tap | 活跃 | 否 |
+| [kiri-forge-action](https://github.com/libracoder/kiri-forge-action) | 使用 Kiri Forge 构建镜像的 GitHub Action | 活跃 | 否 |
+| [kiri-linux](https://github.com/libracoder/kiri-linux) | 不可变 Linux 操作系统和集群管理控制台 | Alpha | 否，单独发布 |
+| [kiri-bench](https://github.com/libracoder/kiri-bench) | 容器运行时的正确性与性能测试套件 | 活跃 | 否 |
+| [kiri-forge-bench](https://github.com/libracoder/kiri-forge-bench) | Kiri Forge 的构建基准测试 | 仅用于基准测试 | 否 |
+| [docker-vmm-vs-kiri](https://github.com/libracoder/docker-vmm-vs-kiri) | Kiri 与 Docker VMM 在 macOS 上的基准对比 | 仅用于基准测试 | 否 |
+
+---
+
 ## 路线图
 
 接下来是更多分享方式（Tailscale 和 Cloudflare Tunnel，0.3.0）以及 Coolify 支持（0.4.0）。每个版本的计划见 [ROADMAP.md](ROADMAP.md)。

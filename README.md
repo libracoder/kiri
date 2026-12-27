@@ -252,6 +252,22 @@ Windows 11 Pro on a 16-core x86-64 PC, WSL 2.6.3; `bench/compare.ps1` from Windo
 - [docs/kubernetes-node.md](docs/kubernetes-node.md): Kiri as a CRI v1 runtime on Linux nodes
 - [docs/releases](docs/releases): release notes
 
+## Repositories
+
+The Kiri project is made up of these repositories:
+
+| Repository | Purpose | Status | Included in a Kiri release |
+|------------|---------|--------|----------------------------|
+| [kiri](https://github.com/libracoder/kiri) | The runtime, CLI and desktop app (this repository) | Active | Yes |
+| [kiri-forge](https://github.com/libracoder/kiri-forge) | Dockerfile build engine, also released on its own | Active | Yes, at a pinned version |
+| [kiri-plugins](https://github.com/libracoder/kiri-plugins) | Official plugins | Active. Cloudflare Tunnel is released, the others are in development | No, installed separately |
+| [homebrew-kiri](https://github.com/libracoder/homebrew-kiri) | Homebrew tap that installs Kiri | Active | No |
+| [kiri-forge-action](https://github.com/libracoder/kiri-forge-action) | GitHub Action that builds images with Kiri Forge | Active | No |
+| [kiri-linux](https://github.com/libracoder/kiri-linux) | Immutable Linux OS and fleet console | Alpha | No, released separately |
+| [kiri-bench](https://github.com/libracoder/kiri-bench) | Correctness and performance suite for container runtimes | Active | No |
+| [kiri-forge-bench](https://github.com/libracoder/kiri-forge-bench) | Build benchmarks for Kiri Forge | Benchmark only | No |
+| [docker-vmm-vs-kiri](https://github.com/libracoder/docker-vmm-vs-kiri) | Benchmark of Kiri against Docker VMM on macOS | Benchmark only | No |
+
 ## Roadmap
 
 The latest release is [0.3.4](docs/releases/0.3.4.md). Work merged on `main` since then includes the `hvf` default on macOS, `redb` state storage, `docker-credential-wincred` and security hardening. The next milestone is [0.4.0](https://github.com/libracoder/kiri/milestone/8) (Coolify support). See [ROADMAP.md](ROADMAP.md).

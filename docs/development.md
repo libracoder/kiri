@@ -255,6 +255,9 @@ copy-on-write key-value database.
 | `bench/results.json` | Benchmark results |
 | `brand/` | Logos and brand assets |
 
+The project's other repositories, with their purpose and status, are listed in the
+[README](../README.md#repositories).
+
 ## VM crash recovery
 
 ### Logs
