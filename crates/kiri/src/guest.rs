@@ -158,6 +158,15 @@ pub struct BootOptions {
     /// M3+ / macOS 15+ (`None` defaults to `false`; callers resolve
     /// `KIRI_NESTED_VIRTUALIZATION` / `vm.json` before constructing `BootOptions`).
     pub nested_virtualization: Option<bool>,
+    /// Optional macOS VMM backend chosen by the caller (`"hvf"` or `"vz"`).
+    /// When `None` (`kiri boot`, `kiri bench`, `kiri run`), `Guest::boot` loads
+    /// `"vmm"` from `vm.json`; the daemon passes its locked-in choice so a
+    /// concurrent `kiri vm set --vmm` mid-boot cannot flip the backend.
+    pub vmm: Option<&'static str>,
+    /// Whether the macOS Hypervisor.framework VM asks macOS to run its vCPU and
+    /// device I/O threads on the performance cores (`None` reads
+    /// `KIRI_FAST_CORES` / `vm.json`'s `fast_cores`, default `true`) (#1609).
+    pub fast_cores: Option<bool>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -178,6 +187,16 @@ fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
     }
 }
 
+/// Network settings for one standalone `Guest::run` container.
+#[derive(Debug, Default)]
+pub struct NetConfig<'a> {
+    pub bridge: &'a str,
+    pub ip: [u8; 4],
+    pub prefix: u8,
+    pub gateway: [u8; 4],
+    pub extra_hosts: &'a [String],
+}
+
 /// One container run, as the host asks for it.
 #[derive(Debug)]
 pub struct RunRequest<'a> {
@@ -190,6 +209,7 @@ pub struct RunRequest<'a> {
     pub user: &'a str,
     pub hostname: &'a str,
     pub flags: u32,
+    pub net: NetConfig<'a>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +255,13 @@ impl Guest {
         if translated() {
             return Err(io::Error::other("this is Kiri for Intel Macs, and this Mac has Apple silicon: install Kiri for Apple silicon from runkiri.com"));
         }
+        #[cfg(target_os = "macos")]
+        {
+            let vmm_pref = opts.vmm.or_else(crate::daemon::engine::vm_vmm_config);
+            let nested = opts.nested_virtualization.unwrap_or(false)
+                && kiri_vmm::nested_virtualization_supported_for(vmm_pref);
+            kiri_vmm::set_vmm_state(vmm_pref, nested);
+        }
         if !Vm::is_supported() {
             return Err(io::Error::other(if cfg!(target_os = "linux") {
                 "on Linux, Kiri runs containers on this machine's kernel and needs root: sudo kiri daemon"
@@ -268,6 +295,8 @@ impl Guest {
             nat_mac: None,
             nat_userspace: false,
             host_loopback: false,
+            router_port: None,
+            dns_resolver: None,
             nested_virtualization: false,
         };
         #[cfg(target_os = "macos")]
@@ -312,8 +341,11 @@ impl Guest {
     fn vm_config(opts: &BootOptions) -> io::Result<Config> {
         let dir = guest_dir();
         let cmdline = Self::kernel_cmdline(opts);
-        let userspace_nat = opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat);
-        let shared_nat = !userspace_nat && opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
+        let (shared_nat, userspace_nat) = crate::daemon::engine::effective_nat_modes(
+            opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat),
+            opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat),
+            kiri_vmm::hvf_active(),
+        );
         let nested_virtualization = opts.nested_virtualization.unwrap_or(false);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
@@ -327,10 +359,13 @@ impl Guest {
             nat_mac: if opts.data_disk && (shared_nat || userspace_nat) { Some(mac_address()?) } else { None },
             nat_userspace: userspace_nat,
             host_loopback: crate::daemon::ports::host_loopback(),
+            router_port: Some(crate::daemon::domains::routes),
+            dns_resolver: Some(kiri_vmm::DnsResolver(std::sync::Arc::new(crate::daemon::dns::resolve_wire_query))),
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
-            rosetta_tag: opts.data_disk.then(|| "rosetta".to_owned()),
+            rosetta_tag: (opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),
             nested_virtualization,
+            fast_cores: opts.fast_cores.unwrap_or_else(crate::daemon::engine::fast_cores),
         };
         if !cfg.kernel.is_file() {
             return Err(missing_kernel(&cfg.kernel, std::env::current_exe().ok().as_deref()));
@@ -340,14 +375,21 @@ impl Guest {
 
     fn start(cfg: Config) -> io::Result<Guest> {
         let t0 = Instant::now();
-        let vm = Vm::start(cfg)?;
+        let mut vm = Vm::start(cfg)?;
         let vm_started = t0.elapsed();
-        let conn = match vm.next_event(Duration::from_secs(10)) {
+        // Start the 10 s connect + Hello + SetTime deadline after Vm::start
+        // completes so VZ's storage-lock retry budget does not eat into boot.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = match vm.next_event(deadline.saturating_duration_since(Instant::now())) {
             Some(Event::GuestConnected(fd)) => File::from(fd),
             Some(Event::Stopped(why)) => {
+                let _ = vm.retire(Duration::from_secs(2), Duration::from_secs(2));
                 return Err(io::Error::other(format!("guest stopped before connecting: {why:?}")));
             }
-            None => return Err(io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s")),
+            None => {
+                let _ = vm.retire(Duration::from_secs(2), Duration::from_secs(2));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s"));
+            }
         };
         let mut guest = Guest {
             vm,
@@ -364,28 +406,28 @@ impl Guest {
                 init: Duration::ZERO,
             },
         };
-        guest.hello = match guest.read()? {
-            Msg::Hello(h) => GuestHello {
-                protocol: h.protocol,
-                init_start_ns: h.init_start_ns,
-                ready_ns: h.ready_ns,
-                mem_total_kib: h.mem_total_kib,
-                mem_available_kib: h.mem_available_kib,
-                store_id: h.store_id.to_owned(),
-            },
-            other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
-        };
-        // The agent comes from the same install, so another version means the
-        // files changed under a running Kiri: stop rather than misread it.
-        kiri_proto::check_protocol(guest.hello.protocol).map_err(|e| io::Error::other(e.to_string()))?;
-        guest.hello.store_id = validate_store_id(&guest.hello.store_id)?;
-        guest.timings.agent_ready = t0.elapsed();
-        // The guest has no real-time clock source of its own.
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        guest.send(Msg::SetTime(now.as_nanos() as u64))?;
-        guest.timings.kernel = Duration::from_nanos(guest.hello.init_start_ns);
-        guest.timings.init = Duration::from_nanos(guest.hello.ready_ns - guest.hello.init_start_ns);
+        if let Err(e) = guest.finish_handshake(t0, deadline) {
+            let _ = guest.vm.retire(Duration::from_secs(2), Duration::from_secs(2));
+            return Err(e);
+        }
         Ok(guest)
+    }
+
+    /// Completes the initial `Hello` + `SetTime` handshake within `deadline`
+    /// so a connected-but-stalled guest agent cannot wedge daemon boot/shutdown.
+    fn finish_handshake(&mut self, t0: Instant, deadline: Instant) -> io::Result<()> {
+        let res = read_hello_and_set_time(&mut self.conn, &mut self.frame, &mut self.out, deadline);
+        // Clear handshake timeouts before handing `conn` to `VmLink` or `Guest::ping`.
+        // Propagate clear failures so the permanent agent reader never stays stuck
+        // with a short handshake SO_RCVTIMEO/SO_SNDTIMEO.
+        let clear_res = set_conn_timeouts(&self.conn, None);
+        let hello = res?;
+        clear_res?;
+        self.hello = hello;
+        self.timings.agent_ready = t0.elapsed();
+        self.timings.kernel = Duration::from_nanos(self.hello.init_start_ns);
+        self.timings.init = Duration::from_nanos(self.hello.ready_ns.saturating_sub(self.hello.init_start_ns));
+        Ok(())
     }
 
     /// Measures `n` sequential round trips over the agent connection.
@@ -453,19 +495,102 @@ impl Guest {
         }
     }
 
+    /// Registers a host-side vsock listener on `port` for guest-initiated relays.
+    pub fn listen(&self, port: u32, handler: kiri_vmm::Handler) -> io::Result<()> {
+        self.vm.listen(port, handler)
+    }
+
+    /// Returns a shareable handle for opening vsock streams to the guest.
+    pub fn connector(&self) -> kiri_vmm::Connector {
+        self.vm.connector()
+    }
+
+    /// Queries the VM uplink's IPv4 address and gateway (macOS VM DHCP lease),
+    /// enforcing a bounded I/O timeout so a stalled agent never hangs `raw run`.
+    /// Returns `Ok(None)` on a complete protocol error reply (e.g. `"no uplink lease"`),
+    /// and `Err(_)` on any timeout, transport, or framing error so the caller does
+    /// not reuse a potentially desynchronized control stream.
+    pub fn uplink_within(&mut self, timeout: Duration) -> io::Result<Option<([u8; 4], [u8; 4])>> {
+        set_conn_timeouts(&self.conn, Some(timeout))?;
+        let res = (|| {
+            self.send(Msg::UplinkQuery)?;
+            match self.read_reply()? {
+                Msg::Uplink { ip, gateway } => Ok(Some((ip, gateway))),
+                Msg::Error(_) => Ok(None),
+                other => Err(unexpected("Uplink", &other)),
+            }
+        })();
+        let clear = set_conn_timeouts(&self.conn, None);
+        res.and_then(|v| clear.map(|()| v))
+    }
+
+    /// Configures the VM uplink (`eth0`) directly when DHCP did not answer,
+    /// enforcing a bounded I/O timeout.
+    pub fn set_uplink(&mut self, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns: [u8; 4]) -> io::Result<()> {
+        set_conn_timeouts(&self.conn, Some(Duration::from_secs(2)))?;
+        let res = (|| {
+            self.send(Msg::SetUplink { ip, prefix, gateway, dns })?;
+            match self.read_reply()? {
+                Msg::Ack => Ok(()),
+                Msg::Error(e) => Err(io::Error::other(e.to_owned())),
+                other => Err(unexpected("Ack", &other)),
+            }
+        })();
+        let clear = set_conn_timeouts(&self.conn, None);
+        res.and_then(|()| clear)
+    }
+
+    /// Sends outbound TCP egress redirect CIDRs (VPN / host-egress) to the guest.
+    pub fn set_egress_routes(&mut self, routes: &[String]) -> io::Result<()> {
+        self.out.clear();
+        kiri_proto::encode_set_egress_routes(&mut self.out, routes);
+        self.conn.write_all(&self.out)
+    }
+
+    /// Deletes a temporary bridge created for a standalone container run.
+    pub fn remove_bridge(&mut self, bridge: &str) -> io::Result<()> {
+        self.send(Msg::RemoveBridge { bridge })
+    }
+
     /// Runs one container to completion, passing its output to `on_output`.
-    pub fn run(&mut self, req: &RunRequest<'_>, mut on_output: impl FnMut(Stream, &[u8])) -> io::Result<RunResult> {
+    pub fn run(&mut self, req: &RunRequest<'_>, on_output: impl FnMut(Stream, &[u8])) -> io::Result<RunResult> {
+        self.run_with_started(req, || Ok(()), on_output)
+    }
+
+    /// Runs one container to completion, invoking `on_started` once the agent
+    /// reports `Msg::Started { starting: false }` (after the container's bridge
+    /// and network namespace exist) and streaming output to `on_output`.
+    pub fn run_with_started(
+        &mut self,
+        req: &RunRequest<'_>,
+        mut on_started: impl FnMut() -> io::Result<()>,
+        mut on_output: impl FnMut(Stream, &[u8]),
+    ) -> io::Result<RunResult> {
         self.out.clear();
         let none: &[String] = &[];
-        let net = kiri_proto::Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: none, dns_names: none, opts: none };
+        let net = kiri_proto::Net {
+            bridge: req.net.bridge,
+            ip: req.net.ip,
+            prefix: req.net.prefix,
+            gateway: req.net.gateway,
+            extra_hosts: req.net.extra_hosts,
+            dns_names: none,
+            opts: none,
+        };
         kiri_proto::encode_run(
             &mut self.out, req.id, req.layers, req.argv, req.env, req.cwd, req.user, req.hostname, req.flags, net, none, &kiri_proto::Limits::default(), 0, none, &[],
         );
         let t = Instant::now();
         self.conn.write_all(&self.out)?;
+        let mut started_notified = false;
         loop {
             match self.read()? {
-                Msg::Started { starting: false, .. } => {}
+                Msg::Started { starting: false, .. } => {
+                    if !started_notified {
+                        started_notified = true;
+                        on_started()?;
+                    }
+                }
                 // Its root is still being made (a new volume filled): ask
                 // again until it is, as the daemon's link does. A start that
                 // fails meanwhile answers with an error, and sends no exit.
@@ -518,6 +643,26 @@ impl Guest {
         self.conn.write_all(&self.out)
     }
 
+    /// Reads the next synchronous reply frame, skipping unsolicited async
+    /// notifications (such as `MemoryPressure`) from the agent.
+    fn read_reply(&mut self) -> io::Result<Msg<'_>> {
+        loop {
+            self.frame.resize(4, 0);
+            self.conn.read_exact(&mut self.frame[..4])?;
+            let len = kiri_proto::frame_len(self.frame[..4].try_into().unwrap())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+            self.frame.resize(len.max(HEADER), 0);
+            self.conn.read_exact(&mut self.frame[4..])?;
+            let skip = matches!(
+                kiri_proto::decode(&self.frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?,
+                Msg::MemoryPressure { .. }
+            );
+            if !skip {
+                return kiri_proto::decode(&self.frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")));
+            }
+        }
+    }
+
     fn read(&mut self) -> io::Result<Msg<'_>> {
         self.frame.resize(4, 0);
         self.conn.read_exact(&mut self.frame[..4])?;
@@ -527,6 +672,114 @@ impl Guest {
         self.conn.read_exact(&mut self.frame[4..])?;
         kiri_proto::decode(&self.frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))
     }
+}
+
+/// Sets `SO_RCVTIMEO` and `SO_SNDTIMEO` on the guest agent socket (`None`
+/// clears both back to blocking).
+fn set_conn_timeouts(conn: &File, timeout: Option<Duration>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let tv = match timeout {
+        Some(d) => {
+            let d = d.max(Duration::from_millis(1));
+            libc::timeval {
+                tv_sec: d.as_secs() as libc::time_t,
+                tv_usec: d.subsec_micros() as libc::suseconds_t,
+            }
+        }
+        None => libc::timeval { tv_sec: 0, tv_usec: 0 },
+    };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        let rc = unsafe {
+            libc::setsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const tv).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_deadline(conn: &mut File, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "guest Hello handshake timed out"));
+        }
+        set_conn_timeouts(conn, Some(rem))?;
+        match conn.read(buf) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "guest closed connection during Hello")),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "guest Hello handshake timed out"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_deadline(conn: &mut File, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "guest SetTime handshake timed out"));
+        }
+        set_conn_timeouts(conn, Some(rem))?;
+        match conn.write(buf) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "guest closed connection during SetTime")),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "guest SetTime handshake timed out"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_hello_and_set_time(
+    conn: &mut File,
+    frame: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    deadline: Instant,
+) -> io::Result<GuestHello> {
+    frame.resize(4, 0);
+    read_exact_deadline(conn, &mut frame[..4], deadline)?;
+    let len = kiri_proto::frame_len(frame[..4].try_into().unwrap())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+    frame.resize(len.max(HEADER), 0);
+    read_exact_deadline(conn, &mut frame[4..], deadline)?;
+    let msg = kiri_proto::decode(frame)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+    let mut hello = match msg {
+        Msg::Hello(h) => GuestHello {
+            protocol: h.protocol,
+            init_start_ns: h.init_start_ns,
+            ready_ns: h.ready_ns,
+            mem_total_kib: h.mem_total_kib,
+            mem_available_kib: h.mem_available_kib,
+            store_id: h.store_id.to_owned(),
+        },
+        other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
+    };
+    // The agent comes from the same install, so another version means the
+    // files changed under a running Kiri: stop rather than misread it.
+    kiri_proto::check_protocol(hello.protocol).map_err(|e| io::Error::other(e.to_string()))?;
+    hello.store_id = validate_store_id(&hello.store_id)?;
+    // The guest has no real-time clock source of its own.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    out.clear();
+    Msg::SetTime(now.as_nanos() as u64).encode(out);
+    write_all_deadline(conn, out, deadline)?;
+    Ok(hello)
 }
 
 fn unexpected(wanted: &str, got: &Msg<'_>) -> io::Error {
@@ -945,5 +1198,36 @@ mod tests {
         assert_eq!(super::open_checked_agent_fd(&bin).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hello_handshake_times_out_on_silent_or_partial_peer() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        let make_pair = || -> (File, File) {
+            let mut fds = [-1i32; 2];
+            assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        };
+
+        // 1. Silent peer: must fail with TimedOut within the deadline.
+        let (mut host, _silent_peer) = make_pair();
+        let mut frame = Vec::new();
+        let mut out = Vec::new();
+        let start = Instant::now();
+        let err = super::read_hello_and_set_time(&mut host, &mut frame, &mut out, start + Duration::from_millis(80))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2), "silent Hello peer blocked too long");
+
+        // 2. Partial 2-byte header peer: must also time out cleanly.
+        let (mut host2, mut partial_peer) = make_pair();
+        partial_peer.write_all(&[0u8, 1u8]).unwrap();
+        let start2 = Instant::now();
+        let err2 = super::read_hello_and_set_time(&mut host2, &mut frame, &mut out, start2 + Duration::from_millis(80))
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::TimedOut);
+        assert!(start2.elapsed() < Duration::from_secs(2), "partial Hello peer blocked too long");
     }
 }

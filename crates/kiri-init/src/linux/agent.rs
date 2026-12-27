@@ -111,6 +111,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     // The published ports the kernel forwards, by container (on a Linux
     // host; in the VM, TCP ones reached over the NAT network).
     let mut published: Vec<(String, super::netlink::Dnat)> = Vec::new();
+    let mut guarded: Vec<(String, Vec<super::netlink::InternalPortGuard>)> = Vec::new();
     let mut host_dns = HostDns::default();
     if host_process {
         host_dns.get();
@@ -119,6 +120,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         {
             eprintln!("kiri-init: localtime: {e}");
         }
+    } else {
+        // Warm up the guest kernel IORING_OP_SOCKET(AF_VSOCK) boundary probe
+        // once before any container forks (#1238).
+        let _ = super::seccomp::warm_guest_io_uring_vsock_probe();
     }
     let mut dhcp: Option<Dhcp> = if host_process {
         if let Err(e) = net::host_uplink() {
@@ -161,6 +166,12 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     };
     let framed = super::relay::listen_framed()?;
     let ssh_agent = super::relay::listen_ssh_agent()?;
+    // Per-container GPU bridge socket (VM only; mounted only into `--gpus` containers).
+    let gpu_bridge = if host_process {
+        None
+    } else {
+        super::relay::listen_gpu_bridge().inspect_err(|e| eprintln!("kiri-init: no GPU bridge socket: {e}")).ok()
+    };
     // The engine's API for containers that mount the docker socket (VM only).
     let engine_api = if host_process {
         None
@@ -217,6 +228,13 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         fds.push(libc::pollfd { fd: forward.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: framed.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let gpu_relays = relays.iter().filter(|r| !r.dead && r.is_gpu_bridge()).count();
+        let gpu_fd = if gpu_relays < super::relay::MAX_GPU_RELAYS {
+            gpu_bridge.as_ref().map_or(-1, |l| l.as_raw_fd())
+        } else {
+            -1
+        };
+        fds.push(libc::pollfd { fd: gpu_fd, events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: engine_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: containerd_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: copies.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -261,7 +279,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             let wait = TTY_HUP_WAIT.as_millis() as i32;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
-        if relays.iter().any(super::relay::Relay::is_half_closed) {
+        if relays.iter().any(|r| r.is_half_closed() || r.is_host_connecting()) {
             let wait = super::relay::HALF_CLOSED_POLL_MS;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
@@ -392,6 +410,20 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             }
             if pfd.fd == ssh_agent.as_raw_fd() {
                 while let Some(r) = super::relay::accept_ssh_agent(&ssh_agent) {
+                    relays.push(r);
+                }
+                continue;
+            }
+            if let Some(l) = gpu_bridge.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                let mut active = relays.iter().filter(|r| !r.dead && r.is_gpu_bridge()).count();
+                for _ in 0..16 {
+                    if active >= super::relay::MAX_GPU_RELAYS {
+                        break;
+                    }
+                    let Some(r) = super::relay::accept_gpu_bridge(l) else { break };
+                    if !r.dead {
+                        active += 1;
+                    }
                     relays.push(r);
                 }
                 continue;
@@ -756,10 +788,37 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                         }
                     }
                 }
+                Ok(Msg::GuardPorts { id, specs }) => {
+                    if !host_process {
+                        Msg::Ack.encode(&mut out);
+                    } else {
+                        let parsed = parse_internal_port_guards(specs);
+                        guarded.retain(|(i, _)| i != id);
+                        if !parsed.is_empty() {
+                            guarded.push((id.to_owned(), parsed));
+                        }
+                        let all: Vec<_> = guarded.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+                        match net::set_internal_port_guards(all) {
+                            Ok(()) => Msg::Ack.encode(&mut out),
+                            Err(e) => {
+                                guarded.retain(|(i, _)| i != id);
+                                Msg::Error(&format!("guard_ports {id}: {e}")).encode(&mut out)
+                            }
+                        }
+                    }
+                }
                 Ok(Msg::Unpublish { id }) => {
-                    let before = published.len();
+                    let before_pub = published.len();
                     published.retain(|(i, _)| i != id);
-                    if published.len() != before {
+                    let before_guard = guarded.len();
+                    guarded.retain(|(i, _)| i != id);
+                    if guarded.len() != before_guard && host_process {
+                        let all: Vec<_> = guarded.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+                        if let Err(e) = net::set_internal_port_guards(all) {
+                            eprintln!("kiri-init: unguard {id}: {e}");
+                        }
+                    }
+                    if published.len() != before_pub {
                         let all = published.iter().map(|(_, d)| *d).collect::<Vec<_>>();
                         let gateway = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or([0; 4], |l| l.gateway);
                         if let Err(e) = if host_process { net::unpublish(&all) } else { net::publish_vm(&all, gateway) } {
@@ -856,7 +915,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 Ok(Msg::Update { id, limits }) => match live_pid(procs, id) {
                     Some(pid) => {
                         let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
-                        match super::cgroup::apply_limits(&cg, &limits) {
+                        match super::cgroup::apply_limits_in(&cg, Some(&paths.cgroup_root), &limits) {
                             Ok(()) => Msg::Ack.encode(&mut out),
                             Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
                         }
@@ -1114,6 +1173,39 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             outbox.send_urgent(conn_fd, &out)?;
         }
     }
+}
+
+fn parse_internal_port_guards(specs: &str) -> Vec<super::netlink::InternalPortGuard> {
+    let mut out = Vec::new();
+    for line in specs.lines() {
+        let mut parts = line.split('\t');
+        let (Some(fam), Some(proto), Some(ip), Some(port)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let udp = match proto {
+            "tcp" => false,
+            "udp" => true,
+            _ => continue,
+        };
+        let Ok(host_port) = port.parse::<u16>() else { continue };
+        if host_port == 0 {
+            continue;
+        }
+        match fam {
+            "4" => {
+                if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
+                    out.push(super::netlink::InternalPortGuard::V4 { udp, host_ip: addr.octets(), host_port });
+                }
+            }
+            "6" => {
+                if let Ok(addr) = ip.parse::<std::net::Ipv6Addr>() {
+                    out.push(super::netlink::InternalPortGuard::V6 { udp, host_ip: addr.octets(), host_port });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn encode_layer_inventory(layers_dir: &Path, out: &mut Vec<u8>) -> io::Result<()> {
@@ -2074,6 +2166,7 @@ mod running_tests {
             cgroup_root: "/sys/fs/cgroup".into(),
             run_dir: "/run/kiri".into(),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         procs.insert(300, new_proc(Process::starting_for_test("c1", 300, r.into(), None), 0, 0));
         assert_eq!(super::running_rootfs(&procs, &paths, "c1"), Some("/c/c1/rootfs".into()), "not /proc/300/root, which is the agent's own root");

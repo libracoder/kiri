@@ -44,6 +44,27 @@ fn is_pinned(store: &kiri_image::Store, i: &kiri_image::Image) -> bool {
     PINNED_CONFIGS.contains(&i.config_digest.as_str()) && store.check_image(i).is_ok()
 }
 
+/// True when an existing builder container had `/usr/bin/buildkit-qemu-x86_64`
+/// replaced with a 0-byte file by `hide_amd64_qemu` under an earlier Rosetta
+/// session, so switching to a non-Rosetta backend (such as HVF) recreates the
+/// container (keeping its cache volume) and restores QEMU emulation for amd64.
+fn amd64_qemu_is_hidden(engine: &Engine, id: &str) -> bool {
+    let Ok(stream) = engine.copy(id, kiri_proto::copy_op::STAT, &format!("/usr/bin/{AMD64_QEMU}"), 0) else {
+        return false;
+    };
+    let Ok(mut f) = stream.try_clone_file() else {
+        return false;
+    };
+    let Ok(frame) = api::guest_frame(&mut f) else {
+        return false;
+    };
+    matches!(kiri_proto::decode(&frame), Ok(kiri_proto::Msg::CopyStat { entry, .. }) if entry.size == 0)
+}
+
+fn builder_usable(engine: &Engine, id: &str) -> bool {
+    container_is_pinned(engine, id) && (kiri_vmm::rosetta_installed() || !amd64_qemu_is_hidden(engine, id))
+}
+
 fn container_is_pinned(engine: &Engine, id: &str) -> bool {
     engine.with(id, |c| PINNED_CONFIGS.contains(&c.spec.image_id.as_str())).unwrap_or(false)
 }
@@ -359,6 +380,49 @@ fn create_body_from(requested: Option<&Value>) -> Value {
     body
 }
 
+fn create_request_from_spec(spec: &super::engine::Spec) -> Value {
+    let mut host = serde_json::Map::new();
+    if !spec.network_mode.is_empty() && spec.network_mode != "default" {
+        host.insert("NetworkMode".into(), json!(spec.network_mode));
+    }
+    if !spec.dns.is_empty() {
+        host.insert("Dns".into(), json!(spec.dns));
+    }
+    if !spec.dns_search.is_empty() {
+        host.insert("DnsSearch".into(), json!(spec.dns_search));
+    }
+    if !spec.dns_options.is_empty() {
+        host.insert("DnsOptions".into(), json!(spec.dns_options));
+    }
+    if !spec.extra_hosts.is_empty() {
+        let extra: Vec<String> = spec
+            .extra_hosts
+            .iter()
+            .filter_map(|line| line.split_once('\t').map(|(ip, name)| format!("{name}:{ip}")))
+            .collect();
+        if !extra.is_empty() {
+            host.insert("ExtraHosts".into(), json!(extra));
+        }
+    }
+    let mut req = json!({ "HostConfig": host });
+    if !spec.env.is_empty() {
+        req["Env"] = json!(spec.env);
+    }
+    req
+}
+
+/// Replaces an unusable builder container. When the old container was Kiri's
+/// genuine pinned builder (e.g. migrating from VZ/Rosetta to HVF after hiding
+/// `buildkit-qemu-x86_64`), preserves its buildx network/env/DNS options (#209);
+/// an unpinned container is replaced cleanly with defaults.
+fn replace_builder(engine: &Engine, old_id: &str, say: &mut dyn FnMut(&str)) -> Result<String, Error> {
+    let saved = container_is_pinned(engine, old_id)
+        .then(|| engine.with(old_id, |c| create_request_from_spec(&c.spec)).ok())
+        .flatten();
+    let _ = engine.remove(old_id, true, false);
+    create_with(engine, saved.as_ref(), say)
+}
+
 fn create(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<String, Error> {
     create_with(engine, None, say)
 }
@@ -397,12 +461,11 @@ pub fn start(engine: &Engine, key: &str) -> Option<Result<(), Error>> {
         &ENSURE,
         || {
             let (id, st) = find(engine)?;
-            if container_is_pinned(engine, &id) {
+            if builder_usable(engine, &id) {
                 return Some(Ok((id, st == Status::Running)));
             }
-            crate::diag::warn!("replacing unpinned builder container before start", id = &id[..id.len().min(12)]);
-            let _ = engine.remove(&id, true, false);
-            Some(create(engine, &mut |_| {}).map(|new_id| (new_id, false)))
+            crate::diag::warn!("replacing builder container before start", id = &id[..id.len().min(12)]);
+            Some(replace_builder(engine, &id, &mut |_| {}).map(|new_id| (new_id, false)))
         },
         |id| write_config(engine, id),
         |id| {
@@ -751,11 +814,10 @@ pub(super) fn ensure_running(engine: &Engine, say: &mut dyn FnMut(&str)) -> Resu
     }
     let _g = ENSURE.lock().unwrap_or_else(|e| e.into_inner());
     let (id, status) = match find(engine) {
-        Some((id, status)) if container_is_pinned(engine, &id) => (id, status),
+        Some((id, status)) if builder_usable(engine, &id) => (id, status),
         Some((old_id, _)) => {
-            crate::diag::warn!("replacing unpinned builder container", id = &old_id[..old_id.len().min(12)]);
-            let _ = engine.remove(&old_id, true, false);
-            (create(engine, say)?, Status::Created)
+            crate::diag::warn!("replacing builder container", id = &old_id[..old_id.len().min(12)]);
+            (replace_builder(engine, &old_id, say)?, Status::Created)
         }
         None => (create(engine, say)?, Status::Created),
     };
@@ -1018,9 +1080,17 @@ fn parse_extra_host(h: &str) -> Result<String, Error> {
 impl Options {
     fn parse(req: &Request) -> Result<Options, Error> {
         if req.query("version") == Some("2") {
-            return Err(Error::BadRequest(
-                "Kiri builds with the classic builder API (version 1): BuildKit sessions go to Kiri's builder through buildx (docker buildx use kiri-build)".into(),
-            ));
+            // Clients such as dockerode / testcontainers-node send `version=2`
+            // with `session=<uuid>` alongside `X-Registry-Config` for classic
+            // tar-context builds. Accept `session`, while rejecting unsupported
+            // BuildKit v2 features across all repeated query values.
+            for unsupported in ["outputs", "secrets", "ssh"] {
+                if req.queries(unsupported).any(|v| !v.is_empty()) {
+                    return Err(Error::BadRequest(format!(
+                        "Kiri builds with BuildKit over the tar-context API (BuildKit v2 parameter '{unsupported}' is not supported here): omit '{unsupported}' or use buildx (docker buildx use kiri-build)"
+                    )));
+                }
+            }
         }
         let mut tags = Vec::new();
         for t in req.queries("t").filter(|t| !t.is_empty()) {
@@ -1158,6 +1228,9 @@ fn registry_config(header: &str) -> Option<Vec<u8>> {
         if !c.identity_token.is_empty() {
             e.insert("identitytoken".into(), c.identity_token.into());
         }
+        if !c.registry_token.is_empty() {
+            e.insert("registrytoken".into(), c.registry_token.into());
+        }
         if !e.is_empty() {
             auths.insert(server, Value::Object(e));
         }
@@ -1250,6 +1323,95 @@ fn sniff(head: &[u8]) -> Context {
     }
 }
 
+/// Upper bound on a spooled `POST /build` tar context upload (4 GiB) so a
+/// runaway client cannot exhaust host disk space before BuildKit inspects it.
+const MAX_BUILD_CONTEXT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// A spooled build context file with fallback unlink-on-drop if immediate
+/// unlinking did not succeed.
+struct SpooledContext {
+    file: std::fs::File,
+    fallback_path: Option<std::path::PathBuf>,
+}
+
+impl Read for SpooledContext {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Drop for SpooledContext {
+    fn drop(&mut self) {
+        if let Some(p) = self.fallback_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SpoolError {
+    Client(io::Error),
+    TooLarge(u64),
+    Storage(io::Error),
+}
+
+/// Spools a `POST /build` request body into an immediately-unlinked temporary
+/// file under `tmp_dir` so the full HTTP upload finishes BEFORE `HTTP/1.1 200 OK`
+/// response headers are written. Clients such as Go's `net/http`
+/// (`testcontainers-go`) abort the tar upload (`io: read/write on closed pipe` /
+/// `use of closed network connection`) if the server sends `200 OK` before
+/// reading the chunked request body.
+fn spool_context_in_with_limit(
+    tmp_dir: &std::path::Path,
+    req: &Request,
+    r: &mut BufReader<UnixStream>,
+    max_bytes: u64,
+) -> Result<SpooledContext, SpoolError> {
+    use std::io::{Seek, Write};
+    std::fs::create_dir_all(tmp_dir).map_err(SpoolError::Storage)?;
+    let path = tmp_dir.join(format!("build-ctx-{}-{}.tar", std::process::id(), super::engine::random_hex(8)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path).map_err(SpoolError::Storage)?;
+    // Unlink immediately on Unix so even SIGKILL leaves zero orphan temp files;
+    // keep a drop guard if immediate unlink fails.
+    let fallback_path = match std::fs::remove_file(&path) {
+        Ok(()) => None,
+        Err(_) => Some(path),
+    };
+    let mut spooled = SpooledContext { file, fallback_path };
+    let mut body = http::Body::new(req, r);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = body.read(&mut buf).map_err(SpoolError::Client)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(SpoolError::TooLarge(max_bytes));
+        }
+        spooled.file.write_all(&buf[..n]).map_err(SpoolError::Storage)?;
+    }
+    spooled.file.seek(io::SeekFrom::Start(0)).map_err(SpoolError::Storage)?;
+    Ok(spooled)
+}
+
+#[cfg(test)]
+fn spool_context_in(tmp_dir: &std::path::Path, req: &Request, r: &mut BufReader<UnixStream>) -> Result<SpooledContext, SpoolError> {
+    spool_context_in_with_limit(tmp_dir, req, r, MAX_BUILD_CONTEXT_BYTES)
+}
+
+fn spool_context(engine: &Engine, req: &Request, r: &mut BufReader<UnixStream>) -> Result<SpooledContext, SpoolError> {
+    spool_context_in_with_limit(&engine.store.root().join("tmp"), req, r, MAX_BUILD_CONTEXT_BYTES)
+}
+
 /// `POST /build`: the classic builder API, run in the managed BuildKit.
 pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let mut o = match Options::parse(req) {
@@ -1276,18 +1438,36 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Bu
             *h = format!("{}={host}", &h[..h.len() - mac.len()]);
         }
     }
-    // Emit `100 Continue` before the streamed 200 OK header when the build will
-    // read its context from the request body, so `send_context` never writes
-    // an interim response after `200 OK`.
-    if o.remote.is_none() {
+    // Emit `100 Continue` and read the entire build context upload BEFORE
+    // sending `HTTP/1.1 200 OK` response headers so streaming HTTP clients
+    // (e.g. `testcontainers-go` / Go `net/http`) complete uploading their tar
+    // pipe cleanly before receiving the response stream.
+    let spooled = if o.remote.is_none() {
         http::send_continue(req, r)?;
-    }
-    // The context may be left partly unread: the connection closes after.
-    http::begin_stream_with(w, 200, "application/json", http::CLOSE)?;
+        match spool_context(engine, req, r) {
+            Ok(s) => Some(s),
+            Err(SpoolError::Client(e)) => {
+                api::error_closing(w, Error::BadRequest(format!("reading the build context: {e}")))?;
+                return Ok(Next::Close);
+            }
+            Err(SpoolError::TooLarge(limit)) => {
+                api::error_closing(w, Error::BadRequest(format!("build context exceeds {} MiB", limit >> 20)))?;
+                return Ok(Next::Close);
+            }
+            Err(SpoolError::Storage(e)) => {
+                api::error_closing(w, Error::Io(e))?;
+                return Ok(Next::Close);
+            }
+        }
+    } else {
+        None
+    };
+    let close = req.wants_close() || o.remote.is_some();
+    http::begin_stream_with(w, 200, "application/json", if close { http::CLOSE } else { "" })?;
     let probe = w.try_clone()?;
     let began = Instant::now();
     let mut out = Out { w, broken: false };
-    let result = run(req, engine, &mut o, r, &mut out, &probe);
+    let result = run(req, engine, &mut o, spooled, &mut out, &probe);
     match result {
         Ok(images) => {
             engine.prune_layers();
@@ -1317,11 +1497,10 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Bu
     if !out.broken {
         http::end(out.w)?;
     }
-    // The body may be partly unread after a failure.
-    Ok(Next::Close)
+    Ok(if close || out.broken || o.remote.is_some() { Next::Close } else { Next::KeepAlive })
 }
 
-fn run(req: &Request, engine: &Engine, o: &mut Options, r: &mut BufReader<UnixStream>, out: &mut Out<'_>, probe: &UnixStream) -> Result<Vec<kiri_image::Image>, String> {
+fn run(req: &Request, engine: &Engine, o: &mut Options, context: Option<SpooledContext>, out: &mut Out<'_>, probe: &UnixStream) -> Result<Vec<kiri_image::Image>, String> {
     let quiet = o.quiet;
     let (id, _busy) = ensure_running(engine, &mut |m| {
         if !quiet {
@@ -1342,8 +1521,8 @@ fn run(req: &Request, engine: &Engine, o: &mut Options, r: &mut BufReader<UnixSt
             }
             None => Vec::new(),
         };
-        if o.remote.is_none() {
-            send_context(engine, &id, &dir, req, r, o)?;
+        if let Some(ctx_file) = context {
+            send_context(engine, &id, &dir, ctx_file, o)?;
         }
         buildctl(engine, &id, &dir, o, env, out, probe)
     })();
@@ -1361,8 +1540,7 @@ fn read_dockerfile(mut text: Vec<u8>, body: impl Read) -> Result<Vec<u8>, String
 }
 
 /// The request body, unpacked into `dir/context` in the builder.
-fn send_context(engine: &Engine, id: &str, dir: &str, req: &Request, r: &mut BufReader<UnixStream>, o: &mut Options) -> Result<(), String> {
-    let mut body = http::Body::new(req, r);
+fn send_context(engine: &Engine, id: &str, dir: &str, mut body: impl Read, o: &mut Options) -> Result<(), String> {
     let mut head = Vec::with_capacity(512);
     (&mut body).take(512).read_to_end(&mut head).map_err(|e| format!("reading the build context: {e}"))?;
     let ctx = format!("{dir}/context");
@@ -2249,7 +2427,12 @@ mod tests {
         assert!(Options::parse(&req(&[("t", "Bad:Tag!")])).is_err());
         assert!(Options::parse(&req(&[("dockerfile", "../Dockerfile")])).is_err());
         assert!(Options::parse(&req(&[("networkmode", "mynet")])).is_err());
-        assert!(Options::parse(&req(&[("version", "2")])).is_err());
+        // testcontainers-node withBuildkit() / dockerode 4.0.4+ sends version=2
+        // (with session=<uuid> alongside X-Registry-Config); Kiri runs it through
+        // BuildKit (buildctl) while refusing unsupported v2 outputs/secrets/ssh.
+        assert!(Options::parse(&req(&[("version", "2")])).is_ok());
+        assert!(Options::parse(&req(&[("version", "2"), ("session", "abc123")])).is_ok());
+        assert!(Options::parse(&req(&[("version", "2"), ("outputs", "[]")])).is_err());
         let remote = Options::parse(&req(&[("remote", "https://github.com/o/r.git#main")])).unwrap().argv("/d");
         assert!(remote.windows(2).any(|w| w == ["--opt", "context=https://github.com/o/r.git#main"]));
         assert!(!remote.iter().any(|x| x == "--local"));
@@ -2335,6 +2518,9 @@ mod tests {
         for other in ["null", "1", "true", r#""u:p""#, "[]", r#"[{"username":"u","password":"p"}]"#, "{}", r#"{"username":"","password":""}"#] {
             assert_eq!(entry(other), Value::Null, "{other}");
         }
+        // Registry tokens (such as OAuth2 bearer tokens) are preserved in config.json.
+        assert_eq!(entry(r#"{"registrytoken":"bearer-1"}"#), json!({"registrytoken": "bearer-1"}));
+        assert_eq!(entry(r#"{"RegistryToken":"bearer-2","identitytoken":"id-2"}"#), json!({"identitytoken": "id-2", "registrytoken": "bearer-2"}));
         // A config with nothing to sign in with is none, as is one that is not a map.
         for none in ["{}", "null", "[]", r#""x""#, r#"{"r.example":null}"#] {
             assert!(registry_config(&kiri_image::b64::encode(none.as_bytes())).is_none(), "{none}");
@@ -2738,5 +2924,149 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_request_from_spec_preserves_buildx_options() {
+        let mut spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": IMAGE,
+            "image_id": "sha256:test",
+            "entrypoint": [],
+            "cmd": [],
+            "env": ["HTTP_PROXY=http://proxy.internal:3128", "NO_PROXY=localhost"],
+            "cwd": "",
+            "user": "",
+            "auto_remove": false,
+            "network_mode": "host",
+            "labels": {},
+            "dns": ["1.1.1.1"],
+            "dns_search": ["corp.local"],
+            "dns_options": ["ndots:2"],
+            "extra_hosts": ["10.0.0.5\treg.internal"]
+        }))
+        .unwrap();
+        let saved = create_request_from_spec(&spec);
+        let body = create_body_from(Some(&saved));
+        assert_eq!(body["Env"], json!(["HTTP_PROXY=http://proxy.internal:3128", "NO_PROXY=localhost"]));
+        assert_eq!(body["HostConfig"]["NetworkMode"], "host");
+        assert_eq!(body["HostConfig"]["Dns"], json!(["1.1.1.1"]));
+        assert_eq!(body["HostConfig"]["DnsSearch"], json!(["corp.local"]));
+        assert_eq!(body["HostConfig"]["DnsOptions"], json!(["ndots:2"]));
+        assert_eq!(body["HostConfig"]["ExtraHosts"], json!(["reg.internal:10.0.0.5"]));
+
+        // Default network mode and empty fields are omitted cleanly.
+        spec.network_mode = "default".into();
+        spec.env.clear();
+        spec.extra_hosts.clear();
+        let saved_default = create_request_from_spec(&spec);
+        let body_default = create_body_from(Some(&saved_default));
+        assert!(body_default.get("Env").is_none());
+        assert!(body_default["HostConfig"].get("NetworkMode").is_none());
+        assert!(body_default["HostConfig"].get("ExtraHosts").is_none());
+    }
+
+    #[test]
+    fn spool_context_reads_full_chunked_tar_before_response_and_leaves_no_temp_file() {
+        use std::io::Write;
+        let tmp_dir = std::env::temp_dir().join(format!("kiri-build-spool-{}", super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let payload = tar(&[("Dockerfile", Some(b"FROM alpine\nRUN echo ok\n"))]);
+        let half = payload.len() / 2;
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let tmp_for_srv = tmp_dir.clone();
+        let handle = std::thread::spawn(move || {
+            let mut r = BufReader::new(server);
+            let req = http::read_request(&mut r, |_, _| true).unwrap().unwrap();
+            assert_eq!(req.query("version"), Some("2"));
+            http::send_continue(&req, &mut r).unwrap();
+            let mut f = spool_context_in(&tmp_for_srv, &req, &mut r).unwrap();
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).unwrap();
+            // Only after the entire body has been spooled does the server reply 200 OK.
+            let mut w = r.into_inner();
+            http::begin_stream_with(&mut w, 200, "application/json", "").unwrap();
+            http::chunk(&mut w, b"{\"stream\":\"ok\"}\r\n").unwrap();
+            http::end(&mut w).unwrap();
+            got
+        });
+
+        client
+            .write_all(b"POST /build?version=2 HTTP/1.1\r\nHost: docker\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        client.flush().unwrap();
+        // Wait for 100 Continue before streaming chunks (matches Go net/http).
+        let mut cont = [0u8; 25];
+        client.read_exact(&mut cont).unwrap();
+        assert_eq!(&cont, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        // Write first half of chunked body and verify no 200 OK arrives prematurely.
+        write!(client, "{:x}\r\n", half).unwrap();
+        client.write_all(&payload[..half]).unwrap();
+        client.write_all(b"\r\n").unwrap();
+        client.flush().unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        let mut probe = [0u8; 16];
+        let early = client.read(&mut probe);
+        assert!(
+            matches!(early, Err(ref e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            "server must not send 200 OK before chunked tar upload completes: {early:?}"
+        );
+
+        // Finish chunked body; now 200 OK arrives cleanly without aborting the pipe.
+        let rest = &payload[half..];
+        write!(client, "{:x}\r\n", rest.len()).unwrap();
+        client.write_all(rest).unwrap();
+        client.write_all(b"\r\n0\r\n\r\n").unwrap();
+        client.flush().unwrap();
+
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reply = vec![0u8; 256];
+        let n = client.read(&mut reply).unwrap();
+        let head = String::from_utf8_lossy(&reply[..n]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(!head.contains("Connection: close"), "keep-alive preserved: {head}");
+
+        let got = handle.join().unwrap();
+        assert_eq!(got, payload);
+        // Immediate unlink leaves zero files behind in tmp_dir.
+        let leftover: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().flatten().collect();
+        assert!(leftover.is_empty(), "spooled tar must be unlinked immediately: {leftover:?}");
+
+        // Size cap rejects oversized uploads as TooLarge without leaking files.
+        let (mut c2, s2) = UnixStream::pair().unwrap();
+        let tmp2 = tmp_dir.clone();
+        let h2 = std::thread::spawn(move || {
+            let mut r = BufReader::new(s2);
+            let req = http::read_request(&mut r, |_, _| true).unwrap().unwrap();
+            spool_context_in_with_limit(&tmp2, &req, &mut r, 8)
+        });
+        c2.write_all(b"POST /build?version=2 HTTP/1.1\r\nHost: docker\r\nContent-Length: 16\r\n\r\n0123456789abcdef").unwrap();
+        c2.flush().unwrap();
+        assert!(matches!(h2.join().unwrap(), Err(SpoolError::TooLarge(8))));
+        assert!(std::fs::read_dir(&tmp_dir).unwrap().flatten().next().is_none());
+
+        // Storage errors (unwritable tmp path) classify as Storage, not Client.
+        let bad_dir = tmp_dir.join("not-a-dir");
+        std::fs::write(&bad_dir, b"x").unwrap();
+        let (mut c3, s3) = UnixStream::pair().unwrap();
+        let h3 = std::thread::spawn(move || {
+            let mut r = BufReader::new(s3);
+            let req = http::read_request(&mut r, |_, _| true).unwrap().unwrap();
+            spool_context_in_with_limit(&bad_dir, &req, &mut r, 64)
+        });
+        c3.write_all(b"POST /build HTTP/1.1\r\nHost: docker\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        c3.flush().unwrap();
+        assert!(matches!(h3.join().unwrap(), Err(SpoolError::Storage(_))));
+
+        // BuildKit v2 session (as sent by dockerode / testcontainers-node) is accepted,
+        // while unsupported v2 parameters (including repeated values) are rejected.
+        let req_sess = Request::internal("POST", "/build", &[("version", "2"), ("session", "s1")], Vec::new());
+        assert!(Options::parse(&req_sess).is_ok(), "version=2&session must be accepted");
+        for (k, v) in [("outputs", "[]"), ("secrets", "s"), ("ssh", "default")] {
+            let req = Request::internal("POST", "/build", &[("version", "2"), (k, ""), (k, v)], Vec::new());
+            assert!(matches!(Options::parse(&req), Err(Error::BadRequest(_))), "expected 400 for repeated {k}={v}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

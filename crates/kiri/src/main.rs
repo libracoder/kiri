@@ -48,7 +48,7 @@ mod hostrelay;
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 mod credhelper;
 #[cfg(unix)]
 mod daemon;
@@ -127,6 +127,10 @@ mod setup_win;
 #[cfg(unix)]
 mod usb;
 #[cfg(unix)]
+mod gpu_cli;
+#[cfg(unix)]
+mod dra_plugin;
+#[cfg(unix)]
 mod stale;
 #[cfg(unix)]
 mod storage_cli;
@@ -198,11 +202,12 @@ const USAGE_LINES: &[&str] = &[
     "       kiri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
     "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
-    "       kiri machine create NAME [--distro D] | list | shell NAME | stop | delete NAME",
+    "       kiri gpu [status | enable | disable | setup | inference | test]   GPU passthrough, Metal bridge, and Linux CDI setup",
+    "       kiri machine create NAME [--distro D | --image IMAGE] [--home local|host] [--systemd] | list | shell NAME | start | stop | restart | delete NAME",
     #[cfg(target_os = "linux")]
     "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd hosts)",
     #[cfg(target_os = "macos")]
-    "       kiri vm [status | set --shared-nat on|off]   VM networking (off avoids macOS InternetSharing)",
+    "       kiri vm [status | set [--vmm auto|hvf|vz] [--shared-nat on|off] [--userspace-nat on|off] [--nested-virtualization on|off] [--fast-cores on|off]]   macOS VM settings",
     #[cfg(target_os = "macos")]
     "       kiri import [orbstack | desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]",
     #[cfg(windows)]
@@ -212,7 +217,7 @@ const USAGE_LINES: &[&str] = &[
     #[cfg(target_os = "macos")]
     "       kiri boot [--console] [--pings N]",
     #[cfg(unix)]
-    "       kiri raw run [--rm] [-e KEY=VALUE]... IMAGE [COMMAND...]   (its own guest, no daemon)",
+    "       kiri raw run [--rm] [-e KEY=VALUE]... [-p [HOST_IP:]HOST_PORT:GUEST_PORT]... [--network bridge|host|none] IMAGE [COMMAND...]   (its own guest, no daemon)",
     #[cfg(unix)]
     "       kiri raw pull <image> | raw images | raw rmi <image>...",
 ];
@@ -228,7 +233,7 @@ const START_USAGE: &str = "usage: kiri start                 start Kiri after a 
 #[cfg(unix)]
 const DAEMON_USAGE: &str = "usage: kiri daemon";
 #[cfg(unix)]
-const RAW_USAGE: &str = "usage: kiri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [--timings] IMAGE [COMMAND...]\n       kiri raw pull <image> | raw images | raw rmi <image>...";
+const RAW_USAGE: &str = "usage: kiri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [-p [HOST_IP:]HOST_PORT:GUEST_PORT]... [--network bridge|host|none] [--timings] IMAGE [COMMAND...]\n       kiri raw pull <image> | raw images | raw rmi <image>...";
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 const UI_USAGE: &str = "usage: kiri ui [--start] [--view containers|images|volumes|networks|builds]";
 const STAR_PROMPT_USAGE: &str = "usage: kiri star-prompt off|on";
@@ -322,6 +327,8 @@ enum Command<'a> {
     Keeper(&'a [String]),
     #[cfg(unix)]
     Usb(&'a [String]),
+    #[cfg(unix)]
+    Gpu(&'a [String]),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Import(&'a [String]),
     #[cfg(target_os = "macos")]
@@ -416,6 +423,8 @@ impl<'a> Command<'a> {
             Some("keeper") => Some(Command::Keeper(&args[1..])),
             #[cfg(unix)]
             Some("usb") => Some(Command::Usb(&args[1..])),
+            #[cfg(unix)]
+            Some("gpu") => Some(Command::Gpu(&args[1..])),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Some("import") => Some(Command::Import(&args[1..])),
             #[cfg(target_os = "macos")]
@@ -489,8 +498,8 @@ fn exit_cli(result: std::io::Result<()>, cmd_label: Option<&str>) -> ExitCode {
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
     flavor::init();
-    #[cfg(target_os = "macos")]
-    if credhelper::multicall_name(raw_args.first().map(String::as_str)).is_some() {
+    #[cfg(any(target_os = "macos", windows))]
+    if credhelper::active_multicall_name(raw_args.first().map(String::as_str)).is_some() {
         let helper_args = raw_args.get(1..).unwrap_or(&[]);
         return credhelper::run_cli(helper_args);
     }
@@ -664,6 +673,8 @@ fn main() -> ExitCode {
         Some(Command::Keeper(rest)) => keeper_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Usb(rest)) => usb::run(rest),
+        #[cfg(unix)]
+        Some(Command::Gpu(rest)) => gpu_cli::run(rest),
         #[cfg(any(target_os = "macos", windows))]
         Some(Command::Import(rest)) => import::run(rest),
         #[cfg(target_os = "linux")]
@@ -1167,6 +1178,7 @@ mod tests {
             &["machine", "shell"],
             &["usb"],
             &["usb", "attach"],
+            &["gpu"],
             &["diag"],
             &["diag", "logs"],
             &["diag", "report"],

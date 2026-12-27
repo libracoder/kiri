@@ -56,14 +56,22 @@ pub fn listen() -> io::Result<OwnedFd> {
 /// Accepts every pending copy and forks a child for each. `running` maps
 /// container ids to their init pids.
 pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) {
+    let mut rejected = 0usize;
     loop {
-        // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
-        let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
-        if fd < 0 {
-            return;
-        }
-        // SAFETY: a fresh descriptor from accept4.
-        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let sock = match super::transport::accept_host(listener, libc::SOCK_CLOEXEC) {
+            Ok(Some(sock)) => {
+                rejected = 0;
+                sock
+            }
+            Ok(None) => {
+                rejected += 1;
+                if rejected >= 64 {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        };
         let mut pair = [0; 2];
         // SAFETY: socketpair fills two descriptors, owned immediately.
         if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
@@ -2513,6 +2521,7 @@ mod tests {
             cgroup_root: base.clone(),
             run_dir: base.join("run"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
 
         // Build rich input OCI layer tar using `kiri_proto::layertar`.
@@ -2776,6 +2785,7 @@ mod tests {
                 cgroup_root: paths.cgroup_root.clone(),
                 run_dir: paths.run_dir.clone(),
                 record_extra_cgroups: paths.record_extra_cgroups,
+                cgroup_strict: paths.cgroup_strict,
             };
             let handle = std::thread::spawn(move || {
                 // Isolate this thread's `/` and cwd so `chroot` in `pack_layer_job` does not affect the test process.
@@ -2922,6 +2932,7 @@ mod tests {
             cgroup_root: base.join("cgroup"),
             run_dir: base.join("run"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         fs::create_dir_all(&paths.layers).unwrap();
         fs::create_dir_all(&paths.containers).unwrap();

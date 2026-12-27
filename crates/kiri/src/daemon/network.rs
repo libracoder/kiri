@@ -19,10 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+
+use super::statedb::{KEY_NETWORKS, StateDb, legacy_fingerprint_bytes};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Network {
@@ -321,7 +323,7 @@ impl Network {
 #[derive(Debug)]
 pub struct Networks {
     list: Vec<Network>,
-    path: PathBuf,
+    db: Arc<StateDb>,
     /// This engine's ULA /48 (fd + 40 bits), where `--ipv6` networks without
     /// a subnet get theirs: made from the engine's directory, so it stays
     /// the same across restarts and differs between engines.
@@ -723,12 +725,143 @@ pub fn parse_ipam_both(v: &serde_json::Value) -> Result<(Option<Ipam>, Option<Ip
 }
 
 impl Networks {
+    #[cfg(test)]
     pub fn load(root: &std::path::Path) -> io::Result<Networks> {
-        let path = root.join("networks.json");
-        let saved: Vec<Network> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice::<Vec<Network>>(&b).unwrap_or_default().into_iter().filter(|n| !n.builtin()).collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
+        let db = StateDb::open(root)?;
+        Self::load_with_db(root, db)
+    }
+
+    pub fn load_with_db(root: &std::path::Path, db: Arc<StateDb>) -> io::Result<Networks> {
+        let legacy = root.join("networks.json");
+        let saved: Vec<Network> = if db.has_pending_corrupt_db() {
+            Vec::new()
+        } else if db.is_migrated(KEY_NETWORKS)? {
+            let rows = db.load_networks()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (name, bytes) in rows {
+                match serde_json::from_slice::<Network>(&bytes) {
+                    Ok(n) if !n.builtin() => out.push(n),
+                    Ok(_) => {}
+                    Err(e) => {
+                        crate::diag::error!("quarantining unreadable network record in state.db", network = name, error = e);
+                        db.quarantine_row("networks", &name, &bytes);
+                    }
+                }
+            }
+            // Merge only genuinely new user networks added to legacy
+            // `networks.json` after migration (rollback to v0.3.4 then
+            // re-upgrade), never resurrecting networks deleted since.
+            if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_NETWORKS) {
+                match std::fs::read(&legacy) {
+                    Ok(bytes) if legacy_fingerprint_bytes(Some(&bytes)) != stored_fp => {
+                        let (from_legacy, copy_ok): (Vec<Network>, bool) = match serde_json::from_slice(&bytes) {
+                            Ok(v) => (v, true),
+                            Err(e) => {
+                                let salvaged: Vec<Network> = kiri_image::jsonfile::salvage(&bytes);
+                                let copy = kiri_image::jsonfile::keep_copy(&legacy, &bytes);
+                                crate::diag::error!(
+                                    "legacy networks.json unreadable during rollback merge: salvaged readable records",
+                                    file = legacy.display(),
+                                    recovered = salvaged.len(),
+                                    copy = copy.as_ref().ok().map(|p| p.display().to_string()).unwrap_or_default(),
+                                    error = e
+                                );
+                                (salvaged, copy.is_ok())
+                            }
+                        };
+                        let mut present: BTreeSet<String> = out.iter().map(|n| n.name.clone()).collect();
+                        let mut all_seen = seen_legacy;
+                        let mut added = 0usize;
+                        for n in from_legacy {
+                            if n.builtin() {
+                                continue;
+                            }
+                            let was_seen = !all_seen.insert(n.name.clone());
+                            if !was_seen && present.insert(n.name.clone()) {
+                                out.push(n);
+                                added += 1;
+                            }
+                        }
+                        let seen_vec: Vec<String> = all_seen.into_iter().collect();
+                        if copy_ok {
+                            let entries: Vec<(String, Vec<u8>)> = out
+                                .iter()
+                                .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
+                                .collect();
+                            if added > 0 {
+                                crate::diag::info!("merged networks created in legacy networks.json after migration", added = added);
+                            }
+                            if let Err(e) = db.commit_legacy_merge(
+                                KEY_NETWORKS,
+                                (added > 0).then_some(entries.as_slice()),
+                                Some(&bytes),
+                                &seen_vec,
+                            ) {
+                                crate::diag::error!("persisting merged legacy networks failed", error = e);
+                            }
+                        }
+                        // When `copy_ok` is false, leave the stored fingerprint
+                        // unadvanced (and do not queue it into `pending_meta_bytes`)
+                        // so ordinary saves cannot mask the damaged legacy file before
+                        // a future boot writes a copy.
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        crate::diag::error!(
+                            "legacy networks.json unreadable during rollback check; keeping damage protection active",
+                            file = legacy.display(),
+                            error = e
+                        );
+                        db.record_legacy_read_error(format!("could not read {}: {e}", legacy.display()));
+                    }
+                }
+            }
+            out
+        } else {
+            let (raw_saved, legacy_bytes): (Vec<Network>, Option<Vec<u8>>) = match std::fs::read(&legacy) {
+                Ok(b) => {
+                    let parsed = match serde_json::from_slice::<Vec<Network>>(&b) {
+                        Ok(v) => v.into_iter().filter(|n| !n.builtin()).collect(),
+                        Err(e) => {
+                            let salvaged: Vec<Network> = kiri_image::jsonfile::salvage::<Network>(&b)
+                                .into_iter()
+                                .filter(|n| !n.builtin())
+                                .collect();
+                            let copy = kiri_image::jsonfile::keep_copy(&legacy, &b).ok();
+                            crate::diag::error!(
+                                "legacy networks.json unreadable: salvaged readable records",
+                                file = legacy.display(),
+                                recovered = salvaged.len(),
+                                copy = copy.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                                error = e
+                            );
+                            salvaged
+                        }
+                    };
+                    (parsed, Some(b))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+                Err(e) => return Err(e),
+            };
+            // Preserve first-entry-wins semantics if legacy JSON held duplicate names.
+            let mut seen = BTreeSet::new();
+            let saved: Vec<Network> = raw_saved
+                .into_iter()
+                .filter(|n| seen.insert(n.name.clone()))
+                .collect();
+            let seen_names: Vec<String> = saved.iter().map(|n| n.name.clone()).collect();
+            db.remember_legacy_state(KEY_NETWORKS, legacy_bytes.as_deref(), &seen_names);
+            if db.is_writable() {
+                let entries: Vec<(String, Vec<u8>)> = saved
+                    .iter()
+                    .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
+                    .collect();
+                if let Err(e) = db.migrate_networks(&entries, legacy_bytes.as_deref(), &seen_names) {
+                    crate::diag::error!("migrating networks into state.db failed; continuing with in-memory networks", error = e);
+                }
+            }
+            saved
         };
         // A saved network whose subnet the host has taken since (Docker
         // started while Kiri was stopped), or Docker will take back when it
@@ -771,9 +904,9 @@ impl Networks {
         }
         let mut list = vec![bridge, builtin("host", "host", "", [0; 4], [0; 4]), builtin("none", "null", "", [0; 4], [0; 4])];
         list.extend(saved);
-        let networks = Networks { list, path, ula };
+        let networks = Networks { list, db, ula };
         if moved {
-            networks.save();
+            let _ = networks.save();
         }
         Ok(networks)
     }
@@ -838,19 +971,23 @@ impl Networks {
         crate::diag::warn!("network moved off a subnet the host has taken", network = name, from = was, to = n.subnet_str());
         let saved = !n.builtin();
         if saved {
-            self.save();
+            let _ = self.save();
         }
         Ok(())
     }
 
-    fn save(&self) {
-        let user: Vec<&Network> = self.list.iter().filter(|n| !n.builtin()).collect();
-        if let Ok(json) = serde_json::to_vec(&user) {
-            let tmp = self.path.with_extension("json.tmp");
-            if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
-                crate::diag::error!("saving networks failed", error = e);
-            }
+    fn save(&self) -> io::Result<()> {
+        let entries: Vec<(String, Vec<u8>)> = self
+            .list
+            .iter()
+            .filter(|n| !n.builtin())
+            .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
+            .collect();
+        if let Err(e) = self.db.save_networks(&entries) {
+            crate::diag::error!("saving networks failed", error = e);
+            return Err(e);
         }
+        Ok(())
     }
 
     pub fn all(&self) -> &[Network] {
@@ -966,7 +1103,10 @@ impl Networks {
             used: BTreeSet::new(),
         };
         self.list.push(n.clone());
-        self.save();
+        if let Err(e) = self.save() {
+            self.list.pop();
+            return Err(format!("failed to persist network {name}: {e}"));
+        }
         Ok(n)
     }
 
@@ -979,8 +1119,12 @@ impl Networks {
         if !n.used.is_empty() || n.v6.as_ref().is_some_and(|v| !v.used.is_empty()) {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
-        self.list.retain(|n| n.name != name);
-        self.save();
+        let pos = self.list.iter().position(|n| n.name == name).expect("found");
+        let removed = self.list.remove(pos);
+        if let Err(e) = self.save() {
+            self.list.insert(pos, removed);
+            return Err(format!("failed to persist removal of network {name}: {e}"));
+        }
         Ok(())
     }
 
@@ -1027,12 +1171,39 @@ impl Networks {
         self.list.iter().any(|n| n.name == name && !n.used.is_empty())
     }
 
+    /// All bridge prefixes reachable from the daemon's network namespace on Linux.
+    pub fn all_bridge_subnets(&self) -> impl Iterator<Item = (std::net::IpAddr, u8)> + '_ {
+        self.list.iter().filter(|n| !n.bridge.is_empty()).flat_map(|n| {
+            std::iter::once((n.subnet.into(), n.prefix)).chain(n.v6.as_ref().map(|v| (v.subnet.into(), v.prefix)))
+        })
+    }
+
     /// IPv4 subnets of every `--internal` bridge network.
     pub fn internal_subnets(&self) -> Vec<([u8; 4], u8)> {
         self.list
             .iter()
             .filter(|n| n.internal && !n.bridge.is_empty())
             .map(|n| (n.subnet, n.prefix))
+            .collect()
+    }
+
+    /// IPv6 subnets of every `--internal` bridge network with IPv6 enabled.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn internal_subnets6(&self) -> Vec<([u8; 16], u8)> {
+        self.list
+            .iter()
+            .filter(|n| n.internal && !n.bridge.is_empty())
+            .filter_map(|n| n.v6.as_ref().map(|v| (v.subnet, v.prefix)))
+            .collect()
+    }
+
+    /// Bridge interface names of every `--internal` bridge network.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn internal_bridges(&self) -> Vec<String> {
+        self.list
+            .iter()
+            .filter(|n| n.internal && !n.bridge.is_empty())
+            .map(|n| n.bridge.clone())
             .collect()
     }
 }
@@ -1064,7 +1235,7 @@ const NO_FREE_SUBNET: &str = "no free subnet for the default bridge: 172.17.0.0/
 /// The first free subnet from the pool in Settings, skipping ones Kiri
 /// already uses, ones on the host's own links/interfaces, and this
 /// computer's networks and VPNs.
-fn free_subnet(taken: &[([u8; 4], u8)], default_bridge: bool) -> Option<([u8; 4], u8)> {
+pub(crate) fn free_subnet(taken: &[([u8; 4], u8)], default_bridge: bool) -> Option<([u8; 4], u8)> {
     let mut routes = host_routes_from(&host_networks());
     routes.extend(super::pool::avoid());
     pick(super::pool::custom(), taken, default_bridge, &routes)
@@ -1670,7 +1841,9 @@ mod tests {
     }
 
     fn nets() -> (Networks, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("kiri-net-test-{}-{}", std::process::id(), now_ns()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kiri-net-test-{}-{}-{seq}", std::process::id(), now_ns()));
         std::fs::create_dir_all(&dir).unwrap();
         (Networks::load(&dir).unwrap(), dir)
     }
@@ -1739,9 +1912,11 @@ mod tests {
         assert_eq!(n.allocate6("plain", None, &[]), Ok(None));
         assert!(n.allocate6("plain", parse_ip6("fd00::5"), &[]).unwrap_err().contains("does not have IPv6 enabled"));
         // Persisted.
+        drop(n);
         let again = Networks::load(&dir).unwrap();
         assert_eq!(again.find("b").unwrap().v6.as_ref().unwrap().subnet, vb.subnet);
         assert!(again.find("plain").unwrap().v6.is_none());
+        drop(again);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1924,7 +2099,10 @@ mod tests {
         n.settle_with("default", &[host("docker0", b.gateway, b.prefix)]).unwrap();
         assert_eq!(n.find("bridge").unwrap().subnet, b.subnet);
         // Not saved: chosen afresh at each start, as Docker's.
-        assert!(!std::fs::read_to_string(dir.join("networks.json")).unwrap_or_default().contains("kiri0"));
+        let persisted: Vec<Network> = n.db.load_networks().unwrap().into_iter().filter_map(|(_, b)| serde_json::from_slice(&b).ok()).collect();
+        assert!(persisted.iter().all(|net| net.bridge != "kiri0"));
+        assert!(!dir.join("networks.json").exists(), "legacy networks.json is not created");
+        drop(n);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1944,7 +2122,7 @@ mod tests {
         assert!(!br.overlaps(moved.subnet, moved.prefix) && moved.subnet != [172, 17, 0, 0], "{}", moved.subnet_str());
         assert!(!overlaps((moved.subnet, moved.prefix), (n.find("bridge").unwrap().subnet, 16)) && !overlaps((moved.subnet, moved.prefix), ([172, 30, 0, 0], 16)));
         // Saved as it is (a load would check it against this machine again).
-        let on_disk: Vec<Network> = serde_json::from_slice(&std::fs::read(dir.join("networks.json")).unwrap()).unwrap();
+        let on_disk: Vec<Network> = n.db.load_networks().unwrap().into_iter().filter_map(|(_, b)| serde_json::from_slice(&b).ok()).collect();
         assert_eq!(on_disk.iter().find(|n| n.name == "pool").map(|n| n.subnet), Some(moved.subnet), "saved");
         // The user's subnet: an equal one on the host takes the gateway.
         let e = n.settle_with("mine", &[host("br-feedfacecafe", [172, 30, 0, 1], 16)]).unwrap_err();
@@ -2141,13 +2319,22 @@ mod tests {
     fn internal_subnets_tracks_only_internal_bridge_networks() {
         let (mut n, dir) = nets();
         assert!(n.internal_subnets().is_empty());
-        let open_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.90.0.0/24"}]})).unwrap();
-        let int_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.91.0.0/24"}]})).unwrap();
-        n.create("open-net", Settings { ipam: open_ipam, internal: false, ..Default::default() }).unwrap();
-        n.create("int-net", Settings { ipam: int_ipam, internal: true, ..Default::default() }).unwrap();
+        assert!(n.internal_subnets6().is_empty());
+        assert!(n.internal_bridges().is_empty());
+        let open_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.90.0.0/24"}, {"Subnet": "fd00:90::/64"}]})).unwrap();
+        let int_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.91.0.0/24"}, {"Subnet": "fd00:91::/64"}]})).unwrap();
+        n.create("open-net", Settings { ipam: open_ipam, ipv6: true, internal: false, ..Default::default() }).unwrap();
+        n.create("int-net", Settings { ipam: int_ipam, ipv6: true, internal: true, ..Default::default() }).unwrap();
+        let int_net = n.find("int-net").unwrap();
+        let int_v6 = int_net.v6.as_ref().expect("internal network has ipv6");
+        let int_bridge = int_net.bridge.clone();
         assert_eq!(n.internal_subnets(), vec![([10, 91, 0, 0], 24)]);
+        assert_eq!(n.internal_subnets6(), vec![(int_v6.subnet, int_v6.prefix)]);
+        assert_eq!(n.internal_bridges(), vec![int_bridge]);
         n.remove("int-net").unwrap();
         assert!(n.internal_subnets().is_empty());
+        assert!(n.internal_subnets6().is_empty());
+        assert!(n.internal_bridges().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -81,6 +81,9 @@ pub struct Paths {
     /// `agent.cgroups` cleanup file (`true` for the node agent, `false` for pod
     /// keepers which maintain their own `procs/` index on tmpfs).
     pub record_extra_cgroups: bool,
+    /// Whether default cgroup parent recreation (`paths.cgroup`) must fail
+    /// closed on missing core controllers or controller probe errors (#1615).
+    pub cgroup_strict: bool,
 }
 
 /// A process the agent started: a container's PID 1, or an exec.
@@ -526,6 +529,10 @@ struct Prepared {
     /// Capabilities kept, one bit each.
     caps: u64,
     seccomp: bool,
+    /// Explicit per-container opt-in (`run_flags::ALLOW_IO_URING`): lifts only
+    /// `io_uring_{setup,enter,register}` while keeping `AF_VSOCK` and the rest
+    /// of the host boundary blocked (#1238).
+    allow_io_uring: bool,
     /// The program the daemon compiled from the container's own profile;
     /// empty for the built-in default.
     profile: Vec<u8>,
@@ -594,6 +601,7 @@ struct HostApplied {
     masked: Option<Vec<CString>>,
     readonly: Option<Vec<CString>>,
     apparmor: Option<String>,
+    apparmor_vsock_deny: bool,
     selinux: Option<String>,
     selinux_mount: Option<String>,
     selinux_shared: Option<String>,
@@ -921,7 +929,7 @@ pub fn spawn_with_rootfs(
             cg
         }
         Some(parent) => {
-            let parent_dir = super::ensure_cgroup_parent(&paths.cgroup_root, parent)?;
+            let parent_dir = ensure_cgroup_parent_retry(&paths.cgroup_root, parent)?;
             let cg = parent_dir.join(spec.id);
             if paths.record_extra_cgroups {
                 if let Some(data_root) = paths.containers.parent() {
@@ -947,28 +955,54 @@ pub fn spawn_with_rootfs(
         undo_now(&undo, remove);
         e
     };
-    if !is_systemd_scope {
-        // A previous run may have left sub-cgroups (Kubernetes, Docker in
-        // Docker make them); its cgroup would then refuse processes.
-        remove_cgroup(&cgroup);
-        if host.cgroup_parent.is_none() && !paths.cgroup.is_dir() {
-            super::containers_cgroup(&paths.cgroup);
-        }
-        let _ = fs::create_dir(&cgroup);
-    }
-    if spec.limits != kiri_proto::Limits::default() {
+    let setup_cgroup = || -> io::Result<fs::File> {
         let mut limits = spec.limits;
         if is_systemd_scope && limits.pids_max > 0 {
             // The scope bootstrap helper still occupies 1 PID slot until after
             // clone3 returns; the daemon writes the exact pids.max once it exits.
             limits.pids_max = limits.pids_max.saturating_add(1);
         }
-        super::cgroup::apply_limits(&cgroup, &limits).map_err(cleanup)?;
-    }
-    if !host.cgroup_unified.is_empty() {
-        super::cgroup::apply_unified(&cgroup, &host.cgroup_unified).map_err(cleanup)?;
-    }
-    let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
+        let max_passes = if is_systemd_scope { 1 } else { 3 };
+        let mut last_err = None;
+        for pass in 0..max_passes {
+            if pass > 0 {
+                std::thread::sleep(std::time::Duration::from_millis((pass as u64) * 5));
+            }
+            let fd = prepare_container_cgroup(
+                &cgroup,
+                &paths.cgroup_root,
+                host.cgroup_parent.is_none() && paths.cgroup_strict,
+                is_systemd_scope,
+                || match host.cgroup_parent.as_deref() {
+                    None => super::containers_cgroup_checked(&paths.cgroup_root, &paths.cgroup, paths.cgroup_strict),
+                    Some(parent) => super::ensure_cgroup_parent(&paths.cgroup_root, parent)
+                        .map(|_| ())
+                        .map_err(|e| io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}"))),
+                },
+            )?;
+            if spec.limits != kiri_proto::Limits::default() {
+                if let Err(e) = super::cgroup::apply_limits_in(&cgroup, Some(&paths.cgroup_root), &limits) {
+                    if !is_systemd_scope && is_cgroup_vanished_err(&e) {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            if !host.cgroup_unified.is_empty() {
+                if let Err(e) = super::cgroup::apply_unified(&cgroup, &host.cgroup_unified) {
+                    if !is_systemd_scope && is_cgroup_vanished_err(&e) {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            return Ok(fd);
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("cgroup {}: vanished", cgroup.display()))))
+    };
+    let mut cgroup_fd = setup_cgroup().map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
     }
@@ -1053,6 +1087,7 @@ pub fn spawn_with_rootfs(
         masked,
         readonly,
         apparmor: host.apparmor.clone(),
+        apparmor_vsock_deny: host.apparmor_vsock_deny,
         selinux: host.selinux.clone(),
         selinux_mount: host.selinux_mount.clone(),
         selinux_shared: host.selinux_shared.clone(),
@@ -1288,7 +1323,28 @@ pub fn spawn_with_rootfs(
     // Worked out here, so the child's first step allocates nothing.
     let close_first = sys::close_ranges(&child_fds(&prepared, &child_io));
     // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
-    let cloned = unsafe { sys::clone3_pidfd(&mut args) };
+    let mut cloned = unsafe { sys::clone3_pidfd(&mut args) };
+    if let Err(ref e) = cloned
+        && !is_systemd_scope
+        && is_cgroup_vanished_err(e)
+    {
+        // Systemd may have asynchronously pruned the empty cgroup directory
+        // between `setup_cgroup` and `clone3(CLONE_INTO_CGROUP)` (#1590).
+        // No child was created on `Err`, so recreate the cgroup, re-apply
+        // limits and device rules, and retry `clone3` once.
+        drop(cgroup_fd);
+        cgroup_fd = setup_cgroup().map_err(cleanup)?;
+        if !privileged && device_filtered {
+            if let Err(de) = super::devices::restrict(cgroup_fd.as_raw_fd(), &device_rules) {
+                eprintln!("kiri: device filter unavailable on cgroup retry, keeping CAP_MKNOD dropped: {de}");
+                prepared.caps &= !(1 << super::devices::CAP_MKNOD);
+                prepared.nodev_root = true;
+            }
+        }
+        args.cgroup = cgroup_fd.as_raw_fd() as u64;
+        // SAFETY: still single-threaded; `args` points at the freshly opened cgroup fd.
+        cloned = unsafe { sys::clone3_pidfd(&mut args) };
+    }
     if let Ok(c) = &cloned
         && c.pid == 0
     {
@@ -1970,13 +2026,21 @@ pub(super) fn mount_rootfs_opts_userns(
     Ok(rootfs)
 }
 
+/// One of a running container's namespaces, for an exec to join. The error
+/// says what was being opened: a security module that keeps the engine from
+/// reading its container's processes shows up here first (#1556), and a bare
+/// "Permission denied" said nothing.
+fn open_ns(pid: libc::pid_t, name: &str) -> io::Result<fs::File> {
+    fs::File::open(format!("/proc/{pid}/ns/{name}")).map_err(|e| io::Error::new(e.kind(), format!("open the container's {name} namespace: {e}")))
+}
+
 /// Starts a process inside a running container: same namespaces, same cgroup.
 pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup: &Path, profile: &[u8]) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
     valid_id(spec.exec_id)?;
-    let ns = |name: &str| fs::File::open(format!("/proc/{target_pid}/ns/{name}"));
+    let ns = |name: &str| open_ns(target_pid, name);
     let target_pid_ns = ns("pid")?;
     let target_user_ns = {
         use std::os::unix::fs::MetadataExt;
@@ -2005,10 +2069,15 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
     let cgroup_fd = fs::File::open(cgroup)?;
     // A container that manages its own cgroups (Docker in Docker, BuildKit)
     // moves its processes into sub-cgroups, after which its own cgroup takes
-    // no processes. Join the one its init lives in, as runc does. Looked up
-    // now: the setup child no longer sees the agent's /proc.
-    let (init_rel, init_dir) = proc_cgroup(&paths.cgroup_root, target_pid);
-    let init_cgroup = fs::File::open(&init_dir).ok();
+    // no processes. Join the one its init lives in, as runc does, only if it
+    // is still inside `cgroup` (never fall back to the hierarchy root when
+    // `target_pid` has already exited). Looked up now: the setup child no
+    // longer sees the agent's /proc.
+    let (init_rel, init_cgroup) = match proc_cgroup(&paths.cgroup_root, target_pid) {
+        Ok((rel, dir)) if is_within_container_cgroup(cgroup, &dir) => (rel, fs::File::open(&dir).ok()),
+        Ok((rel, _)) => (format!("{rel} (outside container cgroup)"), None),
+        Err(_) => ("<init exited>".to_owned(), None),
+    };
 
     let mut prepared = prepare(spec.argv, spec.env, spec.cwd, spec.user, None, spec.flags, spec.caps)?;
     // The container's ulimits, groups, AppArmor profile, and SELinux process
@@ -2019,6 +2088,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         groups: host.groups,
         groups_policy: host.groups_policy,
         apparmor: host.apparmor,
+        apparmor_vsock_deny: host.apparmor_vsock_deny,
         selinux: host.selinux,
         ..Default::default()
     };
@@ -2202,16 +2272,27 @@ fn exec_refused(fd: RawFd, wait: std::time::Duration, frozen: impl Fn() -> bool)
 }
 
 /// The cgroup v2 directory (under `cgroup_root`) where `pid` lives, and
-/// its hierarchy-relative path for error messages.
-fn proc_cgroup(cgroup_root: &Path, pid: libc::pid_t) -> (String, PathBuf) {
-    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
-    cgroup_of_proc(cgroup_root, &text)
+/// its hierarchy-relative path for error messages. Fails closed if `/proc`
+/// cannot be read or contains no cgroup v2 (`0::`) entry, so a dead init PID
+/// can never resolve to the cgroup hierarchy root (#1615).
+fn proc_cgroup(cgroup_root: &Path, pid: libc::pid_t) -> io::Result<(String, PathBuf)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    cgroup_of_proc(cgroup_root, &text).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("/proc/{pid}/cgroup has no cgroup v2 entry"))
+    })
 }
 
-fn cgroup_of_proc(cgroup_root: &Path, proc_cgroup: &str) -> (String, PathBuf) {
-    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").trim().trim_start_matches('/').to_owned();
+fn cgroup_of_proc(cgroup_root: &Path, proc_cgroup: &str) -> Option<(String, PathBuf)> {
+    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/').to_owned();
     let dir = if rel.is_empty() { cgroup_root.to_path_buf() } else { cgroup_root.join(&rel) };
-    (rel, dir)
+    Some((rel, dir))
+}
+
+/// Whether `init_dir` is the container's own cgroup or a sub-cgroup beneath it.
+/// Prevents `exec` / `move_child` from ever placing a process outside the
+/// container's cgroup (for example at the hierarchy root if init exited).
+fn is_within_container_cgroup(container_cgroup: &Path, init_dir: &Path) -> bool {
+    init_dir.starts_with(container_cgroup)
 }
 
 /// Moves a child started with clone(2) into `cgroup`, then lets it go on.
@@ -2223,7 +2304,13 @@ fn move_child(cgroup: &Path, cgroup_root: &Path, pid: libc::pid_t, init_pid: lib
         if e.kind() != io::ErrorKind::ResourceBusy {
             return Err(e);
         }
-        let (rel, dir) = proc_cgroup(cgroup_root, init_pid);
+        let (rel, dir) = proc_cgroup(cgroup_root, init_pid)?;
+        if !is_within_container_cgroup(cgroup, &dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("container init cgroup {rel} is outside {}", cgroup.display()),
+            ));
+        }
         fs::write(dir.join("cgroup.procs"), pid.to_string()).map_err(|e| io::Error::new(e.kind(), format!("joining cgroup {rel}: {e}")))?;
     }
     // SAFETY: one byte to a pipe we own: "you are in your cgroup".
@@ -2283,11 +2370,149 @@ fn remove_subcgroups(dir: &std::path::Path) {
     }
 }
 
+/// True when an error indicates the cgroup directory was concurrently removed
+/// (for example by systemd's empty-cgroup reaper returning `ENOENT` on path
+/// ops or `ENODEV` on `clone3(CLONE_INTO_CGROUP)`).
+fn is_cgroup_vanished_err(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
+        || matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
+        || e.to_string().contains(&format!("os error {}", libc::ENODEV))
+}
+
+/// Ensures a custom `cgroup_parent` exists, retrying transient `ENOENT`/`EBUSY`
+/// races from concurrent parent pruning and wrapping any failure with the
+/// parent path (#1590).
+fn ensure_cgroup_parent_retry(cgroup_root: &Path, parent: &str) -> io::Result<PathBuf> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 5));
+        }
+        match super::ensure_cgroup_parent(cgroup_root, parent) {
+            Ok(dir) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
+                last_err = Some(io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}")));
+            }
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}")));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("prepare cgroup parent {parent}: directory vanished"),
+        )
+    }))
+}
+
+/// Creates (unless managed as a systemd `.scope`) and opens a container's
+/// cgroup directory as an `O_DIRECTORY` descriptor.
+///
+/// On systemd 259+ hosts, stopping a container empties `kiri.service/kiri` and
+/// systemd may asynchronously prune that empty parent right between the
+/// existence check, `mkdir`, and `open` of an immediate `docker restart` or
+/// `docker stop && docker start` (#1590). Retrying parent recreation on
+/// `ENOENT`/`EBUSY`/`EAGAIN` closes the race, and never swallowing `create_dir`
+/// failures preserves the real path and errno if creation genuinely fails.
+fn prepare_container_cgroup(
+    cgroup: &Path,
+    cgroup_root: &Path,
+    strict_parent: bool,
+    is_systemd_scope: bool,
+    recreate_parent: impl Fn() -> io::Result<()>,
+) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let open_dir = |p: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(p)
+    };
+    let retryable_parent_err = |e: &io::Error| {
+        is_cgroup_vanished_err(e)
+            || matches!(e.kind(), io::ErrorKind::ResourceBusy | io::ErrorKind::WouldBlock)
+            || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+            || (e.kind() != io::ErrorKind::PermissionDenied && e.to_string().contains("were not enabled on "))
+    };
+    if is_systemd_scope {
+        return open_dir(cgroup)
+            .map_err(|e| io::Error::new(e.kind(), format!("open cgroup {}: {e}", cgroup.display())));
+    }
+    // A previous run may have left sub-cgroups (Kubernetes, Docker in
+    // Docker make them); its cgroup would then refuse processes.
+    remove_cgroup(cgroup);
+    const MAX_ATTEMPTS: usize = 8;
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 5));
+        }
+        if cgroup.parent().is_some_and(|p| !p.is_dir() || super::cgroup_missing_core_subtree_controllers(p, cgroup_root, strict_parent)) {
+            if let Err(e) = recreate_parent() {
+                let wrapped = io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display()));
+                if retryable_parent_err(&e) {
+                    last_err = Some(wrapped);
+                    continue;
+                }
+                return Err(wrapped);
+            }
+        }
+        match fs::create_dir(cgroup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display())));
+                if let Err(pe) = recreate_parent() {
+                    let wrapped = io::Error::new(pe.kind(), format!("create cgroup {}: {pe}", cgroup.display()));
+                    if !retryable_parent_err(&pe) {
+                        return Err(wrapped);
+                    }
+                    last_err = Some(wrapped);
+                }
+                continue;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
+                last_err = Some(io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display())));
+                remove_cgroup(cgroup);
+                continue;
+            }
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display())));
+            }
+        }
+        match open_dir(cgroup) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(io::Error::new(e.kind(), format!("open cgroup {}: {e}", cgroup.display())));
+                if let Err(pe) = recreate_parent() {
+                    let wrapped = io::Error::new(pe.kind(), format!("open cgroup {}: {pe}", cgroup.display()));
+                    if !retryable_parent_err(&pe) {
+                        return Err(wrapped);
+                    }
+                    last_err = Some(wrapped);
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("open cgroup {}: {e}", cgroup.display())));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("create cgroup {}: directory vanished", cgroup.display()),
+        )
+    }))
+}
+
 /// Removes a cgroup and every cgroup below it, deepest first. They are
 /// empty once the container's processes are gone; rmdir is all it takes.
 ///
 /// For systemd transient scopes (`kiri-*.scope`), only child sub-cgroups are
-/// removed — never the `.scope` directory itself. Removing a systemd scope's
+/// removed: never the `.scope` directory itself. Removing a systemd scope's
 /// cgroup directory directly races PID 1's `cgroup.events` inotify watch for
 /// `populated 0`, stranding the transient `.scope` unit in `active (running)`
 /// permanently.
@@ -2564,6 +2789,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         privileged: flags & run_flags::PRIVILEGED != 0,
         caps: if caps == 0 { default_caps() } else { caps },
         seccomp: flags & (run_flags::PRIVILEGED | run_flags::NO_SECCOMP) == 0,
+        allow_io_uring: flags & run_flags::ALLOW_IO_URING != 0,
         profile: Vec::new(),
         profile_spec_allow: flags & run_flags::PROFILE_NO_SPEC_ALLOW == 0,
         no_new_privs: flags & run_flags::NO_NEW_PRIVS != 0,
@@ -2928,6 +3154,9 @@ pub(super) enum Relabel {
 pub(super) struct Mount {
     /// A guest path, or None for a tmpfs.
     source: Option<CString>,
+    /// True only for Kiri's internal Apple Silicon GPU bridge bind mount
+    /// (`/run/kiri-gpu/gpu.sock` -> `/run/kiri/gpu.sock`).
+    gpu_bridge: bool,
     /// A build step's stage bind (`within=`): the path inside `source` (the
     /// stage's tree) to bind, resolved inside that tree by the child itself
     /// right before it mounts it, never followed from the agent's root.
@@ -2949,6 +3178,11 @@ pub(super) struct Mount {
     /// ID-mapped bind mount (`idmap`): attach mount to the container's user
     /// namespace via `open_tree` + `mount_setattr(MOUNT_ATTR_IDMAP)` + `move_mount`.
     idmap: bool,
+    /// Additional per-mount hardening flags (`nosuid`, `nodev`, `noexec`) from
+    /// CDI specs, enforced on the mount tree via `mount_setattr` / remount.
+    nosuid: bool,
+    nodev: bool,
+    noexec: bool,
     dir: bool,
     /// Fill an empty volume from the image's files at the target, as
     /// Docker does the first time a volume is used.
@@ -3213,17 +3447,34 @@ fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
 /// into `/mnt/mac`, and symlinks escaping `/mnt/mac/{Users,Volumes,private,opt,usr-local}`
 /// are refused before directory creation or `mount(2)`.
 pub(super) fn check_vm_mount_source(raw: &str) -> io::Result<()> {
-    check_vm_mount_source_for(raw, !super::transport::is_host_process(), Path::new("/"))
+    check_vm_mount_source_opts(raw, false)
 }
 
-fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Result<()> {
+pub(super) fn check_vm_mount_source_opts(raw: &str, allow_gpu_bridge: bool) -> io::Result<()> {
+    check_vm_mount_source_for(raw, !super::transport::is_host_process(), Path::new("/"), allow_gpu_bridge)
+}
+
+/// Re-validates a kernel-resolved or canonicalized bind source `resolved`
+/// while preserving the requested `raw` path's origin (`from_mac`), so a
+/// concurrent symlink swap cannot cross the `/mnt/mac/` boundary in either
+/// direction.
+pub(super) fn check_vm_mount_source_resolved(raw: &str, resolved: &Path, allow_gpu_bridge: bool) -> io::Result<()> {
+    check_vm_mount_source_resolved_for(raw, resolved, !super::transport::is_host_process(), Path::new("/"), allow_gpu_bridge)
+}
+
+fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path, allow_gpu_bridge: bool) -> io::Result<()> {
     if !raw.starts_with('/') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {raw:?} must be absolute")));
     }
     if !in_vm {
         return Ok(());
     }
-    let deny = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("mount source {raw}: {why}"));
+    if raw.split('/').any(|c| c == "..") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mount source {raw}: mount source cannot contain '..'"),
+        ));
+    }
     let base = if vm_root == Path::new("/") {
         PathBuf::from("/")
     } else {
@@ -3235,10 +3486,72 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
         base.join(raw.trim_start_matches('/'))
     };
     let resolved = resolve_deepest_mount_path(&disk_raw)?;
+    check_vm_mount_source_resolved_for(raw, &resolved, in_vm, vm_root, allow_gpu_bridge)
+}
+
+pub(super) fn check_vm_mount_source_resolved_for(
+    raw: &str,
+    resolved: &Path,
+    in_vm: bool,
+    vm_root: &Path,
+    allow_gpu_bridge: bool,
+) -> io::Result<()> {
+    if !raw.starts_with('/') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {raw:?} must be absolute")));
+    }
+    if !resolved.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("resolved mount source {resolved:?} must be absolute"),
+        ));
+    }
+    if !in_vm {
+        return Ok(());
+    }
+    let deny = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("mount source {raw}: {why}"));
+    if raw.split('/').any(|c| c == "..")
+        || resolved.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(deny("mount source cannot contain '..'"));
+    }
+    let base = if vm_root == Path::new("/") {
+        PathBuf::from("/")
+    } else {
+        fs::canonicalize(vm_root).unwrap_or_else(|_| lexical_normalize(vm_root))
+    };
+    let disk_raw = if vm_root == Path::new("/") {
+        PathBuf::from(raw)
+    } else {
+        base.join(raw.trim_start_matches('/'))
+    };
     let mnt = base.join("mnt");
     let mnt_mac = base.join("mnt/mac");
     if resolved == base || resolved == mnt || resolved == mnt_mac {
         return Err(deny("mounting the VM root or Mac share mountpoint is not permitted"));
+    }
+    let gpu_dir = base.join("run/kiri-gpu");
+    let gpu_sock = gpu_dir.join("gpu.sock");
+    if allow_gpu_bridge {
+        if raw != kiri_proto::GPU_BRIDGE_GUEST_SOCK || resolved != gpu_sock {
+            return Err(deny("gpu_bridge mount must target only the VM GPU bridge socket"));
+        }
+        if let Ok(md) = fs::symlink_metadata(&disk_raw)
+            && md.file_type().is_symlink()
+        {
+            return Err(deny("GPU bridge mount source must not be a symlink"));
+        }
+        return Ok(());
+    }
+    let run_dir = base.join("run");
+    let var_dir = base.join("var");
+    let var_run = base.join("var/run");
+    if resolved == run_dir
+        || resolved == var_dir
+        || resolved == var_run
+        || resolved == gpu_dir
+        || resolved.starts_with(&gpu_dir)
+    {
+        return Err(deny("mounting VM runtime or GPU bridge paths is not permitted"));
     }
     let from_mac = raw.starts_with("/mnt/mac/") && !raw.split('/').any(|c| c == "..");
     if !from_mac && (resolved == mnt_mac || resolved.starts_with(&mnt_mac)) {
@@ -3404,6 +3717,10 @@ fn parse_mount_lines_opts<'a>(
             let ro_recursive_strict = ro && flags.contains(&"rro");
             let ro_nonrecursive = ro && !ro_recursive_strict && flags.contains(&"nro");
             let idmap = flags.contains(&"idmap");
+            let nosuid = flags.contains(&"nosuid");
+            let nodev = flags.contains(&"nodev");
+            let noexec = flags.contains(&"noexec");
+            let gpu_bridge = flags.contains(&"gpu_bridge");
             let mut relabel = None;
             for w in &flags {
                 match *w {
@@ -3441,7 +3758,7 @@ fn parse_mount_lines_opts<'a>(
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None, image: None, propagation: None });
+                out.push(Mount { source: None, gpu_bridge: false, within: None, subpath: None, target, ro, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, nosuid: false, nodev: false, noexec: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None, image: None, propagation: None });
                 continue;
             }
             if flags.contains(&"image") {
@@ -3451,10 +3768,10 @@ fn parse_mount_lines_opts<'a>(
                 let Some((layer_root, etc_dir)) = images else { continue };
                 let sub = flags.iter().find_map(|f| f.strip_prefix("sub=")).unwrap_or(".");
                 let image = image_volume(src, sub, layer_root, &etc_dir.join(format!("iv{i}")))?;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro: true, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: Some(image), propagation: None });
+                out.push(Mount { source: None, gpu_bridge: false, within: None, subpath: None, target, ro: true, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, nosuid: false, nodev: false, noexec: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: Some(image), propagation: None });
                 continue;
             }
-            check_vm_mount_source(src)?;
+            check_vm_mount_source_opts(src, gpu_bridge)?;
             // A missing source becomes a directory, as Docker does; one that is
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
@@ -3494,9 +3811,54 @@ fn parse_mount_lines_opts<'a>(
                     return Err(e);
                 }
             };
+            // Canonicalize and re-validate VM bind sources up front; the setup
+            // child pins an `O_PATH | O_CLOEXEC | O_NOFOLLOW` descriptor right
+            // before `mount(2)` (after `close_range` closes parent fds).
+            let pinned_src = if !super::transport::is_host_process() && within.is_none() && subpath.is_none() && !has_driver_fields {
+                let real = match fs::canonicalize(src) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        if gpu_bridge && e.kind() == io::ErrorKind::NotFound {
+                            return Err(io::Error::new(
+                                e.kind(),
+                                format!("Apple Silicon GPU bridge listener is unavailable in the VM ({src} not found)"),
+                            ));
+                        }
+                        return Err(io::Error::new(e.kind(), format!("mount source {src}: {e}")));
+                    }
+                };
+                let Some(s) = real.to_str() else {
+                    if let Some(path) = &loop_mount {
+                        super::volmount::release_loop(path);
+                    }
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {src}: non-UTF-8 canonical path")));
+                };
+                if let Err(e) = check_vm_mount_source_resolved(src, &real, gpu_bridge) {
+                    if let Some(path) = &loop_mount {
+                        super::volmount::release_loop(path);
+                    }
+                    return Err(e);
+                }
+                Some(s.to_owned())
+            } else {
+                None
+            };
+            let mount_src_str = pinned_src.as_deref().unwrap_or(src);
             let dir = match match &within {
-                Some(w) => super::stepmounts::resolve_within(Path::new(src), w).and_then(|p| super::stepmounts::is_dir(&p)),
-                None => fs::metadata(src).map(|m| m.is_dir()).map_err(|e| io::Error::new(e.kind(), format!("mount source {src}: {e}"))),
+                Some(w) => super::stepmounts::resolve_within(Path::new(mount_src_str), w).and_then(|p| super::stepmounts::is_dir(&p)),
+                None => fs::metadata(mount_src_str).map(|m| m.is_dir()).map_err(|e| {
+                    if gpu_bridge && e.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(
+                            e.kind(),
+                            format!("Apple Silicon GPU bridge listener is unavailable in the VM ({src} not found)"),
+                        )
+                    } else {
+                        io::Error::new(e.kind(), format!("mount source {src}: {e}"))
+                    }
+                }),
             } {
                 Ok(dir) => dir,
                 Err(e) => {
@@ -3506,7 +3868,7 @@ fn parse_mount_lines_opts<'a>(
                     return Err(e);
                 }
             };
-            let source = match sys::cstr(src) {
+            let source = match sys::cstr(mount_src_str) {
                 Ok(s) => s,
                 Err(e) => {
                     if let Some(path) = &loop_mount {
@@ -3518,6 +3880,7 @@ fn parse_mount_lines_opts<'a>(
             let copy_up = subpath.is_none() && flags.contains(&"copyup");
             out.push(Mount {
                 source: Some(source),
+                gpu_bridge,
                 within,
                 subpath,
                 target,
@@ -3525,6 +3888,9 @@ fn parse_mount_lines_opts<'a>(
                 ro_nonrecursive,
                 ro_recursive_strict,
                 idmap,
+                nosuid,
+                nodev,
+                noexec,
                 dir,
                 copy_up,
                 relabel,
@@ -3596,15 +3962,27 @@ mod mount_and_etc_security_tests {
             "/var/lib/kiri/volumes/v1/_data",
             "/opt/plain_vm_dir",
         ] {
-            check_vm_mount_source_for(ok, true, &vm).unwrap_or_else(|e| panic!("{ok} should pass: {e}"));
+            check_vm_mount_source_for(ok, true, &vm, false).unwrap_or_else(|e| panic!("{ok} should pass: {e}"));
         }
 
-        // Denied VM root, share mountpoint, indirect /mnt/mac, and escaping symlinks.
+        // Denied VM root, share mountpoint, indirect /mnt/mac, runtime/GPU bridge paths, and escaping symlinks.
+        fs::create_dir_all(vm.join("run/kiri-gpu")).unwrap();
+        fs::write(vm.join("run/kiri-gpu/gpu.sock"), "").unwrap();
+        fs::create_dir_all(vm.join("var")).unwrap();
+        symlink(vm.join("run"), vm.join("var/run")).unwrap();
+        symlink(vm.join("run/kiri-gpu/gpu.sock"), vm.join("opt/gpu_link")).unwrap();
         for bad in [
             "/",
             "/mnt",
             "/mnt/mac",
             "/mnt//mac",
+            "/run",
+            "/var",
+            "/var/run",
+            "/run/kiri-gpu",
+            "/run/kiri-gpu/gpu.sock",
+            "/var/run/kiri-gpu/gpu.sock",
+            "/opt/gpu_link",
             "/mnt/mac/Users/..",
             "/mnt/mac/Users/alice/proj/../../../../",
             "/mnt/mac/unshared",
@@ -3627,13 +4005,17 @@ mod mount_and_etc_security_tests {
             "/mnt/mac/Users/alice/proj/to_vm",
             "/mnt/mac/Users/alice/proj/dangling_escape",
         ] {
-            let err = check_vm_mount_source_for(bad, true, &vm).unwrap_err();
+            let err = check_vm_mount_source_for(bad, true, &vm, false).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{bad}: {err}");
         }
+        // Explicitly authorized gpu_bridge mount allows only the exact GPU bridge socket.
+        check_vm_mount_source_for("/run/kiri-gpu/gpu.sock", true, &vm, true).unwrap();
+        assert!(check_vm_mount_source_for("/run/kiri-gpu", true, &vm, true).is_err());
+        assert!(check_vm_mount_source_for("/opt/gpu_link", true, &vm, true).is_err());
 
         // Relative paths are always InvalidInput; host processes (`in_vm = false`) allow `/mnt`.
-        assert_eq!(check_vm_mount_source_for("rel/path", false, &vm).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(check_vm_mount_source_for("/mnt", false, &vm).is_ok());
+        assert_eq!(check_vm_mount_source_for("rel/path", false, &vm, false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(check_vm_mount_source_for("/mnt", false, &vm, false).is_ok());
 
         let _ = fs::remove_dir_all(&vm);
     }
@@ -3967,6 +4349,7 @@ fn mount_opts_flags(opts: &str) -> libc::c_ulong {
     let mut f = 0 as libc::c_ulong;
     for w in opts.split(',') {
         match w {
+            "ro" => f |= libc::MS_RDONLY,
             "nosuid" => f |= libc::MS_NOSUID,
             "nodev" => f |= libc::MS_NODEV,
             "noexec" => f |= libc::MS_NOEXEC,
@@ -3981,7 +4364,7 @@ fn mount_opts_flags(opts: &str) -> libc::c_ulong {
 }
 
 fn remount_single(target: &CStr, extra_flags: libc::c_ulong, mountinfo_opts: Option<&str>) -> io::Result<()> {
-    let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | extra_flags;
+    let mut flags = libc::MS_BIND | libc::MS_REMOUNT | extra_flags;
     if let Some(opts) = mountinfo_opts {
         flags |= mount_opts_flags(opts);
     } else {
@@ -3989,7 +4372,7 @@ fn remount_single(target: &CStr, extra_flags: libc::c_ulong, mountinfo_opts: Opt
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: `target` is valid and `st` is writable.
         if unsafe { libc::statvfs(target.as_ptr(), &mut st) } == 0 {
-            flags |= (st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC)) as libc::c_ulong;
+            flags |= (st.f_flag & (libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC)) as libc::c_ulong;
         }
     }
     sys::mount(c"none", target, c"none", flags, None)
@@ -4171,11 +4554,41 @@ pub(super) fn apply_mount_labeled(
     {
         super::selinux::relabel_tree(src_path, lbl)?;
     }
-    // A stage path or volume subpath: looked up inside the stage/volume now,
-    // in this child's own mount namespace, and bound through `/proc/self/fd/N`.
+    // A stage path, volume subpath, or VM bind source: opened and validated in
+    // this child's own mount namespace (after parent fds are closed) and bound
+    // directly through `/proc/self/fd/N` so what was checked is what is mounted.
     let staged = match (resolved_subpath, &m.within) {
         (Some((fd, _)), _) => Some(fd),
         (None, Some(w)) => Some(super::stepmounts::resolve_within(src_path, w)?),
+        (None, None) if !super::transport::is_host_process() => {
+            // SAFETY: O_PATH|O_CLOEXEC|O_NOFOLLOW opens `src` without following symlinks.
+            let raw_fd = unsafe { libc::open(src.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fresh descriptor owned immediately.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let proc_fd = format!("/proc/self/fd/{}", fd.as_raw_fd());
+            let real = fs::read_link(&proc_fd)?;
+            let Some(src_str) = src_path.to_str() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount source is non-UTF-8"));
+            };
+            if real.to_str().is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount source resolved to non-UTF-8 path"));
+            }
+            check_vm_mount_source_resolved(src_str, &real, m.gpu_bridge)?;
+            if m.gpu_bridge {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: fstat on an owned O_PATH descriptor.
+                if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "GPU bridge mount source must be a Unix socket",
+                    ));
+                }
+            }
+            Some(fd)
+        }
         (None, None) => None,
     };
     let staged_path = staged.as_ref().map(|fd| CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))).transpose()?;
@@ -4185,22 +4598,22 @@ pub(super) fn apply_mount_labeled(
         None => src_path,
     };
     let cgroup_src = !privileged && is_cgroup_source(check_src);
+    let extra_attrs = (if m.nosuid { sys::MOUNT_ATTR_NOSUID } else { 0 })
+        | (if force_nodev || m.nodev { sys::MOUNT_ATTR_NODEV } else { 0 })
+        | (if m.noexec { sys::MOUNT_ATTR_NOEXEC } else { 0 });
+    let extra_flags = (if m.nosuid { libc::MS_NOSUID } else { 0 })
+        | (if force_nodev || m.nodev { libc::MS_NODEV } else { 0 })
+        | (if m.noexec { libc::MS_NOEXEC } else { 0 });
     let mount_hardening = if cgroup_src {
         Some((CGROUP_RO_ATTRS, CGROUP_RO_FLAGS, RoMode::Recursive))
     } else if m.ro && m.ro_recursive_strict {
-        let attrs = sys::MOUNT_ATTR_RDONLY | if force_nodev { sys::MOUNT_ATTR_NODEV } else { 0 };
-        let flags = libc::MS_RDONLY | if force_nodev { libc::MS_NODEV } else { 0 };
-        Some((attrs, flags, RoMode::RecursiveStrict))
+        Some((sys::MOUNT_ATTR_RDONLY | extra_attrs, libc::MS_RDONLY | extra_flags, RoMode::RecursiveStrict))
     } else if m.ro && m.ro_nonrecursive {
-        let attrs = sys::MOUNT_ATTR_RDONLY | if force_nodev { sys::MOUNT_ATTR_NODEV } else { 0 };
-        let flags = libc::MS_RDONLY | if force_nodev { libc::MS_NODEV } else { 0 };
-        Some((attrs, flags, RoMode::NonRecursive))
+        Some((sys::MOUNT_ATTR_RDONLY | extra_attrs, libc::MS_RDONLY | extra_flags, RoMode::NonRecursive))
     } else if m.ro {
-        let attrs = sys::MOUNT_ATTR_RDONLY | if force_nodev { sys::MOUNT_ATTR_NODEV } else { 0 };
-        let flags = libc::MS_RDONLY | if force_nodev { libc::MS_NODEV } else { 0 };
-        Some((attrs, flags, RoMode::Recursive))
-    } else if force_nodev {
-        Some((sys::MOUNT_ATTR_NODEV, libc::MS_NODEV, RoMode::Recursive))
+        Some((sys::MOUNT_ATTR_RDONLY | extra_attrs, libc::MS_RDONLY | extra_flags, RoMode::Recursive))
+    } else if extra_attrs != 0 {
+        Some((extra_attrs, extra_flags, RoMode::Recursive))
     } else {
         None
     };
@@ -4437,7 +4850,7 @@ fn read_only_by_descriptor_opts(
                 return Ok(());
             }
             let path = CString::new(format!("/proc/self/fd/{}", mount.as_raw_fd())).expect("no NUL");
-            remount_single(&path, remount_flags & !libc::MS_RDONLY, None)
+            remount_single(&path, remount_flags, None)
         }
     }
 }
@@ -4473,13 +4886,13 @@ fn read_only_by_path_opts(
     if (found.dev(), found.ino()) != (wanted.dev(), wanted.ino()) {
         return Err(moved());
     }
-    if takes_no_writes(&at.proc_path())? && !takes_no_writes(src)? {
+    if remount_flags & libc::MS_RDONLY != 0 && takes_no_writes(&at.proc_path())? && !takes_no_writes(src)? {
         return Err(moved());
     }
     match mode {
         RoMode::RecursiveStrict => sys::mount_setattr_recursive(&at.proc_path(), attr_set),
         RoMode::Recursive => remount_ro_recursive(&at.proc_path(), attr_set, remount_flags),
-        RoMode::NonRecursive => remount_single(&at.proc_path(), remount_flags & !libc::MS_RDONLY, None),
+        RoMode::NonRecursive => remount_single(&at.proc_path(), remount_flags, None),
     }
 }
 
@@ -4841,6 +5254,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         privileged: _,
         caps: _,
         seccomp: _,
+        allow_io_uring: _,
         profile: _,
         profile_spec_allow: _,
         no_new_privs: _,
@@ -4866,6 +5280,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
             masked: _,
             readonly: _,
             apparmor: _,
+            apparmor_vsock_deny: _,
             selinux: _,
             selinux_mount: _,
             selinux_shared: _,
@@ -5800,13 +6215,18 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // before execve, after the user switch and the capability drop. The host
     // boundary always goes first: vsock is not namespaced, and privileges
     // inside the VM are no reason to reach the host.
+    if p.allow_io_uring {
+        let apparmor_blocks_vsock = p.host.apparmor.is_some() && p.host.apparmor_vsock_deny;
+        super::seccomp::check_io_uring_vsock_boundary(super::transport::is_host_process(), apparmor_blocks_vsock)
+            .unwrap_or_else(|e| fail("seccomp", e));
+    }
     let late_profile = p.no_new_privs && !p.profile.is_empty();
     if p.profile.is_empty() {
-        super::seccomp::install(p.seccomp.then_some(p.caps))
+        super::seccomp::install(p.seccomp.then_some(p.caps), p.allow_io_uring)
     } else if late_profile {
-        super::seccomp::install_boundary()
+        super::seccomp::install_boundary(p.allow_io_uring)
     } else {
-        super::seccomp::install_profile(&p.profile, p.profile_spec_allow)
+        super::seccomp::install_profile(&p.profile, p.profile_spec_allow, p.allow_io_uring)
     }
     .unwrap_or_else(|e| fail("seccomp", e));
     // Enter the working directory while still root (as runc does) so images
@@ -8159,7 +8579,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: None, propagation: None };
+        let m = |t: &str| super::Mount { source: None, gpu_bridge: false, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, ro_nonrecursive: false, ro_recursive_strict: false, idmap: false, nosuid: false, nodev: false, noexec: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, image: None, propagation: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -8402,7 +8822,7 @@ mod tests {
 
     /// A mount line is three fields, or seven with a volume's driver options.
     /// An image's VOLUME key that carries tabs would otherwise supply the
-    /// driver fields — a device to mount — so a line of any other shape is
+    /// driver fields (a device to mount), so a line of any other shape is
     /// refused here as well as where the host writes it.
     #[test]
     fn a_mount_line_with_forged_fields_is_refused() {
@@ -8587,17 +9007,23 @@ mod tests {
         let unified = Path::new("/sys/fs/cgroup");
         assert_eq!(
             super::cgroup_of_proc(unified, "0::/kiri/c1/init\n"),
-            ("kiri/c1/init".to_owned(), unified.join("kiri/c1/init"))
+            Some(("kiri/c1/init".to_owned(), unified.join("kiri/c1/init")))
         );
         let hybrid = Path::new("/sys/fs/cgroup/unified");
         assert_eq!(
             super::cgroup_of_proc(hybrid, "2:devices:/\n1:name=systemd:/\n0::/kiri/c1/sub\n"),
-            ("kiri/c1/sub".to_owned(), hybrid.join("kiri/c1/sub"))
+            Some(("kiri/c1/sub".to_owned(), hybrid.join("kiri/c1/sub")))
         );
         assert_eq!(
             super::cgroup_of_proc(hybrid, "1:name=systemd:/\n0::/\n"),
-            (String::new(), hybrid.to_path_buf())
+            Some((String::new(), hybrid.to_path_buf()))
         );
+        assert_eq!(super::cgroup_of_proc(hybrid, ""), None);
+        let c1 = unified.join("kiri/c1");
+        assert!(super::is_within_container_cgroup(&c1, &c1));
+        assert!(super::is_within_container_cgroup(&c1, &c1.join("init")));
+        assert!(!super::is_within_container_cgroup(&c1, unified));
+        assert!(!super::is_within_container_cgroup(&c1, &unified.join("kiri/c10")));
     }
 
     /// In a user namespace or nested container whose hard `nofile` limit is
@@ -9180,11 +9606,15 @@ mod tests {
         with_mounts("apply-ro", |base, root, src| {
             let dir_mount = super::Mount {
                 source: Some(src.to_owned()),
+                gpu_bridge: false,
                 target: CString::new("app/dir").unwrap(),
                 ro: true,
                 ro_nonrecursive: false,
                 ro_recursive_strict: false,
                 idmap: false,
+                nosuid: false,
+                nodev: false,
+                noexec: false,
                 dir: true,
                 copy_up: false,
                 tmpfs_opts: None,
@@ -9202,11 +9632,15 @@ mod tests {
 
             let file_mount = super::Mount {
                 source: Some(super::sys::cstr(base.join("src/file")).unwrap()),
+                gpu_bridge: false,
                 target: CString::new("app/file").unwrap(),
                 ro: true,
                 ro_nonrecursive: false,
                 ro_recursive_strict: false,
                 idmap: false,
+                nosuid: false,
+                nodev: false,
+                noexec: false,
                 dir: false,
                 copy_up: false,
                 tmpfs_opts: None,
@@ -9680,6 +10114,25 @@ mod tests {
     }
 
     #[test]
+    fn allow_io_uring_follows_the_run_flag() {
+        let net = Net { bridge: "kiri1", ip: [10, 5, 0, 2], prefix: 24, gateway: [10, 5, 0, 1], extra_hosts: &[], dns_names: &[], opts: &[] };
+        for (flags, allow) in [
+            (0, false),
+            (run_flags::NO_SECCOMP, false),
+            (run_flags::PRIVILEGED, false),
+            (run_flags::ALLOW_IO_URING, true),
+            (run_flags::NO_SECCOMP | run_flags::ALLOW_IO_URING, true),
+        ] {
+            let mut buf = Vec::new();
+            encode_run(&mut buf, "c1", &[], &["sh"], &[], "/", "", "c1", flags, net, &[], &Limits::default(), 0, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
+            let p = super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap();
+            assert_eq!(p.allow_io_uring, allow);
+            assert_eq!(super::prepare(spec.argv, spec.env, spec.cwd, spec.user, None, flags, 0).unwrap().allow_io_uring, allow, "an exec");
+        }
+    }
+
+    #[test]
     fn remove_cgroup_preserves_systemd_scope_dir_and_cleans_children() {
         let base = std::env::temp_dir().join(format!("kiri-scope-rm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -9696,6 +10149,93 @@ mod tests {
 
         super::remove_cgroup(&plain);
         assert!(!plain.exists(), "plain cgroupfs directory must be removed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #1590: concurrent pruning of an empty parent cgroup (as systemd
+    /// does after the previous container exits) must be recovered by recreating
+    /// the parent and retrying, and unrecoverable errors must surface the
+    /// cgroup path instead of a bare `No such file or directory`.
+    #[test]
+    fn prepare_container_cgroup_recovers_from_parent_pruning_and_surfaces_errors() {
+        let base = std::env::temp_dir().join(format!("kiri-cg-prep-1590-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let parent = base.join("kiri");
+        let cgroup = parent.join("abc123");
+
+        // 1. Missing parent (pruned before mkdir): recreate_parent restores it and open succeeds.
+        std::fs::create_dir_all(&base).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let fd = super::prepare_container_cgroup(&cgroup, &base, false, false, || {
+            calls.set(calls.get() + 1);
+            std::fs::create_dir_all(&parent)
+        })
+        .expect("missing parent should be recreated");
+        drop(fd);
+        assert_eq!(calls.get(), 1);
+        assert!(cgroup.is_dir());
+
+        // 2. Parent pruned again on the first attempt (including recreate_parent
+        //    itself transiently returning ENOENT, wrapped ResourceBusy, or wrapped ENODEV):
+        //    retry loop recovers cleanly.
+        std::fs::remove_dir_all(&parent).unwrap();
+        let calls2 = std::cell::Cell::new(0usize);
+        let fd = super::prepare_container_cgroup(&cgroup, &base, false, false, || {
+            let n = calls2.get() + 1;
+            calls2.set(n);
+            if n == 1 {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            if n == 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "transient busy"));
+            }
+            if n == 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("read cgroup.subtree_control: No such device (os error {})", libc::ENODEV),
+                ));
+            }
+            std::fs::create_dir_all(&parent)
+        })
+        .expect("transient parent disappearance, wrapped ResourceBusy, and wrapped ENODEV should recover on retry");
+        drop(fd);
+        assert!(calls2.get() >= 4, "expected retries after ENOENT, ResourceBusy, and wrapped ENODEV, got {}", calls2.get());
+        assert!(cgroup.is_dir());
+
+        // 2b. `is_cgroup_vanished_err` detects wrapped clone3 ENODEV as well as ENOENT.
+        assert!(super::is_cgroup_vanished_err(&std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("clone3: No such device (os error {})", libc::ENODEV),
+        )));
+        assert!(super::is_cgroup_vanished_err(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(!super::is_cgroup_vanished_err(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+
+        // 3. Unrecoverable failure (parent is a regular file -> ENOTDIR) is never swallowed.
+        std::fs::remove_dir_all(&parent).unwrap();
+        std::fs::write(&parent, b"not-a-dir").unwrap();
+        let err = super::prepare_container_cgroup(&cgroup, &base, false, false, || Ok(()))
+            .expect_err("non-directory parent must return a descriptive error");
+        let msg = err.to_string();
+        assert!(msg.contains("create cgroup") && msg.contains("abc123"), "unexpected error: {msg}");
+
+        // 4. Systemd .scope mode opens the existing scope dir and reports path context if missing.
+        let missing_scope = base.join("kiri-missing.scope");
+        let err = super::prepare_container_cgroup(&missing_scope, &base, false, true, || Ok(()))
+            .expect_err("missing systemd scope must fail");
+        assert!(err.to_string().contains("open cgroup"), "unexpected scope error: {err}");
+
+        // 5. Strict parent recreation detects partial controller loss and fails closed (#1615).
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(base.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        std::fs::write(parent.join("cgroup.controllers"), "cpu\n").unwrap();
+        std::fs::write(parent.join("cgroup.subtree_control"), "cpu\n").unwrap();
+        let strict_err = super::prepare_container_cgroup(&cgroup, &base, true, false, || {
+            super::super::containers_cgroup_checked(&base, &parent, true)
+        })
+        .expect_err("strict parent recreation must fail closed on partial controller loss");
+        assert!(strict_err.to_string().contains("controllers ["), "unexpected strict error: {strict_err}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

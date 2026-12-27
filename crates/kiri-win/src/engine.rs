@@ -66,7 +66,7 @@ pub(crate) enum Cmd {
     Run(String, Vec<String>),
     Container { action: String, id: String, name: String },
     RemoveVolume(String),
-    RemoveNetwork(String),
+    RemoveNetwork { id: String, name: String },
     About,
     Ports { id: String, ports: Value },
     Env { id: String, env: Vec<String> },
@@ -373,8 +373,16 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
             Ok(Cmd::RemoveVolume(name)) => {
                 crate::win::spawn_logged("kiri-rm-vol", move || act(expect_ok(client::request("DELETE", &format!("/volumes/{}", path_escape(&name)), None))));
             }
-            Ok(Cmd::RemoveNetwork(id)) => {
-                crate::win::spawn_logged("kiri-rm-net", move || act(expect_ok(client::request("DELETE", &format!("/networks/{id}"), None))));
+            Ok(Cmd::RemoveNetwork { id, name }) => {
+                crate::win::spawn_logged("kiri-rm-net", move || {
+                    match expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)) {
+                        Ok(()) => {
+                            emit(json!({"type": "networkremoved", "id": id, "name": name}).to_string());
+                            send(Cmd::Refresh);
+                        }
+                        Err(e) => act(Err(e)),
+                    }
+                });
             }
             Ok(Cmd::Ports { id, ports }) => {
                 crate::win::spawn_logged("kiri-set-ports", move || act(set_ports(&id, ports)));
@@ -612,15 +620,18 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
             if path.is_empty() {
                 let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
                 if !valid_plugin_id(&dir_id) {
-                    emit(notice("error", "invalid plugin id"));
+                    emit(json!({ "type": "plugin-install", "error": "invalid plugin id" }).to_string());
                     return;
                 }
                 body["id"] = json!(dir_id);
             }
+            // A refusal goes to the window as its own event: the add box shows it in place,
+            // and the window makes it a toast when no box is open.
+            let failed = |error: String| json!({ "type": "plugin-install", "error": error }).to_string();
             match client::request("POST", "/kiri/plugins/install", Some(&body)) {
                 Ok(r) if r.ok() => {}
-                Ok(r) => emit(notice("error", &r.error())),
-                Err(e) => emit(notice("error", &e.to_string())),
+                Ok(r) => emit(failed(r.error())),
+                Err(e) => emit(failed(e.to_string())),
             }
         }
         "open" => {
@@ -1771,6 +1782,17 @@ fn star_unsaved(e: &std::io::Error) {
     crate::serve::log(&format!("star prompt: the answer was not saved: {e}"));
 }
 
+fn valid_layout_pref(name: &str, value: &Value) -> bool {
+    match name {
+        "listLayout" => matches!(value.as_str(), Some("table" | "split")),
+        "listLayoutSeen" => value.is_boolean(),
+        "drawerWidth" | "splitLeftWidth" => {
+            value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+        }
+        _ => true,
+    }
+}
+
 fn set_pref(name: &str, value: Value) {
     if name == "watchBindMounts" {
         let on = value.as_bool().unwrap_or(false);
@@ -1783,7 +1805,10 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+        return;
+    }
+    if !valid_layout_pref(name, &value) {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -2040,9 +2065,6 @@ mod tests {
         super::set_pref("forgeSnoozeUntil", serde_json::json!(1700000000000u64));
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
-        // The sidebar's "Kiri Forge is out" card stays closed once its × is pressed.
-        super::set_pref("forgeOutClosed", serde_json::json!(true));
-        assert_eq!(super::prefs()["forgeOutClosed"], true);
         super::save_last_seen(1_800_000_000_000);
         assert_eq!(super::prefs()["lastSeen"], 1_800_000_000_000u64);
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
@@ -2210,7 +2232,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             send(Cmd::Env { id: c.id, env });
         }
         "rmvol" => send(Cmd::RemoveVolume(c.name)),
-        "rmnet" => send(Cmd::RemoveNetwork(c.id)),
+        "rmnet" => send(Cmd::RemoveNetwork { id: c.id, name: c.name }),
         "about" => send(Cmd::About),
         // Settings → Builds and the first-run question; with a value, switches.
         "buildwith" => {
@@ -2339,7 +2361,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             }
         }
         "restartvm" => crate::wslconfig::restart(),
-        "inspect" => detail::inspect(c.id),
+        "inspect" => detail::inspect(c.id, c.value.as_u64()),
         "logs" => detail::logs(c.id),
         "logsstop" => detail::stop_logs(),
         // Registries signed in to, signing in (checked by the engine first) and out.
@@ -2432,6 +2454,20 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "setrouterports" => {
             let body = c.value;
             crate::win::spawn_logged("kiri-rtr-set", move || router_ports(Some(body)));
+        }
+        // Settings -> GPU: passthrough state, live self-test, inference probe.
+        "gpu" => {
+            crate::win::spawn_logged("kiri-gpu-get", || gpu_status(None));
+        }
+        "setgpu" => {
+            let body = c.value;
+            crate::win::spawn_logged("kiri-gpu-set", move || gpu_status(Some(body)));
+        }
+        "gputest" => {
+            crate::win::spawn_logged("kiri-gpu-test", gpu_test);
+        }
+        "gpudetect" => {
+            crate::win::spawn_logged("kiri-gpu-detect", gpu_detect);
         }
         // The USB view: usbipd-win's devices, and which are in WSL.
         "usb" => {
@@ -2868,6 +2904,52 @@ fn router_ports(set: Option<Value>) {
     }
     let mut v = client::get("/kiri/domains").unwrap_or_else(|e| json!({"error": e.to_string()}));
     v["type"] = json!("routerports");
+    emit(v.to_string());
+}
+
+/// Settings -> GPU: reads (or updates, then reads) GPU passthrough state.
+fn gpu_status(set: Option<Value>) {
+    let saved = if let Some(body) = set {
+        match expect_ok(client::request("POST", "/kiri/gpu", Some(&body))) {
+            Ok(()) => {
+                emit(notice("ok", &tr("GPU settings saved")));
+                Some(true)
+            }
+            Err(e) => {
+                emit(notice("error", &trf("Could not save: {error}", &[("error", &e)])));
+                Some(false)
+            }
+        }
+    } else {
+        None
+    };
+    let mut v = client::get("/kiri/gpu").unwrap_or_else(|e| json!({"error": e.to_string()}));
+    v["type"] = json!("gpu");
+    if let Some(ok) = saved {
+        v["saved"] = json!(ok);
+    }
+    emit(v.to_string());
+}
+
+/// Settings > GPU: runs the engine's live GPU self-test.
+fn gpu_test() {
+    let mut v = match client::request("POST", "/kiri/gpu/test", Some(&json!({}))) {
+        Ok(r) if r.ok() => r.json(),
+        Ok(r) => json!({"ok": false, "error": r.error()}),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    };
+    v["type"] = json!("gputest");
+    emit(v.to_string());
+}
+
+/// Settings -> GPU: probes local loopback ports for inference servers.
+fn gpu_detect() {
+    let mut v = match client::request("POST", "/kiri/gpu/detect", Some(&json!({}))) {
+        Ok(r) if r.ok() => r.json(),
+        Ok(r) => json!({"error": r.error()}),
+        Err(e) => json!({"error": e.to_string()}),
+    };
+    v["type"] = json!("gpudetect");
     emit(v.to_string());
 }
 

@@ -7,7 +7,7 @@ pub use crate::usernet::{NetHost, parse_mac, spawn_net_worker};
 use crate::usernet::GuestLink;
 
 use super::mem::GuestMemory;
-use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio};
+use super::virtio::{ExitGuard, VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio};
 
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
@@ -39,6 +39,10 @@ impl VirtioDevice for VirtioNet {
         2
     }
 
+    fn reset(&mut self) {
+        self.host.reset();
+    }
+
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         let mut cfg = [0u8; 8];
         cfg[0..6].copy_from_slice(&self.mac);
@@ -68,39 +72,27 @@ impl VirtioDevice for VirtioNet {
                     buf.extend_from_slice(&[0u8; NET_HDR_LEN]);
                     buf.extend_from_slice(&frame);
 
-                    let mut off = 0usize;
-                    for d in chain {
-                        if off >= buf.len() {
-                            break;
-                        }
-                        let cap = (d.len as usize).min(buf.len() - off);
-                        if mem.write_bytes(d.addr, &buf[off..off + cap]).is_ok() {
-                            off += cap;
-                        }
-                    }
-                    q.push_used(mem, head, off as u32);
+                    let (written, _) = super::virtio::write_chain_checked(&chain, mem, &buf);
+                    q.push_used(mem, head, written);
                     signaled = true;
+                }
+                if signaled {
+                    // Wake NAT worker in case socket POLLIN was paused while rx_frames was full.
+                    self.host.wake();
                 }
             }
             // Queue 1: TX (guest -> host)
             1 => {
+                const MAX_NET_TX_BYTES: usize = NET_HDR_LEN + 65_536;
                 let mut had_tx = false;
                 while let Some(head) = q.pop_avail(mem) {
                     let chain = q.collect_chain(mem, head);
-                    let mut raw = Vec::new();
-                    for d in chain {
-                        let len = d.len as usize;
-                        if len > 0 {
-                            let start = raw.len();
-                            raw.resize(start + len, 0);
-                            if mem.read_bytes(d.addr, &mut raw[start..]).is_err() {
-                                raw.truncate(start);
-                            }
-                        }
-                    }
+                    let raw = super::virtio::read_chain_bounded(&chain, mem, MAX_NET_TX_BYTES, false);
                     q.push_used(mem, head, 0);
                     signaled = true;
-                    if raw.len() > NET_HDR_LEN {
+                    if let Some(raw) = raw
+                        && raw.len() > NET_HDR_LEN
+                    {
                         self.host.from_guest(&raw[NET_HDR_LEN..]);
                         had_tx = true;
                     }
@@ -117,10 +109,19 @@ impl VirtioDevice for VirtioNet {
 
 /// The virtio device as the NAT worker's [`GuestLink`]: frames reach the
 /// guest through its receive queue.
-pub struct VirtioLink(pub Arc<Mutex<VirtioMmio<VirtioNet>>>);
+pub struct VirtioLink {
+    mmio: Arc<Mutex<VirtioMmio<VirtioNet>>>,
+    _exit_guard: Option<ExitGuard>,
+}
+
+impl VirtioLink {
+    pub(super) fn new(mmio: Arc<Mutex<VirtioMmio<VirtioNet>>>, exit_guard: Option<ExitGuard>) -> Self {
+        Self { mmio, _exit_guard: exit_guard }
+    }
+}
 
 impl GuestLink for VirtioLink {
     fn deliver(&mut self, _host: &NetHost) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).try_deliver_rx();
+        self.mmio.lock().unwrap_or_else(|e| e.into_inner()).try_deliver_rx();
     }
 }

@@ -102,8 +102,10 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// container's program at once and run a pod's containers in namespaces of
 /// their own. 17 added `run_flags::PROFILE_NO_SPEC_ALLOW`: an older agent
 /// would install a CRI Localhost profile with `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
-/// it does not list, leaving the speculative store bypass unmitigated.
-pub const PROTOCOL: u16 = 17;
+/// it does not list, leaving the speculative store bypass unmitigated. 18
+/// added `run_flags::ALLOW_IO_URING`: an older agent would keep `io_uring`
+/// blocked even when a container explicitly opted in.
+pub const PROTOCOL: u16 = 18;
 
 /// Wire/record version for per-pod keepers (`/run/kiri-keeper/<pod-id>/keeper`).
 pub const KEEPER_PROTOCOL: u16 = 1;
@@ -713,10 +715,14 @@ pub enum Msg<'a> {
     /// recorded log root after kubelet log rotation (Piece 3l-1). Answered by
     /// `Ack` or `Error`.
     ReopenLog { id: &'a str },
-    /// Daemon → keeper: flush exits kept while detached and resume live exit
+    /// Daemon -> keeper: flush exits kept while detached and resume live exit
     /// reporting after `Attach` + `Inventory` adoption checks complete (Piece 3c-1).
     /// Answered by `Ack`.
     Resume,
+    /// Host -> Linux host agent: record actually-bound published ports (IPv4 and
+    /// IPv6, including userspace-fallback bindings) to drop on `--internal`
+    /// bridge `INPUT` chains. Answered by `Ack` or `Error`.
+    GuardPorts { id: &'a str, specs: &'a str },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -760,6 +766,20 @@ pub const BUILD_SSH_PORT: u32 = 1041;
 /// (127.0.0.1 and a port of the Mac's loopback), then datagrams both ways
 /// framed `u16 len | bytes`, as for a published UDP port's sessions.
 pub const HOST_UDP_PORT: u32 = 1042;
+
+/// vsock port of the host's Apple Silicon GPU socket relay (`--gpus` on macOS,
+/// #356). Each connection to [`GPU_BRIDGE_GUEST_SOCK`] inside the VM is
+/// relayed to `~/.kiri/run/gpu.sock` on the Mac.
+pub const GPU_BRIDGE_PORT: u32 = 1043;
+
+/// Path where the guest agent listens for GPU bridge connections (inside a
+/// root-only `0700` directory in the VM). Bind-mounted ONLY into containers
+/// created with `--gpus`, never visible to other containers.
+pub const GPU_BRIDGE_GUEST_SOCK: &str = "/run/kiri-gpu/gpu.sock";
+
+/// Path inside a `--gpus` container on macOS where [`GPU_BRIDGE_GUEST_SOCK`]
+/// is bind-mounted (and advertised via `KIRI_GPU_BRIDGE`).
+pub const GPU_BRIDGE_CONTAINER_SOCK: &str = "/run/kiri/gpu.sock";
 
 pub mod crilog;
 pub mod layertar;
@@ -1056,7 +1076,8 @@ pub mod run_flags {
     /// `--privileged`: every capability, the VM's devices, writable /sys and cgroups.
     pub const PRIVILEGED: u32 = 64;
     /// `--security-opt seccomp=unconfined`: no default syscall filter, only
-    /// the host boundary (no vsock sockets, no io_uring), as with `PRIVILEGED`.
+    /// the host boundary (no vsock sockets, and no io_uring unless
+    /// `ALLOW_IO_URING` is also set), as with `PRIVILEGED`.
     pub const NO_SECCOMP: u32 = 128;
     /// `--security-opt no-new-privileges`.
     pub const NO_NEW_PRIVS: u32 = 256;
@@ -1101,6 +1122,11 @@ pub mod run_flags {
     /// the host boundary and a Docker profile keep the flag. On a `Run` and
     /// on each `Exec` of that container.
     pub const PROFILE_NO_SPEC_ALLOW: u32 = 1 << 23;
+    /// Explicit per-container opt-in (`--security-opt io_uring=allow` or label
+    /// `kiri.io_uring=true`) that lifts `io_uring_setup`, `io_uring_enter`, and
+    /// `io_uring_register` from Kiri's seccomp filter and host boundary while
+    /// keeping `AF_VSOCK` and the rest of the host boundary strictly blocked (#1238).
+    pub const ALLOW_IO_URING: u32 = 1 << 24;
 
     /// Bitmask of every `run_flags` bit known to this protocol version (Piece 3v-1).
     /// A keeper refuses any `Run` carrying unknown bits rather than silently dropping them.
@@ -1121,7 +1147,8 @@ pub mod run_flags {
         | HOLD
         | REPORT
         | PAUSE
-        | PROFILE_NO_SPEC_ALLOW;
+        | PROFILE_NO_SPEC_ALLOW
+        | ALLOW_IO_URING;
 }
 
 /// A container's network, as `Run` carries it.
@@ -1577,6 +1604,7 @@ pub mod kind {
     pub const NETNS_UNPIN: u16 = 101;
     pub const REOPEN_LOG: u16 = 102;
     pub const RESUME: u16 = 103;
+    pub const GUARD_PORTS: u16 = 104;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1993,6 +2021,10 @@ impl Msg<'_> {
             Msg::NetnsUnpin { pod_id } => frame(out, kind::NETNS_UNPIN, |o| put_str(o, pod_id)),
             Msg::ReopenLog { id } => frame(out, kind::REOPEN_LOG, |o| put_str(o, id)),
             Msg::Resume => frame(out, kind::RESUME, |_| {}),
+            Msg::GuardPorts { id, specs } => frame(out, kind::GUARD_PORTS, |o| {
+                put_str(o, id);
+                put_str(o, specs);
+            }),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2385,6 +2417,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::NETNS_UNPIN => Msg::NetnsUnpin { pod_id: r.str()? },
         kind::REOPEN_LOG => Msg::ReopenLog { id: r.str()? },
         kind::RESUME => Msg::Resume,
+        kind::GUARD_PORTS => Msg::GuardPorts { id: r.str()?, specs: r.str()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2799,6 +2832,21 @@ mod tests {
         let Msg::Run(old) = decode(&buf[..buf.len() - 4 - program.len()]).unwrap() else { panic!() };
         assert!(old.seccomp.is_empty());
         assert_eq!(old.opts.len(), 1);
+    }
+
+    #[test]
+    fn allow_io_uring_flag_is_known_and_survives_encoding() {
+        const { assert!(PROTOCOL >= 18) };
+        assert_ne!(run_flags::ALL_KNOWN & run_flags::ALLOW_IO_URING, 0);
+        let net = Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &[] as &[&str], dns_names: &[], opts: &[] };
+        let mut buf = Vec::new();
+        encode_run(&mut buf, "c1", &[], &["sh"], &[], "/", "", "c1", run_flags::ALLOW_IO_URING, net, &[], &Limits::default(), 0, &[] as &[&str], &[]);
+        let Msg::Run(r) = decode(&buf).unwrap() else { panic!() };
+        assert_eq!(r.flags & run_flags::ALLOW_IO_URING, run_flags::ALLOW_IO_URING);
+        buf.clear();
+        encode_exec(&mut buf, "c1", "e1", &["sh"], &[], "/", "", run_flags::ALLOW_IO_URING, 0, &[] as &[&str]);
+        let Msg::Exec(e) = decode(&buf).unwrap() else { panic!() };
+        assert_eq!(e.flags & run_flags::ALLOW_IO_URING, run_flags::ALLOW_IO_URING);
     }
 
     #[test]

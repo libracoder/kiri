@@ -98,7 +98,7 @@ enum Cmd {
     /// `start`, `stop`, `restart`, `pause`, `unpause`, `remove`, or `rename` to `name`.
     Container { action: String, id: String, name: String },
     RemoveVolume(String),
-    RemoveNetwork(String),
+    RemoveNetwork { id: String, name: String },
     /// Settings → About: the engine's details.
     About,
     /// Settings → Domains: turn `*.kiri.local` on or off (asks for the password).
@@ -121,7 +121,7 @@ impl Cmd {
             Cmd::Run(name, _) => ("run", name.clone()),
             Cmd::Container { action, id, .. } => (action.as_str(), id.chars().take(12).collect()),
             Cmd::RemoveVolume(name) => ("rmvol", name.clone()),
-            Cmd::RemoveNetwork(id) => ("rmnet", id.chars().take(12).collect()),
+            Cmd::RemoveNetwork { id, .. } => ("rmnet", id.chars().take(12).collect()),
             Cmd::Ports { id, .. } => ("ports", id.chars().take(12).collect()),
             Cmd::Env { id, .. } => ("env", id.chars().take(12).collect()),
             Cmd::Domains(on) => ("domains", on.to_string()),
@@ -434,7 +434,16 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                 }
                 emit_docker_state();
             }),
-            Ok(Cmd::RemoveNetwork(id)) => spawn_op(move || act("rmnet", expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)))),
+            Ok(Cmd::RemoveNetwork { id, name }) => {
+                let tx = tx.clone();
+                spawn_op(move || match expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)) {
+                    Ok(()) => {
+                        emit(serde_json::json!({"type": "networkremoved", "id": id, "name": name}).to_string());
+                        let _ = tx.send(Cmd::Refresh);
+                    }
+                    Err(e) => act("rmnet", Err(e)),
+                });
+            }
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
                 quit_with(
                     stop_on_quit(),
@@ -590,7 +599,9 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
             if path.is_empty() {
                 body["id"] = serde_json::json!(dir_id);
             }
-            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+            // The engine answers once the bundle is downloaded: it, not the window, decides when one has stalled.
+            let wait = crate::plugins::bundle::DOWNLOAD_LIMIT + std::time::Duration::from_secs(60);
+            let ev = match client::request_within("POST", "/kiri/plugins/prompt", Some(&body), wait) {
                 Ok(r) if r.ok() => serde_json::json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path, "id": dir_id }),
                 Ok(r) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
                 Err(e) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
@@ -603,15 +614,18 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
             if path.is_empty() {
                 let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
                 if !crate::plugins::manifest::valid_id(&dir_id) {
-                    emit(toast("error", "invalid plugin id"));
+                    emit(serde_json::json!({ "type": "plugin-install", "error": "invalid plugin id" }).to_string());
                     return;
                 }
                 body["id"] = serde_json::json!(dir_id);
             }
+            // A refusal goes to the window as its own event: the add box shows it in place,
+            // and the window makes it a toast when no box is open.
+            let failed = |error: String| serde_json::json!({ "type": "plugin-install", "error": error }).to_string();
             match client::request("POST", "/kiri/plugins/install", Some(&body)) {
                 Ok(r) if r.ok() => {}
-                Ok(r) => emit(toast("error", &r.error())),
-                Err(e) => emit(toast("error", &e.to_string())),
+                Ok(r) => emit(failed(r.error())),
+                Err(e) => emit(failed(e.to_string())),
             }
         }
         "open" => {
@@ -1311,8 +1325,22 @@ fn star_unsaved(e: &std::io::Error) {
     diag::warn!("star prompt: the answer was not saved", error = e);
 }
 
+fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
+    match name {
+        "listLayout" => matches!(value.as_str(), Some("table" | "split")),
+        "listLayoutSeen" => value.is_boolean(),
+        "drawerWidth" | "splitLeftWidth" => {
+            value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+        }
+        _ => true,
+    }
+}
+
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+        return;
+    }
+    if !valid_layout_pref(name, &value) {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -1681,6 +1709,56 @@ fn router_ports(set: Option<serde_json::Value>) {
     emit(v.to_string());
 }
 
+/// Settings -> GPU: reads (or updates, then reads) GPU passthrough and bridge state.
+fn gpu_status(set: Option<serde_json::Value>) {
+    let saved = if let Some(body) = set {
+        match client::request("POST", "/kiri/gpu", Some(&body)) {
+            Ok(r) if r.ok() => {
+                emit(notice("ok", &tr("GPU settings saved")));
+                Some(true)
+            }
+            Ok(r) => {
+                emit(notice("error", &trf("Could not save: {error}", &[("error", &r.error())])));
+                Some(false)
+            }
+            Err(e) => {
+                emit(notice("error", &trf("Could not save: {error}", &[("error", &e)])));
+                Some(false)
+            }
+        }
+    } else {
+        None
+    };
+    let mut v = client::get("/kiri/gpu").unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+    v["type"] = "gpu".into();
+    if let Some(ok) = saved {
+        v["saved"] = ok.into();
+    }
+    emit(v.to_string());
+}
+
+/// Settings > GPU: runs the daemon's live GPU self-test.
+fn gpu_test() {
+    let mut v = match client::request("POST", "/kiri/gpu/test", Some(&serde_json::json!({}))) {
+        Ok(r) if r.ok() => r.json(),
+        Ok(r) => serde_json::json!({"ok": false, "error": r.error()}),
+        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+    };
+    v["type"] = "gputest".into();
+    emit(v.to_string());
+}
+
+/// Settings -> GPU: probes local loopback ports for inference servers.
+fn gpu_detect() {
+    let mut v = match client::request("POST", "/kiri/gpu/detect", Some(&serde_json::json!({}))) {
+        Ok(r) if r.ok() => r.json(),
+        Ok(r) => serde_json::json!({"error": r.error()}),
+        Err(e) => serde_json::json!({"error": e.to_string()}),
+    };
+    v["type"] = "gpudetect".into();
+    emit(v.to_string());
+}
+
 /// Settings → Storage: reads current location, space, and migration state.
 fn storage_status() {
     match client::get_background("/kiri/storage") {
@@ -1952,7 +2030,35 @@ fn builder_settings(save: Option<serde_json::Value>) {
 
 #[cfg(target_os = "macos")]
 fn vm_net(save: Option<serde_json::Value>) {
-    let userspace_nat = crate::daemon::engine::userspace_nat();
+    let info = client::get_background("/info").ok();
+    let awake = info.as_ref().is_some_and(|i| i["KiriVmAwake"] == true);
+    let running = info.as_ref().is_some_and(|i| awake || i["KiriStopped"] != true);
+    let daemon_vmm_env = info
+        .as_ref()
+        .and_then(|i| i["KiriVmBackendEnv"].as_str())
+        .and_then(crate::daemon::engine::parse_vmm_setting);
+    let effective_vmm_env = if info.is_some() {
+        daemon_vmm_env
+    } else {
+        crate::daemon::engine::vmm_env()
+    };
+    let hvf_env = effective_vmm_env == Some("hvf");
+    let configured_vmm = effective_vmm_env.or_else(crate::daemon::engine::vm_vmm_config);
+    let nested_supported = info
+        .as_ref()
+        .and_then(|i| i["KiriNestedVirtualizationSupported"].as_bool())
+        .unwrap_or_else(|| kiri_vmm::nested_virtualization_supported_for(configured_vmm));
+    let nested_configured = info
+        .as_ref()
+        .and_then(|i| i["KiriNestedVirtualizationConfigured"].as_bool())
+        .unwrap_or_else(crate::daemon::engine::nested_virtualization);
+    let active_nested = nested_configured && nested_supported;
+    let configured_hvf = kiri_vmm::resolve_vmm_backend(
+        configured_vmm,
+        kiri_vmm::hvf_supported(),
+        active_nested,
+    ) == "hvf";
+    let userspace_nat = crate::daemon::engine::userspace_nat() || configured_hvf;
     let userspace_env = crate::daemon::engine::userspace_nat_env().is_some();
     let saved = if userspace_nat {
         None
@@ -1962,9 +2068,6 @@ fn vm_net(save: Option<serde_json::Value>) {
     let configured = crate::daemon::engine::vm_shared_nat_config();
     let env_override = crate::daemon::engine::shared_nat_env();
     let effective = env_override.or(configured).unwrap_or(true);
-    let info = client::get_background("/info").ok();
-    let awake = info.as_ref().is_some_and(|i| i["KiriVmAwake"] == true);
-    let running = info.as_ref().is_some_and(|i| awake || i["KiriStopped"] != true);
     let running_userspace_nat = awake && info.as_ref().and_then(|i| i["KiriVmUplink"]["nat"].as_str()) == Some("userspace");
     let running_shared_nat = awake.then(|| !running_userspace_nat && info.as_ref().and_then(|i| i["KiriVmUplink"]["mode"].as_str()).is_none_or(|m| m != "host-egress"));
     match saved {
@@ -1981,6 +2084,8 @@ fn vm_net(save: Option<serde_json::Value>) {
             "env": env_override.is_some(),
             "userspace_nat": userspace_nat,
             "userspace_env": userspace_env,
+            "hvf": configured_hvf,
+            "hvf_env": hvf_env,
             "awake": awake,
             "running_shared_nat": running_shared_nat,
             "running_userspace_nat": running_userspace_nat,
@@ -3180,6 +3285,27 @@ mod tests {
         assert_eq!(super::prefs()["updateAway"], false);
         super::set_pref("lastSeen", 5.into());
         assert_eq!(super::prefs().get("lastSeen"), None);
+        super::set_pref("listLayout", "split".into());
+        super::set_pref("listLayoutSeen", true.into());
+        super::set_pref("drawerWidth", 480.into());
+        super::set_pref("splitLeftWidth", 300.into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["listLayout"].as_str(), p["listLayoutSeen"].as_bool(), p["drawerWidth"].as_u64(), p["splitLeftWidth"].as_u64()),
+            (Some("split"), Some(true), Some(480), Some(300))
+        );
+        // Invalid values for layout/width prefs are ignored; null resets widths.
+        super::set_pref("listLayout", "bogus".into());
+        super::set_pref("listLayoutSeen", "yes".into());
+        super::set_pref("drawerWidth", (-10).into());
+        super::set_pref("splitLeftWidth", "wide".into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["listLayout"].as_str(), p["listLayoutSeen"].as_bool(), p["drawerWidth"].as_u64(), p["splitLeftWidth"].as_u64()),
+            (Some("split"), Some(true), Some(480), Some(300))
+        );
+        super::set_pref("drawerWidth", serde_json::Value::Null);
+        assert!(super::prefs()["drawerWidth"].is_null());
         #[cfg(target_os = "macos")]
         {
             super::save_last_seen(1_800_000_000_000);
@@ -3206,9 +3332,6 @@ mod tests {
         super::set_pref("forgeSnoozeUntil", 1700000000000u64.into());
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
-        // The sidebar's "Kiri Forge is out" card stays closed once its × is pressed.
-        super::set_pref("forgeOutClosed", true.into());
-        assert_eq!(super::prefs()["forgeOutClosed"], true);
         // Start at sign-in and Stop engine on quit persist in ui.json.
         assert_eq!(super::prefs()["stopOnQuit"], false);
         super::set_pref("stopOnQuit", true.into());
@@ -3725,7 +3848,7 @@ fn handle_with(
         }
         "container" => tx.send(Cmd::Container { action: msg.action, id: msg.id, name: msg.name }),
         "rmvol" => tx.send(Cmd::RemoveVolume(msg.name)),
-        "rmnet" => tx.send(Cmd::RemoveNetwork(msg.id)),
+        "rmnet" => tx.send(Cmd::RemoveNetwork { id: msg.id, name: msg.name }),
         "ports" => tx.send(Cmd::Ports { id: msg.id, ports: msg.ports }),
         // A container's page: what it listens on, when it publishes nothing.
         "listening" => {
@@ -4187,6 +4310,24 @@ fn handle_with(
             std::thread::spawn(move || router_ports(Some(body)));
             Ok(())
         }
+        // Settings -> GPU: passthrough state, live self-test, inference probe.
+        "gpu" => {
+            std::thread::spawn(|| gpu_status(None));
+            Ok(())
+        }
+        "setgpu" => {
+            let body = msg.value;
+            std::thread::spawn(move || gpu_status(Some(body)));
+            Ok(())
+        }
+        "gputest" => {
+            std::thread::spawn(gpu_test);
+            Ok(())
+        }
+        "gpudetect" => {
+            std::thread::spawn(gpu_detect);
+            Ok(())
+        }
         // Settings → Storage: data directory location, validation, and moving.
         "storage" => {
             std::thread::spawn(storage_status);
@@ -4327,7 +4468,7 @@ fn handle_with(
         }
         // A container's page.
         "inspect" => {
-            detail::inspect(msg.id);
+            detail::inspect(msg.id, msg.value.as_u64());
             Ok(())
         }
         "logs" => {

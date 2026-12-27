@@ -48,7 +48,12 @@ pub fn connector() -> impl Connector<(), Out = impl Transport> {
 /// Builds a [`ureq::Agent`] from `config` using [`connector`] (HTTP CONNECT,
 /// SOCKS5/SOCKS5h, Happy Eyeballs TCP, and Rustls).
 pub fn agent_from_config(config: ureq::config::Config) -> ureq::Agent {
-    ureq::Agent::with_parts(config, connector(), ureq::unversioned::resolver::DefaultResolver::default())
+    agent_from_config_with(config, STALL)
+}
+
+/// [`agent_from_config`], with reads and writes giving up after `stall` of silence.
+pub fn agent_from_config_with(config: ureq::config::Config, stall: Duration) -> ureq::Agent {
+    ureq::Agent::with_parts(config, connector_with(stall), ureq::unversioned::resolver::DefaultResolver::default())
 }
 
 /// [`connector`], with reads and writes giving up after `stall` of silence.
@@ -393,6 +398,18 @@ pub fn socks5_connect_with<In: Transport, Out: Transport>(
     chained: Option<In>,
     dial: impl FnOnce(&ResolvedSocketAddrs, NextTimeout) -> Result<Out, Error>,
 ) -> Result<Option<Either<In, Out>>, Error> {
+    socks5_connect_target_with(details, chained, None, dial)
+}
+
+/// Like [`socks5_connect_with`], but when `target_override` is `Some(addr)`,
+/// sends that pre-resolved IP and port in the SOCKS5 `CONNECT` request instead
+/// of `ATYP = DOMAINNAME` so the proxy cannot re-resolve the destination host.
+pub fn socks5_connect_target_with<In: Transport, Out: Transport>(
+    details: &ConnectionDetails,
+    chained: Option<In>,
+    target_override: Option<std::net::SocketAddr>,
+    dial: impl FnOnce(&ResolvedSocketAddrs, NextTimeout) -> Result<Out, Error>,
+) -> Result<Option<Either<In, Out>>, Error> {
     if chained.is_some() {
         return Ok(chained.map(Either::A));
     }
@@ -412,7 +429,11 @@ pub fn socks5_connect_with<In: Transport, Out: Transport>(
     if proxy.is_no_proxy(details.uri) {
         return Ok(None);
     }
-    let target = socks_target(details.uri)?;
+    let target = match target_override {
+        Some(std::net::SocketAddr::V4(a)) => SocksTarget::V4(*a.ip(), a.port()),
+        Some(std::net::SocketAddr::V6(a)) => SocksTarget::V6(*a.ip(), a.port()),
+        None => socks_target(details.uri)?,
+    };
     let proxy_addrs = details.resolver.resolve(proxy.uri(), details.config, remaining_timeout(details)?)?;
     let transport = dial(&proxy_addrs, remaining_timeout(details)?)?;
     let mut adapter = TransportAdapter::new(transport, details.current_time.clone());

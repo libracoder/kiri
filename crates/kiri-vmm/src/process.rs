@@ -37,6 +37,8 @@ pub struct Config {
     pub nat_mac: Option<String>,
     pub nat_userspace: bool,
     pub host_loopback: bool,
+    pub router_port: Option<fn(u16) -> bool>,
+    pub dns_resolver: Option<crate::DnsResolver>,
     pub nested_virtualization: bool,
 }
 
@@ -135,14 +137,48 @@ pub struct VsockStream {
 /// What `Vm::listen` calls for each connection the agent makes.
 pub type Handler = Box<dyn Fn(VsockStream) + Send + Sync>;
 
+/// Atomically records macOS `"vmm"` and nested-virtualization state (no-op on Linux).
+pub fn set_vmm_state(_vmm: Option<&str>, _nested: bool) {}
+
+/// Records the macOS `"vmm"` setting from `vm.json` (no-op on Linux).
+pub fn set_vmm_config(_vmm: Option<&str>) {}
+
+/// Records whether macOS nested virtualization is enabled (no-op on Linux).
+pub fn set_vmm_nested_config(_nested: bool) {}
+
+/// True when this host can run Kiri's native macOS Hypervisor.framework backend.
+pub fn hvf_supported() -> bool {
+    false
+}
+
+/// True when Kiri's native macOS Hypervisor.framework backend is active.
+pub fn hvf_active() -> bool {
+    false
+}
+
+/// Active backend name surfaced in `/info` and `kiri diag`.
+pub fn vmm_backend() -> &'static str {
+    "linux"
+}
+
 /// Rosetta is a macOS feature.
 pub fn rosetta_installed() -> bool {
     false
 }
 
 /// On Linux/WSL2, containers use the host kernel's `/dev/kvm` directly.
+pub fn nested_virtualization_supported_for(_vmm: Option<&str>) -> bool {
+    nested_virtualization_supported()
+}
+
+/// On Linux/WSL2, containers use the host kernel's `/dev/kvm` directly.
 pub fn nested_virtualization_supported() -> bool {
     Path::new("/dev/kvm").exists()
+}
+
+/// Explanation when `/dev/kvm` is absent on a Linux/WSL2 host.
+pub fn nested_virtualization_unsupported_reason_for(_vmm: Option<&str>) -> &'static str {
+    nested_virtualization_unsupported_reason()
 }
 
 /// Explanation when `/dev/kvm` is absent on a Linux/WSL2 host.

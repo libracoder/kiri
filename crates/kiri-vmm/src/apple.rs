@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock, TryLockError, Weak, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, RwLock, TryLockError, Weak, atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -54,9 +54,18 @@ pub struct Config {
     /// Whether userspace NAT forwards non-DNS traffic sent to the VM gateway
     /// (`192.168.64.1`) to this Mac's `127.0.0.1` (`KIRI_HOST_LOOPBACK`, #1527).
     pub host_loopback: bool,
+    /// Predicate returning true for host loopback ports served by the
+    /// container-domain router, which userspace NAT must never forward to.
+    pub router_port: Option<fn(u16) -> bool>,
+    /// Optional split-horizon host DNS resolver for userspace NAT gateway port 53.
+    pub dns_resolver: Option<crate::DnsResolver>,
     /// Enable nested virtualization (EL2 / `/dev/kvm` in the guest) on Apple
     /// Silicon M3+ / macOS 15+ (#1437).
     pub nested_virtualization: bool,
+    /// Ask macOS to keep the HVF vCPU and device threads on the performance
+    /// cores while other programs are busy (#1609). Only the hvf backend has
+    /// such threads; Virtualization.framework runs the VM in its own process.
+    pub fast_cores: bool,
 }
 
 #[derive(Debug)]
@@ -117,6 +126,8 @@ struct VzVm {
     closing: Arc<AtomicBool>,
     connection: Option<Arc<ConnectionOwner>>,
     stop_reason: Arc<std::sync::Mutex<Option<String>>>,
+    /// The connections the guest has open to every port of `listen`.
+    guest_conns: ConnCount,
     /// The userspace NAT behind the VM's network card, if it has one. A
     /// field drops after `Drop for VzVm` has stopped the VM.
     _nat: Option<crate::usernet::SocketNat>,
@@ -198,6 +209,8 @@ impl ConnectionOwner {
 
 impl Vm {
     pub fn is_supported() -> bool {
+        // Explicit KIRI_VMM=hvf requires HVF support; a saved `vm.json` `"vmm": "hvf"`
+        // on an unsupported Mac falls back to Virtualization.framework cleanly.
         #[cfg(target_arch = "aarch64")]
         if crate::hvf::enabled_by_env() {
             return crate::hvf::is_supported();
@@ -210,8 +223,12 @@ impl Vm {
     /// the VM running; the guest connects later as an [`Event`].
     pub fn start(cfg: Config) -> io::Result<Vm> {
         #[cfg(target_arch = "aarch64")]
-        if crate::hvf::enabled_by_env() {
+        if crate::hvf::enabled_by_env() || hvf_active() {
             return crate::hvf::HvfVm::start(cfg).map(|h| Vm(VmBackend::Hvf(h)));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if hvf_explicit() && !crate::hvf::is_supported() {
+            eprintln!("[kiri-vmm] warning: vm.json requests vmm=hvf, which requires Apple Silicon and macOS 15+; falling back to Virtualization.framework");
         }
         VzVm::start(cfg).map(|v| Vm(VmBackend::Vz(v)))
     }
@@ -284,12 +301,12 @@ impl Vm {
                 h.listen(
                     port,
                     Arc::new(move |fd| {
-                        let stream = VsockStream { fd, vz: None };
-                        let h = Arc::clone(&handler);
-                        // Not `thread::spawn`: out of threads it panics, and a release
-                        // aborts, so a container's connections could end the daemon.
-                        // Failing drops the stream, which closes this one only.
-                        let _ = std::thread::Builder::new().name("kiri-vsock".into()).spawn(move || h(stream));
+                        // `Handler` contract requires non-blocking handoff
+                        // (same as `PortDelegate::should_accept` under VZ),
+                        // so invoke directly without spawning a redundant OS
+                        // wrapper thread on the vCPU thread.
+                        let stream = VsockStream { fd, vz: None, place: None };
+                        handler(stream);
                     }),
                 )
             }
@@ -337,7 +354,10 @@ impl VzVm {
                 nat_mac: cfg.nat_mac.clone(),
                 nat_userspace: cfg.nat_userspace,
                 host_loopback: cfg.host_loopback,
+                router_port: cfg.router_port,
+                dns_resolver: cfg.dns_resolver.clone(),
                 nested_virtualization: cfg.nested_virtualization,
+                fast_cores: cfg.fast_cores,
             };
             match Self::start_once(attempt_cfg) {
                 Ok(vm) => return Ok(vm),
@@ -359,7 +379,12 @@ impl VzVm {
         // The userspace NAT runs before the VM, and stops with it.
         let (nat, nat_fd) = match (&cfg.nat_mac, cfg.nat_userspace) {
             (Some(mac), true) => {
-                let (nat, fd) = crate::usernet::SocketNat::start(mac, cfg.host_loopback)?;
+                let (nat, fd) = crate::usernet::SocketNat::start_with_dns(
+                    mac,
+                    cfg.host_loopback,
+                    cfg.router_port,
+                    cfg.dns_resolver.clone(),
+                )?;
                 (Some(nat), Some(fd))
             }
             _ => (None, None),
@@ -385,7 +410,7 @@ impl VzVm {
         });
         let inner = built.expect("build ran synchronously")?;
         let connection = Arc::new(ConnectionOwner { queue: queue.clone(), vm: RwLock::new(Some(OnQueue(inner.0.vm.clone()))) });
-        let vm = VzVm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason, _nat: nat };
+        let vm = VzVm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason, guest_conns: ConnCount::new(MAX_GUEST_CONNS), _nat: nat };
         match started_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => Ok(vm),
             Ok(Err(e)) => Err(io::Error::other(format!("VM failed to start: {e}"))),
@@ -479,6 +504,54 @@ impl VzVm {
 pub struct VsockStream {
     pub fd: OwnedFd,
     vz: Option<(OnQueue<Retained<VZVirtioSocketConnection>>, DispatchRetained<DispatchQueue>)>,
+    /// Its place among the guest's connections, when the guest opened it.
+    place: Option<GuestConn>,
+}
+
+/// Connections the guest may have open at once to all the ports of
+/// `Vm::listen`, and to any one of them. Each holds descriptors of this
+/// process, which serves the Docker API with the same limited number of them,
+/// and anything in the guest that can open a vsock socket can make one. The
+/// hvf backend's own limit for these ports is the same (`hvf/vsock.rs`); the
+/// agent's control connection has a listener of its own and is not counted.
+const MAX_GUEST_CONNS: usize = 2048 - 64;
+/// So that no port's clients can use up what the others need. The busiest
+/// port, outbound container TCP, never serves more than 896.
+const MAX_GUEST_CONNS_PER_PORT: usize = 1024;
+
+/// Counts open connections up to a limit.
+#[derive(Clone, Debug)]
+struct ConnCount {
+    open: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// One counted connection, given back when dropped.
+struct ConnPlace(Arc<AtomicUsize>);
+
+/// A guest connection's places: its port's, and the VM's.
+type GuestConn = (ConnPlace, ConnPlace);
+
+impl ConnCount {
+    fn new(max: usize) -> ConnCount {
+        ConnCount { open: Arc::new(AtomicUsize::new(0)), max }
+    }
+
+    fn take(&self) -> Option<ConnPlace> {
+        self.open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.max).then_some(n + 1)).ok()?;
+        Some(ConnPlace(self.open.clone()))
+    }
+
+    /// A place at this port and one in `all`, or neither.
+    fn take_with(&self, all: &ConnCount) -> Option<GuestConn> {
+        Some((self.take()?, all.take()?))
+    }
+}
+
+impl Drop for ConnPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl std::fmt::Debug for VsockStream {
@@ -489,6 +562,8 @@ impl std::fmt::Debug for VsockStream {
 
 impl Drop for VsockStream {
     fn drop(&mut self) {
+        // Given back once the framework's descriptor is closed too.
+        let place = self.place.take();
         if let Some((conn, queue)) = self.vz.take() {
             queue.exec_async(move || {
                 // SAFETY: on the VM's queue, as the framework requires; closes
@@ -496,6 +571,7 @@ impl Drop for VsockStream {
                 // still retains an accepted guest connection (#1077).
                 unsafe { conn.0.close() };
                 drop(conn);
+                drop(place);
             });
         }
     }
@@ -531,6 +607,7 @@ impl VzVm {
         let inner = OnQueue(&inner.0);
         let handler = OnQueue(handler);
         let queue = self.queue.clone();
+        let all_conns = self.guest_conns.clone();
         let mut result = Err(io::Error::other("vsock device missing"));
         let out = OnQueue(&mut result);
         self.queue.exec_sync(move || {
@@ -540,7 +617,7 @@ impl VzVm {
                 let device = inner.0.vm.socketDevices().firstObject();
                 let Some(device) = device.and_then(|d| Retained::downcast::<VZVirtioSocketDevice>(d).ok()) else { return };
                 let listener = VZVirtioSocketListener::new();
-                let delegate = PortDelegate::new(handler.0, queue);
+                let delegate = PortDelegate::new(handler.0, queue, all_conns);
                 listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
                 device.setSocketListener_forPort(&listener, port);
                 inner.0.extra.borrow_mut().push((listener, delegate));
@@ -581,7 +658,7 @@ impl Connector {
             #[cfg(target_arch = "aarch64")]
             ConnectorInner::Hvf(h) => {
                 let fd = h.connect(port)?;
-                return Ok(VsockStream { fd, vz: None });
+                return Ok(VsockStream { fd, vz: None, place: None });
             }
         };
         if closing.load(Ordering::Acquire) {
@@ -628,7 +705,7 @@ impl Connector {
         }
         // SAFETY: `fd` is a fresh descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(VsockStream { fd, vz: Some((conn, owner.queue.clone())) })
+        Ok(VsockStream { fd, vz: Some((conn, owner.queue.clone())), place: None })
     }
 }
 
@@ -654,10 +731,138 @@ fn is_transient_storage_lock_error(err: &io::Error) -> bool {
     lower.contains("storage device")
 }
 
+/// Packed VMM state from `vm.json`:
+/// - bits `0..=1`: `vmm` (`0 = auto/unset`, `1 = vz`, `2 = hvf`)
+/// - bit `2` (`0x04`): whether nested virtualization (`/dev/kvm`) is enabled
+///   for capability-aware `"auto"` backend resolution.
+///
+/// Storing both fields in one `AtomicU8` guarantees readers never observe a
+/// torn `(vmm, nested)` combination. `KIRI_VMM` in the environment always takes
+/// precedence over `vm.json`.
+static VMM_STATE: AtomicU8 = AtomicU8::new(0);
+
+const VMM_CFG_MASK: u8 = 0x03;
+const VMM_NESTED_BIT: u8 = 0x04;
+
+fn encode_vmm_cfg(vmm: Option<&str>) -> u8 {
+    match vmm.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("vz") => 1,
+        Some("hvf") => 2,
+        _ => 0,
+    }
+}
+
+/// Atomically records both `"vmm"` and effective nested-virtualization state
+/// from one configuration snapshot so readers never see a torn pair.
+pub fn set_vmm_state(vmm: Option<&str>, nested: bool) {
+    let bits = encode_vmm_cfg(vmm) | if nested { VMM_NESTED_BIT } else { 0 };
+    VMM_STATE.store(bits, Ordering::Relaxed);
+}
+
+/// Records the `"vmm"` setting read from `vm.json` (`"auto"`, `"vz"`, or `"hvf"`).
+pub fn set_vmm_config(vmm: Option<&str>) {
+    let cfg = encode_vmm_cfg(vmm);
+    let _ = VMM_STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some((cur & !VMM_CFG_MASK) | cfg));
+}
+
+/// Records whether nested virtualization is enabled for capability-aware
+/// `"auto"` VMM selection.
+pub fn set_vmm_nested_config(nested: bool) {
+    let _ = VMM_STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(if nested { cur | VMM_NESTED_BIT } else { cur & !VMM_NESTED_BIT })
+    });
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn effective_vmm_pref_for(env: Option<&str>, cfg: u8) -> Option<&'static str> {
+    if let Some(raw) = env {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("hvf") {
+            return Some("hvf");
+        }
+        if t.eq_ignore_ascii_case("vz") {
+            return Some("vz");
+        }
+        if t.eq_ignore_ascii_case("auto") {
+            return Some("auto");
+        }
+    }
+    match cfg & VMM_CFG_MASK {
+        1 => Some("vz"),
+        2 => Some("hvf"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn hvf_explicit_for(env: Option<&str>, cfg: u8) -> bool {
+    effective_vmm_pref_for(env, cfg) == Some("hvf")
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn hvf_selected_for(env: Option<&str>, cfg: u8, hvf_supported: bool, nested: bool) -> bool {
+    crate::resolve_vmm_backend(effective_vmm_pref_for(env, cfg), hvf_supported, nested) == "hvf"
+}
+
+#[cfg(target_arch = "aarch64")]
+fn hvf_explicit() -> bool {
+    let env = std::env::var("KIRI_VMM").ok();
+    hvf_explicit_for(env.as_deref(), VMM_STATE.load(Ordering::Relaxed) & VMM_CFG_MASK)
+}
+
+/// True when this Mac can run Kiri's native Hypervisor.framework backend
+/// (Apple Silicon and macOS 15+ hardware GICv3).
+pub fn hvf_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::hvf::is_supported()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// True when Kiri's native Apple Silicon Hypervisor.framework backend is active.
+pub fn hvf_active() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let env = std::env::var("KIRI_VMM").ok();
+        let state = VMM_STATE.load(Ordering::Relaxed);
+        hvf_selected_for(
+            env.as_deref(),
+            state & VMM_CFG_MASK,
+            crate::hvf::is_supported(),
+            (state & VMM_NESTED_BIT) != 0,
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+fn vmm_backend_for(hvf: bool) -> &'static str {
+    if hvf { "hvf" } else { "vz" }
+}
+
+/// Active macOS VMM backend name (`"hvf"` or `"vz"`), surfaced in `/info` and `kiri diag`.
+pub fn vmm_backend() -> &'static str {
+    vmm_backend_for(hvf_active())
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn rosetta_allowed(hvf: bool, vz_installed: bool) -> bool {
+    !hvf && vz_installed
+}
+
 /// Whether macOS has Rosetta for Linux installed
 /// (`softwareupdate --install-rosetta` adds it).
 #[cfg(target_arch = "aarch64")]
 pub fn rosetta_installed() -> bool {
+    if hvf_active() {
+        return false;
+    }
     // VZLinuxRosettaDirectoryShare arrived in macOS 13; on macOS 12 the
     // class does not exist, so check for it before touching it.
     if objc2::runtime::AnyClass::get(c"VZLinuxRosettaDirectoryShare").is_none() {
@@ -665,7 +870,7 @@ pub fn rosetta_installed() -> bool {
     }
     // SAFETY: a class method with no arguments.
     let availability = unsafe { VZLinuxRosettaDirectoryShare::availability() };
-    availability == VZLinuxRosettaAvailability::Installed
+    rosetta_allowed(false, availability == VZLinuxRosettaAvailability::Installed)
 }
 
 /// An Intel Mac has no Rosetta for Linux (the framework only has it on
@@ -676,13 +881,13 @@ pub fn rosetta_installed() -> bool {
 }
 
 /// Whether Apple's Virtualization.framework supports nested virtualization
-/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+).
-/// Uses a runtime selector check so macOS 12.3-14.x never crashes (#1437).
-/// Never with Kiri's own Hypervisor.framework backend, which has no EL2.
-pub fn nested_virtualization_supported() -> bool {
+/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+)
+/// for an explicit candidate `vmm` preference without mutating global state.
+pub fn nested_virtualization_supported_for(vmm: Option<&str>) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        if crate::hvf::enabled_by_env() {
+        let env = std::env::var("KIRI_VMM").ok();
+        if hvf_explicit_for(env.as_deref(), encode_vmm_cfg(vmm)) && crate::hvf::is_supported() {
             return false;
         }
         use objc2::ClassType;
@@ -696,7 +901,62 @@ pub fn nested_virtualization_supported() -> bool {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let _ = vmm;
         false
+    }
+}
+
+/// Whether Apple's Virtualization.framework supports nested virtualization
+/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+).
+/// Uses a runtime selector check so macOS 12.3-14.x never crashes (#1437).
+/// Returns false only when explicitly pinned to Hypervisor.framework (which has
+/// no EL2); under `"auto"`, nested virtualization remains selectable and
+/// automatically switches the backend to Virtualization.framework.
+pub fn nested_virtualization_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let cfg = match VMM_STATE.load(Ordering::Relaxed) & VMM_CFG_MASK {
+            1 => Some("vz"),
+            2 => Some("hvf"),
+            _ => None,
+        };
+        nested_virtualization_supported_for(cfg)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn nested_virtualization_reason_for(hvf_explicit_active: bool) -> &'static str {
+    if hvf_explicit_active {
+        #[cfg(target_arch = "aarch64")]
+        {
+            return crate::hvf::NO_NESTED_VIRTUALIZATION;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            return "not available with the Hypervisor.framework backend";
+        }
+    }
+    "requires Apple M3 or newer and macOS 15 or newer"
+}
+
+/// Human-readable explanation when nested virtualization cannot be enabled for
+/// a candidate `vmm` preference without mutating global state.
+pub fn nested_virtualization_unsupported_reason_for(vmm: Option<&str>) -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let env = std::env::var("KIRI_VMM").ok();
+        nested_virtualization_reason_for(
+            hvf_explicit_for(env.as_deref(), encode_vmm_cfg(vmm)) && crate::hvf::is_supported(),
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = vmm;
+        "requires Apple Silicon (M3 or newer) and macOS 15 or newer"
     }
 }
 
@@ -705,10 +965,7 @@ pub fn nested_virtualization_supported() -> bool {
 pub fn nested_virtualization_unsupported_reason() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
-        if crate::hvf::enabled_by_env() {
-            return crate::hvf::NO_NESTED_VIRTUALIZATION;
-        }
-        "requires Apple M3 or newer and macOS 15 or newer"
+        nested_virtualization_reason_for(hvf_explicit() && crate::hvf::is_supported())
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -910,6 +1167,9 @@ impl VmDelegate {
 struct PortIvars {
     handler: Handler,
     queue: DispatchRetained<DispatchQueue>,
+    /// The connections open to this port, and to all of the VM's.
+    port_conns: ConnCount,
+    all_conns: ConnCount,
 }
 
 define_class!(
@@ -929,6 +1189,11 @@ define_class!(
             conn: &VZVirtioSocketConnection,
             _device: &VZVirtioSocketDevice,
         ) -> Bool {
+            // Before a descriptor is made: one past the limit is refused, and
+            // the framework closes it.
+            let Some(place) = self.ivars().port_conns.take_with(&self.ivars().all_conns) else {
+                return Bool::NO;
+            };
             // SAFETY: the connection owns a valid descriptor while it is alive.
             let fd = unsafe { libc::fcntl(conn.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
             if fd < 0 {
@@ -936,7 +1201,7 @@ define_class!(
             }
             // SAFETY: `fd` is a fresh descriptor that nothing else owns.
             let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            let stream = VsockStream { fd, vz: Some((OnQueue(conn.retain()), self.ivars().queue.clone())) };
+            let stream = VsockStream { fd, vz: Some((OnQueue(conn.retain()), self.ivars().queue.clone())), place: Some(place) };
             (self.ivars().handler)(stream);
             Bool::YES
         }
@@ -944,8 +1209,8 @@ define_class!(
 );
 
 impl PortDelegate {
-    fn new(handler: Handler, queue: DispatchRetained<DispatchQueue>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(PortIvars { handler, queue });
+    fn new(handler: Handler, queue: DispatchRetained<DispatchQueue>, all_conns: ConnCount) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(PortIvars { handler, queue, port_conns: ConnCount::new(MAX_GUEST_CONNS_PER_PORT), all_conns });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
@@ -1015,6 +1280,34 @@ impl ListenerDelegate {
 mod tests {
     use super::*;
 
+    /// Virtualization.framework hands over every connection the guest makes,
+    /// so guest root could use up this process's descriptors with silent ones.
+    #[test]
+    fn guest_connections_are_capped_per_port_and_in_all() {
+        let all = ConnCount::new(5);
+        let (a, b) = (ConnCount::new(3), ConnCount::new(3));
+        let open = |c: &ConnCount| c.open.load(Ordering::Acquire);
+        let on_a: Vec<_> = (0..3).map(|_| a.take_with(&all).unwrap()).collect();
+        assert!(a.take_with(&all).is_none(), "one port's limit");
+        assert_eq!((open(&a), open(&all)), (3, 3), "a refused connection takes no place");
+        let on_b: Vec<_> = (0..2).map(|_| b.take_with(&all).unwrap()).collect();
+        assert!(b.take_with(&all).is_none(), "the VM's limit, with room left at the port");
+        assert_eq!((open(&b), open(&all)), (2, 5), "and none at the port either");
+
+        // A stream holds its place until it is dropped.
+        drop(on_a);
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let stream = VsockStream { fd, vz: None, place: a.take_with(&all) };
+        assert_eq!((open(&a), open(&all)), (1, 3));
+        drop(stream);
+        drop(on_b);
+        assert_eq!((open(&a), open(&b), open(&all)), (0, 0, 0));
+
+        // Room for what the daemon serves on its busiest port, and no port
+        // alone can fill the VM's.
+        const { assert!(MAX_GUEST_CONNS_PER_PORT > 896 && MAX_GUEST_CONNS_PER_PORT < MAX_GUEST_CONNS) }
+    }
+
     #[test]
     fn classifies_transient_storage_attachment_errors() {
         let storage_err = io::Error::other(
@@ -1024,5 +1317,51 @@ mod tests {
 
         let other_err = io::Error::other("VM failed to start: Invalid kernel image");
         assert!(!is_transient_storage_lock_error(&other_err));
+    }
+
+    #[test]
+    fn hvf_backend_helpers_report_consistent_capabilities() {
+        assert_eq!(vmm_backend_for(true), "hvf");
+        assert_eq!(vmm_backend_for(false), "vz");
+        // Under HVF, Apple's VZ Rosetta directory share is unavailable so
+        // rosetta_installed() must report false (preserving BuildKit qemu-x86_64).
+        assert!(!rosetta_allowed(true, true));
+        assert!(!rosetta_allowed(true, false));
+        assert!(rosetta_allowed(false, true));
+        assert!(!rosetta_allowed(false, false));
+    }
+
+    #[test]
+    fn hvf_preference_honors_env_over_config() {
+        // Default / auto selects HVF when supported and nested virt is off,
+        // and automatically selects VZ when nested virt is on or HVF unsupported.
+        assert!(hvf_selected_for(None, 0, true, false));
+        assert!(!hvf_selected_for(None, 0, true, true));
+        assert!(!hvf_selected_for(None, 0, false, false));
+        // Explicit vm.json vz / hvf.
+        assert!(!hvf_selected_for(None, 1, true, false));
+        assert!(hvf_selected_for(None, 2, true, false));
+        assert!(hvf_selected_for(None, 2, true, true));
+        assert!(!hvf_selected_for(None, 2, false, false));
+        // Explicit KIRI_VMM env overrides vm.json in all directions.
+        assert!(hvf_selected_for(Some("hvf"), 0, true, true));
+        assert!(hvf_selected_for(Some("HVF"), 1, true, false));
+        assert!(!hvf_selected_for(Some("vz"), 2, true, false));
+        assert!(hvf_selected_for(Some("auto"), 1, true, false));
+        assert!(!hvf_selected_for(Some("auto"), 2, true, true));
+        // Unrecognized env falls back to vm.json config.
+        assert!(hvf_selected_for(Some("bogus"), 2, true, false));
+        assert!(!hvf_selected_for(Some("bogus"), 1, true, false));
+        assert!(hvf_selected_for(Some("bogus"), 0, true, false));
+        assert!(!hvf_selected_for(Some("bogus"), 0, true, true));
+        // Explicit HVF pinning vs auto (auto keeps nested virt selectable).
+        assert!(!hvf_explicit_for(None, 0));
+        assert!(!hvf_explicit_for(Some("auto"), 2));
+        assert!(!hvf_explicit_for(Some("vz"), 2));
+        assert!(hvf_explicit_for(None, 2));
+        assert!(hvf_explicit_for(Some("hvf"), 0));
+        // Nested virtualization reason follows explicit HVF state.
+        assert!(nested_virtualization_reason_for(true).contains("Hypervisor.framework"));
+        assert!(nested_virtualization_reason_for(false).contains("Apple M3"));
     }
 }

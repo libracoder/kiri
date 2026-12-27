@@ -30,6 +30,8 @@ mod events;
 mod filter;
 mod filters;
 mod gc;
+pub(crate) mod gpu;
+pub(crate) mod gpu_bridge;
 mod ingest;
 mod grpc;
 mod health;
@@ -54,7 +56,7 @@ pub mod pipedial;
 mod nativebuild;
 #[cfg(target_os = "linux")]
 pub(crate) mod netns;
-mod network;
+pub(crate) mod network;
 #[cfg(target_os = "macos")]
 pub(crate) mod nfs;
 mod ops;
@@ -66,6 +68,7 @@ pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;
 mod selinux;
+pub(crate) mod statedb;
 mod storage;
 pub mod time;
 mod top;
@@ -241,6 +244,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     }
     let t0 = Instant::now();
     raise_open_files();
+    engine::sync_vmm_config();
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.
     // Blocked before anything else starts a thread, so every thread inherits
     // it and one thread waits for them. A thread started before this (the
@@ -409,6 +413,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     selinux::init();
     mirror::init_listener();
+    gpu_bridge::init();
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))
         .inspect_err(|e| diag::error!("engine did not start", error = e))?;
@@ -446,7 +451,11 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     {
         diag::warn!("pinning kiri-init descriptor", error = e);
     }
-    let ctrd_socket = match containerd::start(engine.clone()) {
+    let ctrd_socket = match containerd::start(
+        engine.clone(),
+        #[cfg(target_os = "linux")]
+        gate.clone(),
+    ) {
         Ok(path) => {
             diag::info!("containerd API", socket = format!("unix://{}", path.display()));
             Some(path)
@@ -554,6 +563,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             ws.remove_socket_files();
         }
         crate::forge_mgr::shutdown_worker();
+        gpu_bridge::shutdown();
         if let Some(s) = &ctrd_socket {
             let _ = std::fs::remove_file(s);
         }
@@ -620,6 +630,20 @@ fn accept(
     let cap = open_conns_for(&who);
     #[cfg(target_os = "linux")]
     let container_engine = matches!(who, caller::Caller::Container).then(|| engine.clone());
+    // A container that mounts the whole run folder, not the socket, reaches
+    // the host's own socket: its connections are served as a container's, and
+    // counted with theirs.
+    #[cfg(target_os = "linux")]
+    let from_container = matches!(who, caller::Caller::Host).then(|| {
+        let (asked, served) = (engine.clone(), engine.clone());
+        FromContainer {
+            is: Box::new(move |conn| host_socket_caller(conn, &asked) == caller::Caller::Container),
+            cap: container_open_conns().clone(),
+            serve: std::sync::Arc::new(move |conn| {
+                let _ = api::serve(conn, served.clone(), caller::Caller::Container);
+            }),
+        }
+    });
     let engine = engine.clone();
     serve_each_inner(
         listener,
@@ -628,10 +652,33 @@ fn accept(
         gate,
         #[cfg(target_os = "linux")]
         container_engine,
+        #[cfg(target_os = "linux")]
+        from_container.as_ref(),
         std::sync::Arc::new(move |conn| {
             let _ = api::serve(conn, engine.clone(), who.clone());
         }),
     );
+}
+
+/// How the host's own socket tells a container's connections apart, and what
+/// serves them instead.
+#[cfg(target_os = "linux")]
+struct FromContainer {
+    is: Box<dyn Fn(&UnixStream) -> bool>,
+    cap: std::sync::Arc<ConnCap>,
+    serve: std::sync::Arc<dyn Fn(UnixStream) + Send + Sync>,
+}
+
+/// Who is at the other end of a connection on the host's own socket, by the
+/// cgroup of the process that made it, as cri.sock tells them apart. One
+/// whose credentials cannot be read is taken for a container.
+#[cfg(target_os = "linux")]
+fn host_socket_caller(conn: &UnixStream, engine: &engine::Engine) -> caller::Caller {
+    let Ok(peer) = peer::of(std::os::fd::AsFd::as_fd(conn)) else { return caller::Caller::Container };
+    let cgroup = peer.pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
+    caller::on_host_socket(peer.pid, cgroup.as_deref(), |cg| {
+        caller::in_container(cg, |id| engine.with_id(id, |_| ()).is_ok()) || containerd::in_registered_cgroup(cg)
+    })
 }
 
 /// Maximum concurrent open client connections from host or WSL callers, kept
@@ -769,6 +816,8 @@ fn serve_each_with(
         gate,
         #[cfg(target_os = "linux")]
         None,
+        #[cfg(target_os = "linux")]
+        None,
         serve,
     );
 }
@@ -778,10 +827,17 @@ fn serve_each_inner(
     cap: &std::sync::Arc<ConnCap>,
     #[cfg(target_os = "linux")] gate: &Option<std::sync::Arc<access::Gate>>,
     #[cfg(target_os = "linux")] container_engine: Option<std::sync::Arc<engine::Engine>>,
+    #[cfg(target_os = "linux")] from_container: Option<&FromContainer>,
     serve: std::sync::Arc<dyn Fn(UnixStream) + Send + Sync>,
 ) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
+        // Told apart here, before the process at the other end can be gone.
+        #[cfg(target_os = "linux")]
+        let (cap, serve) = match from_container {
+            Some(c) if (c.is)(&conn) => (&c.cap, &c.serve),
+            _ => (cap, &serve),
+        };
         let Some(permit) = cap.try_acquire() else {
             cap.warn_full();
             drop(conn);
@@ -823,15 +879,22 @@ fn serve_each_inner(
 /// never finishes by itself (#1369).
 pub(super) const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Non-mutating read probe of the store's `images.json`: exercises the exact
-/// `File::open` / `read` path that hangs under a blocked volume or macOS TCC
-/// wait (#1369) without acquiring `INDEX_LOCK` or rewriting a corrupt index.
+/// Non-mutating read probe of the store's `images.db` and legacy
+/// `images.json`: exercises the exact `File::open` / `read` path on both files
+/// that hangs under a blocked volume or macOS TCC wait (#1369) without
+/// acquiring `INDEX_LOCK` or rewriting a corrupt index.
 fn probe_store_index(root: &std::path::Path) -> io::Result<()> {
-    match std::fs::read(root.join("images.json")) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    for name in ["images.db", "images.json"] {
+        match std::fs::File::open(root.join(name)) {
+            Ok(mut f) => {
+                let mut buf = [0u8; 64];
+                let _ = io::Read::read(&mut f, &mut buf)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 /// Opens the image store and runs its start-up check, returning it with its
