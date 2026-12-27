@@ -212,6 +212,16 @@ On Linux, containers use the host's `/dev/kvm`. On Windows, set
 - The VM restarts on the next request, in about 0.15 seconds.
 - `kiri engine start | stop | restart | status [--json]` controls the engine.
   `status` does not wake a stopped VM.
+- `KIRI_AGENT_TIMEOUT_SECS` (unreleased) sets the daemon's fast guest-agent RPC
+  timeout (default `30`, clamped to `5..=600` seconds), read from the daemon's
+  own environment. Socket writes keep a 30-second floor (`max(30, value)`),
+  `Exec` uses twice the fast timeout capped at 600 seconds, and long calls
+  (`Run`, `send_layer`, `Ping`, `TrimDisk`) keep their 600-second timeout.
+  Read-only telemetry and file-browser calls (`StatsRequest`, `StatsQuery`,
+  `FsRead`) and periodic `SetTime` / `UsageQuery` frames fail per caller on a
+  transient timeout or 0-byte write stall without restarting the engine unless
+  the agent stays stalled for the full 600-second long-call timeout; partial
+  frame writes still disconnect immediately.
 
 ## Networking
 

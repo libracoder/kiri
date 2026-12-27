@@ -956,10 +956,14 @@ fn web_port(engine: &Engine, t: &Target) -> u16 {
     }
     let on = engine.listening(&t.id).ok().map(|(reach, _)| reach);
     let port = choose(&cands, on.as_deref());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.get_or_insert_with(HashMap::new);
-    seen.retain(|_, (at, _)| fresh(*at));
-    seen.insert(t.id.clone(), (Instant::now(), port));
+    // Only cache confirmed listener results: a transient `WouldBlock` or
+    // `TimedOut` must not pin a fallback guess for 10 s (#1645).
+    if on.is_some() {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        seen.retain(|_, (at, _)| fresh(*at));
+        seen.insert(t.id.clone(), (Instant::now(), port));
+    }
     port
 }
 
