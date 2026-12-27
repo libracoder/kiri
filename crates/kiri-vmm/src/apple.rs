@@ -62,6 +62,10 @@ pub struct Config {
     /// Enable nested virtualization (EL2 / `/dev/kvm` in the guest) on Apple
     /// Silicon M3+ / macOS 15+ (#1437).
     pub nested_virtualization: bool,
+    /// Ask macOS to keep the HVF vCPU and device threads on the performance
+    /// cores while other programs are busy (#1609). Only the hvf backend has
+    /// such threads; Virtualization.framework runs the VM in its own process.
+    pub fast_cores: bool,
 }
 
 #[derive(Debug)]
@@ -297,12 +301,12 @@ impl Vm {
                 h.listen(
                     port,
                     Arc::new(move |fd| {
+                        // `Handler` contract requires non-blocking handoff
+                        // (same as `PortDelegate::should_accept` under VZ),
+                        // so invoke directly without spawning a redundant OS
+                        // wrapper thread on the vCPU thread.
                         let stream = VsockStream { fd, vz: None, place: None };
-                        let h = Arc::clone(&handler);
-                        // Not `thread::spawn`: out of threads it panics, and a release
-                        // aborts, so a container's connections could end the daemon.
-                        // Failing drops the stream, which closes this one only.
-                        let _ = std::thread::Builder::new().name("kiri-vsock".into()).spawn(move || h(stream));
+                        handler(stream);
                     }),
                 )
             }
@@ -353,6 +357,7 @@ impl VzVm {
                 router_port: cfg.router_port,
                 dns_resolver: cfg.dns_resolver.clone(),
                 nested_virtualization: cfg.nested_virtualization,
+                fast_cores: cfg.fast_cores,
             };
             match Self::start_once(attempt_cfg) {
                 Ok(vm) => return Ok(vm),

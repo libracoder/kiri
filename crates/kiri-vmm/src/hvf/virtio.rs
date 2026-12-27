@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use super::ffi::{GicApi, HV_SUCCESS};
 use super::mem::{GuestMemory, ipa_in_ram};
+use crate::qos::with_fast_cores;
 
 /// Tracks live VM worker/vCPU threads so `HvfVm::retire` can wait up to a
 /// bounded deadline instead of blocking forever on a hung host I/O thread.
@@ -200,6 +201,25 @@ impl VirtQueue {
         self.used_idx = self.used_idx.wrapping_add(1);
         let _ = mem.write_u16(idx_addr, self.used_idx);
     }
+}
+
+/// Writes `data` across the writable descriptors (`VRING_DESC_F_WRITE`) of
+/// `chain`, stopping immediately on any guest-memory write error so a bad GPA
+/// in the middle of a chain never corrupts framing by writing the same offset
+/// into a later descriptor. Returns `(bytes_written, ok)`.
+pub(super) fn write_chain_checked(chain: &[Desc], mem: &GuestMemory, data: &[u8]) -> (u32, bool) {
+    let mut off = 0usize;
+    for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
+        if off >= data.len() {
+            break;
+        }
+        let cap = (d.len as usize).min(data.len() - off);
+        if mem.write_bytes(d.addr, &data[off..off + cap]).is_err() {
+            return (off as u32, false);
+        }
+        off += cap;
+    }
+    (off as u32, true)
 }
 
 /// Reads guest descriptor payloads from `chain` into a single buffer, returning
@@ -572,6 +592,7 @@ pub struct AsyncVirtioMmio<D: VirtioDevice + 'static> {
 }
 
 impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         name: &str,
         base: u64,
@@ -580,8 +601,9 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         gic: &'static GicApi,
         mem: Arc<GuestMemory>,
         dev: D,
+        fast_cores: bool,
     ) -> io::Result<Self> {
-        Self::spawn_tracked(name, base, size, irq_intid, gic, mem, dev, None)
+        Self::spawn_tracked(name, base, size, irq_intid, gic, mem, dev, None, fast_cores)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -594,10 +616,21 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         mem: Arc<GuestMemory>,
         dev: D,
         tracker: Option<Arc<ExitTracker>>,
+        fast_cores: bool,
     ) -> io::Result<Self> {
-        Self::spawn_with_sink_tracked(name, base, size, Arc::new(GicIrqSink::new(gic, irq_intid)), mem, dev, tracker)
+        Self::spawn_with_sink_tracked(
+            name,
+            base,
+            size,
+            Arc::new(GicIrqSink::new(gic, irq_intid)),
+            mem,
+            dev,
+            tracker,
+            fast_cores,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_sink(
         name: &str,
         base: u64,
@@ -605,10 +638,12 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         sink: Arc<dyn IrqSink>,
         mem: Arc<GuestMemory>,
         dev: D,
+        fast_cores: bool,
     ) -> io::Result<Self> {
-        Self::spawn_with_sink_tracked(name, base, size, sink, mem, dev, None)
+        Self::spawn_with_sink_tracked(name, base, size, sink, mem, dev, None, fast_cores)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_with_sink_tracked(
         name: &str,
         base: u64,
@@ -617,6 +652,7 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         mem: Arc<GuestMemory>,
         dev: D,
         tracker: Option<Arc<ExitTracker>>,
+        fast_cores: bool,
     ) -> io::Result<Self> {
         let irq = Arc::new(IrqState::new(sink));
         let reset_gen = Arc::new(AtomicU64::new(0));
@@ -631,7 +667,7 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         let w_irq = Arc::clone(&irq);
         let w_reset_gen = Arc::clone(&reset_gen);
         let guard = tracker.as_ref().map(ExitTracker::track);
-        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+        let handle = thread::Builder::new().name(name.into()).spawn(with_fast_cores(fast_cores, move || {
             let _guard = guard;
             loop {
                 let (mask, epoch) = {
@@ -666,7 +702,7 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
                     w_irq.raise(IRQ_VRING);
                 }
             }
-        })?;
+        }))?;
 
         Ok(Self {
             irq,
@@ -785,6 +821,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
         mem: Arc<GuestMemory>,
         dev: D,
         tracker: Option<Arc<ExitTracker>>,
+        fast_cores: bool,
     ) -> io::Result<Self> {
         Self::spawn_with_sink_tracked(
             name_prefix,
@@ -793,6 +830,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
             mem,
             dev,
             tracker,
+            fast_cores,
         )
     }
 
@@ -802,10 +840,12 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
         sink: Arc<dyn IrqSink>,
         mem: Arc<GuestMemory>,
         dev: D,
+        fast_cores: bool,
     ) -> io::Result<Self> {
-        Self::spawn_with_sink_tracked(name_prefix, worker_count, sink, mem, dev, None)
+        Self::spawn_with_sink_tracked(name_prefix, worker_count, sink, mem, dev, None, fast_cores)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_with_sink_tracked(
         name_prefix: &str,
         worker_count: usize,
@@ -813,6 +853,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
         mem: Arc<GuestMemory>,
         dev: D,
         tracker: Option<Arc<ExitTracker>>,
+        fast_cores: bool,
     ) -> io::Result<Self> {
         let count = worker_count.max(1);
         let dev = Arc::new(dev);
@@ -847,7 +888,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
             let w_notify = Arc::clone(&notify);
             let w_mmio = Arc::clone(&mmio);
             let guard = tracker.as_ref().map(ExitTracker::track);
-            match thread::Builder::new().name(format!("{name_prefix}-{idx}")).spawn(move || {
+            match thread::Builder::new().name(format!("{name_prefix}-{idx}")).spawn(with_fast_cores(fast_cores, move || {
                 let _guard = guard;
                 let mut check_now = false;
                 loop {
@@ -894,20 +935,9 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     {
                         let mut m = w_mmio.lock().unwrap_or_else(|e| e.into_inner());
                         if m.reset_gen == epoch {
-                            let mut written = 0u32;
-                            if let Some(reply) = reply {
-                                let mut off = 0usize;
-                                for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
-                                    if off >= reply.len() {
-                                        break;
-                                    }
-                                    let cap = (d.len as usize).min(reply.len() - off);
-                                    if w_mem.write_bytes(d.addr, &reply[off..off + cap]).is_ok() {
-                                        off += cap;
-                                        written = written.saturating_add(cap as u32);
-                                    }
-                                }
-                            }
+                            let written = reply
+                                .map(|reply| write_chain_checked(&chain, &w_mem, &reply).0)
+                                .unwrap_or(0);
                             if let Some(q) = m.queues.get_mut(qidx) {
                                 q.push_used(&w_mem, head, written);
                             }
@@ -916,7 +946,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                         check_now = more || m.queues.iter().any(|q| q.has_avail(&w_mem));
                     }
                 }
-            }) {
+            })) {
                 Ok(h) => workers.push(h),
                 Err(e) => {
                     stop.store(true, Ordering::Release);
@@ -1197,22 +1227,23 @@ impl VirtioDevice for VirtioConsole {
                 while !rx.is_empty() {
                     let Some(head) = q.pop_avail(mem) else { break };
                     let chain = q.collect_chain(mem, head);
-                    let mut written = 0u32;
-                    for d in chain {
-                        let cap = (d.len as usize).min(rx.len());
-                        if cap == 0 {
-                            break;
-                        }
-                        let mut buf = vec![0u8; cap];
-                        for b in &mut buf {
-                            *b = rx.pop_front().unwrap();
-                        }
-                        if mem.write_bytes(d.addr, &buf).is_ok() {
-                            written += cap as u32;
-                        }
+                    let writable_cap: usize = chain
+                        .iter()
+                        .filter(|d| d.flags & VRING_DESC_F_WRITE != 0)
+                        .map(|d| d.len as usize)
+                        .sum();
+                    let take = writable_cap.min(rx.len());
+                    let mut buf = Vec::with_capacity(take);
+                    for &b in rx.iter().take(take) {
+                        buf.push(b);
                     }
+                    let (written, _) = write_chain_checked(&chain, mem, &buf);
+                    rx.drain(..written as usize);
                     q.push_used(mem, head, written);
                     signaled = true;
+                    if written == 0 {
+                        break;
+                    }
                 }
             }
             // Queue 1: TX (guest -> host)
@@ -1752,6 +1783,7 @@ mod tests {
             sink.clone() as Arc<dyn IrqSink>,
             Arc::clone(&mem),
             dev,
+            false,
         )
         .unwrap();
 
@@ -2076,6 +2108,7 @@ mod tests {
             Arc::clone(&mem),
             dev,
             Some(Arc::clone(&tracker)),
+            false,
         )
         .unwrap();
         // Declared AFTER `pooled` so Rust drops `_release_guard` FIRST on unwind,
@@ -2181,5 +2214,97 @@ mod tests {
         assert_eq!(&slow_got, b"KEEP", "stale post-reset worker must not write into guest RAM");
         assert_eq!(pooled.mmio_read(0x060, 4), 0, "stale post-reset completion must not raise IRQ");
         pooled.join();
+    }
+
+    /// Disk I/O (`AsyncVirtioMmio`) runs at the QoS class configured by `fast_cores`.
+    #[test]
+    fn the_worker_runs_at_the_class_it_was_given() {
+        use crate::qos::{FAST, ORDINARY, class_here};
+
+        struct NoIrq;
+        impl IrqSink for NoIrq {
+            fn set_level(&self, _level: bool) {}
+        }
+        struct ClassDev(std::sync::mpsc::Sender<u32>);
+        impl VirtioDevice for ClassDev {
+            fn device_id(&self) -> u32 {
+                2
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                1
+            }
+            fn handle_queue(&mut self, _: usize, _: &mut VirtQueue, _: &GuestMemory) -> bool {
+                self.0.send(class_here()).unwrap();
+                false
+            }
+        }
+
+        for (fast_cores, class) in [(true, FAST), (false, ORDINARY)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mem = Arc::new(GuestMemory::new_for_test(64 * 1024));
+            let dev = AsyncVirtioMmio::spawn_with_sink("test-class", 0, 0x200, Arc::new(NoIrq), mem, ClassDev(tx), fast_cores).unwrap();
+            dev.mmio_write(0x050, 4, 0);
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(class), "fast_cores {fast_cores}");
+        }
+    }
+
+    /// Shared-folder workers (`PooledVirtioMmio`) all run at the QoS class configured by `fast_cores`.
+    #[test]
+    fn pooled_workers_run_at_the_class_they_were_given() {
+        use crate::qos::{FAST, ORDINARY, class_here};
+
+        struct NoIrq;
+        impl IrqSink for NoIrq {
+            fn set_level(&self, _level: bool) {}
+        }
+        struct PoolClassDev(std::sync::mpsc::Sender<u32>);
+        impl ConcurrentVirtioDevice for PoolClassDev {
+            fn device_id(&self) -> u32 {
+                26
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                1
+            }
+            fn execute_request(&self, _: usize, _: &[u8], _: u64) -> Option<Vec<u8>> {
+                let _ = self.0.send(class_here());
+                Some(Vec::new())
+            }
+        }
+
+        for (fast_cores, class) in [(true, FAST), (false, ORDINARY)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mem = Arc::new(GuestMemory::new_for_test(64 * 1024));
+            let dev = PooledVirtioMmio::spawn_with_sink("test-pool-class", 2, Arc::new(NoIrq), Arc::clone(&mem), PoolClassDev(tx), fast_cores).unwrap();
+            let desc_gpa = super::super::mem::RAM_BASE;
+            let avail_gpa = desc_gpa + 0x1000;
+            let used_gpa = desc_gpa + 0x2000;
+            let req_buf = desc_gpa + 0x3000;
+            mem.write_bytes(req_buf, b"PING").unwrap();
+            dev.mmio_write(0x030, 4, 0);
+            dev.mmio_write(0x038, 4, 8);
+            dev.mmio_write(0x080, 4, desc_gpa);
+            dev.mmio_write(0x084, 4, desc_gpa >> 32);
+            dev.mmio_write(0x090, 4, avail_gpa);
+            dev.mmio_write(0x094, 4, avail_gpa >> 32);
+            dev.mmio_write(0x0a0, 4, used_gpa);
+            dev.mmio_write(0x0a4, 4, used_gpa >> 32);
+            dev.mmio_write(0x044, 4, 1);
+            dev.mmio_write(0x070, 4, VIRTIO_STATUS_DRIVER_OK as u64);
+            let mut d0 = [0u8; 16];
+            d0[0..8].copy_from_slice(&req_buf.to_le_bytes());
+            d0[8..12].copy_from_slice(&4u32.to_le_bytes());
+            mem.write_bytes(desc_gpa, &d0).unwrap();
+            mem.write_bytes(avail_gpa + 4, &0u16.to_le_bytes()).unwrap();
+            mem.write_bytes(avail_gpa + 2, &1u16.to_le_bytes()).unwrap();
+            dev.mmio_write(0x050, 4, 0);
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(class), "fast_cores {fast_cores}");
+            dev.join();
+        }
     }
 }
