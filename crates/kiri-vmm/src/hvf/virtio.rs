@@ -261,6 +261,9 @@ pub trait VirtioDevice: Send {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
     fn num_queues(&self) -> usize;
+    fn queue_max(&self) -> u16 {
+        QUEUE_MAX
+    }
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         let _ = (offset, size);
         0
@@ -290,6 +293,9 @@ pub trait ConcurrentVirtioDevice: Send + Sync {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
     fn num_queues(&self) -> usize;
+    fn queue_max(&self) -> u16 {
+        QUEUE_MAX
+    }
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         let _ = (offset, size);
         0
@@ -476,7 +482,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             }
             0x034 => {
                 if (self.queue_sel as usize) < self.queues.len() {
-                    QUEUE_MAX as u64
+                    self.dev.queue_max() as u64
                 } else {
                     0
                 }
@@ -506,7 +512,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             0x030 => self.queue_sel = v32,
             0x038 => {
                 if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    q.num = (v32 as u16).min(QUEUE_MAX);
+                    q.num = v32.min(u32::from(self.dev.queue_max())) as u16;
                 }
             }
             0x044 => {
@@ -998,7 +1004,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     }
                     0x034 => {
                         if (m.queue_sel as usize) < m.queues.len() {
-                            QUEUE_MAX as u64
+                            self.dev.queue_max() as u64
                         } else {
                             0
                         }
@@ -1070,7 +1076,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     0x030 => m.queue_sel = v32,
                     0x038 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
-                            q.num = (v32 as u16).min(QUEUE_MAX);
+                            q.num = v32.min(u32::from(self.dev.queue_max())) as u16;
                         }
                     }
                     0x044 => {
@@ -2306,5 +2312,108 @@ mod tests {
             assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(class), "fast_cores {fast_cores}");
             dev.join();
         }
+    }
+
+    #[test]
+    fn pooled_and_direct_mmio_honor_per_device_queue_max_and_clamp_queue_num() {
+        struct NoIrq;
+        impl IrqSink for NoIrq {
+            fn set_level(&self, _level: bool) {}
+        }
+        struct BigQueueDev;
+        impl ConcurrentVirtioDevice for BigQueueDev {
+            fn device_id(&self) -> u32 {
+                26
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                2
+            }
+            fn queue_max(&self) -> u16 {
+                1024
+            }
+            fn execute_request(&self, _: usize, _: &[u8], _: u64) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let mem = Arc::new(GuestMemory::new_for_test(64 * 1024));
+        let dev = PooledVirtioMmio::spawn_with_sink("test-bigq", 1, Arc::new(NoIrq), mem, BigQueueDev, false).unwrap();
+        dev.mmio_write(0x030, 4, 1);
+        assert_eq!(dev.mmio_read(0x034, 4), 1024);
+        dev.mmio_write(0x038, 4, 1024);
+        assert_eq!(dev.mmio.lock().unwrap().queues[1].num, 1024);
+        // Oversized values (including > u16::MAX) clamp to queue_max rather than wrapping.
+        dev.mmio_write(0x038, 4, 0x1_0004);
+        assert_eq!(dev.mmio.lock().unwrap().queues[1].num, 1024);
+        // Out-of-range queue selector still reports 0.
+        dev.mmio_write(0x030, 4, 2);
+        assert_eq!(dev.mmio_read(0x034, 4), 0);
+        dev.join();
+
+        // Direct VirtioMmio: default device reports 256 and clamps 0x1_0004 to 256 (not 4).
+        struct DefaultDirectDev;
+        impl VirtioDevice for DefaultDirectDev {
+            fn device_id(&self) -> u32 {
+                3
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                1
+            }
+            fn handle_queue(&mut self, _: usize, _: &mut VirtQueue, _: &GuestMemory) -> bool {
+                false
+            }
+        }
+        let mem2 = Arc::new(GuestMemory::new_for_test(64 * 1024));
+        let mut direct_default = VirtioMmio::with_irq(
+            0,
+            0x200,
+            Arc::new(IrqState::new(Arc::new(NoIrq))),
+            Arc::clone(&mem2),
+            DefaultDirectDev,
+        );
+        direct_default.mmio_write(0x030, 4, 0);
+        assert_eq!(direct_default.mmio_read(0x034, 4), 256);
+        direct_default.mmio_write(0x038, 4, 0x1_0004);
+        assert_eq!(direct_default.queues[0].num, 256);
+        direct_default.mmio_write(0x030, 4, 1);
+        assert_eq!(direct_default.mmio_read(0x034, 4), 0);
+
+        // Direct VirtioMmio with custom queue_max() == 1024.
+        struct BigDirectDev;
+        impl VirtioDevice for BigDirectDev {
+            fn device_id(&self) -> u32 {
+                26
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                2
+            }
+            fn queue_max(&self) -> u16 {
+                1024
+            }
+            fn handle_queue(&mut self, _: usize, _: &mut VirtQueue, _: &GuestMemory) -> bool {
+                false
+            }
+        }
+        let mut direct_big = VirtioMmio::with_irq(
+            0,
+            0x200,
+            Arc::new(IrqState::new(Arc::new(NoIrq))),
+            mem2,
+            BigDirectDev,
+        );
+        direct_big.mmio_write(0x030, 4, 1);
+        assert_eq!(direct_big.mmio_read(0x034, 4), 1024);
+        direct_big.mmio_write(0x038, 4, 1024);
+        assert_eq!(direct_big.queues[1].num, 1024);
+        direct_big.mmio_write(0x038, 4, 0x1_0004);
+        assert_eq!(direct_big.queues[1].num, 1024);
     }
 }

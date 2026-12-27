@@ -99,7 +99,7 @@ docker --context kiri run --rm alpine echo hello
 
 Kiri 在一个小型 Linux 虚拟机中运行容器（在 Linux 上则直接运行于内核之上），并实现了 Docker Engine API，因此你现有的工具可以直接使用。名字来源于伊博语单词 *ntakịrị*，意为"小"。
 
-- **快**：通过 Docker API 启动并退出一个容器约需 2.5 毫秒，比 Docker Desktop 快约 80 倍。
+- **快**：在 macOS 上通过 `docker run` 启动容器比 Docker Desktop 快 8 倍（通过 Docker Engine API 启动并退出一个容器约需 2.5 毫秒）。
 - **轻**：虚拟机空闲 60 秒后自动休眠，守护进程常驻内存约 15 MB，唤醒仅需约 0.15 秒。
 - **兼容**：支持 `docker`、Compose、buildx、`docker login`，在 Apple 芯片上可通过 Rosetta 运行 amd64 镜像。
 - **本地域名**：`http://<name>.kiri.local`，并由 Kiri 自带的证书颁发机构提供 HTTPS。
@@ -241,7 +241,7 @@ Kiri 通过 `docker` CLI 的 14 ms 中，大部分是 CLI 自身的启动时间�
 | Colima         | 635 ms  | 20 MB/s  | 493 MB/s | 1496 MB/s | 2472 ms | 0.8 Gbit/s |
 | Docker Desktop | 714 ms  | 114 MB/s | 826 MB/s | 1283 MB/s | 2008 ms | 87.8 Gbit/s |
 
-Kiri 启动容器比 Docker Engine 快 3.4 倍，读取绑定挂载快 2.9 倍。在通过发布端口的大流量传输上 Kiri 较慢，因为 Kiri 在用户空间中转发流量：对 Web 应用没有影响，大文件传输时较为明显。完整报告见 [`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)。
+在 macOS 上 Kiri 通过 `docker run` 启动容器比 Docker Desktop 快 8 倍（见 [runkiri.com/benchmarks](https://runkiri.com/benchmarks/)）；在 Linux 上读取绑定挂载比 Docker Engine 快 2.9 倍。在通过发布端口的大流量传输上 Kiri 较慢，因为 Kiri 在用户空间中转发流量：对 Web 应用没有影响，大文件传输时较为明显。完整报告见 [`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)。
 
 ### Windows
 

@@ -5,7 +5,7 @@
     <img src="brand/logo/kiri-logo-on-light.svg" alt="Kiri" width="260">
   </picture>
 </h1>
-<p>A container engine written in Rust implementing the Docker Engine API (1.48) and, on Linux, the Kubernetes CRI v1, for macOS, Windows and Linux.</p>
+<p>A container engine written in Rust implementing the Docker Engine API (1.48) and, on Linux, the Kubernetes CRI v1, for macOS, Windows and Linux. Starts containers 8x faster than Docker Desktop on macOS.</p>
 <p align="center">
   <a href="https://github.com/libracoder/kiri/actions/workflows/ui-tests.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/libracoder/kiri/ui-tests.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
   <a href="https://github.com/libracoder/kiri/releases/latest"><img src="https://img.shields.io/github/v/release/libracoder/kiri?style=for-the-badge&label=release&color=2f6feb" alt="Latest release"></a>
@@ -175,7 +175,7 @@ To use the standard `docker` CLI directly, pass `--context kiri` or switch the d
 
 ## Benchmarks
 
-All figures are medians measured with the same `docker` CLI and images in one session per machine. The macOS figures predate `hvf` becoming the default backend on `main`.
+Kiri starts containers 8x faster than Docker Desktop via `docker run` on macOS (see [runkiri.com/benchmarks](https://runkiri.com/benchmarks/) for the equal-compute 2 CPU / 8 GB comparison across Docker Desktop, OrbStack and Colima). All figures below are medians measured with the same `docker` CLI and images in one session per machine. The macOS figures predate `hvf` becoming the default backend on `main`.
 
 ### macOS (2026-10-24)
 

@@ -119,7 +119,7 @@ t("dragging a column's edge to the left widens it: its far edge is the left one"
   // The first column took room from the second (left to right, it would have given some away).
   const [first, second] = widths().containers.cols;
   if (!(first > second * 1.2)) throw new Error(`the first column has ${first}, the second ${second}`);
-  delete widths().containers; fitColumns();
+  delete widths().containers; fitColumns(); ui.resizedAt = 0;
 });
 
 // A Compose project, and another engine behind `docker`: two lines the page joins itself.
@@ -165,6 +165,10 @@ t("a page's breadcrumb points the way it reads", () => {
 show("settings");
 for (const id of [...document.querySelectorAll("[data-stab]")].map((b) => b.dataset.stab)) {
   document.querySelector(`[data-stab="${id}"]`).click();
+  if (document.querySelector(`[data-stab="${id}"]`)?.getAttribute("aria-current") !== "true") {
+    R.push(`FAIL Settings → ${id} reads Arabic: tab did not switch`);
+    continue;
+  }
   check(`Settings → ${id}`);
 }
 t("the language step's rows read from the right", () => {

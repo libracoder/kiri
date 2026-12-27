@@ -199,6 +199,27 @@ jobs:
           # (mknod, mounts and namespaces need root, as in the guest).
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo test -p kiri-init --locked --config "target.$host.runner = 'sudo'"
+      # The window's Compose regressions run the docker CLI and Compose offline.
+      # Install the exact Linux versions Kiri bundles (verified against their
+      # SHA-256s in crates/kiri/src/cli_pins.rs), matching windows-build and
+      # mac-build, rather than relying on the runner image's older Compose v2.
+      - name: The docker CLI and Compose Kiri ships
+        shell: bash
+        run: |
+          pin() { sed -n "s/^pub const $1: (&str, &str) = (\"\([^\"]*\)\", \"\([0-9a-f]\{64\}\)\");$/\1 \2/p" crates/kiri/src/cli_pins.rs; }
+          read -r dv dsum <<< "$(pin LINUX_DOCKER_CLI)"
+          read -r cv csum <<< "$(pin LINUX_COMPOSE)"
+          [ -n "$dsum" ] && [ -n "$csum" ] || { echo "could not read the pins from cli_pins.rs"; exit 1; }
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' -o docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-$dv.tgz"
+          curl -fsSL --proto '=https' -o compose "https://github.com/docker/compose/releases/download/$cv/docker-compose-linux-x86_64"
+          echo "$dsum  docker.tgz" | sha256sum -c
+          echo "$csum  compose" | sha256sum -c
+          mkdir -p bin "$HOME/.docker/cli-plugins"
+          tar -xzf docker.tgz -C bin --strip-components 1 docker/docker
+          install -m 755 compose "$HOME/.docker/cli-plugins/docker-compose"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          bin/docker --version && bin/docker compose version
       - name: Linux window build and Compose regressions
         shell: bash
         run: |

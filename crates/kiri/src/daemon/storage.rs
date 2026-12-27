@@ -469,10 +469,10 @@ fn read_disk_overhead(root: &Path) -> Option<u64> {
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn write_disk_overhead(root: &Path, bytes: u64) {
     let path = root.join(DISK_OVERHEAD_FILE);
-    let tmp = root.join("vm/disk-overhead.tmp");
-    if std::fs::write(&tmp, format!("{bytes}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
+    let _ = kiri_image::jsonfile::replace(&path, format!("{bytes}\n").as_bytes(), kiri_image::jsonfile::Durable::Now);
 }
 
 /// Effective bytes in use inside `data.img`, combining occupied filesystem

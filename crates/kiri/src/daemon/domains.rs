@@ -270,6 +270,9 @@ fn offline_settings_path() -> io::Result<std::path::PathBuf> {
 }
 
 fn saved_port_at(path: &std::path::Path, kind: Kind) -> Option<u16> {
+    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     v[kind.key()].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0)
 }
@@ -320,10 +323,12 @@ fn set_ports_offline_at(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::json!({"http": http, "https": https}).to_string())
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| e.to_string())?;
+    kiri_image::jsonfile::replace(
+        path,
+        serde_json::json!({"http": http, "https": https}).to_string().as_bytes(),
+        kiri_image::jsonfile::Durable::Now,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(offline_report_at(path, env))
 }
 
@@ -335,6 +340,9 @@ fn reset_offline_at(
         && e.kind() != io::ErrorKind::NotFound
     {
         return Err(e.to_string());
+    }
+    if let Some(parent) = path.parent() {
+        kiri_image::jsonfile::sync_dir(parent);
     }
     Ok(offline_report_at(path, env))
 }
@@ -402,10 +410,15 @@ pub fn set_ports(engine: &Arc<Engine>, http: u16, https: u16) -> Result<serde_js
     }
     move_routers(engine, http, https)?;
     let path = settings_path().ok_or("HOME is not set")?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::json!({"http": http, "https": https}).to_string())
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    kiri_image::jsonfile::replace(
+        &path,
+        serde_json::json!({"http": http, "https": https}).to_string().as_bytes(),
+        kiri_image::jsonfile::Durable::Now,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(report_locked())
 }
 
@@ -481,9 +494,16 @@ pub fn reset(engine: &Arc<Engine>) -> Result<serde_json::Value, String> {
             }
         }
     }
-    match settings_path().map(std::fs::remove_file) {
-        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-        _ => {}
+    if let Some(path) = settings_path() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    kiri_image::jsonfile::sync_dir(parent);
+                }
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+            Err(_) => {}
+        }
     }
     Ok(report_locked())
 }
@@ -956,10 +976,14 @@ fn web_port(engine: &Engine, t: &Target) -> u16 {
     }
     let on = engine.listening(&t.id).ok().map(|(reach, _)| reach);
     let port = choose(&cands, on.as_deref());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.get_or_insert_with(HashMap::new);
-    seen.retain(|_, (at, _)| fresh(*at));
-    seen.insert(t.id.clone(), (Instant::now(), port));
+    // Only cache confirmed listener results: a transient `WouldBlock` or
+    // `TimedOut` must not pin a fallback guess for 10 s (#1645).
+    if on.is_some() {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        seen.retain(|_, (at, _)| fresh(*at));
+        seen.insert(t.id.clone(), (Instant::now(), port));
+    }
     port
 }
 
@@ -1541,5 +1565,31 @@ mod tests {
     fn index_js_matches_compose_project_summary_for_custom_domain_services() {
         assert!(super::INDEX_JS.contains("g.querySelector(\"summary\")?.firstChild?.textContent"));
         assert!(super::INDEX_JS.contains("groupHit || li.textContent.toLowerCase().includes(t)"));
+    }
+
+    #[test]
+    fn domain_ports_save_syncs_and_ignores_temp_symlink() {
+        let dir = std::env::temp_dir().join(format!("kiri-domains-atomic-{}-{}", std::process::id(), super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("domains.json");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, path.with_extension("json.tmp")).unwrap();
+
+        let before = kiri_image::jsonfile::syncs_here();
+        super::set_ports_offline_at(&path, Some(8080), Some(8443), |_| None).unwrap();
+        assert!(kiri_image::jsonfile::syncs_here() > before, "domains.json save must sync before rename");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["http"], 8080);
+        assert_eq!(saved["https"], 8443);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

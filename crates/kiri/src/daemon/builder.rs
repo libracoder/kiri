@@ -117,7 +117,11 @@ fn settings_path() -> Option<std::path::PathBuf> {
 }
 
 fn settings() -> Value {
-    settings_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+    settings_path()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// Returns `host_statvfs` capped by `vm_cap` when both are non-zero (macOS),
@@ -275,8 +279,10 @@ fn set_settings_with(
 ) -> Result<(), Error> {
     let before_limit = limit();
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-    let mut s: Value = std::fs::read(path)
+    let mut s: Value = std::fs::symlink_metadata(path)
         .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|_| std::fs::read(path).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
@@ -299,8 +305,7 @@ fn set_settings_with(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(Error::Io)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, s.to_string()).and_then(|()| std::fs::rename(&tmp, path)).map_err(Error::Io)?;
+    kiri_image::jsonfile::replace(path, s.to_string().as_bytes(), kiri_image::jsonfile::Durable::Now).map_err(Error::Io)?;
     if limit() != before_limit && no_active_builds() {
         on_cache_change();
     }
@@ -3068,5 +3073,32 @@ mod tests {
             assert!(matches!(Options::parse(&req), Err(Error::BadRequest(_))), "expected 400 for repeated {k}={v}");
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn builder_settings_save_syncs_and_ignores_temp_symlink() {
+        let dir = std::env::temp_dir().join(format!("kiri-builder-atomic-{}-{}", std::process::id(), super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("builder.json");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, path.with_extension("json.tmp")).unwrap();
+
+        let req = Request::internal("POST", "/kiri/builder", &[], br#"{"cache_gb":20,"native":true}"#.to_vec());
+        let before = kiri_image::jsonfile::syncs_here();
+        set_settings_with(&req, &path, || 0, || true, || {}).unwrap();
+        assert!(kiri_image::jsonfile::syncs_here() > before, "builder.json save must sync before rename");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["cache_gb"], 20);
+        assert_eq!(saved["native"], true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

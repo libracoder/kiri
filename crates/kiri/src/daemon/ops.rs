@@ -136,8 +136,13 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
     http::chunk(w, format!("{}\n", stats_json(&id, &name, &prev, None, ceiling)).as_bytes())?;
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        // A stopped container ends the stream; a gone client ends the write.
-        let Ok((_, _, now)) = engine.stats(&id) else { break };
+        // A transient guest timeout or backpressure skips one sample; a
+        // stopped container ends the stream; a gone client ends the write.
+        let now = match engine.stats(&id) {
+            Ok((_, _, now)) => now,
+            Err(Error::Io(e)) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+            Err(_) => break,
+        };
         http::chunk(w, format!("{}\n", stats_json(&id, &name, &now, Some(&prev), ceiling)).as_bytes())?;
         prev = now;
     }

@@ -310,7 +310,7 @@ impl Ingests {
         let tmp = self.dir.join(format!("{k}.json.{}.{seq}.tmp", std::process::id()));
         // A stale file or a link left at the temp path is never written through.
         let mut f = create_private(&tmp)?;
-        if let Err(e) = f.write_all(&bytes) {
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -324,6 +324,7 @@ impl Ingests {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        kiri_image::jsonfile::sync_dir(&self.dir);
         Ok(())
     }
 
@@ -343,6 +344,7 @@ impl Ingests {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        kiri_image::jsonfile::sync_dir(&self.dir);
         Ok(())
     }
 

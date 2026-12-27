@@ -241,11 +241,9 @@ pub fn save(v: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
     let mut text = serde_json::to_string_pretty(v).map_err(std::io::Error::other)?;
     text.push('\n');
-    write_private(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, &path)?;
+    kiri_image::jsonfile::replace(&path, text.as_bytes(), kiri_image::jsonfile::Durable::Now)?;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     Ok(())
@@ -601,24 +599,6 @@ fn redact_report(mut v: Value, strip_credentials: bool) -> Value {
     v
 }
 
-
-/// Writes a file only this user can read: proxy settings may carry a
-/// `http://user:pass@host` credential. Unlinks any stale temp file first and
-/// uses `create_new(true)` so a pre-existing symlink is never followed.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::remove_file(path);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        f.write_all(bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-    }
-}
 
 #[cfg(test)]
 mod tests {
