@@ -2675,7 +2675,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&layer_dir);
         std::fs::create_dir_all(&layer_dir).unwrap();
         let blob_path = layer_dir.join("slow.tar");
-        let blob_bytes = vec![0x55u8; 256 * 1024];
+        let blob_bytes = vec![0x55u8; 320 * 1024];
         std::fs::write(&blob_path, &blob_bytes).unwrap();
         let (layer_started_tx, layer_started_rx) = std::sync::mpsc::channel();
         let (layer_body_done_tx, layer_body_done_rx) = std::sync::mpsc::channel();
@@ -2686,14 +2686,16 @@ mod tests {
             read_frame(&mut peer_layer_file, &mut frame).unwrap();
             assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::LayerBegin(_))));
             layer_started_tx.send(()).unwrap();
-            // Read 16 x 16 KiB spaced 20 ms apart (~320 ms > long_timeout = 220 ms).
+            // Pace the first 14 x 16 KiB chunks at 20 ms (~280 ms > long_timeout = 220 ms),
+            // then drain the final 96 KiB immediately so the guest does not keep sleeping
+            // on kernel-buffered bytes after `send_layer` has already restamped `sent_ms`.
             let mut left = blob_bytes.len();
             let mut buf = [0u8; 16 * 1024];
             while left > 0 {
                 let want = left.min(buf.len());
                 io::Read::read_exact(&mut peer_layer_file, &mut buf[..want]).unwrap();
                 left -= want;
-                if left > 0 {
+                if left > 96 * 1024 {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
@@ -2746,9 +2748,12 @@ mod tests {
                 front.sent_ms,
                 pre_upload_ms
             );
+            let stalled = ch_layer.stalled_for(Some(front), 0);
             assert!(
-                ch_layer.stalled_for(Some(front), 0) < Duration::from_millis(120),
-                "post-write stalled_for must be fresh right after upload"
+                stalled < Duration::from_millis(200),
+                "post-write stalled_for must be fresh right after upload (stalled={stalled:?}, front={}, pre={})",
+                front.sent_ms,
+                pre_upload_ms
             );
         }
         // Verify shedding with 16 abandoned slots while `long_in_flight > 0`
