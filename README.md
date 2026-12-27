@@ -176,52 +176,13 @@ To use the standard `docker` CLI directly, pass `--context kiri` or switch the d
 
 ## Benchmarks
 
-Kiri starts containers 8x faster than Docker Desktop via `docker run` on macOS (see [runkiri.com/benchmarks](https://runkiri.com/benchmarks/) for the equal-compute 2 CPU / 8 GB comparison across Docker Desktop, OrbStack and Colima). All figures below are medians measured with the same `docker` CLI and images in one session per machine. The macOS figures predate `hvf` becoming the default backend on `main`.
-
-### macOS (2026-10-24)
-
-Apple silicon Mac, macOS 27.0.1; `alpine:latest` running `true` and removed, default bridge network, 30 runs after 5 warm-ups with `docker` CLI 29.7.2 ([`bench/results.json`](bench/results.json)). During the run OrbStack had 86 containers and a Kubernetes cluster running, so its numbers are pessimistic.
-
-| Engine | Docker Engine API, p50 | p99 | `docker` CLI, p50 | p99 |
-|--------|----------------------:|----:|------------------:|----:|
-| **Kiri** | **2.55 ms** | **4.72 ms** | **14.2 ms** | **17.4 ms** |
-| Docker Desktop | 213 ms | 774 ms | 243 ms | 351 ms |
-| OrbStack | 380 ms | 829 ms | 442 ms | 2383 ms |
-
-Most of Kiri's 14.2 ms via `docker` CLI is CLI startup time. Engine overhead on macOS: VM cold boot to ready 112 ms (guest kernel to PID 1: 8 ms), clean shutdown 2.2 ms, restart after idle stop ~150 ms, daemon memory while VM is stopped ~15 MB, daemon idle CPU 0.0 %, per-container shim memory 0 MB, host-to-guest vsock round trip 31 µs p50 / 62 µs p99, guest kernel 10 MB, guest agent under 1 MB.
-
-### Linux (2026-10-26)
-
-16-core x86-64 PC, Ubuntu 24.04.4 in WSL 2 (kernel 6.6.87, 32 GB); six engines via `bench/suite.sh` and `docker` CLI 29.8.2 (`nerdctl` via its own CLI), hyperfine medians of 30 runs (latencies) and 5 runs (transfers) after 3 warm-ups ([`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)).
-
-| Engine | `run --rm alpine true` | `exec … true` | 200 MB container → host | 1 GB bind-mount write | 1 GB bind-mount read | `build`, 3 layers, no cache | Published port |
-|--------|----:|----:|----:|----:|----:|----:|----:|
-| **Kiri** | **188 ms** | 187 ms | **209 MB/s** | **1467 MB/s** | **3851 MB/s** | **1113 ms** | 10.3 Gbit/s |
-| Docker Engine | 697 ms | 224 ms | 56 MB/s | 819 MB/s | 1307 MB/s | 1723 ms | **100.7 Gbit/s** |
-| Podman | 1105 ms | 274 ms | 70 MB/s | 593 MB/s | 907 MB/s | 1148 ms | 51.9 Gbit/s |
-| nerdctl | 631 ms | **57 ms** | 72 MB/s | 845 MB/s | 1485 MB/s | 1211 ms | 52.4 Gbit/s |
-| Colima | 635 ms | 226 ms | 20 MB/s | 493 MB/s | 1496 MB/s | 2472 ms | 0.8 Gbit/s |
-| Docker Desktop | 714 ms | 224 ms | 114 MB/s | 826 MB/s | 1283 MB/s | 2008 ms | 87.8 Gbit/s |
-
-In this run Kiri trailed `nerdctl` on `exec` (187 ms vs 57 ms, dominated by the 185-190 ms Linux `docker` CLI startup; over the Docker API via `bench/api.sh`, Kiri `exec` was 17 ms vs Docker Engine's 50 ms and lifecycle was 33-47 ms vs 531 ms) and trailed on published ports (10.3 Gbit/s under user-space relay vs Docker Engine's 100.7 Gbit/s). Same-day re-measurements after adding Linux kernel nftables DNAT and stdin flow control reached 55.8-58.0 Gbit/s on published ports and 200-207 MB/s on 200 MB host → container streams (Docker Engine: 129-163 MB/s).
-
-### Windows (2026-10-25)
-
-Windows 11 Pro on a 16-core x86-64 PC, WSL 2.6.3; `bench/compare.ps1` from Windows with `docker` CLI 29.9.2, medians of 20 runs ([`bench/windows-2026-10-25.md`](bench/windows-2026-10-25.md)).
-
-| | Kiri | Docker Desktop |
-|---|----:|----:|
-| `docker run --rm alpine true` | **78 ms** | 491 ms |
-| `docker exec … true` | **57 ms** | 89 ms |
-| 200 MB container → host | **255 MB/s** | 40 MB/s |
-
-200 MB host → container was not comparable in that run (Docker Desktop: 31 MB/s) due to Kiri's 4 MiB pending stdin cap at the time. Reproduce locally with `kiri bench --network bridge --runs 30` (macOS) or `bench/suite.sh` (Linux).
+Kiri starts containers 8x faster than Docker Desktop via `docker run` on macOS. Results, methods and the suite to run them yourself are in [kiri-bench](https://github.com/libracoder/kiri-bench). The equal-compute comparison with Docker Desktop, OrbStack and Colima is at [runkiri.com/benchmarks](https://runkiri.com/benchmarks/).
 
 ## Limitations
 
 - **amd64 on Apple silicon (`hvf`)**: `hvf` does not support Rosetta, so amd64 containers fail with `exec format error`. Switch to `vz` (`kiri vm set --vmm vz && kiri engine restart`) with Rosetta installed. Intel Macs refuse images without an amd64 variant.
 - **Nested virtualization on macOS**: requires Apple M3 or later, macOS 15 or later, and `vz` (refused under `hvf`).
-- **Published port throughput on Linux**: 10.3 Gbit/s under user-space relay and 55.8-58.0 Gbit/s with kernel nftables DNAT, compared with Docker Engine's 100.7 Gbit/s on loopback ([`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)).
+- **Published port throughput on Linux**: slower than Docker Engine on loopback ([`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)).
 - **Builds**: `--platform` accepts one platform per build; multi-platform manifest lists cannot be loaded directly via the `docker` exporter. Forge does not build from Git URLs or `ADD <git>` (falls back to BuildKit).
 - **Storage and mounts**: VM disks grow online at boot and never shrink (`kiri storage reclaim` returns unused space). SMB (`cifs`) volumes are not supported on macOS.
 - **GPU (beta) and USB (beta)**: Intel Macs are not supported for GPU passthrough. On Apple silicon, containers get `/run/kiri/gpu.sock` (Metal compute bridge and OpenAI-compatible inference proxy), not a raw GPU device or CUDA; Linux does not execute CDI hooks. On macOS, USB devices disconnect during sleep and reattach on wake.
@@ -243,7 +204,6 @@ Windows 11 Pro on a 16-core x86-64 PC, WSL 2.6.3; `bench/compare.ps1` from Windo
 | Local domains with HTTPS | ✅ | ❌ | ✅ | ❌ |
 | VM stops when idle | ✅ | ✅ | ❌ | ❌ |
 | Import from other engines | ✅ | ❌ | ✅ | ❌ |
-| Container start on macOS (Docker API, p50) | **2.55 ms** | 213 ms | 380 ms | not measured |
 
 ## Documentation
 

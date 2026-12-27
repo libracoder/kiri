@@ -200,70 +200,9 @@ Kiri 自有命令：
 
 ## 基准测试
 
-所有数据均为中位数，在同一台机器的一次会话中，使用相同的 `docker` CLI 和相同的镜像对每个引擎测得。
+在 macOS 上 Kiri 通过 `docker run` 启动容器比 Docker Desktop 快 8 倍。测试结果、测试方法以及可自行运行的测试套件都在 [kiri-bench](https://github.com/libracoder/kiri-bench)。与 Docker Desktop、OrbStack 和 Colima 在相同计算资源下的对比见 [runkiri.com/benchmarks](https://runkiri.com/benchmarks/)。
 
-### macOS
-
-`alpine` 运行 `true` 后删除，30 次运行，Apple 芯片 Mac：
-
-| 引擎 | Docker Engine API, p50 | p99 | `docker` CLI, p50 | p99 |
-|------|----------------------:|----:|------------------:|----:|
-| **Kiri**       | **2.55 ms** | **4.72 ms** | **14.2 ms** | **17.4 ms** |
-| Docker Desktop | 213 ms      | 774 ms      | 243 ms      | 351 ms      |
-| OrbStack       | 380 ms      | 829 ms      | 442 ms      | 2383 ms     |
-
-Kiri 通过 `docker` CLI 的 14 ms 中，大部分是 CLI 自身的启动时间。
-
-引擎运行时的开销：
-
-| 指标 | Kiri |
-|------|-----:|
-| 虚拟机冷启动到就绪 | 112 ms |
-| 客户机内核启动到 PID 1 | 8 ms |
-| 干净关闭虚拟机 | 2.2 ms |
-| 从休眠唤醒 | 约 150 ms |
-| 虚拟机休眠时守护进程内存 | 约 15 MB |
-| 每个容器的 shim 内存 | 0 MB（没有 shim） |
-| 空闲时守护进程 CPU | 0.0 % |
-| 宿主机到客户机往返，p50 / p99 | 31 µs / 62 µs |
-| 客户机内核镜像 | 10 MB |
-| 客户机 agent（PID 1 兼容器运行时） | 小于 1 MB |
-
-### Linux
-
-在一台 16 核 x86-64 Ubuntu 24.04 机器上对比六个引擎：
-
-| 引擎 | `run --rm alpine true` | 200 MB 容器 → 宿主机 | 1 GB 绑定挂载写入 | 1 GB 绑定挂载读取 | `build`，3 层，无缓存 | 发布端口 |
-|------|----:|----:|----:|----:|----:|----:|
-| **Kiri**       | **188 ms** | **209 MB/s** | **1467 MB/s** | **3851 MB/s** | **1113 ms** | 10.3 Gbit/s |
-| Docker Engine  | 697 ms  | 56 MB/s  | 819 MB/s | 1307 MB/s | 1723 ms | **100.7 Gbit/s** |
-| Podman         | 1105 ms | 70 MB/s  | 593 MB/s | 907 MB/s  | 1148 ms | 51.9 Gbit/s |
-| nerdctl        | 631 ms  | 72 MB/s  | 845 MB/s | 1485 MB/s | 1211 ms | 52.4 Gbit/s |
-| Colima         | 635 ms  | 20 MB/s  | 493 MB/s | 1496 MB/s | 2472 ms | 0.8 Gbit/s |
-| Docker Desktop | 714 ms  | 114 MB/s | 826 MB/s | 1283 MB/s | 2008 ms | 87.8 Gbit/s |
-
-在 macOS 上 Kiri 通过 `docker run` 启动容器比 Docker Desktop 快 8 倍（见 [runkiri.com/benchmarks](https://runkiri.com/benchmarks/)）；在 Linux 上读取绑定挂载比 Docker Engine 快 2.9 倍。在通过发布端口的大流量传输上 Kiri 较慢，因为 Kiri 在用户空间中转发流量：对 Web 应用没有影响，大文件传输时较为明显。完整报告见 [`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)。
-
-### Windows
-
-Windows 11，16 核 x86-64 PC，两个引擎均运行于 WSL 2：
-
-| | Kiri | Docker Desktop |
-|---|----:|----:|
-| `docker run --rm alpine true` | **78 ms** | 491 ms |
-| `docker exec … true` | **57 ms** | 89 ms |
-| 200 MB 容器 → 宿主机 | **255 MB/s** | 40 MB/s |
-
-完整报告见 [`bench/windows-2026-10-25.md`](bench/windows-2026-10-25.md)。
-
-### 自己跑一遍
-
-```bash
-kiri bench --network bridge --runs 30     # 在你的机器上测量容器启动
-bench/suite.sh                            # 完整的 Linux 对比测试
-```
-
-测试方法和所有其他数据见 [`bench/results.json`](bench/results.json)。
+在 Linux 上，通过发布端口的回环传输比 Docker Engine 慢，见 [`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)。
 
 ---
 
@@ -283,7 +222,6 @@ bench/suite.sh                            # 完整的 Linux 对比测试
 | 带 HTTPS 的本地域名 | ✅ | ❌ | ✅ | ❌ |
 | 虚拟机空闲休眠 | ✅ | ✅ | ❌ | ❌ |
 | 从其他引擎导入 | ✅ | ❌ | ✅ | ❌ |
-| macOS 容器启动（Docker API, p50） | **2.55 ms** | 213 ms | 380 ms | 未测量 |
 
 ---
 
