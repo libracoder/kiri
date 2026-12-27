@@ -61,6 +61,7 @@ tests/ui/ports-dialog-scroll.js	#1494	the Ports dialog grew past the window heig
 tests/ui/ports-popmenu.js	#1204	the Containers list linked only the first published port, and "+N more" left the list for the details pane, so a container's other ports (often its web page) could not be opened or copied from the list; in a narrow Ports column "+N more" was also cut off
 tests/ui/resources-disk.js	#384	Settings -> Resources had no Disk image size control for macOS VM disk growth without shrinking
 tests/ui/resources-nested-virt.js	#1437	Settings -> Resources renders macOS nested virtualization toggle, disables on unsupported Macs or env override, offers Restart VM when pending, and omits on Linux and Windows
+tests/ui/row-click-drawer.js	#1675	Split view left the search box in the top-right strip above the detail pane instead of above the left resource list, and rendered Split row Stop and Remove icons in grey instead of red
 tests/ui/setup-wsl-unknown.js	#627	Windows' first start flashed Install WSL before kiri-win said whether WSL is there
 tests/ui/share-auth.js	#1267	Share UI must support password toggle, generated passcode copy, lock badges, live sharelock, pause/resume, and sign-in queueing
 tests/ui/storage-location.js	#355	Settings → Storage had no way to move images, containers, volumes and the VM disk to another folder or external drive, or recover when an external drive is unplugged

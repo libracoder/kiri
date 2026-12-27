@@ -33,6 +33,7 @@ kiri.on({
   services: [{ ns: "default", name: "web", type: "LoadBalancer", clusterIP: "10.43.42.10", ports: [{ port: 80, targetPort: 80, protocol: "TCP" }], selector: { app: "web" }, created: "2026-10-28T00:00:00Z" }],
 });
 
+const initialStripOrder = [...$("strip").children].map((el) => el.id || el.className);
 show("containers");
 
 t("Table mode starts with drawer closed and no toolbar mode toggle", () => {
@@ -348,6 +349,102 @@ t("Clicking a pod from Service details switches to Pods view cleanly", () => {
 t("Builds keeps its native split layout without drawer pane", () => {
   show("builds");
   eq($("dr-pane").hidden, true, "drawer pane hidden on Builds");
+});
+
+t("Split view docks search above the left list and colors Stop/Remove red and Start green", () => {
+  const stripOrder = () => [...$("strip").children].map((el) => el.id || el.className);
+  eq(stripOrder(), initialStripOrder, "strip order intact before split search test");
+  eq($("gfind").previousElementSibling?.className, "drag", "search sits right after .drag before docking");
+  setPref("listLayout", "split");
+  show("containers");
+  eq($("sp-find-bar").hidden, false, "split search slot visible");
+  eq($("gfind").parentElement, $("sp-find-bar"), "search docked in split left pane");
+  const findRect = $("gfind").getBoundingClientRect();
+  const listRect = $("content").getBoundingClientRect();
+  eq(findRect.bottom <= listRect.top + 8, true, "search sits above the split list");
+  eq(Math.abs(findRect.left - listRect.left) < 24, true, "search aligns with the split list column");
+
+  // Typing in docked search filters the split list and preserves focus.
+  const q = $("gq");
+  q.focus();
+  q.value = "worker";
+  q.setSelectionRange(2, 4);
+  q.dispatchEvent(new Event("input", { bubbles: true }));
+  eq(document.activeElement, q, "search input keeps focus while filtering");
+  eq($("content").querySelectorAll(".sp-item").length, 1, "filtered to matching split item");
+  eq($("gfind").parentElement, $("sp-find-bar"), "search stays docked while filtering");
+
+  // Focus and selection survive an undock/redock transition while typing.
+  syncSearchDock(false);
+  eq($("gfind").parentElement, $("strip"), "undocked to strip");
+  eq(stripOrder(), initialStripOrder, "strip button order preserved on undock");
+  eq($("gfind").previousElementSibling?.className, "drag", "search sits right after .drag on undock");
+  eq(document.activeElement, q, "focus survives undock");
+  eq([q.selectionStart, q.selectionEnd], [2, 4], "selection survives undock");
+  syncSearchDock(true);
+  eq($("gfind").parentElement, $("sp-find-bar"), "redocked to split pane");
+  eq(document.activeElement, q, "focus survives redock");
+  eq([q.selectionStart, q.selectionEnd], [2, 4], "selection survives redock");
+  q.value = "";
+  q.dispatchEvent(new Event("input", { bubbles: true }));
+
+  // Keyboard resizing on #ws-grip has no 1px drift from .ws-left's border.
+  setPref("splitLeftWidth", 300);
+  render();
+  const grip = $("ws-grip");
+  const startW = Math.round($("ws-left").getBoundingClientRect().width);
+  for (let i = 0; i < 3; i++) {
+    grip.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    grip.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+  }
+  eq(prefs.splitLeftWidth, startW, "Right+Left keyboard resize does not drift");
+
+  // Stop and Remove icons resolve to --red-text and Start to --moss-text in both dark and light themes.
+  const resolveToken = (varName) => {
+    const probe = document.createElement("span");
+    probe.style.color = `var(${varName})`;
+    document.body.append(probe);
+    const c = getComputedStyle(probe).color;
+    probe.remove();
+    return c;
+  };
+  const stopBtn = $("content").querySelector('.sp-row[data-key="sp:c1"] .sp-act[data-c="stop"]');
+  const rmBtn = $("content").querySelector('.sp-row[data-key="sp:c1"] .sp-act[data-c="remove"]');
+  const startBtn = $("content").querySelector('.sp-row[data-key="sp:c2"] .sp-act[data-c="start"]');
+  eq(stopBtn?.classList.contains("halt"), true, "Stop has halt class");
+  eq(rmBtn?.classList.contains("danger"), true, "Remove has danger class");
+  eq(startBtn?.classList.contains("go"), true, "Start has go class");
+  const prevTheme = document.documentElement.dataset.theme;
+  for (const theme of ["dark", "light"]) {
+    document.documentElement.dataset.theme = theme;
+    const red = resolveToken("--red-text");
+    const green = resolveToken("--moss-text");
+    eq(getComputedStyle(stopBtn).color, red, `${theme}: Stop uses --red-text`);
+    eq(getComputedStyle(rmBtn).color, red, `${theme}: Remove uses --red-text`);
+    eq(getComputedStyle(startBtn).color, green, `${theme}: Start uses --moss-text`);
+  }
+  if (prevTheme) document.documentElement.dataset.theme = prevTheme;
+  else delete document.documentElement.dataset.theme;
+
+  // Expanding to full page, visiting Settings, or returning to Table mode restores search in original strip order.
+  $("content").querySelector('.sp-item[data-spkey="c1"]').click();
+  $("dr-pane").querySelector("[data-drexpand]").click();
+  eq($("sp-find-bar").hidden, true, "split search slot hidden in full page");
+  eq($("gfind").parentElement, $("strip"), "search returned to top strip on Expand");
+  eq(stripOrder(), initialStripOrder, "strip order preserved on Expand");
+  $("hright").querySelector("[data-drback]").click();
+  eq($("gfind").parentElement, $("sp-find-bar"), "search re-docked on Back to split view");
+
+  show("settings");
+  eq($("sp-find-bar").hidden, true, "split search slot hidden in Settings");
+  eq($("gfind").parentElement, $("strip"), "search returned to top strip in Settings");
+  eq(stripOrder(), initialStripOrder, "strip order preserved in Settings");
+
+  setPref("listLayout", "table");
+  show("containers");
+  eq($("sp-find-bar").hidden, true, "split search slot hidden in Table mode");
+  eq($("gfind").parentElement, $("strip"), "search sits in top strip in Table mode");
+  eq(stripOrder(), initialStripOrder, "strip order preserved in Table mode");
 });
 
 report(R);

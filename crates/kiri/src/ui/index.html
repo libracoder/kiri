@@ -2988,8 +2988,10 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 :root[data-theme="light"] .lcard .ext-credit { color: var(--blue); }
 
 .ws-split { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; overflow: hidden; }
-.ws-split > #content { flex: 1; min-width: 0; min-height: 0; }
-.ws-split.mode-table.has-drawer > #content { flex: 1 1 0; min-width: 240px; padding-inline-end: 14px; }
+.ws-left { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.ws-left > #content { flex: 1; min-width: 0; min-height: 0; }
+.ws-split.mode-table.has-drawer > .ws-left { flex: 1 1 0; min-width: 240px; }
+.ws-split.mode-table.has-drawer > .ws-left > #content { padding-inline-end: 14px; }
 .ws-split.mode-table.has-drawer table[data-view] :is(th, td).dr-hide { display: none; }
 tr.row.inspected td { background: color-mix(in srgb, var(--blue) 12%, transparent); }
 tr.row.inspected:hover td { background: color-mix(in srgb, var(--blue) 16%, transparent); }
@@ -2998,7 +3000,11 @@ html[dir="rtl"] tr.row.inspected td:first-child { box-shadow: inset -2.5px 0 0 v
 tr.row.inspected td.actions .acts-row { background: linear-gradient(var(--fwd), transparent, color-mix(in srgb, var(--blue) 12%, var(--bg)) 24px); }
 tr.row.inspected:hover td.actions .acts-row { background: linear-gradient(var(--fwd), transparent, color-mix(in srgb, var(--blue) 16%, var(--bg)) 24px); }
 
-.ws-split.mode-split > #content { flex: 0 0 clamp(180px, var(--split-left-w, 300px), min(480px, 46%)); width: clamp(180px, var(--split-left-w, 300px), min(480px, 46%)); min-width: 180px; max-width: min(480px, 46%); padding: 4px 10px 16px 14px; border-inline-end: 1px solid var(--line); background: color-mix(in srgb, var(--side) 36%, var(--bg)); }
+.ws-split.mode-split > .ws-left { flex: 0 0 clamp(180px, var(--split-left-w, 300px), min(480px, 46%)); width: clamp(180px, var(--split-left-w, 300px), min(480px, 46%)); min-width: 180px; max-width: min(480px, 46%); border-inline-end: 1px solid var(--line); background: color-mix(in srgb, var(--side) 36%, var(--bg)); }
+.ws-split.mode-split > .ws-left > #content { padding-block: 4px 16px; padding-inline: 14px 10px; }
+.sp-find-bar { flex: none; padding-block: 8px 4px; padding-inline: 14px 10px; }
+.sp-find-bar .gfind { width: 100%; margin-inline-end: 0; box-sizing: border-box; }
+.sp-find-bar .gfind:focus-within { width: 100%; }
 .ws-split.mode-split > .dr-pane { flex: 1 1 0; width: auto; min-width: 0; max-width: none; border-inline-start: 0; box-shadow: none; background: var(--bg); }
 
 .ws-grip { flex: none; width: 5px; margin-inline: -2px; cursor: col-resize; position: relative; z-index: 4; touch-action: none; }
@@ -3027,7 +3033,10 @@ body.dr-resizing, body.dr-resizing * { cursor: col-resize !important; user-selec
 .sp-row:hover .sp-acts, .sp-row:has(> .sp-item[aria-selected="true"]) .sp-acts, .sp-row:focus-within .sp-acts { opacity: 1; }
 .sp-act { width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; }
 .sp-act:hover { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
-.sp-act.danger:hover { color: var(--red-text); background: color-mix(in srgb, var(--red) 14%, transparent); }
+.sp-act.go { color: var(--moss-text); }
+.sp-act.go:hover { color: var(--moss-text); background: color-mix(in srgb, var(--moss) 14%, transparent); }
+.sp-act.halt, .sp-act.danger { color: var(--red-text); }
+.sp-act.halt:hover, .sp-act.danger:hover { color: var(--red-text); background: color-mix(in srgb, var(--red) 14%, transparent); }
 .sp-act svg { width: 13px; height: 13px; fill: currentColor; }
 .sp-pull { padding: 8px 10px; margin-bottom: 4px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); display: grid; gap: 6px; }
 .sp-pull.bad { border-color: color-mix(in srgb, var(--red) 45%, var(--line)); }
@@ -3049,14 +3058,16 @@ html[dir="rtl"] .ws-split.mode-table .dr-pane { box-shadow: 8px 0 28px rgba(0, 0
 @keyframes dr-slide-in { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }
 @keyframes dr-slide-in-rtl { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: translateX(0); } }
 @media (prefers-reduced-motion: reduce) { .ws-split.mode-table .dr-pane { animation: none; } }
-.ws-split.mode-table.has-drawer.dr-overlay > #content { min-width: 0; padding-inline-end: 0; }
+.ws-split.mode-table.has-drawer.dr-overlay > .ws-left { min-width: 0; }
+.ws-split.mode-table.has-drawer.dr-overlay > .ws-left > #content { padding-inline-end: 0; }
 .ws-split.mode-table.has-drawer.dr-overlay > .ws-grip { display: none; }
 .ws-split.mode-table.has-drawer.dr-overlay > .dr-pane { position: absolute; inset-block: 0; inset-inline-end: 0; width: min(max(240px, var(--drawer-w, 460px)), 100%); min-width: 0; max-width: 100%; z-index: 6; }
 @media (max-width: 900px) {
-  .ws-split.mode-table.has-drawer > #content { min-width: 0; padding-inline-end: 0; }
+  .ws-split.mode-table.has-drawer > .ws-left { min-width: 0; }
+  .ws-split.mode-table.has-drawer > .ws-left > #content { padding-inline-end: 0; }
   .ws-split.mode-table.has-drawer > .ws-grip { display: none; }
   .ws-split.mode-table.has-drawer > .dr-pane { position: absolute; inset-block: 0; inset-inline-end: 0; width: min(max(240px, var(--drawer-w, 460px)), 100%); min-width: 0; max-width: 100%; z-index: 6; }
-  .ws-split.mode-split > #content { flex: 0 0 clamp(170px, var(--split-left-w, 210px), 42%); width: clamp(170px, var(--split-left-w, 210px), 42%); min-width: 170px; max-width: 42%; }
+  .ws-split.mode-split > .ws-left { flex: 0 0 clamp(170px, var(--split-left-w, 210px), 42%); width: clamp(170px, var(--split-left-w, 210px), 42%); min-width: 170px; max-width: 42%; }
 }
 .dr-pane:has(> #dbody > :is(.term, .console)) { display: flex; flex-direction: column; }
 .dr-pane > :not(#dbody) { flex-shrink: 0; }
@@ -3146,7 +3157,10 @@ html[dir="rtl"] .ws-split.mode-table .dr-pane { box-shadow: 8px 0 28px rgba(0, 0
     <div class="hright" id="hright"></div>
   </div>
   <div class="ws-split" id="ws-split">
-    <div class="content" id="content"></div>
+    <div class="ws-left" id="ws-left">
+      <div class="sp-find-bar" id="sp-find-bar" hidden></div>
+      <div class="content" id="content"></div>
+    </div>
     <div class="ws-grip" id="ws-grip" role="separator" aria-orientation="vertical" tabindex="0" hidden></div>
     <section class="dr-pane" id="dr-pane" aria-label="Details" data-i18n-label="Details" hidden></section>
   </div>
@@ -14638,7 +14652,7 @@ function renderSplitList(v) {
       const sub = dom && x.Ports?.length ? esc(dom.replace(/^https?:\/\//, "")) : esc(refLabel(x.Image));
       const failed = x.State === "dead" || /Exited \([1-9]/.test(x.Status || "");
       const dot = x.State === "running" ? "running" : x.State === "paused" ? "paused" : failed ? "failed" : "";
-      const acts = (run ? actBtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(x.Id)}"`) : actBtn("play", tr("Start"), `data-c="start" data-id="${esc(x.Id)}"`))
+      const acts = (run ? actBtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(x.Id)}"`, "halt") : actBtn("play", tr("Start"), `data-c="start" data-id="${esc(x.Id)}"`, "go"))
         + (isKiriK8s(x) ? "" : actBtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(x.Id)}"`, "danger"));
       return row(x.Id, tile(x.icon, "cube"), esc(nm), sub, dot, acts);
     }).join("");
@@ -14776,10 +14790,34 @@ function applyDrawerVars(ws, m) {
   const grip = $("ws-grip");
   if (grip && !grip.hidden && wsW > 0) {
     const { min, max } = drawerBounds(m, wsW);
-    const measured = Math.round(((m === "split" ? $("content") : $("dr-pane")).getBoundingClientRect().width || 0) / zoom);
+    const measured = Math.round(((m === "split" ? $("ws-left") : $("dr-pane")).getBoundingClientRect().width || 0) / zoom);
     grip.setAttribute("aria-valuemin", String(min));
     grip.setAttribute("aria-valuemax", String(max));
     grip.setAttribute("aria-valuenow", String(clampDrawerSize(m, measured || (m === "split" ? 300 : Math.round(wsW * 0.52)), wsW)));
+  }
+}
+function syncSearchDock(inSplit) {
+  const gfind = $("gfind"), slot = $("sp-find-bar"), strip = $("strip");
+  if (!gfind || !slot || !strip) return;
+  const q = $("gq");
+  const keepFocus = !!q && document.activeElement === q;
+  const sel = keepFocus ? [q.selectionStart, q.selectionEnd] : null;
+  let moved = false;
+  if (inSplit) {
+    slot.hidden = false;
+    if (gfind.parentElement !== slot) { slot.append(gfind); moved = true; }
+  } else {
+    slot.hidden = true;
+    if (gfind.parentElement !== strip) {
+      const drag = strip.querySelector(".drag");
+      if (drag) drag.after(gfind);
+      else strip.insertBefore(gfind, $("strip-term") || $("strip-settings") || null);
+      moved = true;
+    }
+  }
+  if (moved && keepFocus) {
+    q.focus({ preventScroll: true });
+    if (sel && sel[0] != null && sel[1] != null) q.setSelectionRange(sel[0], sel[1]);
   }
 }
 function syncDrawerShell(supported) {
@@ -14788,6 +14826,7 @@ function syncDrawerShell(supported) {
   if (!canSplit) {
     ws.classList.remove("mode-table", "mode-split", "has-drawer", "dr-overlay");
     pane.hidden = true; grip.hidden = true;
+    syncSearchDock(false);
     if (pane.childElementCount) { pane.innerHTML = ""; delete pane.dataset.imgd; pane._vnHtml = ""; }
     return;
   }
@@ -14795,6 +14834,7 @@ function syncDrawerShell(supported) {
   ws.classList.toggle("mode-table", m === "table");
   ws.classList.toggle("mode-split", m === "split");
   ws.classList.toggle("has-drawer", showPane);
+  syncSearchDock(m === "split");
   pane.hidden = !showPane;
   grip.hidden = !showPane;
   applyDrawerVars(ws, m);
@@ -14879,7 +14919,7 @@ $("ws-grip").addEventListener("keydown", (ev) => {
   const ws = $("ws-split"), grip = ev.currentTarget, zoom = Number(prefs.scale) || 1, wsW = ws.getBoundingClientRect().width / zoom;
   const dir = (ev.key === "ArrowRight" ? 1 : -1) * (rtl() ? -1 : 1);
   const delta = (m === "split" ? dir : -dir) * (ev.shiftKey ? 40 : 20);
-  const measured = ((m === "split" ? $("content") : $("dr-pane")).getBoundingClientRect().width || 0) / zoom;
+  const measured = ((m === "split" ? $("ws-left") : $("dr-pane")).getBoundingClientRect().width || 0) / zoom;
   const cur = measured > 0 ? clampDrawerSize(m, measured, wsW) : clampDrawerSize(m, Number(prefs[key]) || (m === "split" ? 300 : Math.round(wsW * 0.52)), wsW);
   const next = clampDrawerSize(m, cur + delta, wsW);
   ws.style.setProperty(m === "split" ? "--split-left-w" : "--drawer-w", `${next}px`);
