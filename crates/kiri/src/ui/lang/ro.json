@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Alege un tabel care deschide un panou lateral la clic sau o vizualizare împărțită permanentă.",
   "Drawer opens on row click": "Panoul se deschide la clic pe rând",
   "List and details side by side": "Listă și detalii una lângă alta",
-  "Inspired by {name}": "Inspirat de {name}"
+  "Inspired by {name}": "Inspirat de {name}",
+  "Monospace font size": "Mărimea fontului monospațiat",
+  "Size of IDs, commands and code.": "Mărimea pentru ID-uri, comenzi și cod.",
+  "Decrease {name}": "Micșorează {name}",
+  "Increase {name}": "Mărește {name}"
 }

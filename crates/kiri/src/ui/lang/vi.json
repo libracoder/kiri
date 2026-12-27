@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Chọn bảng mở ngăn bên khi nhấp, hoặc chế độ chia đôi cố định.",
   "Drawer opens on row click": "Ngăn bên mở khi nhấp vào hàng",
   "List and details side by side": "Danh sách và chi tiết cạnh nhau",
-  "Inspired by {name}": "Lấy cảm hứng từ {name}"
+  "Inspired by {name}": "Lấy cảm hứng từ {name}",
+  "Monospace font size": "Cỡ chữ đơn cách",
+  "Size of IDs, commands and code.": "Kích thước ID, lệnh và mã.",
+  "Decrease {name}": "Giảm {name}",
+  "Increase {name}": "Tăng {name}"
 }

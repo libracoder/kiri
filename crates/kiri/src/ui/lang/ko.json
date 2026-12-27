@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "행을 클릭할 때 사이드 서랍을 여는 테이블 또는 고정 분할 보기를 선택하세요.",
   "Drawer opens on row click": "행 클릭 시 서랍 열림",
   "List and details side by side": "목록과 상세 정보를 나란히 표시",
-  "Inspired by {name}": "{name}에서 영감을 받음"
+  "Inspired by {name}": "{name}에서 영감을 받음",
+  "Monospace font size": "고정폭 글꼴 크기",
+  "Size of IDs, commands and code.": "ID, 명령, 코드 크기.",
+  "Decrease {name}": "{name} 줄이기",
+  "Increase {name}": "{name} 키우기"
 }

@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "اختر جدولاً يفتح درجاً جانبياً عند النقر، أو عرضاً مقسّماً ثابتاً.",
   "Drawer opens on row click": "يُفتح الدرج عند النقر على صف",
   "List and details side by side": "القائمة والتفاصيل جنباً إلى جنب",
-  "Inspired by {name}": "مستوحى من {name}"
+  "Inspired by {name}": "مستوحى من {name}",
+  "Monospace font size": "حجم الخط ثابت العرض",
+  "Size of IDs, commands and code.": "حجم قيم ID والأوامر والكود.",
+  "Decrease {name}": "تصغير {name}",
+  "Increase {name}": "تكبير {name}"
 }

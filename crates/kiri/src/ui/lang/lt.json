@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Pasirinkite lentelę, spustelėjus atveriančią šoninį skydelį, arba nuolatinį padalintą rodinį.",
   "Drawer opens on row click": "Skydelis atveriamas spustelėjus eilutę",
   "List and details side by side": "Sąrašas ir išsami informacija greta",
-  "Inspired by {name}": "Įkvėpta {name}"
+  "Inspired by {name}": "Įkvėpta {name}",
+  "Monospace font size": "Lygiapločio šrifto dydis",
+  "Size of IDs, commands and code.": "ID, komandų ir kodo dydis.",
+  "Decrease {name}": "Sumažinti: {name}",
+  "Increase {name}": "Padidinti: {name}"
 }

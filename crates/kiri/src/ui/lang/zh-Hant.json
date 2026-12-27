@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "選擇點擊列時開啟側邊抽屜的表格檢視，或常駐分割檢視。",
   "Drawer opens on row click": "點擊列時開啟抽屜",
   "List and details side by side": "列表與詳細資訊並排顯示",
-  "Inspired by {name}": "靈感來自 {name}"
+  "Inspired by {name}": "靈感來自 {name}",
+  "Monospace font size": "等寬字型大小",
+  "Size of IDs, commands and code.": "ID、指令和程式碼的大小。",
+  "Decrease {name}": "縮小{name}",
+  "Increase {name}": "放大{name}"
 }

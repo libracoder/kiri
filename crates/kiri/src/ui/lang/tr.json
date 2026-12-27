@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Tıklandığında yan çekmece açan bir tablo veya kalıcı bölünmüş görünüm seçin.",
   "Drawer opens on row click": "Satıra tıklandığında çekmece açılır",
   "List and details side by side": "Liste ve ayrıntılar yan yana",
-  "Inspired by {name}": "{name} uygulamasından ilham alındı"
+  "Inspired by {name}": "{name} uygulamasından ilham alındı",
+  "Monospace font size": "Eş aralıklı yazı tipi boyutu",
+  "Size of IDs, commands and code.": "ID'ler, komutlar ve kod boyutu.",
+  "Decrease {name}": "{name} azalt",
+  "Increase {name}": "{name} artır"
 }

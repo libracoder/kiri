@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Tria una taula que obri un panell lateral en fer clic o una vista dividida fixa.",
   "Drawer opens on row click": "El panell s'obre en clicar una fila",
   "List and details side by side": "Llista i detalls de costat",
-  "Inspired by {name}": "Inspirat en {name}"
+  "Inspired by {name}": "Inspirat en {name}",
+  "Monospace font size": "Mida del tipus de lletra monoespaiat",
+  "Size of IDs, commands and code.": "Mida dels ID, les ordres i el codi.",
+  "Decrease {name}": "Redueix: {name}",
+  "Increase {name}": "Augmenta: {name}"
 }

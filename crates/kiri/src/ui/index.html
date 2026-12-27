@@ -1257,6 +1257,16 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .ssb .lchev { width: 12px; height: 12px; flex: none; color: var(--muted); }
 .pref .ssb { grid-row: 1 / span 2; grid-column: 2; width: 240px; }
 .pref .ssb.ss-num { width: 104px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.pref .step { grid-row: 1 / span 2; grid-column: 2; justify-self: end; display: inline-flex; align-items: stretch; height: 32px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); overflow: hidden; }
+.pref .step:hover { border-color: color-mix(in srgb, var(--text) 25%, var(--line)); }
+.pref .step:focus-within { border-color: var(--blue); }
+.pref .step button { width: 32px; border: 0; padding: 0; background: transparent; color: var(--muted); font: 500 var(--fs-head)/1 var(--ui-font); cursor: pointer; display: grid; place-items: center; }
+.pref .step button:first-child { border-inline-end: 1px solid var(--line); }
+.pref .step button:last-child { border-inline-start: 1px solid var(--line); }
+.pref .step button:hover:not(:disabled) { color: var(--text); background: var(--row-hover); }
+.pref .step button:active:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); }
+.pref .step button:disabled { opacity: .35; cursor: default; }
+.pref .step .step-v { min-width: 54px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; color: var(--text); font: var(--fs) var(--mono-font); font-variant-numeric: tabular-nums; user-select: none; }
 .sspop.ss-num { min-width: 164px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
 .ssrow.has-def { grid-template-columns: auto minmax(0, 1fr) 12px; }
 .ssrow .ss-def { justify-self: end; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-family: var(--ui-font); font-size: var(--fs-small); color: var(--muted); }
@@ -2970,6 +2980,9 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 [dir=rtl] :is(.crumb > span[aria-hidden], .sh-chev, tr.group .chev, .ctx-flow .arr, .port-row .arrow, .wn-arrow) { display: inline-block; transform: scaleX(-1); }
 /* ---- Machines page ---- */
 .mchip{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:4px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line);color:var(--muted);font-size:var(--fs-small);white-space:nowrap}
+.mchip.danger{background:color-mix(in srgb,var(--red) 14%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--red) 45%,transparent);color:var(--red-text);font-weight:500}
+.mhost-warn{display:flex;align-items:center;gap:8px;padding:8px 12px;margin-bottom:10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--red) 45%,var(--line));background:color-mix(in srgb,var(--red) 9%,var(--panel));color:var(--red-text);font-size:var(--fs-small);line-height:1.4}
+.mhost-warn code{font:var(--fs-mono) var(--mono-font);color:var(--red-text)}
 .mimg{display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}.mimg .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mspin{display:inline-block;margin:0 8px}.mprog{display:grid;gap:4px;color:var(--muted);max-width:150px;font-variant-numeric:tabular-nums}.mprog i{height:3px;border-radius:2px;background:var(--line);overflow:hidden}.mprog b{display:block;height:100%;background:var(--blue);transition:width .17s linear}
 .mstats{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -2980,6 +2993,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 .mbad{color:var(--red-text)}.mlead{color:var(--muted);margin:0 0 12px}.mtab{width:100%}.mtab td{vertical-align:middle}.mtab .r{text-align:end}.mnotes{display:block;color:var(--faint);font-size:var(--fs-small);margin-top:2px}.mbtns{display:inline-flex;gap:6px;justify-content:flex-end}
 .msets{display:grid;gap:14px;max-width:620px}.mset{display:grid;grid-template-columns:130px 1fr;gap:16px;align-items:start}.mset>label,.mset>span{color:var(--muted);padding-top:6px}.mset>div{padding-top:0;min-height:30px;display:grid;align-content:center;gap:4px;justify-items:start}.mset .field{width:100%}.mset small{color:var(--faint);font-size:var(--fs-small)}.mred{color:var(--red-text)}
 .mset select{height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--text);font:var(--fs) var(--ui-font)}
+.mset .mset-save{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .mfail{max-width:620px;padding:16px 18px;border:1px solid color-mix(in srgb,var(--red) 45%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--red) 7%,var(--panel))}.mfail p{margin:6px 0 14px;color:var(--muted);line-height:1.5}.mfail div{display:flex;gap:8px}
 .mrow{display:flex;gap:8px;min-width:0}.mrow .field{flex:1;min-width:0}.mrow select{flex:1;min-width:0}
 .munit button+button{margin-inline-start:-1px}
@@ -3050,6 +3064,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 [data-theme="light"] .dialog.nm .linkish{color:var(--blue)}
 .nm-pane{overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;padding:18px 22px 16px;min-width:0;min-height:0;display:flex;flex-direction:column;gap:16px}
 .nm-os{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.nm-os-div{flex:none;height:1px;margin:-4px 0;background:linear-gradient(90deg,transparent 0%,color-mix(in srgb,var(--dc) 42%,var(--line)) 22%,color-mix(in srgb,var(--dc) 75%,var(--line)) 50%,color-mix(in srgb,var(--dc) 42%,var(--line)) 78%,transparent 100%)}
 .nm-os button{--dc:var(--faint);--dc-fg:var(--dc-d);display:flex;align-items:center;gap:8px;padding:7px 9px;border:0;outline:0;box-shadow:none;border-radius:9px;background:transparent;color:var(--muted);font:var(--fs)/1.25 var(--ui-font);text-align:start;cursor:pointer;min-width:0}
 [data-theme="light"] .nm-os button{--dc-fg:var(--dc-l)}
 .nm-os button:hover{background:var(--row-hover);color:var(--text)}
@@ -3797,9 +3812,23 @@ const fontLists = { families: [], mono: [] };
 const optsMemo = {}, settingsShown = { html: "", el: null, tab: "" };
 let about = null;
 const SIZES = [0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2, 1.25];
-const FONT_FS = { min: 10, max: 16, def: 12 };
+const FONT_FS = { min: 6, max: 16, def: 12 };
+const MONO_FS = { min: 6, max: 18, def: 11.5 };
 /* Logs are small unless you choose otherwise: they're long and wide. */
-const LOG_FS = { min: 11, max: 18, def: 11 };
+const LOG_FS = { min: 6, max: 18, def: 11 };
+const fontSizeNow = () => {
+  const n = Number(prefs.fontSize);
+  return Number.isFinite(n) && n > 0 ? Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(n))) : FONT_FS.def;
+};
+const monoSizeNow = () => {
+  const n = Number(prefs.monoSize);
+  if (Number.isFinite(n) && n > 0) return Math.max(MONO_FS.min, Math.min(MONO_FS.max, Math.round(n * 2) / 2));
+  return Math.max(MONO_FS.min, Math.min(MONO_FS.max, fontSizeNow() - 0.5));
+};
+const logSizeNow = () => {
+  const n = Number(prefs.logSize);
+  return Number.isFinite(n) && n > 0 ? Math.max(LOG_FS.min, Math.min(LOG_FS.max, Math.round(n))) : LOG_FS.def;
+};
 /* i18n */ void [tr("Small"), tr("Medium"), tr("Large")];
 const quote = (f) => `"${String(f).replace(/["\\]/g, "")}"`;
 function applyPrefs() {
@@ -3812,20 +3841,22 @@ function applyPrefs() {
   // name and can resolve to a proportional font instead of `monospace`.
   const monoSys = LINUX ? "monospace" : 'ui-monospace, "SF Mono", Menlo, monospace';
   r.setProperty("--mono-font", prefs.mono === "System Mono" ? monoSys : `${quote(prefs.mono)}, ${monoSys}`);
-  const fpx = Number(prefs.fontSize);
-  if (Number.isFinite(fpx) && Math.round(fpx) !== FONT_FS.def) {
-    const px = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(fpx)));
-    r.setProperty("--fs", `${px}px`);
-    r.setProperty("--fs-small", `${Math.max(9, px - 1)}px`);
-    r.setProperty("--fs-mono", `${px - 0.5}px`);
-    r.setProperty("--fs-head", `${px + 2}px`);
-    r.setProperty("--fs-title", `${px + 6}px`);
+  const fontPx = fontSizeNow();
+  if (fontPx !== FONT_FS.def) {
+    r.setProperty("--fs", `${fontPx}px`);
+    r.setProperty("--fs-small", `${Math.max(FONT_FS.min - 1, fontPx - 1)}px`);
+    r.setProperty("--fs-mono", `${Math.max(MONO_FS.min, fontPx - 0.5)}px`);
+    r.setProperty("--fs-head", `${fontPx + 2}px`);
+    r.setProperty("--fs-title", `${fontPx + 6}px`);
   } else {
     for (const k of ["--fs", "--fs-small", "--fs-mono", "--fs-head", "--fs-title"]) r.removeProperty(k);
   }
+  const mpx = Number(prefs.monoSize);
+  if (Number.isFinite(mpx) && mpx > 0) r.setProperty("--fs-mono", `${monoSizeNow()}px`);
   document.body.style.zoom = String(prefs.scale || 1);
   // Only a size you chose; otherwise each log keeps its own small default.
-  if (prefs.logSize) r.setProperty("--log-size", `${prefs.logSize}px`); else r.removeProperty("--log-size");
+  const lpx = Number(prefs.logSize);
+  if (Number.isFinite(lpx) && lpx > 0) r.setProperty("--log-size", `${logSizeNow()}px`); else r.removeProperty("--log-size");
   applyVmFold();
   const accent = (ACCENTS.find(([id]) => id === prefs.accent) || ACCENTS[0])[2];
   r.setProperty("--blue", accent);
@@ -6390,11 +6421,14 @@ function renderSettings() {
         <rect x="70" y="22" width="54" height="18" rx="3" fill="${c.panel}" stroke="${c.line}"/><rect x="70" y="45" width="54" height="18" rx="3" fill="${c.panel}" stroke="${c.line}"/></svg>`;
     };
     const inUse = darkNow(), isSplit = listMode() === "split", showNew = !!ui.layoutHighlight;
-    const fontPx = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(Number(prefs.fontSize) || FONT_FS.def)));
+    const fontPx = fontSizeNow();
+    const monoPx = monoSizeNow();
     const curScale = SIZES.reduce((best, z) => (Math.abs(z - (prefs.scale || 1)) < Math.abs(best - (prefs.scale || 1)) ? z : best), 1);
-    const logPx = Math.max(LOG_FS.min, Math.min(LOG_FS.max, Math.round(Number(prefs.logSize) || LOG_FS.def)));
-    const pxOpts = (min, max, cur, def) => Array.from({ length: max - min + 1 }, (_, i) => min + i)
-      .map((n) => `<option value="${n}"${n === cur ? " selected" : ""}${n === def ? ' data-def="1"' : ""}>${n}px</option>`).join("");
+    const logPx = logSizeNow();
+    const stepCtl = (id, pref, label, val, min, max) => `<div class="step" id="${id}" role="group" aria-label="${esc(label)}">
+      <button type="button" data-step-pref="${pref}" data-step-by="-1" aria-label="${esc(tr("Decrease {name}", { name: label }))}"${val <= min ? " disabled" : ""}>−</button>
+      <span class="step-v" aria-live="polite">${val}px</span>
+      <button type="button" data-step-pref="${pref}" data-step-by="1" aria-label="${esc(tr("Increase {name}", { name: label }))}"${val >= max ? " disabled" : ""}>+</button></div>`;
     const zoomOpts = SIZES.map((z) => `<option value="${z}"${z === curScale ? " selected" : ""}${z === 1 ? ' data-def="1"' : ""}>${Math.round(z * 100)}%</option>`).join("");
     const extArr = `<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5h5v5M9.5 2.5l-6 6"/></svg>`;
     return `<div class="pane"><h3>${tr("Appearance")}</h3>
@@ -6412,12 +6446,14 @@ function renderSettings() {
       <div class="swatches" role="radiogroup" aria-label="${tr("Accent")}">${ACCENTS.map(([id, l, hex]) => `<button role="radio" aria-checked="${prefs.accent === id}" aria-label="${tr(l)}" title="${tr(l)}" data-accent="${id}" style="--sw:${hex}"></button>`).join("")}</div></div>
     <div class="pref"><span class="t">${tr("Interface font")}</span><span class="d">${tr("Tables, the sidebar and headings.")}</span>
       <select id="pref-font" data-ssfont aria-label="${tr("Interface font")}">${opts(fontLists.families, prefs.font, "System")}</select></div>
+    <div class="pref"><span class="t">${tr("Interface font size")}</span><span class="d">${tr("Text across the window.")}</span>
+      ${stepCtl("pref-fontsize", "fontSize", tr("Interface font size"), fontPx, FONT_FS.min, FONT_FS.max)}</div>
     <div class="pref"><span class="t">${tr("Monospace font")}</span><span class="d">${tr("IDs, commands and code.")}</span>
       <select id="pref-mono" data-ssfont aria-label="${tr("Monospace font")}">${opts(fontLists.mono, prefs.mono, "System Mono")}</select></div>
-    <div class="pref"><span class="t">${tr("Interface font size")}</span><span class="d">${tr("Text across the window.")}</span>
-      <select id="pref-fontsize" class="ss-num" aria-label="${tr("Interface font size")}">${pxOpts(FONT_FS.min, FONT_FS.max, fontPx, FONT_FS.def)}</select></div>
+    <div class="pref"><span class="t">${tr("Monospace font size")}</span><span class="d">${tr("Size of IDs, commands and code.")}</span>
+      ${stepCtl("pref-monosize", "monoSize", tr("Monospace font size"), monoPx, MONO_FS.min, MONO_FS.max)}</div>
     <div class="pref"><span class="t">${tr("Log font size")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
-      <select id="pref-logsize" class="ss-num" aria-label="${tr("Log font size")}">${pxOpts(LOG_FS.min, LOG_FS.max, logPx, LOG_FS.def)}</select></div>
+      ${stepCtl("pref-logsize", "logSize", tr("Log font size"), logPx, LOG_FS.min, LOG_FS.max)}</div>
     <div class="pref"><span class="t">${tr("Zoom")}</span><span class="d">${tr("Everything in the window.")}</span>
       <select id="pref-scale" class="ss-num" aria-label="${tr("Zoom")}">${zoomOpts}</select></div>
     <div class="preview"><div class="p-title">web · nginx:alpine</div><div>Up 3 minutes · 26.3 MB · localhost:8080 → 80</div><div class="p-mono">ef9a6e2b45c2  docker run -p 8080:80 nginx</div></div>
@@ -6741,9 +6777,25 @@ function renderSettings() {
   // A list left open over a page that's gone (another view) closes; over the page drawn again, it stays.
   if (langPopState.close) $("pref-lang-btn")?.setAttribute("aria-expanded", "true");
   $("pref-mono")?.addEventListener("change", (ev) => setPref("mono", ev.target.value));
-  $("pref-fontsize")?.addEventListener("change", (ev) => setPref("fontSize", +ev.target.value));
   $("pref-scale")?.addEventListener("change", (ev) => setPref("scale", +ev.target.value));
-  $("pref-logsize")?.addEventListener("change", (ev) => setPref("logSize", +ev.target.value));
+  const stepCfg = {
+    fontSize: { now: fontSizeNow, min: FONT_FS.min, max: FONT_FS.max },
+    monoSize: { now: monoSizeNow, min: MONO_FS.min, max: MONO_FS.max },
+    logSize: { now: logSizeNow, min: LOG_FS.min, max: LOG_FS.max },
+  };
+  c.querySelectorAll("button[data-step-pref][data-step-by]").forEach((btn) => btn.addEventListener("click", () => {
+    const box = btn.closest(".step"), pref = btn.dataset.stepPref, dir = +btn.dataset.stepBy;
+    const cfg = stepCfg[pref];
+    if (!cfg || !dir) return;
+    const cur = cfg.now();
+    const next = dir < 0 ? Math.max(cfg.min, Math.ceil(cur) - 1) : Math.min(cfg.max, Math.floor(cur) + 1);
+    if (next === cur) return;
+    const id = box.id;
+    setPref(pref, next);
+    const same = document.querySelector(`#${id} button[data-step-by="${dir}"]`);
+    const target = same && !same.disabled ? same : document.querySelector(`#${id} button:not(:disabled)`);
+    target?.focus();
+  }));
   $("bld-cache")?.addEventListener("input", (ev) => {
     const v = +ev.target.value;
     ui.bsetDraft = { ...(ui.bsetDraft || {}), cache_gb: v };

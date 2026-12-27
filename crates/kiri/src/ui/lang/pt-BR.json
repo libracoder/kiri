@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Escolha uma tabela que abre um painel lateral ao clicar ou uma visualização dividida fixa.",
   "Drawer opens on row click": "O painel abre ao clicar em uma linha",
   "List and details side by side": "Lista e detalhes lado a lado",
-  "Inspired by {name}": "Inspirado no {name}"
+  "Inspired by {name}": "Inspirado no {name}",
+  "Monospace font size": "Tamanho da fonte monoespaçada",
+  "Size of IDs, commands and code.": "Tamanho de IDs, comandos e código.",
+  "Decrease {name}": "Diminuir {name}",
+  "Increase {name}": "Aumentar {name}"
 }

@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Выберите таблицу с боковой панелью по клику или постоянный раздельный вид.",
   "Drawer opens on row click": "Панель открывается по клику на строку",
   "List and details side by side": "Список и детали рядом",
-  "Inspired by {name}": "Вдохновлено {name}"
+  "Inspired by {name}": "Вдохновлено {name}",
+  "Monospace font size": "Размер моноширинного шрифта",
+  "Size of IDs, commands and code.": "Размер ID, команд и кода.",
+  "Decrease {name}": "Уменьшить: {name}",
+  "Increase {name}": "Увеличить: {name}"
 }

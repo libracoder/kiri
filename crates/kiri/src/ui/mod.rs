@@ -1334,7 +1334,7 @@ fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
     match name {
         "listLayout" => matches!(value.as_str(), Some("table" | "split")),
         "listLayoutSeen" => value.is_boolean(),
-        "drawerWidth" | "splitLeftWidth" => {
+        "drawerWidth" | "splitLeftWidth" | "fontSize" | "monoSize" | "logSize" => {
             value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
         }
         _ => true,
@@ -1342,7 +1342,7 @@ fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "monoSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
         return;
     }
     if !valid_layout_pref(name, &value) {
@@ -3311,6 +3311,22 @@ mod tests {
         );
         super::set_pref("drawerWidth", serde_json::Value::Null);
         assert!(super::prefs()["drawerWidth"].is_null());
+        super::set_pref("fontSize", 6.into());
+        super::set_pref("monoSize", 10.into());
+        super::set_pref("logSize", 8.into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["fontSize"].as_u64(), p["monoSize"].as_u64(), p["logSize"].as_u64()),
+            (Some(6), Some(10), Some(8))
+        );
+        super::set_pref("fontSize", 0.into());
+        super::set_pref("monoSize", (-4).into());
+        super::set_pref("logSize", "big".into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["fontSize"].as_u64(), p["monoSize"].as_u64(), p["logSize"].as_u64()),
+            (Some(6), Some(10), Some(8))
+        );
         #[cfg(target_os = "macos")]
         {
             super::save_last_seen(1_800_000_000_000);

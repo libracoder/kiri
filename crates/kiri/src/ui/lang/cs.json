@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Vyberte tabulku, která po kliknutí otevře boční panel, nebo trvalé rozdělené zobrazení.",
   "Drawer opens on row click": "Panel se otevře kliknutím na řádek",
   "List and details side by side": "Seznam a podrobnosti vedle sebe",
-  "Inspired by {name}": "Inspirováno {name}"
+  "Inspired by {name}": "Inspirováno {name}",
+  "Monospace font size": "Velikost neproporcionálního písma",
+  "Size of IDs, commands and code.": "Velikost ID, příkazů a kódu.",
+  "Decrease {name}": "Zmenšit: {name}",
+  "Increase {name}": "Zvětšit: {name}"
 }

@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "行クリックでサイドドロワーを開くテーブル表示か、常時分割ビューを選択します。",
   "Drawer opens on row click": "行クリックでドロワーを開く",
   "List and details side by side": "リストと詳細を並べて表示",
-  "Inspired by {name}": "{name} を参考に設計"
+  "Inspired by {name}": "{name} を参考に設計",
+  "Monospace font size": "等幅フォントのサイズ",
+  "Size of IDs, commands and code.": "ID、コマンド、コードのサイズ。",
+  "Decrease {name}": "{name}を小さくする",
+  "Increase {name}": "{name}を大きくする"
 }

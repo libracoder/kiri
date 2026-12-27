@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "ሲጫኑ የጎን መሳቢያ የሚከፍት ሠንጠረዥ ወይም ቋሚ ክፍል ዕይታ ይምረጡ።",
   "Drawer opens on row click": "ረድፍ ሲጫን መሳቢያ ይከፈታል",
   "List and details side by side": "ዝርዝር እና ዝርዝር መረጃ ጎን ለጎን",
-  "Inspired by {name}": "በ{name} ተመስጦ"
+  "Inspired by {name}": "በ{name} ተመስጦ",
+  "Monospace font size": "የሞኖስፔስ ፊደል መጠን",
+  "Size of IDs, commands and code.": "የIDዎች፣ ትዕዛዞች እና ኮድ መጠን።",
+  "Decrease {name}": "{name} ቀንስ",
+  "Increase {name}": "{name} ጨምር"
 }

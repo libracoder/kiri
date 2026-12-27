@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Zgjidh një tabelë që hap një panel anësor me klikim ose një pamje të ndarë të përhershme.",
   "Drawer opens on row click": "Paneli hapet me klikim në rresht",
   "List and details side by side": "Lista dhe detajet krah për krah",
-  "Inspired by {name}": "Frymëzuar nga {name}"
+  "Inspired by {name}": "Frymëzuar nga {name}",
+  "Monospace font size": "Madhësia e shkronjave monospace",
+  "Size of IDs, commands and code.": "Madhësia e ID-ve, komandave dhe kodit.",
+  "Decrease {name}": "Zvogëlo: {name}",
+  "Increase {name}": "Zmadho: {name}"
 }

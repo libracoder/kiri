@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Басқанда бүйірлік панель ашатын кестені немесе тұрақты бөлінген көріністі таңдаңыз.",
   "Drawer opens on row click": "Жолды басқанда панель ашылады",
   "List and details side by side": "Тізім мен мәліметтер қатар",
-  "Inspired by {name}": "{name} үлгісімен жасалған"
+  "Inspired by {name}": "{name} үлгісімен жасалған",
+  "Monospace font size": "Тең енді қаріп өлшемі",
+  "Size of IDs, commands and code.": "ID, командалар және код өлшемі.",
+  "Decrease {name}": "{name} кішірейту",
+  "Increase {name}": "{name} үлкейту"
 }

@@ -23,6 +23,10 @@ t("create dialog builds command, renders chip/stick gauges, validates limits, an
   document.querySelector('.nmf-card[data-n="fedora"]').click();
   const dlg = document.querySelector(".dialog.nm");
   if (!dlg) throw new Error("dialog did not open");
+  if (!dlg.querySelector(".nm-os-div")) throw new Error("OS grid gradient divider missing");
+  if (!WIN && !dlg.querySelector("#s-home.bad")?.textContent.includes("Deleting files here")) {
+    throw new Error("New machine host-home option must show danger note");
+  }
   eq(dlg.querySelector("#n-name").value, "fedora", "default name");
   eq(dlg.querySelector("#nm-h-name").textContent, "fedora", "hero name");
   // Default Fedora is 44 (not EOL 42)
@@ -225,6 +229,13 @@ t("machines are separated from Containers and open detail tabs", () => {
     id: "m1",
     info: { Id: "m1", Config: { Image: "ubuntu:24.04" }, HostConfig: { NanoCpus: 0, Memory: 0, RestartPolicy: { Name: "unless-stopped" } }, NetworkSettings: { Networks: {} } },
   });
+  const saveNote = document.querySelector(".mset-save small")?.textContent || "";
+  if (!saveNote.includes("without restarting")) {
+    throw new Error("Settings Save row must state changes apply without restarting: " + saveNote);
+  }
+  if (document.querySelector(".mchip.danger")) {
+    throw new Error("local-home machine must not show host-home danger chip");
+  }
   const nameIn = document.getElementById("ms-name");
   nameIn.value = "dev-box"; nameIn.dispatchEvent(new Event("input", { bubbles: true }));
   const portsBox = document.getElementById("ms-ports");
@@ -276,6 +287,35 @@ t("machines are separated from Containers and open detail tabs", () => {
   // Port-conflict and network-not-found start errors must NOT be classified as missing folder/drive
   eq(mClassifyStartErr("Bind for 127.0.0.1:3000 failed: port is already allocated", "dev").kind, "other", "port conflict not drive");
   eq(mClassifyStartErr("network mynet not found", "dev").kind, "other", "network not found not drive");
+
+  // Host-home machine displays danger chip and warnings in Overview, Terminal, and Settings (macOS/Linux)
+  if (!WIN) {
+    kiri.on({
+      type: "lists",
+      containers: [
+        { Id: "m2", Names: ["/machine-tiny"], Image: "alpine:3.22", State: "running", Status: "Up 1 hour", Created: Date.now() / 1000 - 3600, Ports: [], Labels: { "dev.kiri.machine": "tiny", "dev.kiri.machine.distro": "alpine", "dev.kiri.machine.home": "host" } },
+      ],
+      images: [], volumes: [], networks: [],
+    });
+    mach.open = "tiny"; mach.openId = "m2"; mach.tab = "overview"; render();
+    if (!document.querySelector(".mchip.danger")) throw new Error("host-home machine must show danger chip");
+    if (!document.querySelector("#mbody .mred")?.textContent.includes("Deleting files here")) {
+      throw new Error("Overview must warn in danger style for host home");
+    }
+    mach.tab = "terminal"; render();
+    if (!document.querySelector(".mhost-warn")?.textContent.includes("shared live here")) {
+      throw new Error("Terminal tab must show host-home danger warning");
+    }
+    mach.tab = "settings"; render();
+    kiri.on({
+      type: "inspect",
+      id: "m2",
+      info: { Id: "m2", Config: { Image: "alpine:3.22" }, HostConfig: { NanoCpus: 0, Memory: 0, RestartPolicy: { Name: "unless-stopped" } }, NetworkSettings: { Networks: {} } },
+    });
+    if (![...document.querySelectorAll("#mset .mred")].some((el) => el.textContent.includes("Deleting files here"))) {
+      throw new Error("Settings Home folder must warn in danger style for host home");
+    }
+  }
   eq(mClassifyStartErr("invalid mount config for type \"bind\": bind source path does not exist: /Volumes/T7", "dev").kind, "drive", "missing mount is drive");
 
   // Row/detail ⋯ menu must close when an item is chosen (mouse or keyboard click)

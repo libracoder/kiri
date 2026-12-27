@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Pilih tabel yang membuka panel samping saat diklik, atau tampilan bagi permanen.",
   "Drawer opens on row click": "Panel terbuka saat baris diklik",
   "List and details side by side": "Daftar dan detail berdampingan",
-  "Inspired by {name}": "Terinspirasi oleh {name}"
+  "Inspired by {name}": "Terinspirasi oleh {name}",
+  "Monospace font size": "Ukuran font monospace",
+  "Size of IDs, commands and code.": "Ukuran ID, perintah, dan kode.",
+  "Decrease {name}": "Kurangi {name}",
+  "Increase {name}": "Tambah {name}"
 }

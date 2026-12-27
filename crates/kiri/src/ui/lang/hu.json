@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Válassz kattintásra oldalsó panelt nyitó táblázatot, vagy állandó osztott nézetet.",
   "Drawer opens on row click": "A panel sorra kattintva nyílik meg",
   "List and details side by side": "Lista és részletek egymás mellett",
-  "Inspired by {name}": "{name} ihlette"
+  "Inspired by {name}": "{name} ihlette",
+  "Monospace font size": "Rögzített szélességű betűméret",
+  "Size of IDs, commands and code.": "Azonosítók, parancsok és kód mérete.",
+  "Decrease {name}": "{name} csökkentése",
+  "Increase {name}": "{name} növelése"
 }

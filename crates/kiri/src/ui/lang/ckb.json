@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "خشتەیەک هەڵبژێرە کە بە کرتەکردن پەنجەرەیەکی لاوەکی دەکاتەوە، یان پیشاندانی دابەشکراوی هەمیشەیی.",
   "Drawer opens on row click": "پەنجەرەی لاوەکی بە کرتەکردن لە ڕیز دەکرێتەوە",
   "List and details side by side": "لیست و وردەکاری لە تەنیشت یەک",
-  "Inspired by {name}": "سەرچاوەگرتوو لە {name}"
+  "Inspired by {name}": "سەرچاوەگرتوو لە {name}",
+  "Monospace font size": "قەبارەی فۆنتی پانیی جێگیر",
+  "Size of IDs, commands and code.": "قەبارەی ID، فەرمان و کۆد.",
+  "Decrease {name}": "کەمکردنەوەی {name}",
+  "Increase {name}": "زیادکردنی {name}"
 }

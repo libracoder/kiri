@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Ընտրեք աղյուսակ, որը սեղմելիս բացում է կողային վահանակ, կամ մշտական բաժանված տեսք։",
   "Drawer opens on row click": "Վահանակը բացվում է տողի վրա սեղմելիս",
   "List and details side by side": "Ցանկը և մանրամասները կողք կողքի",
-  "Inspired by {name}": "Ոգեշնչված է {name}-ից"
+  "Inspired by {name}": "Ոգեշնչված է {name}-ից",
+  "Monospace font size": "Հավասարալայն տառաչափ",
+  "Size of IDs, commands and code.": "ID-ների, հրամանների և կոդի չափը։",
+  "Decrease {name}": "Փոքրացնել՝ {name}",
+  "Increase {name}": "Մեծացնել՝ {name}"
 }

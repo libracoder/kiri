@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Izberite tabelo, ki ob kliku odpre stranski podokvir, ali stalni razdeljeni pogled.",
   "Drawer opens on row click": "Podokvir se odpre ob kliku vrstice",
   "List and details side by side": "Seznam in podrobnosti drug ob drugem",
-  "Inspired by {name}": "Navdihnjeno z {name}"
+  "Inspired by {name}": "Navdihnjeno z {name}",
+  "Monospace font size": "Velikost pisave stalne širine",
+  "Size of IDs, commands and code.": "Velikost ID-jev, ukazov in kode.",
+  "Decrease {name}": "Zmanjšaj: {name}",
+  "Increase {name}": "Povečaj: {name}"
 }

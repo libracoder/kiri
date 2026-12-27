@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "ເລືອກຕາຕະລາງທີ່ເປີດແຖບຂ້າງເມື່ອຄລິກ ຫຼື ມຸມມອງແບ່ງໜ້າແບບຄົງທີ່.",
   "Drawer opens on row click": "ເປີດແຖບຂ້າງເມື່ອຄລິກແຖວ",
   "List and details side by side": "ລາຍການ ແລະ ລາຍລະອຽດຄຽງຄູ່ກັນ",
-  "Inspired by {name}": "ໄດ້ແຮງບັນດານໃຈຈາກ {name}"
+  "Inspired by {name}": "ໄດ້ແຮງບັນດານໃຈຈາກ {name}",
+  "Monospace font size": "ຂະໜາດຟອນ Monospace",
+  "Size of IDs, commands and code.": "ຂະໜາດຂອງ ID, ຄຳສັ່ງ ແລະ ໂຄດ.",
+  "Decrease {name}": "ຫຼຸດ {name}",
+  "Increase {name}": "ເພີ່ມ {name}"
 }

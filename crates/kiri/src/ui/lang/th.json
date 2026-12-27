@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "เลือกตารางที่เปิดแผงด้านข้างเมื่อคลิก หรือมุมมองแบ่งหน้าจอแบบถาวร",
   "Drawer opens on row click": "เปิดแผงด้านข้างเมื่อคลิกแถว",
   "List and details side by side": "รายการและรายละเอียดเคียงข้างกัน",
-  "Inspired by {name}": "ได้แรงบันดาลใจจาก {name}"
+  "Inspired by {name}": "ได้แรงบันดาลใจจาก {name}",
+  "Monospace font size": "ขนาดแบบอักษรความกว้างคงที่",
+  "Size of IDs, commands and code.": "ขนาดของ ID คำสั่ง และโค้ด",
+  "Decrease {name}": "ลด{name}",
+  "Increase {name}": "เพิ่ม{name}"
 }

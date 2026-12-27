@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "ক্লিক করলে পাশের ড্রয়ার খোলে এমন টেবিল অথবা স্থায়ী বিভক্ত দৃশ্য বেছে নিন।",
   "Drawer opens on row click": "সারিতে ক্লিক করলে ড্রয়ার খোলে",
   "List and details side by side": "তালিকা ও বিবরণ পাশাপাশি",
-  "Inspired by {name}": "{name} থেকে অনুপ্রাণিত"
+  "Inspired by {name}": "{name} থেকে অনুপ্রাণিত",
+  "Monospace font size": "মনোস্পেস ফন্টের আকার",
+  "Size of IDs, commands and code.": "ID, কমান্ড ও কোডের আকার।",
+  "Decrease {name}": "{name} কমান",
+  "Increase {name}": "{name} বাড়ান"
 }

@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Επιλέξτε πίνακα που ανοίγει πλαϊνό πλαίσιο με κλικ ή μόνιμη διαιρεμένη προβολή.",
   "Drawer opens on row click": "Το πλαίσιο ανοίγει με κλικ σε γραμμή",
   "List and details side by side": "Λίστα και λεπτομέρειες δίπλα-δίπλα",
-  "Inspired by {name}": "Εμπνευσμένο από {name}"
+  "Inspired by {name}": "Εμπνευσμένο από {name}",
+  "Monospace font size": "Μέγεθος γραμματοσειράς σταθερού πλάτους",
+  "Size of IDs, commands and code.": "Μέγεθος για ID, εντολές και κώδικα.",
+  "Decrease {name}": "Μείωση: {name}",
+  "Increase {name}": "Αύξηση: {name}"
 }

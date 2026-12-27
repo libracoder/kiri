@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "క్లిక్ చేసినప్పుడు పక్క డ్రాయర్ తెరిచే పట్టికను లేదా స్థిర విభజన వీక్షణను ఎంచుకోండి.",
   "Drawer opens on row click": "వరుసపై క్లిక్ చేస్తే డ్రాయర్ తెరుచుకుంటుంది",
   "List and details side by side": "జాబితా మరియు వివరాలు పక్కపక్కనే",
-  "Inspired by {name}": "{name} నుండి ప్రేరణ పొందింది"
+  "Inspired by {name}": "{name} నుండి ప్రేరణ పొందింది",
+  "Monospace font size": "మోనోస్పేస్ ఫాంట్ పరిమాణం",
+  "Size of IDs, commands and code.": "IDలు, కమాండ్‌లు, కోడ్ పరిమాణం.",
+  "Decrease {name}": "{name} తగ్గించు",
+  "Increase {name}": "{name} పెంచు"
 }

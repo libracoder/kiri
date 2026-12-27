@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "جدولی انتخاب کنید که با کلیک پنل کناری باز کند، یا نمای دوبخشی دائمی.",
   "Drawer opens on row click": "پنل با کلیک روی ردیف باز می‌شود",
   "List and details side by side": "فهرست و جزئیات در کنار هم",
-  "Inspired by {name}": "الهام‌گرفته از {name}"
+  "Inspired by {name}": "الهام‌گرفته از {name}",
+  "Monospace font size": "اندازهٔ قلم هم‌عرض",
+  "Size of IDs, commands and code.": "اندازهٔ ID‌ها، فرمان‌ها و کد.",
+  "Decrease {name}": "کاهش {name}",
+  "Increase {name}": "افزایش {name}"
 }

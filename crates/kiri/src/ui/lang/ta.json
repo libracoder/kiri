@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "கிளிக் செய்தால் பக்கப் பலகையைத் திறக்கும் அட்டவணை அல்லது நிலையான பிரித்த காட்சியைத் தேர்ந்தெடுக்கவும்.",
   "Drawer opens on row click": "வரிசையை கிளிக் செய்தால் பலகை திறக்கும்",
   "List and details side by side": "பட்டியலும் விவரங்களும் அருகருகே",
-  "Inspired by {name}": "{name} மூலம் ஈர்க்கப்பட்டது"
+  "Inspired by {name}": "{name} மூலம் ஈர்க்கப்பட்டது",
+  "Monospace font size": "Monospace எழுத்துரு அளவு",
+  "Size of IDs, commands and code.": "ID-கள், கட்டளைகள், குறியீட்டின் அளவு.",
+  "Decrease {name}": "{name} குறை",
+  "Increase {name}": "{name} கூட்டு"
 }

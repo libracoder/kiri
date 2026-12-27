@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Valitse taulukko, joka avaa sivupaneelin napsautuksella, tai pysyvä jaettu näkymä.",
   "Drawer opens on row click": "Sivupaneeli avautuu riviä napsauttamalla",
   "List and details side by side": "Luettelo ja tiedot rinnakkain",
-  "Inspired by {name}": "Inspiraationa {name}"
+  "Inspired by {name}": "Inspiraationa {name}",
+  "Monospace font size": "Tasalevyisen fontin koko",
+  "Size of IDs, commands and code.": "Tunnusten, komentojen ja koodin koko.",
+  "Decrease {name}": "Pienennä: {name}",
+  "Increase {name}": "Suurenna: {name}"
 }

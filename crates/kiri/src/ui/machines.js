@@ -345,6 +345,7 @@ const mStateText = (m) => (m.busy ? m.busy : m.fail ? m.fail.s : m.status || (m.
 const mPill = (m) => `<span class="pill ${m.busy ? "busy" : m.fail ? "exited bad mbad" : m.state === "running" ? "running" : "exited"}">${esc(mStateText(m))}</span>`;
 const mChips = (m) =>
   (m.systemd ? `<span class="mchip" title="Boots systemd, so systemctl and services work">systemd</span>` : "") +
+  (m.home === "host" && !WIN ? `<span class="mchip danger" title="Your ${mComputer()}'s home folder is shared live here">host home</span>` : "") +
   (m.home === "local" ? `<span class="mchip" title="Home folder on the machine's own disk; upper and lower case are different files">own home</span>` : "") +
   (m.home === "folder" && m.folder ? `<span class="mchip" title="Home folder: ${esc(m.folder)}">${esc(m.folder)}</span>` : "") +
   (m.intel ? `<span class="mchip">Intel</span>` : "") +
@@ -722,11 +723,14 @@ function machineDetail(m) {
       body.innerHTML = mOff(m);
       return;
     }
-    const toolbar = `${warnBanner}<div class="logbar"><span class="muted">A shell in ${esc(m.name)}. Commands run inside the machine; cd carries over.</span><span style="flex:1"></span>${btn("Open in Terminal", `data-m="extterm" data-n="${esc(m.name)}"`, "primary")}</div>`;
-    const keep = body.dataset.mtab === "terminal" && termEl.parentNode === body && body._warn === warnBanner;
+    const hostWarn = m.home === "host" && !WIN
+      ? `<div class="mhost-warn" role="alert">Your ${mComputer()}'s home folder (<code>~</code>) is shared live here. Changing or deleting files in <code>~</code> changes them on your ${mComputer()}.</div>`
+      : "";
+    const toolbar = `${warnBanner}${hostWarn}<div class="logbar"><span class="muted">A shell in ${esc(m.name)}. Commands run inside the machine; cd carries over.</span><span style="flex:1"></span>${btn("Open in Terminal", `data-m="extterm" data-n="${esc(m.name)}"`, "primary")}</div>`;
+    const keep = body.dataset.mtab === "terminal" && termEl.parentNode === body && body._warn === (warnBanner + hostWarn);
     if (!keep) {
       body.dataset.mtab = "terminal";
-      body._warn = warnBanner;
+      body._warn = warnBanner + hostWarn;
       body.innerHTML = toolbar;
       body.append(termEl);
     }
@@ -774,18 +778,19 @@ function mOverview(m, up) {
   const row = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : "");
   const mono = (x) => `<span class="mono">${esc(x)}</span>`;
   const comp = mComputer();
+  const hostHomeDanger = m.home === "host" && !WIN;
   const homeDesc = m.home === "folder"
     ? `A folder you chose on this ${comp}.`
     : m.home === "local"
       ? "On the machine's own disk. Upper and lower case are different files."
       : WIN
         ? "Inside the machine."
-        : `Your own home folder on this ${comp}, the same files.`;
+        : `Shared with this ${comp}. Deleting files here deletes them on your ${comp}.`;
   const domain = up && m.container ? localUrl(m.container, m.cname) : "";
   return `<dl class="kv">
     ${row("Image", mono(m.image))}
     ${row("User", WIN ? "root" : `${esc(mach.info.user)}, with sudo and no password`)}
-    ${row("Home", `${mono(mHomeOf(m))}<br><span class="muted">${homeDesc}</span>`)}
+    ${row("Home", `${mono(mHomeOf(m))}<br><span class="${hostHomeDanger ? "mred" : "muted"}">${homeDesc}</span>`)}
     ${m.home === "host" && mach.info.hostDir ? row("Shared folder", `${mono(mach.info.hostDir)}<br><span class="muted">At the same path as on this ${comp}.</span>`) : ""}
     ${m.drive ? row("Extra folder", `${mono(m.drive)} <span class="muted">at ${mono(mExtraTarget(m.drive))}</span>`) : ""}
     ${row("Starts with", m.systemd ? "systemd, so services and systemctl work" : "A small init, no services")}
@@ -925,12 +930,12 @@ function mSettingsTab(m) {
   return `<form id="mset" class="msets">
     ${row("Name", `<input class="field" id="ms-name" aria-label="Name" value="${esc(m.name)}" autocomplete="off" spellcheck="false">`, `<span id="ms-err" class="mred"></span>`)}
     ${row("Processors", mLimBox("cpu", m.cpus))}
-    ${row("Memory", mLimBox("mem", m.memmb), "The most it may use. Both change at once, without a restart.")}
+    ${row("Memory", mLimBox("mem", m.memmb), "The most it may use.")}
     ${row("Start with Kiri", `<label class="toggle"><input type="checkbox" id="ms-auto"${m.auto === false ? "" : " checked"}> Start this machine when Kiri starts</label>`)}
     ${row("Ports", `<label class="toggle"><input type="checkbox" id="ms-ports"${autoports === false ? "" : " checked"}> Open its servers on localhost</label>`, "Loopback only. Never exposed on your network.")}
     ${row("SSH & VS Code", `<label class="toggle"><input type="checkbox" id="ms-ssh"${mach.ssh.enabled ? " checked" : ""}> Allow <span class="mono">ssh ${esc(m.name)}.kiri-machine</span> and Open in VS Code</label>`, "Uses Kiri's own key through a ProxyCommand, opening no SSH port.")}
-    ${row("Home folder", `<span class="mono">${esc(mHomeOf(m))}</span>`, "Set when the machine was made.")}
-    <div class="mset"><span></span><div><button class="btn primary" id="ms-save" disabled>Save</button></div></div>
+    ${row("Home folder", `<span class="mono">${esc(mHomeOf(m))}</span>`, m.home === "host" && !WIN ? `<span class="mred">Shared with this ${mComputer()}. Deleting files here deletes them on your ${mComputer()}.</span> Set when the machine was made.` : "Set when the machine was made.")}
+    <div class="mset"><span></span><div class="mset-save"><button class="btn primary" id="ms-save" disabled>Save</button><small>Applies immediately, without restarting the machine.</small></div></div>
   </form>`;
 }
 
@@ -1227,7 +1232,7 @@ function newMachine(first) {
   const foot = `<div class="nm-foot-wrap">${cmd}<div class="nm-f"><span class="nm-f-l"><span id="n-size"></span><button type="button" class="nm-cmdb" id="n-cmdb" title="Show the command" aria-label="Show the command" aria-expanded="false"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.shell}"/></svg>Command</button></span><span class="nm-f-r"><button type="button" class="btn" data-x>Cancel</button><button type="submit" class="btn primary" id="n-go">Create</button></span></div></div>`;
   const scrim = document.createElement("div");
   scrim.className = "scrim";
-  scrim.innerHTML = `<form class="dialog nm" role="dialog" aria-modal="true" aria-label="New machine"><div class="nm-body">${stage}<div class="nm-pane">${os}<div class="nm-form">${rows}</div></div></div>${foot}</form>`;
+  scrim.innerHTML = `<form class="dialog nm" role="dialog" aria-modal="true" aria-label="New machine"><div class="nm-body">${stage}<div class="nm-pane">${os}<div class="nm-os-div" aria-hidden="true"></div><div class="nm-form">${rows}</div></div></div>${foot}</form>`;
   document.body.append(scrim);
 
   const dlg = scrim.querySelector(".dialog.nm");
@@ -1305,7 +1310,15 @@ function newMachine(first) {
     q("#n-home").value = f.home;
     const link = (id, t) => ` <button type="button" class="linkish" id="${id}">${t}</button>`;
     const path = (id, p) => { q("#r-" + id).hidden = !p; q(`#p-${id} bdi`).textContent = p; q("#p-" + id).title = p; };
-    note("home", f.home === "host" ? `The same files as this ${comp}` : f.home === "local" ? "Kept inside the machine. Fastest." : `A folder on this ${comp}`);
+    note(
+      "home",
+      f.home === "host"
+        ? `Shared with this ${comp}. Deleting files here deletes them on your ${comp}.`
+        : f.home === "local"
+          ? "Kept inside the machine. Fastest."
+          : `A folder on this ${comp}`,
+      f.home === "host" ? "bad" : ""
+    );
     path("dir", f.home === "folder" ? f.folder : "");
     note("dir", f.fat ? `Can't keep Linux permissions.<br>${link("n-extra", "Use as an extra folder")}` : "", "warn");
     path("extra", f.home !== "folder" ? f.drive : "");

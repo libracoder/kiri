@@ -2238,5 +2238,9 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Kliklədikdə yan panel açan cədvəl və ya daimi bölünmüş görünüş seçin.",
   "Drawer opens on row click": "Sətirə kliklədikdə yan panel açılır",
   "List and details side by side": "Siyahı və təfərrüatlar yan-yana",
-  "Inspired by {name}": "{name} tərəfindən ilhamlanıb"
+  "Inspired by {name}": "{name} tərəfindən ilhamlanıb",
+  "Monospace font size": "Bərabər enli şriftin ölçüsü",
+  "Size of IDs, commands and code.": "ID-lər, əmrlər və kodun ölçüsü.",
+  "Decrease {name}": "{name} azalt",
+  "Increase {name}": "{name} artır"
 }
