@@ -27,6 +27,7 @@ crates/kiri/src/ui/mod.rs::stop_treats_404_as_done_while_other_actions_keep_404_
 crates/kiri/src/ui/sharing.rs::open_value_and_link_json_redact_secrets	#1267	UI share commands must pass auth without ever exposing raw secrets in state broadcasts
 crates/kiri/src/ui/storage_prune.rs::storage_prune_runs_build_before_containers_and_images	#1217	storage_prune ran container prune before /build/prune, orphan-pruning stopped BuildKit containers before BuildKit GC ran
 tests/ui/about-whats-new.js	#1492	Settings -> About rendered the full inline What's new release notes card by default before clicking What's new
+tests/ui/ar.js	#1663	Settings -> About Community links laid out left to right in Arabic because plaintext isolated every child link, and the column-resize 300 ms click guard could swallow Settings tab switches in ar.js
 tests/ui/builds-running.js	#923	the Builds view asked for a running build's steps on every tick, not once the last ask was answered
 tests/ui/compose-as-containers.js	#1236	Compose project removal squeezed the spinner in the more button into an oval
 tests/ui/compose-collapse-persist.js	#1457	Compose project collapse state lived only in memory (ui.collapsed) and reset on every app restart instead of persisting via composeCollapsed preference across macOS, Windows, and Linux
