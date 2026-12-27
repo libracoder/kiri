@@ -81,6 +81,12 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
 }
 
 fn read_vm_json(path: &Path) -> io::Result<Value> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return Ok(json!({})),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
     match std::fs::read(path) {
         Ok(bytes) => {
             let v: Value = serde_json::from_slice(&bytes)
@@ -123,8 +129,7 @@ fn save_vm_settings(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, cfg.to_string()).and_then(|()| std::fs::rename(&tmp, path))?;
+    kiri_image::jsonfile::replace(path, cfg.to_string().as_bytes(), kiri_image::jsonfile::Durable::Now)?;
     Ok(cfg)
 }
 
@@ -921,5 +926,36 @@ mod tests {
         assert!(overridden_vz.contains("shared NAT: off (set by KIRI_SHARED_NAT)"), "{overridden_vz}");
         assert!(overridden_vz.contains("nested virtualization: on (set by KIRI_NESTED_VIRTUALIZATION)"), "{overridden_vz}");
         assert!(overridden_vz.contains("fast cores: off (set by KIRI_FAST_CORES, only with VM backend hvf)\n"), "{overridden_vz}");
+    }
+
+    #[test]
+    fn save_vm_settings_syncs_and_ignores_temp_and_dest_symlinks() {
+        let dir = std::env::temp_dir().join(format!("kiri-vmcli-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vm.json");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, path.with_extension(format!("json.tmp.{}", std::process::id()))).unwrap();
+            std::os::unix::fs::symlink(&victim, &path).unwrap();
+        }
+
+        let before = kiri_image::jsonfile::syncs_here();
+        save_vm_settings(&path, Some("hvf"), Some(false), None, None, Some(true)).unwrap();
+        assert!(kiri_image::jsonfile::syncs_here() > before, "vm.json save must sync via jsonfile::replace");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["vmm"], "hvf");
+        assert_eq!(saved["shared_nat"], false);
+        assert_eq!(saved["fast_cores"], true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

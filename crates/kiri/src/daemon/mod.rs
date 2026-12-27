@@ -1443,11 +1443,8 @@ impl WslSockets {
         }
         if self.base.exists() {
             let cfg_path = self.base.join("config.json");
-            let tmp_path = self.base.join("config.json.tmp");
-            let data = serde_json::to_vec(&WslConfigFile { distros: distros.to_vec() }).unwrap_or_default();
-            if std::fs::write(&tmp_path, data).is_ok() {
-                let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-                let _ = std::fs::rename(&tmp_path, &cfg_path);
+            if let Ok(data) = serde_json::to_vec(&WslConfigFile { distros: distros.to_vec() }) {
+                let _ = kiri_image::jsonfile::replace(&cfg_path, &data, kiri_image::jsonfile::Durable::Now);
             }
         }
         Ok(())

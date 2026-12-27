@@ -121,35 +121,12 @@ pub(crate) fn write_update_auto_pref(enabled: bool) -> io::Result<()> {
 
 #[cfg(any(unix, test))]
 fn write_update_auto_pref_in(dir: &Path, enabled: bool) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(dir)?;
     let path = dir.join(UPDATE_AUTO_PREF_FILE);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{UPDATE_AUTO_PREF_FILE}.{}.{seq}.tmp", std::process::id()));
     let body = serde_json::json!({"updateAuto": enabled}).to_string();
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = opts.open(&tmp).and_then(|mut f| {
-        f.write_all(body.as_bytes())?;
-        f.sync_all()
-    });
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    kiri_image::jsonfile::replace(&path, body.as_bytes(), kiri_image::jsonfile::Durable::Now)
 }
 
 #[cfg(unix)]

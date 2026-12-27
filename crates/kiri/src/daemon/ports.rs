@@ -645,11 +645,9 @@ fn persist_windows_host_ips(state_dir: Option<&std::path::Path>, addresses: &BTr
     };
     let list: Vec<String> = addresses.iter().map(ToString::to_string).collect();
     if let Ok(bytes) = serde_json::to_vec(&list) {
-        let tmp = dir.join("win-host-ips.json.tmp");
+        let _ = std::fs::create_dir_all(dir);
         let path = dir.join("win-host-ips.json");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = kiri_image::jsonfile::replace(&path, &bytes, kiri_image::jsonfile::Durable::Now);
     }
 }
 

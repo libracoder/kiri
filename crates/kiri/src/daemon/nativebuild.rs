@@ -837,9 +837,7 @@ fn record_path_in(build_dir: &Path, id: &str, path: &str) -> io::Result<()> {
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = f.with_extension("tmp");
-    std::fs::write(&tmp, format!("{path}\n"))?;
-    std::fs::rename(&tmp, &f)
+    kiri_image::jsonfile::replace(&f, format!("{path}\n").as_bytes(), kiri_image::jsonfile::Durable::Now)
 }
 
 pub fn record_path(id: &str, path: &str) -> io::Result<()> {
@@ -1392,10 +1390,8 @@ fn sort_summaries(items: &mut [ForgeSummary]) {
 
 fn write_index(build_dir: &Path, entries: &[ForgeSummary]) -> io::Result<()> {
     let path = history_index_file(build_dir);
-    let tmp = history_dir(build_dir).join("_index.json.tmp");
     let data = serde_json::to_vec(entries).map_err(io::Error::other)?;
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, &path)
+    kiri_image::jsonfile::replace(&path, &data, kiri_image::jsonfile::Durable::Now)
 }
 
 fn save_history(build_dir: &Path, rec: &ForgeBuild) -> io::Result<()> {
@@ -1409,10 +1405,8 @@ fn save_history(build_dir: &Path, rec: &ForgeBuild) -> io::Result<()> {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
     }
-    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec(rec).map_err(io::Error::other)?;
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, &path)?;
+    kiri_image::jsonfile::replace(&path, &data, kiri_image::jsonfile::Durable::Now)?;
 
     let mut entries = load_or_scan_index(build_dir);
     entries.retain(|s| s.id != rec.id);
@@ -1428,7 +1422,8 @@ fn save_history(build_dir: &Path, rec: &ForgeBuild) -> io::Result<()> {
 
 fn load_or_scan_index(build_dir: &Path) -> Vec<ForgeSummary> {
     let index_path = history_index_file(build_dir);
-    if let Ok(bytes) = std::fs::read(&index_path)
+    if std::fs::symlink_metadata(&index_path).is_ok_and(|m| m.file_type().is_file())
+        && let Ok(bytes) = std::fs::read(&index_path)
         && let Ok(entries) = serde_json::from_slice::<Vec<ForgeSummary>>(&bytes)
     {
         return entries;
@@ -3324,5 +3319,61 @@ mod tests {
         assert!(noisy.steps.iter().all(|s| s.log.len() <= MAX_STEP_LOG));
         // Later steps past the 4 MiB budget receive empty logs rather than growing unboundedly.
         assert!(noisy.steps.last().unwrap().log.is_empty());
+    }
+
+    #[test]
+    fn forge_history_and_path_saves_sync_and_ignore_temp_symlinks() {
+        let dir = std::env::temp_dir().join(format!("kiri-forge-atomic-{}-{}", std::process::id(), super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hdir = history_dir(&dir);
+        std::fs::create_dir_all(&hdir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, hdir.join("fatomic01.json.tmp")).unwrap();
+            std::os::unix::fs::symlink(&victim, hdir.join("_index.json.tmp")).unwrap();
+        }
+
+        let ask = parse(br#"{"context":"/tmp/atomic","tags":["atomic:1"]}"#).unwrap();
+        let rec = ForgeBuild::new("fatomic01".into(), &ask, "2026-12-27T00:00:00Z".into());
+        let before = kiri_image::jsonfile::syncs_here();
+        save_history(&dir, &rec).unwrap();
+        assert!(kiri_image::jsonfile::syncs_here() >= before + 2, "history record and index saves must sync");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        let hist_path = history_file(&dir, "fatomic01").unwrap();
+        let idx_path = history_index_file(&dir);
+        let saved_rec: ForgeBuild = serde_json::from_slice(&std::fs::read(&hist_path).unwrap()).unwrap();
+        assert_eq!(saved_rec.id, "fatomic01");
+        let saved_idx: Vec<ForgeSummary> = serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
+        assert_eq!(saved_idx.len(), 1);
+        assert_eq!(saved_idx[0].id, "fatomic01");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&hist_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&idx_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let img_id = format!("sha256:{}", "a".repeat(64));
+        let path_file = record_file_in(&dir, &img_id).unwrap();
+        std::fs::create_dir_all(path_file.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, path_file.with_extension("tmp")).unwrap();
+            std::os::unix::fs::symlink(&victim, &path_file).unwrap();
+        }
+        let before_path = kiri_image::jsonfile::syncs_here();
+        record_path_in(&dir, &img_id, "/tmp/atomic").unwrap();
+        assert!(kiri_image::jsonfile::syncs_here() > before_path, "build path record save must sync");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&path_file).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&path_file).unwrap(), "/tmp/atomic\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path_file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,6 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -29,7 +28,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Persisted GPU preferences in `~/.kiri/gpu.json`.
@@ -122,6 +120,7 @@ pub fn config_path() -> io::Result<PathBuf> {
 pub fn load_config() -> GpuConfig {
     config_path()
         .ok()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice::<GpuConfig>(&b).ok())
         .map(|mut c| {
@@ -139,30 +138,8 @@ pub fn save_config(cfg: &GpuConfig) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(cfg).map_err(io::Error::other)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-    #[cfg(not(unix))]
-    std::fs::write(&tmp, &bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    kiri_image::jsonfile::replace(&path, &bytes, kiri_image::jsonfile::Durable::Now)
 }
 
 /// Active inference upstream URL (`KIRI_LLAMA_UPSTREAM` env override, else

@@ -73,6 +73,9 @@ fn save_to(p: &Path, host: &Host) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    if let Some(dir) = p.parent() {
+        kiri_image::jsonfile::sync_dir(dir);
+    }
     Ok(())
 }
 

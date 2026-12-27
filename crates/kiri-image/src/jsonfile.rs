@@ -66,8 +66,9 @@ pub fn replace_at(path: &Path, bytes: &[u8], durable: Durable, point: &str) -> i
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     // The list holds container specs (env, bind paths) and the image index:
     // private to the user whatever the umask, or the mode it already had
-    // when that is stricter (as daemon.json's save keeps it).
-    let mode = private_mode(fs::metadata(path).ok().as_ref());
+    // when that is stricter (as daemon.json's save keeps it). Use
+    // `symlink_metadata` so a symlink at `path` is never dereferenced.
+    let mode = private_mode(fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file()).as_ref());
     let mut tmp = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let mut file = None;
     for _ in 0..32 {
@@ -173,7 +174,7 @@ fn open_for_sync(path: &Path) -> io::Result<File> {
 }
 
 fn parent(path: &Path) -> &Path {
-    path.parent().unwrap_or(Path::new("."))
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 /// Syncs a folder, so a rename in it is on disk. Best effort: not every
