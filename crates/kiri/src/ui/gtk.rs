@@ -681,6 +681,45 @@ pub(super) fn pick_compose_file(title: &str, filters: &[String; 2], done: impl F
     });
 }
 
+/// New machine → Open file…: GTK's file chooser for container image archives
+/// (.tar, .tar.gz, .tgz), on GTK's main thread. `done` gets the path, or None.
+pub(super) fn pick_image_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Open, None, None);
+        let archives = gtk::FileFilter::new();
+        archives.set_name(Some("Image archives (*.tar, *.tar.gz, *.tgz)"));
+        archives.add_pattern("*.tar");
+        archives.add_pattern("*.tar.gz");
+        archives.add_pattern("*.tgz");
+        dialog.add_filter(archives);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
+/// New machine → My own setup script…: GTK's file chooser for shell scripts.
+pub(super) fn pick_script_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Open, None, None);
+        let sh = gtk::FileFilter::new();
+        sh.set_name(Some("Shell scripts (*.sh)"));
+        sh.add_pattern("*.sh");
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files"));
+        all.add_pattern("*");
+        dialog.add_filter(sh);
+        dialog.add_filter(all);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
 /// Settings → Storage → Change…: GTK's folder chooser (the desktop's portal
 /// when there is one), on GTK's main thread. `done` gets the path, or None.
 pub(super) fn pick_folder(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {

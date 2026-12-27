@@ -115,6 +115,22 @@ fn ensure_kiri_bin_on_path(cmd: &mut std::process::Command) {
     }
 }
 
+/// Runs the Docker CLI against Kiri's socket and captures stdout (non-Windows).
+#[cfg(not(windows))]
+pub fn output(args: &[&str]) -> io::Result<String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let out = command(&owned)?.output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(io::Error::other(if stderr.is_empty() {
+            format!("docker {} failed", args.first().copied().unwrap_or_default())
+        } else {
+            stderr
+        }));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// On Windows: Kiri's docker.exe, beside this kiri.exe in
 /// %LOCALAPPDATA%\Kiri\bin (else one on PATH), with the `kiri` context
 /// setup made, which reaches the engine in WSL through kiri-win's pipe.
@@ -122,6 +138,30 @@ fn ensure_kiri_bin_on_path(cmd: &mut std::process::Command) {
 #[cfg(windows)]
 pub fn run(args: &[String]) -> io::Result<()> {
     run_with_stdin(args, None)
+}
+
+#[cfg(windows)]
+pub fn output(args: &[&str]) -> io::Result<String> {
+    crate::setup_win::heal_quietly();
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("docker.exe"))).filter(|d| d.is_file());
+    let mut cmd = std::process::Command::new(beside.unwrap_or_else(|| "docker.exe".into()));
+    cmd.args(["--context", crate::flavor::CONTEXT.get()])
+        .args(args)
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT");
+    ensure_windows_kiri_bin_on_path(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| io::Error::other(format!("could not run docker.exe ({e}); open Kiri once to set it up")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(io::Error::other(if stderr.is_empty() {
+            format!("docker {} failed", args.first().copied().unwrap_or_default())
+        } else {
+            stderr
+        }));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(windows)]

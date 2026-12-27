@@ -60,6 +60,7 @@ mod k8s;
 mod lastlogs;
 mod storage_prune;
 mod logins;
+mod machines;
 mod weblogin;
 mod needs;
 mod sharing;
@@ -390,6 +391,10 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                     // Refused to start (a port taken): the container's page says why.
                     if let (Err(e), "start") = (&result, action.as_str()) {
                         emit(serde_json::json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if let (Err(e), "remove") = (&result, action.as_str()) {
+                        emit(serde_json::json!({"type": "removefailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if result.is_ok() && matches!(action.as_str(), "start" | "restart" | "remove" | "rename") {
+                        machines::sync_ssh_config_if_enabled();
                     }
                     act(&action, result);
                 });
@@ -4043,6 +4048,10 @@ fn handle_with(
             sharing::open_cmd(msg.name, &msg.value);
             Ok(())
         }
+        "machineshare" => {
+            sharing::open_machine_cmd(msg.name, &msg.value);
+            Ok(())
+        }
         // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
         "k8sshare" => {
             sharing::open_k8s_cmd(msg.name, &msg.value);
@@ -4494,6 +4503,35 @@ fn handle_with(
             weblogin::handle(&msg.cmd, msg.name, &msg.value, emit, ensure_daemon, term::captured);
             Ok(())
         }
+        // Machines: host metadata, create with progress, live update/rename, native pickers, shell.
+        _ if machines::is_machine_cmd(&msg.cmd) => {
+            let tx_ref = tx.clone();
+            machines::handle(&msg.cmd, &msg.value, emit, move || {
+                let _ = tx_ref.send(Cmd::Refresh);
+            });
+            Ok(())
+        }
+        "machinepickfolder" => {
+            window::pick_folder("Choose a folder", |path| machines::picked_folder(path, emit));
+            Ok(())
+        }
+        "machinepickfile" => {
+            window::pick_image_file("Choose an image file", |path| machines::picked_file(path, emit));
+            Ok(())
+        }
+        "machinepickscript" => {
+            window::pick_script_file("Choose a setup script", |path| machines::picked_script(path, emit));
+            Ok(())
+        }
+        "machineterminal" => {
+            let name = msg.name;
+            std::thread::spawn(move || {
+                if let Err(e) = detail::machine_terminal(&name) {
+                    emit(notice("error", &trf("Could not open Terminal: {error}", &[("error", &e)])));
+                }
+            });
+            Ok(())
+        }
         // Compose: projects, a project's file, what Apply would do, Apply, logs.
         _ if compose::is_compose_cmd(&msg.cmd) => {
             compose::handle(&msg.cmd, msg.name, &msg.value, compose_cli, compose_store, emit);
@@ -4525,7 +4563,10 @@ fn handle_with(
             Ok(())
         }
         "exec" => {
-            detail::exec(msg.id, msg.path);
+            let user = msg.value.get("user").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+            let uid = msg.value.get("uid").and_then(serde_json::Value::as_u64).and_then(|u| u32::try_from(u).ok());
+            let home = msg.value.get("home").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+            detail::exec(msg.id, msg.path, user, uid, home);
             Ok(())
         }
         "terminal" => {

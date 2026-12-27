@@ -57,6 +57,7 @@ def _base_page_src():
     xterm = lambda f: open(os.path.join(UI, "xterm", f)).read()
     return (strip(open(os.path.join(UI, "index.html")).read()).replace("/*ICONS*/", open(os.path.join(UI, "icons.js")).read(), 1)
             .replace("/*LANGSTEP*/", open(os.path.join(UI, "langstep.js")).read(), 1)
+            .replace("/*MACHINES_JS*/", open(os.path.join(UI, "machines.js")).read(), 1)
             .replace("/*PLUGINS_JS*/", open(os.path.join(UI, "plugins.js")).read(), 1)
             .replace("/*XTERM_CSS*/", xterm("xterm.css"), 1)
             .replace("/*XTERM_JS*/", "".join(xterm(f) + "\n" for f in ["xterm.js", "addon-fit.js", "addon-search.js", "addon-web-links.js"]), 1)

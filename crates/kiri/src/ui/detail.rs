@@ -203,13 +203,62 @@ fn drain_utf8_chunk(buf: &mut Vec<u8>) -> String {
     text
 }
 
+fn resolve_exec_identity(id: &str, user: Option<&str>, uid: Option<u32>, home: Option<&str>) -> io::Result<(Option<String>, Option<String>)> {
+    if user.is_none() && uid.is_none() {
+        return Ok((None, home.map(str::to_owned)));
+    }
+    let req_user = user.unwrap_or("");
+    let req_uid = uid.map(|u| u.to_string()).unwrap_or_default();
+    let req_home = home.unwrap_or("");
+    let probe = r#"u="$1"; uid="$2"; h="$3"
+matched_by_name=0
+line=""
+if [ -n "$u" ]; then
+  line=$(getent passwd "$u" 2>/dev/null || true)
+  [ -n "$line" ] && matched_by_name=1
+fi
+if [ -z "$line" ] && [ -n "$uid" ]; then
+  line=$(getent passwd "$uid" 2>/dev/null || true)
+fi
+[ -n "$line" ] || exit 1
+nu=$(printf '%s' "$line" | cut -d: -f1)
+nh=$(printf '%s' "$line" | cut -d: -f6)
+if [ "$matched_by_name" = "1" ] && [ -n "$h" ] && [ -d "$h" ]; then
+  fh="$h"
+elif [ -n "$nh" ] && [ -d "$nh" ]; then
+  fh="$nh"
+elif [ -n "$h" ] && [ -d "$h" ]; then
+  fh="$h"
+else
+  fh="/"
+fi
+printf '%s\n%s\n' "$nu" "$fh""#;
+    let (code, out) = client::exec(id, &["sh", "-c", probe, "--", req_user, &req_uid, req_home])?;
+    if code != 0 {
+        return Err(io::Error::other(format!("could not find user {} in machine", if !req_user.is_empty() { req_user } else { &req_uid })));
+    }
+    let mut lines = out.lines().map(str::trim).filter(|s| !s.is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(nu), Some(fh)) => Ok((Some(nu.to_owned()), Some(fh.to_owned()))),
+        _ => Err(io::Error::other("could not resolve machine user identity")),
+    }
+}
+
 /// One command, as `sh -c`, streaming partial output for longer-running
 /// commands and finishing with its full output and exit code.
-pub fn exec(id: String, cmd: String) {
+pub fn exec(id: String, cmd: String, user: Option<String>, uid: Option<u32>, home: Option<String>) {
     spawn("kiri-exec", move || {
+        let (eff_user, eff_home) = match resolve_exec_identity(&id, user.as_deref(), uid, home.as_deref()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                emit(json!({"type": "exec", "id": id, "cmd": cmd, "code": -1, "output": e.to_string()}).to_string());
+                return;
+            }
+        };
         let mut pending = Vec::new();
         let mut last = std::time::Instant::now();
-        let res = client::exec_stream(&id, &["sh", "-c", &cmd], |chunk| {
+        let env: Vec<String> = eff_home.as_deref().filter(|h| !h.is_empty()).map(|h| vec![format!("HOME={h}")]).unwrap_or_default();
+        let res = client::exec_stream_as(&id, &["sh", "-c", &cmd], eff_user.as_deref(), eff_home.as_deref(), &env, |chunk| {
             pending.extend_from_slice(chunk);
             if pending.len() >= 32 * 1024 || last.elapsed() >= std::time::Duration::from_millis(12) {
                 let text = drain_utf8_chunk(&mut pending);
@@ -245,6 +294,42 @@ pub fn terminal(name: &str) -> io::Result<()> {
     std::process::Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(&file).spawn()?;
     #[cfg(target_os = "linux")]
     linux_terminal(&file)?;
+    Ok(())
+}
+
+/// A full interactive login shell in a terminal window for a Kiri machine,
+/// running `kiri machine shell <name>`. Uses O_CREAT|O_EXCL with a unique
+/// filename and mode 0700 so symlinks are rejected and concurrent launches never collide.
+pub fn machine_terminal(name: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if name.is_empty() || name.starts_with('-') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(io::Error::other("not a machine name"));
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("kiri"));
+    let exe_escaped = exe.display().to_string().replace('\'', "'\\''");
+    let line = format!("'{exe_escaped}' machine shell {name}");
+    let dir = super::state_dir().ok_or_else(|| io::Error::other("HOME is not set"))?.join("run");
+    std::fs::create_dir_all(&dir)?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = dir.join(format!("machine-{name}-{}-{seq}.command", std::process::id()));
+    let mut fh = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&file)?;
+    if let Err(e) = fh.write_all(format!("#!/bin/sh\nrm -f \"$0\"\nexec {line}\n").as_bytes()) {
+        drop(fh);
+        let _ = std::fs::remove_file(&file);
+        return Err(e);
+    }
+    drop(fh);
+    #[cfg(target_os = "macos")]
+    let launched = std::process::Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(&file).spawn().map(|_| ());
+    #[cfg(target_os = "linux")]
+    let launched = linux_terminal(&file);
+    if let Err(e) = launched {
+        let _ = std::fs::remove_file(&file);
+        return Err(e);
+    }
     Ok(())
 }
 

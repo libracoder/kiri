@@ -672,8 +672,30 @@ impl BufRead for Exec {
 /// terminal; `background` marks it as the window's own.
 #[cfg(windows)]
 pub fn exec_start(container: &str, cmd: &[&str], background: bool) -> io::Result<Exec> {
+    exec_start_as(container, cmd, None, None, &[], background)
+}
+
+#[cfg(windows)]
+pub fn exec_start_as(
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    working_dir: Option<&str>,
+    env: &[String],
+    background: bool,
+) -> io::Result<Exec> {
     line_safe(container)?;
-    let created = request_with("POST", &format!("/containers/{container}/exec"), Some(&serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true})), background)?;
+    let mut spec = serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true});
+    if let Some(u) = user.filter(|s| !s.is_empty()) {
+        spec["User"] = serde_json::json!(u);
+    }
+    if let Some(d) = working_dir.filter(|s| !s.is_empty()) {
+        spec["WorkingDir"] = serde_json::json!(d);
+    }
+    if !env.is_empty() {
+        spec["Env"] = serde_json::json!(env);
+    }
+    let created = request_with("POST", &format!("/containers/{container}/exec"), Some(&spec), background)?;
     if !created.ok() {
         return Err(io::Error::other(created.error()));
     }
@@ -714,8 +736,20 @@ pub fn exec(container: &str, cmd: &[&str]) -> io::Result<(i64, String)> {
 /// Like [`exec`], calling `on_chunk` with raw bytes as they stream out of the
 /// container and dropping the upgraded pipe before inspecting `/exec/{id}/json`.
 #[cfg(windows)]
-pub fn exec_stream(container: &str, cmd: &[&str], mut on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
-    let mut e = exec_start(container, cmd, false)?;
+pub fn exec_stream(container: &str, cmd: &[&str], on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
+    exec_stream_as(container, cmd, None, None, &[], on_chunk)
+}
+
+#[cfg(windows)]
+pub fn exec_stream_as(
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    working_dir: Option<&str>,
+    env: &[String],
+    mut on_chunk: impl FnMut(&[u8]),
+) -> io::Result<(i64, String)> {
+    let mut e = exec_start_as(container, cmd, user, working_dir, env, false)?;
     let id = e.id.clone();
     let mut out = Vec::new();
     loop {

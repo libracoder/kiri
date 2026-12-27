@@ -37,6 +37,14 @@ mod usage;
 // Signing in to registries, the Mac's own file: it needs only crate::client.
 #[path = "../../kiri/src/ui/logins.rs"]
 mod logins;
+// Machines in the window, shared with macOS and Linux.
+#[path = "../../kiri/src/ui/machines.rs"]
+mod machines;
+
+#[cfg(windows)]
+pub fn run_machine_ssh_proxy(host: &str, pipe: &str) -> std::io::Result<()> {
+    machines::run_windows_ssh_proxy(host, pipe)
+}
 // Signing in through the registry's own page (Pull from's Sign in), also the Mac's file.
 #[path = "../../kiri/src/ui/weblogin.rs"]
 mod weblogin;
@@ -366,6 +374,10 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                     // Refused to start (a port taken): the container's page says why.
                     if let (Err(e), "start") = (&result, action.as_str()) {
                         emit(json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if let (Err(e), "remove") = (&result, action.as_str()) {
+                        emit(json!({"type": "removefailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if result.is_ok() && matches!(action.as_str(), "start" | "restart" | "remove" | "rename") {
+                        machines::sync_ssh_config_if_enabled();
                     }
                     act(result);
                 });
@@ -2291,6 +2303,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         // Share: public links for a port or container, and the Share account.
         "shares" => sharing::list(),
         "share" => sharing::open_cmd(c.name, &c.value),
+        "machineshare" => sharing::open_machine_cmd(c.name, &c.value),
         // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
         "k8sshare" => sharing::open_k8s_cmd(c.name, &c.value),
         "sharelock" => {
@@ -2381,7 +2394,11 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "lastlogs" => detail::last_logs(c.id),
         "stats" => detail::stats(c.id),
         "statsstop" => detail::stop_stats(),
-        "exec" => detail::exec(c.id, c.path),
+        "exec" => {
+            let user = c.value.get("user").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+            let home = c.value.get("home").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+            detail::exec(c.id, c.path, user, home);
+        }
         "files" => detail::files(c.name, c.path),
         "preview" => detail::preview(c.name, c.path),
         "download" => detail::download(c.name, c.path),
@@ -2589,6 +2606,19 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
                 emit(v.to_string());
             });
         }
+        _ if machines::is_machine_cmd(&c.cmd) => machines::handle(&c.cmd, &c.value, emit, || send(Cmd::Refresh)),
+        "machinepickfolder" => crate::app::pick_folder("Choose a folder", |path| machines::picked_folder(path, emit)),
+        "machinepickfile" => crate::app::pick_file(
+            "Choose an image file",
+            &[("Image archives".to_owned(), "*.tar;*.tar.gz;*.tgz".to_owned())],
+            |path| machines::picked_file(path, emit),
+        ),
+        "machinepickscript" => crate::app::pick_file(
+            "Choose a setup script",
+            &[("Shell scripts".to_owned(), "*.sh".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
+            |path| machines::picked_script(path, emit),
+        ),
+        "machineterminal" => detail::machine_terminal(&c.name, &env().pipe),
         "storagepick" => {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {
                 if let Some(p) = path {

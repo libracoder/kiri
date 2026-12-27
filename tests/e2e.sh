@@ -3751,7 +3751,7 @@ fi
 # A.h are two files, with the homes folder still beside it (#976). As root
 # (Windows) that home is /root, as it is without the option.
 t machine-home-local "fs=own owner=me case=one,two start=home folder=seen,kept restart=one,two" sh "$(dirname "$0")/lib/machine-home-local.sh" "$KIRI" "$MACHINE_IMG" e2e-mh
-t machine-home-bad-value "--home takes local or host, not \"/srv/me\"" "$KIRI" machine create e2e-mhb --image "$MACHINE_IMG" --home /srv/me
+t machine-home-bad-value "home folder /srv/me is not available" "$KIRI" machine create e2e-mhb --image "$MACHINE_IMG" --home /srv/me
 t machine-bad-flag "unknown option \"--disto\"" "$KIRI" machine create e2e-mbf --disto alpine
 $D rmi "$MACHINE_IMG" >/dev/null 2>&1
 # Privileged machines keep /dev/loopNpM partition nodes synced with the kernel

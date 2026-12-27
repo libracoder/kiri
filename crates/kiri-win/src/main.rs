@@ -187,6 +187,23 @@ fn main() -> std::process::ExitCode {
     std::panic::set_hook(Box::new(|info| serve::log(&format!("panic: {info}"))));
     // Load DLLs only from System32, not from the folder kiri-win runs from.
     win::harden_dll_search();
+    // OpenSSH ProxyCommand for `*.kiri-machine` on Windows: run headless before
+    // GUI startup using Kiri's named pipe and bundled docker CLI.
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).map(String::as_str) == Some("machine") && args.get(2).map(String::as_str) == Some("ssh-proxy") {
+            let host = args.get(3).map(String::as_str).unwrap_or("");
+            let cfg = serve::Config::from_args();
+            client::set_pipe(&cfg.pipe);
+            return match engine::run_machine_ssh_proxy(host, &cfg.pipe) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("kiri machine ssh-proxy: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+    }
     // Uninstalling (contrib/windows/kiri.ps1): docker build's own builder
     // back as it was before Kiri changed it, and nothing else.
     if std::env::args().any(|a| a == "--uninstall-builds") {

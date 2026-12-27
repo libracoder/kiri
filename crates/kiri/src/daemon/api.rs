@@ -209,7 +209,7 @@ fn targets_protected_plugin_container(req: &Request, engine: &Engine, m: &str, p
 
 /// Whether a container's connection may make this request.
 fn container_may(method: &str, path: &str) -> bool {
-    if path == "/kiri/plugins" || path.starts_with("/kiri/plugins/") {
+    if path == "/kiri/plugins" || path.starts_with("/kiri/plugins/") || path.starts_with("/kiri/machines/") {
         return false;
     }
     let kiri = path == "/kiri" || path.starts_with("/kiri/");
@@ -217,8 +217,11 @@ fn container_may(method: &str, path: &str) -> bool {
 }
 
 /// Whether an integrated WSL distro (`Caller::Wsl`) may make this request.
-/// Refuses host-level engine administration, store-migration, and mutating plugin endpoints.
+/// Refuses host-level engine administration, store-migration, machine control, and mutating plugin endpoints.
 fn wsl_may(method: &str, path: &str) -> bool {
+    if path.starts_with("/kiri/machines/") {
+        return false;
+    }
     if (path == "/kiri/plugins" || path.starts_with("/kiri/plugins/")) && !matches!(method, "GET" | "HEAD") {
         return false;
     }
@@ -428,6 +431,63 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("GET", p) if p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/listening")).is_some_and(|id| !id.is_empty()) => {
             let id = p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/listening")).unwrap_or_default();
             return reply(w, engine.listening(id).map(|(tcp, local)| json!({"tcp": tcp, "local": local})), 200);
+        }
+        // Kiri machines (Host-only): read-only port snapshot, on-demand sync, autoports toggle, and live settings/limits update.
+        ("GET", p) if p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/ports")).is_some_and(|id| !id.is_empty()) => {
+            let id = p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/ports")).unwrap_or_default();
+            return reply(w, engine.machine_ports_snapshot(id), 200);
+        }
+        ("POST", p) if p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/ports/sync")).is_some_and(|id| !id.is_empty()) => {
+            let id = p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/ports/sync")).unwrap_or_default();
+            return reply(w, engine.sync_machine_ports(id), 200);
+        }
+        ("POST", p) if p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/autoports")).is_some_and(|id| !id.is_empty()) => {
+            let id = p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/autoports")).unwrap_or_default();
+            let parsed = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("enabled").and_then(Value::as_bool));
+            let Some(enabled) = parsed else {
+                return reply(w, Err(Error::BadRequest("missing boolean `enabled` field".into())), 200);
+            };
+            return reply(w, engine.set_machine_autoports(id, enabled), 200);
+        }
+        ("POST", p) if p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/settings")).is_some_and(|id| !id.is_empty()) => {
+            let id = p.strip_prefix("/kiri/machines/").and_then(|r| r.strip_suffix("/settings")).unwrap_or_default();
+            let v: Value = match serde_json::from_slice::<Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                _ => return reply(w, Err(Error::BadRequest("invalid JSON body".into())), 200),
+            };
+            let cpus = match v.get("cpus") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(x) => match x.as_f64() {
+                    Some(n) => Some(Some(n)),
+                    None => return reply(w, Err(Error::BadRequest("cpus must be a number or null".into())), 200),
+                },
+            };
+            let memory_mb = match v.get("memory_mb") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(x) => match x.as_u64() {
+                    Some(n) => Some(Some(n)),
+                    None => return reply(w, Err(Error::BadRequest("memory_mb must be an integer or null".into())), 200),
+                },
+            };
+            let auto_start = match v.get("auto_start") {
+                None => None,
+                Some(x) => match x.as_bool() {
+                    Some(b) => Some(b),
+                    None => return reply(w, Err(Error::BadRequest("auto_start must be a boolean".into())), 200),
+                },
+            };
+            let autoports = match v.get("autoports") {
+                None => None,
+                Some(x) => match x.as_bool() {
+                    Some(b) => Some(b),
+                    None => return reply(w, Err(Error::BadRequest("autoports must be a boolean".into())), 200),
+                },
+            };
+            return reply(w, engine.update_machine_settings(id, cpus, memory_mb, auto_start, autoports).map(|()| json!({})), 200);
         }
         // Kiri's own: a loopback port reaching a Kubernetes service or pod,
         // for Share. `{"ip": "10.43.0.5", "port": 80}` → `{"port": 50123}`.
@@ -1043,7 +1103,7 @@ fn is_image_reserved_label(key: &str) -> bool {
         || lower.starts_with("com.docker.compose.")
 }
 
-fn is_host_only_control_label(key: &str) -> bool {
+pub(crate) fn is_host_only_control_label(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     matches!(lower.as_str(), "dev.kiri.k8s" | "dev.kiri.machine" | "dev.kiri.builder" | "kiri.plugin")
         || lower.starts_with("dev.kiri.k8s.")
@@ -4981,6 +5041,13 @@ pub(super) fn create_for(req: &Request, engine: &Engine, wsl_distro: Option<&str
 }
 
 fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_distro: Option<String>) -> Result<Value, Error> {
+    if *caller != Caller::Host
+        && req
+            .query("name")
+            .is_some_and(|n| n.trim_start_matches('/').starts_with("machine-"))
+    {
+        return Err(Error::Forbidden("only host callers may create machine-* containers".into()));
+    }
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let image_name = body["Image"].as_str().unwrap_or_default();
     if image_name.is_empty() {
@@ -8882,7 +8949,8 @@ mod tests {
             assert!(routes.iter().any(|(m, p)| (m.as_str(), p.as_str()) == known), "{known:?} not found in route(): {routes:?}");
         }
         for (m, p) in &routes {
-            let open = matches!(m.as_str(), "GET" | "HEAD") || CONTAINER_MAY.contains(&(m.as_str(), p.as_str()));
+            let host_only = p == "/kiri/plugins" || p.starts_with("/kiri/plugins/") || p.starts_with("/kiri/machines/");
+            let open = !host_only && (matches!(m.as_str(), "GET" | "HEAD") || CONTAINER_MAY.contains(&(m.as_str(), p.as_str())));
             assert_eq!(container_may(m, p), open, "{m} {p}");
         }
         assert!(!container_may("PATCH", "/kiri/anything/new"));
@@ -14245,6 +14313,74 @@ mod ps_port_filter_tests {
         super::image_tag(&tag_unused, &engine, "alpine:3.20").unwrap();
         assert!(super::image_inspect(&engine, &unused_id).is_err(), "unused replaced image should be evicted");
         assert!(!engine.store.has_blob(&unused_layer, unused_layer_sz), "unused replaced layer should be freed");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_routes_are_host_only_and_validate_autoports_body() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("kiri-machine-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+
+        let send = |caller: Caller, method: &str, path: &str, body: &str| -> String {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, caller)
+            });
+            client
+                .write_all(
+                    format!(
+                        "{method} {path} HTTP/1.1\r\nHost: d\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            served.join().unwrap().unwrap();
+            got
+        };
+
+        let cases = [
+            ("GET", "/kiri/machines/machine-dev/ports", ""),
+            ("POST", "/kiri/machines/machine-dev/ports/sync", "{}"),
+            ("POST", "/kiri/machines/machine-dev/autoports", r#"{"enabled":false}"#),
+            ("POST", "/kiri/machines/machine-dev/settings", r#"{"cpus":2}"#),
+        ];
+        for (method, path, body) in cases {
+            for caller in [Caller::Container, Caller::Wsl("Ubuntu".into())] {
+                let got = send(caller.clone(), method, path, body);
+                assert!(
+                    got.starts_with("HTTP/1.1 403 "),
+                    "{method} {path} must reject {caller:?}: {got}"
+                );
+            }
+        }
+
+        // Host caller reaches /autoports and gets 400 on missing or non-boolean `enabled`.
+        for bad in ["{}", r#"{"enabled":"no"}"#, "not-json"] {
+            let got = send(Caller::Host, "POST", "/kiri/machines/machine-dev/autoports", bad);
+            assert!(
+                got.starts_with("HTTP/1.1 400 "),
+                "malformed autoports body {bad} must return 400: {got}"
+            );
+        }
+
+        // Non-host callers cannot create or rename containers into the reserved `machine-*` namespace.
+        for caller in [Caller::Container, Caller::Wsl("Ubuntu".into())] {
+            let got = send(caller.clone(), "POST", "/containers/create?name=machine-spoof", r#"{"Image":"alpine"}"#);
+            assert!(got.starts_with("HTTP/1.1 403 "), "create machine-* must reject {caller:?}: {got}");
+            let got_ren = send(caller.clone(), "POST", "/containers/nonexistent/rename?name=machine-spoof", "");
+            assert!(got_ren.starts_with("HTTP/1.1 403 "), "rename to machine-* must reject {caller:?}: {got_ren}");
+        }
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

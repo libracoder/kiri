@@ -935,6 +935,12 @@ fn data_disk(guest_dir: &std::path::Path, configured_gb: Option<u64>) -> io::Res
     let requested = disk::requested_size(configured_gb)?;
     let vm = kiri_image::Store::default_root()?.join("vm");
     std::fs::create_dir_all(&vm)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&vm, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!("kiri: could not tighten permissions on {}: {e}", vm.display());
+        }
+    }
     let disk = vm.join("data.img");
     if !disk.exists() {
         // In a checkout the Intel guest (guest/out/x86_64) shares the one
@@ -951,6 +957,12 @@ fn data_disk(guest_dir: &std::path::Path, configured_gb: Option<u64>) -> io::Res
             let unpack = vm.join("unpack");
             let _ = std::fs::remove_dir_all(&unpack);
             std::fs::create_dir_all(&unpack)?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) = std::fs::set_permissions(&unpack, std::fs::Permissions::from_mode(0o700)) {
+                    eprintln!("kiri: could not tighten permissions on {}: {e}", unpack.display());
+                }
+            }
             let ok = std::process::Command::new("/usr/bin/tar").args(["-xzf"]).arg(&packed).arg("-C").arg(&unpack).status()?.success();
             if !ok {
                 return Err(io::Error::other(format!("could not unpack the data disk template {}", packed.display())));
@@ -958,7 +970,19 @@ fn data_disk(guest_dir: &std::path::Path, configured_gb: Option<u64>) -> io::Res
             std::fs::rename(unpack.join("data.img"), &tmp)?;
             let _ = std::fs::remove_dir_all(&unpack);
         }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+                eprintln!("kiri: could not tighten permissions on {}: {e}", tmp.display());
+            }
+        }
         std::fs::rename(tmp, &disk)?;
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!("kiri: could not tighten permissions on {}: {e}", disk.display());
+        }
     }
     disk::wait_unlocked_and_grow(&disk, requested, disk::DEFAULT_LOCK_TIMEOUT)?;
     Ok(disk)

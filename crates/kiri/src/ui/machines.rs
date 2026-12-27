@@ -1,0 +1,1708 @@
+//! The Machines page backend shared by macOS, Linux (`crates/kiri/src/ui/mod.rs`)
+//! and Windows (`crates/kiri-win/src/engine.rs` via `#[path]`).
+//!
+//! Handles host metadata (`machineinfo`), creating a machine with live download
+//! progress and clear failure reporting (`machinecreate`), live settings updates
+//! and rename (`machineupdate`), and native folder/file picker callbacks
+//! (`picked_folder`, `picked_file`).
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::client;
+
+const LABEL: &str = "dev.kiri.machine";
+const LABEL_DISTRO: &str = "dev.kiri.machine.distro";
+const LABEL_HOME: &str = "dev.kiri.machine.home";
+const LABEL_FOLDER: &str = "dev.kiri.machine.folder";
+const LABEL_SYSTEMD: &str = "dev.kiri.machine.systemd";
+const LABEL_ARCH: &str = "dev.kiri.machine.arch";
+const LABEL_AUTOPORTS: &str = "dev.kiri.machine.autoports";
+const SSH_MARKER: &str = "# Added by Kiri";
+
+const DISTROS: [(&str, &str); 7] = [
+    ("ubuntu", "ubuntu:24.04"),
+    ("debian", "debian:trixie"),
+    ("alpine", "alpine:3.22"),
+    ("fedora", "fedora:44"),
+    ("arch", "archlinux:latest"),
+    ("rocky", "rockylinux:9"),
+    ("opensuse", "opensuse/tumbleweed:latest"),
+];
+
+const WAIT_USER_CMD: &str = "for i in $(seq 1800); do [ -f /run/kiri-ready ] && [ -s /etc/sudoers.d/kiri ] && id -u \"$(cut -d' ' -f1 /etc/sudoers.d/kiri)\" >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1";
+
+pub(crate) fn is_machine_cmd(cmd: &str) -> bool {
+    matches!(cmd, "machineinfo" | "machinecreate" | "machineupdate" | "machineports" | "machinessh" | "machinesetup")
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub(crate) fn container_name(name: &str) -> String {
+    format!("machine-{name}")
+}
+
+fn urlish(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn homes_dir() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/Users"
+    } else if cfg!(target_os = "linux") {
+        "/home"
+    } else {
+        ""
+    }
+}
+
+#[cfg(unix)]
+fn host_user() -> (String, u32, u32) {
+    // SAFETY: getuid/getgid have no preconditions.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    if uid == 0 {
+        return ("root".to_owned(), 0, 0);
+    }
+    let valid_user = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 32
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && !s.starts_with('-')
+    };
+    let from_pw = unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; 4096];
+        let rc = libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast::<libc::c_char>(), buf.len(), &mut res);
+        if rc == 0 && !res.is_null() && !pwd.pw_name.is_null() {
+            std::ffi::CStr::from_ptr(pwd.pw_name).to_str().ok().map(str::to_owned)
+        } else {
+            None
+        }
+    };
+    let name = from_pw
+        .filter(|u| valid_user(u))
+        .or_else(|| std::env::var("USER").ok().filter(|u| valid_user(u)))
+        .unwrap_or_else(|| "user".to_owned());
+    (name, uid, gid)
+}
+
+#[cfg(not(unix))]
+fn host_user() -> (String, u32, u32) {
+    ("root".to_owned(), 0, 0)
+}
+
+fn host_home_for(user: &str) -> String {
+    if user == "root" || cfg!(windows) {
+        "/root".to_owned()
+    } else {
+        format!("{}/{user}", homes_dir())
+    }
+}
+
+fn own_home_for(user: &str) -> String {
+    if user == "root" || cfg!(windows) {
+        "/root".to_owned()
+    } else if cfg!(target_os = "linux") {
+        format!("/var/home/{user}")
+    } else {
+        format!("/home/{user}")
+    }
+}
+
+/// True when `path` is on a FAT/exFAT filesystem that cannot keep Linux
+/// permissions or symlinks.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_fat_fs(path: &Path) -> bool {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    let fstype = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase();
+    matches!(fstype.as_str(), "exfat" | "msdos" | "vfat" | "fat32" | "fat16" | "fat")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_fat_fs(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    matches!(stat.f_type as u64, 0x4d44 | 0x2011_bab0)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_fat_fs(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut vol = [0u16; 260];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) } == 0 {
+        return false;
+    }
+    let mut fs = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            vol.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let len = fs.iter().position(|&c| c == 0).unwrap_or(fs.len());
+    let name = String::from_utf16_lossy(&fs[..len]).to_ascii_lowercase();
+    matches!(name.as_str(), "exfat" | "fat" | "fat32" | "fat16")
+}
+
+/// Pass native paths directly to the daemon so `daemon/binds.rs` applies
+/// the real WSL automount root on Windows (never hardcoding `/mnt/<drive>`).
+fn to_engine_bind_path(path: &str) -> String {
+    path.to_owned()
+}
+
+pub(crate) fn picked_folder(path: Option<PathBuf>, emit: fn(String)) {
+    let ev = match path {
+        Some(p) => {
+            let fat = is_fat_fs(&p);
+            json!({"type": "machinepicked", "kind": "dir", "path": p.to_string_lossy(), "fat": fat})
+        }
+        None => json!({"type": "machinepicked", "kind": "dir", "path": ""}),
+    };
+    emit(ev.to_string());
+}
+
+pub(crate) fn picked_file(path: Option<PathBuf>, emit: fn(String)) {
+    let ev = match path {
+        Some(p) => json!({"type": "machinepicked", "kind": "file", "path": p.to_string_lossy()}),
+        None => json!({"type": "machinepicked", "kind": "file", "path": ""}),
+    };
+    emit(ev.to_string());
+}
+
+pub(crate) fn picked_script(path: Option<PathBuf>, emit: fn(String)) {
+    let ev = match path {
+        Some(p) => json!({"type": "machinepicked", "kind": "script", "path": p.to_string_lossy()}),
+        None => json!({"type": "machinepicked", "kind": "script", "path": ""}),
+    };
+    emit(ev.to_string());
+}
+
+pub(crate) fn handle(cmd: &str, value: &Value, emit: fn(String), refresh: impl FnOnce() + Send + 'static) {
+    match cmd {
+        "machineinfo" => {
+            std::thread::spawn(move || {
+                emit_info(emit);
+                emit_ssh_status(emit);
+            });
+        }
+        "machinecreate" => {
+            let v = value.clone();
+            std::thread::spawn(move || create_machine(v, emit, refresh));
+        }
+        "machineupdate" => {
+            let v = value.clone();
+            std::thread::spawn(move || update_machine(v, emit, refresh));
+        }
+        "machineports" => {
+            let id = value["id"].as_str().unwrap_or("").trim().to_owned();
+            if !id.is_empty() {
+                std::thread::spawn(move || fetch_machine_ports(&id, emit));
+            }
+        }
+        "machinessh" => {
+            let v = value.clone();
+            std::thread::spawn(move || handle_ssh(v, emit));
+        }
+        "machinesetup" => {
+            let v = value.clone();
+            std::thread::spawn(move || retry_setup(v, emit, refresh));
+        }
+        _ => {}
+    }
+}
+
+fn fetch_machine_ports(id: &str, emit: fn(String)) {
+    let Ok(r) = client::request("GET", &format!("/kiri/machines/{}/ports", urlish(id)), None) else { return };
+    if !r.ok() {
+        return;
+    }
+    let v = r.json();
+    emit(
+        json!({
+            "type": "machineports",
+            "id": id,
+            "auto": v["auto"].as_bool().unwrap_or(true),
+            "ports": v["ports"],
+        })
+        .to_string(),
+    );
+}
+
+static SSH_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SSH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+fn kiri_ssh_dir() -> Option<PathBuf> {
+    Some(user_home_dir()?.join(crate::flavor::STATE.get()).join("ssh"))
+}
+
+fn user_ssh_config() -> Option<PathBuf> {
+    Some(user_home_dir()?.join(".ssh").join("config"))
+}
+
+fn ssh_include_line(cfg: &Path) -> String {
+    format!("Include \"{}\" {SSH_MARKER}", cfg.display())
+}
+
+fn read_ssh_config_strict(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+struct SshConfigFileLock {
+    _file: std::fs::File,
+}
+
+impl Drop for SshConfigFileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+fn lock_ssh_config_file(dir: &Path) -> io::Result<SshConfigFileLock> {
+    std::fs::create_dir_all(dir)?;
+    let lock_path = dir.join(".config.lock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        let f = std::fs::OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(&lock_path)?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(SshConfigFileLock { _file: f })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        for _ in 0..80 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(f) => return Ok(SshConfigFileLock { _file: f }),
+                Err(e) if e.raw_os_error() == Some(32) || e.kind() == io::ErrorKind::PermissionDenied => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("another Kiri process is updating SSH config; try again in a moment"))
+    }
+}
+
+fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| {
+            std::fs::read_link(path).map_or_else(
+                |_| path.to_path_buf(),
+                |rel| if rel.is_absolute() { rel } else { path.parent().map_or(rel.clone(), |p| p.join(rel)) },
+            )
+        }),
+        Ok(_) => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        Err(_) => path.to_path_buf(),
+    };
+    let parent = target.parent().ok_or_else(|| io::Error::other("invalid ssh config path"))?;
+    std::fs::create_dir_all(parent)?;
+    let seq = SSH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".kiri-ssh-config-{}-{seq}.tmp", std::process::id()));
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if path == target {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Resolves a machine name to its immutable container ID after validating the
+/// name syntax and confirming `dev.kiri.machine == name`.
+fn resolve_machine_id(name: &str) -> io::Result<String> {
+    if !valid_name(name) {
+        return Err(io::Error::other("a machine name is letters, digits and dashes"));
+    }
+    let r = client::request("GET", &format!("/containers/{}/json", urlish(&container_name(name))), None)?;
+    if !r.ok() {
+        return Err(io::Error::other(r.error()));
+    }
+    let v = r.json();
+    if v["Config"]["Labels"][LABEL].as_str() != Some(name) {
+        return Err(io::Error::other(format!("{name} is not a Kiri machine")));
+    }
+    let id = v["Id"].as_str().unwrap_or_default().trim();
+    if id.is_empty() {
+        return Err(io::Error::other(format!("could not resolve container ID for machine {name}")));
+    }
+    Ok(id.to_owned())
+}
+
+/// Formats a per-machine OpenSSH config with literal `Host <name>.kiri-machine`
+/// blocks (no `%n` wildcard expansion, closing CVE-2023-51385), shell-safe
+/// `ProxyCommand` quoting, `ForwardAgent no`, `ForwardX11 no`, and per-machine
+/// guest user.
+fn render_ssh_config_for(
+    entries: &[(String, String)],
+    exe: &Path,
+    key: &Path,
+    is_windows: bool,
+) -> io::Result<String> {
+    let exe_s = exe.to_string_lossy();
+    let key_s = key.to_string_lossy();
+    for p in [exe_s.as_ref(), key_s.as_ref()] {
+        if p.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+            return Err(io::Error::other("SSH config path contains invalid control characters"));
+        }
+    }
+    let quoted_exe = if is_windows {
+        if exe_s.contains('"') || exe_s.contains('%') {
+            return Err(io::Error::other("Windows executable path contains unsupported characters for OpenSSH ProxyCommand"));
+        }
+        format!("\"{exe_s}\"")
+    } else {
+        let pct_safe = exe_s.replace('%', "%%");
+        format!("'{}'", pct_safe.replace('\'', "'\\''"))
+    };
+    if key_s.contains('"') {
+        return Err(io::Error::other("SSH key path contains quotes"));
+    }
+    let key_escaped = key_s.replace('%', "%%");
+    let known_hosts = if is_windows { "NUL" } else { "/dev/null" };
+
+    let mut body = String::from(
+        "# Managed by Kiri. Connections pass through `kiri machine ssh-proxy`; no SSH port is opened.\n",
+    );
+    for (name, guest_user) in entries {
+        if !valid_name(name) {
+            continue;
+        }
+        let u = if !guest_user.is_empty()
+            && !guest_user.starts_with('-')
+            && guest_user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            guest_user.as_str()
+        } else {
+            continue;
+        };
+        body.push_str(&format!(
+            "\nHost {name}.kiri-machine\n\
+             \x20   User {u}\n\
+             \x20   ProxyCommand {quoted_exe} machine ssh-proxy {name}.kiri-machine\n\
+             \x20   IdentityFile \"{key_escaped}\"\n\
+             \x20   IdentitiesOnly yes\n\
+             \x20   ForwardAgent no\n\
+             \x20   ForwardX11 no\n\
+             \x20   StrictHostKeyChecking no\n\
+             \x20   UserKnownHostsFile {known_hosts}\n\
+             \x20   LogLevel ERROR\n"
+        ));
+    }
+    Ok(body)
+}
+
+fn parse_existing_ssh_users(content: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut cur_host: Option<String> = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Host ") {
+            let h = rest.trim();
+            cur_host = h.strip_suffix(".kiri-machine").filter(|n| valid_name(n)).map(str::to_owned);
+        } else if let Some(rest) = line.strip_prefix("User ")
+            && let Some(ref host) = cur_host
+        {
+            let u = rest.trim();
+            if !u.is_empty()
+                && !u.starts_with('-')
+                && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                map.insert(host.clone(), u.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn list_machine_ssh_entries(
+    default_user: &str,
+    host_uid: u32,
+    existing: &std::collections::BTreeMap<String, String>,
+) -> io::Result<Vec<(String, String)>> {
+    let filters = format!("{{\"label\":[\"{LABEL}\"]}}");
+    let rows = client::get(&format!("/containers/json?all=1&filters={}", urlish(&filters)))?;
+    let mut out = Vec::new();
+    for c in rows.as_array().into_iter().flatten() {
+        let Some(name) = c["Labels"][LABEL].as_str().filter(|n| valid_name(n)) else { continue };
+        let expected = format!("/{}", container_name(name));
+        let name_matches = c["Names"].as_array().is_some_and(|arr| arr.iter().any(|n| n.as_str() == Some(expected.as_str())));
+        if !name_matches {
+            continue;
+        }
+        let id = c["Id"].as_str().unwrap_or_default();
+        let fallback = existing.get(name).map(String::as_str).unwrap_or(default_user);
+        let guest_user = if !id.is_empty() && c["State"].as_str() == Some("running") {
+            client::exec(
+                id,
+                &[
+                    "sh",
+                    "-c",
+                    r#"if [ -s /etc/sudoers.d/kiri ]; then cut -d' ' -f1 /etc/sudoers.d/kiri; else getent passwd "$1" | cut -d: -f1; fi"#,
+                    "--",
+                    &host_uid.to_string(),
+                ],
+            )
+            .ok()
+            .filter(|(code, _)| *code == 0)
+            .and_then(|(_, s)| {
+                let u = s.lines().next().unwrap_or("").trim().to_owned();
+                (!u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))).then_some(u)
+            })
+            .unwrap_or_else(|| fallback.to_owned())
+        } else {
+            fallback.to_owned()
+        };
+        out.push((name.to_owned(), guest_user));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+pub(crate) fn sync_ssh_config_if_enabled() {
+    if ssh_is_enabled() {
+        let _ = set_ssh_enabled(true);
+    }
+}
+
+fn ssh_is_enabled() -> bool {
+    let Some(cfg) = kiri_ssh_dir().map(|d| d.join("config")) else { return false };
+    let Some(user_cfg) = user_ssh_config() else { return false };
+    let Ok(Some(bytes)) = read_ssh_config_strict(&user_cfg) else { return false };
+    let Ok(content) = std::str::from_utf8(&bytes) else { return false };
+    let exact = ssh_include_line(&cfg);
+    content.lines().any(|l| l.trim() == exact)
+}
+
+fn find_code_cli() -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+            "/usr/local/bin/code",
+            "/opt/homebrew/bin/code",
+            "code",
+        ]
+    } else if cfg!(windows) {
+        &["code.cmd", "code"]
+    } else {
+        &["/usr/bin/code", "/usr/local/bin/code", "/snap/bin/code", "code"]
+    };
+    for c in candidates {
+        let p = Path::new(c);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(p.to_path_buf());
+            }
+        } else {
+            let mut cmd = std::process::Command::new(c);
+            cmd.arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            if cmd.status().is_ok_and(|s| s.success()) {
+                return Some(PathBuf::from(c));
+            }
+        }
+    }
+    None
+}
+
+fn emit_ssh_status(emit: fn(String)) {
+    emit(json!({"type": "machinessh", "enabled": ssh_is_enabled(), "hasCode": find_code_cli().is_some()}).to_string());
+}
+
+fn set_ssh_enabled(enable: bool) -> io::Result<()> {
+    let _guard = SSH_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = kiri_ssh_dir().ok_or_else(|| io::Error::other("home folder not found"))?;
+    let _flock = lock_ssh_config_file(&dir)?;
+    let user_cfg = user_ssh_config().ok_or_else(|| io::Error::other("home folder not found"))?;
+    let cfg = dir.join("config");
+    let existing_bytes = read_ssh_config_strict(&user_cfg)?;
+    let existing_str = match existing_bytes {
+        Some(ref b) => Some(std::str::from_utf8(b).map_err(|_| io::Error::other("~/.ssh/config is not valid UTF-8; refusing to modify it"))?),
+        None => None,
+    };
+    let exact = ssh_include_line(&cfg);
+    if enable {
+        std::fs::create_dir_all(&dir)?;
+        let key = dir.join("id_ed25519");
+        if !key.exists() {
+            let mut kg = std::process::Command::new("ssh-keygen");
+            kg.args(["-q", "-t", "ed25519", "-N", "", "-C", "kiri-machine", "-f"]).arg(&key);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                kg.creation_flags(0x08000000);
+            }
+            let st = kg.status()?;
+            if !st.success() {
+                return Err(io::Error::other("ssh-keygen failed to create Kiri's SSH key"));
+            }
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kiri"));
+        let (guest_user, host_uid, _) = host_user();
+        let existing_users = std::fs::read_to_string(&cfg)
+            .map(|s| parse_existing_ssh_users(&s))
+            .unwrap_or_default();
+        match list_machine_ssh_entries(&guest_user, host_uid, &existing_users) {
+            Ok(entries) => {
+                let body = render_ssh_config_for(&entries, &exe, &key, cfg!(windows))?;
+                write_atomic_0600(&cfg, body.as_bytes())?;
+            }
+            Err(_) if cfg.exists() => {
+                // Engine stopped or unreachable: keep existing host entries.
+            }
+            Err(_) => {
+                let body = render_ssh_config_for(&[], &exe, &key, cfg!(windows))?;
+                write_atomic_0600(&cfg, body.as_bytes())?;
+            }
+        }
+        let cur = existing_str.unwrap_or("");
+        if !cur.lines().any(|l| l.trim() == exact) {
+            let updated = if cur.is_empty() { format!("{exact}\n") } else { format!("{exact}\n{cur}") };
+            write_atomic_0600(&user_cfg, updated.as_bytes())?;
+        }
+    } else if let Some(cur) = existing_str {
+        let mut updated = String::with_capacity(cur.len());
+        for line in cur.split_inclusive('\n') {
+            if line.trim_end_matches(&['\r', '\n'][..]).trim() == exact {
+                continue;
+            }
+            updated.push_str(line);
+        }
+        write_atomic_0600(&user_cfg, updated.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Native Windows SSH ProxyCommand handler invoked by `kiri-win.exe machine ssh-proxy <host>`.
+#[cfg(windows)]
+pub(crate) fn run_windows_ssh_proxy(raw_host: &str, pipe: &str) -> io::Result<()> {
+    let name = raw_host.strip_suffix(".kiri-machine").unwrap_or(raw_host);
+    let cid = resolve_machine_id(name)?;
+    let dir = kiri_ssh_dir().ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
+    let pub_path = dir.join("id_ed25519.pub");
+    let pub_key = std::fs::read_to_string(&pub_path)
+        .map_err(|_| io::Error::other("Kiri SSH key not found; enable SSH integration in Machines Settings first"))?
+        .trim()
+        .to_owned();
+    let prep = r#"set -e
+pub="$1"
+if [ ! -x /usr/sbin/sshd ]; then
+  mkdir -p /etc/systemd/system
+  for unit in ssh.service ssh.socket sshd.service sshd.socket; do
+    ln -sf /dev/null "/etc/systemd/system/$unit" 2>/dev/null || true
+    rm -f "/etc/systemd/system/multi-user.target.wants/$unit" "/etc/systemd/system/sockets.target.wants/$unit" 2>/dev/null || true
+  done
+  (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server || apk add -q openssh-server || dnf -y -q install openssh-server || pacman -Sy --noconfirm openssh || zypper -n -q in openssh) >/dev/null 2>&1
+  for unit in ssh.service ssh.socket sshd.service sshd.socket; do
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    systemctl mask "$unit" >/dev/null 2>&1 || true
+  done
+fi
+mkdir -p /run/sshd /run/kiri-ssh
+chmod 755 /run/kiri-ssh
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1
+if [ -s /etc/sudoers.d/kiri ]; then
+  u=$(cut -d' ' -f1 /etc/sudoers.d/kiri)
+  if [ -n "$u" ] && [ -f /etc/shadow ] && awk -F: -v u="$u" '$1==u && ($2=="!" || $2=="!!") {found=1} END{exit !found}' /etc/shadow 2>/dev/null; then
+    usermod -p '*' "$u" 2>/dev/null || {
+      tmp=$(mktemp /etc/shadow.kiri.XXXXXX) && chmod 640 "$tmp" 2>/dev/null && awk -F: -v u="$u" 'BEGIN{OFS=":"} $1==u && ($2=="!" || $2=="!!") {$2="*"} {print}' /etc/shadow > "$tmp" && mv -f "$tmp" /etc/shadow || rm -f "$tmp"
+    } 2>/dev/null || true
+  fi
+fi
+printf '%s\n' "$pub" > /run/kiri-ssh/authorized_keys
+chmod 644 /run/kiri-ssh/authorized_keys"#;
+    let (code, out) = client::exec(&cid, &["sh", "-c", prep, "--", &pub_key])?;
+    if code != 0 {
+        return Err(io::Error::other(format!("could not prepare ssh in {name}: {}", out.trim())));
+    }
+    let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found"))?;
+    let host = format!("npipe://{}", pipe.replace('\\', "/"));
+    let mut cmd = std::process::Command::new(docker);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let status = cmd
+        .args([
+            "--host",
+            &host,
+            "exec",
+            "-i",
+            &cid,
+            "/usr/sbin/sshd",
+            "-i",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "PidFile=none",
+            "-o",
+            "StrictModes=no",
+            "-o",
+            "PasswordAuthentication=no",
+            "-o",
+            "PubkeyAuthentication=yes",
+            "-o",
+            "AuthorizedKeysFile=/run/kiri-ssh/authorized_keys",
+        ])
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("ssh proxy exited with status {:?}", status.code())));
+    }
+    Ok(())
+}
+
+fn handle_ssh(v: Value, emit: fn(String)) {
+    let action = v["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => emit_ssh_status(emit),
+        "enable" | "disable" => {
+            let on = action == "enable";
+            match set_ssh_enabled(on) {
+                Ok(()) => {
+                    emit_ssh_status(emit);
+                    if on && let Some(name) = v["openAfter"].as_str().filter(|s| valid_name(s)) {
+                        let home = v["home"].as_str().unwrap_or("/");
+                        open_vscode(name, home, emit);
+                    }
+                }
+                Err(e) => emit(json!({"type": "machinessh", "enabled": ssh_is_enabled(), "error": e.to_string()}).to_string()),
+            }
+        }
+        "vscode" => {
+            let name = v["name"].as_str().unwrap_or("").trim();
+            let home = v["home"].as_str().unwrap_or("/");
+            if !valid_name(name) {
+                return;
+            }
+            if !ssh_is_enabled() {
+                emit(json!({"type": "machinesshask", "name": name, "home": home}).to_string());
+                return;
+            }
+            sync_ssh_config_if_enabled();
+            open_vscode(name, home, emit);
+        }
+        _ => {}
+    }
+}
+
+fn open_vscode(name: &str, home: &str, emit: fn(String)) {
+    let Some(code) = find_code_cli() else {
+        emit(json!({"type": "machinessh", "enabled": ssh_is_enabled(), "hasCode": false, "error": "VS Code's `code` command was not found. Install VS Code and add `code` to PATH, or connect to SSH host " .to_owned() + name + ".kiri-machine."}).to_string());
+        return;
+    };
+    let remote = format!("ssh-remote+{name}.kiri-machine");
+    let target = if home.starts_with('/') { home } else { "/" };
+    let mut cmd = std::process::Command::new(code);
+    cmd.args(["--remote", &remote, target]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    if let Err(e) = cmd.spawn() {
+        emit(json!({"type": "machinessh", "enabled": ssh_is_enabled(), "error": format!("Couldn't open VS Code: {e}")}).to_string());
+    } else {
+        emit(json!({"type": "machinessh", "enabled": true, "hasCode": true, "opened": name}).to_string());
+    }
+}
+
+fn setup_recipe(recipe: &str, user: &str) -> Option<(&'static str, String)> {
+    let safe_user = if !user.is_empty()
+        && !user.starts_with('-')
+        && user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        user
+    } else {
+        "root"
+    };
+    match recipe {
+        "node" => Some((
+            "Installing Node.js…",
+            format!(
+                "set -e; u=$(cut -d' ' -f1 /etc/sudoers.d/kiri 2>/dev/null || printf '%s' '{safe_user}'); \
+                 if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm; \
+                 elif command -v apk >/dev/null 2>&1; then apk add -q nodejs npm; \
+                 elif command -v dnf >/dev/null 2>&1; then dnf -y -q install nodejs npm; \
+                 elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm nodejs npm; \
+                 elif command -v zypper >/dev/null 2>&1; then zypper -n -q in nodejs npm; \
+                 else echo 'no supported package manager found' >&2; exit 1; fi; \
+                 mkdir -p /opt/kiri-cache/npm && chown -R \"$u\" /opt/kiri-cache/npm; \
+                 mkdir -p /etc/profile.d && printf 'export NPM_CONFIG_CACHE=/opt/kiri-cache/npm\\n' > /etc/profile.d/kiri-node.sh"
+            ),
+        )),
+        "python" => Some((
+            "Installing Python…",
+            format!(
+                "set -e; u=$(cut -d' ' -f1 /etc/sudoers.d/kiri 2>/dev/null || printf '%s' '{safe_user}'); \
+                 if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip python3-venv; \
+                 elif command -v apk >/dev/null 2>&1; then apk add -q python3 py3-pip; \
+                 elif command -v dnf >/dev/null 2>&1; then dnf -y -q install python3 python3-pip; \
+                 elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm python python-pip; \
+                 elif command -v zypper >/dev/null 2>&1; then zypper -n -q in python3 python3-pip; \
+                 else echo 'no supported package manager found' >&2; exit 1; fi; \
+                 mkdir -p /opt/kiri-cache/pip /opt/kiri-cache/python && chown -R \"$u\" /opt/kiri-cache/pip /opt/kiri-cache/python; \
+                 mkdir -p /etc/profile.d && printf 'export PIP_CACHE_DIR=/opt/kiri-cache/pip PYTHONUSERBASE=/opt/kiri-cache/python\\nexport PATH=\"/opt/kiri-cache/python/bin:$PATH\"\\n' > /etc/profile.d/kiri-python.sh"
+            ),
+        )),
+        "rust" => Some((
+            "Installing Rust…",
+            format!(
+                "set -e; u=$(cut -d' ' -f1 /etc/sudoers.d/kiri 2>/dev/null || printf '%s' '{safe_user}'); \
+                 if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl build-essential ca-certificates; \
+                 elif command -v apk >/dev/null 2>&1; then apk add -q curl build-base ca-certificates; \
+                 elif command -v dnf >/dev/null 2>&1; then pkgs='gcc ca-certificates'; command -v curl >/dev/null 2>&1 || pkgs=\"$pkgs curl\"; dnf -y -q install $pkgs; \
+                 elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm curl base-devel ca-certificates; \
+                 elif command -v zypper >/dev/null 2>&1; then zypper -n -q in curl gcc ca-certificates; fi; \
+                 mkdir -p /opt/kiri-rust/cargo /opt/kiri-rust/rustup && chown -R \"$u\" /opt/kiri-rust; \
+                 sudo -u \"$u\" -H env CARGO_HOME=/opt/kiri-rust/cargo RUSTUP_HOME=/opt/kiri-rust/rustup sh -c 'set -e; inst=$(mktemp /tmp/kiri-rustup.XXXXXX); trap \"rm -f \\\"\\$inst\\\"\" EXIT; chmod 700 \"$inst\"; curl --proto =https --tlsv1.2 -fsSL https://sh.rustup.rs -o \"$inst\"; sh \"$inst\" -y --no-modify-path'; \
+                 CARGO_HOME=/opt/kiri-rust/cargo RUSTUP_HOME=/opt/kiri-rust/rustup /opt/kiri-rust/cargo/bin/cargo --version >/dev/null; \
+                 mkdir -p /usr/local/bin; \
+                 for tool in cargo rustc rustup; do \
+                   printf '#!/bin/sh\\nexport CARGO_HOME=/opt/kiri-rust/cargo RUSTUP_HOME=/opt/kiri-rust/rustup\\nexec /opt/kiri-rust/cargo/bin/%s \"$@\"\\n' \"$tool\" > \"/usr/local/bin/$tool\" && chmod 755 \"/usr/local/bin/$tool\"; \
+                 done; \
+                 mkdir -p /etc/profile.d && printf 'export CARGO_HOME=/opt/kiri-rust/cargo RUSTUP_HOME=/opt/kiri-rust/rustup\\nexport PATH=\"/opt/kiri-rust/cargo/bin:$PATH:$HOME/.cargo/bin\"\\n' > /etc/profile.d/kiri-rust.sh"
+            ),
+        )),
+        _ => None,
+    }
+}
+
+fn emit_info(emit: fn(String)) {
+    let (user, uid, _) = host_user();
+    let fallback_cpus = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4);
+    let info = client::get_background("/info").ok();
+    let cpus = info.as_ref().and_then(|i| i["NCPU"].as_u64()).filter(|&n| n > 0).unwrap_or(fallback_cpus);
+    let mem_mb = info
+        .as_ref()
+        .and_then(|i| i["MemTotal"].as_u64())
+        .map(|b| b / (1024 * 1024))
+        .filter(|&m| m >= 256)
+        .unwrap_or(8192);
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    };
+    emit(
+        json!({
+            "type": "machineinfo",
+            "user": user,
+            "uid": uid,
+            "hostHome": host_home_for(&user),
+            "ownHome": own_home_for(&user),
+            "hostDir": homes_dir(),
+            "arch": arch,
+            "cpus": cpus,
+            "memMb": mem_mb,
+        })
+        .to_string(),
+    );
+}
+
+fn emit_progress(emit: fn(String), name: &str, busy: &str, pull: Option<u32>) {
+    emit(json!({"type": "machineprogress", "name": name, "busy": busy, "pull": pull}).to_string());
+}
+
+fn emit_fail(emit: fn(String), name: &str, status: &str, what: &str, why: &str, kind: &str) {
+    emit(
+        json!({
+            "type": "machinefail",
+            "name": name,
+            "s": status,
+            "what": what,
+            "why": why,
+            "kind": kind,
+        })
+        .to_string(),
+    );
+}
+
+fn parse_image_ref(pick: &str) -> (String, String, String) {
+    let resolved: String = if let Some((_, img)) = DISTROS.iter().find(|(d, _)| *d == pick) {
+        (*img).to_owned()
+    } else if let Some((d, ver)) = pick.split_once(':')
+        && !ver.is_empty()
+        && !ver.contains('/')
+        && let Some((_, default_img)) = DISTROS.iter().find(|(name, _)| *name == d)
+    {
+        let repo = default_img.rsplit_once(':').map_or(*default_img, |(r, _)| r);
+        format!("{repo}:{ver}")
+    } else {
+        pick.to_owned()
+    };
+    let image = resolved.as_str();
+    if let Some((repo, digest)) = image.split_once('@').filter(|(_, d)| d.starts_with("sha256:")) {
+        let from = match repo.rsplit_once(':') {
+            Some((r, t)) if !t.contains('/') && !t.is_empty() => r,
+            _ => repo,
+        };
+        return (image.to_owned(), from.to_owned(), digest.to_owned());
+    }
+    let (repo, tag) = match image.rsplit_once(':') {
+        Some((r, t)) if !t.contains('/') && !t.is_empty() => (r, t),
+        _ => (image, "latest"),
+    };
+    (format!("{repo}:{tag}"), repo.to_owned(), tag.to_owned())
+}
+
+fn looks_like_file(pick: &str) -> bool {
+    let lower = pick.to_ascii_lowercase();
+    let drive_prefix = pick.as_bytes().get(1) == Some(&b':') && pick.as_bytes()[0].is_ascii_alphabetic();
+    pick.starts_with("./")
+        || pick.starts_with("../")
+        || pick.starts_with('/')
+        || pick.starts_with("~/")
+        || pick.contains('\\')
+        || drive_prefix
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tar.xz")
+}
+
+fn parse_loaded_image(body: &[u8]) -> Option<String> {
+    for line in String::from_utf8_lossy(body).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(stream) = v["stream"].as_str() else { continue };
+        if let Some(name) = stream.trim().strip_prefix("Loaded image: ")
+            && !name.is_empty()
+        {
+            return Some(name.to_owned());
+        }
+        if let Some(id) = stream.trim().strip_prefix("Loaded image ID: ")
+            && !id.is_empty()
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn load_local_image(path: &Path, machine_name: &str, arch: Option<&str>) -> io::Result<String> {
+    if !path.is_file() {
+        return Err(io::Error::other(format!("File not found: {}", path.display())));
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        return Err(io::Error::other("xz-compressed archives (.tar.xz) are not supported; decompress to .tar, .tar.gz, or .tar.zst first"));
+    }
+    let load_path = match arch.filter(|a| !a.is_empty()) {
+        Some(a) => format!("/images/load?platform={}", urlish(&format!("linux/{a}"))),
+        None => "/images/load".to_owned(),
+    };
+    let loaded = client::post_stream(&load_path, "application/x-tar", |w| {
+        let mut f = std::fs::File::open(path)?;
+        io::copy(&mut f, w)?;
+        Ok(())
+    })?;
+    if loaded.ok() {
+        if let Some(img) = parse_loaded_image(&loaded.body) {
+            return Ok(img);
+        }
+        return Err(io::Error::other("Image archive loaded without reporting an image name or ID."));
+    }
+    let load_err = loaded.error();
+    if !load_err.contains("not an image archive: no manifest.json or index.json") {
+        return Err(io::Error::other(format!("Couldn't load image archive: {load_err}")));
+    }
+    let repo = format!("kiri-machine-{}", machine_name.to_ascii_lowercase());
+    let mut import_path = format!("/images/create?fromSrc=-&repo={}&tag=imported", urlish(&repo));
+    if let Some(a) = arch.filter(|a| !a.is_empty()) {
+        import_path.push_str(&format!("&platform={}", urlish(&format!("linux/{a}"))));
+    }
+    let imported = client::post_stream(&import_path, "application/x-tar", |w| {
+        let mut f = std::fs::File::open(path)?;
+        io::copy(&mut f, w)?;
+        Ok(())
+    })?;
+    if imported.ok() {
+        return Ok(format!("{repo}:imported"));
+    }
+    Err(io::Error::other(format!(
+        "{} could not be imported as a root filesystem: {}",
+        path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
+        imported.error()
+    )))
+}
+
+#[cfg(windows)]
+fn pull_stream(path: &str, on_line: impl FnMut(Value)) -> io::Result<u16> {
+    client::post_lines(path, on_line)
+}
+
+#[cfg(not(windows))]
+fn pull_stream(path: &str, on_line: impl FnMut(Value)) -> io::Result<u16> {
+    client::post_lines_unbounded(path, on_line)
+}
+
+fn extra_mount_target(host_dir: &str) -> String {
+    let leaf = Path::new(host_dir).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let clean: String = leaf.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "/mnt/extra".to_owned()
+    } else {
+        format!("/mnt/{clean}")
+    }
+}
+
+fn classify_error(err: &str, name: &str, image: &str) -> (&'static str, String, String, &'static str) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("no space left") || lower.contains("disk full") || lower.contains("enospc") {
+        return (
+            "Disk full",
+            format!("{name} could not start because Kiri's disk is full"),
+            err.to_owned(),
+            "space",
+        );
+    }
+    if lower.contains("not available") || lower.contains("not connected") || lower.contains("no such file or directory") && lower.contains("drive") {
+        return ("Drive not connected", "The chosen folder isn't available".to_owned(), err.to_owned(), "drive");
+    }
+    if lower.contains("pull") || lower.contains("download") || lower.contains("connection") || lower.contains("dns") || lower.contains("eof") || lower.contains("timed out") {
+        return (
+            "Download stopped",
+            format!("The image {image} didn't finish downloading"),
+            err.to_owned(),
+            "download",
+        );
+    }
+    ("Create failed", format!("Couldn't create {name}"), err.to_owned(), "other")
+}
+
+fn create_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
+    let name = v["name"].as_str().unwrap_or("").trim().to_owned();
+    let distro = v["distro"].as_str().unwrap_or("ubuntu").trim().to_owned();
+    let raw_image = v["image"].as_str().unwrap_or("").trim().to_owned();
+    let home_kind = v["home"].as_str().unwrap_or("host").trim().to_owned();
+    let mut folder = v["folder"].as_str().unwrap_or("").trim().to_owned();
+    let mut drive = v["drive"].as_str().unwrap_or("").trim().to_owned();
+    let systemd = v["systemd"] == true && distro != "alpine";
+    let intel = v["intel"] == true;
+    let cpus = v["cpus"].as_f64();
+    let mem_mb = v["memmb"].as_u64();
+    let auto_start = v["auto"].as_bool().unwrap_or(true);
+    let recipe = v["recipe"].as_str().unwrap_or("").trim().to_owned();
+    let setup_script = v["setupScript"].as_str().unwrap_or("").trim().to_owned();
+
+    if !valid_name(&name) {
+        emit_fail(emit, &name, "Create failed", "Invalid machine name", "Use letters, numbers and dashes only.", "other");
+        return;
+    }
+    if !matches!(home_kind.as_str(), "host" | "local" | "folder") {
+        emit_fail(emit, &name, "Create failed", "Invalid home folder mode", "Home mode must be host, local, or folder.", "other");
+        return;
+    }
+    if let Some(c) = cpus
+        && (!c.is_finite() || !(0.1..=1024.0).contains(&c))
+    {
+        emit_fail(emit, &name, "Create failed", "Invalid CPU limit", "CPU limit must be between 0.1 and 1024.", "other");
+        return;
+    }
+    let mem_bytes = match mem_mb {
+        Some(m) => match m.checked_mul(1024 * 1024).filter(|&b| m >= 128 && b <= i64::MAX as u64) {
+            Some(b) => Some(b),
+            None => {
+                emit_fail(emit, &name, "Create failed", "Invalid memory limit", "Memory limit must be at least 128 MB and within representable bounds.", "other");
+                return;
+            }
+        },
+        None => None,
+    };
+
+    if home_kind == "folder" {
+        if folder.is_empty() {
+            emit_fail(emit, &name, "Drive not connected", "Choose a home folder first", "Pick a folder on this computer or an external drive.", "drive");
+            return;
+        }
+        let p = Path::new(&folder);
+        if !p.is_dir() {
+            emit_fail(
+                emit,
+                &name,
+                "Drive not connected",
+                &format!("{} isn't connected", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone())),
+                &format!("This machine's home folder is {folder}. Connect the drive and start it again. Nothing was changed."),
+                "drive",
+            );
+            return;
+        }
+        if is_fat_fs(p) {
+            emit_fail(
+                emit,
+                &name,
+                "Unsupported drive",
+                "This drive is exFAT or FAT",
+                "It can't keep Linux permissions or links, so it can't be the home folder. Keep home in the machine and add this folder instead.",
+                "other",
+            );
+            return;
+        }
+        if let Ok(abs) = std::fs::canonicalize(p) {
+            folder = abs.to_string_lossy().into_owned();
+        }
+    }
+    if !drive.is_empty() {
+        let p = Path::new(&drive);
+        if !p.is_dir() {
+            emit_fail(
+                emit,
+                &name,
+                "Drive not connected",
+                "Extra folder isn't connected",
+                &format!("The folder {drive} isn't available. Connect the drive and try again."),
+                "drive",
+            );
+            return;
+        }
+        if let Ok(abs) = std::fs::canonicalize(p) {
+            drive = abs.to_string_lossy().into_owned();
+        }
+    }
+
+    let arch = if intel { Some("amd64") } else { None };
+    let pick = if !raw_image.is_empty() { raw_image.clone() } else { distro.clone() };
+
+    let resolved_image = if !raw_image.is_empty() && looks_like_file(&raw_image) {
+        emit_progress(emit, &name, "Loading image…", None);
+        match load_local_image(Path::new(&raw_image), &name, arch) {
+            Ok(img) => img,
+            Err(e) => {
+                emit_fail(emit, &name, "Couldn't open file", "Couldn't load the image file", &e.to_string(), "other");
+                return;
+            }
+        }
+    } else {
+        let (full, from_image, tag) = parse_image_ref(&pick);
+        let inspect_path = format!("/images/{}/json", urlish(&full));
+        let needs_pull = match client::request("GET", &inspect_path, None) {
+            Ok(r) if r.status == 200 => {
+                let want = arch.map(|a| a.strip_prefix("linux/").unwrap_or(a));
+                let got = r.json()["Architecture"].as_str().map(str::to_owned);
+                match (want, got.as_deref()) {
+                    (Some(w), Some(g)) if !g.is_empty() && w != g => true,
+                    _ => false,
+                }
+            }
+            Ok(r) if r.status == 404 => true,
+            Ok(r) => {
+                let msg = r.error();
+                let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                emit_fail(emit, &name, s, &what, &why, kind);
+                return;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                emit_fail(emit, &name, s, &what, &why, kind);
+                return;
+            }
+        };
+        if !needs_pull {
+            full
+        } else {
+            emit_progress(emit, &name, "Downloading 0%", Some(0));
+            let mut pull_path = format!("/images/create?fromImage={}&tag={}", urlish(&from_image), urlish(&tag));
+            if let Some(a) = arch {
+                pull_path.push_str(&format!("&platform={}", urlish(&format!("linux/{a}"))));
+            }
+            let mut layers: HashMap<String, (u64, u64)> = HashMap::new();
+            let mut last_pct: u32 = 0;
+            let mut pull_err: Option<String> = None;
+            let res = pull_stream(&pull_path, |ev| {
+                if let Some(e) = ev["error"].as_str() {
+                    pull_err = Some(e.to_owned());
+                    return;
+                }
+                let id = ev["id"].as_str().unwrap_or("");
+                if !id.is_empty()
+                    && let Some(detail) = ev["progressDetail"].as_object()
+                {
+                    let cur = detail.get("current").and_then(Value::as_u64).unwrap_or(0);
+                    let tot = detail.get("total").and_then(Value::as_u64).unwrap_or(0);
+                    if tot > 0 {
+                        layers.insert(id.to_owned(), (cur.min(tot), tot));
+                        let (sum_cur, sum_tot) = layers.values().fold((0u64, 0u64), |(c, t), (a, b)| (c + a, t + b));
+                        if sum_tot > 0 {
+                            let pct = ((sum_cur * 100) / sum_tot).min(99) as u32;
+                            if pct > last_pct {
+                                last_pct = pct;
+                                emit_progress(emit, &name, &format!("Downloading {pct}%"), Some(pct));
+                            }
+                        }
+                    }
+                }
+            });
+            match res {
+                Ok(code) if (200..300).contains(&code) && pull_err.is_none() => full,
+                Ok(_) => {
+                    let msg = pull_err.unwrap_or_else(|| format!("Failed to download {full}"));
+                    let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                    emit_fail(emit, &name, s, &what, &why, kind);
+                    return;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                    emit_fail(emit, &name, s, &what, &why, kind);
+                    return;
+                }
+            }
+        }
+    };
+
+    emit_progress(emit, &name, "Setting up…", None);
+    let (user, uid, gid) = host_user();
+    let homes = homes_dir();
+    let target_home = if home_kind == "host" && !cfg!(windows) {
+        host_home_for(&user)
+    } else {
+        own_home_for(&user)
+    };
+    let make_local = if home_kind == "local" { "1" } else { "0" };
+    let force_home = if home_kind == "host" && !cfg!(windows) { "0" } else { "1" };
+    let want_systemd = if systemd { "1" } else { "0" };
+    let init = r#"set -e
+u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"
+if ! id -u "$u" >/dev/null 2>&1; then
+  old=$(getent passwd "$uid" | cut -d: -f1 || true)
+  oldhome=$(getent passwd "$uid" | cut -d: -f6 || true)
+  if [ -n "$homes" ]; then
+    case "$oldhome" in /|"$homes"|"$homes"/*) oldhome= ;; esac
+  else
+    case "$oldhome" in /) oldhome= ;; esac
+  fi
+  if [ "$forcehome" = "1" ] || [ -z "$old" ] || [ -z "$oldhome" ] || [ ! -d "$oldhome" ]; then
+    getent group "$gid" >/dev/null 2>&1 || groupadd -g "$gid" "$u" 2>/dev/null || addgroup -g "$gid" "$u" 2>/dev/null || true
+    g=$(getent group "$gid" | cut -d: -f1 || true)
+    if [ -n "$old" ]; then
+      if command -v usermod >/dev/null 2>&1; then
+        usermod -l "$u" -d "$thome" "$old" 2>/dev/null || { [ "$forcehome" = "1" ] && { echo "could not rename user $old to $u" >&2; exit 1; } || true; }
+      elif [ -f /etc/passwd ]; then
+        tmp=$(mktemp /etc/passwd.kiri.XXXXXX) && chmod 644 "$tmp" && awk -F: -v old="$old" -v u="$u" -v h="$thome" 'BEGIN{OFS=":"} $1==old {$1=u; if (h!="") $6=h} {print}' /etc/passwd > "$tmp" && mv -f "$tmp" /etc/passwd || { rm -f "$tmp"; exit 1; }
+        if [ -f /etc/shadow ]; then
+          tmps=$(mktemp /etc/shadow.kiri.XXXXXX) && chmod 640 "$tmps" 2>/dev/null && awk -F: -v old="$old" -v u="$u" 'BEGIN{OFS=":"} $1==old {$1=u} {print}' /etc/shadow > "$tmps" && mv -f "$tmps" /etc/shadow || { rm -f "$tmps"; exit 1; }
+        fi
+      elif [ "$forcehome" = "1" ]; then
+        echo "could not rename user $old to $u" >&2; exit 1
+      fi
+    else
+      useradd -M -u "$uid" -g "${g:-$gid}" -d "$thome" -s /bin/sh "$u" 2>/dev/null || adduser -D -H -u "$uid" -G "${g:-$u}" -h "$thome" "$u" 2>/dev/null || {
+        [ "$forcehome" = "1" ] && { echo "could not create user $u for forced home" >&2; exit 1; } || true
+      }
+    fi
+  fi
+elif [ "$forcehome" = "1" ]; then
+  curuid=$(id -u "$u" 2>/dev/null || true)
+  curhome=$(getent passwd "$u" | cut -d: -f6 || true)
+  if [ "$curuid" != "$uid" ] || { [ -n "$thome" ] && [ "$curhome" != "$thome" ]; }; then
+    if [ "$curuid" != "$uid" ]; then
+      if [ -f /etc/passwd ]; then
+        awk -F: -v u="$u" -v uid="$uid" '$3==uid && $1!=u {exit 1}' /etc/passwd || { echo "uid $uid is already owned" >&2; exit 1; }
+      else
+        echo "/etc/passwd not found; cannot verify uid $uid ownership" >&2; exit 1
+      fi
+    fi
+    if command -v usermod >/dev/null 2>&1; then
+      usermod -u "$uid" -d "$thome" "$u"
+    elif [ -f /etc/passwd ]; then
+      tmp=$(mktemp /etc/passwd.kiri.XXXXXX) && chmod 644 "$tmp" && awk -F: -v u="$u" -v uid="$uid" -v h="$thome" 'BEGIN{OFS=":"} $1==u {$3=uid; if (h!="") $6=h} {print}' /etc/passwd > "$tmp" && mv -f "$tmp" /etc/passwd || { rm -f "$tmp"; exit 1; }
+    else
+      echo "could not update user $u home/uid" >&2; exit 1
+    fi
+  fi
+fi
+if [ "$forcehome" = "1" ]; then
+  curuid=$(id -u "$u" 2>/dev/null || true)
+  curhome=$(getent passwd "$u" | cut -d: -f6 || true)
+  [ "$curuid" = "$uid" ] && { [ -z "$thome" ] || [ "$curhome" = "$thome" ]; } || { echo "could not configure user $u (uid=$uid home=$thome)" >&2; exit 1; }
+fi
+if [ "$mklocal" = "1" ]; then
+  mkdir -p "$thome"
+  chown "$uid:$gid" "$thome"
+fi
+final="$u"
+id -u "$u" >/dev/null 2>&1 || final=$(getent passwd "$uid" | cut -d: -f1 || true)
+final="${final:-$u}"
+if [ -f /etc/shadow ] && awk -F: -v u="$final" '$1==u && ($2=="!" || $2=="!!") {found=1} END{exit !found}' /etc/shadow 2>/dev/null; then
+  usermod -p '*' "$final" 2>/dev/null || {
+    tmp=$(mktemp /etc/shadow.kiri.XXXXXX) && chmod 640 "$tmp" 2>/dev/null && awk -F: -v u="$final" 'BEGIN{OFS=":"} $1==u && ($2=="!" || $2=="!!") {$2="*"} {print}' /etc/shadow > "$tmp" && mv -f "$tmp" /etc/shadow || rm -f "$tmp"
+  } 2>/dev/null || true
+fi
+mkdir -p /etc/sudoers.d && printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$final" > /etc/sudoers.d/kiri && chmod 440 /etc/sudoers.d/kiri
+if ! command -v sudo >/dev/null 2>&1; then
+  (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo || apk add -q sudo || dnf -y -q install sudo || pacman -Sy --noconfirm sudo || zypper -n -q in sudo) >/dev/null 2>&1 || true
+fi
+command -v sudo >/dev/null 2>&1 || echo 'warning: could not install sudo in machine' >&2
+if [ "$wantsys" = "1" ]; then
+  if [ ! -x /lib/systemd/systemd ] && [ ! -x /usr/lib/systemd/systemd ]; then
+    (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv dbus || dnf -y -q install systemd || pacman -Sy --noconfirm systemd || zypper -n -q in systemd) >/dev/null 2>&1 || true
+  fi
+  for i in /lib/systemd/systemd /usr/lib/systemd/systemd; do
+    if [ -x "$i" ]; then
+      touch /run/kiri-ready
+      exec "$i"
+    fi
+  done
+  echo 'no systemd for this distro' >&2
+  exit 1
+fi
+touch /run/kiri-ready
+trap 'exit 0' TERM INT
+while :; do sleep 3600 & wait $!; done"#;
+
+    // For host and local home modes on Unix, bind only the current user's host
+    // home directory (never all of `/Users` or `/home` for non-root users) so
+    // host folders remain reachable beside a local home (#976) without exposing
+    // other local users' homes. Custom home folders and extra folders use strict
+    // HostConfig.Mounts so missing drives fail instead of creating empty replacements.
+    let mut binds: Vec<String> = Vec::new();
+    let mut mounts: Vec<Value> = Vec::new();
+    if matches!(home_kind.as_str(), "host" | "local") && !homes.is_empty() {
+        if user == "root" {
+            binds.push(format!("{homes}:{homes}"));
+        } else {
+            let hh = host_home_for(&user);
+            binds.push(format!("{hh}:{hh}"));
+        }
+    }
+    if home_kind == "folder" && !folder.is_empty() {
+        mounts.push(json!({"Type": "bind", "Source": to_engine_bind_path(&folder), "Target": target_home}));
+    }
+    if !drive.is_empty() {
+        mounts.push(json!({"Type": "bind", "Source": to_engine_bind_path(&drive), "Target": extra_mount_target(&drive)}));
+    }
+
+    let mut labels = serde_json::Map::new();
+    labels.insert(LABEL.to_owned(), name.as_str().into());
+    labels.insert(LABEL_DISTRO.to_owned(), distro.as_str().into());
+    labels.insert(
+        LABEL_HOME.to_owned(),
+        match home_kind.as_str() {
+            "folder" => folder.as_str().into(),
+            "local" => "local".into(),
+            _ => "host".into(),
+        },
+    );
+    if !drive.is_empty() {
+        labels.insert(LABEL_FOLDER.to_owned(), drive.as_str().into());
+    }
+    if systemd {
+        labels.insert(LABEL_SYSTEMD.to_owned(), "1".into());
+    }
+    if let Some(a) = arch {
+        labels.insert(LABEL_ARCH.to_owned(), a.into());
+    }
+    labels.insert(LABEL_AUTOPORTS.to_owned(), "on".into());
+
+    let mut host_config = json!({
+        "Binds": binds,
+        "RestartPolicy": {"Name": if auto_start { "unless-stopped" } else { "no" }},
+        "CapAdd": ["NET_ADMIN", "SYS_PTRACE"],
+    });
+    if !mounts.is_empty() {
+        host_config["Mounts"] = json!(mounts);
+    }
+    if let Some(c) = cpus {
+        host_config["NanoCpus"] = json!((c * 1_000_000_000.0).round() as i64);
+    }
+    if let Some(bytes) = mem_bytes {
+        host_config["Memory"] = json!(bytes);
+    }
+    let mut body = json!({
+        "Image": resolved_image,
+        "Entrypoint": [],
+        "User": "0:0",
+        "Cmd": ["/bin/sh", "-c", init, "--", user, uid.to_string(), gid.to_string(), target_home, homes, make_local, want_systemd, force_home],
+        "Hostname": name,
+        "Labels": labels,
+        "HostConfig": host_config,
+    });
+    if systemd {
+        body["StopSignal"] = "SIGRTMIN+3".into();
+        body["Env"] = json!(["container=docker"]);
+        body["HostConfig"]["Privileged"] = true.into();
+        body["HostConfig"]["Tmpfs"] = json!({"/run": "exec", "/run/lock": "", "/tmp": "exec"});
+    }
+
+    let cname = container_name(&name);
+    let mut create_path = format!("/containers/create?name={}", urlish(&cname));
+    if let Some(a) = arch {
+        create_path.push_str(&format!("&platform={}", urlish(&format!("linux/{a}"))));
+    }
+    let cid = match client::request("POST", &create_path, Some(&body)) {
+        Ok(r) if r.ok() => {
+            let id = r.json()["Id"].as_str().unwrap_or("").trim().to_owned();
+            if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                emit_fail(emit, &name, "Create failed", &format!("Couldn't create {name}"), "daemon returned invalid container ID", "create");
+                return;
+            }
+            id
+        }
+        Ok(r) => {
+            let msg = r.error();
+            let (s, what, why, kind) = classify_error(&msg, &name, &resolved_image);
+            emit_fail(emit, &name, s, &what, &why, kind);
+            return;
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let (s, what, why, kind) = classify_error(&msg, &name, &resolved_image);
+            emit_fail(emit, &name, s, &what, &why, kind);
+            return;
+        }
+    };
+    match client::request("POST", &format!("/containers/{}/start", urlish(&cid)), None) {
+        Ok(r) if r.ok() || r.status == 304 => {}
+        Ok(r) => {
+            let msg = r.error();
+            let (s, what, why, kind) = classify_error(&msg, &name, &resolved_image);
+            emit_fail(emit, &name, s, &what, &why, kind);
+            refresh();
+            return;
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let (s, what, why, kind) = classify_error(&msg, &name, &resolved_image);
+            emit_fail(emit, &name, s, &what, &why, kind);
+            refresh();
+            return;
+        }
+    }
+    match client::exec(&cid, &["sh", "-c", WAIT_USER_CMD]) {
+        Ok((0, _)) => {}
+        Ok((code, out)) => {
+            let why = if out.trim().is_empty() {
+                format!("Machine initialization did not finish (exit {code}). Check logs for details.")
+            } else {
+                out.trim().to_owned()
+            };
+            emit_fail(emit, &name, "Setup failed", &format!("{name} didn't finish setting up"), &why, "setup");
+            refresh();
+            return;
+        }
+        Err(e) => {
+            emit_fail(emit, &name, "Setup failed", &format!("{name} didn't finish setting up"), &e.to_string(), "setup");
+            refresh();
+            return;
+        }
+    }
+    if !run_machine_setup(&cid, &name, &recipe, &setup_script, &user, emit) {
+        sync_ssh_config_if_enabled();
+        refresh();
+        return;
+    }
+    sync_ssh_config_if_enabled();
+    refresh();
+    emit(json!({"type": "machineready", "name": name}).to_string());
+}
+
+fn run_machine_setup(cname: &str, name: &str, recipe: &str, setup_script: &str, user: &str, emit: fn(String)) -> bool {
+    let setup_work: Option<(String, String, bool)> = if recipe == "file" && !setup_script.is_empty() {
+        match std::fs::read_to_string(setup_script) {
+            Ok(body) => {
+                let leaf = Path::new(setup_script).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "setup.sh".to_owned());
+                Some((format!("Running {leaf}…"), body.replace("\r\n", "\n").replace('\r', "\n"), true))
+            }
+            Err(e) => {
+                emit_fail(emit, name, "Setup failed", "Couldn't read setup script", &e.to_string(), "setup");
+                return false;
+            }
+        }
+    } else if !recipe.is_empty() {
+        setup_recipe(recipe, user).map(|(l, s)| (l.to_owned(), s, false))
+    } else {
+        None
+    };
+    if let Some((label, script, is_user_script)) = setup_work {
+        emit_progress(emit, name, &label, None);
+        let res = if is_user_script {
+            let runner = r#"set -e
+f=$(mktemp /tmp/kiri-setup.XXXXXX)
+trap 'rm -f "$f"' EXIT
+chmod 700 "$f"
+printf '%s\n' "$1" > "$f"
+if head -n1 "$f" | grep -q '^#!'; then "$f"; else sh "$f"; fi"#;
+            client::exec(cname, &["sh", "-c", runner, "--", &script])
+        } else {
+            client::exec(cname, &["sh", "-c", &script])
+        };
+        match res {
+            Ok((0, _)) => {}
+            Ok((code, out)) => {
+                let why = if out.trim().is_empty() { format!("Setup exited with code {code}.") } else { out.trim().to_owned() };
+                emit_fail(emit, name, "Setup failed", &format!("{name} started, but setup failed"), &why, "setup");
+                return false;
+            }
+            Err(e) => {
+                emit_fail(emit, name, "Setup failed", &format!("{name} started, but setup failed"), &e.to_string(), "setup");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn retry_setup(v: Value, emit: fn(String), refresh: impl FnOnce()) {
+    let name = v["name"].as_str().unwrap_or("").trim().to_owned();
+    let recipe = v["recipe"].as_str().unwrap_or("").trim().to_owned();
+    let setup_script = v["setupScript"].as_str().unwrap_or("").trim().to_owned();
+    if !valid_name(&name) {
+        return;
+    }
+    let cid = match resolve_machine_id(&name) {
+        Ok(id) => id,
+        Err(e) => {
+            emit_fail(emit, &name, "Setup failed", &format!("{name} is not a Kiri machine"), &e.to_string(), "setup");
+            return;
+        }
+    };
+    let (user, _, _) = host_user();
+    match client::request("POST", &format!("/containers/{}/start", urlish(&cid)), None) {
+        Ok(r) if r.ok() || r.status == 304 => {}
+        Ok(r) => {
+            emit_fail(emit, &name, "Setup failed", &format!("{name} could not be started"), &r.error(), "setup");
+            refresh();
+            return;
+        }
+        Err(e) => {
+            emit_fail(emit, &name, "Setup failed", &format!("{name} could not be started"), &e.to_string(), "setup");
+            refresh();
+            return;
+        }
+    }
+    match client::exec(&cid, &["sh", "-c", WAIT_USER_CMD]) {
+        Ok((0, _)) => {}
+        Ok((code, out)) => {
+            let why = if out.trim().is_empty() {
+                format!("Machine initialization did not finish (exit {code}).")
+            } else {
+                out.trim().to_owned()
+            };
+            emit_fail(emit, &name, "Setup failed", &format!("{name} didn't finish setting up"), &why, "setup");
+            refresh();
+            return;
+        }
+        Err(e) => {
+            emit_fail(emit, &name, "Setup failed", &format!("{name} didn't finish setting up"), &e.to_string(), "setup");
+            refresh();
+            return;
+        }
+    }
+    if run_machine_setup(&cid, &name, &recipe, &setup_script, &user, emit) {
+        sync_ssh_config_if_enabled();
+        refresh();
+        emit(json!({"type": "machineready", "name": name}).to_string());
+    } else {
+        refresh();
+    }
+}
+
+fn update_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
+    let id = v["id"].as_str().unwrap_or("").trim().to_owned();
+    let old_name = v["oldName"].as_str().unwrap_or("").trim().to_owned();
+    let new_name = v["name"].as_str().unwrap_or(&old_name).trim().to_owned();
+    if id.is_empty() || !valid_name(&old_name) || !valid_name(&new_name) {
+        emit(json!({"type": "machineupdated", "oldName": old_name, "error": "Use letters, numbers and dashes only."}).to_string());
+        return;
+    }
+
+    let mut body = serde_json::Map::new();
+    if let Some(c) = v.get("cpus") {
+        body.insert("cpus".to_owned(), c.clone());
+    }
+    if let Some(m) = v.get("memmb") {
+        body.insert("memory_mb".to_owned(), m.clone());
+    }
+    if let Some(auto) = v.get("auto").and_then(Value::as_bool) {
+        body.insert("auto_start".to_owned(), json!(auto));
+    }
+    if let Some(autoports) = v.get("autoports").and_then(Value::as_bool) {
+        body.insert("autoports".to_owned(), json!(autoports));
+    }
+
+    let had_settings = !body.is_empty();
+    if had_settings {
+        match client::request("POST", &format!("/kiri/machines/{}/settings", urlish(&id)), Some(&Value::Object(body))) {
+            Ok(r) if r.ok() => {}
+            Ok(r) => {
+                emit(json!({"type": "machineupdated", "oldName": old_name, "error": r.error()}).to_string());
+                return;
+            }
+            Err(e) => {
+                emit(json!({"type": "machineupdated", "oldName": old_name, "error": e.to_string()}).to_string());
+                return;
+            }
+        }
+    }
+
+    if new_name != old_name {
+        if !had_settings {
+            match client::request("GET", &format!("/containers/{}/json", urlish(&id)), None) {
+                Ok(r) if r.ok() => {
+                    if r.json()["Config"]["Labels"][LABEL].as_str().is_none() {
+                        emit(json!({"type": "machineupdated", "oldName": old_name, "error": "not a Kiri machine"}).to_string());
+                        return;
+                    }
+                }
+                Ok(r) => {
+                    emit(json!({"type": "machineupdated", "oldName": old_name, "error": r.error()}).to_string());
+                    return;
+                }
+                Err(e) => {
+                    emit(json!({"type": "machineupdated", "oldName": old_name, "error": e.to_string()}).to_string());
+                    return;
+                }
+            }
+        }
+        let next_cname = container_name(&new_name);
+        match client::request("POST", &format!("/containers/{}/rename?name={}", urlish(&id), urlish(&next_cname)), None) {
+            Ok(r) if r.ok() => {
+                sync_ssh_config_if_enabled();
+            }
+            Ok(r) => {
+                emit(json!({"type": "machineupdated", "oldName": old_name, "error": r.error()}).to_string());
+                return;
+            }
+            Err(e) => {
+                emit(json!({"type": "machineupdated", "oldName": old_name, "error": e.to_string()}).to_string());
+                return;
+            }
+        }
+    }
+
+    refresh();
+    emit(json!({"type": "machineupdated", "oldName": old_name, "name": new_name}).to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_image_ref_resolves_distros_and_versions() {
+        assert_eq!(parse_image_ref("ubuntu"), ("ubuntu:24.04".into(), "ubuntu".into(), "24.04".into()));
+        assert_eq!(parse_image_ref("ubuntu:26.04"), ("ubuntu:26.04".into(), "ubuntu".into(), "26.04".into()));
+        assert_eq!(parse_image_ref("fedora"), ("fedora:44".into(), "fedora".into(), "44".into()));
+        assert_eq!(parse_image_ref("rocky:10"), ("rockylinux:10".into(), "rockylinux".into(), "10".into()));
+        assert_eq!(parse_image_ref("node:22"), ("node:22".into(), "node".into(), "22".into()));
+    }
+
+    #[test]
+    fn looks_like_file_recognizes_paths_and_archives() {
+        assert!(looks_like_file("./box.tar"));
+        assert!(looks_like_file("/tmp/rootfs.tar.gz"));
+        assert!(looks_like_file("C:\\Users\\ada\\box.tgz"));
+        assert!(!looks_like_file("ubuntu:24.04"));
+        assert!(!looks_like_file("ghcr.io/org/box:latest"));
+    }
+
+    #[test]
+    fn classify_error_maps_disk_full_and_download() {
+        assert_eq!(classify_error("no space left on device", "db", "alpine:3.22").3, "space");
+        assert_eq!(classify_error("connection reset during pull", "dev", "ubuntu:24.04").3, "download");
+    }
+
+    #[test]
+    fn valid_name_rejects_bad_machine_names() {
+        assert!(valid_name("dev"));
+        assert!(valid_name("kernel-build-2"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("-bad"));
+        assert!(!valid_name("bad_name"));
+    }
+
+    #[test]
+    fn rust_recipe_passes_env_to_cargo_check_and_ssh_parser_preserves_users() {
+        let (_, rust) = setup_recipe("rust", "alice").expect("rust recipe");
+        assert!(
+            rust.contains("CARGO_HOME=/opt/kiri-rust/cargo RUSTUP_HOME=/opt/kiri-rust/rustup /opt/kiri-rust/cargo/bin/cargo --version >/dev/null"),
+            "{rust}"
+        );
+        let parsed = parse_existing_ssh_users(
+            "# Managed by Kiri\n\nHost box1.kiri-machine\n    User ubuntu\n",
+        );
+        assert_eq!(parsed.get("box1").map(String::as_str), Some("ubuntu"));
+    }
+}

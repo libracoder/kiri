@@ -21,6 +21,8 @@
 const ICONS_JS: &str = include_str!("icons.js");
 /// The languages and the first start's language step, which both pages show.
 const LANGSTEP_JS: &str = include_str!("langstep.js");
+/// The Machines page runtime for the window (list, create, detail, settings).
+const MACHINES_JS: &str = include_str!("machines.js");
 /// The plugin runtime for the window (places A–N, settings, manager, prompt).
 const PLUGINS_JS: &str = include_str!("plugins.js");
 const XTERM_CSS: &str = include_str!("xterm/xterm.css");
@@ -43,6 +45,7 @@ pub fn page(index: &str, lang: Option<&str>) -> String {
     let page = without_indent(&without_js_comment_lines(&without_css_comments(index)))
         .replacen("/*ICONS*/", ICONS_JS, 1)
         .replacen("/*LANGSTEP*/", LANGSTEP_JS, 1)
+        .replacen("/*MACHINES_JS*/", MACHINES_JS, 1)
         .replacen("/*PLUGINS_JS*/", PLUGINS_JS, 1)
         .replacen("/*XTERM_CSS*/", XTERM_CSS, 1)
         .replacen("/*XTERM_JS*/", &js, 1)
@@ -609,7 +612,7 @@ mod tests {
     fn every_placeholder_is_filled_once_and_the_page_stays_a_sane_size() {
         let units = |s: &str| s.encode_utf16().count();
         let page = super::page(include_str!("index.html"), None);
-        for p in ["/*ICONS*/", "/*LANGSTEP*/", "/*PLUGINS_JS*/", "/*XTERM_CSS*/", "/*XTERM_JS*/", "/*CONFETTI_JS*/", "/*LANG*/", "/*STRINGS*/", "/*SCRIPT_HASHES*/"] {
+        for p in ["/*ICONS*/", "/*LANGSTEP*/", "/*MACHINES_JS*/", "/*PLUGINS_JS*/", "/*XTERM_CSS*/", "/*XTERM_JS*/", "/*CONFETTI_JS*/", "/*LANG*/", "/*STRINGS*/", "/*SCRIPT_HASHES*/"] {
             assert!(!page.contains(p), "{p} left in the page");
         }
         assert!(page.contains(".xterm-viewport"), "xterm.css missing");

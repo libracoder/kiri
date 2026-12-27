@@ -41,7 +41,14 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
                     ("GET", "top") => reply(w, top(req, engine, id), 200),
                     ("POST", "pause") => reply(w, engine.pause(id, true).map(|()| Value::Null), 204),
                     ("POST", "unpause") => reply(w, engine.pause(id, false).map(|()| Value::Null), 204),
-                    ("POST", "rename") => reply(w, engine.rename(id, req.query("name").unwrap_or_default()).map(|()| Value::Null), 204),
+                    ("POST", "rename") => {
+                        let new_name = req.query("name").unwrap_or_default();
+                        if *caller != Caller::Host && new_name.trim_start_matches('/').starts_with("machine-") {
+                            reply(w, Err(Error::Forbidden("only host callers may rename containers to machine-*".into())), 204)
+                        } else {
+                            reply(w, engine.rename(id, new_name).map(|()| Value::Null), 204)
+                        }
+                    }
                     ("POST", "update") => reply(w, update(req, engine, id), 200),
                     ("GET", "changes") => reply(w, changes(engine, id), 200),
                     ("GET", "export") => export(engine, id, caller, w),

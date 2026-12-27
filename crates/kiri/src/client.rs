@@ -398,8 +398,20 @@ fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &
     send_on(connect_to(sock, Some(Duration::from_secs(120)))?, method, path, body, extra)
 }
 
+fn line_safe(s: &str, what: &str) -> io::Result<()> {
+    if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {what} in daemon request"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn send_on(mut s: UnixStream, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
+    line_safe(method, "method")?;
+    line_safe(path, "path")?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     // The window's action this is part of, for the engine's log lines.
     let op = op_header();
@@ -418,6 +430,8 @@ fn send(method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Resu
 
 #[cfg(windows)]
 fn send_to_pipe(name: &str, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
+    line_safe(method, "method")?;
+    line_safe(path, "path")?;
     let mut s = WinPipe::open(name)?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     let op = op_header();
@@ -811,25 +825,51 @@ pub fn exec(container: &str, cmd: &[&str]) -> io::Result<(i64, String)> {
 /// container before the command finishes.
 #[cfg(unix)]
 pub fn exec_stream(container: &str, cmd: &[&str], on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
-    exec_stream_at(&socket()?, container, cmd, on_chunk)
+    exec_stream_at(&socket()?, container, cmd, None, None, &[], on_chunk)
+}
+
+/// Like [`exec_stream`], running as an explicit container user, working
+/// directory, and environment variables (used by Machines' in-app terminal).
+#[cfg(unix)]
+pub fn exec_stream_as(
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    on_chunk: impl FnMut(&[u8]),
+) -> io::Result<(i64, String)> {
+    exec_stream_at(&socket()?, container, cmd, user, workdir, env, on_chunk)
 }
 
 #[cfg(unix)]
-fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
-    let created = send_to(
-        sock,
-        "POST",
-        &format!("/containers/{container}/exec"),
-        Some(&serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true})),
-        "",
-    )?;
+fn exec_stream_at(
+    sock: &Path,
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    mut on_chunk: impl FnMut(&[u8]),
+) -> io::Result<(i64, String)> {
+    let mut spec = serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true});
+    if let Some(u) = user.filter(|s| !s.is_empty()) {
+        spec["User"] = serde_json::json!(u);
+    }
+    if let Some(w) = workdir.filter(|s| !s.is_empty()) {
+        spec["WorkingDir"] = serde_json::json!(w);
+    }
+    if !env.is_empty() {
+        spec["Env"] = serde_json::json!(env);
+    }
+    let created = send_to(sock, "POST", &format!("/containers/{container}/exec"), Some(&spec), "")?;
     if !created.ok() {
         return Err(io::Error::other(created.error()));
     }
     let id = created.json()["Id"].as_str().unwrap_or_default().to_owned();
     let mut out = Vec::new();
     {
-        let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
+        let mut s = connect_to(sock, Some(Duration::from_secs(600)))?;
         let body = r#"{"Detach":false,"Tty":true}"#;
         let req = format!(
             "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1180,7 +1220,7 @@ mod tests {
         });
 
         let mut chunks = Vec::new();
-        let (code, full) = super::exec_stream_at(&sock, "c1", &["sh", "-c", "ls"], |chunk| {
+        let (code, full) = super::exec_stream_at(&sock, "c1", &["sh", "-c", "ls"], None, None, &[], |chunk| {
             chunks.push(String::from_utf8_lossy(chunk).into_owned());
             if chunks.len() == 1 {
                 first_seen_tx.send(()).unwrap();

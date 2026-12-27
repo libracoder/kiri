@@ -293,11 +293,12 @@ fn drain_utf8_chunk(buf: &mut Vec<u8>) -> String {
 /// The page's command line: one command, streaming partial output for longer
 /// runs and finishing with its full output and exit code.
 #[cfg(windows)]
-pub fn exec(id: String, line: String) {
+pub fn exec(id: String, line: String, user: Option<String>, home: Option<String>) {
     spawn("kiri-exec", move || {
         let mut pending = Vec::new();
         let mut last = std::time::Instant::now();
-        let (code, output) = client::exec_stream(&id, &["sh", "-c", &line], |chunk| {
+        let env: Vec<String> = home.as_deref().filter(|h| !h.is_empty()).map(|h| vec![format!("HOME={h}")]).unwrap_or_default();
+        let (code, output) = client::exec_stream_as(&id, &["sh", "-c", &line], user.as_deref(), home.as_deref(), &env, |chunk| {
             pending.extend_from_slice(chunk);
             if pending.len() >= 32 * 1024 || last.elapsed() >= std::time::Duration::from_millis(12) {
                 let text = drain_utf8_chunk(&mut pending);
@@ -505,6 +506,46 @@ pub fn terminal(name: &str, pipe: &str) {
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_CONSOLE);
     let spawned = cmd
         .args(["--host", &host, "exec", "-it", name, "sh", "-c", "exec $(command -v bash || command -v sh)"])
+        .spawn();
+    if let Err(e) = spawned {
+        emit(notice("error", &trf("Could not open a terminal: {error}", &[("error", &e)])));
+    }
+}
+
+pub fn machine_terminal(name: &str, pipe: &str) {
+    if name.is_empty() || name.starts_with('-') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return;
+    }
+    let cname = format!("machine-{name}");
+    let cid = match crate::client::request("GET", &format!("/containers/{cname}/json"), None) {
+        Ok(r) if r.ok() => {
+            let v = r.json();
+            if v["Config"]["Labels"]["dev.kiri.machine"].as_str() != Some(name) {
+                emit(notice("error", &format!("{name} is not a Kiri machine")));
+                return;
+            }
+            let id = v["Id"].as_str().unwrap_or_default().trim();
+            if id.is_empty() {
+                emit(notice("error", &format!("Could not resolve machine {name}")));
+                return;
+            }
+            id.to_owned()
+        }
+        Ok(r) => {
+            emit(notice("error", &r.error()));
+            return;
+        }
+        Err(e) => {
+            emit(notice("error", &e.to_string()));
+            return;
+        }
+    };
+    let host = format!("npipe://{}", pipe.replace('\\', "/"));
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let mut cmd = crate::win::tool(&docker_cli());
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_CONSOLE);
+    let spawned = cmd
+        .args(["--host", &host, "exec", "-it", "-u", "root", "-w", "/root", "-e", "HOME=/root", &cid, "sh", "-c", "exec $(command -v bash || command -v sh) -l"])
         .spawn();
     if let Err(e) = spawned {
         emit(notice("error", &trf("Could not open a terminal: {error}", &[("error", &e)])));

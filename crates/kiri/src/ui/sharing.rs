@@ -35,10 +35,22 @@ struct Link {
     pending_auth: Option<Option<share::ShareAuth>>,
     /// A Kubernetes share's loopback port from the engine, closed with it.
     forward: Option<u16>,
+    /// For machine shares: immutable machine container ID, bound host port,
+    /// and guest port, tracked so renames keep matching and teardown or
+    /// guest-port remapping closes the tunnel immediately.
+    machine_id: Option<String>,
+    machine_port: Option<u16>,
+    machine_guest_port: Option<u16>,
+    /// Marked when `close()` or `close_all()` runs before `share::start()`
+    /// finishes attaching `handle`, so the new handle is stopped immediately.
+    closing: bool,
 }
 
 static LINKS: Mutex<Option<HashMap<u64, Link>>> = Mutex::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(1);
+/// Incremented on `sign_out()` and `close_all()` so an in-flight `resolve()`
+/// or `share::start()` cannot attach or keep open a link after sign-out.
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 /// A GitHub sign-in is waiting for its code to be entered.
 static SIGNING_IN: AtomicBool = AtomicBool::new(false);
 /// Everything served since the app opened, links closed since included:
@@ -65,7 +77,17 @@ fn account() -> Value {
 }
 
 fn link_json(id: u64, l: &Link) -> Value {
-    json!({"id": id, "source": l.source, "target": l.target, "name": l.name, "url": l.url, "state": l.state, "protected": l.protected, "requests": l.requests, "in": l.bytes_in, "out": l.bytes_out})
+    let mut v = json!({"id": id, "source": l.source, "target": l.target, "name": l.name, "url": l.url, "state": l.state, "protected": l.protected, "requests": l.requests, "in": l.bytes_in, "out": l.bytes_out});
+    if let Some(ref mid) = l.machine_id {
+        v["machineId"] = json!(mid);
+    }
+    if let Some(mp) = l.machine_port {
+        v["machinePort"] = json!(mp);
+    }
+    if let Some(gp) = l.machine_guest_port {
+        v["machineGuestPort"] = json!(gp);
+    }
+    v
 }
 
 /// Everything the Share view shows: the account and the open links.
@@ -183,6 +205,88 @@ fn browser(url: &str) {
     crate::app::open_url(url);
 }
 
+/// Opens a link to a Kiri machine's forwarded loopback port (`source` is the
+/// display label / container name, `value` is `{"id": "<container-id>", "port": N, "guestPort"?: G, "label"?: "..."}`).
+/// Tracks immutable container ID + bound host port + guest port and runs a live
+/// ownership watchdog that fails closed if the machine stops, is deleted,
+/// disables autoports, remaps the port to another guest service, or the engine
+/// becomes unreachable.
+fn valid_machine_container_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn open_machine_cmd(source: String, value: &Value) {
+    let port = value["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+    let guest_port = value["guestPort"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0);
+    let machine_id = value["id"].as_str().unwrap_or("").trim().to_owned();
+    if !valid_machine_container_id(&machine_id) || port == 0 {
+        return;
+    }
+    let label = value["label"].as_str().filter(|s| !s.is_empty()).unwrap_or(&source).to_owned();
+    let (name, auth) = parse_open_value(value);
+    let shown = format!("{label} :{port}");
+    let check_key = machine_id.clone();
+    start_inner(
+        source.clone(),
+        name,
+        auth,
+        Some((machine_id, port, guest_port)),
+        move || {
+            let Some(bound_guest) = machine_owned_guest_port(&check_key, port, guest_port)? else {
+                return Err(std::io::Error::other(format!("port {port} is no longer forwarded for {label}")));
+            };
+            Ok((share::Target { addr: format!("127.0.0.1:{port}"), label, display: shown }, None, Some(bound_guest)))
+        },
+    );
+}
+
+fn machine_owned_guest_port(machine_id: &str, host_port: u16, expected_guest: Option<u16>) -> std::io::Result<Option<u16>> {
+    if !valid_machine_container_id(machine_id) {
+        return Ok(None);
+    }
+    let r = crate::client::request("GET", &format!("/kiri/machines/{machine_id}/ports"), None)?;
+    if r.status == 404 || r.status == 400 {
+        return Ok(None);
+    }
+    if !r.ok() {
+        return Err(std::io::Error::other(r.error()));
+    }
+    let found = r.json()["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|p| {
+            if p["host_port"].as_u64() != Some(u64::from(host_port))
+                || p["local"].as_bool().unwrap_or(false)
+                || p["shareable"].as_bool() == Some(false)
+            {
+                return None;
+            }
+            let gp = p["port"].as_u64().and_then(|v| u16::try_from(v).ok()).filter(|&v| v > 0)?;
+            if expected_guest.is_some_and(|want| want != gp) {
+                return None;
+            }
+            Some(gp)
+        });
+    Ok(found)
+}
+
+fn machine_owned_guest_port_timeout(
+    machine_id: String,
+    host_port: u16,
+    expected_guest: Option<u16>,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<u16>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    share::spawn(move || {
+        let _ = tx.send(machine_owned_guest_port(&machine_id, host_port, expected_guest));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "machine port ownership check timed out")),
+    }
+}
+
 /// Opens a Kubernetes service or pod link from a `"k8sshare"` page command.
 pub fn open_k8s_cmd(source: String, value: &Value) {
     let port = value["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
@@ -264,12 +368,33 @@ fn unforward(port: Option<u16>) {
 }
 
 fn start(source: String, name: String, auth: Option<String>, resolve: impl FnOnce() -> std::io::Result<(share::Target, Option<u16>)> + Send + 'static) {
+    start_inner(source, name, auth, None, move || {
+        let (target, forward) = resolve()?;
+        Ok((target, forward, None))
+    });
+}
+
+fn start_inner(
+    source: String,
+    name: String,
+    auth: Option<String>,
+    machine_meta: Option<(String, u16, Option<u16>)>,
+    resolve: impl FnOnce() -> std::io::Result<(share::Target, Option<u16>, Option<u16>)> + Send + 'static,
+) {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (machine_id, machine_port, initial_guest_port) = match machine_meta {
+        Some((mid, mp, gp)) => (Some(mid), Some(mp), gp),
+        None => (None, None, None),
+    };
     let parsed_auth = match auth {
         Some(raw) => match share::ShareAuth::parse(&raw) {
             Ok(a) => Some(a),
             Err(e) => {
-                emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string());
+                let mut ev = json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true});
+                if let Some(ref mid) = machine_id { ev["machineId"] = json!(mid); }
+                if let Some(mp) = machine_port { ev["machinePort"] = json!(mp); }
+                if let Some(gp) = initial_guest_port { ev["machineGuestPort"] = json!(gp); }
+                emit(ev.to_string());
                 return;
             }
         },
@@ -277,14 +402,67 @@ fn start(source: String, name: String, auth: Option<String>, resolve: impl FnOnc
     };
     let protected = parsed_auth.is_some();
     let name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+    let start_gen = SESSION_GEN.load(Ordering::SeqCst);
     share::spawn(move || {
-        let (resolved, forward) = match resolve() {
+        let (resolved, forward, resolved_guest_port) = match resolve() {
             Ok(t) => t,
-            Err(e) => return emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string()),
+            Err(e) => {
+                let mut ev = json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true});
+                if let Some(ref mid) = machine_id { ev["machineId"] = json!(mid); }
+                if let Some(mp) = machine_port { ev["machinePort"] = json!(mp); }
+                if let Some(gp) = initial_guest_port { ev["machineGuestPort"] = json!(gp); }
+                return emit(ev.to_string());
+            }
         };
+        if SESSION_GEN.load(Ordering::SeqCst) != start_gen {
+            unforward(forward);
+            let mut ev = json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": "cancelled"});
+            if let Some(ref mid) = machine_id { ev["machineId"] = json!(mid); }
+            if let Some(mp) = machine_port { ev["machinePort"] = json!(mp); }
+            if let Some(gp) = resolved_guest_port.or(initial_guest_port) { ev["machineGuestPort"] = json!(gp); }
+            return emit(ev.to_string());
+        }
+        let machine_guest_port = resolved_guest_port.or(initial_guest_port);
         let shown = resolved.display.clone();
-        with_links(|m| m.insert(id, Link { source: source.clone(), target: shown.clone(), name: name.clone(), url: None, state: "connecting", protected, requests: 0, bytes_in: 0, bytes_out: 0, handle: None, auth: None, pending_auth: None, forward }));
-        emit(json!({"type": "share", "id": id, "source": source, "target": shown, "name": name, "state": "connecting", "protected": protected}).to_string());
+        with_links(|m| m.insert(id, Link {
+            source: source.clone(), target: shown.clone(), name: name.clone(), url: None, state: "connecting",
+            protected, requests: 0, bytes_in: 0, bytes_out: 0, handle: None, auth: None, pending_auth: None, forward,
+            machine_id: machine_id.clone(), machine_port, machine_guest_port, closing: false,
+        }));
+        let mut init_ev = json!({"type": "share", "id": id, "source": source, "target": shown, "name": name, "state": "connecting", "protected": protected});
+        if let Some(ref mid) = machine_id { init_ev["machineId"] = json!(mid); }
+        if let Some(mp) = machine_port { init_ev["machinePort"] = json!(mp); }
+        if let Some(gp) = machine_guest_port { init_ev["machineGuestPort"] = json!(gp); }
+        emit(init_ev.to_string());
+        if let (Some(watch_mid), Some(watch_port)) = (machine_id.clone(), machine_port) {
+            let watch_guest = machine_guest_port;
+            share::spawn(move || {
+                let mut consecutive_errs: u8 = 0;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let still_tracked = with_links(|m| m.contains_key(&id));
+                    if !still_tracked {
+                        break;
+                    }
+                    match machine_owned_guest_port_timeout(watch_mid.clone(), watch_port, watch_guest, std::time::Duration::from_secs(3)) {
+                        Ok(Some(_)) => {
+                            consecutive_errs = 0;
+                        }
+                        Ok(None) => {
+                            close(id);
+                            break;
+                        }
+                        Err(_) => {
+                            consecutive_errs = consecutive_errs.saturating_add(1);
+                            if consecutive_errs >= 2 {
+                                close(id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let started = share::start(share::Options { target: resolved, name, app: true, auth: parsed_auth }, move |ev| {
             if let share::Event::Request(r) = &ev {
                 for (n, add) in SERVED.iter().zip([1, r.bytes_in, r.bytes_out]) {
@@ -328,13 +506,16 @@ fn start(source: String, name: String, auth: Option<String>, resolve: impl FnOnc
                     Stop(share::Handle),
                 }
                 let post = with_links(|m| match m.get_mut(&id) {
-                    Some(l) => {
+                    Some(l) if !l.closing && SESSION_GEN.load(Ordering::SeqCst) == start_gen => {
                         let apply = l.pending_auth.take().map(|next| (auth_h.clone(), next));
                         l.auth = Some(auth_h);
                         l.handle = Some(h);
                         PostStart::Attach(apply)
                     }
-                    None => PostStart::Stop(h),
+                    _ => {
+                        unforward(m.remove(&id).and_then(|l| l.forward));
+                        PostStart::Stop(h)
+                    }
                 });
                 match post {
                     PostStart::Attach(Some((handle, next))) => handle.set(next),
@@ -351,8 +532,14 @@ fn start(source: String, name: String, auth: Option<String>, resolve: impl FnOnc
 }
 
 /// Closes a link; its last event is `ended`.
+/// Marks `closing` even if `share::start()` has not attached `handle` yet,
+/// so the handle is stopped immediately upon attachment.
 pub fn close(id: u64) {
-    let handle = with_links(|m| m.get_mut(&id).and_then(|l| l.handle.take()));
+    let handle = with_links(|m| {
+        let l = m.get_mut(&id)?;
+        l.closing = true;
+        l.handle.take()
+    });
     if let Some(h) = handle {
         share::spawn(move || h.stop());
     }
@@ -362,7 +549,15 @@ pub fn close(id: u64) {
 /// `kiri share` on this computer (the account's tunnels with this machine's
 /// id), so nothing stays public while Kiri is off.
 pub fn close_all() {
-    let handles: Vec<share::Handle> = with_links(|m| m.values_mut().filter_map(|l| l.handle.take()).collect());
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
+    let handles: Vec<share::Handle> = with_links(|m| {
+        m.values_mut()
+            .filter_map(|l| {
+                l.closing = true;
+                l.handle.take()
+            })
+            .collect()
+    });
     share::spawn(move || {
         for h in handles {
             h.stop();
@@ -522,7 +717,15 @@ pub fn cancel_sign_in() {
 
 /// Signs out and closes every link, since they ran on this account.
 pub fn sign_out() {
-    let handles: Vec<_> = with_links(|m| m.values_mut().filter_map(|l| l.handle.take()).collect());
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
+    let handles: Vec<_> = with_links(|m| {
+        m.values_mut()
+            .filter_map(|l| {
+                l.closing = true;
+                l.handle.take()
+            })
+            .collect()
+    });
     share::spawn(move || {
         for h in handles {
             h.stop();
@@ -827,6 +1030,10 @@ mod tests {
             auth: None,
             pending_auth: None,
             forward: None,
+            machine_id: None,
+            machine_port: None,
+            machine_guest_port: None,
+            closing: false,
         };
         let encoded = link_json(9, &link);
         assert_eq!(encoded["id"], 9);
@@ -841,5 +1048,15 @@ mod tests {
         assert_eq!(open_port(&json!({"port": 70000})), None);
         assert_eq!(open_port(&json!({"port": "8080"})), None);
         assert_eq!(open_port(&json!({})), None);
+    }
+
+    #[test]
+    fn valid_machine_container_id_rejects_names_short_ids_and_crlf() {
+        assert!(valid_machine_container_id(&"a".repeat(64)));
+        assert!(valid_machine_container_id(&"0123456789abcdef".repeat(4)));
+        assert!(!valid_machine_container_id(""));
+        assert!(!valid_machine_container_id("machine-dev"));
+        assert!(!valid_machine_container_id(&"a".repeat(63)));
+        assert!(!valid_machine_container_id(&format!("{}\r\nGET / HTTP/1.1", "a".repeat(40))));
     }
 }

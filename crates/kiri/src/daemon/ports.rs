@@ -1751,9 +1751,84 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
 }
 
 /// `start`, with the engine's answer to which of its containers holds a port
-/// that is in use. `ports.rs` does not know about containers: the caller
-/// passes a resolver, and `holder()` stays the fallback for a program outside
-/// Kiri. The resolver sees (host port, protocol, bind address).
+/// Returns true if any local process already listens on `port` on IPv4 wildcard
+/// (`0.0.0.0`), IPv4 loopback (`127.0.0.1`), IPv6 wildcard (`::`), or IPv6
+/// loopback (`::1`), using trial `bind()` calls with `SO_REUSEADDR` (and
+/// without `SO_REUSEPORT`).
+///
+/// Using `SO_REUSEADDR` lets a port in `TIME_WAIT` be reused normally when a
+/// guest server restarts, while still returning `EADDRINUSE` against any live
+/// listener on `0.0.0.0`, `127.0.0.1`, `[::]`, or `[::1]` (with or without
+/// `SO_REUSEADDR` or `SO_REUSEPORT`), preventing macOS `localhost` hijacking.
+pub fn loopback_v4_port_conflicts(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let probes = [
+        SocketAddr::from(([0, 0, 0, 0], port)),
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([0u16; 8], port)),
+        SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port)),
+    ];
+    for addr in probes {
+        let family = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+        #[cfg(target_os = "linux")]
+        let ty = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let ty = libc::SOCK_STREAM;
+        // SAFETY: plain socket creation; immediately owned and closed on drop.
+        let fd = unsafe { libc::socket(family, ty, 0) };
+        if fd < 0 {
+            continue;
+        }
+        // SAFETY: `fd` is fresh and owned exclusively by this scope.
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let _ = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let one: libc::c_int = 1;
+        // Set SO_REUSEADDR (never SO_REUSEPORT) so TIME_WAIT sockets do not
+        // cause spurious shifts while live listeners still return EADDRINUSE.
+        let _ = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if addr.is_ipv6() {
+            let _ = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
+        let (storage, len) = sockaddr_of(addr);
+        if unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) } != 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Starts forwards without asking Kiri's domain router to step aside on port
+/// conflicts (used for automatic machine port forwarding so discovered services
+/// shift to the next free port instead of displacing local domain routing).
+pub fn start_no_preempt(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
+    start_checked_with_preempt(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_, _, _| None, false)
+}
+
+/// Starts forwards, resolving the container holding any port that is in use.
+/// `ports.rs` does not know about containers: the caller passes a resolver, and
+/// `holder()` stays the fallback for a program outside Kiri. The resolver sees
+/// `(host port, protocol, bind address)`.
 pub fn start_with_holder(
     vm: Arc<VmLink>,
     id: &str,
@@ -1776,6 +1851,21 @@ fn start_checked(
     target_internal: bool,
     internal_subnets: &[([u8; 4], u8)],
     resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+) -> io::Result<Forwards> {
+    start_checked_with_preempt(vm, id, bindings, target_ip, default_ip, target_internal, internal_subnets, resolve_holder, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_checked_with_preempt(
+    vm: Arc<VmLink>,
+    id: &str,
+    bindings: &[Binding],
+    target_ip: [u8; 4],
+    default_ip: Option<IpAddr>,
+    target_internal: bool,
+    internal_subnets: &[([u8; 4], u8)],
+    resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+    preempt_domains: bool,
 ) -> io::Result<Forwards> {
     check_open_endpoint(target_ip, target_internal, internal_subnets)?;
     let in_wsl = super::binds::wsl().is_some();
@@ -1820,7 +1910,8 @@ fn start_checked(
                 (e, formatted)
             };
             let is_udp = b.proto == "udp";
-            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, super::domains::step_aside) {
+            let step_aside = |p: u16| preempt_domains && super::domains::step_aside(p);
+            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, step_aside) {
                 Ok((s, true)) => (Ok(s), wildcard_of(addr).ip().to_string(), true),
                 Ok((s, false)) => (Ok(s), ip.to_owned(), false),
                 Err((e, true)) => (Err(e), wildcard_of(addr).ip().to_string(), true),
@@ -1839,7 +1930,7 @@ fn start_checked(
                     if let Some(fallback_ip) = wsl_eth0 {
                         let fallback_addr = SocketAddr::new(IpAddr::V4(fallback_ip), port);
                         (
-                            bind_with_macos_low_loopback_checked(fallback_addr, port, is_udp, super::domains::step_aside)
+                            bind_with_macos_low_loopback_checked(fallback_addr, port, is_udp, step_aside)
                                 .map(|(s, _)| s)
                                 .map_err(|(e, _)| e),
                             fallback_ip.to_string(),
@@ -9291,6 +9382,76 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_v4_port_conflicts_detects_wildcard_ipv4_and_ipv6_listeners() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        // 1. Existing 0.0.0.0:P listener must report a conflict (prevents macOS localhost hijack).
+        let v4 = TcpListener::bind("0.0.0.0:0").unwrap();
+        let p4 = v4.local_addr().unwrap().port();
+        assert!(super::loopback_v4_port_conflicts(p4), "0.0.0.0:{p4} must register as a conflict");
+        drop(v4);
+
+        // 2. Existing [::]:P dual-stack listener must also report a conflict.
+        if let Ok(v6) = TcpListener::bind("[::]:0") {
+            let p6 = v6.local_addr().unwrap().port();
+            assert!(super::loopback_v4_port_conflicts(p6), "[::]:{p6} must register as a conflict");
+            drop(v6);
+        }
+
+        // 3. Existing 127.0.0.1:P and [::1]:P listeners must report a conflict.
+        let lo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plo = lo.local_addr().unwrap().port();
+        assert!(super::loopback_v4_port_conflicts(plo), "127.0.0.1:{plo} must register as a conflict");
+        drop(lo);
+
+        if let Ok(lo6) = TcpListener::bind("[::1]:0") {
+            let plo6 = lo6.local_addr().unwrap().port();
+            assert!(super::loopback_v4_port_conflicts(plo6), "[::1]:{plo6} must register as a conflict");
+            drop(lo6);
+        }
+
+        // 4. Listener with SO_REUSEPORT on 0.0.0.0:P must still register as a conflict.
+        let rp_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(rp_fd >= 0);
+        let rp_sock = unsafe { OwnedFd::from_raw_fd(rp_fd) };
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(rp_sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            libc::setsockopt(rp_sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+        let (st, len) = super::sockaddr_of(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        assert_eq!(unsafe { libc::bind(rp_sock.as_raw_fd(), (&st as *const libc::sockaddr_storage).cast(), len) }, 0);
+        assert_eq!(unsafe { libc::listen(rp_sock.as_raw_fd(), 8) }, 0);
+        let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut blen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(unsafe { libc::getsockname(rp_sock.as_raw_fd(), (&mut bound as *mut libc::sockaddr_in).cast(), &mut blen) }, 0);
+        let prp = u16::from_be(bound.sin_port);
+        assert!(super::loopback_v4_port_conflicts(prp), "SO_REUSEPORT 0.0.0.0:{prp} must register as a conflict");
+        drop(rp_sock);
+
+        // 5. A closed listener whose prior accepted connection left the port in
+        //    TIME_WAIT must NOT be treated as a live conflict.
+        let tw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tw_port = tw_listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect(("127.0.0.1", tw_port)).unwrap();
+        let (mut server, _) = tw_listener.accept().unwrap();
+        server.write_all(b"x").unwrap();
+        let mut buf = [0u8; 1];
+        client.read_exact(&mut buf).unwrap();
+        // Close server side first so server's 127.0.0.1:tw_port enters TIME_WAIT.
+        drop(server);
+        drop(tw_listener);
+        let _ = client.read(&mut buf);
+        drop(client);
+        assert!(
+            !super::loopback_v4_port_conflicts(tw_port),
+            "port {tw_port} in TIME_WAIT must not falsely register as a conflict"
+        );
     }
 
     #[test]

@@ -1726,8 +1726,29 @@ fn create_body_for(info: &Value, mode: &str, networks: Value, windows: bool) -> 
         "CpuQuota": hc["CpuQuota"], "CpuPeriod": hc["CpuPeriod"], "PidsLimit": hc["PidsLimit"],
         "MemorySwap": hc["MemorySwap"], "OomScoreAdj": hc["OomScoreAdj"],
     });
+    // Strip host-only Kiri control labels (e.g. `dev.kiri.machine`, `dev.kiri.k8s`,
+    // `dev.kiri.builder`, `kiri.plugin`) that Docker inspect merges from image
+    // metadata so imported containers can never masquerade as Kiri machines or
+    // control-plane containers.
+    let is_control_label = |key: &str| {
+        let lower = key.to_ascii_lowercase();
+        matches!(lower.as_str(), "dev.kiri.k8s" | "dev.kiri.machine" | "dev.kiri.builder" | "kiri.plugin")
+            || lower.starts_with("dev.kiri.k8s.")
+            || lower.starts_with("dev.kiri.machine.")
+            || lower.starts_with("dev.kiri.builder.")
+            || lower.starts_with("kiri.plugin.")
+    };
+    let labels = match &cfg["Labels"] {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !is_control_label(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    };
     let mut body = json!({
-        "Image": cfg["Image"], "Cmd": cfg["Cmd"], "Entrypoint": cfg["Entrypoint"], "Env": cfg["Env"], "Labels": cfg["Labels"],
+        "Image": cfg["Image"], "Cmd": cfg["Cmd"], "Entrypoint": cfg["Entrypoint"], "Env": cfg["Env"], "Labels": labels,
         "WorkingDir": cfg["WorkingDir"], "User": cfg["User"], "ExposedPorts": cfg["ExposedPorts"], "Tty": cfg["Tty"],
         "OpenStdin": cfg["OpenStdin"], "StopSignal": cfg["StopSignal"], "StopTimeout": cfg["StopTimeout"], "Hostname": cfg["Hostname"],
         "Domainname": cfg["Domainname"], "MacAddress": cfg["MacAddress"], "Healthcheck": cfg["Healthcheck"], "Shell": cfg["Shell"],
@@ -3261,4 +3282,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn create_body_strips_host_only_kiri_control_labels_on_import() {
+        let inspect = serde_json::json!({
+            "Config": {
+                "Image": "evil:latest",
+                "Labels": {
+                    "dev.kiri.machine": "dev",
+                    "dev.kiri.machine.autoports": "on",
+                    "dev.kiri.k8s": "1",
+                    "dev.kiri.builder": "1",
+                    "kiri.plugin": "x",
+                    "app": "keep-me"
+                }
+            },
+            "HostConfig": {},
+            "NetworkSettings": {"Networks": {}}
+        });
+        let body = super::create_body(&inspect, "bridge", serde_json::json!({}));
+        let labels = body["Labels"].as_object().expect("labels map");
+        assert!(!labels.contains_key("dev.kiri.machine"));
+        assert!(!labels.contains_key("dev.kiri.machine.autoports"));
+        assert!(!labels.contains_key("dev.kiri.k8s"));
+        assert!(!labels.contains_key("dev.kiri.builder"));
+        assert!(!labels.contains_key("kiri.plugin"));
+        assert_eq!(labels.get("app").and_then(|v| v.as_str()), Some("keep-me"));
+    }
 }

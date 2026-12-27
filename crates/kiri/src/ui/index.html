@@ -2967,6 +2967,169 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 [dir=rtl] .run-tip::after { transform: translateY(-50%) rotate(-135deg); }
 /* The same for arrows that are characters: Containers › web, a group's ▸, host → container. */
 [dir=rtl] :is(.crumb > span[aria-hidden], .sh-chev, tr.group .chev, .ctx-flow .arr, .port-row .arrow, .wn-arrow) { display: inline-block; transform: scaleX(-1); }
+/* ---- Machines page ---- */
+.mchip{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:4px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line);color:var(--muted);font-size:var(--fs-small);white-space:nowrap}
+.mimg{display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}.mimg .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mspin{display:inline-block;margin:0 8px}.mprog{display:grid;gap:4px;color:var(--muted);max-width:150px;font-variant-numeric:tabular-nums}.mprog i{height:3px;border-radius:2px;background:var(--line);overflow:hidden}.mprog b{display:block;height:100%;background:var(--blue);transition:width .17s linear}
+.mstats{grid-template-columns:repeat(2,minmax(0,1fr))}
+.mcmd{display:flex;align-items:center;gap:6px;padding:8px 10px;border-radius:7px;background:var(--bg);border:1px solid var(--line)}.mcmd code{flex:1;min-width:0;font:var(--fs-mono) var(--mono-font);color:var(--muted);overflow-wrap:anywhere}
+.msub{display:block;font:var(--fs-small) var(--mono-font);color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}
+@media (max-width:1040px){table[data-view=machines] .mwide{display:none}}
+.mmenu hr{border:0;border-top:1px solid var(--line);margin:4px 0}.mmenu button{text-align:start}.mmenu button:disabled{opacity:.4;cursor:default}
+.mbad{color:var(--red-text)}.mlead{color:var(--muted);margin:0 0 12px}.mtab{width:100%}.mtab td{vertical-align:middle}.mtab .r{text-align:end}.mnotes{display:block;color:var(--faint);font-size:var(--fs-small);margin-top:2px}.mbtns{display:inline-flex;gap:6px;justify-content:flex-end}
+.msets{display:grid;gap:14px;max-width:620px}.mset{display:grid;grid-template-columns:130px 1fr;gap:16px;align-items:start}.mset>label,.mset>span{color:var(--muted);padding-top:6px}.mset>div{padding-top:0;min-height:30px;display:grid;align-content:center;gap:4px;justify-items:start}.mset .field{width:100%}.mset small{color:var(--faint);font-size:var(--fs-small)}.mred{color:var(--red-text)}
+.mset select{height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--text);font:var(--fs) var(--ui-font)}
+.mfail{max-width:620px;padding:16px 18px;border:1px solid color-mix(in srgb,var(--red) 45%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--red) 7%,var(--panel))}.mfail p{margin:6px 0 14px;color:var(--muted);line-height:1.5}.mfail div{display:flex;gap:8px}
+.mrow{display:flex;gap:8px;min-width:0}.mrow .field{flex:1;min-width:0}.mrow select{flex:1;min-width:0}
+.munit button+button{margin-inline-start:-1px}
+.munit button:first-child{border-start-start-radius:8px;border-end-start-radius:8px}
+.munit button:last-child{border-start-end-radius:8px;border-end-end-radius:8px}
+.munit button[aria-checked=true]{z-index:1;border-color:var(--blue);box-shadow:none;background:color-mix(in srgb,var(--blue) 18%,var(--bg));color:var(--text)}
+.munit button:focus-visible{z-index:2;outline:2px solid var(--blue);outline-offset:1px}
+.pill.mbad::before{background:var(--red)!important}
+.mlims{display:grid;grid-template-columns:1fr 1.45fr;gap:14px}.mlim{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center}.mlim>small{flex-basis:100%;color:var(--muted);font-size:var(--fs-small)}.mlim>small.mred{color:var(--red-text)}
+.mstep{display:flex;height:32px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--bg)}.mstep:focus-within{border-color:var(--blue)}.mlim.bad .mstep{border-color:var(--red)}.mstep button{width:32px;border:0;background:none;color:var(--text);font:500 16px/1 var(--ui-font);cursor:pointer}.mstep button:hover:not(:disabled){background:var(--raised)}.mstep button:disabled{opacity:.3;cursor:default}
+.mstep input{width:58px;border:0;border-inline:1px solid var(--line);background:none;color:var(--text);font:600 var(--fs) var(--ui-font);text-align:center;font-variant-numeric:tabular-nums;outline:0;padding:0}
+.munit{display:flex;height:32px;background:none;border:0;overflow:visible}.munit button{position:relative;padding:0 11px;height:32px;border:1px solid var(--line);border-radius:0;background:var(--bg);color:var(--muted);font:500 var(--fs) var(--ui-font);cursor:pointer;box-shadow:none}
+/* First-time Machines page (big distro logos) */
+.nmf{max-width:1040px;margin:0 auto;padding:22px 0 32px}
+.nmf-head{margin:0 0 22px}
+.nmf-head h3{font-size:var(--fs-title);font-weight:600;letter-spacing:-0.02em;color:var(--text);margin:0 0 5px}
+.nmf-head p{color:var(--muted);font-size:var(--fs);margin:0}
+.nmf-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.nmf-card{--dc:var(--faint);--dc-fg:var(--dc-d);display:flex;flex-direction:column;gap:0;padding:0;border:1px solid color-mix(in srgb,var(--line) 68%,transparent);border-radius:14px;background:var(--panel);color:var(--text);font:var(--fs)/1.4 var(--ui-font);text-align:start;cursor:pointer;min-width:0;overflow:hidden}
+[data-theme="light"] .nmf-card{--dc-fg:var(--dc-l)}
+.nmf-card:hover{background:color-mix(in srgb,var(--dc) 5%,var(--panel));border-color:color-mix(in srgb,var(--dc) 36%,var(--line))}
+.nmf-card:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.nmf-stage{display:grid;place-items:center;height:120px;padding-top:6px;background:radial-gradient(ellipse 88% 78% at 50% 14%,color-mix(in srgb,var(--dc) 18%,transparent),transparent 76%),linear-gradient(180deg,var(--side) 0%,var(--panel) 100%)}
+[data-theme="light"] .nmf-stage{background:radial-gradient(ellipse 88% 78% at 50% 14%,color-mix(in srgb,var(--dc) 11%,transparent),transparent 76%),linear-gradient(180deg,var(--bg) 0%,var(--panel) 100%)}
+.nmf-card:hover .nmf-stage{background:radial-gradient(ellipse 92% 82% at 50% 14%,color-mix(in srgb,var(--dc) 26%,transparent),transparent 78%),linear-gradient(180deg,var(--side) 0%,color-mix(in srgb,var(--dc) 5%,var(--panel)) 100%)}
+[data-theme="light"] .nmf-card:hover .nmf-stage{background:radial-gradient(ellipse 92% 82% at 50% 14%,color-mix(in srgb,var(--dc) 17%,transparent),transparent 78%),linear-gradient(180deg,var(--bg) 0%,color-mix(in srgb,var(--dc) 4%,var(--panel)) 100%)}
+.nmf-logo{color:var(--dc-fg)}.nmf-logo svg{width:52px;height:52px;fill:currentColor;display:block}
+.nmf-meta{padding:8px 15px 15px}
+.nmf-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:2px}
+.nmf-top b{font-size:calc(var(--fs) * 1.083);font-weight:600;color:var(--text)}
+.nmf-top small{font-size:var(--fs-small);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.nmf-top small:empty{display:none}
+.nmf-about{display:block;font-size:var(--fs);color:var(--muted);line-height:1.35}
+/* New machine dialog (big hero logo + chip and stick gauges) */
+.dialog.nm{--dc:var(--faint);--dc-fg:var(--dc-d);--dc-sw:var(--dc);width:min(780px,calc(100% - 32px));max-height:calc(100% - 32px);padding:0;gap:0;overflow:hidden;grid-template-rows:minmax(0,1fr) auto;border-radius:14px;background:var(--panel);border:1px solid var(--line);box-shadow:0 24px 60px color-mix(in srgb,#000 40%,transparent)}
+[data-theme="light"] .dialog.nm{--dc-fg:var(--dc-l);box-shadow:0 20px 50px color-mix(in srgb,#000 15%,transparent)}
+.dialog.nm button:focus-visible,.dialog.nm select:focus-visible,.dialog.nm input:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.dialog.nm .nm-st input:focus-visible{outline:none}
+.nm-body{display:grid;grid-template-columns:246px minmax(0,1fr);min-height:0;overflow:hidden}
+.nm-stage{display:flex;flex-direction:column;padding:20px 22px 16px;min-height:0;overflow-y:auto;scrollbar-width:thin;background:radial-gradient(ellipse 96% 58% at 50% 24%,color-mix(in srgb,var(--dc) 16%,transparent),transparent 72%),var(--side);border-inline-end:1px solid color-mix(in srgb,var(--line) 56%,transparent)}
+[data-theme="light"] .nm-stage{background:radial-gradient(ellipse 96% 52% at 50% 20%,color-mix(in srgb,var(--dc) 9%,transparent),transparent 70%),var(--bg)}
+.nm-stage-h{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px}
+.nm-stage-h h3{font-size:var(--fs-head);font-weight:600;color:var(--text);margin:0;line-height:1.35}
+.nm-showcase{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;min-height:0;padding:4px 0}
+.nm-sbar{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px;min-height:16px;font-size:var(--fs-small);color:var(--muted)}
+.nm-sbar:has(.nm-badges:empty){display:none}
+.nm-badges{display:inline-flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;justify-content:center}
+.nm-badge{display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-small);color:var(--muted);white-space:nowrap}
+.nm-badge svg{width:12px;height:12px;display:block;flex:none}
+.nm-hero-id{display:flex;flex-direction:column;align-items:center;text-align:center;gap:2px;padding:0;min-width:0;max-width:100%}
+.nm-emblem{display:grid;place-items:center;color:var(--dc-fg)}
+.nm-emblem svg{width:92px;height:92px;fill:currentColor;display:block}
+.nm-hname{font-size:calc(var(--fs-title) * 1.333);font-weight:600;line-height:1.18;letter-spacing:-0.025em;color:var(--text);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nm-hname.dim{color:var(--faint)}
+.nm-hver{font-size:var(--fs);color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:17px}
+.nm-habout{margin:4px 0 0;font-size:var(--fs);color:var(--muted)}
+.nm-specs{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 0 4px}
+.nm-spec{display:grid;justify-items:center;gap:11px;min-width:0}
+.nm-spec-k{font-size:var(--fs-small);color:var(--muted);line-height:1.2;white-space:nowrap}
+.nm-spec-k b{color:var(--text);font-weight:600;font-size:var(--fs);font-variant-numeric:tabular-nums}
+.nm-iso{display:grid;place-items:center;height:48px;--sb:var(--side);--c:color-mix(in srgb,var(--dc-fg) 86%,#fff)}
+[data-theme="light"] .nm-iso{--sb:var(--bg);--c:var(--dc-fg)}
+.nm-iso svg{height:48px;display:block;overflow:visible}
+.nm-iso svg *{fill:none;stroke-width:.8;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.nm-iso .ghost{stroke:color-mix(in srgb,var(--text) 15%,transparent)}
+.nm-iso .soft{stroke:color-mix(in srgb,var(--text) 30%,transparent)}
+.nm-iso .lit{fill:color-mix(in srgb,var(--c) 24%,transparent);stroke:color-mix(in srgb,var(--c) 75%,transparent)}
+[data-theme="light"] .dialog.nm .linkish{color:var(--blue)}
+.nm-pane{overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;padding:18px 22px 16px;min-width:0;min-height:0;display:flex;flex-direction:column;gap:16px}
+.nm-os{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.nm-os button{--dc:var(--faint);--dc-fg:var(--dc-d);display:flex;align-items:center;gap:8px;padding:7px 9px;border:0;outline:0;box-shadow:none;border-radius:9px;background:transparent;color:var(--muted);font:var(--fs)/1.25 var(--ui-font);text-align:start;cursor:pointer;min-width:0}
+[data-theme="light"] .nm-os button{--dc-fg:var(--dc-l)}
+.nm-os button:hover{background:var(--row-hover);color:var(--text)}
+.nm-os button[aria-checked="true"]{background:color-mix(in srgb,var(--dc) 24%,var(--raised));color:var(--text);font-weight:600;border:0;box-shadow:none}
+[data-theme="light"] .nm-os button[aria-checked="true"]{background:color-mix(in srgb,var(--dc) 16%,var(--panel))}
+.nm-os button[data-os="custom"][aria-checked="true"]{background:color-mix(in srgb,var(--text) 13%,var(--panel))}
+[data-theme="light"] .nm-os button[data-os="custom"][aria-checked="true"]{background:color-mix(in srgb,var(--text) 9%,var(--panel))}
+.nm-os button:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.nm-os-ico{width:20px;height:20px;display:grid;place-items:center;flex:none;color:var(--dc-fg);opacity:.94}
+.nm-os button:hover .nm-os-ico,.nm-os button[aria-checked="true"] .nm-os-ico{opacity:1}
+.nm-os button[data-os="custom"] .nm-os-ico{color:var(--muted)}
+.nm-os button[data-os="custom"][aria-checked="true"] .nm-os-ico{color:var(--text)}
+.nm-os-ico svg{width:18px;height:18px;fill:currentColor;display:block}
+.nm-os-t{min-width:0;display:flex;flex-direction:column}
+.nm-os-n{font-size:var(--fs);line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nm-os small{display:block;font-size:var(--fs-small);font-weight:400;line-height:1.25;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.nm-os small:empty{display:none}
+.nm-os button[aria-checked="true"] small{color:color-mix(in srgb,var(--text) 78%,transparent)}
+.nm-form{display:flex;flex-direction:column;gap:3px}
+.nm-r{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:38px;padding:3px 0}
+.nm-r[hidden]{display:none}
+.nm-r>.t{min-width:0;flex:1;font-size:var(--fs);font-weight:500;color:var(--text);line-height:1.3}
+.nm-r>.t small{display:block;margin-top:1px;color:var(--muted);font-weight:400;font-size:var(--fs-small);line-height:1.35}
+.nm-r>.t small:empty{display:none}
+.nm-r>.t small.bad{color:var(--red-text)}
+.nm-r>.t small.warn{color:var(--sun-text)}
+.nm-c{flex:none;width:262px;display:flex;align-items:center;justify-content:flex-end;gap:6px;position:relative}
+.dialog.nm .nm-c input.field,.dialog.nm .nm-c select{width:100%!important;max-width:none!important;min-width:0;height:30px;border:1px solid color-mix(in srgb,var(--line) 85%,transparent);border-radius:7px;background-color:var(--raised);color:var(--text);font:var(--fs) var(--ui-font);padding:0 10px}
+[data-theme="light"] .dialog.nm .nm-c input.field,[data-theme="light"] .dialog.nm .nm-c select{background-color:var(--bg)}
+.dialog.nm .nm-c input.field:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line))}
+.dialog.nm .nm-c input.field:focus{border-color:var(--blue);box-shadow:0 0 0 2px color-mix(in srgb,var(--blue) 22%,transparent);outline:none}
+.dialog.nm .nm-c .ssb{width:100%!important;max-width:none!important;height:30px;justify-content:space-between;text-align:start;background:var(--raised);border-color:color-mix(in srgb,var(--line) 85%,transparent)}
+[data-theme="light"] .dialog.nm .nm-c .ssb{background:var(--bg)}
+.dialog.nm .nm-c .ssb:hover:not(:disabled){border-color:color-mix(in srgb,var(--text) 24%,var(--line))}
+.dialog.nm .nm-c .ssb:has(+ select[hidden]){display:none!important}
+.nm-c .btn{height:30px;padding:0 10px;flex:none;font-size:var(--fs)}
+.ssi{width:14px;height:14px;display:block}
+.ssrow:has(.ssi){grid-template-columns:14px minmax(0,1fr) 12px}
+.nm-ri{position:absolute;inset-inline-start:10px;top:50%;transform:translateY(-50%);pointer-events:none;z-index:1;display:grid;place-items:center}
+.dialog.nm .nm-c .nm-ri~.ssb{padding-inline-start:31px}
+.nm-one{height:30px;display:flex;align-items:center;padding:0 10px;width:100%;color:var(--muted);font-size:var(--fs)}
+.nm-st{position:relative;display:flex;width:100%;height:30px;border:1px solid color-mix(in srgb,var(--line) 85%,transparent);border-radius:7px;background:var(--raised);overflow:hidden}
+[data-theme="light"] .nm-st{background:var(--bg)}
+.nm-st:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line))}
+.nm-st:focus-within{border-color:var(--blue);box-shadow:0 0 0 2px color-mix(in srgb,var(--blue) 22%,transparent)}
+.nm-st button{width:28px;border:0;background:none;color:var(--muted);font:500 14px/1 var(--ui-font);cursor:pointer;display:grid;place-items:center}
+.nm-st button:hover:not(:disabled){color:var(--text);background:var(--row-hover)}
+.nm-st button:disabled{opacity:.3;cursor:default}
+.nm-v{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;gap:4px;cursor:text}
+.nm-v span{font-size:var(--fs);color:var(--muted)}
+.nm-v span:empty{display:none}
+.nm-st input{padding:0;border:0;background:none;outline:0;color:var(--text);text-align:center;font:var(--fs) var(--ui-font);font-variant-numeric:tabular-nums}
+.dialog.nm .nm-st .nm-u{position:absolute;inset-inline-end:28px;top:3px;height:22px}
+.dialog.nm .nm-c .nm-u .ssb{width:auto!important;display:inline-flex;align-items:center;font:var(--fs)/1 var(--ui-font);height:22px;padding-inline:7px 4px;gap:3px;border:0;border-radius:5px;background:transparent;color:var(--muted)}
+.dialog.nm .nm-c .nm-u .ssb:hover,.dialog.nm .nm-c .nm-u .ssb[aria-expanded=true]{color:var(--text);background:var(--row-hover)}
+.dialog.nm .nm-u .ssb .lchev{width:10px;height:10px}
+.sspop:has([aria-label="Memory unit"]){min-width:78px}
+.nm-path{flex:1;min-width:0;height:30px;line-height:28px;padding:0 10px;border:1px solid transparent;border-radius:7px;background:color-mix(in srgb,var(--raised) 55%,transparent);color:var(--text);font-size:var(--fs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}
+[data-theme="light"] .nm-path{background:var(--bg)}
+.nm-sw{appearance:none;-webkit-appearance:none;width:32px;height:18px;border-radius:9px;background:color-mix(in srgb,var(--faint) 52%,var(--raised));position:relative;cursor:pointer;margin:0}
+[data-theme="light"] .nm-sw{background:color-mix(in srgb,var(--faint) 72%,var(--line))}
+.nm-sw::after{content:"";position:absolute;inset-block-start:2px;inset-inline-start:2px;width:14px;height:14px;border-radius:50%;background:#fff}
+.nm-sw:checked{background:var(--dc-sw)}
+.nm-sw:checked::after{inset-inline-start:16px}
+.nm-sw:disabled{opacity:.44;cursor:default}
+.nm-sw:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.nm-foot-wrap{border-top:1px solid color-mix(in srgb,var(--line) 80%,transparent);background:var(--panel)}
+.nm-cmd{margin:10px 22px 0}
+.nm-cmd[hidden]{display:none}
+.nm-f{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 22px 12px;color:var(--muted)}
+.nm-f-l{display:flex;align-items:center;gap:12px;min-width:0;font-size:var(--fs)}
+.nm-f-l>span:empty{display:none}
+.nm-cmdb{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:var(--fs-small)/1 var(--ui-font);cursor:pointer;white-space:nowrap}
+.nm-f-l>span:empty+.nm-cmdb{margin-inline-start:-8px}
+.nm-cmdb:hover,.nm-cmdb[aria-expanded="true"]{color:var(--text);background:var(--raised)}
+.nm-cmdb svg{width:14px;height:14px;fill:currentColor;flex:none}
+.nm-f-r{display:flex;align-items:center;gap:8px;flex:none}
+@media (max-width:960px){.nmf-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:860px){.nm-body{grid-template-columns:220px minmax(0,1fr)}.nm-stage{padding:16px 16px 14px}.nm-pane{padding:14px 18px 14px;gap:12px}.nm-c{width:242px}.nm-f{padding:10px 18px 11px}.nm-cmd{margin:10px 18px 0}}
+@media (max-width:700px){.nm-body{grid-template-columns:minmax(0,1fr);overflow-y:auto}.nm-stage{overflow:visible;border-inline-end:0;border-bottom:1px solid color-mix(in srgb,var(--line) 58%,transparent);padding:14px 16px}.nm-pane{overflow:visible;padding:14px 16px}.nm-os{grid-template-columns:repeat(2,minmax(0,1fr))}.nm-r{flex-wrap:wrap;gap:6px}.nm-c{width:100%}.nm-r:has(.nm-sw){flex-wrap:nowrap}.nm-r:has(.nm-sw) .nm-c{width:auto}.nmf-grid{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:520px){.nm-f{flex-wrap:wrap;row-gap:8px;padding:10px 16px 11px}.nm-f-l{gap:8px}.nm-f-r{margin-inline-start:auto}.nm-cmd{margin:10px 16px 0}}
 
 /* --- Row-click drawer & toggleable split view ---------------------------------------- */
 .new-pill { display: inline-flex; align-items: center; height: 17px; padding: 0 6px; border-radius: 99px; font-size: var(--fs-small); font-weight: 600; background: color-mix(in srgb, var(--blue) 18%, transparent); color: var(--blue-light); border: 1px solid color-mix(in srgb, var(--blue) 42%, transparent); vertical-align: 1px; }
@@ -3130,6 +3293,7 @@ html[dir="rtl"] .ws-split.mode-table .dr-pane { box-shadow: 8px 0 28px rgba(0, 0
   </nav>
   <div class="navlabel">Kiri</div>
   <nav>
+    <button data-view="machines"><svg class="i" viewBox="0 0 256 256" data-ph="computer"></svg><span class="lbl">Machines</span><span class="beta" data-i18n="Beta">Beta</span><span class="count" id="n-machines"></span></button>
     <button data-view="usb"><svg class="i" viewBox="0 0 256 256" data-ph="usb"></svg><span class="lbl" data-i18n="USB">USB</span><span class="count" id="n-usb"></span></button>
     <button data-view="share" class="shareonly"><svg class="i" viewBox="0 0 256 256" data-ph="globe"></svg><span class="lbl" data-i18n="Share">Share</span></button>
   </nav>
@@ -3612,7 +3776,7 @@ function copiedBtn(el) {
 /* An alert dialog's symbol: error, remove, warn, info or ok. */
 const ALERT_ICONS = { error: "warncircle", remove: "trash", warn: "warning", info: "info", ok: "checkcircle" };
 const alertIco = (kind) => `<svg class="ico ${kind}" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[ALERT_ICONS[kind]]}"/></svg>`;
-const copyBtn = (value, what) => `<button class="copy" data-copy="${esc(value)}" title="${tr("Copy {what}", { what: tr(what) })}" aria-label="${tr("Copy {what}", { what: tr(what) })}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.copy}"/></svg></button>`;
+const copyBtn = (value, what) => `<button type="button" class="copy" data-copy="${esc(value)}" title="${tr("Copy {what}", { what: tr(what) })}" aria-label="${tr("Copy {what}", { what: tr(what) })}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.copy}"/></svg></button>`;
 
 /* Settings: the fonts and text size, applied to the whole window. */
 const prefs = { font: "System", mono: "System Mono", scale: 1, tab: "general", theme: "dark", accent: "blue", composeVars: false };
@@ -3990,7 +4154,7 @@ function ssOpen(b) {
   let s = b.ssOf;
   const font = s.hasAttribute("data-ssfont"), num = s.classList.contains("ss-num"), id = `ss${++ss.n}`;
   let opts = [...s.options];
-  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled, def: o.hasAttribute("data-def") }));
+  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled, def: o.hasAttribute("data-def"), ico: window.ssIcon?.(o) || "" }));
   let items = read();
   const find = items.length > SS_FIND;
   const pop = document.createElement("div");
@@ -4009,7 +4173,7 @@ function ssOpen(b) {
     let html = "";
     for (let i = from; i < to; i++) {
       const it = items[shown[i]];
-      html += `<div class="ssrow${it.def ? " has-def" : ""}" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px"><bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${it.def ? `<span class="ss-def">${esc(tr("Default"))}</span>` : ""}${LANG_CHECK}</div>`;
+      html += `<div class="ssrow${it.def ? " has-def" : ""}" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px">${it.ico}<bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${it.def ? `<span class="ss-def">${esc(tr("Default"))}</span>` : ""}${LANG_CHECK}</div>`;
     }
     if (html !== drawn) { inner.innerHTML = html; drawn = html; }
     mark();
@@ -4023,7 +4187,8 @@ function ssOpen(b) {
       const it = items[shown[+r.dataset.i]], y = +r.dataset.i * SS_H;
       if (it.ff || y + SS_H <= top || y >= top + h || !it.v || /^System( Mono)?$/.test(it.v)) continue;
       it.ff = `"${it.v.replace(/["\\]/g, "\\$&")}", var(--ui-font)`;
-      r.firstChild.style.fontFamily = it.ff;
+      const bdi = r.querySelector("bdi");
+      if (bdi) bdi.style.fontFamily = it.ff;
     }
   };
   // The highlighted row (aria-activedescendant), without redrawing the rows.
@@ -4198,8 +4363,8 @@ function openDetailLogs(id) {
   if (!ui.containers.some((x) => x.Id === id)) { cmp.tab = "logs"; cmp.logs = null; return render(); }
   openDetail(id); setTab("logs");
 }
-/* A container's section: Compose for a project's, Containers for the rest. Its page opens there. */
-const ctrHome = (c) => (c?.Labels?.["com.docker.compose.project"] ? "compose" : "containers");
+/* A container's section: Machines for Kiri machines, Compose for a project's, Containers for the rest. Its page opens there. */
+const ctrHome = (c) => (typeof mIsGenuineMachine === "function" && mIsGenuineMachine(c) ? "machines" : c?.Labels?.["com.docker.compose.project"] ? "compose" : "containers");
 /* Each container's Terminal commands, kept while the window is open (capped at TERM_HISTORY_MAX) and pruned when the container is removed. */
 const TERM_HISTORY_MAX = 200;
 const termHistories = new Map();
@@ -4224,6 +4389,10 @@ function drawerControls() {
 function openDetail(id, opts = {}) {
   const c = ui.containers.find((x) => x.Id === id);
   if (!c) return;
+  if (typeof mIsGenuineMachine === "function" && mIsGenuineMachine(c)) {
+    if (ui.view !== "machines") { const nav = navState(), was = nav.going; nav.going = true; try { show("machines"); } finally { nav.going = was; } }
+    return openMachine(c.Labels["dev.kiri.machine"]);
+  }
   const wantFull = !(opts?.drawer && DR_VIEWS.has(ui.view));
   if (!wantFull && ui.view === ctrHome(c) && !ui.drawer.full && ui.detail?.id === id) return;
   // From another section: go to its own first (a project's page under Compose stays, for Back and the breadcrumb).
@@ -4546,11 +4715,17 @@ function wrapped(t, cmd) {
     : `printf '\\n\\036%s\\037%s\\037%s' "$(id -un 2>/dev/null || whoami 2>/dev/null)" "$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null)" "$PWD"`;
   return `${cd}${cmd}\n__kiri=$?; ${who}; exit $__kiri`;
 }
+function execExtra(d) {
+  if (!d?.execUser && !d?.execHome && d?.execUid == null) return {};
+  const value = { user: d.execUser || "", home: d.execHome || "" };
+  if (d.execUid != null) value.uid = d.execUid;
+  return { value };
+}
 function probePrompt() {
   const d = ui.detail;
   if (!d || d.term.probed) return;
   d.term.probed = wrapped(d.term, ":");
-  send("exec", { id: d.id, path: d.term.probed });
+  send("exec", { id: d.id, path: d.term.probed, ...execExtra(d) });
 }
 
 /* Tab: no shell waits behind the prompt, so the container is asked what the word before the caret can become:
@@ -4570,7 +4745,7 @@ function completeTerm(input) {
     : `for f in "$p"*; do if [ -d "$f" ]; then printf '%s/\\n' "$f"; elif [ -e "$f" ] || [ -L "$f" ]; then printf '%s \\n' "$f"; fi; done`) + "\n:";
   const pending = d.term.completing || (d.term.completing = []);
   pending.push({ path, word, raw, at, value: input.value });
-  send("exec", { id: d.id, path });
+  send("exec", { id: d.id, path, ...execExtra(d) });
 }
 function finishComplete(c, output) {
   const input = termEl.querySelector("#term-in");
@@ -4611,7 +4786,7 @@ function runCommand(cmd) {
   block.querySelector(".typed").textContent = cmd;
   out.append(block);
   scrollTermToPrompt();
-  send("exec", { id: d.id, path });
+  send("exec", { id: d.id, path, ...execExtra(d) });
 }
 
 function streamExec(e) {
@@ -6598,6 +6773,7 @@ function splitPluginCtrs(fresh) {
 }
 function show(view) {
   closeDetail();
+  if (typeof machClose === "function") machClose();
   closePod();
   // Coming back to Images, every Run button is play again.
   if (view !== ui.view) ui.launched.clear();
@@ -6606,6 +6782,7 @@ function show(view) {
   if (view === "builds") send("builds");
   if (view === "volumes") requestVolumeSizes();
   if (view === "compose") { cmp.open = null; cmp.asked = 0; cmpAsk(); }
+  if (view === "machines") send("machineinfo");
   if (view === "usb") usbPoll();
   if (view === "share") { send("shares"); send("shareusage"); shPoll(); }
   if (view === "settings") { clearGpuChecked(); if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("gpu"); send("storage"); send("diskusage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("nativebuild"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
@@ -9901,7 +10078,7 @@ function render() {
   const sdot = $("settings-dot"); if (sdot) sdot.hidden = !layoutNew();
   if (v !== "settings") ui.layoutHighlight = false;
   // Always through setHTML: a title written another way leaves its cache stale at the next refresh.
-  setHTML($("title"), v === "usb" ? esc(tr("USB")) : v === "compose" ? "Compose" : esc(tr(v[0].toUpperCase() + v.slice(1))));
+  setHTML($("title"), v === "usb" ? esc(tr("USB")) : v === "compose" ? "Compose" : v === "machines" ? "Machines" : esc(tr(v[0].toUpperCase() + v.slice(1))));
   /* i18n */ void [tr("docker flag"), tr("Containers"), tr("Images"), tr("Volumes"), tr("Networks"), tr("Builds"), tr("Pods"), tr("Services"), tr("Settings"), tr("Share")];
   const running = ui.containers.filter((c) => c.State === "running").length;
   const total = kept("images").reduce((a, i) => a + (i.Size || 0), 0);
@@ -9915,6 +10092,7 @@ function render() {
   renderHead();
   $("n-containers").textContent = kept("containers").length;
   $("n-compose").textContent = cmpCount() || "";
+  const nMach = $("n-machines"); if (nMach && typeof machinesCount === "function") nMach.textContent = machinesCount() || "";
   navTags();
   $("n-images").textContent = kept("images").length;
   $("n-volumes").textContent = kept("volumes").length;
@@ -9922,7 +10100,7 @@ function render() {
   // Builds is not in the sidebar on Windows.
   const nBuilds = $("n-builds"); if (nBuilds) nBuilds.textContent = ui.bl.items ? ui.bl.items.length : "";
   // The strip's search narrows the list on screen; it names what it searches.
-  $("gq").placeholder = ["containers", "images", "volumes", "networks", "builds", "pods", "services"].includes(v) && !inFullDetail(v) ? tr("Search {view}…", { view: tr(v) }) : v === "compose" && !cmp.open && !ui.detail ? tr("Search {view}…", { view: "Compose" }) : tr("Search Kiri…");
+  $("gq").placeholder = ["containers", "images", "volumes", "networks", "builds", "pods", "services"].includes(v) && !inFullDetail(v) ? tr("Search {view}…", { view: tr(v) }) : v === "compose" && !cmp.open && !ui.detail ? tr("Search {view}…", { view: "Compose" }) : v === "machines" && !mach.open ? tr("Search {view}…", { view: "Machines" }) : tr("Search Kiri…");
   /* i18n */ void [tr("containers"), tr("images"), tr("volumes"), tr("networks"), tr("builds"), tr("pods"), tr("services")];
   // A connection's pane belongs to the Share view; any other view takes the page back.
   if (v !== "share") { $("sh-pane")?.remove(); $("content").hidden = false; $("ws-split").hidden = false; shPwClose(); }
@@ -9947,6 +10125,7 @@ function render() {
   if (v === "networks" && ui.netd && ui.drawer.full) { syncDrawerShell(false); renderNetworkDetail($("content"), false); renderFullBackChip(); return; }
   if (K8S_VIEWS.has(v)) { renderK8s(); return; }
   if (v === "compose") { syncDrawerShell(false); return renderCompose(); }
+  if (v === "machines") { syncDrawerShell(false); return renderMachines(); }
   if (DR_VIEWS.has(v) && listMode() === "split") {
     renderSplitList(v);
     syncDrawerShell(true);
@@ -11621,6 +11800,13 @@ window.kiri = {
         break;
       }
       case "startfailed": ui.startErr[e.id] = e.error || ""; if (ui.detail?.id === e.id) render(); break;
+      case "removefailed": {
+        const a = ui.acting.get(e.id);
+        if (a) { clearTimeout(a.t); ui.acting.delete(e.id); }
+        if (typeof mach !== "undefined") mach.deleting.delete(e.id);
+        render();
+        break;
+      }
       case "stats": if (ui.detail?.id === e.id) { e.at = Date.now(); addSample(e); } break;
       case "stats-end": if (ui.detail?.id === e.id) ui.detail.statsOn = false; break;
       case "logs": if (ui.detail?.id === e.id) addLogs(e.parts); break;
@@ -11632,7 +11818,11 @@ window.kiri = {
       case "fonts": fontLists.families = e.families || []; fontLists.mono = e.mono || []; if (ui.view === "settings") render(); if (!htQ(".htpop").hidden) htFontMenu(); break;
       case "about": about = e; if (ui.view === "settings") render(); break;
       case "k8s": case "k8sop": case "k8slogs": case "k8slogs-end": k8sOn(e); break;
+      case "machineinfo": case "machineprogress": case "machinefail": case "machineready": case "machineupdated": case "machinepicked": case "machineports": case "machinessh": case "machinesshask":
+        if (typeof machinesOn === "function") machinesOn(e);
+        break;
     }
+    if (typeof machinesAfterEvent === "function") machinesAfterEvent(e);
   },
 };
 
@@ -13505,7 +13695,8 @@ function shEvent(e) {
       if (sh.pending) {
         const p = sh.pending, opts = sh.pendingOpts.get(p);
         sh.pending = null; sh.pendingOpts.delete(p);
-        (kParse(p) ? kStart : shStart)(p, opts);
+        if (opts?.machineId && opts?.port && typeof mShareStart === "function") mShareStart({ id: opts.machineId, name: opts.label || p, cname: p }, opts.port, opts.guestPort);
+        else (kParse(p) ? kStart : shStart)(p, opts);
       }
       send("shareusage");
     }
@@ -13554,7 +13745,7 @@ function shEvent(e) {
     const it = sh.items.get(e.id) || { id: e.id, requests: 0, in: 0, out: 0, wave: new Array(SH_BARS).fill(0), last: null };
     // Once Disconnect is pressed, only the link's end changes what it shows.
     const stopping = it.state === "stopping" && e.state !== "ended";
-    for (const k of ["source", "target", "name", "state", "url", "reason", "error", "protected"]) if (e[k] !== undefined && !(stopping && k === "state")) it[k] = e[k];
+    for (const k of ["source", "target", "name", "state", "url", "reason", "error", "protected", "machineId", "machinePort", "machineGuestPort"]) if (e[k] !== undefined && !(stopping && k === "state")) it[k] = e[k];
     const lock = sh.pendingLock.get(e.id);
     if (lock && e.protected !== undefined) {
       sh.pendingLock.delete(e.id);
@@ -13567,18 +13758,21 @@ function shEvent(e) {
         sh.pwpop.sync = true;
       }
     }
-    if (e.state === "connecting" && sh.startingPass.has(it.source)) {
-      sh.pass.set(e.id, sh.startingPass.get(it.source));
+    const shKey = (x) => (x?.machineId && x?.machinePort ? `m:${x.machineId}:${x.machinePort}:${x.machineGuestPort || 0}` : x?.source || "");
+    const itKey = shKey(it);
+    if (e.state === "connecting" && (sh.startingPass.has(itKey) || sh.startingPass.has(it.source))) {
+      const passKey = sh.startingPass.has(itKey) ? itKey : it.source;
+      sh.pass.set(e.id, sh.startingPass.get(passKey));
       sh.kept.delete(e.id);
-      sh.startingPass.delete(it.source);
+      sh.startingPass.delete(passKey);
     }
     if (e.protected === false) sh.pass.delete(e.id);
     if (e.state === "live" && !stopping) {
-      it.reason = ""; it.error = false; it.liveAt = Date.now();
+      it.reason = ""; it.error = false; it.liveAt = Date.now(); delete it.resumedFrom;
       for (const k of ["rate", "remaining", "warning"]) if (e[k] !== undefined) it[k] = e[k];
     }
     if (e.state === "reconnecting") it.reconnects = (it.reconnects || 0) + 1;
-    if (e.state === "ended") { sh.startingPass.delete(it.source); sh.pendingLock.delete(e.id); }
+    if (e.state === "ended") { sh.startingPass.delete(itKey); sh.startingPass.delete(it.source); sh.pendingLock.delete(e.id); }
     if (e.state) sh.starting.delete(it.source);
     // The one just shared says so when its link is ready, or why it couldn't be.
     if (sh.reveal.has(it.source) && (e.state === "live" || e.state === "ended")) {
@@ -13602,14 +13796,42 @@ function shEvent(e) {
     else if (e.state === "ended" && !e.error) { sh.items.delete(e.id); sh.pass.delete(e.id); sh.kept.delete(e.id); sh.pendingLock.delete(e.id); } else sh.items.set(e.id, it);
     // A failure shows in the container's row for SH_FAILED_MS, then the row offers Share again.
     if (e.state === "ended" && e.error && !it.failedAt) { it.failedAt = Date.now(); setTimeout(() => { if (ui.view === "containers" || ui.view === "compose") render(); }, SH_FAILED_MS + 50); }
-    // A resumed share takes the paused one's place, and its pane if open.
-    // It keeps the paused one's place in the list.
-    if (e.state === "connecting" && sh.resuming?.source === it.source) { const was = sh.items.get(sh.resuming.id); it.order = was?.order ?? was?.id; sh.items.delete(sh.resuming.id); sh.pass.delete(sh.resuming.id); sh.kept.delete(sh.resuming.id); sh.pendingLock.delete(sh.resuming.id); if (sh.open === sh.resuming.id) sh.open = e.id; sh.resuming = null; }
+    // A resumed share takes the paused/prior one's place, and its pane if open.
+    // If resuming fails before or after connecting, restore the prior state instead of losing it.
+    const resumingMatch = sh.resuming && shKey(sh.resuming) === itKey;
+    if (e.state === "connecting" && resumingMatch) {
+      const was = sh.items.get(sh.resuming.id);
+      it.order = was?.order ?? was?.id;
+      it.resumedFrom = { ...sh.resuming };
+      if (!sh.pass.has(e.id) && sh.pass.has(sh.resuming.id)) sh.pass.set(e.id, sh.pass.get(sh.resuming.id));
+      sh.items.delete(sh.resuming.id); sh.pass.delete(sh.resuming.id); sh.kept.delete(sh.resuming.id); sh.pendingLock.delete(sh.resuming.id);
+      if (sh.open === sh.resuming.id) sh.open = e.id;
+      sh.resuming = null;
+    } else if (e.state === "ended" && resumingMatch && e.id !== sh.resuming.id) {
+      const was = sh.items.get(sh.resuming.id);
+      if (was) {
+        was.paused = sh.resuming.prevPaused;
+        was.state = sh.resuming.prevState;
+        was.reason = e.reason || sh.resuming.prevReason;
+        was.error = sh.resuming.prevError;
+      }
+      sh.items.delete(e.id); sh.pass.delete(e.id); sh.kept.delete(e.id); sh.pendingLock.delete(e.id);
+      sh.resuming = null;
+    } else if (e.state === "ended" && e.error && it.resumedFrom) {
+      const prev = it.resumedFrom;
+      delete it.resumedFrom;
+      it.paused = prev.prevPaused;
+      it.state = prev.prevState;
+      it.url = it.url || prev.prevUrl;
+      it.reason = e.reason || prev.prevReason;
+      it.error = prev.prevError;
+      sh.items.set(e.id, it);
+    }
     if (e.state === "ended" || e.state === "live") { send("shareusage"); shPoll(); }
   }
   shNav();
   if (ui.view === "share") renderShare();
-  else if ((remote || (e.type === "share" && !e.request)) && (ui.view === "containers" || ui.view === "compose" || K8S_VIEWS.has(ui.view))) render();
+  else if ((remote || (e.type === "share" && !e.request)) && (ui.view === "containers" || ui.view === "compose" || ui.view === "machines" || K8S_VIEWS.has(ui.view))) render();
   // The open dialog: a request moves along its picture; anything else redraws it.
   const card = $("sh-modal")?.dataset.view;
   if (e.type === "share" && card) {
@@ -14281,6 +14503,12 @@ function shSendShare(source, name, code, port) {
   }
   send("share", { name: source, value: val });
 }
+function shSendMachineShare(it, sub, code) {
+  const payload = { id: it.machineId, port: it.machinePort, label: it.source, name: sub };
+  if (it.machineGuestPort) payload.guestPort = it.machineGuestPort;
+  if (code) payload["auth"] = code;
+  send("machineshare", { name: it.source, value: payload });
+}
 function shSendLock(id, code) {
   const val = code || null;
   send("sharelock", { id: String(id), value: val });
@@ -14450,17 +14678,24 @@ function shClicks(ev) {
     if (it) {
       const sub = (it.url || "").replace(/^https:\/\//, "").split(".")[0];
       const saved = sh.pass.get(it.id);
+      const prevSnap = { id: it.id, source: it.source, machineId: it.machineId || "", machinePort: it.machinePort || 0, machineGuestPort: it.machineGuestPort || 0, prevState: it.state, prevPaused: !!it.paused, prevReason: it.reason || "", prevError: !!it.error, prevUrl: it.url || "" };
+      const passKey = it.machineId && it.machinePort ? `m:${it.machineId}:${it.machinePort}:${it.machineGuestPort || 0}` : it.source;
       if (it.protected && !saved) {
         shShareDialog(null, (code) => {
-          sh.resuming = { id: it.id, source: it.source }; it.paused = false; it.state = "connecting";
+          sh.resuming = { ...prevSnap }; sh.reveal.add(it.source); it.paused = false; it.state = "connecting";
           if (kParse(it.source)) kStart(it.source, { code });
+          else if (it.machineId && it.machinePort) { sh.startingPass.set(passKey, code); shSendMachineShare(it, sub, code); }
           else { sh.startingPass.set(it.source, code); shSendShare(it.source, sub, code); }
           renderShare();
         }, it.source);
         return;
       }
-      sh.resuming = { id: it.id, source: it.source }; it.paused = false; it.state = "connecting";
+      sh.resuming = { ...prevSnap }; sh.reveal.add(it.source); it.paused = false; it.state = "connecting";
       if (kParse(it.source)) kStart(it.source, saved ? { code: saved } : {});
+      else if (it.machineId && it.machinePort) {
+        if (saved) sh.startingPass.set(passKey, saved);
+        shSendMachineShare(it, sub, saved || "");
+      }
       else {
         if (saved) sh.startingPass.set(it.source, saved);
         shSendShare(it.source, sub, saved || "");
@@ -14506,8 +14741,8 @@ const BUILTIN_NETS = new Set(["bridge", "host", "none"]);
    is a remove, with Undo). */
 const LISTS = {
   containers: {
-    // The containers of no Compose project: a project's are in Compose, where its file says what runs.
-    all: () => ui.containers.filter((c) => !c.Labels?.["com.docker.compose.project"]), key: (c) => c.Id, name: cname, hit: matchContainer, noun: "containers",
+    // The containers of no Compose project and not a Kiri machine: machines live in Machines, projects in Compose.
+    all: () => ui.containers.filter((c) => !c.Labels?.["com.docker.compose.project"] && !(typeof mIsGenuineMachine === "function" && mIsGenuineMachine(c))), key: (c) => c.Id, name: cname, hit: matchContainer, noun: "containers",
     state: ctrState,
     tabs: [["running", "Running", "moss"], ["stopped", "Stopped", ""], ["failed", "Failed", "red", true]],
     junk: { state: "failed", label: (n) => tr("Clear {n} failed", { n }), what: "failed containers",
@@ -14991,6 +15226,7 @@ function listPage(v = ui.view) {
   if (v === "networks") return !inFullDetail(v);
   if (K8S_VIEWS.has(v)) return k8s.state === "running" && k8s.ready && !inFullDetail(v);
   if (v === "compose") return !cmp.open && !ui.detail;
+  if (v === "machines") return !mach.open;
   return v !== "builds" || ui.bl.items !== null;
 }
 /* A row that can be picked carries its key, and its box in the column before
@@ -16533,6 +16769,7 @@ htApply();
 // Shells from before a reload have nothing on screen any more.
 send("term", { name: "closeall" });
 
+/*MACHINES_JS*/
 /*PLUGINS_JS*/
 document.querySelectorAll("svg[data-ph]").forEach((el) => (el.innerHTML = `<path d="${PH[el.dataset.ph]}"/>`));
 render();
