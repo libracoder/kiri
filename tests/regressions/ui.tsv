@@ -55,8 +55,10 @@ tests/ui/import-result-layout.js	#1458	global .have::before pull-picker dot bled
 tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text
 tests/ui/logs-5000-lines.js	#1211	with 5,000 lines in a container's Logs tab, each new line restyled every line (a :has() rule on #content), lagging the whole machine on Windows
 tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only display lines oldest-first without a toggle to view newest lines at the top
+tests/ui/nav-icons.js	#1693	Compose and Images shared one sidebar icon, so the folded sidebar showed the same icon twice
 tests/ui/network-remove.js	#1545	a successful network removal left the deleted row in the list and showed no confirmation
 tests/ui/plugins.js	#1648	the add-plugin box looked frozen while a plugin downloaded or started: nothing moved and its text never changed
+tests/ui/pod-kubernetes-icons.js	#1693	Settings > Kubernetes and the page that starts Kubernetes wore the pods' icon
 tests/ui/ports-dialog-scroll.js	#1494	the Ports dialog grew past the window height without scrolling when a container had many ports, pushing the header and Save/Cancel buttons off-screen
 tests/ui/ports-popmenu.js	#1204	the Containers list linked only the first published port, and "+N more" left the list for the details pane, so a container's other ports (often its web page) could not be opened or copied from the list; in a narrow Ports column "+N more" was also cut off
 tests/ui/resources-disk.js	#384	Settings -> Resources had no Disk image size control for macOS VM disk growth without shrinking
