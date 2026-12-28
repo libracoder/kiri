@@ -5,7 +5,8 @@
     <img src="brand/logo/kiri-logo-on-light.svg" alt="Kiri" width="260">
   </picture>
 </h1>
-<p>A container engine written in Rust implementing the Docker Engine API (1.48) and, on Linux, the Kubernetes CRI v1, for macOS, Windows and Linux. Starts containers 8x faster than Docker Desktop on macOS.</p>
+<p>A drop-in Rust container engine implementing the Docker Engine API (1.48) and, on Linux, Kubernetes CRI v1, for macOS, Windows and Linux.<br>
+Starts containers 8x faster than Docker Desktop on macOS (<a href="https://github.com/libracoder/kiri-bench">15 of 17 benchmarks</a> against Docker Desktop, OrbStack and Colima), with <code>--gpus</code> passthrough (beta), built-in Kubernetes and instant public links via <code>kiri share</code>.</p>
 <p align="center">
   <a href="https://github.com/libracoder/kiri/actions/workflows/ui-tests.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/libracoder/kiri/ui-tests.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
   <a href="https://github.com/libracoder/kiri/releases/latest"><img src="https://img.shields.io/github/v/release/libracoder/kiri?style=for-the-badge&label=release&color=2f6feb" alt="Latest release"></a>
@@ -37,11 +38,13 @@ This README describes `main`. Items marked **(unreleased)** are merged on `main`
 
 ## What Kiri is
 
-Kiri is a container engine written in Rust. It implements the Docker Engine API (1.48, minimum 1.24) and, on Linux, the Kubernetes CRI v1. It has its own container runtime, image store, build engine (Kiri Forge) and, on macOS, its own virtual machine monitor. It does not use `dockerd`, `containerd`, `runc` or a per-container shim.
+This repository is **Kiri Runtime**, a container engine written in Rust. It implements the Docker Engine API (1.48, minimum 1.24) and, on Linux, the Kubernetes CRI v1. It has its own container runtime, image store, build engine (Kiri Forge) and, on macOS, its own virtual machine monitor. It does not use `dockerd`, `containerd`, `runc` or a per-container shim.
+
+The engine and CLI run headlessly everywhere (Linux servers, CI, Kubernetes nodes and developer machines), with an optional native desktop UI. For the separate immutable, API-managed Linux OS built for servers and clusters, see [Kiri Linux](https://os.runkiri.com) (and the full [Repositories](#repositories) list below).
 
 Components:
 
-- **Daemon (`crates/kiri`)**: serves the Docker Engine API, the CRI v1 socket (`cri.sock`), local domain routing (`*.kiri.local`) and the desktop application (42 languages).
+- **Daemon (`crates/kiri`)**: serves the Docker Engine API, the CRI v1 socket (`cri.sock`), local domain routing (`*.kiri.local`) and the optional desktop application (42 languages).
 - **Container runtime (`crates/kiri-init`)**: a static Rust binary (under 1 MB) that creates and supervises containers directly.
 - **Image store (`crates/kiri-image`)**: host-side registry client, blob store and image index, stored in embedded `redb` databases on `main` **(unreleased)**.
 - **Build engine ([Kiri Forge](https://github.com/libracoder/kiri-forge))**: bundled Dockerfile builder used by `kiri build`, with an on-demand BuildKit container for unsupported builds and `docker build`.
@@ -49,22 +52,47 @@ Components:
 
 ## Install
 
-Requirements: macOS 12.3 or later (Apple silicon or Intel), Windows 10 or 11 with WSL 2 (x86-64 or Arm), or Linux on x86-64 or arm64 (packages tested on Ubuntu and Fedora).
+Requirements: Linux on x86-64 or arm64 (systemd; `.deb` and `.rpm` tested on Ubuntu and Fedora, plus NixOS), macOS 12.3 or later (Apple silicon or Intel), or Windows 10 or 11 with WSL 2 (x86-64 or Arm).
+
+Install the **headless engine and CLI** first, or install the **desktop app** if you want the native window and menu bar item. See the [full install guide](https://docs.runkiri.com/kiri-runtime/install/) for `apt`/`dnf` repositories, uninstall steps and installed file paths.
+
+### Headless (engine and CLI)
+
+**Linux** (servers, CI, workstations and Kubernetes nodes; no desktop dependencies):
 
 ```bash
-# macOS (Homebrew): desktop app in /Applications
-brew install --cask libracoder/kiri/kiri
-# or headless CLI and daemon service:
-brew install libracoder/kiri/kiri && brew services start kiri && kiri setup
+# Engine, docker CLI, Compose and buildx (starts systemd service kiri.service):
+curl -fsSL https://runkiri.com/install.sh | bash
+
+# Engine only, if you already have the docker CLI (kiri-lite):
+curl -fsSL https://runkiri.com/install.sh | KIRI_LITE=1 bash
 ```
+
+Direct headless `.deb` and `.rpm` packages (`kiri` and `kiri-lite`, x86-64 and arm64) are on [runkiri.com/releases](https://runkiri.com/releases/), and NixOS users can enable the flake `github:libracoder/kiri` (`services.kiri.enable = true;`). To use Kiri as a Kubernetes CRI v1 node runtime (`unix:///run/kiri/cri.sock`), run `sudo kiri node enable` (see [`docs/kubernetes-node.md`](docs/kubernetes-node.md)).
+
+**macOS** (CLI and background daemon managed by `brew services`):
+
+```bash
+brew install libracoder/kiri/kiri
+brew services start kiri
+kiri setup --use --no-agent
+```
+
+`--no-agent` lets `brew services` manage `kiri daemon` without adding a duplicate LaunchAgent. Update with `brew upgrade kiri`.
+
+### Desktop app (engine and UI)
+
+Bundles the same engine with the native desktop window (42 languages) and menu bar or system tray item. On macOS, install either the headless formula above or the desktop cask below, not both.
 
 | Platform | Package |
 |----------|---------|
-| macOS 12.3 or later (Apple silicon or Intel) | `.dmg` from [runkiri.com/releases](https://runkiri.com/releases/) |
-| Windows 10 and 11 (x86-64 or Arm, with WSL 2) | `.msi` from [runkiri.com/releases](https://runkiri.com/releases/) |
-| Linux (x86-64 or arm64) | `.deb`, `.rpm` or `.AppImage` from [runkiri.com/releases](https://runkiri.com/releases/), or Nix flake `github:libracoder/kiri` (`services.kiri.enable = true;`) |
+| **macOS** 12.3 or later (Apple silicon or Intel) | `brew install --cask libracoder/kiri/kiri`, `curl -fsSL https://runkiri.com/install.sh \| bash`, or `.dmg` from [runkiri.com/releases](https://runkiri.com/releases/) |
+| **Linux** (x86-64 desktop) | `curl -fsSL https://runkiri.com/install.sh \| KIRI_UI=1 bash`, `kiri-ui` `.deb`/`.rpm` alongside `kiri`, or `.AppImage` from [runkiri.com/releases](https://runkiri.com/releases/) |
+| **Windows** 10 and 11 (x86-64 or Arm, with WSL 2) | `.msi` from [runkiri.com/releases](https://runkiri.com/releases/) |
 
-On first launch, Kiri creates a `kiri` Docker context. Start a container:
+### Verify
+
+Setup creates a `kiri` Docker context (`docker --context kiri`, or default when no other engine owns `/var/run/docker.sock`). Start a container:
 
 ```bash
 kiri run --rm alpine echo hello
