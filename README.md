@@ -5,8 +5,8 @@
     <img src="brand/logo/kiri-logo-on-light.svg" alt="Kiri" width="260">
   </picture>
 </h1>
-<p>A drop-in Rust container engine implementing the Docker Engine API (1.48) and, on Linux, Kubernetes CRI v1, for macOS, Windows and Linux.<br>
-Starts containers 8x faster than Docker Desktop on macOS (<a href="https://github.com/libracoder/kiri-bench">15 of 17 benchmarks</a> against Docker Desktop, OrbStack and Colima), with <code>--gpus</code> passthrough (beta), built-in Kubernetes and instant public links via <code>kiri share</code>.</p>
+<p>A drop-in, Docker-compatible Rust container runtime for macOS, Windows, and Linux (Docker API 1.48 and, on Linux, Kubernetes CRI v1).<br>
+Starts containers 8x faster than Docker Desktop on macOS (<a href="https://github.com/libracoder/kiri-bench">15 of 17 benchmarks</a> against Docker Desktop, OrbStack, and Colima), with native <code>--gpus</code> via hook-free CDI (beta), built-in Kubernetes, and instant public links via <code>kiri share</code>.</p>
 <p align="center">
   <a href="https://github.com/libracoder/kiri/actions/workflows/ui-tests.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/libracoder/kiri/ui-tests.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
   <a href="https://github.com/libracoder/kiri/releases/latest"><img src="https://img.shields.io/github/v/release/libracoder/kiri?style=for-the-badge&label=release&color=2f6feb" alt="Latest release"></a>
