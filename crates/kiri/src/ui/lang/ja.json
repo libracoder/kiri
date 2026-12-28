@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri が docker CLI を見つけられません。Kiri を再起動して設定し直してください。",
   "Fit": "全体",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose はこのファイルを受け付けません: 取り込んだファイルの {n} 行目に YAML エラー",
+  "Create Compose…": "Compose を作成…",
   "Open a compose file…": "Compose ファイルを開く…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "このファイルの名前は {vars} を使っています。Kiri は名前にシークレットを入れないよう、フォルダー名 {name} を使います。",
   "Kiri doesn't know that action": "Kiri はその操作を知りません",

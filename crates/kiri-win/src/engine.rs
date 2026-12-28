@@ -2384,6 +2384,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         _ if compose::is_compose_cmd(&c.cmd) => compose::handle(&c.cmd, c.name, &c.value, compose_cli, compose_store, emit),
         // Open a compose file…: Windows' own dialog, on the window's thread;
         // the path it gives stays here, the page gets the project.
+        "composecreate" => crate::app::pick_folder(&tr("Create Compose…"), |dir| compose::picked_folder(dir, compose_cli, compose_store, emit)),
         "composeopen" => crate::app::pick_file(&tr("Open a compose file"), &[(tr("Compose files"), compose::FILE_NAMES.join(";")), (tr("YAML files"), "*.yaml;*.yml".to_owned())], |path| compose::picked(path, compose_cli, compose_store, emit)),
         // Before Run: what the image's start script won't start without.
         "needs" => {

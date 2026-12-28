@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri ei löydä docker CLI:tä. Käynnistä Kiri uudelleen, niin se asentaa sen taas.",
   "Fit": "Sovita",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose hylkää tämän tiedoston: YAML-virhe sisällytetyssä tiedostossa, rivi {n}",
+  "Create Compose…": "Luo Compose…",
   "Open a compose file…": "Avaa compose-tiedosto…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Tämän tiedoston nimi käyttää muuttujaa {vars}. Kiri käyttää kansion nimeä, {name}, jotta salaisuus ei koskaan päädy nimeen.",
   "Kiri doesn't know that action": "Kiri ei tunne tätä toimintoa",

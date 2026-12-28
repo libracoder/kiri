@@ -4555,6 +4555,10 @@ fn handle_with(
         }
         // Open a compose file…: the system's own dialog, on the window's
         // thread; the path it gives stays here, the page gets the project.
+        "composecreate" => {
+            window::pick_folder(&tr("Create Compose…"), |dir| compose::picked_folder(dir, compose_cli, compose_store, emit));
+            Ok(())
+        }
         "composeopen" => {
             window::pick_compose_file(&tr("Open a compose file"), &[tr("Compose files"), tr("YAML files")], |path| compose::picked(path, compose_cli, compose_store, emit));
             Ok(())

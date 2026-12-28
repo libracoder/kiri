@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri neranda docker CLI. Paleiskite Kiri iš naujo, kad jis vėl jį nustatytų.",
   "Fit": "Talpinti",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose atmeta šį failą: YAML klaida įtrauktame faile, {n} eilutė",
+  "Create Compose…": "Kurti Compose…",
   "Open a compose file…": "Atidaryti compose failą…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Šio failo pavadinime naudojamas {vars}. Kiri naudoja aplanko pavadinimą, {name}, kad niekada neįdėtų paslapties į pavadinimą.",
   "Kiri doesn't know that action": "Kiri nežino šio veiksmo",

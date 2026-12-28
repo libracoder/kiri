@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri docker CLI ni topa olmayapti. Uni qayta sozlash uchun Kirini qayta ishga tushiring.",
   "Fit": "Sigʻdirish",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose bu faylni rad etmoqda: qoʻshilgan faylda YAML xatosi, {n}-qator",
+  "Create Compose…": "Compose yaratish…",
   "Open a compose file…": "Compose faylini ochish…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Bu fayl nomida {vars} ishlatilgan. Kiri jild nomidan ({name}) foydalanadi, shunda nomga hech qachon maxfiy maʼlumot tushmaydi.",
   "Kiri doesn't know that action": "Kiri bu amalni bilmaydi",

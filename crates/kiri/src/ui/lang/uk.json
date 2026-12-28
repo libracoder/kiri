@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri не може знайти docker CLI. Перезапустіть Kiri, щоб налаштувати його знову.",
   "Fit": "За розміром",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose відхиляє цей файл: помилка YAML у включеному файлі, рядок {n}",
+  "Create Compose…": "Створити Compose…",
   "Open a compose file…": "Відкрити compose-файл…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Назва цього файлу використовує {vars}. Kiri використовує назву теки, {name}, щоб ніколи не класти секрет у назву.",
   "Kiri doesn't know that action": "Kiri не знає такої дії",

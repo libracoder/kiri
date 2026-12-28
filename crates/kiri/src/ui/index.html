@@ -290,7 +290,7 @@ body.picking .ltabs { display: none; }
 .hright { display: flex; align-items: center; gap: 8px; }
 .hright .btn svg { width: 14px; height: 14px; fill: currentColor; flex: none; }
 /* A narrow window: the page's own action keeps its icon, its words in the title; a title keeps its tag beside it. */
-@media (max-width: 900px) { .hright .btn.primary .hlbl { display: none; } }
+@media (max-width: 900px) { .hright .btn .hlbl { display: none; } }
 #title:not(:has(> .crumb)) { white-space: nowrap; }
 .hright .vsep { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
 /* Quiet: no frame until the pointer is on it. */
@@ -7300,7 +7300,8 @@ function cmpCount() {
   return new Set([...ran, ...(cmp.list?.projects || []).filter((p) => p.fresh).map((p) => p.name)]).size;
 }
 // Open a compose file…: the system's own file dialog; the engine keeps the path and answers with the project.
-const cmpOpenBtn = () => `<button class="btn primary" data-cmpopenfile title="${tr("Open a compose file…")}">${svgOf("folder")}<span class="hlbl">${tr("Open a compose file…")}</span></button>`;
+const cmpFileButtons = () => `<button class="btn" data-cmpcreate title="${tr("Create Compose…")}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 1h2v6h6v2H9v6H7V9H1V7h6z"/></svg><span class="hlbl">${tr("Create Compose…")}</span></button>
+  <button class="btn primary" data-cmpopenfile title="${tr("Open a compose file…")}">${svgOf("folder")}<span class="hlbl">${tr("Open a compose file…")}</span></button>`;
 // A project opened from its file that has never run: Apply brings it up.
 const cmpFresh = () => !!cmpProject(cmp.open)?.fresh;
 // Compose can't list the file's variables: managed by name, its file read-only, no plan or Apply.
@@ -7318,13 +7319,13 @@ function cmpHWait(on) {
   const el = $("cmp-hwait"); if (el) el.hidden = !(on && ui.view === "compose" && !ui.detail);
 }
 // Open `name` once a list has it: gone only when the answer to a list asked for from now on comes without it.
-function cmpAwait(name) { cmp.opening = name; cmp.asked = 0; cmpAsk(); cmp.openFrom = cmp.askN; }
-function cmpOpen(name, focus = null) {
+function cmpAwait(name, tab = "structure") { cmp.opening = name; cmp.openTab = tab; cmp.asked = 0; cmpAsk(); cmp.openFrom = cmp.askN; }
+function cmpOpen(name, focus = null, tab = "structure") {
   closeDetail();
   // Not in the list we have (it started since): ask again, and open it once the list has it.
   if (cmp.list && !cmpProject(name)) { cmpAwait(name); if (ui.view !== "compose") show("compose"); else { cmp.open = null; render(); } return; }
   if (ui.view !== "compose") show("compose");
-  cmp.open = name; cmp.tab = "structure"; cmp.sfilter = "all"; cmp.file = null; cmp.draft = null; cmp.plan = null; cmp.logs = null; cmp.key = ""; cmp.conflict = null; cmp.kept = null; cmp.gone = false; cmp.sig = "";
+  cmp.open = name; cmp.tab = tab; cmp.sfilter = "all"; cmp.file = null; cmp.draft = null; cmp.plan = null; cmp.logs = null; cmp.key = ""; cmp.conflict = null; cmp.kept = null; cmp.gone = false; cmp.sig = "";
   if (cmp.unapplied?.name !== name) cmp.unapplied = null;
   cmp.map = { z: null, focus, q: "" };
   send("composefile", { name });
@@ -7378,7 +7379,7 @@ function cmpNoteRow(p, n, last) {
 const cmpIdleStart = () => ibtn("play", tr("Apply the compose file to create it"), "disabled", "go");
 function renderCompose() {
   if (!cmp.list) { cmpAsk(); return setHTML($("content"), html`<div class="empty">${raw(cmpSpin())}</div>`); }
-  if (cmp.opening && cmpProject(cmp.opening)) { const n = cmp.opening; cmp.opening = null; return cmpOpen(n); }
+  if (cmp.opening && cmpProject(cmp.opening)) { const n = cmp.opening; cmp.opening = null; return cmpOpen(n, null, cmp.openTab); }
   if (cmp.open && !cmpProject(cmp.open)) { cmp.open = null; renderHead(); }
   if (cmp.open) return renderComposePage();
   const projects = cmp.list.projects || [];
@@ -7914,7 +7915,7 @@ function cmpEvent(e) {
       if (sig !== cmp.sig) { const was = cmp.sig; cmp.sig = sig; if (was) cmpPlanSoon(); }
     }
   }
-  else if (e.type === "composeopened") { if (e.error) toast("error", tr("Couldn't open the compose file: {error}", { error: e.error })); else { cmpAwait(e.name); if (ui.view !== "compose") show("compose"); } }
+  else if (e.type === "composeopened") { if (e.error) toast("error", tr("Couldn't open the compose file: {error}", { error: e.error })); else { cmpAwait(e.name, e.created ? "file" : "structure"); if (ui.view !== "compose") show("compose"); } }
   else if (e.type === "composefile" && e.name === cmp.open) {
     if (cmp.applying?.name === e.name) return;
     // Put back by hand as what runs (the engine says so): nothing is unapplied.
@@ -14870,7 +14871,7 @@ const LISTS = {
     shown: (c) => !ui.collapsed.has(cmpOf(c)),
     // Open project first; one opened from its file and never started is only taken off the list.
     groupMenu: (project, own) => [[tr("Open project"), `data-gopen="${esc(project)}"`], ...(cmpProject(project)?.fresh && !ui.containers.some((c) => cmpOf(c) === project) ? [[tr("Remove from the list"), `data-cmpforget="${esc(project)}"`]] : own)],
-    primary: cmpOpenBtn,
+    primary: cmpFileButtons,
   },
 };
 /* i18n */ void [tr("All"), tr("Running"), tr("Stopped"), tr("Failed"), tr("In use"), tr("Unused"), tr("Untagged"), tr("Building"), tr("Completed"), tr("Canceled"), tr("Waiting"), tr("Done"), tr("Failing"), tr("Start"), tr("Stop"), tr("Delete"), tr("Pull"), tr("containers"), tr("images"), tr("volumes"), tr("networks"), tr("builds"), tr("pods"), tr("services"), tr("failed containers"), tr("untagged images"), tr("failed builds"), tr("this Mac"), tr("this PC"), tr("Mac"), tr("PC"), tr("computer"), tr("Disconnecting…"), tr("Reconnecting…"), tr("Sharing…")];
@@ -15399,6 +15400,7 @@ $("hright").addEventListener("click", (ev) => {
   const t = (q) => ev.target.closest(q), v = ui.view, L = LISTS[v];
   let el;
   if (t("[data-ppopen]")) pp.open ? closePull() : openPull();
+  else if (t("[data-cmpcreate]")) send("composecreate");
   else if (t("[data-cmpopenfile]")) send("composeopen");
   else if (t("[data-unpick]")) unpick();
   else if (t("[data-pickall]")) { for (const x of pickables(v)) ui.pick.keys.add(L.key(x)); render(); }

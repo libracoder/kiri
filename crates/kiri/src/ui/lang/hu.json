@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "A Kiri nem találja a docker CLI-t. Indítsa újra a Kirit, hogy újra beállítsa.",
   "Fit": "Illesztés",
   "Compose rejects this file: YAML error in an included file, line {n}": "A Compose elutasítja ezt a fájlt: YAML-hiba egy beillesztett fájlban, {n}. sor",
+  "Create Compose…": "Compose létrehozása…",
   "Open a compose file…": "Compose fájl megnyitása…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "A fájl neve ezt használja: {vars}. A Kiri a mappa nevét, {name}, használja, így soha nem tesz titkot egy névbe.",
   "Kiri doesn't know that action": "A Kiri nem ismeri ezt a műveletet",

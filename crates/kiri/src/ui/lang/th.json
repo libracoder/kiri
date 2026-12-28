@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri หา docker CLI ไม่พบ เปิด Kiri ใหม่เพื่อตั้งค่าอีกครั้ง",
   "Fit": "พอดี",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose ปฏิเสธไฟล์นี้: ข้อผิดพลาด YAML ในไฟล์ที่รวมไว้ บรรทัด {n}",
+  "Create Compose…": "สร้าง Compose…",
   "Open a compose file…": "เปิดไฟล์ compose…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "ชื่อของไฟล์นี้ใช้ {vars} Kiri ใช้ชื่อโฟลเดอร์ {name} เพื่อไม่ใส่ความลับไว้ในชื่อเลย",
   "Kiri doesn't know that action": "Kiri ไม่รู้จักการทำงานนั้น",

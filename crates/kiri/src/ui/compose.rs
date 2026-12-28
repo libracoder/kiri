@@ -2874,30 +2874,50 @@ pub fn folder_name(dir: &Path) -> String {
 /// gives it) is remembered and listed. `{type: "composeopened", name}`, or
 /// `{…, error}`. The path never goes to the page.
 pub fn open_file(cli: Cli, store: Store, path: &Path) -> String {
-    let r = (|| {
-        if !compose_like(path) || !path.is_file() {
-            return Err("pick a .yaml or .yml compose file".to_owned());
-        }
-        if !compose_text(&std::fs::read_to_string(path).map_err(|e| e.to_string())?) {
-            return Err(NOT_COMPOSE.to_owned());
-        }
-        let path = real_path(path).map_err(|e| e.to_string())?;
-        let dir = path.parent().unwrap_or(Path::new("/"));
-        let file = path.to_string_lossy().into_owned();
-        let mut p = Project { name: folder_name(dir), dir: dir.to_string_lossy().into_owned(), files: vec![file.clone()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() };
-        p.name = opened_name(cli, &p);
-        // The name is another folder's project: never shown as this file's.
-        let containers = client::get_background("/containers/json?all=1").unwrap_or_default();
-        if let Some(dir) = clash(&p, &all_projects(&containers, store)) {
-            return Err(format!("A project named {} already runs from {dir}", p.name));
-        }
-        save_opened(store, |n, f| n != p.name && !same_file_path(Path::new(f), Path::new(&file)), Some((&p.name, &file))).map_err(|e| e.to_string())?;
-        Ok(p.name)
-    })();
-    match r {
-        Ok(name) => json!({"type": "composeopened", "name": name}).to_string(),
+    opened_event(remember_file(cli, store, path), false)
+}
+
+fn opened_event(result: Result<String, String>, created: bool) -> String {
+    match result {
+        Ok(name) => json!({"type": "composeopened", "name": name, "created": created}).to_string(),
         Err(e) => own_event(json!({"type": "composeopened"}), e),
     }
+}
+
+/// Never shadow a Compose file under another default name. create_new also
+/// protects the destination if it appears after the check.
+fn create_file(dir: &Path) -> io::Result<PathBuf> {
+    for name in FILE_NAMES {
+        match dir.join(name).symlink_metadata() {
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists. Open it or choose another folder."))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let file = dir.join("docker-compose.yaml");
+    std::fs::File::create_new(&file)?.write_all(b"services: {}\n")?;
+    Ok(file)
+}
+
+fn remember_file(cli: Cli, store: Store, path: &Path) -> Result<String, String> {
+    if !compose_like(path) || !path.is_file() {
+        return Err("pick a .yaml or .yml compose file".to_owned());
+    }
+    if !compose_text(&std::fs::read_to_string(path).map_err(|e| e.to_string())?) {
+        return Err(NOT_COMPOSE.to_owned());
+    }
+    let path = real_path(path).map_err(|e| e.to_string())?;
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let file = path.to_string_lossy().into_owned();
+    let mut p = Project { name: folder_name(dir), dir: dir.to_string_lossy().into_owned(), files: vec![file.clone()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() };
+    p.name = opened_name(cli, &p);
+    // The name is another folder's project: never shown as this file's.
+    let containers = client::get_background("/containers/json?all=1").unwrap_or_default();
+    if let Some(dir) = clash(&p, &all_projects(&containers, store)) {
+        return Err(format!("A project named {} already runs from {dir}", p.name));
+    }
+    save_opened(store, |n, f| n != p.name && !same_file_path(Path::new(f), Path::new(&file)), Some((&p.name, &file))).map_err(|e| e.to_string())?;
+    Ok(p.name)
 }
 
 /// The name Compose gives a file just opened: its own `name:` wins, as with
@@ -5589,6 +5609,15 @@ pub fn picked(path: Option<PathBuf>, cli: Cli, store: Store, emit: fn(String)) {
     std::thread::spawn(move || emit(untoken_event(&open_file(cli, store, &path))));
 }
 
+/// Only a directory returned by the native picker can create a project.
+pub fn picked_folder(dir: Option<PathBuf>, cli: Cli, store: Store, emit: fn(String)) {
+    let Some(dir) = dir else { return };
+    std::thread::spawn(move || {
+        let result = create_file(&dir).map_err(|e| e.to_string()).and_then(|file| remember_file(cli, store, &file));
+        emit(untoken_event(&opened_event(result, true)));
+    });
+}
+
 /// The whole flow on a running engine, by hand: `KIRI_SOCKET=<engine's
 /// socket> KIRI_LIVE_DIR=<a compose project with web, api, db, cache>
 /// cargo test -p kiri live_compose -- --ignored --nocapture`. It brings the
@@ -7095,6 +7124,25 @@ mod tests {
         assert_eq!(folder_name(Path::new("/")), "project");
         let p = Project { name: String::new(), dir: "/w".into(), files: vec!["/w/compose.yaml".into()], members: Vec::new(), env_files: Vec::new(), vars: BTreeMap::new() };
         assert_eq!(project_args(&p, None), ["compose", "--ansi", "never", "--project-directory", "/w", "-f", "/w/compose.yaml"]);
+    }
+
+    #[test]
+    fn create_compose_preserves_existing_files() {
+        let dir = tdir("create");
+        for name in FILE_NAMES {
+            let existing = dir.join(name);
+            std::fs::write(&existing, "keep me").unwrap();
+            assert_eq!(create_file(&dir).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep me");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_file(existing).unwrap();
+        }
+        let file = create_file(&dir).unwrap();
+        assert_eq!(file, dir.join("docker-compose.yaml"));
+        let text = std::fs::read_to_string(file).unwrap();
+        assert_eq!(text, "services: {}\n");
+        assert!(compose_text(&text));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn tdir(tag: &str) -> PathBuf {

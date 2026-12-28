@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "El Kiri no troba la CLI de docker. Reinicia el Kiri per configurar-la de nou.",
   "Fit": "Ajusta",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose rebutja aquest fitxer: error de YAML en un fitxer inclòs, línia {n}",
+  "Create Compose…": "Crea un Compose…",
   "Open a compose file…": "Obre un fitxer Compose…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "El nom d’aquest fitxer usa {vars}. Kiri usa el nom de la carpeta, {name}, perquè mai no posa un secret en un nom.",
   "Kiri doesn't know that action": "El Kiri no coneix aquesta acció",

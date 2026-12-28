@@ -1,6 +1,7 @@
 # Window UI page tests (tests/ui/*.js) and Rust UI regression checks (sorted by check name).
 # Format: tests/ui/<file>.js or crates/kiri/src/ui/.../<file>.rs::<test_fn><tab>#N<tab>what broke
 crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files	#1373	the Compose view read an env_file YAML alias (*shared) and anchor (&shared) as file paths, so Windows warned that an env file was not a local regular file and the anchored list's files were never read
+crates/kiri/src/ui/compose.rs::create_compose_preserves_existing_files	#869	Creating a Compose project needs a readable starter file without replacing or shadowing an existing Compose file
 crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
 crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings	#1373	An env_file inside a named list could be skipped, and reusing an anchor name could turn an earlier path into a port
 crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once	#1373	Nested YAML aliases could expand the same env_file billions of times or point back to themselves
@@ -34,6 +35,7 @@ tests/ui/ar.js	#1663	Settings -> About Community links laid out left to right in
 tests/ui/builds-running.js	#923	the Builds view asked for a running build's steps on every tick, not once the last ask was answered
 tests/ui/compose-as-containers.js	#1236	Compose project removal squeezed the spinner in the more button into an oval
 tests/ui/compose-collapse-persist.js	#1457	Compose project collapse state lived only in memory (ui.collapsed) and reset on every app restart instead of persisting via composeCollapsed preference across macOS, Windows, and Linux
+tests/ui/compose-create.js	#869	The Compose dashboard only opened existing files and could not create a project in the editor
 tests/ui/compose-label-only-services.js	#1031	containers carrying com.docker.compose.project without com.docker.compose.service produced a phantom empty-name service in project_row and a Not created row in cmpUnmade
 tests/ui/compose-no-compose-file-actions.js	#1031	projects made without a compose file sent Start/Stop/Restart/Remove and Logs through docker compose -p (skipping containers without service labels), offered Show in compose file on member rows, and blanked svc in label_by_service
 tests/ui/compose-no-compose-file.js	#1031	projects carrying only com.docker.compose.project without config_files or working_dir showed the missing-compose-file warning instead of a plain notice

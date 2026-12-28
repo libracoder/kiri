@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "لا يجد Kiri واجهة docker CLI. أعد تشغيل Kiri لإعدادها من جديد.",
   "Fit": "ملاءمة",
   "Compose rejects this file: YAML error in an included file, line {n}": "يرفض Compose هذا الملف: خطأ YAML في ملف مضمَّن، السطر {n}",
+  "Create Compose…": "إنشاء Compose…",
   "Open a compose file…": "افتح ملف compose…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "يستخدم اسم هذا الملف {vars}. يستخدم Kiri اسم المجلد، {name}، كي لا يضع سرًا في اسم أبدًا.",
   "Kiri doesn't know that action": "لا يعرف Kiri هذا الإجراء",

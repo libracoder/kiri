@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri nuk e gjen docker CLI. Rinisni Kiri që ta konfigurojë sërish.",
   "Fit": "Përshtat",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose e refuzon këtë skedar: gabim YAML në një skedar të përfshirë, rreshti {n}",
+  "Create Compose…": "Krijo Compose…",
   "Open a compose file…": "Hap një skedar compose…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Emri i këtij skedari përdor {vars}. Kiri përdor emrin e dosjes, {name}, që të mos vërë kurrë një sekret në një emër.",
   "Kiri doesn't know that action": "Kiri nuk e njeh këtë veprim",

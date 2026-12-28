@@ -1833,6 +1833,7 @@
   "Kiri can't find the docker CLI. Restart Kiri to set it up again.": "Kiri không tìm thấy docker CLI. Hãy khởi động lại Kiri để thiết lập lại.",
   "Fit": "Vừa",
   "Compose rejects this file: YAML error in an included file, line {n}": "Compose từ chối tệp này: lỗi YAML trong một tệp được đưa vào, dòng {n}",
+  "Create Compose…": "Tạo Compose…",
   "Open a compose file…": "Mở tệp compose…",
   "This file's name uses {vars}. Kiri uses the folder's name, {name}, so it never puts a secret in a name.": "Tên của tệp này dùng {vars}. Kiri dùng tên thư mục, {name}, để không bao giờ đặt bí mật vào một cái tên.",
   "Kiri doesn't know that action": "Kiri không biết thao tác đó",
