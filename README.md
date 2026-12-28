@@ -208,6 +208,7 @@ Kiri starts containers 8x faster than Docker Desktop via `docker run` on macOS. 
 ## Documentation
 
 - [docs.runkiri.com](https://docs.runkiri.com): user guides
+- [docs.runkiri.com/llms.txt](https://docs.runkiri.com/llms.txt): the same guides as plain text for AI agents, also [in one file](https://docs.runkiri.com/llms-full.txt)
 - [docs/features.md](docs/features.md): supported features, settings, release files and known issues
 - [docs/development.md](docs/development.md): building from source, architecture and repository layout
 - [docs/kubernetes-node.md](docs/kubernetes-node.md): Kiri as a CRI v1 runtime on Linux nodes

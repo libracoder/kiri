@@ -242,6 +242,7 @@ docker, compose ──┘                       管理虚拟机               cl
 ## 文档
 
 - [docs.runkiri.com](https://docs.runkiri.com)：每个功能的使用指南
+- [docs.runkiri.com/llms.txt](https://docs.runkiri.com/llms.txt)：供 AI 智能体读取的纯文本版指南，另有[单文件完整版](https://docs.runkiri.com/llms-full.txt)
 - [功能特性](docs/features.md)：当前支持的全部能力、发布文件和已知问题
 - [开发指南](docs/development.md)：构建、从源码运行、架构和仓库结构
 - [发布说明](docs/releases)
