@@ -21,6 +21,35 @@ const EXT4_IOC_RESIZE_FS: libc::Ioctl = 0x4008_6610_u32 as libc::Ioctl;
 
 const E2FSCK_PATHS: &[&str] = &["/sbin/e2fsck", "/usr/sbin/e2fsck", "/run/current-system/sw/bin/e2fsck"];
 const RESIZE2FS_PATHS: &[&str] = &["/sbin/resize2fs", "/usr/sbin/resize2fs", "/run/current-system/sw/bin/resize2fs"];
+const PERSISTED_FS_TOOLS_ROOT: &str = "/var/lib/kiri/.fs-tools";
+
+/// Builds a [`Command`] for an ext4 user-space tool (`mke2fs`, `e2fsck`,
+/// `resize2fs`) using the persisted VM copy under `/var/lib/kiri/.fs-tools`
+/// via its bundled musl loader so the VM never needs those tools kept in tmpfs.
+pub(crate) fn persisted_fs_tool_command(bin: &str) -> Option<(Command, PathBuf)> {
+    persisted_fs_tool_command_in(Path::new(PERSISTED_FS_TOOLS_ROOT), bin)
+}
+
+fn persisted_fs_tool_command_in(root: &Path, bin: &str) -> Option<(Command, PathBuf)> {
+    let exe = root.join("sbin").join(bin);
+    if !find_executable(&[exe.as_path()]).is_some() {
+        return None;
+    }
+    let loader = [
+        root.join("lib/ld-musl-aarch64.so.1"),
+        root.join("lib/ld-musl-x86_64.so.1"),
+    ]
+    .into_iter()
+    .find(|p| find_executable(&[p.as_path()]).is_some())?;
+    let libdir = root.join("usr/lib");
+    let mut cmd = Command::new(&loader);
+    cmd.arg("--library-path").arg(&libdir).arg(&exe);
+    let conf = root.join("etc/mke2fs.conf");
+    if conf.is_file() {
+        cmd.env("MKE2FS_CONFIG", &conf);
+    }
+    Some((cmd, exe))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Superblock {
@@ -117,17 +146,19 @@ fn format_tool_failure(tool: &Path, args: &[&str], device: &Path, code: Option<i
 /// Runs `e2fsck -pf <device>` (falling back to `e2fsck -fy <device>` if preen
 /// leaves errors uncorrected). Exit codes `0`, `1` and `2` (`(code & !3) == 0`)
 /// all indicate a clean or repaired unmounted filesystem.
-fn run_e2fsck(e2fsck: &Path, device: &Path) -> io::Result<()> {
-    let preen = Command::new(e2fsck).arg("-pf").arg(device).output()?;
+fn run_e2fsck_cmd(make_cmd: &dyn Fn() -> (Command, PathBuf), device: &Path) -> io::Result<()> {
+    let (mut preen_cmd, tool) = make_cmd();
+    let preen = preen_cmd.arg("-pf").arg(device).output()?;
     if preen.status.code().is_some_and(|c| (c & !3) == 0) {
         return Ok(());
     }
-    let full = Command::new(e2fsck).arg("-fy").arg(device).output()?;
+    let (mut full_cmd, _) = make_cmd();
+    let full = full_cmd.arg("-fy").arg(device).output()?;
     if full.status.code().is_some_and(|c| (c & !3) == 0) {
         return Ok(());
     }
     Err(format_tool_failure(
-        e2fsck,
+        &tool,
         &["-fy"],
         device,
         full.status.code(),
@@ -136,13 +167,14 @@ fn run_e2fsck(e2fsck: &Path, device: &Path) -> io::Result<()> {
     ))
 }
 
-fn run_resize2fs(resize2fs: &Path, device: &Path) -> io::Result<()> {
-    let out = Command::new(resize2fs).arg("-f").arg(device).output()?;
+fn run_resize2fs_cmd(make_cmd: &dyn Fn() -> (Command, PathBuf), device: &Path) -> io::Result<()> {
+    let (mut cmd, tool) = make_cmd();
+    let out = cmd.arg("-f").arg(device).output()?;
     if out.status.success() {
         return Ok(());
     }
     Err(format_tool_failure(
-        resize2fs,
+        &tool,
         &["-f"],
         device,
         out.status.code(),
@@ -194,21 +226,31 @@ fn prepare_before_mount_with_tools(
     if !has_errors && !needs_grow {
         return Ok(None);
     }
-    let e2fsck = find_executable(e2fsck_candidates).ok_or_else(|| {
-        io::Error::new(
+    let e2fsck_path = find_executable(e2fsck_candidates);
+    let make_e2fsck: Box<dyn Fn() -> (Command, PathBuf)> = if let Some(p) = e2fsck_path {
+        Box::new(move || (Command::new(&p), p.clone()))
+    } else if persisted_fs_tool_command("e2fsck").is_some() {
+        Box::new(|| persisted_fs_tool_command("e2fsck").expect("checked above"))
+    } else {
+        return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("e2fsck not found to check {}", device.display()),
-        )
-    })?;
-    run_e2fsck(&e2fsck, device)?;
+        ));
+    };
+    run_e2fsck_cmd(make_e2fsck.as_ref(), device)?;
     if needs_grow {
-        let resize2fs = find_executable(resize2fs_candidates).ok_or_else(|| {
-            io::Error::new(
+        let resize2fs_path = find_executable(resize2fs_candidates);
+        let make_resize2fs: Box<dyn Fn() -> (Command, PathBuf)> = if let Some(p) = resize2fs_path {
+            Box::new(move || (Command::new(&p), p.clone()))
+        } else if persisted_fs_tool_command("resize2fs").is_some() {
+            Box::new(|| persisted_fs_tool_command("resize2fs").expect("checked above"))
+        } else {
+            return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("resize2fs not found to grow {}", device.display()),
-            )
-        })?;
-        run_resize2fs(&resize2fs, device)?;
+            ));
+        };
+        run_resize2fs_cmd(make_resize2fs.as_ref(), device)?;
     }
     let summary = match (has_errors, needs_grow) {
         (true, true) => format!(

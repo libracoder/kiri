@@ -129,7 +129,7 @@ assert (hc.get("Memory") or 0) == 0, f"Memory not cleared: {hc}"
 print("  verified limits cleared to unlimited (NanoCpus=0, Memory=0)")
 '
 
-echo "[6/6] Stop, start, list, and delete $M2..."
+echo "[6/7] Stop, start, list, and delete $M2..."
 "$KIRI_BIN" machine stop "$M2"
 "$KIRI_BIN" machine start "$M2"
 "$KIRI_BIN" machine list --json | python3 -c '
@@ -139,5 +139,23 @@ assert any(r.get("name") == sys.argv[1] and r.get("state") == "running" for r in
 print("  verified machine list --json shows running", sys.argv[1])
 ' "$M2"
 "$KIRI_BIN" machine delete "$M2"
+CREATED_M2=0
+
+echo "[7/7] Verifying per-machine storage limit (512m -> live grow to 1g, shrink refused)..."
+"$KIRI_BIN" machine create "$M1" --distro alpine --home local --storage 512m
+CREATED_M1=1
+DF_512=$("$KIRI_BIN" machine shell "$M1" -- sh -c "df -m / | awk 'NR==2{print \$2}'" | tr -d '\r\n')
+echo "  rootfs size at 512m: ${DF_512}M"
+[ "$DF_512" -ge 400 ] && [ "$DF_512" -le 560 ] || { echo "FAIL: expected ~512M rootfs, got ${DF_512}M"; exit 1; }
+"$KIRI_BIN" machine update "$M1" --storage 1g
+DF_1G=$("$KIRI_BIN" machine shell "$M1" -- sh -c "df -m / | awk 'NR==2{print \$2}'" | tr -d '\r\n')
+echo "  rootfs size after live grow to 1g: ${DF_1G}M"
+[ "$DF_1G" -ge 850 ] && [ "$DF_1G" -le 1100 ] || { echo "FAIL: expected ~1024M rootfs after live grow, got ${DF_1G}M"; exit 1; }
+if "$KIRI_BIN" machine update "$M1" --storage 512m >/dev/null 2>&1; then
+  echo "FAIL: shrinking storage limit should have been refused"
+  exit 1
+fi
+"$KIRI_BIN" machine delete "$M1"
+CREATED_M1=0
 
 echo "PASS: all live machine E2E checks succeeded!"

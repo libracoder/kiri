@@ -21,6 +21,7 @@ const LABEL_FOLDER: &str = "dev.kiri.machine.folder";
 const LABEL_SYSTEMD: &str = "dev.kiri.machine.systemd";
 const LABEL_ARCH: &str = "dev.kiri.machine.arch";
 const LABEL_AUTOPORTS: &str = "dev.kiri.machine.autoports";
+const LABEL_STORAGE: &str = "dev.kiri.machine.storage";
 const SSH_MARKER: &str = "# Added by Kiri";
 
 const DISTROS: [(&str, &str); 7] = [
@@ -859,6 +860,13 @@ fn emit_info(emit: fn(String)) {
         .map(|b| b / (1024 * 1024))
         .filter(|&m| m >= 256)
         .unwrap_or(8192);
+    let storage = client::get_background("/kiri/storage").ok();
+    let disk_mb = storage
+        .as_ref()
+        .and_then(|s| s["disk_limit"].as_u64().or_else(|| s["fs_capacity"].as_u64()))
+        .map(|b| b / (1024 * 1024))
+        .filter(|&m| m >= 1024)
+        .unwrap_or(65536);
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "amd64",
@@ -875,6 +883,7 @@ fn emit_info(emit: fn(String)) {
             "arch": arch,
             "cpus": cpus,
             "memMb": mem_mb,
+            "diskMb": disk_mb,
         })
         .to_string(),
     );
@@ -1085,6 +1094,16 @@ fn create_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
             Some(b) => Some(b),
             None => {
                 emit_fail(emit, &name, "Create failed", "Invalid memory limit", "Memory limit must be at least 128 MB and within representable bounds.", "other");
+                return;
+            }
+        },
+        None => None,
+    };
+    let storage_mb = match v["storagemb"].as_u64().filter(|&s| s > 0) {
+        Some(s) => match s.checked_mul(1024 * 1024).filter(|&b| s >= 64 && b <= (16u64 << 40)) {
+            Some(_) => Some(s),
+            None => {
+                emit_fail(emit, &name, "Create failed", "Invalid storage limit", "Storage limit must be between 64 MB and 16 TB.", "other");
                 return;
             }
         },
@@ -1375,6 +1394,9 @@ while :; do sleep 3600 & wait $!; done"#;
         labels.insert(LABEL_ARCH.to_owned(), a.into());
     }
     labels.insert(LABEL_AUTOPORTS.to_owned(), "on".into());
+    if let Some(mb) = storage_mb {
+        labels.insert(LABEL_STORAGE.to_owned(), mb.to_string().into());
+    }
 
     let mut host_config = json!({
         "Binds": binds,
@@ -1389,6 +1411,9 @@ while :; do sleep 3600 & wait $!; done"#;
     }
     if let Some(bytes) = mem_bytes {
         host_config["Memory"] = json!(bytes);
+    }
+    if let Some(mb) = storage_mb {
+        host_config["StorageOpt"] = json!({"size": format!("{mb}m")});
     }
     let mut body = json!({
         "Image": resolved_image,
@@ -1594,6 +1619,9 @@ fn update_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
     }
     if let Some(m) = v.get("memmb") {
         body.insert("memory_mb".to_owned(), m.clone());
+    }
+    if let Some(s) = v.get("storagemb").and_then(Value::as_u64) {
+        body.insert("storage_mb".to_owned(), json!(s));
     }
     if let Some(auto) = v.get("auto").and_then(Value::as_bool) {
         body.insert("auto_start".to_owned(), json!(auto));

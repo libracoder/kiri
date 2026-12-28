@@ -882,7 +882,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
             "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "machine" => Some(
-            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--cpus N] [--memory SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME",
+            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME",
         ),
         "diag" => Some(
             "usage: kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [--op ID] [-n N]\n       kiri diag report [--out PATH] [--send]",

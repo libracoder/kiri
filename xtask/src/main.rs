@@ -256,7 +256,8 @@ fn guest(root: &Path, arch: Arch) -> io::Result<()> {
     cpio.char_dev("dev/console", 0o600, 5, 1);
     cpio.file("init", 0o755, &init);
     for (dest, bytes) in &tools {
-        cpio.file(dest, 0o755, bytes);
+        let mode = if dest.starts_with("etc/") { 0o644 } else { 0o755 };
+        cpio.file(dest, mode, bytes);
     }
     let path = arch.guest_out(root)?.join("initramfs.cpio");
     fs::write(&path, cpio.finish())?;
@@ -1651,6 +1652,8 @@ mod tests {
                 }
             }
             assert!(dests.contains(&"sbin/e2fsck"));
+            assert!(dests.contains(&"sbin/mke2fs"));
+            assert!(dests.contains(&"etc/mke2fs.conf"));
             assert!(dests.contains(&"sbin/resize2fs"));
         }
 

@@ -922,6 +922,12 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
+                Ok(Msg::ResizeDisk { id, bytes }) => match container::valid_id(id)
+                    .and_then(|()| super::volmount::resize_container_disk(&paths.containers.join(id), bytes))
+                {
+                    Ok(()) => Msg::Ack.encode(&mut out),
+                    Err(e) => Msg::Error(&format!("resize disk: {e}")).encode(&mut out),
+                },
                 Ok(Msg::Freeze { id, frozen }) => match freeze_target(procs, id, frozen) {
                     Ok(pid) => {
                         let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));

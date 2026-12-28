@@ -31,6 +31,14 @@ const K8S_EXT4_TMP: &str = ".ext4.img.tmp";
 /// Logical sparse image size (64 GiB; near-zero initial allocated blocks on ZFS).
 const K8S_EXT4_SIZE_BYTES: u64 = 64 << 30;
 
+/// Per-container sparse ext4 disk image (`<base>/disk.img`), mounted at `<base>/disk`
+/// so `upper` and `work` live inside a fixed-capacity filesystem.
+pub const CONTAINER_DISK_IMAGE: &str = "disk.img";
+const CONTAINER_DISK_TMP: &str = ".disk.img.tmp";
+pub const CONTAINER_DISK_DIR: &str = "disk";
+pub const CONTAINER_DISK_MIN_BYTES: u64 = 64 << 20;
+pub const CONTAINER_DISK_MAX_BYTES: u64 = 16u64 << 40;
+
 const EXT4_SUPER_OFFSET: u64 = 1024;
 const EXT4_SUPER_MAGIC_OFFSET: u64 = 0x38;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -40,6 +48,7 @@ const LOOP_SET_FD: libc::Ioctl = 0x4C00 as libc::Ioctl;
 const LOOP_CLR_FD: libc::Ioctl = 0x4C01 as libc::Ioctl;
 const LOOP_SET_STATUS64: libc::Ioctl = 0x4C04 as libc::Ioctl;
 const LOOP_GET_STATUS64: libc::Ioctl = 0x4C05 as libc::Ioctl;
+const LOOP_SET_CAPACITY: libc::Ioctl = 0x4C07 as libc::Ioctl;
 const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82 as libc::Ioctl;
 const LO_FLAGS_AUTOCLEAR: u32 = 4;
 const LO_NAME_SIZE: usize = 64;
@@ -181,20 +190,30 @@ fn find_mkfs_ext4_in(extra_dirs: &[&Path], path_env: Option<&OsStr>) -> Option<(
     None
 }
 
-fn mkfs_ext4_args(is_mke2fs: bool, img: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = Vec::with_capacity(11);
+fn mkfs_ext4_args_for(is_mke2fs: bool, label: &str, extra_flags: &[&str], img: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::with_capacity(11 + extra_flags.len());
     if is_mke2fs {
         args.push(OsString::from("-t"));
         args.push(OsString::from("ext4"));
     }
-    for flag in ["-F", "-q", "-m", "0", "-L", "kiri-k8s", "-E", "lazy_itable_init=1,lazy_journal_init=1"] {
+    for flag in ["-F", "-q", "-m", "0"] {
+        args.push(OsString::from(flag));
+    }
+    for &flag in extra_flags {
+        args.push(OsString::from(flag));
+    }
+    for flag in ["-L", label, "-E", "lazy_itable_init=1,lazy_journal_init=1"] {
         args.push(OsString::from(flag));
     }
     args.push(img.as_os_str().to_owned());
     args
 }
 
-fn format_ext4_image(img: &Path) -> io::Result<()> {
+fn mkfs_ext4_args(is_mke2fs: bool, img: &Path) -> Vec<OsString> {
+    mkfs_ext4_args_for(is_mke2fs, "kiri-k8s", &[], img)
+}
+
+fn format_ext4_image_opts(img: &Path, label: &str, extra_flags: &[&str], missing_msg: &str) -> io::Result<()> {
     let standard = [
         Path::new("/sbin"),
         Path::new("/usr/sbin"),
@@ -202,23 +221,33 @@ fn format_ext4_image(img: &Path) -> io::Result<()> {
         Path::new("/usr/bin"),
         Path::new("/run/current-system/sw/bin"),
     ];
-    let Some((exe, is_mke2fs)) = find_mkfs_ext4_in(&standard, std::env::var_os("PATH").as_deref()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Kiri Kubernetes on a ZFS host requires `mkfs.ext4` (`e2fsprogs`) to create the ext4 backing image for `kiri-k8s`; install `e2fsprogs` and retry",
-        ));
+    let (mut cmd, exe_display, is_mke2fs) = if let Some((exe, is_mke2fs)) = find_mkfs_ext4_in(&standard, std::env::var_os("PATH").as_deref()) {
+        (Command::new(&exe), exe.display().to_string(), is_mke2fs)
+    } else if let Some((cmd, exe)) = super::disk::persisted_fs_tool_command("mke2fs") {
+        (cmd, exe.display().to_string(), true)
+    } else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, missing_msg));
     };
-    let output = Command::new(&exe)
-        .args(mkfs_ext4_args(is_mke2fs, img))
+    let output = cmd
+        .args(mkfs_ext4_args_for(is_mke2fs, label, extra_flags, img))
         .output()
-        .map_err(|e| io::Error::new(e.kind(), format!("running {} on {}: {e}", exe.display(), img.display())))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("running {exe_display} on {}: {e}", img.display())))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         let why = if detail.is_empty() { format!("exit status {}", output.status) } else { detail.to_owned() };
-        return Err(io::Error::other(format!("{} failed to format {}: {why}", exe.display(), img.display())));
+        return Err(io::Error::other(format!("{exe_display} failed to format {}: {why}", img.display())));
     }
     Ok(())
+}
+
+fn format_ext4_image(img: &Path) -> io::Result<()> {
+    format_ext4_image_opts(
+        img,
+        "kiri-k8s",
+        &[],
+        "Kiri Kubernetes on a ZFS host requires `mkfs.ext4` (`e2fsprogs`) to create the ext4 backing image for `kiri-k8s`; install `e2fsprogs` and retry",
+    )
 }
 
 /// Ensures `img_path` exists and contains a valid ext4 filesystem, formatting
@@ -688,6 +717,190 @@ pub fn release_loop(path: &str) {
     }
 }
 
+/// Returns the `/dev/loopN` mount source for `target` from `/proc/self/mountinfo`.
+fn loop_device_for_mount_in(mountinfo: &str, target: &str) -> Option<String> {
+    for line in mountinfo.lines() {
+        let (before, after) = line.split_once(" - ")?;
+        let mp = before.split_whitespace().nth(4)?;
+        if super::sys::unescape_mount_path(mp) != target {
+            continue;
+        }
+        let mut fields = after.split_whitespace();
+        let _fstype = fields.next()?;
+        let source = fields.next()?;
+        if let Some(rest) = source.strip_prefix("/dev/loop")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(source.to_owned());
+        }
+    }
+    None
+}
+
+fn format_container_ext4_image(img: &Path) -> io::Result<()> {
+    // `-O ^sparse_super2` guarantees online `EXT4_IOC_RESIZE_FS` works so
+    // `kiri machine update --storage` can grow a running machine live.
+    format_ext4_image_opts(
+        img,
+        "kiri-disk",
+        &["-O", "^sparse_super2"],
+        "per-machine storage limits require `mkfs.ext4` (`e2fsprogs`); install `e2fsprogs` and retry",
+    )
+}
+
+/// Ensures `<base>/disk.img` exists with a valid ext4 filesystem of at least
+/// `storage_bytes` bytes and is loop-mounted at `<base>/disk`.
+pub fn ensure_container_disk(base: &Path, storage_bytes: u64) -> io::Result<PathBuf> {
+    let img_path = base.join(CONTAINER_DISK_IMAGE);
+    let disk_mp = base.join(CONTAINER_DISK_DIR);
+    let disk_mp_str = disk_mp
+        .to_str()
+        .ok_or_else(|| invalid("container disk mount path is not UTF-8"))?;
+    if !img_path.exists() {
+        if storage_bytes < CONTAINER_DISK_MIN_BYTES || storage_bytes > CONTAINER_DISK_MAX_BYTES {
+            return Err(invalid("storage limit must be between 64 MiB and 16 TiB"));
+        }
+        if base.join("upper").exists() {
+            return Err(invalid(
+                "cannot apply a storage limit to an existing container that uses shared storage",
+            ));
+        }
+        fs::create_dir_all(base)?;
+        let tmp_path = base.join(CONTAINER_DISK_TMP);
+        let _ = fs::remove_file(&tmp_path);
+        let setup = (|| -> io::Result<()> {
+            create_sparse_file(&tmp_path, storage_bytes)?;
+            format_container_ext4_image(&tmp_path)?;
+            if !has_ext4_superblock(&tmp_path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("formatted {} does not contain an ext4 superblock", tmp_path.display()),
+                ));
+            }
+            fs::rename(&tmp_path, &img_path)
+        })();
+        if setup.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        setup?;
+    } else {
+        if !has_ext4_superblock(&img_path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a valid ext4 disk image", img_path.display()),
+            ));
+        }
+        if storage_bytes > 0 {
+            let cur = fs::metadata(&img_path)?.len();
+            if storage_bytes > cur {
+                resize_container_disk(base, storage_bytes)?;
+            }
+        }
+    }
+    fs::create_dir_all(&disk_mp)?;
+    if !mounted(disk_mp_str) {
+        mount_loop_ext4(&img_path, &disk_mp)?;
+    }
+    Ok(disk_mp)
+}
+
+/// Mounts an existing `<base>/disk.img` at `<base>/disk` if not already mounted.
+/// Returns `Ok(Some((disk_mp, mounted_by_caller)))` when the container has a
+/// `disk.img`, or `Ok(None)` when it uses plain shared storage.
+pub fn mount_existing_container_disk(base: &Path) -> io::Result<Option<(PathBuf, bool)>> {
+    let img_path = base.join(CONTAINER_DISK_IMAGE);
+    if !img_path.is_file() {
+        return Ok(None);
+    }
+    let disk_mp = base.join(CONTAINER_DISK_DIR);
+    let disk_mp_str = disk_mp
+        .to_str()
+        .ok_or_else(|| invalid("container disk mount path is not UTF-8"))?;
+    if mounted(disk_mp_str) {
+        return Ok(Some((disk_mp, false)));
+    }
+    if !has_ext4_superblock(&img_path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a valid ext4 disk image", img_path.display()),
+        ));
+    }
+    fs::create_dir_all(&disk_mp)?;
+    mount_loop_ext4(&img_path, &disk_mp)?;
+    Ok(Some((disk_mp, true)))
+}
+
+/// Grows `<base>/disk.img` to `new_bytes` (online via `LOOP_SET_CAPACITY` +
+/// `EXT4_IOC_RESIZE_FS` when mounted, or offline via `e2fsck` + `resize2fs`
+/// when stopped). Refuses shrinking or converting an existing shared-storage
+/// container.
+pub fn resize_container_disk(base: &Path, new_bytes: u64) -> io::Result<()> {
+    if new_bytes < CONTAINER_DISK_MIN_BYTES || new_bytes > CONTAINER_DISK_MAX_BYTES {
+        return Err(invalid("storage limit must be between 64 MiB and 16 TiB"));
+    }
+    let img_path = base.join(CONTAINER_DISK_IMAGE);
+    if !img_path.exists() {
+        if base.join("upper").exists() {
+            return Err(invalid(
+                "cannot add a storage limit to an existing machine without recreating it",
+            ));
+        }
+        // Container has not been started yet; the next start creates disk.img at new_bytes.
+        return Ok(());
+    }
+    let cur = fs::metadata(&img_path)?.len();
+    if new_bytes < cur {
+        return Err(invalid("storage limit can only be increased, not reduced"));
+    }
+    if new_bytes == cur {
+        return Ok(());
+    }
+    if !has_ext4_superblock(&img_path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a valid ext4 disk image", img_path.display()),
+        ));
+    }
+    let file = OpenOptions::new().read(true).write(true).open(&img_path)?;
+    file.set_len(new_bytes)?;
+    drop(file);
+
+    let disk_mp = base.join(CONTAINER_DISK_DIR);
+    let disk_mp_str = disk_mp
+        .to_str()
+        .ok_or_else(|| invalid("container disk mount path is not UTF-8"))?;
+    if mounted(disk_mp_str) {
+        let info = fs::read_to_string("/proc/self/mountinfo")?;
+        let loop_dev = loop_device_for_mount_in(&info, disk_mp_str).ok_or_else(|| {
+            io::Error::other(format!("could not find active loop device for {}", disk_mp.display()))
+        })?;
+        let loop_fd = open_rw_cloexec(Path::new(&loop_dev))
+            .map_err(|e| io::Error::new(e.kind(), format!("open {loop_dev}: {e}")))?;
+        // SAFETY: LOOP_SET_CAPACITY asks the kernel loop driver to re-read the backing file size.
+        if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_CAPACITY, 0 as libc::c_ulong) } != 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::new(e.kind(), format!("LOOP_SET_CAPACITY on {loop_dev}: {e}")));
+        }
+        drop(loop_fd);
+        super::disk::grow_device(Path::new(&loop_dev), &disk_mp)?;
+    } else {
+        let _ = super::disk::prepare_before_mount(&img_path)?;
+    }
+    Ok(())
+}
+
+/// Unmounts `<base>/disk` cleanly if mounted, allowing `LO_FLAGS_AUTOCLEAR` to
+/// detach the loop device. Returns true when `<base>/disk` is not mounted.
+pub fn unmount_container_disk(base: &Path) -> bool {
+    let disk_mp = base.join(CONTAINER_DISK_DIR);
+    let Some(s) = disk_mp.to_str() else { return true };
+    if !mounted(s) {
+        return true;
+    }
+    unmount_clean(s)
+}
+
 /// Unmounts the `kiri-k8s` loopback ext4 image if mounted on agent startup or
 /// shutdown sweep so no orphaned loop mount stays active on the Linux host.
 pub fn release_k8s_ext4_if_mounted() {
@@ -1038,5 +1251,40 @@ mod tests {
         assert_eq!(fs::read_link(proc_str).unwrap(), fs::canonicalize(&moved).unwrap());
         drop(fd);
         let _ = fs::remove_dir_all(&vm);
+    }
+
+    #[test]
+    fn container_disk_mountinfo_and_resize_guards() {
+        let mi = "42 25 7:3 / /var/lib/kiri/containers/abc/disk rw,relatime - ext4 /dev/loop3 rw\n\
+                  43 25 0:55 / /var/lib/kiri/containers/abc/rootfs rw - overlay overlay rw\n";
+        assert_eq!(
+            loop_device_for_mount_in(mi, "/var/lib/kiri/containers/abc/disk").as_deref(),
+            Some("/dev/loop3")
+        );
+        assert_eq!(loop_device_for_mount_in(mi, "/var/lib/kiri/containers/abc/rootfs"), None);
+
+        let dir = std::env::temp_dir().join(format!("kiri-volmount-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Bounds rejected before touching disk.
+        assert!(resize_container_disk(&dir, 32 << 20).is_err());
+        assert!(resize_container_disk(&dir, 17u64 << 40).is_err());
+
+        // Pre-start container (no disk.img and no upper/) succeeds as a no-op.
+        assert!(resize_container_disk(&dir, 1u64 << 30).is_ok());
+
+        // Shared-storage container (existing upper/, no disk.img) is refused.
+        fs::create_dir_all(dir.join("upper")).unwrap();
+        let err = resize_container_disk(&dir, 1u64 << 30).unwrap_err();
+        assert!(err.to_string().contains("recreating"), "{err}");
+        let _ = fs::remove_dir_all(dir.join("upper"));
+
+        // Existing disk.img refuses shrinking.
+        create_sparse_file(&dir.join(CONTAINER_DISK_IMAGE), 2u64 << 30).unwrap();
+        let err = resize_container_disk(&dir, 1u64 << 30).unwrap_err();
+        assert!(err.to_string().contains("increased"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

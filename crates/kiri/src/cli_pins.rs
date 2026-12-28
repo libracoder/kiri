@@ -271,7 +271,11 @@ pub const GUEST_FS_TOOLS_AARCH64: &[GuestApkFile] = &[
     GuestApkFile {
         apk: "e2fsprogs-1.47.4-r0.apk",
         sha256: "52fd401e79ce6b0ff7648733ba4de3135083cd0132543534e72106e7ea767a00",
-        files: &[("sbin/e2fsck", "sbin/e2fsck")],
+        files: &[
+            ("sbin/e2fsck", "sbin/e2fsck"),
+            ("sbin/mke2fs", "sbin/mke2fs"),
+            ("etc/mke2fs.conf", "etc/mke2fs.conf"),
+        ],
     },
     GuestApkFile {
         apk: "e2fsprogs-extra-1.47.4-r0.apk",
@@ -317,7 +321,11 @@ pub const GUEST_FS_TOOLS_X86_64: &[GuestApkFile] = &[
     GuestApkFile {
         apk: "e2fsprogs-1.47.4-r0.apk",
         sha256: "c7a99a18206827b09f0cfa2373e6f1db0963845ad8468a378a3b99a7e716a0e8",
-        files: &[("sbin/e2fsck", "sbin/e2fsck")],
+        files: &[
+            ("sbin/e2fsck", "sbin/e2fsck"),
+            ("sbin/mke2fs", "sbin/mke2fs"),
+            ("etc/mke2fs.conf", "etc/mke2fs.conf"),
+        ],
     },
     GuestApkFile {
         apk: "e2fsprogs-extra-1.47.4-r0.apk",

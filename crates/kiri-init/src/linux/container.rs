@@ -902,7 +902,7 @@ pub fn spawn_with_rootfs(
                 .as_ref()
                 .zip(host.mapped_root())
                 .map(|(f, (u, g))| (f.as_raw_fd(), u, g));
-            super::roots::acquire_opts_userns(
+            super::roots::acquire_opts_userns_storage(
                 paths,
                 spec.id,
                 &layers,
@@ -910,6 +910,7 @@ pub fn spawn_with_rootfs(
                 volatile_rootfs,
                 host.selinux_mount.as_deref(),
                 uns,
+                host.storage_bytes.unwrap_or(0),
             )?
         }
     };
@@ -1786,12 +1787,12 @@ pub(super) const PLAIN_UPPER: &str = "upper-plain";
 /// anything. One written under a kernel's own defaults before Kiri chose
 /// (Arch turns redirects and metacopy on) isn't, and stays readable only
 /// with those defaults.
-fn plain_upper(base: &Path, writable: bool) -> io::Result<bool> {
+fn plain_upper(base: &Path, upper: &Path, writable: bool) -> io::Result<bool> {
     let marker = base.join(PLAIN_UPPER);
     if marker.exists() {
         return Ok(true);
     }
-    if fs::read_dir(base.join("upper"))?.next().is_some() {
+    if fs::read_dir(upper)?.next().is_some() {
         // A mount that began at the same time may have marked it and
         // written into it since this one looked for the marker.
         return Ok(marker.exists());
@@ -1884,6 +1885,20 @@ pub(super) fn mount_rootfs_opts_userns(
     mount_label: Option<&str>,
     userns: Option<(RawFd, u32, u32)>,
 ) -> io::Result<PathBuf> {
+    mount_rootfs_opts_userns_storage(paths, id, image_layers, writable, volatile, mount_label, userns, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mount_rootfs_opts_userns_storage(
+    paths: &Paths,
+    id: &str,
+    image_layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+    userns: Option<(RawFd, u32, u32)>,
+    storage_bytes: u64,
+) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
     let fresh_base = !base.exists();
@@ -1893,28 +1908,68 @@ pub(super) fn mount_rootfs_opts_userns(
     {
         return Err(sys::readonly_storage_error(kind));
     }
-    let (upper, work, rootfs) = (base.join("upper"), base.join("work"), base.join("rootfs"));
+    let disk_backed = storage_bytes > 0 || base.join(super::volmount::CONTAINER_DISK_IMAGE).is_file();
+    let (upper, work, rootfs) = if disk_backed {
+        let disk_mp = super::volmount::ensure_container_disk(&base, storage_bytes)?;
+        (disk_mp.join("upper"), disk_mp.join("work"), base.join("rootfs"))
+    } else {
+        (base.join("upper"), base.join("work"), base.join("rootfs"))
+    };
+    let fresh_upper = fresh_base || (disk_backed && !upper.exists());
+    let res = mount_rootfs_overlay(
+        paths,
+        &base,
+        &upper,
+        &work,
+        &rootfs,
+        fresh_upper,
+        image_layers,
+        writable,
+        volatile,
+        mount_label,
+        userns,
+    );
+    if res.is_err() && disk_backed {
+        let _ = super::volmount::unmount_container_disk(&base);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mount_rootfs_overlay(
+    paths: &Paths,
+    base: &Path,
+    upper: &Path,
+    work: &Path,
+    rootfs: &Path,
+    fresh_base: bool,
+    image_layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+    userns: Option<(RawFd, u32, u32)>,
+) -> io::Result<PathBuf> {
     if fresh_base {
-        for d in [&upper, &work, &rootfs] {
-            fs::create_dir_all(d).map_err(|e| map_rofs_error(&base, writable, e))?;
+        for d in [upper, work, rootfs] {
+            fs::create_dir_all(d).map_err(|e| map_rofs_error(base, writable, e))?;
         }
     } else {
-        let _ = sys::umount_lazy(&rootfs);
+        let _ = sys::umount_lazy(rootfs);
         let _ = sys::umount_lazy(&base.join("id-layers"));
-        for d in [&upper, &work, &rootfs] {
+        for d in [upper, work, rootfs] {
             if !d.is_dir() {
-                fs::create_dir_all(d).map_err(|e| map_rofs_error(&base, writable, e))?;
+                fs::create_dir_all(d).map_err(|e| map_rofs_error(base, writable, e))?;
             }
         }
     }
     let id_layers_prefix = if let Some((ufd, uid0, gid0)) = userns {
         let id_layers = base.join("id-layers");
-        fs::create_dir_all(&id_layers).map_err(|e| map_rofs_error(&base, writable, e))?;
+        fs::create_dir_all(&id_layers).map_err(|e| map_rofs_error(base, writable, e))?;
         let src_c = sys::cstr(&paths.layers)?;
         let dst_c = sys::cstr(&id_layers)?;
         sys::mount_idmap(&src_c, &dst_c, ufd, false)?;
         if fresh_base {
-            for d in [&upper, &work] {
+            for d in [upper, work] {
                 if let Ok(dc) = sys::cstr(d) {
                     // SAFETY: valid NUL-terminated path; chowns empty container upper/work to mapped root.
                     unsafe { libc::lchown(dc.as_ptr(), uid0, gid0) };
@@ -1960,7 +2015,7 @@ pub(super) fn mount_rootfs_opts_userns(
     if lower.is_empty() {
         let empty = base.join("empty");
         if !empty.is_dir() {
-            fs::create_dir_all(&empty).map_err(|e| map_rofs_error(&base, writable, e))?;
+            fs::create_dir_all(&empty).map_err(|e| map_rofs_error(base, writable, e))?;
         }
         lower.push(empty.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "container folder is not UTF-8"))?.to_owned());
     }
@@ -1968,19 +2023,19 @@ pub(super) fn mount_rootfs_opts_userns(
         match fs::write(base.join(PLAIN_UPPER), b"") {
             Ok(()) => true,
             Err(e) if !writable && e.raw_os_error() == Some(libc::EROFS) => true,
-            Err(e) => return Err(map_rofs_error(&base, writable, e)),
+            Err(e) => return Err(map_rofs_error(base, writable, e)),
         }
     } else {
-        plain_upper(&base, writable).map_err(|e| map_rofs_error(&base, writable, e))?
+        plain_upper(base, upper, writable).map_err(|e| map_rofs_error(base, writable, e))?
     };
     let base_rest = format!(",upperdir={},workdir={},{}", upper.display(), work.display(), overlay_features(plain));
     let rest = super::selinux::append_context(&base_rest, mount_label);
     let reset_work = || -> io::Result<()> {
-        let _ = super::rmtree::remove_all(&work);
-        fs::create_dir_all(&work).map_err(|e| map_rofs_error(&base, writable, e))
+        let _ = super::rmtree::remove_all(work);
+        fs::create_dir_all(work).map_err(|e| map_rofs_error(base, writable, e))
     };
     let mount_plain = |opts_rest: &str| -> io::Result<()> {
-        match sys::mount_overlay(&rootfs, &lower, opts_rest, 0) {
+        match sys::mount_overlay(rootfs, &lower, opts_rest, 0) {
             Ok(()) => Ok(()),
             Err(e)
                 if mount_label.is_some()
@@ -1988,15 +2043,15 @@ pub(super) fn mount_rootfs_opts_userns(
                     && !super::selinux::is_enforcing() =>
             {
                 reset_work()?;
-                sys::mount_overlay(&rootfs, &lower, &base_rest, 0).map_err(|e2| map_rofs_error(&base, writable, e2))
+                sys::mount_overlay(rootfs, &lower, &base_rest, 0).map_err(|e2| map_rofs_error(base, writable, e2))
             }
-            Err(e) => Err(map_rofs_error(&base, writable, e)),
+            Err(e) => Err(map_rofs_error(base, writable, e)),
         }
     };
     let use_volatile = volatile && writable && fresh_base && VOLATILE_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed);
     if use_volatile {
         let vrest = format!("{rest},volatile");
-        if let Err(e) = sys::mount_overlay(&rootfs, &lower, &vrest, 0) {
+        if let Err(e) = sys::mount_overlay(rootfs, &lower, &vrest, 0) {
             if (e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EINVAL)) && mount_label.is_none() {
                 VOLATILE_SUPPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2010,20 +2065,20 @@ pub(super) fn mount_rootfs_opts_userns(
         let ro_err = if fresh_base {
             // `create_dir_all` already verified `base` is writable; one `statvfs`
             // on `rootfs` catches overlayfs's silent read-only fallback (#768).
-            if sys::is_statvfs_readonly(&rootfs).unwrap_or(false) {
-                ensure_writable_rootfs(&base, &rootfs).err()
+            if sys::is_statvfs_readonly(rootfs).unwrap_or(false) {
+                ensure_writable_rootfs(base, rootfs).err()
             } else {
                 None
             }
         } else {
-            ensure_writable_rootfs(&base, &rootfs).err()
+            ensure_writable_rootfs(base, rootfs).err()
         };
         if let Some(e) = ro_err {
-            super::roots::unmount(&rootfs);
+            super::roots::unmount(rootfs);
             return Err(e);
         }
     }
-    Ok(rootfs)
+    Ok(rootfs.to_path_buf())
 }
 
 /// One of a running container's namespaces, for an exec to join. The error
@@ -2625,6 +2680,7 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
                 break;
             }
         }
+        let _ = super::volmount::unmount_container_disk(&paths.containers.join(id));
         // systemd removes a stopped service's cgroups (#230), so this runs
         // whether or not the container's cgroup is still there.
         let run_dir = paths.run_dir.join(id);
@@ -7718,13 +7774,14 @@ mod tests {
     fn only_a_fresh_writable_layer_gets_plain_overlay_features() {
         let base = std::env::temp_dir().join(format!("kiri-plain-upper-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("upper")).unwrap();
-        assert!(super::plain_upper(&base, true).unwrap(), "fresh");
+        let upper = base.join("upper");
+        std::fs::create_dir_all(&upper).unwrap();
+        assert!(super::plain_upper(&base, &upper, true).unwrap(), "fresh");
         assert!(base.join(super::PLAIN_UPPER).exists());
-        std::fs::write(base.join("upper/written"), b"x").unwrap();
-        assert!(super::plain_upper(&base, true).unwrap(), "marked, then written to");
+        std::fs::write(upper.join("written"), b"x").unwrap();
+        assert!(super::plain_upper(&base, &upper, true).unwrap(), "marked, then written to");
         std::fs::remove_file(base.join(super::PLAIN_UPPER)).unwrap();
-        assert!(!super::plain_upper(&base, true).unwrap(), "written before the mark existed");
+        assert!(!super::plain_upper(&base, &upper, true).unwrap(), "written before the mark existed");
         assert!(!base.join(super::PLAIN_UPPER).exists(), "an old layer is never marked");
         assert_eq!(super::overlay_features(true), "index=off,redirect_dir=nofollow,metacopy=off");
         assert_eq!(super::overlay_features(false), "index=off");
