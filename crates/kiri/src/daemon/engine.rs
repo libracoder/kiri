@@ -1199,6 +1199,14 @@ pub struct Spec {
     pub process_label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mount_label: String,
+    /// Per-container writable-layer storage limit in bytes (`HostConfig.StorageOpt.size`).
+    /// Zero means shared unlimited engine/host storage.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub storage_bytes: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Normalizes an ExposedPorts key (`"53"`, `"53/UDP"`, `"132/sctp"`) to
@@ -1440,6 +1448,9 @@ impl Spec {
     /// containers (an error when the AppArmor profile it needs is not loaded).
     pub fn start_opts(&self, net_host: bool) -> Result<Vec<String>, Error> {
         let mut lines = self.guest_opts(net_host)?;
+        if self.storage_bytes > 0 {
+            lines.push(format!("storage\t{}", self.storage_bytes));
+        }
         let host = super::apparmor::host();
         if host.confines() {
             let loaded = |name: &str| super::apparmor::listed(&super::apparmor::loaded_profiles(), name);
@@ -5520,14 +5531,16 @@ impl Engine {
         self.sync_machine_ports(&id)
     }
 
-    /// Updates a machine's CPU/memory limits (supporting explicit clearing to unlimited),
-    /// restart policy, and autoports setting in one validated host-only call.
-    /// Serialized per machine so concurrent CPU and memory edits never lose updates.
+    /// Updates a machine's CPU/memory/storage limits (supporting explicit clearing
+    /// to unlimited for CPU/memory, and growing for storage), restart policy, and
+    /// autoports setting in one validated host-only call.
+    /// Serialized per machine so concurrent edits never lose updates.
     pub fn update_machine_settings(
         &self,
         key: &str,
         cpus: Option<Option<f64>>,
         memory_mb: Option<Option<u64>>,
+        storage_mb: Option<u64>,
         auto_start: Option<bool>,
         autoports: Option<bool>,
     ) -> Result<(), Error> {
@@ -5542,13 +5555,33 @@ impl Engine {
         {
             let sync = self.machine_sync_lock(&id);
             let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
-            let mut limits = {
+            let (mut limits, cur_storage, ever_started) = {
                 let st = self.lock();
                 let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
                 if !Self::is_machine_container(c) {
                     return Err(Error::BadRequest("not a Kiri machine".into()));
                 }
-                c.spec.limits.clone()
+                (c.spec.limits.clone(), c.spec.storage_bytes, c.started.is_some())
+            };
+            let next_storage: Option<(u64, u64)> = if let Some(mb) = storage_mb {
+                if mb < 64 {
+                    return Err(Error::BadRequest("storage limit must be at least 64 MB".into()));
+                }
+                let bytes = mb
+                    .checked_mul(1024 * 1024)
+                    .filter(|&b| b <= (16u64 << 40))
+                    .ok_or_else(|| Error::BadRequest("storage limit is too large".into()))?;
+                if cur_storage == 0 {
+                    return Err(Error::BadRequest(
+                        "cannot add a storage limit to an existing machine without recreating it".into(),
+                    ));
+                }
+                if bytes < cur_storage {
+                    return Err(Error::BadRequest("storage limit can only be increased, not reduced".into()));
+                }
+                (bytes > cur_storage).then_some((mb, bytes))
+            } else {
+                None
             };
             let mut changed_limits = false;
             if let Some(c_opt) = cpus {
@@ -5594,6 +5627,25 @@ impl Engine {
             let restart = auto_start.map(|on| RestartPolicy { name: if on { "unless-stopped".into() } else { "no".into() }, max_retries: 0 });
             if changed_limits || restart.is_some() {
                 self.update(&id, limits, restart)?;
+            }
+            if let Some((mb, new_bytes)) = next_storage {
+                if ever_started {
+                    let _awake = self.hold_awake();
+                    self.vm()?.resize_disk(&id, new_bytes).map_err(|e| self.map_guest_rofs_io(e, false))?;
+                }
+                {
+                    let mut st = self.lock();
+                    let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
+                    c.spec.storage_bytes = new_bytes;
+                    if let Some(labels) = c.spec.labels.as_object_mut() {
+                        labels.insert(
+                            crate::machine::LABEL_STORAGE.to_owned(),
+                            serde_json::Value::String(mb.to_string()),
+                        );
+                    }
+                }
+                self.save();
+                self.emit_container("update", &id, &[]);
             }
         }
         if let Some(on) = autoports {
@@ -9847,7 +9899,8 @@ impl Engine {
         }
     }
 
-    fn open_copy_transport(&self, op: u8, id: &str, path: &str, flags: u32, layers: &[String], mounts: &[String]) -> Result<CopyTransport, Error> {
+    #[allow(clippy::too_many_arguments)]
+    fn open_copy_transport(&self, op: u8, id: &str, path: &str, flags: u32, layers: &[String], mounts: &[String], storage_bytes: u64) -> Result<CopyTransport, Error> {
         #[cfg(test)]
         if let Some(fixture) = self.copy_fixture.get() {
             return fixture(self, op, id, path, flags).map(CopyTransport::Test);
@@ -9856,7 +9909,7 @@ impl Engine {
         self.restore_layers(&vm, layers)?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
-        kiri_proto::encode_copy(&mut out, op, id, path, flags, layers, mounts);
+        kiri_proto::encode_copy_with_storage(&mut out, op, id, path, flags, layers, mounts, storage_bytes);
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
         Ok(CopyTransport::Vm(stream))
     }
@@ -9888,7 +9941,7 @@ impl Engine {
         };
         let (mounts, flags) = copy_mounts_and_flags(self, &spec, op, flags)?;
         let awake = self.hold_awake();
-        let transport = self.open_copy_transport(op, &id, path, flags, &layers, &mounts)?;
+        let transport = self.open_copy_transport(op, &id, path, flags, &layers, &mounts, spec.storage_bytes)?;
         if op == kiri_proto::copy_op::IN {
             self.mark_volumes_dirty(spec.volumes.iter().chain(&spec.anon_volumes));
         }
@@ -20085,6 +20138,7 @@ mod volume_remove_tests {
             wsl_distro: Some("Ubuntu".into()),
             process_label: "system_u:system_r:container_t:s0:c1,c2".into(),
             mount_label: "system_u:object_r:container_file_t:s0:c1,c2".into(),
+            storage_bytes: 0,
             volume_layers: Vec::new(),
             owner: None,
             pod: None,
@@ -20748,7 +20802,7 @@ mod exit_forwards_tests {
         assert_eq!(p2["auto"], true);
         assert_eq!(engine.lock().containers.get(&mid).unwrap().spec.labels[crate::machine::LABEL_AUTOPORTS], "on");
         // Live machine settings update sets AND clears CPU and memory limits properly.
-        engine.update_machine_settings(&mid, Some(Some(2.5)), Some(Some(2048)), Some(false), None).unwrap();
+        engine.update_machine_settings(&mid, Some(Some(2.5)), Some(Some(2048)), None, Some(false), None).unwrap();
         {
             let st = engine.lock();
             let c = st.containers.get(&mid).unwrap();
@@ -20756,7 +20810,7 @@ mod exit_forwards_tests {
             assert_eq!(c.spec.limits.memory_max, 2048 * 1024 * 1024);
             assert_eq!(c.spec.restart.name, "no");
         }
-        engine.update_machine_settings(&mid, Some(None), Some(None), Some(true), None).unwrap();
+        engine.update_machine_settings(&mid, Some(None), Some(None), None, Some(true), None).unwrap();
         {
             let st = engine.lock();
             let c = st.containers.get(&mid).unwrap();
@@ -20765,6 +20819,25 @@ mod exit_forwards_tests {
             assert_eq!(c.spec.limits.memory_max, 0);
             assert_eq!(c.spec.limits.memory_swap, 0);
             assert_eq!(c.spec.restart.name, "unless-stopped");
+        }
+        // Adding storage to a shared-storage machine is refused cleanly.
+        let err = engine.update_machine_settings(&mid, None, None, Some(20480), None, None).unwrap_err();
+        assert!(matches!(&err, Error::BadRequest(m) if m.contains("recreating")), "{err:?}");
+        // A storage-limited machine emits `storage\t<bytes>` in start_opts, refuses shrink, and grows pre-start.
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&mid).unwrap();
+            c.spec.storage_bytes = 10u64 << 30;
+            assert!(c.spec.start_opts(false).unwrap().contains(&format!("storage\t{}", 10u64 << 30)));
+        }
+        let err = engine.update_machine_settings(&mid, None, None, Some(5 * 1024), None, None).unwrap_err();
+        assert!(matches!(&err, Error::BadRequest(m) if m.contains("increased")), "{err:?}");
+        engine.update_machine_settings(&mid, None, None, Some(20 * 1024), None, None).unwrap();
+        {
+            let st = engine.lock();
+            let c = st.containers.get(&mid).unwrap();
+            assert_eq!(c.spec.storage_bytes, 20u64 << 30);
+            assert_eq!(c.spec.labels[crate::machine::LABEL_STORAGE], "20480");
         }
         // Renaming outside `machine-<valid>` removes machine classification rather than leaving stale labels.
         engine.rename(&mid, "ordinary-name").unwrap();

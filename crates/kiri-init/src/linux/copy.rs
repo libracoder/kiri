@@ -143,6 +143,11 @@ pub fn on_readable(fd: i32, paths: &Paths) -> bool {
         let layers: Vec<&str> = lines.collect();
         let got = match kind {
             "m" => super::roots::acquire(paths, id, &layers, false),
+            "M" => {
+                let storage_bytes = layers.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let real_layers = if layers.is_empty() { &[][..] } else { &layers[1..] };
+                super::roots::acquire_opts_userns_storage(paths, id, real_layers, false, false, None, None, storage_bytes)
+            }
             "h" => super::roots::hold(paths, id),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown request")),
         };
@@ -399,7 +404,12 @@ fn chroot_into(root: &Path) -> io::Result<()> {
 /// or to hold the mount a running container has (`h`). Either stays until
 /// this child exits.
 fn ask(chan: &OwnedFd, kind: char, spec: &CopySpec<'_>) -> io::Result<()> {
-    let mut ask = format!("{kind}{}", spec.id);
+    let wire_kind = if kind == 'm' && spec.storage_bytes > 0 { 'M' } else { kind };
+    let mut ask = format!("{wire_kind}{}", spec.id);
+    if wire_kind == 'M' {
+        ask.push('\n');
+        ask.push_str(&spec.storage_bytes.to_string());
+    }
     if kind == 'm' {
         for l in spec.layers.iter() {
             ask.push('\n');
@@ -1115,7 +1125,24 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
     // swap a directory for a link to `/` between our look and our read
     // (`docker diff`, `commit --pause=false`). Inside a chroot of the layer
     // that link leads back into the layer, as `enter` does for the others.
-    let layer = paths.containers.join(spec.id).join("upper");
+    let base = paths.containers.join(spec.id);
+    let layer = if base.join(super::volmount::CONTAINER_DISK_IMAGE).is_file() {
+        let disk_mp = base.join(super::volmount::CONTAINER_DISK_DIR);
+        let disk_mp_str = disk_mp.to_string_lossy();
+        if !super::volmount::mounted(&disk_mp_str) {
+            // Unshare the mount namespace in this short-lived child so the
+            // temporary loopback ext4 mount detaches automatically on exit.
+            // SAFETY: single-threaded forked copy child.
+            unsafe {
+                sys::check(libc::unshare(libc::CLONE_NEWNS) as _, "unshare")?;
+            }
+            sys::mount(c"none", c"/", c"", libc::MS_REC | libc::MS_SLAVE, None)?;
+            let _ = super::volmount::mount_existing_container_disk(&base)?;
+        }
+        disk_mp.join("upper")
+    } else {
+        base.join("upper")
+    };
     // A container that never started has no writable layer yet: nothing
     // changed, and there is nothing to enter (the walk below must not run
     // on this process's own root).
@@ -1210,6 +1237,9 @@ fn upper_job(conn: &mut fs::File, spec: &CopySpec<'_>, running: &[(&str, libc::p
         return reply_error(conn, &format!("container {} is in use: its writable layer can only be brought in before it runs", spec.id));
     }
     let base = paths.containers.join(spec.id);
+    if base.join(super::volmount::CONTAINER_DISK_IMAGE).is_file() {
+        return reply_error(conn, &format!("container {} uses a disk image and cannot import a plain upper layer", spec.id));
+    }
     if fs::read_dir(base.join("upper")).is_ok_and(|mut d| d.next().is_some()) {
         return reply_error(conn, &format!("container {} already has a writable layer of its own", spec.id));
     }

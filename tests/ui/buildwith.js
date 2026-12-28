@@ -13,7 +13,9 @@ t("asked after the welcome, not over it", () => {
   if (!dlg()) throw new Error("no build question after Continue");
   const text = dlg().textContent;
   if (!/You already have OrbStack/.test(text) || !/Keep building with Docker/.test(text) || !/Build with Kiri/.test(text)) throw new Error("it says: " + text.slice(0, 120));
-  if (document.activeElement?.dataset.bwpick !== "docker") throw new Error("Keep building with Docker isn't the default");
+  if (document.activeElement?.dataset.bwpick !== "kiri") throw new Error("Build with Kiri isn't focused");
+  if (!dlg().querySelector('[data-bwpick="kiri"]').classList.contains("primary")) throw new Error("Build with Kiri isn't primary");
+  if (dlg().querySelector('[data-bwpick="docker"]').classList.contains("primary")) throw new Error("Keep building with Docker shouldn't be primary");
 });
 t("Escape keeps Docker's builder", () => {
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));

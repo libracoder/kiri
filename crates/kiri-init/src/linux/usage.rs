@@ -119,6 +119,13 @@ pub fn measure(layers: &Path, containers: &Path, volumes: &Path) -> Vec<String> 
         lines.push(format!("l {name} {}", du(&path)));
     }
     for (id, path) in entries(containers) {
+        let disk_img = path.join(super::volmount::CONTAINER_DISK_IMAGE);
+        if let Ok(m) = fs::symlink_metadata(&disk_img)
+            && m.is_file()
+        {
+            lines.push(format!("c {id} {}", m.blocks() * 512));
+            continue;
+        }
         let upper = path.join("upper");
         if upper.is_dir() {
             lines.push(format!("c {id} {}", du(&upper)));

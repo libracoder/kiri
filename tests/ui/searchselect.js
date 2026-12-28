@@ -186,6 +186,7 @@ setTimeout(() => {
       const at = new Date().toISOString();
       kiri.on({ type: "builds", builds: [{ id: "b1", builder: "kiri", name: "app", status: "running", started: at }] });
       show("builds");
+      document.querySelector('[data-bl="b1"]').click();
       const step = (done) => kiri.on({ type: "build", id: "b1", started: at, total: 3, done,
         warnings: done > 1 ? [{ text: "FromAsCasing: 'as' and 'FROM' keywords' casing do not match" }] : [],
         steps: [

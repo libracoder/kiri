@@ -1334,6 +1334,10 @@ fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
     match name {
         "listLayout" => matches!(value.as_str(), Some("table" | "split")),
         "listLayoutSeen" => value.is_boolean(),
+        "macGlass" | "sideK8s" | "sideMachines" | "sideUsb" => value.is_null() || value.is_boolean(),
+        "glassStrength" => {
+            value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && (0.0..=100.0).contains(&n))
+        }
         "drawerWidth" | "splitLeftWidth" | "fontSize" | "monoSize" | "logSize" => {
             value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
         }
@@ -1342,7 +1346,7 @@ fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "monoSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "monoSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "macGlass" | "glassStrength" | "sideK8s" | "sideMachines" | "sideUsb" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
         return;
     }
     if !valid_layout_pref(name, &value) {
@@ -3327,6 +3331,28 @@ mod tests {
             (p["fontSize"].as_u64(), p["monoSize"].as_u64(), p["logSize"].as_u64()),
             (Some(6), Some(10), Some(8))
         );
+        super::set_pref("theme", "grey".into());
+        super::set_pref("macGlass", true.into());
+        super::set_pref("glassStrength", 35.into());
+        super::set_pref("sideK8s", true.into());
+        super::set_pref("sideMachines", false.into());
+        super::set_pref("sideUsb", false.into());
+        let p = super::prefs();
+        assert_eq!(
+            (
+                p["theme"].as_str(),
+                p["macGlass"].as_bool(),
+                p["glassStrength"].as_u64(),
+                p["sideK8s"].as_bool(),
+                p["sideMachines"].as_bool(),
+                p["sideUsb"].as_bool(),
+            ),
+            (Some("grey"), Some(true), Some(35), Some(true), Some(false), Some(false))
+        );
+        super::set_pref("glassStrength", 150.into());
+        super::set_pref("sideMachines", "no".into());
+        let p = super::prefs();
+        assert_eq!((p["glassStrength"].as_u64(), p["sideMachines"].as_bool()), (Some(35), Some(false)));
         #[cfg(target_os = "macos")]
         {
             super::save_last_seen(1_800_000_000_000);
@@ -3719,7 +3745,7 @@ fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
         std::thread::sleep(Duration::from_secs(3));
         fonts_event();
     });
-    emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
+    emit(serde_json::json!({"type": "prefs", "prefs": prefs(), "glassCapable": window::glass_capable()}).to_string());
     sync_update_auto_pref();
     // KIRI_STAR_PROMPT (star.rs) asks for a star now, asked before or not (for testing).
     if let Some(hook) = crate::star::hook() {
@@ -3924,6 +3950,9 @@ fn handle_with(
             if msg.name == "theme" {
                 window::set_appearance(msg.value.as_str().unwrap_or("system"));
             }
+            if msg.name == "macGlass" {
+                window::set_glass(msg.value.as_bool().unwrap_or(false));
+            }
             let start_login = (msg.name == "startAtLogin").then(|| msg.value.as_bool()).flatten();
             set_pref(&msg.name, msg.value);
             if let Some(on) = start_login {
@@ -3932,7 +3961,7 @@ fn handle_with(
                         diag::warn!("could not change start at sign-in", on = on, error = e);
                         set_pref("startAtLogin", (!on).into());
                         emit(notice("error", &e.to_string()));
-                        emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
+                        emit(serde_json::json!({"type": "prefs", "prefs": prefs(), "glassCapable": window::glass_capable()}).to_string());
                     }
                 });
             }

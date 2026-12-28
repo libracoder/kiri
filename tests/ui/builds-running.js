@@ -9,6 +9,7 @@ const running = { builder: "kiri", id: "b1", name: "api", status: "Running", sta
 const asks = () => sent.filter((s) => s.type === "build" && s.id === "b1").length;
 show("builds");
 kiri.on({ type: "builds", builds: [running] });
+document.querySelector('[data-bl="b1"]').click();
 t("picking the running build asks for its steps", () => eq(asks(), 1, "asks"));
 t("ticks while that ask is out ask nothing more", () => {
   kiri.on({ type: "builds", builds: [running] });
@@ -33,6 +34,7 @@ t("lowercase running status also polls one ask at a time", () => {
   const lower = { builder: "kiri", id: "b2", name: "worker", status: "running", started: at, completed: null, steps: 4, done: 1, cached: 0 };
   const asksB2 = () => sent.filter((s) => s.type === "build" && s.id === "b2").length;
   kiri.on({ type: "builds", builds: [lower] });
+  document.querySelector('[data-bl="b2"]').click();
   eq(asksB2(), 1, "initial ask");
   kiri.on({ type: "builds", builds: [lower] });
   eq(asksB2(), 1, "coalesced while in flight");
@@ -61,6 +63,7 @@ t("finishing a running build invalidates cached empty layers and re-fetches Laye
   // Selecting another build while still on Layers immediately asks for its layers and ignores stale details from other sources.
   const forgeSecond = { builder: "forge", source: "forge", id: "f2", name: "web:1", status: "Completed", started: at, completed: new Date().toISOString(), steps: 1, done: 1, cached: 0 };
   kiri.on({ type: "builds", builds: [forgeRun, forgeSecond] });
+  document.querySelector('#title [data-blback]').click();
   document.querySelector('[data-bl="f2"]').click();
   eq(sent.filter((s) => s.type === "buildlayers" && s.id === "f2").length, 1, "switching builds on Layers asks buildlayers");
   kiri.on({ type: "build", builder: "kiri-build", source: "buildx", id: "f2", name: "wrong", status: "Failed", started: at, steps: [], warnings: [] });

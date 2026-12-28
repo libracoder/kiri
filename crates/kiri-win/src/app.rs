@@ -563,7 +563,7 @@ impl Ui {
             ICoreWebView2_13, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
         };
         let dark = match theme {
-            "dark" => true,
+            "dark" | "grey" => true,
             "light" => false,
             _ => windows_dark(),
         };
@@ -576,7 +576,7 @@ impl Ui {
             }
             if let Some(w) = self.webview.as_ref().and_then(|w| w.cast::<ICoreWebView2_13>().ok()) {
                 let scheme = match theme {
-                    "dark" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+                    "dark" | "grey" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
                     "light" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
                     _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
                 };

@@ -104,8 +104,11 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// would install a CRI Localhost profile with `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
 /// it does not list, leaving the speculative store bypass unmitigated. 18
 /// added `run_flags::ALLOW_IO_URING`: an older agent would keep `io_uring`
-/// blocked even when a container explicitly opted in.
-pub const PROTOCOL: u16 = 18;
+/// blocked even when a container explicitly opted in. 19 added
+/// `storage\t<bytes>` in `RunSpec::opts` and `Msg::ResizeDisk`: an older agent
+/// would ignore the storage option and run a storage-limited container or
+/// machine without enforcing its disk limit.
+pub const PROTOCOL: u16 = 19;
 
 /// Wire/record version for per-pod keepers (`/run/kiri-keeper/<pod-id>/keeper`).
 pub const KEEPER_PROTOCOL: u16 = 1;
@@ -723,6 +726,10 @@ pub enum Msg<'a> {
     /// IPv6, including userspace-fallback bindings) to drop on `--internal`
     /// bridge `INPUT` chains. Answered by `Ack` or `Error`.
     GuardPorts { id: &'a str, specs: &'a str },
+    /// Host -> guest: grow a storage-limited container's loopback ext4 disk
+    /// image to `bytes` bytes (online if mounted, offline if stopped).
+    /// Answered by `Ack` or `Error`.
+    ResizeDisk { id: &'a str, bytes: u64 },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -916,10 +923,29 @@ pub struct CopySpec<'a> {
     /// [`RunSpec::mounts`]). Empty from an older daemon, and empty for
     /// `EXPORT`, `DIFF`, `COMMIT` and `UPPER`.
     pub mounts: StrList<'a>,
+    /// Optional per-container writable-layer storage limit in bytes (`0` = shared
+    /// storage). Trailing field; absent from an older daemon.
+    pub storage_bytes: u64,
 }
 
-/// Encodes a `Copy` frame from the sender's side.
+/// Encodes a `Copy` frame from the sender's side (with `storage_bytes = 0`).
 pub fn encode_copy<S: AsRef<str>>(out: &mut Vec<u8>, op: u8, id: &str, path: &str, flags: u32, layers: &[S], mounts: &[S]) {
+    encode_copy_with_storage(out, op, id, path, flags, layers, mounts, 0);
+}
+
+/// Encodes a `Copy` frame carrying an optional per-container writable-layer
+/// storage limit (`storage_bytes`, `0` for shared storage).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_copy_with_storage<S: AsRef<str>>(
+    out: &mut Vec<u8>,
+    op: u8,
+    id: &str,
+    path: &str,
+    flags: u32,
+    layers: &[S],
+    mounts: &[S],
+    storage_bytes: u64,
+) {
     frame(out, kind::COPY, |o| {
         o.push(op);
         put_str(o, id);
@@ -927,6 +953,9 @@ pub fn encode_copy<S: AsRef<str>>(out: &mut Vec<u8>, op: u8, id: &str, path: &st
         put_u32(o, flags);
         StrList::put(o, layers);
         StrList::put(o, mounts);
+        if storage_bytes != 0 {
+            put_u64(o, storage_bytes);
+        }
     });
 }
 
@@ -1605,6 +1634,7 @@ pub mod kind {
     pub const REOPEN_LOG: u16 = 102;
     pub const RESUME: u16 = 103;
     pub const GUARD_PORTS: u16 = 104;
+    pub const RESIZE_DISK: u16 = 105;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2025,6 +2055,10 @@ impl Msg<'_> {
                 put_str(o, id);
                 put_str(o, specs);
             }),
+            Msg::ResizeDisk { id, bytes } => frame(out, kind::RESIZE_DISK, |o| {
+                put_str(o, id);
+                put_u64(o, bytes);
+            }),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2111,6 +2145,9 @@ impl Msg<'_> {
                 o.extend_from_slice(c.layers.raw);
                 put_u32(o, c.mounts.count);
                 o.extend_from_slice(c.mounts.raw);
+                if c.storage_bytes != 0 {
+                    put_u64(o, c.storage_bytes);
+                }
             }),
             Msg::CopyStat { entry, link } => frame(out, kind::COPY_STAT, |o| {
                 put_entry(o, &entry);
@@ -2418,6 +2455,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::REOPEN_LOG => Msg::ReopenLog { id: r.str()? },
         kind::RESUME => Msg::Resume,
         kind::GUARD_PORTS => Msg::GuardPorts { id: r.str()?, specs: r.str()? },
+        kind::RESIZE_DISK => Msg::ResizeDisk { id: r.str()?, bytes: r.u64()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2480,6 +2518,8 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             layers: r.list()?,
             // Trailing list; absent from an older daemon.
             mounts: if r.remaining() >= 4 { r.list()? } else { StrList::default() },
+            // Trailing u64; absent from an older daemon or when storage_bytes == 0.
+            storage_bytes: if r.remaining() >= 8 { r.u64()? } else { 0 },
         }),
         kind::COPY_STAT => Msg::CopyStat { entry: read_entry(&mut r)?, link: r.str()? },
         kind::COPY_DONE => Msg::CopyDone,
@@ -2812,7 +2852,16 @@ mod tests {
         let mut copy_buf = Vec::new();
         encode_copy::<&str>(&mut copy_buf, copy_op::PACK_LAYER, "sha256:0123", "", 0, &[], &[]);
         let Msg::Copy(spec) = decode(&copy_buf).unwrap() else { panic!() };
-        assert_eq!((spec.op, spec.id, spec.path, spec.flags), (copy_op::PACK_LAYER, "sha256:0123", "", 0));
+        assert_eq!((spec.op, spec.id, spec.path, spec.flags, spec.storage_bytes), (copy_op::PACK_LAYER, "sha256:0123", "", 0, 0));
+
+        // Copy frame with non-zero storage_bytes round-trips through encode/decode.
+        let mut sized_buf = Vec::new();
+        encode_copy_with_storage::<&str>(&mut sized_buf, copy_op::IN, "c1", "/app", 0, &["sha256:l1"], &[], 1u64 << 30);
+        let Msg::Copy(sized) = decode(&sized_buf).unwrap() else { panic!() };
+        assert_eq!(sized.storage_bytes, 1u64 << 30);
+        let mut reencoded = Vec::new();
+        Msg::Copy(sized).encode(&mut reencoded);
+        assert_eq!(sized_buf, reencoded);
     }
 
     #[test]
@@ -3112,6 +3161,8 @@ mod tests {
         round(Msg::CopyStat { entry: FsEntry { name: "hosts", mode: 0o100644, size: 9, mtime: 3, mtime_nsec: 4, ino: 5 }, link: "" });
         round(Msg::CopyDone);
         round(Msg::Update { id: "c1", limits: Limits { memory_max: 1, cpu_quota: 2, cpu_period: 3, cpu_weight: 4, pids_max: 5, shm_size: 6, swap_max: NO_LIMIT } });
+        const { assert!(PROTOCOL >= 19) };
+        round(Msg::ResizeDisk { id: "c1", bytes: 20u64 << 30 });
         round(Msg::Freeze { id: "c1", frozen: true });
         round(Msg::StatsQuery { id: "c1" });
         round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, ..Default::default() }));

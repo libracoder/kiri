@@ -296,7 +296,7 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
         settings.set_enable_write_console_messages_to_stdout(cfg!(debug_assertions));
     }
     let dark = match prefs()["theme"].as_str().unwrap_or("system") {
-        "dark" => true,
+        "dark" | "grey" => true,
         "light" => false,
         _ => desktop_dark(),
     };
@@ -599,13 +599,19 @@ pub(super) fn zoom() {
     });
 }
 
+pub(super) fn glass_capable() -> bool {
+    false
+}
+
+pub(super) fn set_glass(_enabled: bool) {}
+
 /// Settings → Appearance → Theme: GTK's dark variant for the title bar; the
 /// page follows through `prefers-color-scheme`. "system" follows the desktop.
 pub(super) fn set_appearance(theme: &str) {
     let theme = theme.to_owned();
     glib::MainContext::default().invoke(move || {
         let dark = match theme.as_str() {
-            "dark" => true,
+            "dark" | "grey" => true,
             "light" => false,
             _ => desktop_dark(),
         };

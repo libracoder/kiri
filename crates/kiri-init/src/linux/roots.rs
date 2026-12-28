@@ -151,6 +151,23 @@ pub fn acquire_opts_userns(
     mount_label: Option<&str>,
     userns: Option<(std::os::fd::RawFd, u32, u32)>,
 ) -> io::Result<PathBuf> {
+    acquire_opts_userns_storage(paths, id, layers, writable, volatile, mount_label, userns, 0)
+}
+
+/// As [`acquire_opts_userns`], optionally backing `upper`/`work` with a sparse
+/// loopback ext4 image of `storage_bytes` bytes when `storage_bytes > 0` (or
+/// when `<containers>/<id>/disk.img` already exists).
+#[allow(clippy::too_many_arguments)]
+pub fn acquire_opts_userns_storage(
+    paths: &Paths,
+    id: &str,
+    layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+    userns: Option<(std::os::fd::RawFd, u32, u32)>,
+    storage_bytes: u64,
+) -> io::Result<PathBuf> {
     container::valid_id(id)?;
     let base = paths.containers.join(id);
     if !TABLE.with_borrow_mut(|t| t.take(&base, layers, mount_label)) {
@@ -163,7 +180,7 @@ pub fn acquire_opts_userns(
         }
         return Ok(rootfs);
     }
-    container::mount_rootfs_opts_userns(paths, id, layers, writable, volatile, mount_label, userns)
+    container::mount_rootfs_opts_userns_storage(paths, id, layers, writable, volatile, mount_label, userns, storage_bytes)
         .inspect_err(|_| TABLE.with_borrow_mut(|t| t.forget(&base)))
 }
 
@@ -223,10 +240,12 @@ pub fn release(base: &Path) {
             unmount(&base.join("rootfs"));
             if remove {
                 super::stepmounts::unmount_all(base);
-                super::rmtree::remove_member_until(
-                    base,
-                    std::time::Instant::now() + super::rmtree::CONTAINER_INLINE_BUDGET,
-                );
+                if super::volmount::unmount_container_disk(base) {
+                    super::rmtree::remove_member_until(
+                        base,
+                        std::time::Instant::now() + super::rmtree::CONTAINER_INLINE_BUDGET,
+                    );
+                }
             }
         }
     }
@@ -245,7 +264,9 @@ pub fn remove_until(base: &Path, deadline: std::time::Instant) {
         let _ = sys::umount_lazy(&base.join("id-layers"));
         // A build step's own mounts (overlays of layers, a secret's tmpfs).
         super::stepmounts::unmount_all(base);
-        super::rmtree::remove_member_until(base, deadline);
+        if super::volmount::unmount_container_disk(base) {
+            super::rmtree::remove_member_until(base, deadline);
+        }
     }
 }
 
@@ -266,6 +287,7 @@ pub(super) fn unmount(rootfs: &Path) {
                 let _ = sys::umount_lazy(&id_layers);
             }
         }
+        let _ = super::volmount::unmount_container_disk(base);
     }
 }
 

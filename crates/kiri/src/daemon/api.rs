@@ -473,6 +473,13 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
                     None => return reply(w, Err(Error::BadRequest("memory_mb must be an integer or null".into())), 200),
                 },
             };
+            let storage_mb = match v.get("storage_mb") {
+                None => None,
+                Some(x) => match x.as_u64() {
+                    Some(n) => Some(n),
+                    None => return reply(w, Err(Error::BadRequest("storage_mb must be an integer".into())), 200),
+                },
+            };
             let auto_start = match v.get("auto_start") {
                 None => None,
                 Some(x) => match x.as_bool() {
@@ -487,7 +494,11 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
                     None => return reply(w, Err(Error::BadRequest("autoports must be a boolean".into())), 200),
                 },
             };
-            return reply(w, engine.update_machine_settings(id, cpus, memory_mb, auto_start, autoports).map(|()| json!({})), 200);
+            return reply(
+                w,
+                engine.update_machine_settings(id, cpus, memory_mb, storage_mb, auto_start, autoports).map(|()| json!({})),
+                200,
+            );
         }
         // Kiri's own: a loopback port reaching a Kubernetes service or pod,
         // for Share. `{"ip": "10.43.0.5", "port": 80}` → `{"port": 50123}`.
@@ -4753,6 +4764,67 @@ pub(super) fn cpu_weight(shares: u64) -> u32 {
     ((w * 1e9).round() / 1e9).ceil() as u32
 }
 
+/// Parses Docker's `HostConfig.StorageOpt` (`{"size": "20G"}`) into bytes.
+/// Returns `0` when omitted or null; rejects unknown keys or sizes outside 64 MiB..=16 TiB.
+pub(super) fn parse_storage_opt(v: &Value) -> Result<u64, Error> {
+    if v.is_null() {
+        return Ok(0);
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(Error::BadRequest("StorageOpt must be a JSON object".into()));
+    };
+    let mut size = 0u64;
+    for (k, val) in obj {
+        if k != "size" {
+            return Err(Error::BadRequest(format!("unsupported storage-opt: {k}")));
+        }
+        let Some(raw) = val.as_str() else {
+            return Err(Error::BadRequest("storage-opt size must be a string".into()));
+        };
+        size = parse_storage_bytes(raw).map_err(Error::BadRequest)?;
+    }
+    Ok(size)
+}
+
+fn parse_storage_bytes(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("storage size cannot be empty".into());
+    }
+    let (num, mult): (&str, f64) = if let Some(n) = s.strip_suffix("tib").or_else(|| s.strip_suffix("tb")).or_else(|| s.strip_suffix('t')) {
+        (n, (1u64 << 40) as f64)
+    } else if let Some(n) = s.strip_suffix("gib").or_else(|| s.strip_suffix("gb")).or_else(|| s.strip_suffix('g')) {
+        (n, (1u64 << 30) as f64)
+    } else if let Some(n) = s.strip_suffix("mib").or_else(|| s.strip_suffix("mb")).or_else(|| s.strip_suffix('m')) {
+        (n, (1u64 << 20) as f64)
+    } else if let Some(n) = s.strip_suffix("kib").or_else(|| s.strip_suffix("kb")).or_else(|| s.strip_suffix('k')) {
+        (n, (1u64 << 10) as f64)
+    } else if let Some(n) = s.strip_suffix('b') {
+        (n, 1.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let v: f64 = num.trim().parse().map_err(|_| format!("invalid storage size: {raw}"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("storage size must be positive: {raw}"));
+    }
+    let bytes_f = (v * mult).round();
+    if !bytes_f.is_finite() || bytes_f < (64u64 << 20) as f64 || bytes_f > (16u64 << 40) as f64 {
+        return Err("storage size must be between 64M and 16T".into());
+    }
+    Ok(bytes_f as u64)
+}
+
+fn format_storage_opt(bytes: u64) -> String {
+    if bytes % (1u64 << 30) == 0 {
+        format!("{}G", bytes >> 30)
+    } else if bytes % (1u64 << 20) == 0 {
+        format!("{}M", bytes >> 20)
+    } else {
+        bytes.to_string()
+    }
+}
+
 pub(super) fn limits_from(h: &Value, base: super::engine::Limits) -> Result<super::engine::Limits, Error> {
     let mut l = base;
     // Normalize pre-#545 containers (`memory_max > 0, memory_swap == 0`) to
@@ -5179,6 +5251,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         pids_limit_cleared: false,
         ..limits_from(host, super::engine::Limits::default())?
     };
+    let storage_bytes = parse_storage_opt(&host["StorageOpt"])?;
     if let Some(s) = body["StopSignal"].as_str().filter(|s| !s.is_empty()) {
         parse_signal(s)?;
     }
@@ -5319,6 +5392,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         wsl_distro: record_wsl_distro,
         process_label: String::new(),
         mount_label: String::new(),
+        storage_bytes,
         mounts: mounts.guest,
         mount_info: mounts.info,
         mount_request: mount_request(&body, &image_cfg),
@@ -5952,6 +6026,9 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
     // Set apart: more keys in the macro above pass its recursion limit.
     v["HostConfig"]["DeviceRequests"] = super::hostopts::inspect(&c.spec.host_opts, "DeviceRequests");
     v["HostConfig"]["MemorySwap"] = json!(c.spec.limits.memory_swap());
+    if c.spec.storage_bytes > 0 {
+        v["HostConfig"]["StorageOpt"] = json!({"size": format_storage_opt(c.spec.storage_bytes)});
+    }
     let mounts = inspect_mounts(&c.spec, |name| anon_vols.iter().any(|a| a == name));
     v["Config"]["Volumes"] = mounts["Volumes"].clone();
     for key in ["Binds", "Mounts", "Tmpfs"] {
@@ -14536,5 +14613,28 @@ mod ps_port_filter_tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_opt_parses_valid_sizes_and_rejects_bad_inputs() {
+        assert_eq!(super::parse_storage_opt(&Value::Null).unwrap(), 0);
+        assert_eq!(super::parse_storage_opt(&json!({"size": "20G"})).unwrap(), 20u64 << 30);
+        assert_eq!(super::parse_storage_opt(&json!({"size": "512m"})).unwrap(), 512u64 << 20);
+        assert_eq!(super::parse_storage_opt(&json!({"size": "64MB"})).unwrap(), 64u64 << 20);
+        assert_eq!(super::parse_storage_opt(&json!({"size": "1.5GiB"})).unwrap(), 1536u64 << 20);
+        assert_eq!(super::format_storage_opt(20u64 << 30), "20G");
+        assert_eq!(super::format_storage_opt(1536u64 << 20), "1536M");
+
+        for bad in [
+            json!("20G"),
+            json!({"size": ""}),
+            json!({"size": "0"}),
+            json!({"size": "32M"}),
+            json!({"size": "20T"}),
+            json!({"size": "abc"}),
+            json!({"unknown": "10G"}),
+        ] {
+            assert!(super::parse_storage_opt(&bad).is_err(), "{bad} must be rejected");
+        }
     }
 }

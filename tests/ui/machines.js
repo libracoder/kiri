@@ -31,9 +31,11 @@ t("create dialog builds command, renders chip/stick gauges, validates limits, an
   eq(dlg.querySelector("#nm-h-name").textContent, "fedora", "hero name");
   // Default Fedora is 44 (not EOL 42)
   eq(dlg.querySelector("#n-cmd code").textContent, "kiri machine create fedora --distro fedora", "default fedora command");
-  // Design 2: chip (8 cores lit) and memory stick (4 banks lit)
+  // Design 2: chip (8 cores lit), memory stick (4 banks lit), and storage drive (4 blocks lit)
   eq(dlg.querySelectorAll("#nm-h-cpubar rect.lit").length, 8, "default chip lit cores");
   eq(dlg.querySelectorAll("#nm-h-membar rect.lit").length, 4, "default memory stick lit banks");
+  eq(dlg.querySelectorAll("#nm-h-diskbar rect.lit").length, 4, "default storage drive lit blocks");
+  eq(dlg.querySelector("#s-disk").getAttribute("role"), "status", "disk note status role");
 
   // Command bar toggles open via #n-cmdb; copying the command must NOT submit the form
   if (!dlg.querySelector("#n-cmd").hidden) throw new Error("command bar should start hidden");
@@ -92,16 +94,26 @@ t("create dialog builds command, renders chip/stick gauges, validates limits, an
   cpuIn.value = "2.5"; cpuIn.dispatchEvent(new Event("input"));
   memUnit.value = "GB"; memUnit.dispatchEvent(new Event("change"));
   memIn.value = "4"; memIn.dispatchEvent(new Event("input"));
+  const diskIn = dlg.querySelector('[data-k="disk"] input');
+  // Stepping down from 64 GB jumps cleanly to 48 GB and can reach 64 MB
+  dlg.querySelector('[data-k="disk"] [data-by="-1"]').click();
+  eq(diskIn.value, "48", "first minus step from 64 GB drops to 48 GB");
+  diskIn.value = "64m"; diskIn.dispatchEvent(new Event("input"));
+  if (dlg.querySelector("#n-go").disabled) throw new Error("64 MB storage limit must be allowed");
+  eq(dlg.querySelector("#nm-h-disk").textContent, "64 MB", "hero storage text for 64 MB");
+  diskIn.value = "32g"; diskIn.dispatchEvent(new Event("input"));
 
-  // Chip and stick gauges + hero badges update live (2 full + 1 half = 3 lit rects)
+  // Chip, stick, and storage gauges + hero badges update live (2 full + 1 half = 3 lit rects)
   eq(dlg.querySelectorAll("#nm-h-cpubar rect.lit").length, 3, "updated chip lit cores (2.5 CPUs)");
   eq(dlg.querySelectorAll("#nm-h-membar rect.lit").length, 2, "updated memory stick lit banks (4/8 GB)");
+  eq(dlg.querySelectorAll("#nm-h-diskbar rect.lit").length, 2, "updated storage drive lit blocks (32/64 GB)");
+  eq(dlg.querySelector("#nm-h-disk").textContent, "32 GB", "hero storage text");
   const badgesText = dlg.querySelector("#nm-h-badges").textContent;
   if (!badgesText.includes("Node.js") || !badgesText.includes("systemd")) {
     throw new Error("missing hero badges: " + badgesText);
   }
   const cmd = dlg.querySelector("#n-cmd code").textContent;
-  for (const part of ["--distro fedora:45", "--home local", "--systemd", "--cpus 2.5", "--memory 4g", "--setup node"]) {
+  for (const part of ["--distro fedora:45", "--home local", "--systemd", "--cpus 2.5", "--memory 4g", "--storage 32g", "--setup node"]) {
     if (!cmd.includes(part)) throw new Error(`missing ${part} in ${cmd}`);
   }
 
@@ -125,6 +137,7 @@ t("create dialog builds command, renders chip/stick gauges, validates limits, an
   eq(createReq.value.image, "fedora:45", "create image");
   eq(createReq.value.cpus, 2.5, "create cpus");
   eq(createReq.value.memmb, 4096, "create memmb");
+  eq(createReq.value.storagemb, 32768, "create storagemb");
 
   // Retyping rounded max GB (7.68 GB for 7863 MB) must be accepted rather than rejected
   kiri.on({ type: "machineinfo", user: "ada", hostHome: "/Users/ada", ownHome: "/home/ada", hostDir: "/Users", arch: "arm64", cpus: 8, memMb: 7863 });
@@ -306,6 +319,16 @@ t("machines are separated from Containers and open detail tabs", () => {
     if (!document.querySelector(".mhost-warn")?.textContent.includes("shared live here")) {
       throw new Error("Terminal tab must show host-home danger warning");
     }
+    const mOut = document.getElementById("term-out");
+    const mContent = document.getElementById("content");
+    mOut.textContent = Array.from({ length: 120 }, (_, i) => `line-${i}`).join("\n");
+    if (mContent.scrollHeight > mContent.clientHeight + 1) {
+      throw new Error(`machine terminal overflowed outer #content (${mContent.scrollHeight} > ${mContent.clientHeight})`);
+    }
+    if (termEl.scrollHeight <= termEl.clientHeight) {
+      throw new Error(`machine terminal did not scroll internally (${termEl.scrollHeight} <= ${termEl.clientHeight})`);
+    }
+    mOut.textContent = "";
     mach.tab = "settings"; render();
     kiri.on({
       type: "inspect",
@@ -422,6 +445,54 @@ t("machines are separated from Containers and open detail tabs", () => {
   mach.shareStarting.add("proto1:3000");
   kiri.on({ type: "share", id: 91, source: "machine-proto1", state: "ended", reason: "cancelled", machineId: "proto1", machinePort: 3000, machineGuestPort: 3000 });
   if (mach.shareStarting.has("proto1:3000")) throw new Error("cancelled share must clear mach.shareStarting");
+
+  // Machine storage limit: Overview shows limit, Settings enforces grow-only and sends storagemb
+  kiri.on({
+    type: "lists",
+    containers: [
+      { Id: "ms1", Names: ["/machine-stor"], Image: "ubuntu:24.04", State: "running", Status: "Up 1m", SizeRw: 256 * 1024 * 1024, Labels: { "dev.kiri.machine": "stor", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local", "dev.kiri.machine.storage": "20480" }, Ports: [] },
+      { Id: "ms2", Names: ["/machine-unlim"], Image: "ubuntu:24.04", State: "running", Status: "Up 1m", Labels: { "dev.kiri.machine": "unlim", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" }, Ports: [] },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  openMachine("stor", "overview");
+  if (!document.getElementById("mbody").textContent.includes("of 20 GB")) {
+    throw new Error("Overview must show disk used of 20 GB limit");
+  }
+  document.querySelector('[data-m="tab"][data-tab="settings"]').click();
+  kiri.on({
+    type: "inspect",
+    id: "ms1",
+    info: { Id: "ms1", Config: { Image: "ubuntu:24.04" }, HostConfig: { NanoCpus: 0, Memory: 0, StorageOpt: { size: "20G" }, RestartPolicy: { Name: "unless-stopped" } }, NetworkSettings: { Networks: {} } },
+  });
+  const sDiskIn = document.querySelector('[data-lim="disk"] input');
+  if (!sDiskIn) throw new Error("storage-limited machine must render disk stepper in Settings");
+  eq(sDiskIn.value, "20", "Settings disk initial value");
+  if (!document.querySelector('[data-lim="disk"] [data-by="-1"]').disabled) {
+    throw new Error("Settings disk minus button must be disabled at current floor");
+  }
+  sDiskIn.value = "10"; sDiskIn.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!document.getElementById("ms-save").disabled) throw new Error("shrinking storage below 20 GB must disable Save");
+  if (!document.querySelector('[data-lim="disk"] small').textContent.includes("Can't shrink")) {
+    throw new Error("shrinking storage must show Can't shrink message");
+  }
+  sDiskIn.value = "40"; sDiskIn.dispatchEvent(new Event("input", { bubbles: true }));
+  if (document.getElementById("ms-save").disabled) throw new Error("growing storage to 40 GB must enable Save");
+  document.getElementById("mset").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  const storUpd = sent.findLast((x) => x.cmd === "machineupdate");
+  eq(storUpd?.value?.storagemb, 40960, "machineupdate storagemb");
+
+  // Unlimited machine shows read-only Shared disk row in Settings
+  openMachine("unlim", "settings");
+  kiri.on({
+    type: "inspect",
+    id: "ms2",
+    info: { Id: "ms2", Config: { Image: "ubuntu:24.04" }, HostConfig: { NanoCpus: 0, Memory: 0, RestartPolicy: { Name: "unless-stopped" } }, NetworkSettings: { Networks: {} } },
+  });
+  if (document.querySelector('[data-lim="disk"]')) throw new Error("unlimited machine must not render disk stepper");
+  if (!document.getElementById("mbody").textContent.includes("Shared disk")) {
+    throw new Error("unlimited machine must show Shared disk in Settings");
+  }
 });
 
 report(R);

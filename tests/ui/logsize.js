@@ -14,10 +14,11 @@ t("appearance lists interface font + size, monospace font + size, then log size"
   const titles = [...document.querySelectorAll(".settings .pref > .t")].map((el) => el.textContent.trim());
   const idx = (s) => titles.indexOf(s);
   eq(
-    [idx("Interface font"), idx("Interface font size"), idx("Monospace font"), idx("Monospace font size"), idx("Log font size"), idx("Zoom")],
-    [idx("Interface font"), idx("Interface font") + 1, idx("Interface font") + 2, idx("Interface font") + 3, idx("Interface font") + 4, idx("Interface font") + 5],
-    "appearance row order"
+    [idx("Interface font"), idx("Interface font size"), idx("Monospace font"), idx("Monospace font size"), idx("Log font size")],
+    [idx("Interface font"), idx("Interface font") + 1, idx("Interface font") + 2, idx("Interface font") + 3, idx("Interface font") + 4],
+    "appearance font row order"
   );
+  if (idx("Zoom") < 0) throw new Error("Zoom row missing from Appearance");
   for (const id of ["pref-fontsize", "pref-monosize", "pref-logsize"]) {
     const el = document.querySelector(`#${id}`);
     eq(el.classList.contains("step"), true, `${id} is stepper`);

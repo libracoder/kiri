@@ -44,6 +44,7 @@ t("Builds step <pre.bl-log> preserves scrollTop across periodic lists, builds, a
     { builder: "kiri-build", id: "bld0", name: "frontend", status: "Completed", started: new Date(Date.now() - 300_000).toISOString(), completed: new Date(Date.now() - 240_000).toISOString(), steps: 4, done: 4, cached: 2 },
   ];
   kiri.on({ type: "builds", builds: buildsItems(2) });
+  document.querySelector('[data-bl="bld1"]').click();
   kiri.on({
     type: "build",
     builder: "kiri-build",

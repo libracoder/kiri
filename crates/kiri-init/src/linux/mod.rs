@@ -343,12 +343,15 @@ fn serve(paths: &container::Paths, init_start_ns: u64, node_daemon: Option<keepe
     agent::serve(conn, paths, node_daemon)
 }
 
-/// Temporary ext4 repair and offline resize tools unpacked from `initramfs.cpio`
-/// at boot and unlinked right after `/var/lib/kiri` is mounted so steady-state
-/// guest tmpfs usage stays at zero extra bytes (#1118).
+/// Temporary ext4 repair, formatting and offline resize tools unpacked from
+/// `initramfs.cpio` at boot, persisted onto `/var/lib/kiri/.fs-tools` once the
+/// data disk mounts, and unlinked from tmpfs so steady-state guest RAM usage
+/// stays at zero extra bytes (#1118).
 const BOOT_FS_TOOLS: &[&str] = &[
     "/sbin/e2fsck",
+    "/sbin/mke2fs",
     "/sbin/resize2fs",
+    "/etc/mke2fs.conf",
     "/lib/ld-musl-aarch64.so.1",
     "/lib/ld-musl-x86_64.so.1",
     "/usr/lib/libext2fs.so.2",
@@ -370,12 +373,51 @@ fn stage_boot_fs_tools_into_root() {
             let _ = std::fs::create_dir_all(parent);
         }
         if std::fs::copy(p, &dst).is_ok() {
-            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+            let mode = if src.starts_with("/etc/") { 0o644 } else { 0o755 };
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
         }
         let _ = std::fs::remove_file(p);
     }
     for dir in ["/sbin", "/usr/lib", "/usr", "/lib"] {
         let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Copies the boot-time ext4 tools onto the mounted `/var/lib/kiri/.fs-tools`
+/// directory before `cleanup_boot_fs_tools` frees the tmpfs copies, so the VM
+/// can format and resize per-machine ext4 disk images with zero steady-state
+/// tmpfs memory cost.
+fn persist_fs_tools_to_disk() {
+    if transport::is_host_process() {
+        return;
+    }
+    let root = PathBuf::from(format!("{DATA}/.fs-tools"));
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    for &src in BOOT_FS_TOOLS {
+        let p = std::path::Path::new(src);
+        let Ok(sm) = std::fs::metadata(p) else { continue };
+        if !sm.is_file() {
+            continue;
+        }
+        let rel = src.trim_start_matches('/');
+        let dst = root.join(rel);
+        if std::fs::metadata(&dst).is_ok_and(|dm| dm.is_file() && dm.len() == sm.len()) {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = dst.with_extension("tmp");
+        if std::fs::copy(p, &tmp).is_ok() {
+            let mode = if src.starts_with("/etc/") { 0o644 } else { 0o755 };
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+            if std::fs::rename(&tmp, &dst).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
 
@@ -1511,6 +1553,9 @@ fn data_dirs() -> io::Result<container::Paths> {
     // noinit_itable: the disk is made with lazy inode tables; zeroing them in
     // the background would only write gigabytes of zeros to the host.
     let disk = mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"));
+    if disk.is_ok() {
+        persist_fs_tools_to_disk();
+    }
     cleanup_boot_fs_tools();
     if let Err(ref e) = disk {
         eprintln!("kiri-init: no data disk ({e}); keeping images in memory");

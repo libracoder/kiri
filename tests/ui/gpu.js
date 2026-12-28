@@ -50,6 +50,23 @@ t("renders GPU Beta heading, devices, access row, check commands, and DRA comman
       }
     }
   }
+
+  // Check from a container follows the active docker context:
+  // `docker run` when docker points at Kiri, `kiri run` when docker points elsewhere
+  // on standard Kiri, and `docker --context <ours> run` on a dev flavor.
+  const firstCmd = () => document.querySelector(".settings .pane .gpu-cmds .sockhint code")?.textContent || "";
+  const prevStatus = ui.status;
+  try {
+    kiri.on({ type: "status", version: "0.3.4", dev: false, app: "Kiri", ours: "kiri", context: "kiri" });
+    if (!firstCmd().startsWith("docker run ")) throw new Error("expected docker run when context=kiri, got: " + firstCmd());
+    kiri.on({ type: "status", version: "0.3.4", dev: false, app: "Kiri", ours: "kiri", context: "orbstack" });
+    if (!firstCmd().startsWith("kiri run ")) throw new Error("expected kiri run when docker points elsewhere, got: " + firstCmd());
+    kiri.on({ type: "status", version: "0.3.4", dev: true, app: "Kiri Glass", ours: "kiri-glass", context: "orbstack" });
+    if (!firstCmd().startsWith("docker --context kiri-glass run ")) throw new Error("expected docker --context kiri-glass run on dev flavor, got: " + firstCmd());
+  } finally {
+    ui.status = prevStatus;
+    render();
+  }
 });
 
 t("shows GPU isn't ready callout only for known kiri gpu remediation commands and refreshes cleanly", () => {

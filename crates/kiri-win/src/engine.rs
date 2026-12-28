@@ -1798,7 +1798,8 @@ fn valid_layout_pref(name: &str, value: &Value) -> bool {
     match name {
         "listLayout" => matches!(value.as_str(), Some("table" | "split")),
         "listLayoutSeen" => value.is_boolean(),
-        "drawerWidth" | "splitLeftWidth" => {
+        "sideK8s" | "sideMachines" | "sideUsb" => value.is_null() || value.is_boolean(),
+        "drawerWidth" | "splitLeftWidth" | "fontSize" | "monoSize" | "logSize" => {
             value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
         }
         _ => true,
@@ -1817,7 +1818,7 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "monoSize" | "logSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "sideK8s" | "sideMachines" | "sideUsb" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
         return;
     }
     if !valid_layout_pref(name, &value) {

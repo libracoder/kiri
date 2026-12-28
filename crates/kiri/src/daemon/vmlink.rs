@@ -1249,6 +1249,13 @@ impl VmLink {
         self.ack("Update", |o| Msg::Update { id, limits }.encode(o))
     }
 
+    pub fn resize_disk(&self, id: &str, bytes: u64) -> io::Result<()> {
+        match self.call_long("ResizeDisk", |o| Msg::ResizeDisk { id, bytes }.encode(o), None)? {
+            Reply::Ack => Ok(()),
+            other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
+        }
+    }
+
     pub fn freeze(&self, id: &str, frozen: bool) -> io::Result<()> {
         self.ack("Freeze", |o| Msg::Freeze { id, frozen }.encode(o))
     }

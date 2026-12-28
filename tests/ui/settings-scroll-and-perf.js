@@ -11,7 +11,7 @@ document.querySelector('[data-stab="appearance"]').click();
 t("Settings left tab rail stays static while the body scrolls", () => {
   const tabs = document.querySelector(".settings .tabs");
   const body = document.querySelector(".settings-body");
-  const heading = body?.querySelector(".pane h3");
+  const heading = body?.querySelector(".pane h4.apg") || body?.querySelector(".pane h3");
   if (!tabs || !body || !heading) throw new Error("missing .settings .tabs or .settings-body");
   const tabsTop0 = tabs.getBoundingClientRect().top;
   const headTop0 = heading.getBoundingClientRect().top;

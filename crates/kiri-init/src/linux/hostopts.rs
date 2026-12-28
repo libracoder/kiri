@@ -151,6 +151,9 @@ pub struct HostOpts {
     /// Join the pod holder's user namespace (resolved via `net.uts_join_pid`)
     /// instead of creating a new user namespace.
     pub userns_join: bool,
+    /// Per-container writable-layer storage limit in bytes (`storage\t<bytes>`),
+    /// enforced via a sparse loopback ext4 image backing `upper` + `work`.
+    pub storage_bytes: Option<u64>,
 }
 
 impl HostOpts {
@@ -262,6 +265,13 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 o.timer_slack_ns = Some(ns);
             }
             ["devsync", "loop"] => o.devsync_loop = true,
+            ["storage", bytes] => {
+                let n: u64 = bytes.parse().map_err(|_| bad(line))?;
+                if n < (64 << 20) || n > (16u64 << 40) {
+                    return Err(bad(line));
+                }
+                o.storage_bytes = Some(n);
+            }
             ["rootfs_prop", "rshared"] => o.rootfs_rshared = true,
             ["apparmor", p] if valid_profile(p) => o.apparmor = Some((*p).to_owned()),
             ["apparmor-vsock-deny", "1"] => o.apparmor_vsock_deny = true,
@@ -1097,6 +1107,22 @@ mod tests {
             "userns_uid\t0\t4294967295\t2",
             "userns_gid\tabc\t65536\t1",
             "userns_join\t2",
+        ] {
+            let buf = list(&[bad_line]);
+            let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+            assert!(parse(l).is_err(), "{bad_line:?} must be refused");
+        }
+
+        // Storage limit option parses valid bounds and refuses out-of-range/malformed values.
+        let buf = list(&[&format!("storage\t{}", 20u64 << 30)]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        assert_eq!(parse(l).unwrap().storage_bytes, Some(20u64 << 30));
+        for bad_line in [
+            "storage\t0",
+            "storage\t1048576",
+            "storage\t999999999999999999",
+            "storage\tnotanumber",
+            "storage\t67108864\textra",
         ] {
             let buf = list(&[bad_line]);
             let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };

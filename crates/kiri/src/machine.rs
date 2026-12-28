@@ -26,6 +26,7 @@ pub(crate) const LABEL_FOLDER: &str = "dev.kiri.machine.folder";
 pub(crate) const LABEL_SYSTEMD: &str = "dev.kiri.machine.systemd";
 pub(crate) const LABEL_ARCH: &str = "dev.kiri.machine.arch";
 pub(crate) const LABEL_AUTOPORTS: &str = "dev.kiri.machine.autoports";
+pub(crate) const LABEL_STORAGE: &str = "dev.kiri.machine.storage";
 
 /// `kiri machine create NAME --distro ubuntu` picks one of these.
 pub(crate) const DISTROS: [(&str, &str); 7] = [
@@ -51,7 +52,7 @@ fn ok(r: io::Result<client::Response>) -> io::Result<client::Response> {
     if r.ok() { Ok(r) } else { Err(io::Error::other(r.error())) }
 }
 
-pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--cpus N] [--memory SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME";
+pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME";
 
 /// Where a machine's user home directory lives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -74,6 +75,7 @@ pub(crate) struct CreateOptions {
     pub folder: Option<String>,
     pub cpus: Option<f64>,
     pub memory_mb: Option<u64>,
+    pub storage_mb: Option<u64>,
     pub arch: Option<String>,
     pub setup: Option<String>,
     pub auto_start: bool,
@@ -88,6 +90,8 @@ pub(crate) struct UpdateOptions {
     pub cpus: Option<Option<f64>>,
     /// `Some(Some(mb))` sets a memory limit in MiB, `Some(None)` removes it, `None` leaves unchanged.
     pub memory_mb: Option<Option<u64>>,
+    /// `Some(mb)` grows an existing storage-limited machine to `mb` MiB.
+    pub storage_mb: Option<u64>,
     pub auto_start: Option<bool>,
     pub autoports: Option<bool>,
 }
@@ -140,6 +144,44 @@ pub(crate) fn checked_memory_bytes(mb: u64) -> io::Result<u64> {
     mb.checked_mul(1024 * 1024)
         .filter(|&b| b <= i64::MAX as u64)
         .ok_or_else(|| io::Error::other("memory limit is too large"))
+}
+
+/// Parses a storage size string such as `64m`, `512m`, `20g`, `50gb`, `1t`, or plain MiB into MiB.
+pub(crate) fn parse_storage_mb(raw: &str) -> io::Result<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(io::Error::other("storage limit cannot be empty"));
+    }
+    let (num, mult) = if let Some(n) = s.strip_suffix("tb").or_else(|| s.strip_suffix("tib")).or_else(|| s.strip_suffix('t')) {
+        (n, 1024.0 * 1024.0)
+    } else if let Some(n) = s.strip_suffix("gb").or_else(|| s.strip_suffix("gib")).or_else(|| s.strip_suffix('g')) {
+        (n, 1024.0)
+    } else if let Some(n) = s.strip_suffix("mb").or_else(|| s.strip_suffix("mib")).or_else(|| s.strip_suffix('m')) {
+        (n, 1.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let v: f64 = num.trim().parse().map_err(|_| io::Error::other(format!("invalid storage limit: {raw}")))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(io::Error::other(format!("storage limit must be positive: {raw}")));
+    }
+    let mb_f = (v * mult).round();
+    if !mb_f.is_finite() || mb_f < 64.0 || mb_f > (16u64 << 20) as f64 {
+        return Err(io::Error::other("storage limit must be between 64m and 16t"));
+    }
+    let mb = mb_f as u64;
+    checked_storage_bytes(mb)?;
+    Ok(mb)
+}
+
+/// Checked conversion of storage MiB -> bytes shared by create and update paths.
+pub(crate) fn checked_storage_bytes(mb: u64) -> io::Result<u64> {
+    if mb < 64 {
+        return Err(io::Error::other("storage limit must be at least 64m"));
+    }
+    mb.checked_mul(1024 * 1024)
+        .filter(|&b| b <= (16u64 << 40))
+        .ok_or_else(|| io::Error::other("storage limit is too large"))
 }
 
 /// Checked conversion of CPU count -> NanoCpus shared by create and update paths.
@@ -252,6 +294,10 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
             opts.memory_mb = Some(parse_memory_mb(&next_val("--memory", &mut i)?)?);
         } else if let Some(v) = a.strip_prefix("--memory=") {
             opts.memory_mb = Some(parse_memory_mb(&eq_val("--memory", v)?)?);
+        } else if a == "--storage" {
+            opts.storage_mb = Some(parse_storage_mb(&next_val("--storage", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--storage=") {
+            opts.storage_mb = Some(parse_storage_mb(&eq_val("--storage", v)?)?);
         } else if a == "--arch" {
             opts.arch = Some(next_val("--arch", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--arch=") {
@@ -312,6 +358,11 @@ fn parse_update_args(args: &[String]) -> io::Result<(String, UpdateOptions)> {
             opts.memory_mb = Some(if matches!(v.as_str(), "0" | "none" | "all") { None } else { Some(parse_memory_mb(&v)?) });
         } else if let Some(v) = a.strip_prefix("--memory=") {
             opts.memory_mb = Some(if matches!(v, "0" | "none" | "all") { None } else { Some(parse_memory_mb(v)?) });
+        } else if a == "--storage" {
+            let v = next_val("--storage", &mut i)?;
+            opts.storage_mb = Some(parse_storage_mb(&v)?);
+        } else if let Some(v) = a.strip_prefix("--storage=") {
+            opts.storage_mb = Some(parse_storage_mb(v)?);
         } else if a == "--auto" {
             let v = next_val("--auto", &mut i)?;
             opts.auto_start = Some(parse_bool_flag(&v)?);
@@ -942,6 +993,11 @@ while :; do sleep 3600 & wait $!; done"#;
         labels.insert(LABEL_ARCH.to_owned(), arch.trim().into());
     }
     labels.insert(LABEL_AUTOPORTS.to_owned(), "on".into());
+    if let Some(mb) = opts.storage_mb
+        && checked_storage_bytes(mb).is_ok()
+    {
+        labels.insert(LABEL_STORAGE.to_owned(), mb.to_string().into());
+    }
 
     let restart_name = if opts.auto_start { "unless-stopped" } else { "no" };
     let mut host_config = json!({
@@ -961,6 +1017,11 @@ while :; do sleep 3600 & wait $!; done"#;
         && let Ok(bytes) = checked_memory_bytes(mb)
     {
         host_config["Memory"] = json!(bytes);
+    }
+    if let Some(mb) = opts.storage_mb
+        && checked_storage_bytes(mb).is_ok()
+    {
+        host_config["StorageOpt"] = json!({"size": format!("{mb}m")});
     }
     let mut body = json!({
         "Image": image,
@@ -1260,6 +1321,9 @@ pub(crate) fn update_body_for(opts: &UpdateOptions) -> serde_json::Value {
     }
     if let Some(mem) = opts.memory_mb {
         body.insert("memory_mb".to_owned(), match mem { Some(m) => json!(m), None => serde_json::Value::Null });
+    }
+    if let Some(storage) = opts.storage_mb {
+        body.insert("storage_mb".to_owned(), json!(storage));
     }
     if let Some(auto) = opts.auto_start {
         body.insert("auto_start".to_owned(), json!(auto));
@@ -2018,6 +2082,8 @@ mod tests {
             "2.5",
             "--memory",
             "4g",
+            "--storage",
+            "20g",
             "--arch",
             "amd64",
             "--systemd",
@@ -2030,8 +2096,22 @@ mod tests {
         assert_eq!(opts.folder.as_deref(), Some("/Volumes/T7/work"));
         assert_eq!(opts.cpus, Some(2.5));
         assert_eq!(opts.memory_mb, Some(4096));
+        assert_eq!(opts.storage_mb, Some(20 * 1024));
         assert_eq!(opts.arch.as_deref(), Some("amd64"));
         assert!(opts.systemd);
+
+        let body = create_body_for("dev", "ubuntu:26.04", "ada", 501, 20, &opts);
+        assert_eq!(body["Labels"][LABEL_STORAGE], "20480");
+        assert_eq!(body["HostConfig"]["StorageOpt"]["size"], "20480m");
+
+        // Storage flag bounds and update parsing.
+        assert!(parse_create_args(&s(&["create", "dev", "--storage", "32m"])).is_err());
+        assert!(parse_create_args(&s(&["create", "dev", "--storage", "0"])).is_err());
+        let (_, _, small_opts) = parse_create_args(&s(&["create", "dev", "--storage", "64m"])).unwrap();
+        assert_eq!(small_opts.storage_mb, Some(64));
+        let (_, supd) = parse_update_args(&s(&["update", "dev", "--storage", "40g"])).unwrap();
+        assert_eq!(supd.storage_mb, Some(40 * 1024));
+        assert_eq!(update_body_for(&supd)["storage_mb"], 40 * 1024);
 
         let (_, _, setup_opts) = parse_create_args(&s(&["create", "dev", "--setup", "node"])).unwrap();
         assert_eq!(setup_opts.setup.as_deref(), Some("node"));

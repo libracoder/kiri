@@ -131,8 +131,29 @@ const mMemStickSvg = (p) => {
   }
   return `<svg viewBox="0 0 72 48" style="width:72px" aria-hidden="true">${o}</svg>`;
 };
+const mDiskSvg = (p) => {
+  const clamped = Math.max(0, Math.min(1, p));
+  let o = `<rect class="soft" x="4" y="13" width="64" height="22" rx="4"/>`;
+  for (let i = 0; i < 4; i++) {
+    const x = 9 + i * 13, k = Math.max(0, Math.min(1, clamped * 4 - i));
+    o += `<rect class="ghost" x="${x}" y="18" width="10" height="12" rx="1.8"/>`;
+    if (k > 0.001) o += `<rect class="lit" x="${x}" y="18" width="${Math.max(2, 10 * k)}" height="12" rx="1.8"/>`;
+  }
+  o += `<circle class="soft" cx="62" cy="24" r="2"/>`;
+  return `<svg viewBox="0 0 72 48" style="width:72px" aria-hidden="true">${o}</svg>`;
+};
 
-const M_LOW = { cpu: 0.1, mem: 128 };
+const M_LOW = { cpu: 0.1, mem: 128, disk: 64 };
+const M_DISK_STOPS = [64, 128, 256, 512, 1024, 2048, 5120, 10240, 20480, 32768, 49152, 65536];
+const mDiskStep = (cur, d, low, high) => {
+  const stops = new Set([low, high]);
+  for (const s of M_DISK_STOPS) if (s >= low && s <= high) stops.add(s);
+  for (let s = 65536 + 32768; s < high; s += 32768) if (s >= low) stops.add(s);
+  const sorted = [...stops].sort((a, b) => a - b);
+  if (d > 0) return sorted.find((s) => s > cur + 1e-6) ?? high;
+  for (let i = sorted.length - 1; i >= 0; i--) if (sorted[i] < cur - 1e-6) return sorted[i];
+  return low;
+};
 const M_RECIPES = [["", "Nothing extra"], ["node", "Node.js"], ["python", "Python"], ["rust", "Rust"], ["file", "My own setup script…"]];
 
 const mach = {
@@ -157,6 +178,7 @@ const mach = {
     arch: WIN || LINUX ? "amd64" : "arm64",
     cpus: 8,
     memMb: 8192,
+    diskMb: 65536,
   },
 };
 
@@ -176,6 +198,7 @@ const mIsGenuineMachine = (c) => {
 const mHave = () => ({
   cpu: Math.max(1, Number(mach.info.cpus) || Number(ui.vmCpus) || 8),
   mem: Math.max(256, Number(mach.info.memMb) || Number(ui.mem?.ceiling) || 8192),
+  disk: Math.max(1024, Number(mach.info.diskMb) || 65536),
 });
 const mVerOf = (k, tag) => {
   const list = M_VERS[k] || M_VERS.ubuntu;
@@ -247,6 +270,8 @@ function mFromContainer(c) {
   const hc = info?.HostConfig || {};
   const cpus = hc.NanoCpus ? +(hc.NanoCpus / 1e9).toFixed(2) : "";
   const memmb = hc.Memory ? Math.round(hc.Memory / (1024 * 1024)) : "";
+  const storagembLbl = Number(L["dev.kiri.machine.storage"] || 0);
+  const storagemb = storagembLbl > 0 ? Math.round(storagembLbl) : "";
   const auto = hc.RestartPolicy?.Name ? hc.RestartPolicy.Name !== "no" : true;
   const nets = info?.NetworkSettings?.Networks || {};
   const ip = Object.values(nets).find((n) => n?.IPAddress)?.IPAddress || "";
@@ -279,6 +304,7 @@ function mFromContainer(c) {
     autoports,
     cpus,
     memmb,
+    storagemb,
     auto,
     ip,
     disk,
@@ -349,7 +375,7 @@ const mChips = (m) =>
   (m.home === "local" ? `<span class="mchip" title="Home folder on the machine's own disk; upper and lower case are different files">own home</span>` : "") +
   (m.home === "folder" && m.folder ? `<span class="mchip" title="Home folder: ${esc(m.folder)}">${esc(m.folder)}</span>` : "") +
   (m.intel ? `<span class="mchip">Intel</span>` : "") +
-  (m.cpus || m.memmb ? `<span class="mchip" title="Limits">${[m.cpus && `${m.cpus} CPU`, m.memmb && mMemSay(m.memmb)].filter(Boolean).join(", ")}</span>` : "");
+  (m.cpus || m.memmb || m.storagemb ? `<span class="mchip" title="Limits">${[m.cpus && `${m.cpus} CPU`, m.memmb && mMemSay(m.memmb), m.storagemb && `${mMemSay(m.storagemb)} disk`].filter(Boolean).join(", ")}</span>` : "");
 
 function mShareMatchesMachine(s, idOrName, cnameStr) {
   if (s.machineId && idOrName) return s.machineId === idOrName;
@@ -484,18 +510,21 @@ function mActs(m) {
   return runBtns + ibtn("trash", "Delete", a("delete"), "danger") + `<button class="btn more" ${a("menu")} aria-label="More for ${esc(m.name)}" aria-haspopup="menu">⋯</button>`;
 }
 
+function mSweepDeleting() {
+  if (!mach.deleting.size) return;
+  const liveIds = new Set(ui.containers.map((c) => c.Id));
+  for (const [id, name] of [...mach.deleting]) {
+    if (!liveIds.has(id)) {
+      mach.deleting.delete(id);
+      toast("ok", `${name} deleted`);
+    }
+  }
+}
+
 function renderMachines() {
   const nMach = $("n-machines");
   if (nMach) nMach.textContent = machinesCount() || "";
-  if (mach.deleting.size) {
-    const liveIds = new Set(ui.containers.map((c) => c.Id));
-    for (const [id, name] of [...mach.deleting]) {
-      if (!liveIds.has(id)) {
-        mach.deleting.delete(id);
-        toast("ok", `${name} deleted`);
-      }
-    }
-  }
+  mSweepDeleting();
   if (mach.open || mach.openId) {
     const m = mFindOpen();
     if (m) return machineDetail(m);
@@ -568,8 +597,9 @@ function machClose() {
     mach.open = null;
     mach.openId = null;
     closeDetail();
-    const el = $("content");
+    const el = $("content"), pane = $("dr-pane");
     if (el) el._mkey = "";
+    if (pane) pane._mkey = "";
   }
 }
 
@@ -625,17 +655,22 @@ function mBindDetail(m, tab) {
   watchStats();
 }
 
-function openMachine(name, tab = "overview") {
+function openMachine(name, tab = "overview", opts = {}) {
   const m = mFind(name);
   if (!m) return;
+  const wantFull = !(opts?.drawer && typeof isSplitView === "function" && isSplitView("machines"));
+  if (!wantFull && !ui.drawer.full && mach.open === name && opts?.keepTab) return;
   mach.open = name;
   mach.openId = m.id || null;
   mach.tab = tab;
   mBindDetail(m, tab);
-  const el = $("content");
+  ui.drawer.full = wantFull;
+  const el = $("content"), pane = $("dr-pane");
   if (el) el._mkey = "";
+  if (pane) pane._mkey = "";
   render();
-  if (el) el.scrollTop = 0;
+  const host = wantFull ? el : pane;
+  if (host) host.scrollTop = 0;
   if (tab === "terminal" && m.state === "running") {
     scrollTermToPrompt();
     setTimeout(() => { scrollTermToPrompt(); $("term-in")?.focus(); }, 0);
@@ -643,38 +678,40 @@ function openMachine(name, tab = "overview") {
 }
 
 function mRedraw() {
-  const el = $("content");
+  const el = $("content"), pane = $("dr-pane");
   if (el) el._mkey = "";
+  if (pane) pane._mkey = "";
   render();
 }
 
-function machineDetail(m) {
+function machineDetail(m, content = $("content"), inDrawer = false) {
   const up = m.state === "running" && !m.busy;
   const a = (k) => `data-m="${k}" data-n="${esc(m.name)}"`;
   if (m.container && ui.detail?.id !== m.id) mBindDetail(m, mach.tab);
   else if (m.container && ui.detail?.id === m.id) ui.detail.name = m.cname;
-  setHTML($("title"), `<span class="crumb"><button data-m="back">Machines</button><span aria-hidden="true">›</span><span>${esc(m.name)}</span></span>`);
-  $("ltabs").hidden = true;
-  $("hright").textContent = "";
+  if (!inDrawer) {
+    setHTML($("title"), `<span class="crumb"><button data-m="back">Machines</button><span aria-hidden="true">›</span><span>${esc(m.name)}</span></span>`);
+    $("ltabs").hidden = true;
+    $("hright").textContent = "";
+  }
   const domain = up && m.container ? localUrl(m.container, m.cname) : "";
   const ps = mPortsList(m);
   const webPort = ps.find((p) => p.web && p.to);
   const openUrl = webPort ? portHref({ PublicPort: webPort.to }) : (domain && m.container?.Ports?.length ? domain : "");
-  const head = `<div class="dhead"><div class="tile-wrap">${mTile(m)}</div><div class="who"><b>${esc(m.name)}</b></div>${mPill(m)}${domain && up ? localChip(domain) + copyBtn(domain, "address") : ""}${mChips(m)}
+  const head = `<div class="dhead"><div class="tile-wrap">${mTile(m)}</div><div class="who"><b>${esc(m.name)}</b></div>${mPill(m)}${domain && up ? localChip(domain) + copyBtn(domain, "address") : ""}${mChips(m)}${inDrawer ? drawerControls() : ""}
     <dl class="dfacts"><div><dt>Image</dt><dd><span class="mono">${esc(m.image)}</span></dd></div><div><dt>User</dt><dd>${esc(mach.info.user)}</dd></div><div><dt>Shell command</dt><dd><span class="mono">${esc(mShellCmd(m))}</span>${copyBtn(mShellCmd(m), "command")}</dd></div></dl></div>
     <div class="dtabs" role="tablist">${M_TABS.map(([k, l]) => `<button ${a("tab")} data-tab="${k}" aria-current="${mach.tab === k}">${l}</button>`).join("")}<span class="spacer"></span><span class="dacts">
     ${m.busy ? `<span class="hspin mspin"></span>` : up ? (openUrl ? ibtn("open", `Open ${openUrl}`, `data-open="${esc(openUrl)}"`) : "") + ibtn("restart", "Restart", a("restart")) + ibtn("stop", "Stop", a("stop"), "halt") : m.fail && !m.id ? "" : ibtn("play", "Start", a("start"), "go")}${ibtn("trash", "Delete", a("delete"), "danger")}${btn("⋯", `${a("menu")} title="More" aria-label="More for ${esc(m.name)}" aria-haspopup="menu"`, "more")}</span></div>`;
 
-  const content = $("content");
-  const key = `${m.name}|${mach.tab}|${up}|${m.busy || ""}|${m.fail?.s || ""}`;
-  let body = $("mbody");
+  const key = `${m.name}|${mach.tab}|${up}|${m.busy || ""}|${m.fail?.s || ""}|${inDrawer ? "d" : "f"}`;
+  let body = content.querySelector("#mbody");
   const sameFrame = body && content._mkey === key;
 
   if (!sameFrame) {
     content._list = null;
     content.innerHTML = `${head}<div id="mbody"></div>`;
     content._mkey = key;
-    body = $("mbody");
+    body = content.querySelector("#mbody");
   } else {
     morphBefore(content, body, head);
   }
@@ -760,7 +797,7 @@ function machineDetail(m) {
     body.innerHTML = phtml;
   } else if (mach.tab === "settings") {
     const ready = !m.id || !!m.info;
-    const sver = `${ready}|${mach.settingsVer}|${m.id || ""}|${m.info ? (m.cpus || "") + ":" + (m.memmb || "") + ":" + m.auto + ":" + (mach.ports.get(m.id)?.auto ?? m.autoports) + ":" + m.name : ""}`;
+    const sver = `${ready}|${mach.settingsVer}|${m.id || ""}|${m.info ? (m.cpus || "") + ":" + (m.memmb || "") + ":" + (m.storagemb || "") + ":" + m.auto + ":" + (mach.ports.get(m.id)?.auto ?? m.autoports) + ":" + m.name : ""}`;
     if (body.dataset.mtab === "settings" && body.dataset.msver === sver && sameFrame && body.querySelector("#mset")) return;
     body.dataset.mtab = "settings";
     body.dataset.msver = sver;
@@ -796,7 +833,7 @@ function mOverview(m, up) {
     ${row("Starts with", m.systemd ? "systemd, so services and systemctl work" : "A small init, no services")}
     ${up && domain ? row("Domain", mono(domain.replace(/^https?:\/\//, "")) + copyBtn(domain, "domain")) : ""}
     ${up && m.ip ? row("Address", mono(m.ip) + copyBtn(m.ip, "address")) : ""}
-    ${m.disk ? row("Disk used", size(m.disk)) : ""}
+    ${m.storagemb ? row("Storage", m.disk ? `${size(m.disk)} of ${mMemSay(m.storagemb)}` : `${mMemSay(m.storagemb)} limit`) : m.disk ? row("Disk used", size(m.disk)) : ""}
     ${row("Open a shell", mono(mShellCmd(m)) + copyBtn(mShellCmd(m), "command"))}
     ${row("Run one command", mono(`${mShellCmd(m)} -- uname -a`) + copyBtn(`${mShellCmd(m)} -- uname -a`, "command"))}
   </dl>`;
@@ -852,13 +889,14 @@ function mPortsTab(m, up) {
 /* ---- Limits control (CPU & Memory steppers + MB/GB unit toggle) ---- */
 const mLimShow = (k, v, u) => String(k === "cpu" ? +v.toFixed(2) : u === "GB" ? +(v / 1024).toFixed(2) : Math.round(v));
 
-function mLimBox(k, v) {
+function mLimBox(k, v, minVal) {
   const have = mHave();
   const cpu = k === "cpu";
   const val = v || have[k];
   const u = cpu ? "" : val < 1024 ? "MB" : "GB";
-  const l = cpu ? "Processors" : "Memory";
-  return `<div class="mlim" data-lim="${k}" data-n0="${val}" data-u="${u}"><div class="mstep"><button type="button" data-by="-1" aria-label="Less: ${l}">−</button><input inputmode="decimal" aria-label="${l}" value="${mLimShow(k, val, u)}" autocomplete="off" spellcheck="false"><button type="button" data-by="1" aria-label="More: ${l}">+</button></div>${cpu ? "" : `<div class="munit" role="radiogroup" aria-label="Unit">${["MB", "GB"].map((x) => `<button type="button" role="radio" data-unit="${x}" aria-checked="${x === u}">${x}</button>`).join("")}</div>`}<small role="status"></small></div>`;
+  const l = cpu ? "Processors" : k === "disk" ? "Storage" : "Memory";
+  const minAttr = minVal ? ` data-min="${minVal}"` : "";
+  return `<div class="mlim" data-lim="${k}" data-n0="${val}" data-u="${u}"${minAttr}><div class="mstep"><button type="button" data-by="-1" aria-label="Less: ${l}">−</button><input inputmode="decimal" aria-label="${l}" value="${mLimShow(k, val, u)}" autocomplete="off" spellcheck="false"><button type="button" data-by="1" aria-label="More: ${l}">+</button></div>${cpu ? "" : `<div class="munit" role="radiogroup" aria-label="Unit">${["MB", "GB"].map((x) => `<button type="button" role="radio" data-unit="${x}" aria-checked="${x === u}">${x}</button>`).join("")}</div>`}<small role="status"></small></div>`;
 }
 
 function mWireLimits(root, changed) {
@@ -869,31 +907,40 @@ function mWireLimits(root, changed) {
     const inp = b.querySelector("input");
     const note = b.querySelector("small");
     const unit = () => (b.dataset.u === "GB" ? 1024 : 1);
-    const what = k === "cpu" ? `${have.cpu} processors` : mMemSay(have.mem);
+    const low = Number(b.dataset.min) || M_LOW[k];
+    const maxV = k === "disk" ? Math.max(have.disk, low) : have[k];
+    const what = k === "cpu" ? `${have.cpu} processors` : mMemSay(maxV);
     const say = (bad) => {
       const v = +b.dataset.n0;
-      note.textContent = bad || (v >= have[k] ? `All ${what}` : `of ${what}`);
+      note.textContent = bad || (k === "disk" ? `of ${what}` : v >= maxV ? `All ${what}` : `of ${what}`);
       note.classList.toggle("mred", !!bad);
       b.classList.toggle("bad", !!bad);
-      b.querySelector('[data-by="-1"]').disabled = v <= M_LOW[k];
-      b.querySelector('[data-by="1"]').disabled = v >= have[k];
+      b.querySelector('[data-by="-1"]').disabled = v <= low;
+      b.querySelector('[data-by="1"]').disabled = v >= maxV;
       b.querySelectorAll("[data-unit]").forEach((x) => x.setAttribute("aria-checked", x.dataset.unit === b.dataset.u));
     };
     const set = (v) => {
-      b.dataset.n0 = Math.min(have[k], Math.max(M_LOW[k], v));
+      b.dataset.n0 = Math.min(maxV, Math.max(low, v));
       inp.value = mLimShow(k, +b.dataset.n0, b.dataset.u);
       say();
       changed();
     };
     const by = (d) => {
-      const st = k === "cpu" ? 0.5 : b.dataset.u === "GB" ? 512 : 128;
+      if (k === "disk") {
+        const next = mDiskStep(+b.dataset.n0, d, low, maxV);
+        b.dataset.u = next < 1024 ? "MB" : "GB";
+        set(next);
+        return;
+      }
+      const st = k === "cpu" ? 0.5 : (b.dataset.u === "GB" ? 512 : 128);
       const n = +b.dataset.n0 / st;
       set((d > 0 ? Math.floor(n + 1e-6) + 1 : Math.ceil(n - 1e-6) - 1) * st);
     };
     inp.addEventListener("input", () => {
       const t = inp.value.trim().replace(",", ".");
       const v = /^\d*\.?\d+$|^\d+\.$/.test(t) ? parseFloat(t) * (k === "cpu" ? 1 : unit()) : NaN;
-      const bad = isNaN(v) ? "Type a number" : v > have[k] + 1e-6 ? `Only ${what} available` : v < M_LOW[k] ? `At least ${k === "cpu" ? M_LOW.cpu : mMemSay(M_LOW.mem)}` : "";
+      const minMsg = k === "disk" && Number(b.dataset.min) ? `Can't shrink below ${mMemSay(low)}` : `At least ${k === "cpu" ? M_LOW.cpu : mMemSay(low)}`;
+      const bad = isNaN(v) ? "Type a number" : v > maxV + 1e-6 ? `Only ${what} available` : v < low - 1e-6 ? minMsg : "";
       if (!bad) b.dataset.n0 = v;
       say(bad);
       changed();
@@ -915,7 +962,10 @@ function mWireLimits(root, changed) {
   const box = (k) => boxes.find((b) => b.dataset.lim === k);
   return {
     get: (k) => {
-      const v = +box(k).dataset.n0;
+      const b = box(k);
+      if (!b) return "";
+      const v = +b.dataset.n0;
+      if (k === "disk") return Math.round(v);
       return v >= have[k] ? "" : k === "cpu" ? +v.toFixed(2) : Math.round(v);
     },
     bad: () => boxes.some((b) => b.classList.contains("bad")),
@@ -927,10 +977,14 @@ function mSettingsTab(m) {
   if (!m.info) return `<p class="muted">Loading settings…</p>`;
   const row = (l, c, n = "") => `<div class="mset"><label>${l}</label><div>${c}${n ? `<small>${n}</small>` : ""}</div></div>`;
   const autoports = mach.ports.get(m.id)?.auto ?? m.autoports;
+  const storageRow = m.storagemb
+    ? row("Storage", mLimBox("disk", m.storagemb, m.storagemb), "Can only be increased. Applies immediately, without restarting.")
+    : row("Storage", "Shared disk", "Uses all available Kiri disk space. Set when the machine was made.");
   return `<form id="mset" class="msets">
     ${row("Name", `<input class="field" id="ms-name" aria-label="Name" value="${esc(m.name)}" autocomplete="off" spellcheck="false">`, `<span id="ms-err" class="mred"></span>`)}
     ${row("Processors", mLimBox("cpu", m.cpus))}
     ${row("Memory", mLimBox("mem", m.memmb), "The most it may use.")}
+    ${storageRow}
     ${row("Start with Kiri", `<label class="toggle"><input type="checkbox" id="ms-auto"${m.auto === false ? "" : " checked"}> Start this machine when Kiri starts</label>`)}
     ${row("Ports", `<label class="toggle"><input type="checkbox" id="ms-ports"${autoports === false ? "" : " checked"}> Open its servers on localhost</label>`, "Loopback only. Never exposed on your network.")}
     ${row("SSH & VS Code", `<label class="toggle"><input type="checkbox" id="ms-ssh"${mach.ssh.enabled ? " checked" : ""}> Allow <span class="mono">ssh ${esc(m.name)}.kiri-machine</span> and Open in VS Code</label>`, "Uses Kiri's own key through a ProxyCommand, opening no SSH port.")}
@@ -946,6 +1000,7 @@ function mSettingsReady(m) {
     name: m.name,
     cpus: m.cpus || "",
     memmb: m.memmb || "",
+    storagemb: m.storagemb || "",
     auto: m.auto !== false,
     autoports: (mach.ports.get(m.id)?.auto ?? m.autoports) !== false,
   };
@@ -955,6 +1010,7 @@ function mSettingsReady(m) {
     return $("ms-name").value.trim() !== orig.name
       || (lim.get("cpu") || "") !== orig.cpus
       || (lim.get("mem") || "") !== orig.memmb
+      || (orig.storagemb ? (lim.get("disk") || "") !== orig.storagemb : false)
       || $("ms-auto").checked !== orig.auto
       || $("ms-ports").checked !== orig.autoports;
   };
@@ -987,10 +1043,12 @@ function mSettingsReady(m) {
     const payload = { id: m.id, oldName: m.name, name: n };
     const nextCpu = lim.get("cpu") || "";
     const nextMem = lim.get("mem") || "";
+    const nextDisk = orig.storagemb ? (lim.get("disk") || "") : "";
     const nextAuto = $("ms-auto").checked;
     const nextPorts = $("ms-ports").checked;
     if (nextCpu !== orig.cpus) payload.cpus = nextCpu || null;
     if (nextMem !== orig.memmb) payload.memmb = nextMem || null;
+    if (orig.storagemb && nextDisk !== orig.storagemb) payload.storagemb = nextDisk;
     if (nextAuto !== orig.auto) payload.auto = nextAuto;
     if (nextPorts !== orig.autoports) payload.autoports = nextPorts;
     mach._lastAutoports = nextPorts !== orig.autoports ? nextPorts : undefined;
@@ -1124,6 +1182,7 @@ function mStartCreate(req) {
     intel: !!req.intel,
     cpus: req.cpus || "",
     memmb: req.memmb || "",
+    storagemb: req.storagemb || "",
     auto: true,
     ip: "",
     disk: 0,
@@ -1187,6 +1246,8 @@ function newMachine(first) {
     cpu: have.cpu,
     mem: have.mem,
     mu: have.mem < 1024 ? "MB" : "GB",
+    disk: have.disk,
+    du: have.disk < 1024 ? "MB" : "GB",
     picked: "",
   };
   const free = () => mFreeName(f.distro === "custom" ? "machine" : f.distro);
@@ -1197,7 +1258,7 @@ function newMachine(first) {
     ["folder", "Another folder…"],
   ];
   const row = (id, t, c, hid, role) => `<div class="nm-r" id="r-${id}"${hid ? " hidden" : ""}><div class="t">${t}<small id="s-${id}"${role ? ` role="${role}"` : ""}></small></div><div class="nm-c">${c}</div></div>`;
-  const step = (k, l) => `<div class="nm-st" data-k="${k}"><button type="button" data-by="-1" aria-label="Less: ${l}">−</button><label class="nm-v"><input aria-label="${l}" aria-describedby="s-${k}" inputmode="decimal" autocomplete="off" spellcheck="false"></label>${k === "mem" ? `<span class="nm-u"><select id="n-mu" aria-label="Memory unit"><option>MB</option><option>GB</option></select></span>` : ""}<button type="button" data-by="1" aria-label="More: ${l}">+</button></div>`;
+  const step = (k, l) => `<div class="nm-st" data-k="${k}"><button type="button" data-by="-1" aria-label="Less: ${l}">−</button><label class="nm-v"><input aria-label="${l}" aria-describedby="s-${k}" inputmode="decimal" autocomplete="off" spellcheck="false"></label>${k === "mem" || k === "disk" ? `<span class="nm-u"><select id="${k === "mem" ? "n-mu" : "n-du"}" aria-label="${l} unit"><option>MB</option><option>GB</option></select></span>` : ""}<button type="button" data-by="1" aria-label="More: ${l}">+</button></div>`;
   const sw = (id, l) => `<input type="checkbox" role="switch" class="nm-sw" id="${id}" aria-label="${l}">`;
   const os = `<div class="nm-os" role="radiogroup" aria-label="Linux">${M_KINDS.map((k) => `<button type="button" role="radio" data-os="${k}" style="${mDistroVars(k)}"><span class="nm-os-ico">${mLogoSvg(k)}</span><span class="nm-os-t"><span class="nm-os-n">${mNameOf(k)}</span><small data-sz="${k}"></small></span></button>`).join("")}</div>`;
   const rows = row("name", "Name", `<input class="field" id="n-name" aria-label="Name" aria-describedby="s-name" autocomplete="off" spellcheck="false">`, false, "alert")
@@ -1208,6 +1269,7 @@ function newMachine(first) {
     + row("extra", "Extra folder", `<span class="nm-path" id="p-extra"><bdi></bdi></span><button type="button" class="btn" id="n-noextra">Remove</button>`, true)
     + row("cpu", "Processors", step("cpu", "Processors"), false, "status")
     + row("mem", "Memory", step("mem", "Memory"), false, "status")
+    + row("disk", "Storage", step("disk", "Storage"), false, "status")
     + row("rec", "Start with", `<span class="nm-ri" id="n-ri"></span><select id="n-rec" aria-label="Start with">${M_RECIPES.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select>`)
     + row("script", "Script", `<span class="nm-path" id="p-script"><bdi></bdi></span><button type="button" class="btn" id="n-chrec">Change</button>`, true)
     + row("sys", "Background services", sw("n-sys", "Background services"))
@@ -1226,6 +1288,7 @@ function newMachine(first) {
     <div class="nm-specs">
       <div class="nm-spec"><span class="nm-iso" id="nm-h-cpubar"></span><span class="nm-spec-k"><b id="nm-h-cpu"></b> <span id="nm-h-cpuk"></span></span></div>
       <div class="nm-spec"><span class="nm-iso" id="nm-h-membar"></span><span class="nm-spec-k"><b id="nm-h-mem"></b> memory</span></div>
+      <div class="nm-spec nm-spec-wide"><span class="nm-iso" id="nm-h-diskbar"></span><span class="nm-spec-k"><b id="nm-h-disk"></b> storage</span></div>
     </div>
   </div>`;
   const cmd = `<div class="mcmd nm-cmd" id="n-cmd" hidden><code></code><span></span></div>`;
@@ -1237,14 +1300,20 @@ function newMachine(first) {
 
   const dlg = scrim.querySelector(".dialog.nm");
   const q = (s) => scrim.querySelector(s), note = (id, t, c = "") => { const e = q("#s-" + id); if (e && (e.innerHTML !== t || e.className !== c)) { e.innerHTML = t; e.className = c; } };
-  const close = () => { clearTimeout(wait.cpu); clearTimeout(wait.mem); mach.pickCb = null; scrim.remove(); document.removeEventListener("keydown", key, true); };
+  const close = () => { clearTimeout(wait.cpu); clearTimeout(wait.mem); clearTimeout(wait.disk); mach.pickCb = null; scrim.remove(); document.removeEventListener("keydown", key, true); };
   const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
   document.addEventListener("keydown", key, true);
-  const show1 = (k) => String(k === "cpu" ? +f.cpu.toFixed(2) : f.mu === "GB" ? +(f.mem / 1024).toFixed(2) : Math.round(f.mem));
+  const unitKey = (k) => (k === "disk" ? "du" : "mu");
+  const show1 = (k) => {
+    if (k === "cpu") return String(+f.cpu.toFixed(2));
+    const u = f[unitKey(k)];
+    return String(u === "GB" ? +(f[k] / 1024).toFixed(2) : Math.round(f[k]));
+  };
   const fit = (i) => {
     const k = i.closest("[data-k]").dataset.k;
     i.style.width = `${Math.max(1, i.value.length) + 0.3}ch`;
     if (k === "mem" && q("#n-mu").value !== f.mu) q("#n-mu").value = f.mu;
+    if (k === "disk" && q("#n-du").value !== f.du) q("#n-du").value = f.du;
   };
   const wait = {};
   const badLim = {};
@@ -1287,6 +1356,10 @@ function newMachine(first) {
     q("#nm-h-mem").textContent = memText;
     q("#nm-h-membar").innerHTML = mMemStickSvg(f.mem / have.mem);
 
+    const diskText = f.du === "GB" ? `${+(f.disk / 1024).toFixed(2)} GB` : `${Math.round(f.disk)} MB`;
+    q("#nm-h-disk").textContent = diskText;
+    q("#nm-h-diskbar").innerHTML = mDiskSvg(f.disk / have.disk);
+
     q("#nm-h-about").textContent = M_ABOUT_SHORT[f.distro];
   };
 
@@ -1322,15 +1395,18 @@ function newMachine(first) {
     path("dir", f.home === "folder" ? f.folder : "");
     note("dir", f.fat ? `Can't keep Linux permissions.<br>${link("n-extra", "Use as an extra folder")}` : "", "warn");
     path("extra", f.home !== "folder" ? f.drive : "");
-    for (const k of ["cpu", "mem"]) {
+    for (const k of ["cpu", "mem", "disk"]) {
       const b = q(`[data-k=${k}]`), i = b.querySelector("input");
       if (document.activeElement !== i && !editing[k]) i.value = show1(k);
       fit(i);
       i.setAttribute("aria-invalid", String(!!badLim[k]));
       b.querySelector('[data-by="-1"]').disabled = f[k] <= M_LOW[k];
       b.querySelector('[data-by="1"]').disabled = f[k] >= have[k];
-      const all = k === "cpu" ? have.cpu : mMemSay(have.mem);
-      note(k, badLim[k] || (f[k] >= have[k] ? `All ${all}` : `Of ${all}`), badLim[k] ? "bad" : "");
+      const all = k === "cpu" ? have.cpu : mMemSay(have[k]);
+      const okNote = k === "disk"
+        ? (f[k] >= have[k] ? `Shared, up to ${all}` : `Of ${all} (grows as used)`)
+        : (f[k] >= have[k] ? `All ${all}` : `Of ${all}`);
+      note(k, badLim[k] || okNote, badLim[k] ? "bad" : "");
     }
     q("#n-rec").value = f.recipe; q("#n-ri").innerHTML = mRecIcon(f.recipe);
     path("script", f.recipe === "file" ? f.setupScript : "");
@@ -1346,10 +1422,10 @@ function newMachine(first) {
     const setupFlag = f.recipe === "file"
       ? (f.setupScript ? ` --setup ${mShQuote(f.setupScript)}` : " --setup setup.sh")
       : f.recipe ? ` --setup ${f.recipe}` : "";
-    const c = `kiri machine create ${f.name || "NAME"} ${cu ? `--image ${mShQuote(f.image || "IMAGE")}` : `--distro ${f.distro}${f.ver === M_DEFAULT_TAG[f.distro] ? "" : ":" + f.ver}`}${h}${f.drive ? ` --folder ${mShQuote(f.drive)}` : ""}${f.systemd ? " --systemd" : ""}${only || f.intel ? " --arch amd64" : ""}${f.cpu < have.cpu ? ` --cpus ${+f.cpu.toFixed(2)}` : ""}${f.mem < have.mem ? ` --memory ${mMemFlag(f.mem)}` : ""}${setupFlag}`;
+    const c = `kiri machine create ${f.name || "NAME"} ${cu ? `--image ${mShQuote(f.image || "IMAGE")}` : `--distro ${f.distro}${f.ver === M_DEFAULT_TAG[f.distro] ? "" : ":" + f.ver}`}${h}${f.drive ? ` --folder ${mShQuote(f.drive)}` : ""}${f.systemd ? " --systemd" : ""}${only || f.intel ? " --arch amd64" : ""}${f.cpu < have.cpu ? ` --cpus ${+f.cpu.toFixed(2)}` : ""}${f.mem < have.mem ? ` --memory ${mMemFlag(f.mem)}` : ""}${f.disk < have.disk ? ` --storage ${mMemFlag(f.disk)}` : ""}${setupFlag}`;
     q("#n-cmd code").textContent = c; q("#n-cmd span").innerHTML = copyBtn(c, "command");
     q("#n-size").textContent = cu ? "" : ui.images.some((x) => (x.RepoTags || []).includes(img())) ? "Already downloaded" : `${mMbSay(v.mb)} to download`;
-    const hasErr = !!bad || !!badLim.cpu || !!badLim.mem;
+    const hasErr = !!bad || !!badLim.cpu || !!badLim.mem || !!badLim.disk;
     const hasWarn = f.home === "folder" && (!f.folder || f.fat);
     const blocked = hasErr || (cu && !f.image) || hasWarn || (f.recipe === "file" && !f.setupScript);
     q("#n-go").disabled = blocked;
@@ -1357,10 +1433,15 @@ function newMachine(first) {
   };
 
   const lim = (k, d) => {
-    const st = k === "cpu" ? 0.5 : f.mem + d < 1024 ? 128 : 512, n = f[k] / st;
     clearTimeout(wait[k]); delete badLim[k]; delete editing[k];
-    f[k] = Math.min(have[k], Math.max(M_LOW[k], (d > 0 ? Math.floor(n + 1e-6) + 1 : Math.ceil(n - 1e-6) - 1) * st));
-    if (k === "mem") f.mu = f.mem < 1024 ? "MB" : "GB";
+    if (k === "disk") {
+      f.disk = mDiskStep(f.disk, d, M_LOW.disk, have.disk);
+      f.du = f.disk < 1024 ? "MB" : "GB";
+    } else {
+      const st = k === "cpu" ? 0.5 : (f.mem + d < 1024 ? 128 : 512), n = f[k] / st;
+      f[k] = Math.min(have[k], Math.max(M_LOW[k], (d > 0 ? Math.floor(n + 1e-6) + 1 : Math.ceil(n - 1e-6) - 1) * st));
+      if (k === "mem") f.mu = f.mem < 1024 ? "MB" : "GB";
+    }
     q(`[data-k=${k}] input`).value = show1(k);
     draw();
   };
@@ -1420,29 +1501,30 @@ function newMachine(first) {
 
   scrim.querySelectorAll(".nm-st input").forEach((i) => {
     const k = i.closest("[data-k]").dataset.k;
+    const uk = unitKey(k);
     const parse = () => {
       const m = i.value.trim().replace(",", ".").match(/^(\d+\.?\d*|\.\d+)\s*(mb?|gb?)?$/i);
       if (!m) return { n: NaN };
       if (k === "cpu") return { n: +m[1] };
       const u = m[2]
         ? (/^m/i.test(m[2]) ? "MB" : "GB")
-        : f.mu === "MB"
+        : f[uk] === "MB"
           ? "MB"
-          : +m[1] >= M_LOW.mem && +m[1] * 1024 > have.mem
+          : +m[1] >= M_LOW[k] && +m[1] * 1024 > have[k]
             ? "MB"
             : "GB";
       let n = Math.round(+m[1] * (u === "GB" ? 1024 : 1));
-      if (u === "GB" && n > have.mem && +(have.mem / 1024).toFixed(2) === +m[1]) n = have.mem;
+      if (u === "GB" && n > have[k] && +(have[k] / 1024).toFixed(2) === +m[1]) n = have[k];
       return { n, u };
     };
-    const why = (n) => (isNaN(n) ? "Type a number" : n > have[k] ? `Only ${k === "cpu" ? have.cpu : mMemSay(have.mem)} available` : n < M_LOW[k] ? `At least ${k === "cpu" ? M_LOW.cpu : mMemSay(M_LOW.mem)}` : "");
+    const why = (n) => (isNaN(n) ? "Type a number" : n > have[k] ? (k === "disk" && !WIN && !LINUX ? `Only ${mMemSay(have.disk)} in VM disk (Settings → Resources)` : `Only ${k === "cpu" ? have.cpu : mMemSay(have[k])} available`) : n < M_LOW[k] ? `At least ${k === "cpu" ? M_LOW.cpu : mMemSay(M_LOW[k])}` : "");
     let typed = false;
     i.addEventListener("focus", () => i.select());
     i.addEventListener("input", () => {
       typed = true; editing[k] = true;
       const { n, u } = parse(), bad = why(n);
       clearTimeout(wait[k]); delete badLim[k];
-      if (u) f.mu = u;
+      if (u) f[uk] = u;
       if (!bad) f[k] = n;
       draw();
       if (bad) { q("#n-go").disabled = true; wait[k] = setTimeout(() => { badLim[k] = bad; draw(); }, 900); }
@@ -1453,9 +1535,9 @@ function newMachine(first) {
       const { n, u } = parse(); clearTimeout(wait[k]); delete badLim[k];
       if (why(n)) {
         if (!isNaN(n)) f[k] = Math.min(have[k], Math.max(M_LOW[k], n));
-        if (k === "mem") f.mu = f.mem < 1024 ? "MB" : "GB";
+        if (k === "mem" || k === "disk") f[uk] = f[k] < 1024 ? "MB" : "GB";
       } else if (u) {
-        f.mu = u;
+        f[uk] = u;
       }
       i.value = show1(k); draw();
     });
@@ -1466,6 +1548,7 @@ function newMachine(first) {
   q("#n-ver").addEventListener("change", (e) => { f.ver = e.target.value; draw(); });
   q("#n-home").addEventListener("change", (e) => { if (e.target.value === "folder") return pickDir(); f.home = e.target.value; draw(); });
   q("#n-mu").addEventListener("change", (e) => { clearTimeout(wait.mem); delete badLim.mem; delete editing.mem; f.mu = f.picked = e.target.value; q("[data-k=mem] input").value = show1("mem"); draw(); });
+  q("#n-du").addEventListener("change", (e) => { clearTimeout(wait.disk); delete badLim.disk; delete editing.disk; f.du = e.target.value; q("[data-k=disk] input").value = show1("disk"); draw(); });
   q("#n-rec").addEventListener("change", (e) => { if (e.target.value === "file") return pickRec(); f.recipe = e.target.value; f.setupScript = ""; draw(); });
   q("#n-sys").addEventListener("change", (e) => { f.systemd = e.target.checked; draw(); });
   q("#n-intel")?.addEventListener("change", (e) => { f.intel = e.target.checked; draw(); });
@@ -1483,6 +1566,7 @@ function newMachine(first) {
       intel,
       cpus: f.cpu < have.cpu ? f.cpu : null,
       memmb: f.mem < have.mem ? f.mem : null,
+      storagemb: f.disk < have.disk ? Math.round(f.disk) : null,
       recipe: f.recipe,
       setupScript: f.setupScript,
       image: img(),
@@ -1514,6 +1598,7 @@ function machinesOn(e) {
         arch: e.arch || mach.info.arch,
         cpus: e.cpus || mach.info.cpus,
         memMb: e.memMb || mach.info.memMb,
+        diskMb: e.diskMb || mach.info.diskMb,
       });
       if (ui.view === "machines" && !mInSettingsEdit()) mRedraw();
       break;
@@ -1626,7 +1711,7 @@ document.addEventListener("click", (ev) => {
   if (b?.disabled) return;
   ev.stopPropagation();
   if (b?.closest(".mmenu")) mach.closeMenu?.(false);
-  if (!b) return openMachine(row.dataset.mrow);
+  if (!b) return openMachine(row.dataset.mrow, "overview", { drawer: false });
   const k = b.dataset.m;
   const m = mFindTarget(b.dataset.id, b.dataset.n);
   if (k === "new") return newMachine();
@@ -1634,11 +1719,12 @@ document.addEventListener("click", (ev) => {
   if (k === "back") { machClose(); return render(); }
   if (k === "space") { prefs.tab = "storage"; return show("settings"); }
   if (!m) return;
+  const keepSplit = typeof isSplitView === "function" && isSplitView("machines") && !inFullDetail("machines");
   if (k === "menu") return mMenu(b, m);
-  if (k === "shell") return openMachine(m.name, "terminal");
-  if (k === "settings") return openMachine(m.name, "settings");
-  if (k === "logs") return openMachine(m.name, "logs");
-  if (k === "tab") return openMachine(m.name, b.dataset.tab);
+  if (k === "shell") return openMachine(m.name, "terminal", { drawer: keepSplit });
+  if (k === "settings") return openMachine(m.name, "settings", { drawer: keepSplit });
+  if (k === "logs") return openMachine(m.name, "logs", { drawer: keepSplit });
+  if (k === "tab") return openMachine(m.name, b.dataset.tab, { drawer: keepSplit });
   if (k === "delete") return mDelete(m);
   if (k === "retry") return mRetry(m);
   if (k === "dismissfail") { mach.pending.delete(m.name); if (m.id) delete ui.startErr[m.id]; mRedraw(); return; }
@@ -1646,7 +1732,7 @@ document.addEventListener("click", (ev) => {
   if (k === "vscode") return send("machinessh", { value: { action: "vscode", name: m.name, home: mGuestHome(m) } });
   if (k === "finder") {
     if (!WIN && !LINUX && m.cname) return send("reveal", { name: m.cname, path: mGuestHome(m) });
-    return openMachine(m.name, "files");
+    return openMachine(m.name, "files", { drawer: keepSplit });
   }
   if (k === "web") {
     const p = mPortsList(m).find((x) => x.web && x.to);
