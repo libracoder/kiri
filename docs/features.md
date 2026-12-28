@@ -512,9 +512,9 @@ provides:
   to an OpenAI-compatible inference server on the Mac, such as Ollama, llama.cpp or
   LM Studio. Only loopback `http://` addresses are accepted.
 
-**Linux.** `sudo kiri gpu setup` writes a CDI spec without hooks to
-`/etc/cdi/kiri-*.yaml` for NVIDIA, AMD and Intel GPUs. `--dry-run` prints it
-without writing.
+**Linux.** `sudo kiri gpu setup` writes one hook-free spec to
+`/etc/cdi/kiri-*.yaml` for NVIDIA, AMD or Intel. Use `--gpus all` or select a
+device by name, for example `--device nvidia.com/gpu=0`.
 
 **Kubernetes.** `kiri gpu dra-plugin` runs a kubelet plugin for Kubernetes 1.37
 Dynamic Resource Allocation (DRA). `kiri gpu dra-manifest` prints the matching
@@ -529,6 +529,53 @@ kiri gpu dra-plugin [OPTIONS]
 kiri gpu dra-manifest [--node NAME] [--driver DRIVER]
 kiri gpu test [--json]
 ```
+
+### Managing static CDI specs on Linux
+
+Each time a Docker container starts with `--gpus` or a CDI device, Kiri reads
+`/etc/cdi` then `/var/run/cdi`. Changes take effect on the next start without
+a daemon restart. Running containers keep their mounts.
+
+**Driver upgrades.** Setup follows host symlinks such as `libcuda.so.1` and
+records the versioned filename. An upgrade can remove that file. Check the new
+paths with `kiri gpu setup --dry-run`, then run `sudo kiri gpu setup`. This
+refreshes files that start with `# Managed by Kiri`. Use
+`sudo kiri gpu setup --force` only to replace a file without that marker.
+To automate refreshes, run `kiri gpu setup` as root after driver updates with
+an apt `DPkg::Post-Invoke` hook or a dnf post-transaction action, or from a
+systemd service once the GPU nodes appear at boot.
+
+**Device changes.** Rerun setup after adding or removing GPUs or changing VFIO
+bindings. Setup generates numeric device names and `all`. If you repartition a
+GPU with NVIDIA Multi-Instance GPU (MIG), have your provisioning tool or
+Kubernetes operator regenerate the hook-free spec with the new instance IDs
+and device nodes. Setup does not discover MIG instances.
+
+**Existing specs.** Kiri refuses non-empty hooks, including
+`nvidia-cdi-hook update-ldcache`. Omit `hooks` or use `hooks: null`. If
+`nvidia-ctk` wrote hooks to `/etc/cdi/nvidia.yaml`, move that file out of the
+search directories before running setup. Kiri reads files in filename order.
+The last spec for a `kind` replaces the whole earlier spec, so check
+`/var/run/cdi` too.
+
+**Library lookup.** For NVIDIA, setup mounts the driver libraries it finds
+read-only under their usual names in `/usr/lib/x86_64-linux-gnu` or
+`/usr/lib/aarch64-linux-gnu`. CUDA images that search these paths can load them
+directly. For AMD and Intel, setup supplies device nodes. Use images with the
+required ROCm or Vulkan libraries.
+
+Setup leaves `LD_LIBRARY_PATH` unchanged. Kiri runs no `ldconfig` hook. If the
+image searches other paths, use a custom spec to mount each library in one of
+the image's default search directories. This also works for setuid programs
+when glibc ignores `LD_LIBRARY_PATH` in secure execution mode.
+
+**Workload profiles.** Kiri does not select mounts from
+`NVIDIA_DRIVER_CAPABILITIES` or enforce `NVIDIA_REQUIRE_CUDA`. Check driver
+compatibility separately. In one custom spec such as `/etc/cdi/profiles.yaml`,
+define `compute` and `graphics` devices under `kind: example.com/gpu`. Give each
+device the nodes and library mounts it needs in its own `containerEdits`.
+Select one with `--device example.com/gpu=compute` or
+`--device example.com/gpu=graphics`.
 
 ## USB devices (beta)
 
