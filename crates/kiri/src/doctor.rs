@@ -126,6 +126,9 @@ fn checks() -> Vec<Check> {
         );
         let pin = format!("export DOCKER_HOST={socket_url}");
         out.insert(1, docker(&ours_unix, &create, &pin));
+        if let Some(auth) = cred_helper_check() {
+            out.push(auth);
+        }
     }
     #[cfg(target_os = "macos")]
     out.push(names(crate::daemon::dns::installed()));
@@ -697,6 +700,9 @@ fn checks() -> Vec<Check> {
         1.min(out.len()),
         docker(&|_| None, &use_context, &use_context),
     );
+    if let Some(auth) = cred_helper_check() {
+        out.push(auth);
+    }
     out
 }
 
@@ -808,6 +814,198 @@ fn to_json(checks: &[Check]) -> Value {
         "ok": !checks.iter().any(|c| c.status == Status::Fail),
         "checks": checks.iter().map(|c| json!({"name": c.name, "status": c.status.word(), "detail": c.detail})).collect::<Vec<_>>(),
     })
+}
+
+/// Whether `name` is a safe Docker credential helper suffix (`docker-credential-<name>`).
+fn valid_cred_helper_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn is_cred_helper_exe(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn cred_helper_candidates(name: &str, exe_suffix: &str) -> (String, Vec<String>) {
+    if exe_suffix.eq_ignore_ascii_case(".exe") {
+        let lower = name.to_ascii_lowercase();
+        let has_win_ext = [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .any(|ext| lower.ends_with(ext));
+        if has_win_ext {
+            let bin = format!("docker-credential-{name}");
+            return (bin.clone(), vec![bin]);
+        }
+        let primary = format!("docker-credential-{name}.exe");
+        let cands = [".exe", ".cmd", ".bat", ".com"]
+            .into_iter()
+            .map(|ext| format!("docker-credential-{name}{ext}"))
+            .collect();
+        return (primary, cands);
+    }
+    let bin = format!("docker-credential-{name}{exe_suffix}");
+    (bin.clone(), vec![bin])
+}
+
+fn helper_matches_builtin(name: &str, builtin: Option<&str>, exe_suffix: &str) -> bool {
+    let Some(builtin) = builtin else {
+        return false;
+    };
+    if name == builtin {
+        return true;
+    }
+    if exe_suffix.eq_ignore_ascii_case(".exe") {
+        let lower = name.to_ascii_lowercase();
+        let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+        return stripped == builtin;
+    }
+    false
+}
+
+/// Checks whether Docker `config.json`'s `credsStore` or `credHelpers` name a
+/// `docker-credential-<name>` binary that is missing from the current `PATH`
+/// (#1450, #1595, #1702). Returns `None` when no helper is configured or all
+/// configured helpers are reachable on `PATH`.
+fn cred_helper_check_in(
+    config: &Value,
+    path_var: Option<&std::ffi::OsStr>,
+    kiri_bin: Option<&std::path::Path>,
+    builtin_helper: Option<&str>,
+    exe_suffix: &str,
+) -> Option<Check> {
+    let mut configured: Vec<(&str, &str)> = Vec::new();
+    if let Some(store) = config
+        .get("credsStore")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| valid_cred_helper_name(s))
+    {
+        configured.push(("credsStore", store));
+    }
+    if let Some(helpers) = config.get("credHelpers").and_then(Value::as_object) {
+        let mut names: Vec<&str> = helpers
+            .values()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| valid_cred_helper_name(s))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        for h in names {
+            if !configured.iter().any(|(_, existing)| *existing == h) {
+                configured.push(("credHelpers", h));
+            }
+        }
+    }
+    if configured.is_empty() {
+        return None;
+    }
+    let path_dirs: Vec<std::path::PathBuf> = path_var
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for (field, name) in configured {
+        let (bin, candidates) = cred_helper_candidates(name, exe_suffix);
+        if path_dirs
+            .iter()
+            .any(|d| candidates.iter().any(|c| is_cred_helper_exe(&d.join(c))))
+        {
+            continue;
+        }
+        if let Some(kb) = kiri_bin
+            && candidates.iter().any(|c| is_cred_helper_exe(&kb.join(c)))
+        {
+            return Some(check(
+                "auth",
+                Status::Warn,
+                format!(
+                    "{field} `{name}` (`{bin}`) is in {}, not on PATH: open a new terminal or add it to PATH",
+                    kb.display()
+                ),
+            ));
+        }
+        if helper_matches_builtin(name, builtin_helper, exe_suffix) {
+            return Some(check(
+                "auth",
+                Status::Warn,
+                format!(
+                    "{field} `{name}` (`{bin}`) not found on PATH: run `kiri setup` or open Kiri once"
+                ),
+            ));
+        }
+        return Some(check(
+            "auth",
+            Status::Warn,
+            format!(
+                "{field} `{name}` (`{bin}`) not found on PATH: install `{bin}` or remove `{field}` from Docker config.json"
+            ),
+        ));
+    }
+    None
+}
+
+fn abs_env_dir(var: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn cred_helper_check() -> Option<Check> {
+    let docker_dir = abs_env_dir("DOCKER_CONFIG").or_else(|| {
+        #[cfg(windows)]
+        let home = abs_env_dir("USERPROFILE");
+        #[cfg(not(windows))]
+        let home = abs_env_dir("HOME");
+        home.map(|h| h.join(".docker"))
+    })?;
+    let bytes = std::fs::read(docker_dir.join("config.json")).ok()?;
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok()?;
+    let config: Value = serde_json::from_str(text).ok()?;
+    let kiri_bin = {
+        #[cfg(windows)]
+        {
+            abs_env_dir("LOCALAPPDATA").map(|d| d.join("Kiri").join("bin"))
+        }
+        #[cfg(not(windows))]
+        {
+            abs_env_dir("HOME").map(|h| h.join(crate::flavor::STATE.get()).join("bin"))
+        }
+    };
+    let builtin = if cfg!(target_os = "macos") {
+        Some("osxkeychain")
+    } else if cfg!(windows) {
+        Some("wincred")
+    } else {
+        None
+    };
+    cred_helper_check_in(
+        &config,
+        std::env::var_os("PATH").as_deref(),
+        kiri_bin.as_deref(),
+        builtin,
+        std::env::consts::EXE_SUFFIX,
+    )
 }
 
 #[cfg(test)]
@@ -1299,6 +1497,137 @@ mod tests {
         assert_eq!(j["checks"][1]["name"], "ui");
         assert_eq!(j["checks"][1]["status"], "warn");
         assert!(render(&checks).contains("fc-cache -rf"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cred_helper_check_warns_when_helper_missing_from_path() {
+        let dir = std::env::temp_dir().join(format!("kiri-doc-cred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path_dir = dir.join("path");
+        let kiri_bin = dir.join("kiri-bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&kiri_bin).unwrap();
+
+        let make_exe = |p: &std::path::Path| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+
+        // No credsStore -> silent (None).
+        assert_eq!(
+            cred_helper_check_in(&json!({}), Some(path_dir.as_os_str()), Some(&kiri_bin), Some("osxkeychain"), ""),
+            None
+        );
+
+        // Builtin credsStore missing everywhere -> suggests `kiri setup`.
+        let missing = cred_helper_check_in(
+            &json!({"credsStore": "osxkeychain"}),
+            Some(path_dir.as_os_str()),
+            Some(&kiri_bin),
+            Some("osxkeychain"),
+            "",
+        )
+        .expect("should warn when builtin helper is missing");
+        assert_eq!(missing.name, "auth");
+        assert_eq!(missing.status, Status::Warn);
+        assert!(missing.detail.contains("kiri setup"), "{}", missing.detail);
+
+        // Helper present in ~/.kiri/bin but not on PATH -> tells user to add it or open a new terminal.
+        make_exe(&kiri_bin.join("docker-credential-osxkeychain"));
+        let off_path = cred_helper_check_in(
+            &json!({"credsStore": "osxkeychain"}),
+            Some(path_dir.as_os_str()),
+            Some(&kiri_bin),
+            Some("osxkeychain"),
+            "",
+        )
+        .expect("should warn when helper is only in kiri_bin");
+        assert_eq!(off_path.status, Status::Warn);
+        assert!(off_path.detail.contains("not on PATH"), "{}", off_path.detail);
+
+        // Helper on PATH -> silent (None).
+        let full_path = std::env::join_paths([&path_dir, &kiri_bin]).unwrap();
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credsStore": "osxkeychain"}),
+                Some(full_path.as_os_str()),
+                Some(&kiri_bin),
+                Some("osxkeychain"),
+                ""
+            ),
+            None
+        );
+
+        // External missing helper (e.g. Docker Desktop leftover `desktop`) -> actionable warning.
+        let external = cred_helper_check_in(
+            &json!({"credsStore": "desktop"}),
+            Some(full_path.as_os_str()),
+            Some(&kiri_bin),
+            Some("osxkeychain"),
+            "",
+        )
+        .expect("should warn for missing external helper");
+        assert!(external.detail.contains("docker-credential-desktop"), "{}", external.detail);
+
+        // Path traversal in credsStore is ignored safely.
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credsStore": "../evil"}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("osxkeychain"),
+                ""
+            ),
+            None
+        );
+
+        // Windows: `.exe` is not double-appended (any casing), and `.cmd` helpers (like gcloud) are found.
+        for cfg_name in ["wincred.exe", "wincred.Exe"] {
+            let win_missing = cred_helper_check_in(
+                &json!({"credsStore": cfg_name}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("wincred"),
+                ".exe",
+            )
+            .expect("should warn for missing wincred");
+            assert!(
+                !win_missing.detail.to_ascii_lowercase().contains(".exe.exe"),
+                "must not double-append .exe: {}",
+                win_missing.detail
+            );
+            assert!(win_missing.detail.contains("kiri setup"), "{}", win_missing.detail);
+        }
+
+        make_exe(&path_dir.join("docker-credential-wincred.exe"));
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credsStore": "wincred.exe"}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("wincred"),
+                ".exe"
+            ),
+            None
+        );
+
+        make_exe(&path_dir.join("docker-credential-gcloud.cmd"));
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credHelpers": {"gcr.io": "gcloud"}}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("wincred"),
+                ".exe"
+            ),
+            None
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

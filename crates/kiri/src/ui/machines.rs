@@ -699,6 +699,7 @@ chmod 644 /run/kiri-ssh/authorized_keys"#;
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found"))?;
     let host = format!("npipe://{}", pipe.replace('\\', "/"));
     let mut cmd = std::process::Command::new(docker);
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

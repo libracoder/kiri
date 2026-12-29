@@ -924,6 +924,7 @@ fn ensure_builder() {
     let run = |args: &[&str]| {
         let mut cmd = crate::win::tool(&docker);
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
         cmd.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
     };
     if !run(&["context", "inspect", "kiri"]) || !run(&["buildx", "version"]) {
@@ -1510,6 +1511,7 @@ fn compose_cli() -> io::Result<std::process::Command> {
     let mut cmd = crate::win::tool(&crate::detail::docker_cli());
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.args(["--context", crate::flavor::CONTEXT.get()]).env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
 

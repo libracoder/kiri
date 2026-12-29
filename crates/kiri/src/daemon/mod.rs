@@ -243,6 +243,8 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         std::process::exit(crate::node::EX_CONFIG);
     }
     let t0 = Instant::now();
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
     raise_open_files();
     engine::sync_vmm_config();
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.

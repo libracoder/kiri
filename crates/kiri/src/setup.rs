@@ -1216,12 +1216,17 @@ pub fn use_context(name: &str) -> io::Result<()> {
     crate::dockerctx::switch(&dir, &context_dir(name)?, name, CONTEXT.get(), crate::flavor::APP.get(), &host)
 }
 
+fn is_kiri_app_bundle_path(target: &Path) -> bool {
+    target.components().any(|c| {
+        let Some(name) = c.as_os_str().to_str() else {
+            return false;
+        };
+        name == "Kiri.app" || (name.starts_with("Kiri ") && name.ends_with(".app"))
+    })
+}
+
 fn is_kiri_forge_target(target: &Path, state_dir: Option<&Path>) -> bool {
-    let s = target.to_string_lossy();
-    s.ends_with("/MacOS/kiri")
-        || s.contains("Kiri.app")
-        || s.contains("Kiri Dev.app")
-        || state_dir.is_some_and(|st| target.starts_with(st))
+    is_kiri_app_bundle_path(target) || state_dir.is_some_and(|st| target.starts_with(st))
 }
 
 const FORGE_CLI_NAMES: &[&str] = &["kiri-forge", "kfg"];
@@ -1260,6 +1265,41 @@ fn ensure_cred_helper_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path
     }
 }
 
+fn ensure_cred_helper_installed_in(ours: &Path, exe: &Path, state_dir: Option<&Path>) {
+    if !ours.is_absolute() || !exe.is_absolute() {
+        return;
+    }
+    let link = ours.join("docker-credential-osxkeychain");
+    if link.metadata().is_ok() {
+        return;
+    }
+    if std::fs::create_dir_all(ours).is_err() {
+        return;
+    }
+    ensure_cred_helper_link(ours, exe, state_dir);
+}
+
+/// Self-heals `~/.kiri/bin/docker-credential-osxkeychain` when missing or
+/// dangling (for example after a headless `brew services start kiri` install
+/// or a moved `Kiri.app`), without ever touching an existing working helper or
+/// running from non-bundle source/test binaries (#1450, #1702).
+pub(crate) fn ensure_cred_helper_installed() {
+    let Ok(ours) = bin_dir() else { return };
+    if !ours.is_absolute() || ours.join("docker-credential-osxkeychain").metadata().is_ok() {
+        return;
+    }
+    let Some(contents) = bundle_contents() else { return };
+    let exe = contents.join("MacOS/kiri");
+    if !exe.is_absolute() || !exe.is_file() {
+        return;
+    }
+    let state = home()
+        .ok()
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(crate::flavor::STATE.get()));
+    ensure_cred_helper_installed_in(&ours, &exe, state.as_deref());
+}
+
 /// Links `kiri` and the app's `docker` into `~/.kiri/bin`, puts that
 /// directory on PATH, links Kiri's Compose and buildx plugins into
 /// `~/.docker/cli-plugins` only where no plugin of that name is already found,
@@ -1287,6 +1327,13 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
         let h = home()?;
         shell_path_once(&h, &zdotdir(&h))?;
         system_link(&kiri, &app_kiri);
+    }
+    // Link `/usr/local/bin/docker-credential-osxkeychain` when `/usr/local/bin`
+    // is writable and not Homebrew's own prefix for this app, so already-open
+    // terminals and non-login IDE/agent shells find the helper immediately
+    // without touching any existing helper (#1450, #1702).
+    if !dev() && !homebrew_links_app_in(&[PathBuf::from(SYSTEM_LINK)], &app_kiri) {
+        system_link_cred_helper(&ours.join("docker-credential-osxkeychain"), &app_kiri);
     }
     let mut bin = contents.join("Resources/bin");
     if !bin.join("docker").is_file() {
@@ -1666,6 +1713,48 @@ fn kiri_link(target: &Path) -> bool {
 /// Whether `/usr/local/bin/kiri` is the link system_link() makes.
 fn system_link_is_ours() -> bool {
     bin_dir().is_ok_and(|b| std::fs::read_link(SYSTEM_LINK).is_ok_and(|t| t == b.join("kiri")))
+}
+
+/// `/usr/local/bin/docker-credential-osxkeychain`, linked best-effort when
+/// `/usr/local/bin` is writable and no non-Kiri helper is already there, so
+/// already-open terminals and non-login shells find Kiri's built-in helper
+/// before a new shell loads `~/.kiri/bin` (#1450, #1702).
+const SYSTEM_CRED_HELPER_LINK: &str = "/usr/local/bin/docker-credential-osxkeychain";
+
+fn system_link_cred_helper(helper: &Path, app_kiri: &Path) {
+    system_link_cred_helper_at(Path::new(SYSTEM_CRED_HELPER_LINK), helper, app_kiri);
+}
+
+fn system_link_cred_helper_at(link: &Path, helper: &Path, app_kiri: &Path) {
+    if homebrew_links_app_in(&[link.to_path_buf()], app_kiri) {
+        return;
+    }
+    // Only install when absent or replace a stale Kiri-owned symlink; preserve
+    // external symlinks (even if dangling, e.g. temporarily unavailable Homebrew)
+    // and regular files.
+    let replace = match std::fs::read_link(link) {
+        Ok(target) => target != helper && kiri_cred_helper_target(&target),
+        Err(_) => link.symlink_metadata().is_err(),
+    };
+    if replace {
+        let _ = std::fs::remove_file(link);
+        let _ = std::os::unix::fs::symlink(helper, link);
+    }
+}
+
+fn kiri_cred_helper_target(target: &Path) -> bool {
+    let t = target.to_string_lossy();
+    let state_bin = format!("/{}/bin/", crate::flavor::STATE.get());
+    is_kiri_app_bundle_path(target)
+        || (t.ends_with("/docker-credential-osxkeychain")
+            && (t.contains("/.kiri/bin/") || t.contains(&state_bin)))
+}
+
+fn system_cred_helper_link_is_ours() -> bool {
+    bin_dir().is_ok_and(|b| {
+        std::fs::read_link(SYSTEM_CRED_HELPER_LINK)
+            .is_ok_and(|t| t == b.join("docker-credential-osxkeychain"))
+    })
 }
 
 /// Every other process running this app's `kiri` binary, asked to quit,
@@ -2462,6 +2551,9 @@ fn uninstall() -> io::Result<()> {
     if !dev() && system_link_is_ours() {
         let _ = std::fs::remove_file(SYSTEM_LINK);
     }
+    if !dev() && system_cred_helper_link_is_ours() {
+        let _ = std::fs::remove_file(SYSTEM_CRED_HELPER_LINK);
+    }
     let _ = std::fs::remove_file(bin_dir()?.join("docker"));
     let _ = std::fs::remove_file(bin_dir()?.join("kiri"));
     let state = home().ok().map(|h| h.join(crate::flavor::STATE.get()));
@@ -3221,6 +3313,87 @@ mod tests {
         std::os::unix::fs::symlink(&ext, &link).unwrap();
         super::ensure_cred_helper_link(&ours, &app_kiri, Some(&state));
         assert_eq!(std::fs::read_link(&link).unwrap(), ext);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn system_link_cred_helper_installs_heals_and_preserves_external() {
+        let d = scratch("sys-cred-helper");
+        let sys_bin = d.join("usr/local/bin");
+        let ours_bin = d.join(".kiri/bin");
+        let app_kiri = d.join("Applications/Kiri.app/Contents/MacOS/kiri");
+        std::fs::create_dir_all(&sys_bin).unwrap();
+        std::fs::create_dir_all(&ours_bin).unwrap();
+        std::fs::create_dir_all(app_kiri.parent().unwrap()).unwrap();
+        std::fs::write(&app_kiri, "").unwrap();
+
+        // ensure_cred_helper_installed_in creates missing symlink, heals dangling Kiri links,
+        // and preserves external links (even if dangling).
+        super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+        let our_helper = ours_bin.join("docker-credential-osxkeychain");
+        assert_eq!(std::fs::read_link(&our_helper).unwrap(), app_kiri);
+
+        std::fs::remove_file(&our_helper).unwrap();
+        std::os::unix::fs::symlink("/Old/Kiri.app/Contents/MacOS/kiri", &our_helper).unwrap();
+        super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+        assert_eq!(std::fs::read_link(&our_helper).unwrap(), app_kiri);
+
+        // Dangling symlinks pointing to an unrelated bundle whose name only ends with `Kiri.app`
+        // (even `/MacOS/kiri` inside `OtherKiri.app`) are NOT treated as Kiri-owned and are preserved.
+        for other_app in [
+            std::path::PathBuf::from("/Applications/OtherKiri.app/Contents/MacOS/kiri"),
+            std::path::PathBuf::from("/Applications/OtherKiri.app/Contents/Resources/docker-credential-osxkeychain"),
+        ] {
+            std::fs::remove_file(&our_helper).unwrap();
+            std::os::unix::fs::symlink(&other_app, &our_helper).unwrap();
+            super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+            assert_eq!(std::fs::read_link(&our_helper).unwrap(), other_app);
+        }
+        std::fs::remove_file(&our_helper).unwrap();
+        super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+        assert_eq!(std::fs::read_link(&our_helper).unwrap(), app_kiri);
+
+        // Relative bin_dir (e.g. from empty/relative HOME) is refused and never written.
+        let rel_bin = std::path::PathBuf::from(".kiri-rel-test-should-not-exist/bin");
+        super::ensure_cred_helper_installed_in(&rel_bin, &app_kiri, None);
+        assert!(!rel_bin.exists());
+
+        // Installs /usr/local/bin/docker-credential-osxkeychain -> ~/.kiri/bin/docker-credential-osxkeychain.
+        let sys_link = sys_bin.join("docker-credential-osxkeychain");
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_link).unwrap(), our_helper);
+
+        // Replaces a stale Kiri link (e.g. from an older moved bundle).
+        std::fs::remove_file(&sys_link).unwrap();
+        std::os::unix::fs::symlink("/Old/Kiri.app/Contents/MacOS/kiri", &sys_link).unwrap();
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_link).unwrap(), our_helper);
+
+        // Preserves a live external (Docker Desktop / Homebrew) helper.
+        let ext = d.join("docker-desktop-helper");
+        std::fs::write(&ext, "").unwrap();
+        std::fs::remove_file(&sys_link).unwrap();
+        std::os::unix::fs::symlink(&ext, &sys_link).unwrap();
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_link).unwrap(), ext);
+
+        // Preserves a dangling external symlink (including Homebrew or `OtherKiri.app/Contents/MacOS/kiri`).
+        for dangling_ext in [
+            d.join("opt/homebrew/Cellar/docker-credential-helper/0.8/bin/docker-credential-osxkeychain"),
+            std::path::PathBuf::from("/Applications/OtherKiri.app/Contents/MacOS/kiri"),
+        ] {
+            std::fs::remove_file(&sys_link).unwrap();
+            std::os::unix::fs::symlink(&dangling_ext, &sys_link).unwrap();
+            super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+            assert_eq!(std::fs::read_link(&sys_link).unwrap(), dangling_ext);
+        }
+
+        // Preserves a regular non-symlink binary.
+        std::fs::remove_file(&sys_link).unwrap();
+        std::fs::write(&sys_link, "custom-helper").unwrap();
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_to_string(&sys_link).unwrap(), "custom-helper");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 

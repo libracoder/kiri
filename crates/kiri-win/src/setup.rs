@@ -1074,6 +1074,7 @@ fn engine() -> io::Result<()> {
     let host_arg = format!("npipe://{}", pipe.replace('\\', "/"));
     let run_smoke = |isolated: Option<&Path>| {
         let mut cmd = quiet(&docker().to_string_lossy());
+        crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
         cmd.args(["--host", &host_arg, "run", "--rm", "alpine", "echo", "hello"]);
         if let Some(cfg) = isolated {
             cmd.env("DOCKER_CONFIG", cfg);

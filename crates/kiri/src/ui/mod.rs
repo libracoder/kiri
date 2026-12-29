@@ -2871,9 +2871,12 @@ fn toast(kind: &str, text: &str) -> String {
 /// The docker CLI, pointed at Kiri's engine whatever context is chosen, for
 /// Compose in the window.
 fn compose_cli() -> io::Result<std::process::Command> {
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found"))?;
     let mut cmd = std::process::Command::new(docker);
     cmd.env("DOCKER_HOST", format!("unix://{}", client::socket()?.display())).env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
 

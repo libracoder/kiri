@@ -30,11 +30,13 @@ fn docker() -> io::Result<PathBuf> {
 /// The docker CLI, run without a console window of its own (Windows opens
 /// one for each console program a windowed one starts).
 fn cli() -> io::Result<Command> {
-    #[allow(unused_mut)]
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
     let mut cmd = Command::new(docker()?);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
 

@@ -77,7 +77,8 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
     };
     cmd.env("DOCKER_HOST", format!("unix://{}", socket.display())).env_remove("DOCKER_CONTEXT");
     #[cfg(target_os = "macos")]
-    ensure_kiri_bin_on_path(&mut cmd);
+    crate::setup::ensure_cred_helper_installed();
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     // With DOCKER_HOST and no context, buildx would pick the endpoint's own
     // docker-driver builder, which needs BuildKit inside the engine: name
     // Kiri's, if buildx knows it (the window sets it up) and the person
@@ -92,27 +93,6 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
         }
     }
     Ok(cmd)
-}
-
-/// Appends `~/.kiri/bin` (where `docker-credential-osxkeychain` lives) to the
-/// child `docker` process's `PATH` if not already present, without shadowing
-/// any earlier credential helper or binary on `PATH` (#1450).
-#[cfg(target_os = "macos")]
-fn ensure_kiri_bin_on_path(cmd: &mut std::process::Command) {
-    let Some(home) = std::env::var_os("HOME") else { return };
-    let bin = std::path::PathBuf::from(home).join(crate::flavor::STATE.get()).join("bin");
-    if !bin.is_dir() {
-        return;
-    }
-    let current = std::env::var_os("PATH").unwrap_or_default();
-    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
-    if entries.iter().any(|p| p == &bin) {
-        return;
-    }
-    entries.push(bin);
-    if let Ok(joined) = std::env::join_paths(entries) {
-        cmd.env("PATH", joined);
-    }
 }
 
 /// Runs the Docker CLI against Kiri's socket and captures stdout (non-Windows).
@@ -149,7 +129,7 @@ pub fn output(args: &[&str]) -> io::Result<String> {
         .args(args)
         .env_remove("DOCKER_HOST")
         .env_remove("DOCKER_CONTEXT");
-    ensure_windows_kiri_bin_on_path(&mut cmd);
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     let out = cmd
         .output()
         .map_err(|e| io::Error::other(format!("could not run docker.exe ({e}); open Kiri once to set it up")))?;
@@ -174,7 +154,7 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
         .args(args)
         .env_remove("DOCKER_HOST")
         .env_remove("DOCKER_CONTEXT");
-    ensure_windows_kiri_bin_on_path(&mut cmd);
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     if stdin_bytes.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     }
@@ -186,43 +166,6 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
     }
     let status = child.wait()?;
     std::process::exit(status.code().unwrap_or(1))
-}
-
-/// Appends `%LOCALAPPDATA%\Kiri\bin` (and the folder beside `kiri.exe`, where
-/// `docker-credential-wincred.exe` lives) to the child `docker.exe` process's
-/// `PATH` if not already present, without shadowing any earlier helper on
-/// `PATH` (#1595).
-#[cfg(windows)]
-fn ensure_windows_kiri_bin_on_path(cmd: &mut std::process::Command) {
-    let mut candidates = Vec::new();
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf))
-        && dir.is_dir()
-    {
-        candidates.push(dir);
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let bin = std::path::PathBuf::from(local).join("Kiri").join("bin");
-        if bin.is_dir() {
-            candidates.push(bin);
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-    let current = std::env::var_os("PATH").unwrap_or_default();
-    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
-    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    let mut changed = false;
-    for dir in candidates {
-        let want = norm(&dir);
-        if !entries.iter().any(|p| norm(p) == want) {
-            entries.push(dir);
-            changed = true;
-        }
-    }
-    if changed && let Ok(joined) = std::env::join_paths(entries) {
-        cmd.env("PATH", joined);
-    }
 }
 
 /// What `kiri build`'s fallback lacks to reach BuildKit, as one line, or

@@ -1789,6 +1789,7 @@ chmod 644 /run/kiri-ssh/authorized_keys"#;
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found"))?;
     let mut c = Command::new(docker);
     c.env("DOCKER_HOST", format!("unix://{}", client::socket()?.display())).env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut c, crate::flavor::STATE.get());
     c.args([
         "exec",
         "-i",
@@ -1964,6 +1965,7 @@ fn shell(name: &str, cmd: &[&str]) -> io::Result<()> {
     // `--context kiri`, a second Kiri's machines (or any, once that context
     // was removed or pointed elsewhere) were "No such container".
     c.env("DOCKER_HOST", format!("unix://{}", client::socket()?.display())).env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut c, crate::flavor::STATE.get());
     // SAFETY: isatty has no preconditions.
     let tty = unsafe { libc::isatty(0) } == 1;
     c.args(shell_exec_args(tty, &user, &home, &cwd, &id, cmd));

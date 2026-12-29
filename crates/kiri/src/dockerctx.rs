@@ -440,6 +440,140 @@ fn same_windows_dir(a: &str, b: &str) -> bool {
     normalize_windows_dir(a) == normalize_windows_dir(b)
 }
 
+fn path_entry_eq(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        same_windows_dir(&a.to_string_lossy(), &b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b || a.components().eq(b.components())
+    }
+}
+
+/// Builds an augmented `PATH` for a child `docker`, `docker compose`, or
+/// `docker buildx` process, appending any existing `extra_dirs` not already
+/// present so credential helpers (`docker-credential-osxkeychain`,
+/// `docker-credential-wincred`, `ecr-login`, `gcr`, etc.) are found even when
+/// Kiri was launched from a GUI/launchd/desktop environment with a minimal
+/// `PATH` (#1450, #1595, #1702).
+///
+/// Existing `PATH` entries stay in front untouched so user-installed helpers
+/// are never shadowed. Empty entries (such as splitting an empty `PATH`) are
+/// dropped so `.` is never implicitly added on Unix.
+pub fn augmented_cred_helper_path(
+    current: Option<&std::ffi::OsStr>,
+    extra_dirs: &[PathBuf],
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<OsString> {
+    let mut entries: Vec<PathBuf> = current
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut changed = false;
+    for dir in extra_dirs {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() || !is_dir(dir) {
+            continue;
+        }
+        if !entries.iter().any(|existing| path_entry_eq(existing, dir)) {
+            entries.push(dir.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    std::env::join_paths(entries).ok()
+}
+
+fn abs_env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// Candidate directories where Docker credential helpers live on this OS,
+/// ordered so standard user/package-manager helpers come before Kiri's
+/// built-in fallback helper.
+pub fn cred_helper_search_dirs(state_name: &str) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(home) = abs_env_dir("HOME") {
+            dirs.push(home.join(".docker").join("bin"));
+            dirs.push(home.join(state_name).join("bin"));
+        }
+        dirs
+    }
+    #[cfg(windows)]
+    {
+        let _ = state_name;
+        let mut dirs = Vec::new();
+        if let Some(profile) = abs_env_dir("USERPROFILE") {
+            dirs.push(profile.join(".docker").join("bin"));
+        }
+        for pf in [abs_env_dir("ProgramFiles"), abs_env_dir("ProgramW6432")]
+            .into_iter()
+            .flatten()
+        {
+            dirs.push(pf.join(r"Docker\Docker\resources\bin"));
+        }
+        if let Some(local) = abs_env_dir("LOCALAPPDATA") {
+            dirs.push(local.join("Kiri").join("bin"));
+        }
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .filter(|p| p.is_absolute())
+        {
+            dirs.push(dir.clone());
+            dirs.push(dir.join("bin"));
+        }
+        dirs
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut dirs = vec![PathBuf::from("/usr/local/bin")];
+        if let Some(home) = abs_env_dir("HOME") {
+            dirs.push(home.join(".docker").join("bin"));
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(state_name).join("bin"));
+        }
+        dirs
+    }
+}
+
+fn command_path_env(cmd: &std::process::Command) -> Option<OsString> {
+    for (k, v) in cmd.get_envs() {
+        #[cfg(windows)]
+        let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
+        #[cfg(not(windows))]
+        let is_path = k == "PATH";
+        if is_path {
+            return v.map(std::ffi::OsStr::to_os_string);
+        }
+    }
+    std::env::var_os("PATH")
+}
+
+/// Ensures Kiri's bin directory and standard credential-helper directories are
+/// present at the end of `cmd`'s `PATH` (#1450, #1595, #1702).
+#[allow(dead_code)]
+pub fn ensure_cred_helper_path(cmd: &mut std::process::Command, state_name: &str) {
+    let current = command_path_env(cmd);
+    let extra = cred_helper_search_dirs(state_name);
+    if let Some(joined) = augmented_cred_helper_path(current.as_deref(), &extra, |p| p.is_dir()) {
+        cmd.env("PATH", joined);
+    }
+}
+
 /// The Docker CLI plugins Kiri ships on Windows (`bin\cli-plugins`).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const WINDOWS_CLI_PLUGINS: [(&str, &str); 2] = [
@@ -1865,5 +1999,86 @@ mod tests {
         assert!(std::fs::symlink_metadata(user_plugins.join("docker-compose.exe")).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn augmented_cred_helper_path_appends_missing_dirs_without_shadowing_or_dot() {
+        let base = std::env::temp_dir().join(format!("kiri-cred-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let usr_bin = base.join("usr_bin");
+        let brew_bin = base.join("brew_bin");
+        let kiri_bin = base.join("kiri_bin");
+        let missing_bin = base.join("missing_bin");
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        std::fs::create_dir_all(&brew_bin).unwrap();
+        std::fs::create_dir_all(&kiri_bin).unwrap();
+
+        let minimal = std::env::join_paths([&usr_bin]).unwrap();
+        let extra = vec![brew_bin.clone(), missing_bin.clone(), kiri_bin.clone()];
+
+        // Minimal launchd PATH gets existing helper dirs appended in order, after existing entries.
+        let joined = augmented_cred_helper_path(Some(minimal.as_os_str()), &extra, |p| p.is_dir())
+            .expect("should append missing dirs");
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts, vec![usr_bin.clone(), brew_bin.clone(), kiri_bin.clone()]);
+
+        // Already-present dirs (even with a trailing slash) are not duplicated.
+        let already = std::env::join_paths([
+            usr_bin.clone(),
+            PathBuf::from(format!("{}/", brew_bin.display())),
+            kiri_bin.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            augmented_cred_helper_path(Some(already.as_os_str()), &extra, |p| p.is_dir()),
+            None
+        );
+
+        // Empty PATH must never produce an empty component (which means `.` on Unix).
+        let from_empty = augmented_cred_helper_path(
+            Some(std::ffi::OsStr::new("")),
+            &extra,
+            |p| p.is_dir(),
+        )
+        .expect("should populate from empty PATH");
+        let from_empty_parts: Vec<PathBuf> = std::env::split_paths(&from_empty).collect();
+        assert_eq!(from_empty_parts, vec![brew_bin.clone(), kiri_bin.clone()]);
+        assert!(from_empty_parts.iter().all(|p| !p.as_os_str().is_empty()));
+
+        // Relative extra directories (e.g. from empty/relative HOME) are never appended.
+        let rel = [PathBuf::from(".kiri/bin"), PathBuf::from(".docker/bin")];
+        assert_eq!(
+            augmented_cred_helper_path(Some(minimal.as_os_str()), &rel, |_| true),
+            None
+        );
+
+        // Respects explicit PATH already set on a Command instead of overwriting it.
+        let mut cmd = std::process::Command::new("docker");
+        cmd.env("PATH", &minimal);
+        let cur = command_path_env(&cmd).unwrap();
+        assert_eq!(cur, minimal);
+
+        // End-to-end check on Unix: a child process started with a minimal launchd-like
+        // PATH (`/usr/bin:/bin`) finds `docker-credential-osxkeychain` from `kiri_bin`
+        // once augmented, while keeping `/usr/bin:/bin` ahead of it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let helper = kiri_bin.join("docker-credential-osxkeychain");
+            std::fs::write(&helper, "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let launchd = std::ffi::OsStr::new("/usr/bin:/bin");
+            let aug = augmented_cred_helper_path(Some(launchd), &[kiri_bin.clone()], |p| p.is_dir())
+                .expect("should append kiri_bin to launchd PATH");
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", "command -v docker-credential-osxkeychain"])
+                .env("PATH", aug)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "helper not found on augmented PATH");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), helper.to_string_lossy());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
