@@ -4713,18 +4713,34 @@ fn watch_macos_routes(weak: std::sync::Weak<VmLink>, mut last: Vec<String>) {
     };
     let mut buf = [0u8; 4096];
     loop {
+        let mut invalidated_dns = false;
         match &sock {
             Some(s) => {
                 // SAFETY: reading into a local buffer with SO_RCVTIMEO set.
                 let n = unsafe { libc::read(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
-                    // Drain any burst of route messages before dumping once.
+                    let mut invalidate_dns = pf_route_msg_invalidates_dns(&buf[..n as usize]);
+                    // Drain any burst of route messages before dumping once,
+                    // inspecting every message so a real change queued behind
+                    // RTM_MISS/RTM_GET lookup noise is never lost.
                     // SAFETY: non-blocking recv into a local buffer.
-                    while unsafe { libc::recv(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
-                    // Refresh `scutil --dns` split-DNS resolvers immediately when
-                    // a VPN connects or disconnects, even if a security network
-                    // extension already kept `current_egress_routes()` at 0.0.0.0/0 (#1067).
-                    super::dns::invalidate_scutil_cache();
+                    loop {
+                        let m = unsafe { libc::recv(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+                        if m <= 0 {
+                            break;
+                        }
+                        if !invalidate_dns && pf_route_msg_invalidates_dns(&buf[..m as usize]) {
+                            invalidate_dns = true;
+                        }
+                    }
+                    // Refresh `scutil --dns` split-DNS resolvers and DNS answer
+                    // cache immediately when a VPN or interface route changes,
+                    // even if a security network extension already kept
+                    // `current_egress_routes()` at 0.0.0.0/0 (#1067).
+                    if invalidate_dns {
+                        super::dns::invalidate_scutil_cache();
+                        invalidated_dns = true;
+                    }
                 }
             }
             None => std::thread::sleep(Duration::from_secs(2)),
@@ -4735,9 +4751,45 @@ fn watch_macos_routes(weak: std::sync::Weak<VmLink>, mut last: Vec<String>) {
         let next = current_egress_routes();
         if next != last {
             last = next;
+            if !invalidated_dns {
+                super::dns::invalidate_scutil_cache();
+            }
             let _ = vm.set_egress_routes(&last);
         }
     }
+}
+
+/// Whether a macOS `PF_ROUTE` message buffer carries a routing, address, or
+/// interface state change that should invalidate cached DNS state. Ignores
+/// read-only lookup traffic such as `RTM_MISS` and `RTM_GET` which macOS emits
+/// every few seconds on an active host.
+#[cfg(any(target_os = "macos", test))]
+fn pf_route_msg_invalidates_dns(buf: &[u8]) -> bool {
+    const RTM_ADD: u8 = 0x01;
+    const RTM_DELETE: u8 = 0x02;
+    const RTM_CHANGE: u8 = 0x03;
+    const RTM_REDIRECT: u8 = 0x06;
+    const RTM_NEWADDR: u8 = 0x0c;
+    const RTM_DELADDR: u8 = 0x0d;
+    const RTM_IFINFO: u8 = 0x0e;
+    const RTM_IFINFO2: u8 = 0x12;
+
+    let mut off = 0usize;
+    while off + 4 <= buf.len() {
+        let msglen = usize::from(u16::from_ne_bytes([buf[off], buf[off + 1]]));
+        let rtm_type = buf[off + 3];
+        if matches!(
+            rtm_type,
+            RTM_ADD | RTM_DELETE | RTM_CHANGE | RTM_REDIRECT | RTM_NEWADDR | RTM_DELADDR | RTM_IFINFO | RTM_IFINFO2
+        ) {
+            return true;
+        }
+        if msglen < 4 {
+            break;
+        }
+        off = off.saturating_add(msglen);
+    }
+    false
 }
 
 /// vsock port the guest dials for SSH agent connections.
@@ -9523,5 +9575,50 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         .unwrap();
         assert!(!udp_bound.is_empty());
         assert!(udp_bound.iter().all(|(_, p, _)| *p == udp_bound[0].1 && *p > 0));
+    }
+
+    #[test]
+    fn pf_route_filter_ignores_lookup_noise_and_catches_route_changes() {
+        let make_msg = |rtm_type: u8, len: u16| -> Vec<u8> {
+            let mut b = vec![0u8; usize::from(len).max(4)];
+            b[0..2].copy_from_slice(&len.to_ne_bytes());
+            b[2] = 5; // RTM_VERSION
+            b[3] = rtm_type;
+            b
+        };
+
+        // Read-only lookup / multicast noise must NOT flush DNS cache.
+        for noise in [0x04u8 /* RTM_GET */, 0x05 /* RTM_LOSING */, 0x07 /* RTM_MISS */, 0x0f /* RTM_NEWMADDR */, 0x14 /* RTM_GET2 */] {
+            assert!(
+                !super::pf_route_msg_invalidates_dns(&make_msg(noise, 16)),
+                "rtm_type 0x{noise:02x} must not invalidate DNS cache"
+            );
+        }
+        assert!(!super::pf_route_msg_invalidates_dns(&[]));
+        assert!(!super::pf_route_msg_invalidates_dns(&[0, 0, 5]));
+
+        // Actual route, address, and interface transitions MUST invalidate DNS cache.
+        for change in [
+            0x01u8, // RTM_ADD
+            0x02,   // RTM_DELETE
+            0x03,   // RTM_CHANGE
+            0x06,   // RTM_REDIRECT
+            0x0c,   // RTM_NEWADDR
+            0x0d,   // RTM_DELADDR
+            0x0e,   // RTM_IFINFO
+            0x12,   // RTM_IFINFO2
+        ] {
+            assert!(
+                super::pf_route_msg_invalidates_dns(&make_msg(change, 16)),
+                "rtm_type 0x{change:02x} must invalidate DNS cache"
+            );
+        }
+
+        // A real change concatenated behind RTM_MISS noise must still be caught,
+        // and a zero-length malformed header terminates without looping.
+        let mut combined = make_msg(0x07, 16);
+        combined.extend_from_slice(&make_msg(0x01, 16));
+        assert!(super::pf_route_msg_invalidates_dns(&combined));
+        assert!(!super::pf_route_msg_invalidates_dns(&[0, 0, 5, 0x07, 16, 0, 5, 0x01]));
     }
 }
