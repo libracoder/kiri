@@ -14,7 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::Share;
@@ -147,6 +147,9 @@ thread_local! {
         RefCell::new(vec![0u64; BULK_READDIR_BUF_BYTES / std::mem::size_of::<u64>()]);
 }
 
+const MAC_SF_DATALESS: u32 = 0x4000_0000;
+const MAC_MNT_REMOVABLE: u32 = 0x0000_0200;
+
 /// True when `fd` resides on a macOS APFS volume, where `getattrlistbulk(2)`
 /// attributes match `fstatat(2)` (including directory link counts and empty-file
 /// IDs) and inode numbers remain stable when 0-byte files grow.
@@ -157,6 +160,129 @@ fn fd_is_apfs(fd: libc::c_int) -> bool {
     }
     let name = unsafe { CStr::from_ptr(sfs.f_fstypename.as_ptr()) };
     name.to_bytes() == b"apfs"
+}
+
+/// Stricter APFS check for inline vCPU execution: requires a local,
+/// non-removable APFS volume so external USB/Thunderbolt disks never run
+/// synchronous I/O with guest preemption disabled. Returns the volume's
+/// mountpoint path (`f_mntonname`) when eligible.
+fn fd_local_nonremovable_apfs_mnton(fd: libc::c_int) -> Option<PathBuf> {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut sfs) } != 0 {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(sfs.f_fstypename.as_ptr()) };
+    let flags = sfs.f_flags;
+    if name.to_bytes() != b"apfs"
+        || (flags & libc::MNT_LOCAL as u32) == 0
+        || (flags & MAC_MNT_REMOVABLE) != 0
+    {
+        return None;
+    }
+    let mnton = unsafe { CStr::from_ptr(sfs.f_mntonname.as_ptr()) };
+    Some(PathBuf::from(OsStr::from_bytes(mnton.to_bytes())))
+}
+
+/// Share roots that exist specifically to host arbitrary submounts (`/` and
+/// `/Volumes`) are excluded from inline vCPU execution so a lookup or listing
+/// inside them cannot cross into a hung network or external volume.
+fn path_eligible_for_direct_root(canonical: &Path) -> bool {
+    canonical != Path::new("/") && canonical != Path::new("/Volumes") && !canonical.starts_with("/Volumes")
+}
+
+struct SubmountEntry {
+    mnton: PathBuf,
+    components_lower: Vec<(Vec<u8>, bool)>,
+}
+
+fn path_components_ascii_lower(p: &Path) -> Vec<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    for comp in p.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let bytes = os.as_bytes();
+            let mut lower = Vec::with_capacity(bytes.len());
+            let mut is_ascii = true;
+            for &b in bytes {
+                if b >= 0x80 {
+                    is_ascii = false;
+                }
+                lower.push(b.to_ascii_lowercase());
+            }
+            out.push((lower, is_ascii));
+        }
+    }
+    out
+}
+
+/// True when `candidate` equals or sits underneath any active mountpoint other
+/// than the share root's own mountpoint (`root_mnton`). Pure-ASCII components
+/// are compared case-insensitively; if either the mountpoint component or the
+/// candidate component at that depth contains any non-ASCII byte, it is treated
+/// conservatively as a potential APFS Unicode fold/normalization match (covering
+/// `U+212A` -> `k`, `U+017F` -> `s`, `U+FB01` -> `fi`, `ß` -> `ss`, NFD/NFC,
+/// and ignorable code points without relying on partial lookup tables).
+fn path_touches_submount(
+    root_mnton: Option<&Path>,
+    candidate: &Path,
+    submounts: &[SubmountEntry],
+) -> bool {
+    if submounts.is_empty() {
+        return false;
+    }
+    let cand_comps = path_components_ascii_lower(candidate);
+    for sm in submounts {
+        if root_mnton.is_some_and(|rm| rm == sm.mnton.as_path()) {
+            continue;
+        }
+        let n = sm.components_lower.len();
+        if n == 0 || cand_comps.len() < n {
+            continue;
+        }
+        let matches = sm.components_lower.iter().zip(&cand_comps[..n]).all(|((sc, sc_ascii), (cc, cc_ascii))| {
+            if *sc_ascii && *cc_ascii { sc == cc } else { true }
+        });
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns a cached snapshot (1 s TTL) of active macOS mountpoints other than
+/// `/`, gathered via non-blocking `getfsstat(MNT_NOWAIT)`. Used by
+/// `is_direct_safe` to decline nodes or child paths that equal or sit under a
+/// submount before `fstatat(2)` or `openat(2)` can cross into a hung mount.
+fn cached_submounts() -> Arc<Vec<SubmountEntry>> {
+    static CACHE: OnceLock<Mutex<(Instant, Arc<Vec<SubmountEntry>>)>> = OnceLock::new();
+    const TTL: Duration = Duration::from_secs(1);
+    let mu = CACHE.get_or_init(|| Mutex::new((Instant::now() - TTL * 2, Arc::new(Vec::new()))));
+    let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0.elapsed() < TTL {
+        return Arc::clone(&guard.1);
+    }
+    let mut entries = Vec::new();
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count > 0 {
+        let cap = (count as usize).saturating_add(8);
+        let mut buf: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
+        let byte_len = (cap * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+        let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), byte_len, libc::MNT_NOWAIT) };
+        if got > 0 {
+            let mut seen = HashSet::new();
+            for sfs in buf.iter().take((got as usize).min(cap)) {
+                let mnton = unsafe { CStr::from_ptr(sfs.f_mntonname.as_ptr()) };
+                let p = PathBuf::from(OsStr::from_bytes(mnton.to_bytes()));
+                if p != Path::new("/") && seen.insert(p.clone()) {
+                    let components_lower = path_components_ascii_lower(&p);
+                    entries.push(SubmountEntry { mnton: p, components_lower });
+                }
+            }
+        }
+    }
+    let arc = Arc::new(entries);
+    guard.0 = Instant::now();
+    guard.1 = Arc::clone(&arc);
+    arc
 }
 
 #[repr(C)]
@@ -599,6 +725,9 @@ struct OpenFile {
     /// True when the opened file descriptor resides on APFS (immutable for the
     /// lifetime of the fd, immune to `/Volumes` eject and `st_dev` reuse).
     is_apfs: bool,
+    /// True when this open handle is eligible for synchronous vCPU execution
+    /// (local non-removable APFS share root, same `st_dev`, and not `SF_DATALESS`).
+    direct_safe: bool,
 }
 
 type HostKey = (libc::dev_t, libc::ino_t);
@@ -606,6 +735,8 @@ type HostKey = (libc::dev_t, libc::ino_t);
 struct OpenedRoot {
     fd: Arc<OwnedFd>,
     canonical_dir: Option<PathBuf>,
+    dev: Option<libc::dev_t>,
+    direct_apfs: bool,
 }
 
 /// Resolves the kernel's exact canonical path of an already-opened directory fd
@@ -627,6 +758,16 @@ struct ShareRoot {
     dir: PathBuf,
     ino: u64,
     opened: Mutex<Option<OpenedRoot>>,
+    /// Canonical host path populated once the root fd is opened (lock-free
+    /// access for submount checks on the direct HVC path).
+    canonical_dir: OnceLock<PathBuf>,
+    /// Mountpoint (`f_mntonname`) of the root's own APFS volume, so submount
+    /// checks distinguish nested mounts from the root's own volume.
+    root_mnton: OnceLock<PathBuf>,
+    /// Encodes `(1 << 63) | (dev as u32 as u64)` when `opened` holds a local,
+    /// non-removable APFS root fd eligible for inline vCPU execution, or `0`
+    /// when unopened, closing, non-APFS, removable, or `/` / `/Volumes`.
+    apfs_root_dev: AtomicU64,
     /// Per-root rename generation: bumped to odd before a rename on this root
     /// and to even after the cache update completes. Only renames advance this
     /// counter so unrelated creates/unlinks never look like directory moves.
@@ -745,6 +886,9 @@ struct InodeEntry {
     open_fhs: Vec<u64>,
     nlookup: u64,
     dead: bool,
+    /// True when `st_flags & SF_DATALESS != 0` (evicted iCloud/FileProvider
+    /// object that may block waiting for download on read/open).
+    dataless: bool,
 }
 
 impl InodeEntry {
@@ -946,12 +1090,14 @@ impl FsState {
     }
 
     fn alloc_or_get_ino_opts(&mut self, root_idx: usize, st: &libc::stat, rel: PathBuf, allow_dir_move: bool) -> u64 {
+        let dataless = (st.st_flags & MAC_SF_DATALESS) != 0;
         if is_msdos_empty_file(st) {
             if let Some(&ino) = self.path_to_ino.get(&(root_idx, rel.clone()))
                 && let Some(e) = self.inodes.get_mut(&ino)
                 && !e.dead
             {
                 e.nlookup = e.nlookup.saturating_add(1);
+                e.dataless = dataless;
                 if allow_dir_move {
                     self.refresh_host_key(ino, st);
                 }
@@ -967,6 +1113,7 @@ impl FsState {
                     open_fhs: Vec::new(),
                     nlookup: 1,
                     dead: false,
+                    dataless,
                 },
             );
             self.index_add_path(ino, root_idx, rel);
@@ -979,6 +1126,7 @@ impl FsState {
             && !e.dead
         {
             e.nlookup = e.nlookup.saturating_add(1);
+            e.dataless = dataless;
             let old_dir = if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                 e.primary_alias()
                     .filter(|(r, p)| *r != root_idx || *p != rel)
@@ -1014,6 +1162,7 @@ impl FsState {
                 open_fhs: Vec::new(),
                 nlookup: 1,
                 dead: false,
+                dataless,
             },
         );
         self.index_add_path(ino, root_idx, rel);
@@ -1156,13 +1305,24 @@ impl VirtioFs {
         for (root_idx, d) in share.dirs.into_iter().enumerate() {
             let ino = next_ino;
             next_ino += 1;
+            let mut init_mnton: Option<PathBuf> = None;
             let opened = cstr_path(&d.dir).ok().and_then(|cs| {
                 let fd = unsafe {
                     libc::open(cs.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
                 };
                 if fd >= 0 {
                     let canonical_dir = fd_canonical_path(fd);
-                    Some(OpenedRoot { fd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }), canonical_dir })
+                    let dev = fstat_fd(fd).ok().map(|s| s.st_dev);
+                    let mnton = fd_local_nonremovable_apfs_mnton(fd);
+                    let direct_apfs = mnton.is_some()
+                        && canonical_dir.as_deref().is_some_and(path_eligible_for_direct_root);
+                    init_mnton = mnton;
+                    Some(OpenedRoot {
+                        fd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
+                        canonical_dir,
+                        dev,
+                        direct_apfs,
+                    })
                 } else {
                     None
                 }
@@ -1175,6 +1335,7 @@ impl VirtioFs {
                 primary_dev = st.map(|s| s.st_dev);
             }
             let host_key = st.map(|s| (s.st_dev, s.st_ino));
+            let dataless = st.is_some_and(|s| (s.st_flags & MAC_SF_DATALESS) != 0);
             if let Some(k) = host_key {
                 host_to_ino.insert(k, ino);
             }
@@ -1188,13 +1349,29 @@ impl VirtioFs {
                     open_fhs: Vec::new(),
                     nlookup: 1,
                     dead: false,
+                    dataless,
                 },
             );
+            let root_apfs_tag = opened
+                .as_ref()
+                .and_then(|o| o.direct_apfs.then_some(o.dev).flatten())
+                .map_or(0, |d| (1u64 << 63) | u64::from(d as u32));
+            let canonical_cell = OnceLock::new();
+            if let Some(p) = opened.as_ref().and_then(|o| o.canonical_dir.clone()) {
+                let _ = canonical_cell.set(p);
+            }
+            let mnton_cell = OnceLock::new();
+            if let Some(m) = init_mnton {
+                let _ = mnton_cell.set(m);
+            }
             roots.push(ShareRoot {
                 name: d.name,
                 dir: d.dir,
                 ino,
                 opened: Mutex::new(opened),
+                canonical_dir: canonical_cell,
+                root_mnton: mnton_cell,
+                apfs_root_dev: AtomicU64::new(root_apfs_tag),
                 ns_gen: AtomicU64::new(0),
                 mut_gen: AtomicU64::new(0),
                 ns_wait: (Mutex::new(()), Condvar::new()),
@@ -1275,6 +1452,9 @@ impl VirtioFs {
             return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT)));
         }
         let canonical_dir = fd_canonical_path(fd);
+        let dev = fstat_fd(fd).ok().map(|s| s.st_dev);
+        let mnton = fd_local_nonremovable_apfs_mnton(fd);
+        let direct_apfs = mnton.is_some() && canonical_dir.as_deref().is_some_and(path_eligible_for_direct_root);
         let opened_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
         let mut slot = r.opened.lock().unwrap_or_else(|e| e.into_inner());
         if self.closing.load(Ordering::Acquire) {
@@ -1284,7 +1464,24 @@ impl VirtioFs {
         if let Some(existing) = slot.as_ref() {
             Ok((Arc::clone(&existing.fd), existing.canonical_dir.clone()))
         } else {
-            *slot = Some(OpenedRoot { fd: Arc::clone(&opened_fd), canonical_dir: canonical_dir.clone() });
+            if let Some(ref p) = canonical_dir {
+                let _ = r.canonical_dir.set(p.clone());
+            }
+            if let Some(m) = mnton {
+                let _ = r.root_mnton.set(m);
+            }
+            let tag = if direct_apfs {
+                dev.map_or(0, |d| (1u64 << 63) | u64::from(d as u32))
+            } else {
+                0
+            };
+            r.apfs_root_dev.store(tag, Ordering::Release);
+            *slot = Some(OpenedRoot {
+                fd: Arc::clone(&opened_fd),
+                canonical_dir: canonical_dir.clone(),
+                dev,
+                direct_apfs,
+            });
             Ok((opened_fd, canonical_dir))
         }
     }
@@ -1305,7 +1502,9 @@ impl VirtioFs {
             drained
         };
         for r in &self.roots {
-            if let Some(o) = r.opened.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let mut slot = r.opened.lock().unwrap_or_else(|e| e.into_inner());
+            r.apfs_root_dev.store(0, Ordering::Release);
+            if let Some(o) = slot.take() {
                 out.push(o.fd);
             }
         }
@@ -3468,6 +3667,9 @@ impl VirtioFs {
                     }
                 }
                 let is_apfs = fd_is_apfs(owned.as_raw_fd());
+                let direct_safe = is_apfs
+                    && (st.st_flags & MAC_SF_DATALESS) == 0
+                    && self.dev_matches_local_apfs_root(st.st_dev);
                 let (ino, fh) = {
                     let mut state = self.state();
                     if state.epoch != req_epoch {
@@ -3482,7 +3684,10 @@ impl VirtioFs {
                     let ino = state.alloc_or_get_ino_opts(use_root, &st, use_rel, allow_dir_move);
                     let fh = state.next_fh;
                     state.next_fh += 1;
-                    state.open_files.insert(fh, OpenFile { fd: Arc::new(owned), nodeid: ino, writable, append, is_apfs });
+                    state.open_files.insert(
+                        fh,
+                        OpenFile { fd: Arc::new(owned), nodeid: ino, writable, append, is_apfs, direct_safe },
+                    );
                     if let Some(e) = state.inodes.get_mut(&ino) {
                         e.open_fhs.push(fh);
                     }
@@ -3520,6 +3725,9 @@ impl VirtioFs {
                     }
                 }
                 let is_apfs = fd_is_apfs(owned.as_raw_fd());
+                let direct_safe = is_apfs
+                    && (st.st_flags & MAC_SF_DATALESS) == 0
+                    && self.dev_matches_local_apfs_root(st.st_dev);
                 let fh = {
                     let mut state = self.state();
                     if state.epoch != req_epoch {
@@ -3528,7 +3736,10 @@ impl VirtioFs {
                     reservation.consume(&mut state);
                     let fh = state.next_fh;
                     state.next_fh += 1;
-                    state.open_files.insert(fh, OpenFile { fd: Arc::new(owned), nodeid, writable, append, is_apfs });
+                    state.open_files.insert(
+                        fh,
+                        OpenFile { fd: Arc::new(owned), nodeid, writable, append, is_apfs, direct_safe },
+                    );
                     if let Some(e) = state.inodes.get_mut(&nodeid) {
                         e.open_fhs.push(fh);
                     }
@@ -3573,10 +3784,13 @@ impl VirtioFs {
                         return Err(LINUX_ESTALE);
                     }
                     let of = st.open_files.get(&fh).ok_or(LINUX_EBADF)?;
-                    // APFS inode numbers stay stable when 0-byte files grow, whereas
-                    // FAT32/exFAT/msdosfs assign temporary IDs that change on first write.
-                    // `of.is_apfs` is bound to the open fd so ejecting and remounting a
-                    // different volume with the same `st_dev` can never stale it.
+                    // On APFS inode numbers never change as a 0-byte file grows,
+                    // so skip the post-write `fstat` and second `FsState` lock
+                    // when the open fd is bound to APFS and `host_key` is
+                    // populated. Non-APFS volumes (FAT32/exFAT/msdosfs) still
+                    // refresh `host_key` because temporary 0-byte file IDs change
+                    // on first write; binding `is_apfs` to the open fd avoids
+                    // stale `st_dev` caching across `/Volumes` eject and mount.
                     let host_key_missing = st.inodes.get(&of.nodeid).is_some_and(|e| e.host_key.is_none());
                     let needs_key_refresh = !of.is_apfs || host_key_missing;
                     (Arc::clone(&of.fd), of.nodeid, of.append, needs_key_refresh)
@@ -4339,6 +4553,314 @@ impl ConcurrentVirtioDevice for VirtioFs {
         }
         self.handle_fuse_at_epoch(req_bytes, epoch)
     }
+
+    fn can_execute_direct_header(
+        &self,
+        queue_idx: usize,
+        req_prefix: &[u8],
+        in_bytes: usize,
+        out_cap: usize,
+    ) -> bool {
+        if queue_idx != 1 || req_prefix.len() < 40 || in_bytes < 40 || out_cap < 16 {
+            return false;
+        }
+        let opcode = u32::from_le_bytes(req_prefix[4..8].try_into().unwrap());
+        let body_prefix = &req_prefix[40..];
+        Self::direct_opcode_and_out_cap_ok(opcode, body_prefix, out_cap)
+    }
+
+    fn execute_direct_request(
+        &self,
+        queue_idx: usize,
+        req_bytes: &[u8],
+        out_cap: usize,
+        epoch: u64,
+    ) -> Option<Vec<u8>> {
+        if queue_idx != 1 || req_bytes.len() < 40 || out_cap < 16 {
+            return None;
+        }
+        let opcode = u32::from_le_bytes(req_bytes[4..8].try_into().unwrap());
+        let nodeid = u64::from_le_bytes(req_bytes[16..24].try_into().unwrap());
+        let body = &req_bytes[40..];
+        if !Self::direct_opcode_and_out_cap_ok(opcode, body, out_cap)
+            || !self.is_direct_safe(opcode, nodeid, body, epoch)
+        {
+            return None;
+        }
+        let reply = self.handle_fuse_at_epoch(req_bytes, epoch)?;
+        // When the vCPU thread runs with `IOPOL_MATERIALIZE_DATALESS_FILES_OFF`,
+        // macOS returns `EDEADLK` instead of blocking to download an evicted
+        // iCloud/FileProvider object. Decline non-mutating ops on `-EDEADLK` so
+        // the guest retries on the async worker pool (which uses default IOPOL).
+        if reply.len() >= 8
+            && Self::is_direct_readonly_opcode(opcode, body)
+            && i32::from_le_bytes(reply[4..8].try_into().unwrap()) == -LINUX_EDEADLK
+        {
+            return None;
+        }
+        Some(reply)
+    }
+}
+
+impl VirtioFs {
+    const MAX_DIRECT_IO_BYTES: u32 = 128 * 1024;
+
+    fn dev_matches_local_apfs_root(&self, dev: libc::dev_t) -> bool {
+        let want = (1u64 << 63) | u64::from(dev as u32);
+        self.roots.iter().any(|r| r.apfs_root_dev.load(Ordering::Acquire) == want)
+    }
+
+    fn is_direct_readonly_opcode(opcode: u32, body: &[u8]) -> bool {
+        match opcode {
+            FUSE_LOOKUP | FUSE_GETATTR | FUSE_READLINK | FUSE_OPENDIR | FUSE_READ | FUSE_READDIR
+            | FUSE_ACCESS | FUSE_GETXATTR | FUSE_LISTXATTR => true,
+            FUSE_OPEN => {
+                body.len() >= 4
+                    && (u32::from_le_bytes(body[0..4].try_into().unwrap()) & (LINUX_O_CREAT | LINUX_O_TRUNC)) == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Validates that `opcode` is eligible for synchronous vCPU execution, its
+    /// payload/request sizes are within the inline threshold, and the caller's
+    /// writable guest buffers (`out_cap`) can hold the full reply BEFORE any
+    /// host syscall executes.
+    fn direct_opcode_and_out_cap_ok(opcode: u32, body: &[u8], out_cap: usize) -> bool {
+        const OUT_HDR: usize = 16;
+        const ENTRY_OUT: usize = 128;
+        const ATTR_OUT: usize = 104;
+        const OPEN_OUT: usize = 16;
+        const WRITE_OUT: usize = 8;
+        const XATTR_OUT: usize = 8;
+
+        match opcode {
+            FUSE_LOOKUP | FUSE_SYMLINK | FUSE_MKNOD | FUSE_MKDIR | FUSE_LINK => out_cap >= OUT_HDR + ENTRY_OUT,
+            FUSE_GETATTR => out_cap >= OUT_HDR + ATTR_OUT,
+            FUSE_SETATTR => {
+                // Decline size truncations (`FATTR_SIZE`) to the async worker pool.
+                body.len() >= 4
+                    && (u32::from_le_bytes(body[0..4].try_into().unwrap()) & FATTR_SIZE) == 0
+                    && out_cap >= OUT_HDR + ATTR_OUT
+            }
+            FUSE_READLINK => out_cap >= OUT_HDR + libc::PATH_MAX as usize,
+            FUSE_UNLINK | FUSE_RMDIR | FUSE_RELEASE | FUSE_RELEASEDIR | FUSE_ACCESS => out_cap >= OUT_HDR,
+            FUSE_OPEN => {
+                // Decline `O_TRUNC` opens to the async worker pool.
+                body.len() >= 4
+                    && (u32::from_le_bytes(body[0..4].try_into().unwrap()) & LINUX_O_TRUNC) == 0
+                    && out_cap >= OUT_HDR + OPEN_OUT
+            }
+            FUSE_OPENDIR => out_cap >= OUT_HDR + OPEN_OUT,
+            FUSE_CREATE => {
+                body.len() >= 4
+                    && (u32::from_le_bytes(body[0..4].try_into().unwrap()) & LINUX_O_TRUNC) == 0
+                    && out_cap >= OUT_HDR + ENTRY_OUT + OPEN_OUT
+            }
+            FUSE_READ => {
+                if body.len() < 20 {
+                    return false;
+                }
+                let size = u32::from_le_bytes(body[16..20].try_into().unwrap());
+                size <= Self::MAX_DIRECT_IO_BYTES && out_cap >= OUT_HDR + size as usize
+            }
+            FUSE_WRITE => {
+                if body.len() < 20 {
+                    return false;
+                }
+                let size = u32::from_le_bytes(body[16..20].try_into().unwrap());
+                size <= Self::MAX_DIRECT_IO_BYTES && out_cap >= OUT_HDR + WRITE_OUT
+            }
+            FUSE_READDIR => {
+                if body.len() < 20 {
+                    return false;
+                }
+                // Decline `offset == 0` so unbounded `snapshot_dir()` scans run
+                // on the async worker pool; cached `FUSE_READDIR` pages
+                // (`offset > 0`) serialize from memory with zero host syscalls.
+                // `FUSE_READDIRPLUS` stays on the async pool because `offset > 0`
+                // re-stats every child live via `fstatat(2)`.
+                let offset = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                let size = u32::from_le_bytes(body[16..20].try_into().unwrap());
+                offset > 0 && size <= Self::MAX_DIRECT_IO_BYTES && out_cap >= OUT_HDR + size as usize
+            }
+            FUSE_GETXATTR | FUSE_LISTXATTR => {
+                if body.len() < 4 {
+                    return false;
+                }
+                let size = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                if size == 0 {
+                    out_cap >= OUT_HDR + XATTR_OUT
+                } else {
+                    size <= Self::MAX_DIRECT_IO_BYTES && out_cap >= OUT_HDR + size as usize
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn direct_child_name(opcode: u32, body: &[u8]) -> Option<&OsStr> {
+        let slice = match opcode {
+            FUSE_LOOKUP | FUSE_UNLINK | FUSE_RMDIR => body,
+            FUSE_SYMLINK => body.split(|&b| b == 0).next()?,
+            FUSE_MKDIR | FUSE_LINK => body.get(8..)?,
+            FUSE_MKNOD | FUSE_CREATE => body.get(16..)?,
+            _ => return None,
+        };
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        if nul == 0 {
+            return None;
+        }
+        Some(OsStr::from_bytes(&slice[..nul]))
+    }
+
+    /// Returns `true` only when the target inode(s) live on a confirmed local,
+    /// non-removable APFS share root (not `/`, `/Volumes`, submounts, or
+    /// `SF_DATALESS` iCloud objects) with no rename in flight on their share root.
+    fn is_direct_safe(&self, opcode: u32, nodeid: u64, body: &[u8], req_epoch: u64) -> bool {
+        if self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        let st = self.state();
+        if st.epoch != req_epoch {
+            return false;
+        }
+        let root_matches_local_apfs = |ridx: usize, dev: libc::dev_t| -> bool {
+            let Some(root) = self.roots.get(ridx) else {
+                return false;
+            };
+            let want = (1u64 << 63) | u64::from(dev as u32);
+            root.apfs_root_dev.load(Ordering::Acquire) == want
+        };
+
+        let root_is_direct_ready = |r: &ShareRoot| -> bool {
+            r.apfs_root_dev.load(Ordering::Acquire) != 0 && (r.ns_gen.load(Ordering::Acquire) & 1) == 0
+        };
+
+        let submounts = cached_submounts();
+
+        let alias_touches_submount = |ridx: usize, rel: &Path, child: Option<&OsStr>| -> bool {
+            let root = &self.roots[ridx];
+            let base = root
+                .canonical_dir
+                .get()
+                .map(PathBuf::as_path)
+                .unwrap_or_else(|| root.dir.as_path());
+            let mut full = if rel.as_os_str().is_empty() {
+                base.to_path_buf()
+            } else {
+                base.join(rel)
+            };
+            if let Some(name) = child {
+                full.push(name);
+            }
+            path_touches_submount(root.root_mnton.get().map(PathBuf::as_path), &full, &submounts)
+        };
+
+        let node_is_local_apfs = |nid: u64| -> bool {
+            if nid == ROOT_INODE {
+                // Synthetic virtual root: `GETATTR` is pure in-memory; for
+                // `LOOKUP(ROOT_INODE, name)` check only the named share root so
+                // excluding `/Volumes` never penalizes `/Users` or `/tmp`.
+                if opcode == FUSE_GETATTR {
+                    return true;
+                }
+                if opcode == FUSE_LOOKUP {
+                    if let Some(child_name) = Self::direct_child_name(opcode, body) {
+                        if let Some(root) = self.roots.iter().find(|r| OsStr::new(&r.name) == child_name) {
+                            return root_is_direct_ready(root);
+                        }
+                        // Unknown share name returns ENOENT in memory without host I/O.
+                        return true;
+                    }
+                    return false;
+                }
+                return !self.roots.is_empty() && self.roots.iter().all(root_is_direct_ready);
+            }
+            let Some(e) = st.inodes.get(&nid) else {
+                return false;
+            };
+            if e.dead || e.dataless {
+                return false;
+            }
+            let Some((dev, _)) = e.host_key else {
+                return false;
+            };
+            if e.paths.is_empty() {
+                return false;
+            }
+            // Require every alias to stay on its share root's own opened local
+            // non-removable APFS volume, have no rename in flight on that root,
+            // and neither equal nor sit underneath any nested mountpoint (e.g.
+            // a mount added over an already-cached folder like `~/Kiri`).
+            e.paths.iter().all(|(ridx, rel)| {
+                root_matches_local_apfs(*ridx, dev)
+                    && (self.roots[*ridx].ns_gen.load(Ordering::Acquire) & 1) == 0
+                    && !alias_touches_submount(*ridx, rel, None)
+            })
+        };
+
+        if matches!(opcode, FUSE_READ | FUSE_WRITE | FUSE_RELEASE) {
+            if body.len() < 8 {
+                return false;
+            }
+            let fh = u64::from_le_bytes(body[0..8].try_into().unwrap());
+            return st.open_files.get(&fh).is_some_and(|of| of.direct_safe);
+        }
+
+        let primary_nid = match opcode {
+            FUSE_READDIR => {
+                if body.len() < 8 {
+                    return false;
+                }
+                let fh = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                match st.open_dirs.get(&fh) {
+                    // Only serve already-populated snapshots inline.
+                    Some(od) if !od.snap.is_empty() => od.nodeid,
+                    _ => return false,
+                }
+            }
+            FUSE_RELEASEDIR => {
+                if body.len() < 8 {
+                    return false;
+                }
+                let fh = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                match st.open_dirs.get(&fh) {
+                    Some(od) => od.nodeid,
+                    None => return false,
+                }
+            }
+            _ => nodeid,
+        };
+        if !node_is_local_apfs(primary_nid) {
+            return false;
+        }
+        if opcode == FUSE_LINK {
+            if body.len() < 8 {
+                return false;
+            }
+            let other_nid = u64::from_le_bytes(body[0..8].try_into().unwrap());
+            if !node_is_local_apfs(other_nid) {
+                return false;
+            }
+        }
+
+        // For child-path operations under a non-root directory, decline if any
+        // alias+child equals or sits under an active macOS submount (matched
+        // case-insensitively and with Unicode non-ASCII caution) so `fstatat(2)`
+        // on the vCPU never crosses into a remote or removable mount.
+        if primary_nid != ROOT_INODE
+            && let Some(child_name) = Self::direct_child_name(opcode, body)
+            && let Some(e) = st.inodes.get(&primary_nid)
+        {
+            for (ridx, rel) in &e.paths {
+                if alias_touches_submount(*ridx, rel, Some(child_name)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 impl VirtioDevice for VirtioFs {
@@ -4946,7 +5468,14 @@ mod tests {
         let bad_fh = 9999u64;
         fs.state().open_files.insert(
             bad_fh,
-            OpenFile { fd: Arc::new(pipe_r), nodeid: proj_ino, writable: false, append: false, is_apfs: false },
+            OpenFile {
+                fd: Arc::new(pipe_r),
+                nodeid: proj_ino,
+                writable: false,
+                append: false,
+                is_apfs: false,
+                direct_safe: false,
+            },
         );
         let rep = fs.handle_fuse(&make_hdr(FUSE_FSYNC, 2, proj_ino, &bad_fh.to_le_bytes())).unwrap();
         assert_ne!(
@@ -6541,5 +7070,122 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn virtio_fs_submount_guard_matches_case_unicode_and_cached_ancestors() {
+        let make_sm = |p: &str| {
+            let pb = PathBuf::from(p);
+            let components_lower = path_components_ascii_lower(&pb);
+            SubmountEntry { mnton: pb, components_lower }
+        };
+        // 1. ASCII-only mount list (realistic macOS default mounts).
+        let ascii_sms = vec![
+            make_sm("/System/Volumes/Data"),
+            make_sm("/Users/alice/Kiri"),
+            make_sm("/Users/alice/file"),
+            make_sm("/Users/alice/Sites"),
+        ];
+
+        // Exact, case-insensitive, and descendant matches must trigger.
+        assert!(path_touches_submount(Some(Path::new("/")), Path::new("/System/Volumes/Data"), &ascii_sms));
+        assert!(path_touches_submount(Some(Path::new("/")), Path::new("/System/Volumes/data"), &ascii_sms));
+        assert!(path_touches_submount(Some(Path::new("/")), Path::new("/System/Volumes/DATA/Users"), &ascii_sms));
+        assert!(path_touches_submount(Some(Path::new("/System/Volumes/Data")), Path::new("/Users/alice/kiri"), &ascii_sms));
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/KIRI/nested/file.txt"),
+            &ascii_sms,
+        ));
+        // Unicode APFS foldings against an ASCII-only mount list:
+        // U+212A (Kelvin -> k), U+017F (long s -> s, in leaf and ancestor), U+FB01 (fi ligature -> fi).
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/\u{212a}iri"),
+            &ascii_sms,
+        ));
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/\u{212a}iri/nested"),
+            &ascii_sms,
+        ));
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/U\u{017f}ers/alice/Kiri"),
+            &ascii_sms,
+        ));
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/\u{017f}ites"),
+            &ascii_sms,
+        ));
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/\u{fb01}le"),
+            &ascii_sms,
+        ));
+
+        // Unrelated sibling paths (even with non-ASCII descendants) and the share root's own mountpoint stay inline.
+        assert!(!path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/System/Volumes/Data/Users/alice/projects"),
+            &ascii_sms,
+        ));
+        assert!(!path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/projects"),
+            &ascii_sms,
+        ));
+        assert!(!path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/projects/caf\u{00e9}.txt"),
+            &ascii_sms,
+        ));
+
+        // 2. Non-ASCII mountpoints (ß/ss folding and NFC/NFD normalization).
+        let unicode_sms = vec![make_sm("/Users/alice/stra\u{00df}e"), make_sm("/Users/alice/caf\u{00e9}")];
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/strasse"),
+            &unicode_sms,
+        ));
+        assert!(path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/alice/cafe\u{0301}"),
+            &unicode_sms,
+        ));
+        assert!(!path_touches_submount(
+            Some(Path::new("/System/Volumes/Data")),
+            Path::new("/Users/bob/projects"),
+            &unicode_sms,
+        ));
+
+        // Cached node whose alias equals an active submount (`/System/Volumes/Data`)
+        // must decline GETATTR and child LOOKUP even if its host_key still matches
+        // the parent share root (simulating a mount added over an already-cached folder).
+        if Path::new("/System/Volumes/Data").exists() {
+            let fs = VirtioFs::new(Share {
+                tag: "kiri-mac".to_owned(),
+                dirs: vec![ShareDir { name: "sysvol".to_owned(), dir: PathBuf::from("/System/Volumes") }],
+            });
+            let root_dev = fs.state().inodes.get(&2).and_then(|e| e.host_key).map(|(d, _)| d).unwrap();
+            let fake_ino = 999u64;
+            {
+                let mut st = fs.state();
+                st.inodes.insert(
+                    fake_ino,
+                    InodeEntry {
+                        paths: vec![(0, PathBuf::from("data"))],
+                        host_key: Some((root_dev, 123456)),
+                        open_fhs: Vec::new(),
+                        nlookup: 1,
+                        dead: false,
+                        dataless: false,
+                    },
+                );
+            }
+            assert!(!fs.is_direct_safe(FUSE_GETATTR, fake_ino, &[0u8; 16], 0));
+            assert!(!fs.is_direct_safe(FUSE_LOOKUP, fake_ino, b"Users\0", 0));
+        }
     }
 }

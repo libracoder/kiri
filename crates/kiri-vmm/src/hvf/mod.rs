@@ -9,6 +9,7 @@
 #![allow(missing_debug_implementations)]
 
 pub mod blk;
+pub mod direct_fs;
 pub mod fdt;
 pub mod ffi;
 pub mod fs;

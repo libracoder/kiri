@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::blk::VirtioBlk;
+use super::direct_fs::{
+    KIRI_FS_HVC_DECLINED, KIRI_HVC_FS_CALL, KIRI_HVC_FS_PROBE, handle_call as handle_fs_direct_call,
+    handle_probe as handle_fs_direct_probe,
+};
 use super::ffi::{
     HV_EXIT_REASON_CANCELED, HV_EXIT_REASON_EXCEPTION, HV_EXIT_REASON_VTIMER_ACTIVATED, HV_NO_DEVICE, HV_REG_CPSR,
     HV_REG_PC, HV_REG_X0, HV_REG_X1, HV_REG_X2, HV_REG_X3, HV_SUCCESS, HV_SYS_REG_CNTV_CTL_EL0, HV_SYS_REG_CPACR_EL1,
@@ -287,6 +291,22 @@ enum PsciAction {
     SystemStop,
 }
 
+fn psci_features_reply(feature_id: u32) -> u64 {
+    match feature_id {
+        SMCCC_VERSION
+        | PSCI_VERSION
+        | PSCI_CPU_OFF
+        | PSCI_CPU_ON_32
+        | PSCI_CPU_ON_64
+        | PSCI_AFFINITY_INFO_32
+        | PSCI_AFFINITY_INFO_64
+        | PSCI_SYSTEM_OFF
+        | PSCI_SYSTEM_RESET
+        | PSCI_FEATURES => PSCI_RET_SUCCESS,
+        _ => PSCI_RET_NOT_SUPPORTED,
+    }
+}
+
 fn handle_psci(vcpu: hv_vcpu_t, shared: &VmShared) -> PsciAction {
     let mut x0 = 0u64;
     let mut x1 = 0u64;
@@ -298,24 +318,30 @@ fn handle_psci(vcpu: hv_vcpu_t, shared: &VmShared) -> PsciAction {
         let _ = hv_vcpu_get_reg(vcpu, HV_REG_X2, &mut x2);
         let _ = hv_vcpu_get_reg(vcpu, HV_REG_X3, &mut x3);
     }
+    if x0 == KIRI_HVC_FS_PROBE {
+        let ret = handle_fs_direct_probe(x1, shared.fs.is_some());
+        unsafe {
+            let _ = hv_vcpu_set_reg(vcpu, HV_REG_X0, ret);
+        }
+        return PsciAction::Continue;
+    }
+    if x0 == KIRI_HVC_FS_CALL {
+        let ret = match &shared.fs {
+            Some(fs) => handle_fs_direct_call(fs, &shared.mem, x1, x2, x3),
+            None => KIRI_FS_HVC_DECLINED,
+        };
+        unsafe {
+            let _ = hv_vcpu_set_reg(vcpu, HV_REG_X0, ret);
+        }
+        return PsciAction::Continue;
+    }
     let fid = x0 as u32;
     let mut action = PsciAction::Continue;
     let ret = match fid {
         SMCCC_VERSION => 0x0001_0001,
         SMCCC_ARCH_FEATURES => PSCI_RET_NOT_SUPPORTED,
         PSCI_VERSION => 0x0001_0000, // PSCI 1.0
-        PSCI_FEATURES => match x1 as u32 {
-            PSCI_VERSION
-            | PSCI_CPU_OFF
-            | PSCI_CPU_ON_32
-            | PSCI_CPU_ON_64
-            | PSCI_AFFINITY_INFO_32
-            | PSCI_AFFINITY_INFO_64
-            | PSCI_SYSTEM_OFF
-            | PSCI_SYSTEM_RESET
-            | PSCI_FEATURES => PSCI_RET_SUCCESS,
-            _ => PSCI_RET_NOT_SUPPORTED,
-        },
+        PSCI_FEATURES => psci_features_reply(x1 as u32),
         PSCI_CPU_ON_32 | PSCI_CPU_ON_64 => {
             if let Some(target) = psci_target_cpu(x1, shared.wake_slots.len())
                 && let Some(slot) = shared.wake_slots.get(target)
@@ -390,6 +416,25 @@ fn restore_reset_sys_regs(vcpu: hv_vcpu_t, saved: &[(u16, u64)]) -> io::Result<(
 }
 
 pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
+    // Prevent any inline HVC VirtioFS syscall on this vCPU thread from
+    // blocking on evicted iCloud Drive / FileProvider downloads. When macOS
+    // rejects a dataless access with EDEADLK, the direct path declines it so
+    // the async VirtioFS worker pool materializes the file off-vCPU.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        unsafe extern "C" {
+            fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+        }
+        const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
+        const IOPOL_SCOPE_THREAD: libc::c_int = 1;
+        const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: libc::c_int = 1;
+        let _ = setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_THREAD,
+            IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+        );
+    }
+
     let mut vcpu: hv_vcpu_t = 0;
     let mut exit_raw: *mut hv_vcpu_exit_t = std::ptr::null_mut();
     // SAFETY: created on its own owning OS thread, after `hv_vm_create` + `hv_gic_create`.
@@ -836,5 +881,12 @@ mod tests {
         stop.store(true, Ordering::Release);
         slot.notify_stop();
         assert!(!h2.join().unwrap());
+    }
+
+    #[test]
+    fn psci_features_advertises_smccc_version_for_smccc_1_1_conduit() {
+        assert_eq!(psci_features_reply(SMCCC_VERSION), PSCI_RET_SUCCESS);
+        assert_eq!(psci_features_reply(PSCI_VERSION), PSCI_RET_SUCCESS);
+        assert_eq!(psci_features_reply(0xdead_beef), PSCI_RET_NOT_SUPPORTED);
     }
 }

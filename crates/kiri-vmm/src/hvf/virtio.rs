@@ -321,6 +321,31 @@ pub trait ConcurrentVirtioDevice: Send + Sync {
     /// `PooledVirtioMmio` publishes into writable descriptors only after
     /// re-checking `reset_gen == epoch` under the transport lock.
     fn execute_request(&self, queue_idx: usize, req_bytes: &[u8], epoch: u64) -> Option<Vec<u8>>;
+    /// Fast pre-check on the leading FUSE header bytes before copying a full
+    /// request payload from guest RAM on the vCPU HVC direct path.
+    fn can_execute_direct_header(
+        &self,
+        queue_idx: usize,
+        req_prefix: &[u8],
+        in_bytes: usize,
+        out_cap: usize,
+    ) -> bool {
+        let _ = (queue_idx, req_prefix, in_bytes, out_cap);
+        true
+    }
+    /// Optional synchronous fast path invoked directly from a vCPU HVC trap
+    /// without taking the transport lock. Returns `None` to decline and let the
+    /// guest fall back to the normal asynchronous virtqueue pool.
+    fn execute_direct_request(
+        &self,
+        queue_idx: usize,
+        req_bytes: &[u8],
+        out_cap: usize,
+        epoch: u64,
+    ) -> Option<Vec<u8>> {
+        let _ = (queue_idx, req_bytes, out_cap, epoch);
+        None
+    }
 }
 
 pub trait IrqSink: Send + Sync {
@@ -812,6 +837,8 @@ pub struct PooledVirtioMmio<D: ConcurrentVirtioDevice + 'static> {
     irq: Arc<IrqState>,
     status: AtomicU32,
     stop: Arc<AtomicBool>,
+    reset_gen_atomic: AtomicU64,
+    req_queue_desc: AtomicU64,
     notify: Arc<NotifyState>,
     mmio: Arc<Mutex<PooledTransport>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -974,6 +1001,8 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
             irq,
             status: AtomicU32::new(0),
             stop,
+            reset_gen_atomic: AtomicU64::new(0),
+            req_queue_desc: AtomicU64::new(0),
             notify,
             mmio,
             workers: Mutex::new(workers),
@@ -1040,6 +1069,8 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     if v32 == 0 {
                         m.reset_gen = m.reset_gen.wrapping_add(1);
                         let next_gen = m.reset_gen;
+                        self.req_queue_desc.store(0, Ordering::Release);
+                        self.reset_gen_atomic.store(next_gen, Ordering::Release);
                         {
                             let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
                             n.pending_mask = 0;
@@ -1082,16 +1113,28 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     0x044 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
                             q.ready = v32 != 0;
+                            if qsel == 1 {
+                                self.req_queue_desc.store(
+                                    if q.ready { q.desc_addr } else { 0 },
+                                    Ordering::Release,
+                                );
+                            }
                         }
                     }
                     0x080 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
                             q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | (v32 as u64);
+                            if qsel == 1 && q.ready {
+                                self.req_queue_desc.store(q.desc_addr, Ordering::Release);
+                            }
                         }
                     }
                     0x084 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
                             q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | ((v32 as u64) << 32);
+                            if qsel == 1 && q.ready {
+                                self.req_queue_desc.store(q.desc_addr, Ordering::Release);
+                            }
                         }
                     }
                     0x090 => {
@@ -1122,6 +1165,42 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
 
     pub fn dev(&self) -> &Arc<D> {
         &self.dev
+    }
+
+    /// Fast header-only eligibility check so declined requests (such as writes
+    /// above the inline size limit or blocking opcodes) avoid copying their
+    /// full payload from guest RAM.
+    pub fn can_execute_direct_header(
+        &self,
+        desc_ipa: u64,
+        req_prefix: &[u8],
+        in_bytes: usize,
+        out_cap: usize,
+    ) -> bool {
+        if desc_ipa == 0 || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.req_queue_desc.load(Ordering::Acquire) != desc_ipa {
+            return false;
+        }
+        self.dev.can_execute_direct_header(1, req_prefix, in_bytes, out_cap)
+    }
+
+    /// Executes a single request synchronously from a vCPU HVC fast path
+    /// without taking the transport lock, verifying request queue 1's active
+    /// descriptor table IPA and reset epoch before execution. Once the device
+    /// returns `Some(reply)`, the request has already run and is never
+    /// downgraded to `None` (which would cause the guest to retry and duplicate
+    /// mutating operations).
+    pub fn execute_direct(&self, desc_ipa: u64, req_bytes: &[u8], out_cap: usize) -> Option<Vec<u8>> {
+        if desc_ipa == 0 || self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let epoch = self.reset_gen_atomic.load(Ordering::Acquire);
+        if self.req_queue_desc.load(Ordering::Acquire) != desc_ipa {
+            return None;
+        }
+        self.dev.execute_direct_request(1, req_bytes, out_cap, epoch)
     }
 
     pub fn shutdown(&self) {
