@@ -94,6 +94,7 @@ pub struct VirtioBlk {
     capacity_sectors: u64,
     config: [u8; 64],
     scratch: Vec<u8>,
+    chain: Vec<Desc>,
 }
 
 impl VirtioBlk {
@@ -137,7 +138,7 @@ impl VirtioBlk {
         config[0x28..0x2c].copy_from_slice(&128u32.to_le_bytes());
         // 0x2c: discard_sector_alignment (u32 LE) = 8 sectors (4096 bytes)
         config[0x2c..0x30].copy_from_slice(&((APFS_BLOCK_SIZE / SECTOR_SIZE) as u32).to_le_bytes());
-        Ok(Self { file, capacity_sectors, config, scratch: Vec::new() })
+        Ok(Self { file, capacity_sectors, config, scratch: Vec::new(), chain: Vec::new() })
     }
 
     fn pread_exact(&self, mut off: u64, buf: &mut [u8]) -> bool {
@@ -219,8 +220,10 @@ impl VirtioBlk {
         }
         let mut signaled = false;
         while let Some(head) = q.pop_avail(mem) {
-            let chain = q.collect_chain(mem, head);
+            let mut chain = std::mem::take(&mut self.chain);
+            q.collect_chain_into(mem, head, &mut chain);
             if chain.len() < 2 {
+                self.chain = chain;
                 q.push_used(mem, head, 0);
                 if let Some(cb) = notify_each {
                     cb();
@@ -271,23 +274,42 @@ impl VirtioBlk {
                                 self.scratch.resize(need, 0);
                             }
                             let mut buf = std::mem::take(&mut self.scratch);
-                            'in_descs: for d in data_descs {
-                                let len = d.len as usize;
-                                let mut pos = 0usize;
-                                while pos < len {
-                                    let n = (len - pos).min(need);
-                                    let Some(dst) = d.addr.checked_add(pos as u64) else {
-                                        ok = false;
-                                        break 'in_descs;
-                                    };
-                                    if !self.pread_exact(off, &mut buf[..n]) || mem.write_bytes(dst, &buf[..n]).is_err() {
-                                        ok = false;
-                                        break 'in_descs;
+                            // Coalesce multi-descriptor reads into a single `pread(2)`
+                            // per `BLK_IO_CHUNK` (up to 1 MiB) before scattering into
+                            // guest RAM, avoiding one syscall per 4 KiB page.
+                            let mut rem_req = total_req;
+                            let mut desc_idx = 0usize;
+                            let mut desc_pos = 0usize;
+                            'in_chunks: while rem_req > 0 {
+                                let chunk = rem_req.min(need);
+                                if !self.pread_exact(off, &mut buf[..chunk]) {
+                                    ok = false;
+                                    break 'in_chunks;
+                                }
+                                let mut buf_pos = 0usize;
+                                while buf_pos < chunk {
+                                    let d = data_descs[desc_idx];
+                                    let d_len = d.len as usize;
+                                    if desc_pos >= d_len {
+                                        desc_idx += 1;
+                                        desc_pos = 0;
+                                        continue;
                                     }
-                                    off += n as u64;
-                                    pos += n;
+                                    let n = (d_len - desc_pos).min(chunk - buf_pos);
+                                    let Some(dst) = d.addr.checked_add(desc_pos as u64) else {
+                                        ok = false;
+                                        break 'in_chunks;
+                                    };
+                                    if mem.write_bytes(dst, &buf[buf_pos..buf_pos + n]).is_err() {
+                                        ok = false;
+                                        break 'in_chunks;
+                                    }
+                                    buf_pos += n;
+                                    desc_pos += n;
                                     written_bytes = written_bytes.saturating_add(n as u32);
                                 }
+                                off += chunk as u64;
+                                rem_req -= chunk;
                             }
                             self.scratch = buf;
                         }
@@ -322,22 +344,37 @@ impl VirtioBlk {
                                 self.scratch.resize(need, 0);
                             }
                             let mut buf = std::mem::take(&mut self.scratch);
+                            // Gather multi-descriptor writes into `buf` (up to 1 MiB)
+                            // and flush with a single `pwrite(2)` per chunk instead of
+                            // one syscall per 4 KiB page.
+                            let mut filled = 0usize;
                             'out_descs: for d in data_descs {
                                 let len = d.len as usize;
                                 let mut pos = 0usize;
                                 while pos < len {
-                                    let n = (len - pos).min(need);
+                                    let n = (len - pos).min(need - filled);
                                     let Some(src) = d.addr.checked_add(pos as u64) else {
                                         ok = false;
                                         break 'out_descs;
                                     };
-                                    if mem.read_bytes(src, &mut buf[..n]).is_err() || !self.pwrite_exact(off, &buf[..n]) {
+                                    if mem.read_bytes(src, &mut buf[filled..filled + n]).is_err() {
                                         ok = false;
                                         break 'out_descs;
                                     }
-                                    off += n as u64;
+                                    filled += n;
                                     pos += n;
+                                    if filled == need {
+                                        if !self.pwrite_exact(off, &buf[..filled]) {
+                                            ok = false;
+                                            break 'out_descs;
+                                        }
+                                        off += filled as u64;
+                                        filled = 0;
+                                    }
                                 }
+                            }
+                            if ok && filled > 0 && !self.pwrite_exact(off, &buf[..filled]) {
+                                ok = false;
                             }
                             self.scratch = buf;
                         }
@@ -389,6 +426,7 @@ impl VirtioBlk {
             if valid_status_desc {
                 let _ = mem.write_bytes(status_desc.addr, &[status]);
             }
+            self.chain = chain;
             q.push_used(mem, head, written_bytes);
             if let Some(cb) = notify_each {
                 cb();
@@ -639,6 +677,114 @@ mod tests {
         let mut s2 = [0u8; 1];
         mem.read_bytes(status2_gpa, &mut s2).unwrap();
         assert_eq!(s2[0], VIRTIO_BLK_S_OK);
+
+        drop(blk);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn virtio_blk_coalesced_multi_descriptor_write_and_read_roundtrip() {
+        use crate::hvf::RAM_BASE;
+        use crate::hvf::virtio::VRING_DESC_F_NEXT;
+
+        let path = std::env::temp_dir().join(format!("kiri-hvf-blk-coalesce-{}.img", std::process::id()));
+        let f = File::create(&path).unwrap();
+        f.set_len(4 << 20).unwrap();
+        drop(f);
+
+        let mut blk = VirtioBlk::open(&path).unwrap();
+        let mem = GuestMemory::new_for_test(4 * 1024 * 1024);
+        let desc_gpa = RAM_BASE;
+        let avail_gpa = RAM_BASE + 0x1000;
+        let used_gpa = RAM_BASE + 0x2000;
+        let hdr_gpa = RAM_BASE + 0x3000;
+        let status_gpa = RAM_BASE + 0x3100;
+
+        // Write 1.25 MiB (> BLK_IO_CHUNK = 1 MiB) split across 4 non-contiguous
+        // descriptors plus a zero-length descriptor in the middle.
+        let segs: [(u64, usize); 5] = [
+            (RAM_BASE + 0x01_0000, 300 * 1024),
+            (RAM_BASE + 0x08_0000, 0),
+            (RAM_BASE + 0x09_0000, 400 * 1024),
+            (RAM_BASE + 0x11_0000, 400 * 1024),
+            (RAM_BASE + 0x19_0000, 180 * 1024),
+        ];
+        let total: usize = segs.iter().map(|(_, l)| *l).sum();
+        let expected: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let mut off = 0usize;
+        for &(gpa, len) in &segs {
+            if len > 0 {
+                mem.write_bytes(gpa, &expected[off..off + len]).unwrap();
+                off += len;
+            }
+        }
+
+        // Write at sector 16 (offset 8192).
+        mem.write_u32(hdr_gpa, VIRTIO_BLK_T_OUT).unwrap();
+        mem.write_u32(hdr_gpa + 4, 0).unwrap();
+        mem.write_bytes(hdr_gpa + 8, &16u64.to_le_bytes()).unwrap();
+        mem.write_bytes(status_gpa, &[0xff]).unwrap();
+
+        let write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+            let base = desc_gpa + u64::from(idx) * 16;
+            mem.write_bytes(base, &addr.to_le_bytes()).unwrap();
+            mem.write_u32(base + 8, len).unwrap();
+            mem.write_u16(base + 12, flags).unwrap();
+            mem.write_u16(base + 14, next).unwrap();
+        };
+        write_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        for (i, &(gpa, len)) in segs.iter().enumerate() {
+            write_desc((i + 1) as u16, gpa, len as u32, VRING_DESC_F_NEXT, (i + 2) as u16);
+        }
+        write_desc((segs.len() + 1) as u16, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+
+        let mut q = VirtQueue::new_for_test(16, desc_gpa, avail_gpa, used_gpa);
+        mem.write_u16(avail_gpa + 4, 0).unwrap();
+        mem.write_u16(avail_gpa + 2, 1).unwrap();
+        assert!(blk.handle_queue(0, &mut q, &mem));
+        let mut st = [0u8; 1];
+        mem.read_bytes(status_gpa, &mut st).unwrap();
+        assert_eq!(st[0], VIRTIO_BLK_S_OK);
+
+        // Read back into fresh guest buffers with a different split layout (including a 0-len desc).
+        let read_segs: [(u64, usize); 5] = [
+            (RAM_BASE + 0x20_0000, 512 * 1024),
+            (RAM_BASE + 0x28_0000, 0),
+            (RAM_BASE + 0x29_0000, 512 * 1024),
+            (RAM_BASE + 0x31_0000, 128 * 1024),
+            (RAM_BASE + 0x34_0000, 128 * 1024),
+        ];
+        assert_eq!(read_segs.iter().map(|(_, l)| *l).sum::<usize>(), total);
+        mem.write_u32(hdr_gpa, VIRTIO_BLK_T_IN).unwrap();
+        mem.write_bytes(status_gpa, &[0xff]).unwrap();
+        write_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        for (i, &(gpa, len)) in read_segs.iter().enumerate() {
+            write_desc(
+                (i + 1) as u16,
+                gpa,
+                len as u32,
+                VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                (i + 2) as u16,
+            );
+        }
+        write_desc((read_segs.len() + 1) as u16, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+
+        mem.write_u16(avail_gpa + 6, 0).unwrap();
+        mem.write_u16(avail_gpa + 2, 2).unwrap();
+        assert!(blk.handle_queue(0, &mut q, &mem));
+        mem.read_bytes(status_gpa, &mut st).unwrap();
+        assert_eq!(st[0], VIRTIO_BLK_S_OK);
+        assert_eq!(mem.read_u32(used_gpa + 4 + 8 + 4), Some((total + 1) as u32));
+
+        let mut got = Vec::with_capacity(total);
+        for &(gpa, len) in &read_segs {
+            if len > 0 {
+                let mut part = vec![0u8; len];
+                mem.read_bytes(gpa, &mut part).unwrap();
+                got.extend_from_slice(&part);
+            }
+        }
+        assert_eq!(got, expected);
 
         drop(blk);
         let _ = std::fs::remove_file(&path);
