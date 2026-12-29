@@ -591,9 +591,12 @@ fn apply_edits(edits: &ContainerEdits, label: &str, out: &mut ResolvedEdits) -> 
         if !clean_under(container_path, "/dev/") {
             return Err(format!("CDI {label}: device path {container_path:?} must be a clean path under /dev"));
         }
-        if !clean_under(host_path, "/dev/") && !clean_under(host_path, "/var/lib/kubelet/") {
+        if !clean_under(host_path, "/dev/")
+            && !clean_under(host_path, "/var/lib/kubelet/")
+            && !clean_under(host_path, "/var/lib/k0s/kubelet/")
+        {
             return Err(format!(
-                "CDI {label}: device hostPath {host_path:?} must be a clean path under /dev or /var/lib/kubelet"
+                "CDI {label}: device hostPath {host_path:?} must be a clean path under /dev, /var/lib/kubelet, or /var/lib/k0s/kubelet"
             ));
         }
         if !d.kind.is_empty() && !matches!(d.kind.as_str(), "c" | "b" | "u" | "p") {
@@ -846,6 +849,18 @@ devices:
         assert!(reg.resolve(&["alias.com/gpu=0".into()]).is_err());
         #[cfg(unix)]
         assert!(reg.resolve(&["sym.com/gpu=0".into()]).is_err());
+
+        // CDI device hostPath under /var/lib/k0s/kubelet/ is accepted while traversal is refused.
+        fs::write(
+            base.join("k0s-blk.json"),
+            r#"{"cdiVersion":"0.6.0","kind":"csi.k0s.io/block","devices":[{"name":"d0","containerEdits":{"deviceNodes":[{"path":"/dev/xvda","hostPath":"/var/lib/k0s/kubelet/plugins/csi/d0","permissions":"rw"}]}},{"name":"bad","containerEdits":{"deviceNodes":[{"path":"/dev/xvdb","hostPath":"/var/lib/k0s/kubelet/../dev/sda","permissions":"rw"}]}}]}"#,
+        )
+        .unwrap();
+        let reg2 = Registry::load_in(std::slice::from_ref(&base)).unwrap();
+        let k0s_edits = reg2.resolve(&["csi.k0s.io/block=d0".into()]).unwrap();
+        assert_eq!(k0s_edits.devices.len(), 1);
+        assert_eq!(k0s_edits.devices[0].host_path, "/var/lib/k0s/kubelet/plugins/csi/d0");
+        assert!(reg2.resolve(&["csi.k0s.io/block=bad".into()]).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

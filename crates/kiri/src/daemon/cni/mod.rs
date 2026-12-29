@@ -28,7 +28,7 @@ pub mod verbs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use config::{Entry, NetConfList, Plugin, Trust, Walk};
+use config::{Entry, NetConfList, Plugin, PluginStamp, Trust, Walk};
 
 /// Where the node's networks and plugins are.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,8 +73,8 @@ pub struct Network {
 pub struct Cni {
     pub settings: Settings,
     trust: Trust,
-    /// The entries last loaded, and what they gave.
-    last: Mutex<Option<(Vec<Entry>, Result<Arc<Network>, String>)>>,
+    /// The entries and plugin binary stamps last loaded, and what they gave.
+    last: Mutex<Option<(Vec<Entry>, Vec<PluginStamp>, Result<Arc<Network>, String>)>>,
     /// Latest `STATUS` poll error (CNI 1.1.0 exit 50/51 or failure); `Some` makes
     /// `NetworkReady` false even when the conflist and binaries are valid.
     status_err: Mutex<Option<String>>,
@@ -148,13 +148,14 @@ impl Cni {
         };
         let entries = config::list(&real).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((seen, Ok(net))) = last.as_ref() {
-            if *seen == entries {
+        if let Some((seen, seen_plugins, Ok(net))) = last.as_ref() {
+            if *seen == entries && config::plugins_unchanged(seen_plugins, &self.settings.bin_dirs, &self.trust) {
                 return Ok(net.clone());
             }
         }
         let net = self.load(dir, &entries).map(Arc::new);
-        *last = Some((entries, net.clone()));
+        let stamps = net.as_ref().map(|n| n.plugins.iter().map(Plugin::plugin_stamp).collect()).unwrap_or_default();
+        *last = Some((entries, stamps, net.clone()));
         net
     }
 

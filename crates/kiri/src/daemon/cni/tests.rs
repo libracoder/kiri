@@ -198,6 +198,46 @@ fn a_missing_binary_is_not_ready_and_never_falls_through() {
 }
 
 #[test]
+fn plugin_binary_upgrade_reloads_cached_network_without_conflist_change() {
+    use std::os::unix::fs::MetadataExt;
+    let n = Node::new("plugin-upgrade");
+    n.file("etc/cni/net.d/05-cilium.conflist", CILIUM, 0o644);
+    n.dir("opt/cni/bin");
+    let fallback_bin = n.file("usr/libexec/cni/cilium-cni", "#!/bin/sh\necho v1\n", 0o755);
+    let cni = n.cni("etc/cni/net.d", &["opt/cni/bin", "usr/libexec/cni"]);
+
+    // 1. Initial load resolves fallback_bin.
+    let net1 = cni.network().unwrap();
+    let ino1 = net1.plugins[0].file.metadata().unwrap().ino();
+    assert_eq!(net1.plugins[0].path, fallback_bin);
+
+    // 2. Atomic replacement of fallback_bin (same conflist) reloads the new inode.
+    let staged = n.file("usr/libexec/cni/.cilium-cni.new", "#!/bin/sh\necho v2-longer\n", 0o755);
+    fs::rename(&staged, &fallback_bin).unwrap();
+    let net2 = cni.network().unwrap();
+    let ino2 = net2.plugins[0].file.metadata().unwrap().ino();
+    assert_ne!(ino1, ino2, "atomic binary swap must invalidate cached plugin FD");
+    assert!(!Arc::ptr_eq(&net1, &net2));
+
+    // 3. A higher-precedence binary landing in opt/cni/bin shadows usr/libexec/cni.
+    let primary_bin = n.file("opt/cni/bin/cilium-cni", "#!/bin/sh\necho v3-primary\n", 0o755);
+    let net3 = cni.network().unwrap();
+    assert_eq!(net3.plugins[0].path, primary_bin);
+
+    // 4. Making the binary world-writable is caught on the next call even without conflist changes.
+    fs::set_permissions(&primary_bin, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(cni.network().unwrap_err().contains("writable"));
+    fs::set_permissions(&primary_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let net4 = cni.network().unwrap();
+    assert_eq!(net4.plugins[0].path, primary_bin);
+
+    // 5. Removing all copies stops reusing the unlinked FD and reports missing.
+    fs::remove_file(&primary_bin).unwrap();
+    fs::remove_file(&fallback_bin).unwrap();
+    assert!(cni.network().unwrap_err().contains("plugin \"cilium-cni\" is not in"));
+}
+
+#[test]
 fn what_does_not_parse_is_passed_over() {
     let n = Node::new("parse");
     n.file("etc/cni/net.d/00-half.conflist", "{\"name\":", 0o644);

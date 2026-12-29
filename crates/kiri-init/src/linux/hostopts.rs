@@ -462,11 +462,20 @@ pub(super) fn parse_strict_id(s: &str) -> Option<u32> {
     s.parse::<u32>().ok().filter(|&v| v < u32::MAX)
 }
 
+const KUBELET_DEVICE_ROOTS: [&str; 2] = ["/var/lib/kubelet", "/var/lib/k0s/kubelet"];
+
+fn matching_kubelet_device_root(host: &str) -> Option<&'static str> {
+    KUBELET_DEVICE_ROOTS.into_iter().find(|root| {
+        host.strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    })
+}
+
 /// The nodes `--device` asks for and the rules that let the container use
 /// them. When `privileged` is false, directories, symlinks escaping `/dev` (or
-/// `/var/lib/kubelet` for CSI raw block volumes), paths outside those roots,
-/// and direct `/dev/` block devices are refused so unprivileged containers
-/// cannot escalate into host disks or `/dev/` walks.
+/// `/var/lib/kubelet` / `/var/lib/k0s/kubelet` for CSI raw block volumes),
+/// paths outside those roots, and direct `/dev/` block devices are refused so
+/// unprivileged containers cannot escalate into host disks or `/dev/` walks.
 pub fn resolve_devices(opts: &HostOpts, privileged: bool) -> io::Result<(Vec<Node>, Vec<Rule>)> {
     let mut nodes = Vec::new();
     let mut rules = opts.rules.clone();
@@ -486,16 +495,16 @@ pub fn resolve_devices(opts: &HostOpts, privileged: bool) -> io::Result<(Vec<Nod
                         return Err(gather_error(&d.host, "device symlink escapes /dev"));
                     }
                 }
-            } else if d.host.starts_with("/var/lib/kubelet/") && d.host != "/var/lib/kubelet/" && !has_parent {
+            } else if let Some(kubelet_root) = matching_kubelet_device_root(&d.host).filter(|_| !has_parent) {
                 // CSI raw block volume (`volumeDevices`) prepared by root kubelet:
-                // verify the canonical target stays strictly inside `/var/lib/kubelet`
-                // so a symlink cannot escape to `/dev/vda` or another host disk.
-                let base = fs::canonicalize("/var/lib/kubelet")
+                // verify the canonical target stays strictly inside the kubelet
+                // root so a symlink cannot escape to `/dev/vda` or another host disk.
+                let base = fs::canonicalize(kubelet_root)
                     .map_err(|e| gather_error(&d.host, errno_text(&e)))?;
                 let canon = fs::canonicalize(hp)
                     .map_err(|e| gather_error(&d.host, errno_text(&e)))?;
                 if !canon.starts_with(&base) || canon == base {
-                    return Err(gather_error(&d.host, "device symlink escapes /var/lib/kubelet"));
+                    return Err(gather_error(&d.host, &format!("device symlink escapes {kubelet_root}")));
                 }
                 kubelet_csi_device = true;
             } else {
@@ -1029,11 +1038,19 @@ mod tests {
         }
 
         // C1: unprivileged resolve_devices rejects non-/dev paths, /dev/ directory,
-        // traversal, and invalid permissions.
+        // traversal, and invalid permissions, and recognizes both standard and k0s
+        // kubelet CSI raw block device roots.
+        assert_eq!(matching_kubelet_device_root("/var/lib/kubelet/plugins/csi/dev1"), Some("/var/lib/kubelet"));
+        assert_eq!(matching_kubelet_device_root("/var/lib/k0s/kubelet/plugins/csi/dev1"), Some("/var/lib/k0s/kubelet"));
+        for bad_root in ["/var/lib/kubelet", "/var/lib/kubelet/", "/var/lib/k0s/kubelet", "/var/lib/k0s/kubelet/", "/var/lib/kubelet-evil/dev1"] {
+            assert_eq!(matching_kubelet_device_root(bad_root), None, "{bad_root:?} must not match");
+        }
         for (hp, cp, perms) in [
             ("/etc/passwd", "/dev/x", "r"),
             ("/dev/", "/dev/x", "rwm"),
             ("/dev/../etc/passwd", "/dev/x", "r"),
+            ("/var/lib/k0s/kubelet/", "/dev/x", "rw"),
+            ("/var/lib/k0s/kubelet/../dev/sda", "/dev/x", "rw"),
             ("/dev/null", "/dev/null", "rwmx"),
             ("/dev/null", "/dev/null", ""),
         ] {

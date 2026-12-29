@@ -67,6 +67,7 @@ const CAP_SYS_ADMIN: u32 = 21;
 const CAP_SYS_BOOT: u32 = 22;
 const CAP_SYS_NICE: u32 = 23;
 const CAP_SYS_TIME: u32 = 25;
+const CAP_SYSLOG: u32 = 34;
 const CAP_PERFMON: u32 = 38;
 const CAP_BPF: u32 = 39;
 
@@ -194,97 +195,102 @@ struct DeniedRule {
     nr: libc::c_long,
     #[cfg(target_arch = "x86_64")]
     i386: &'static [u32],
-    cap: Option<u32>,
+    caps: &'static [u32],
 }
 
 /// Denied syscalls, each with its i386 counterpart(s) on x86-64 and the
-/// capability that would allow it (or none).
+/// capabilities that allow it (empty means always denied).
 fn denied() -> Vec<DeniedRule> {
     use libc::*;
     macro_rules! rule {
-        ($nr:expr, [$($i386:expr),*], $cap:expr) => {
+        ($nr:expr, [$($i386:expr),*], [$($cap:expr),*]) => {
             DeniedRule {
                 nr: $nr,
                 #[cfg(target_arch = "x86_64")]
                 i386: &[$($i386),*],
-                cap: $cap,
+                caps: &[$($cap),*],
             }
         };
     }
     vec![
         // Kernel keyrings are not namespaced.
-        rule!(SYS_add_key, [i386::ADD_KEY], None),
-        rule!(SYS_keyctl, [i386::KEYCTL], None),
-        // Kernel log and KASLR hints; Docker allows it only with CAP_SYSLOG.
-        rule!(libc::SYS_syslog, [i386::SYSLOG], None),
-        rule!(SYS_request_key, [i386::REQUEST_KEY], None),
+        rule!(SYS_add_key, [i386::ADD_KEY], []),
+        rule!(SYS_keyctl, [i386::KEYCTL], []),
+        // Kernel log and KASLR hints; Kiri allows syslog(2) only with
+        // CAP_SYSLOG (deliberately stricter than Docker, which also allows it
+        // with CAP_SYS_ADMIN).
+        rule!(libc::SYS_syslog, [i386::SYSLOG], [CAP_SYSLOG]),
+        rule!(SYS_request_key, [i386::REQUEST_KEY], []),
         // Modules and kexec (`syscall_32.tbl` has no `kexec_file_load`).
-        rule!(SYS_init_module, [i386::INIT_MODULE], Some(CAP_SYS_MODULE)),
-        rule!(SYS_finit_module, [i386::FINIT_MODULE], Some(CAP_SYS_MODULE)),
-        rule!(SYS_delete_module, [i386::DELETE_MODULE], Some(CAP_SYS_MODULE)),
-        rule!(SYS_kexec_load, [i386::KEXEC_LOAD], Some(CAP_SYS_BOOT)),
-        rule!(SYS_KEXEC_FILE_LOAD, [], Some(CAP_SYS_BOOT)),
-        rule!(SYS_reboot, [i386::REBOOT], Some(CAP_SYS_BOOT)),
+        rule!(SYS_init_module, [i386::INIT_MODULE], [CAP_SYS_MODULE]),
+        rule!(SYS_finit_module, [i386::FINIT_MODULE], [CAP_SYS_MODULE]),
+        rule!(SYS_delete_module, [i386::DELETE_MODULE], [CAP_SYS_MODULE]),
+        rule!(SYS_kexec_load, [i386::KEXEC_LOAD], [CAP_SYS_BOOT]),
+        rule!(SYS_KEXEC_FILE_LOAD, [], [CAP_SYS_BOOT]),
+        rule!(SYS_reboot, [i386::REBOOT], [CAP_SYS_BOOT]),
         // The VM's clock and accounting.
         // clock_adjtime stays open, as in Docker's default: glibc reads the clock state through it
         // (adjtimex and ntp_adjtime with modes 0), and the kernel itself refuses any change without
         // CAP_SYS_TIME. On i386 `stime` and `clock_settime64` also set the clock.
-        rule!(SYS_clock_settime, [i386::STIME, i386::CLOCK_SETTIME, i386::CLOCK_SETTIME64], Some(CAP_SYS_TIME)),
-        rule!(SYS_settimeofday, [i386::SETTIMEOFDAY], Some(CAP_SYS_TIME)),
-        rule!(SYS_acct, [i386::ACCT], Some(CAP_SYS_PACCT)),
+        rule!(SYS_clock_settime, [i386::STIME, i386::CLOCK_SETTIME, i386::CLOCK_SETTIME64], [CAP_SYS_TIME]),
+        rule!(SYS_settimeofday, [i386::SETTIMEOFDAY], [CAP_SYS_TIME]),
+        rule!(SYS_acct, [i386::ACCT], [CAP_SYS_PACCT]),
         // Swap, quotas, NUMA policy.
-        rule!(SYS_swapon, [i386::SWAPON], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_swapoff, [i386::SWAPOFF], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_quotactl, [i386::QUOTACTL], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_mbind, [i386::MBIND], Some(CAP_SYS_NICE)),
-        rule!(SYS_set_mempolicy, [i386::SET_MEMPOLICY], Some(CAP_SYS_NICE)),
-        rule!(SYS_migrate_pages, [i386::MIGRATE_PAGES], Some(CAP_SYS_NICE)),
-        rule!(SYS_move_pages, [i386::MOVE_PAGES], Some(CAP_SYS_NICE)),
+        rule!(SYS_swapon, [i386::SWAPON], [CAP_SYS_ADMIN]),
+        rule!(SYS_swapoff, [i386::SWAPOFF], [CAP_SYS_ADMIN]),
+        rule!(SYS_quotactl, [i386::QUOTACTL], [CAP_SYS_ADMIN]),
+        rule!(SYS_mbind, [i386::MBIND], [CAP_SYS_NICE]),
+        rule!(SYS_set_mempolicy, [i386::SET_MEMPOLICY], [CAP_SYS_NICE]),
+        rule!(SYS_migrate_pages, [i386::MIGRATE_PAGES], [CAP_SYS_NICE]),
+        rule!(SYS_move_pages, [i386::MOVE_PAGES], [CAP_SYS_NICE]),
         // Mounts and namespaces. i386 also has one-argument `umount` (22).
-        rule!(SYS_mount, [i386::MOUNT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_umount2, [i386::UMOUNT, i386::UMOUNT2], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_pivot_root, [i386::PIVOT_ROOT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_open_tree, [i386::OPEN_TREE], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_move_mount, [i386::MOVE_MOUNT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fsopen, [i386::FSOPEN], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fsconfig, [i386::FSCONFIG], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fsmount, [i386::FSMOUNT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fspick, [i386::FSPICK], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_mount_setattr, [i386::MOUNT_SETATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_unshare, [i386::UNSHARE], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_setns, [i386::SETNS], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_name_to_handle_at, [i386::NAME_TO_HANDLE_AT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_open_by_handle_at, [i386::OPEN_BY_HANDLE_AT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_lookup_dcookie, [i386::LOOKUP_DCOOKIE], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_vhangup, [i386::VHANGUP], Some(CAP_SYS_ADMIN)),
-        // Kernel attack surface Docker also closes.
-        rule!(SYS_bpf, [i386::BPF], Some(CAP_BPF)),
-        rule!(SYS_perf_event_open, [i386::PERF_EVENT_OPEN], Some(CAP_PERFMON)),
-        rule!(SYS_userfaultfd, [i386::USERFAULTFD], None),
-        rule!(SYS_io_uring_setup, [i386::IO_URING_SETUP], None),
-        rule!(SYS_io_uring_enter, [i386::IO_URING_ENTER], None),
-        rule!(SYS_io_uring_register, [i386::IO_URING_REGISTER], None),
+        rule!(SYS_mount, [i386::MOUNT], [CAP_SYS_ADMIN]),
+        rule!(SYS_umount2, [i386::UMOUNT, i386::UMOUNT2], [CAP_SYS_ADMIN]),
+        rule!(SYS_pivot_root, [i386::PIVOT_ROOT], [CAP_SYS_ADMIN]),
+        rule!(SYS_open_tree, [i386::OPEN_TREE], [CAP_SYS_ADMIN]),
+        rule!(SYS_move_mount, [i386::MOVE_MOUNT], [CAP_SYS_ADMIN]),
+        rule!(SYS_fsopen, [i386::FSOPEN], [CAP_SYS_ADMIN]),
+        rule!(SYS_fsconfig, [i386::FSCONFIG], [CAP_SYS_ADMIN]),
+        rule!(SYS_fsmount, [i386::FSMOUNT], [CAP_SYS_ADMIN]),
+        rule!(SYS_fspick, [i386::FSPICK], [CAP_SYS_ADMIN]),
+        rule!(SYS_mount_setattr, [i386::MOUNT_SETATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_unshare, [i386::UNSHARE], [CAP_SYS_ADMIN]),
+        rule!(SYS_setns, [i386::SETNS], [CAP_SYS_ADMIN]),
+        rule!(SYS_name_to_handle_at, [i386::NAME_TO_HANDLE_AT], [CAP_SYS_ADMIN]),
+        rule!(SYS_open_by_handle_at, [i386::OPEN_BY_HANDLE_AT], [CAP_SYS_ADMIN]),
+        rule!(SYS_lookup_dcookie, [i386::LOOKUP_DCOOKIE], [CAP_SYS_ADMIN]),
+        rule!(SYS_vhangup, [i386::VHANGUP], [CAP_SYS_ADMIN]),
+        // Kernel attack surface Docker also closes. On Linux and in Docker's
+        // default profile, CAP_SYS_ADMIN also authorizes bpf(2) and
+        // perf_event_open(2) (required by non-privileged Cilium agents under
+        // RuntimeDefault seccomp).
+        rule!(SYS_bpf, [i386::BPF], [CAP_BPF, CAP_SYS_ADMIN]),
+        rule!(SYS_perf_event_open, [i386::PERF_EVENT_OPEN], [CAP_PERFMON, CAP_SYS_ADMIN]),
+        rule!(SYS_userfaultfd, [i386::USERFAULTFD], []),
+        rule!(SYS_io_uring_setup, [i386::IO_URING_SETUP], []),
+        rule!(SYS_io_uring_enter, [i386::IO_URING_ENTER], []),
+        rule!(SYS_io_uring_register, [i386::IO_URING_REGISTER], []),
         // Also closed by Docker's profile, each behind the capability that
         // makes it legitimate there.
-        rule!(SYS_sethostname, [i386::SETHOSTNAME], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_setdomainname, [i386::SETDOMAINNAME], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fanotify_init, [i386::FANOTIFY_INIT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_QUOTACTL_FD, [i386::QUOTACTL_FD], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_OPEN_TREE_ATTR, [i386::OPEN_TREE_ATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_LSM_GET_SELF_ATTR, [i386::LSM_GET_SELF_ATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_LSM_SET_SELF_ATTR, [i386::LSM_SET_SELF_ATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_LSM_LIST_MODULES, [i386::LSM_LIST_MODULES], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_kcmp, [i386::KCMP], Some(CAP_SYS_PTRACE)),
-        rule!(SYS_pidfd_getfd, [i386::PIDFD_GETFD], Some(CAP_SYS_PTRACE)),
-        rule!(SYS_PROCESS_MADVISE, [i386::PROCESS_MADVISE], Some(CAP_SYS_PTRACE)),
-        rule!(SYS_get_mempolicy, [i386::GET_MEMPOLICY], Some(CAP_SYS_NICE)),
-        rule!(SYS_SET_MEMPOLICY_HOME_NODE, [i386::SET_MEMPOLICY_HOME_NODE], Some(CAP_SYS_NICE)),
+        rule!(SYS_sethostname, [i386::SETHOSTNAME], [CAP_SYS_ADMIN]),
+        rule!(SYS_setdomainname, [i386::SETDOMAINNAME], [CAP_SYS_ADMIN]),
+        rule!(SYS_fanotify_init, [i386::FANOTIFY_INIT], [CAP_SYS_ADMIN]),
+        rule!(SYS_QUOTACTL_FD, [i386::QUOTACTL_FD], [CAP_SYS_ADMIN]),
+        rule!(SYS_OPEN_TREE_ATTR, [i386::OPEN_TREE_ATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_LSM_GET_SELF_ATTR, [i386::LSM_GET_SELF_ATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_LSM_SET_SELF_ATTR, [i386::LSM_SET_SELF_ATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_LSM_LIST_MODULES, [i386::LSM_LIST_MODULES], [CAP_SYS_ADMIN]),
+        rule!(SYS_kcmp, [i386::KCMP], [CAP_SYS_PTRACE]),
+        rule!(SYS_pidfd_getfd, [i386::PIDFD_GETFD], [CAP_SYS_PTRACE]),
+        rule!(SYS_PROCESS_MADVISE, [i386::PROCESS_MADVISE], [CAP_SYS_PTRACE]),
+        rule!(SYS_get_mempolicy, [i386::GET_MEMPOLICY], [CAP_SYS_NICE]),
+        rule!(SYS_SET_MEMPOLICY_HOME_NODE, [i386::SET_MEMPOLICY_HOME_NODE], [CAP_SYS_NICE]),
         #[cfg(target_arch = "x86_64")]
-        rule!(SYS_ioperm, [i386::IOPERM], Some(CAP_SYS_RAWIO)),
+        rule!(SYS_ioperm, [i386::IOPERM], [CAP_SYS_RAWIO]),
         #[cfg(target_arch = "x86_64")]
-        rule!(SYS_iopl, [i386::IOPL], Some(CAP_SYS_RAWIO)),
+        rule!(SYS_iopl, [i386::IOPL], [CAP_SYS_RAWIO]),
         #[cfg(target_arch = "x86_64")]
-        rule!(SYS_modify_ldt, [i386::MODIFY_LDT], None),
+        rule!(SYS_modify_ldt, [i386::MODIFY_LDT], []),
     ]
 }
 
@@ -434,7 +440,7 @@ fn program(caps: u64, allow_io_uring: bool) -> Vec<Insn> {
     let rules = denied();
     let mut native = Vec::new();
     for r in &rules {
-        if r.cap.is_some_and(has) || (allow_io_uring && is_io_uring_syscall(r.nr)) {
+        if r.caps.iter().copied().any(has) || (allow_io_uring && is_io_uring_syscall(r.nr)) {
             continue;
         }
         deny(&mut native, r.nr as u32);
@@ -450,7 +456,7 @@ fn program(caps: u64, allow_io_uring: bool) -> Vec<Insn> {
     {
         let mut compat = Vec::new();
         for r in &rules {
-            if r.cap.is_some_and(has) || (allow_io_uring && is_io_uring_syscall(r.nr)) {
+            if r.caps.iter().copied().any(has) || (allow_io_uring && is_io_uring_syscall(r.nr)) {
                 continue;
             }
             for &nr in r.i386 {
@@ -1030,6 +1036,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bpf_perf_event_and_syslog_allow_cilium_capabilities_under_default_seccomp() {
+        let eperm = RET_ERRNO | libc::EPERM as u32;
+        // Denied without capabilities.
+        let plain = program(0, false);
+        assert_eq!(answer(&plain, libc::SYS_bpf as u32, 0), eperm);
+        assert_eq!(answer(&plain, libc::SYS_perf_event_open as u32, 0), eperm);
+        assert_eq!(answer(&plain, libc::SYS_syslog as u32, 0), eperm);
+
+        // CAP_SYS_ADMIN opens bpf and perf_event_open (matching Linux and
+        // Docker's default profile, needed by non-privileged Cilium agents
+        // under RuntimeDefault), while keeping syslog denied without CAP_SYSLOG.
+        let admin = program(1 << CAP_SYS_ADMIN, false);
+        assert_eq!(answer(&admin, libc::SYS_bpf as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&admin, libc::SYS_perf_event_open as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&admin, libc::SYS_syslog as u32, 0), eperm);
+
+        // Dedicated capabilities open only their own syscall.
+        let bpf = program(1 << CAP_BPF, false);
+        assert_eq!(answer(&bpf, libc::SYS_bpf as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&bpf, libc::SYS_perf_event_open as u32, 0), eperm);
+
+        let perf = program(1 << CAP_PERFMON, false);
+        assert_eq!(answer(&perf, libc::SYS_perf_event_open as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&perf, libc::SYS_bpf as u32, 0), eperm);
+
+        let syslog = program(1 << CAP_SYSLOG, false);
+        assert_eq!(answer(&syslog, libc::SYS_syslog as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&syslog, libc::SYS_bpf as u32, 0), eperm);
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn port_io_needs_rawio() {
@@ -1081,21 +1118,24 @@ mod tests {
             assert_eq!(answer_arch(&privileged, AUDIT_ARCH_I386, nr, 0), RET_ALLOW, "i386 nr {nr} should pass boundary");
         }
 
-        // Every denied rule behaves identically on i386 (both without and with its capability).
+        // Every denied rule behaves identically on i386 (both without and with its capabilities).
         for r in &rules {
             for &nr in r.i386 {
                 assert_eq!(answer_arch(&plain, AUDIT_ARCH_I386, nr, 0), eperm, "i386 nr {nr} must be denied by default");
-                match r.cap {
-                    Some(c) => assert_eq!(
-                        answer_arch(&program(1 << c, false), AUDIT_ARCH_I386, nr, 0),
-                        RET_ALLOW,
-                        "i386 nr {nr} must open with cap {c}",
-                    ),
-                    None => assert_eq!(
+                if r.caps.is_empty() {
+                    assert_eq!(
                         answer_arch(&program(u64::MAX, false), AUDIT_ARCH_I386, nr, 0),
                         eperm,
                         "i386 nr {nr} has no capability",
-                    ),
+                    );
+                } else {
+                    for &c in r.caps {
+                        assert_eq!(
+                            answer_arch(&program(1 << c, false), AUDIT_ARCH_I386, nr, 0),
+                            RET_ALLOW,
+                            "i386 nr {nr} must open with cap {c}",
+                        );
+                    }
                 }
             }
         }

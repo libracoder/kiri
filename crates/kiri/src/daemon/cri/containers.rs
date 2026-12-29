@@ -688,10 +688,12 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         if !clean_under(container_path, "/dev/") {
             return Err(invalid(format!("device container path {container_path:?}: must be a clean path under /dev")));
         }
-        let valid_host = clean_under(&d.host_path, "/dev/") || clean_under(&d.host_path, "/var/lib/kubelet/");
+        let valid_host = clean_under(&d.host_path, "/dev/")
+            || clean_under(&d.host_path, "/var/lib/kubelet/")
+            || clean_under(&d.host_path, "/var/lib/k0s/kubelet/");
         if !valid_host {
             return Err(invalid(format!(
-                "device {:?}: host path must be a clean path under /dev or /var/lib/kubelet",
+                "device {:?}: host path must be a clean path under /dev, /var/lib/kubelet, or /var/lib/k0s/kubelet",
                 d.host_path
             )));
         }
@@ -2908,7 +2910,7 @@ mod tests {
             (1000, 2000, vec![2000])
         );
 
-        // Renamed devices and CSI raw block volumes under /var/lib/kubelet/.
+        // Renamed devices and CSI raw block volumes under /var/lib/kubelet/ and /var/lib/k0s/kubelet/.
         let mut cfg_dev = base_cfg();
         cfg_dev.devices = vec![
             pb::Device {
@@ -2921,22 +2923,33 @@ mod tests {
                 container_path: "/dev/xvda".into(),
                 permissions: "rw".into(),
             },
+            pb::Device {
+                host_path: "/var/lib/k0s/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-2/pod-2".into(),
+                container_path: "/dev/xvdb".into(),
+                permissions: "rw".into(),
+            },
         ];
         let made_dev = make("c_dev", &pod, &cfg_dev, &image, &no_lh).unwrap();
-        assert_eq!(made_dev.rec.device_specs.len(), 2);
+        assert_eq!(made_dev.rec.device_specs.len(), 3);
         assert_eq!(made_dev.rec.device_specs[0], ("/dev/null".into(), "/dev/my-null".into(), "r".into()));
         assert_eq!(
             made_dev.rec.device_specs[1],
             ("/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-1/pod-1".into(), "/dev/xvda".into(), "rw".into())
         );
-        // Arbitrary host paths outside /dev and /var/lib/kubelet are still rejected.
-        let mut cfg_dev_bad = base_cfg();
-        cfg_dev_bad.devices = vec![pb::Device {
-            host_path: "/etc/shadow".into(),
-            container_path: "/dev/x".into(),
-            permissions: "r".into(),
-        }];
-        assert!(make("c_dev_bad", &pod, &cfg_dev_bad, &image, &no_lh).is_err());
+        assert_eq!(
+            made_dev.rec.device_specs[2],
+            ("/var/lib/k0s/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-2/pod-2".into(), "/dev/xvdb".into(), "rw".into())
+        );
+        // Arbitrary host paths and traversal under kubelet roots are still rejected.
+        for bad_hp in ["/etc/shadow", "/var/lib/k0s/kubelet/", "/var/lib/k0s/kubelet/../dev/sda"] {
+            let mut cfg_dev_bad = base_cfg();
+            cfg_dev_bad.devices = vec![pb::Device {
+                host_path: bad_hp.into(),
+                container_path: "/dev/x".into(),
+                permissions: "r".into(),
+            }];
+            assert!(make("c_dev_bad", &pod, &cfg_dev_bad, &image, &no_lh).is_err(), "{bad_hp} must be rejected");
+        }
 
         // cpuset_cpus, cpuset_mems, and hugepage_limits flow through unified resources.
         let mut cfg_hp = base_cfg();
