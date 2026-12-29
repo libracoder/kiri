@@ -585,18 +585,17 @@ fn apply_edits(edits: &ContainerEdits, label: &str, out: &mut ResolvedEdits) -> 
         }
         out.env.push(e.clone());
     }
+    let extra_kubelet = crate::node::kubelet_root();
     for d in &edits.device_nodes {
         let container_path = d.path.as_str();
         let host_path = if d.host_path.is_empty() { container_path } else { d.host_path.as_str() };
         if !clean_under(container_path, "/dev/") {
             return Err(format!("CDI {label}: device path {container_path:?} must be a clean path under /dev"));
         }
-        if !clean_under(host_path, "/dev/")
-            && !clean_under(host_path, "/var/lib/kubelet/")
-            && !clean_under(host_path, "/var/lib/k0s/kubelet/")
-        {
+        if !crate::node::allowed_device_host_path(host_path, extra_kubelet) {
             return Err(format!(
-                "CDI {label}: device hostPath {host_path:?} must be a clean path under /dev, /var/lib/kubelet, or /var/lib/k0s/kubelet"
+                "CDI {label}: device hostPath {host_path:?} must be a clean path under /dev or a kubelet root (set kubelet_root in {} for a custom --root-dir)",
+                crate::node::CRI_TOML,
             ));
         }
         if !d.kind.is_empty() && !matches!(d.kind.as_str(), "c" | "b" | "u" | "p") {
@@ -850,17 +849,28 @@ devices:
         #[cfg(unix)]
         assert!(reg.resolve(&["sym.com/gpu=0".into()]).is_err());
 
-        // CDI device hostPath under /var/lib/k0s/kubelet/ is accepted while traversal is refused.
+        // CDI device hostPath under standard Linux kubelet roots (k0s, k3s, RKE2, MicroK8s)
+        // is accepted while traversal is refused.
         fs::write(
-            base.join("k0s-blk.json"),
-            r#"{"cdiVersion":"0.6.0","kind":"csi.k0s.io/block","devices":[{"name":"d0","containerEdits":{"deviceNodes":[{"path":"/dev/xvda","hostPath":"/var/lib/k0s/kubelet/plugins/csi/d0","permissions":"rw"}]}},{"name":"bad","containerEdits":{"deviceNodes":[{"path":"/dev/xvdb","hostPath":"/var/lib/k0s/kubelet/../dev/sda","permissions":"rw"}]}}]}"#,
+            base.join("distro-blk.json"),
+            r#"{"cdiVersion":"0.6.0","kind":"csi.kiri.io/block","devices":[{"name":"k0s","containerEdits":{"deviceNodes":[{"path":"/dev/xvda","hostPath":"/var/lib/k0s/kubelet/plugins/csi/d0","permissions":"rw"}]}},{"name":"k3s","containerEdits":{"deviceNodes":[{"path":"/dev/xvdb","hostPath":"/var/lib/rancher/k3s/agent/kubelet/plugins/csi/d1","permissions":"rw"}]}},{"name":"rke2","containerEdits":{"deviceNodes":[{"path":"/dev/xvdc","hostPath":"/var/lib/rancher/rke2/agent/kubelet/plugins/csi/d2","permissions":"rw"}]}},{"name":"microk8s","containerEdits":{"deviceNodes":[{"path":"/dev/xvdd","hostPath":"/var/snap/microk8s/common/var/lib/kubelet/plugins/csi/d3","permissions":"rw"}]}},{"name":"bad","containerEdits":{"deviceNodes":[{"path":"/dev/xvde","hostPath":"/var/lib/k0s/kubelet/../dev/sda","permissions":"rw"}]}}]}"#,
         )
         .unwrap();
         let reg2 = Registry::load_in(std::slice::from_ref(&base)).unwrap();
-        let k0s_edits = reg2.resolve(&["csi.k0s.io/block=d0".into()]).unwrap();
-        assert_eq!(k0s_edits.devices.len(), 1);
-        assert_eq!(k0s_edits.devices[0].host_path, "/var/lib/k0s/kubelet/plugins/csi/d0");
-        assert!(reg2.resolve(&["csi.k0s.io/block=bad".into()]).is_err());
+        let distro_edits = reg2
+            .resolve(&[
+                "csi.kiri.io/block=k0s".into(),
+                "csi.kiri.io/block=k3s".into(),
+                "csi.kiri.io/block=rke2".into(),
+                "csi.kiri.io/block=microk8s".into(),
+            ])
+            .unwrap();
+        assert_eq!(distro_edits.devices.len(), 4);
+        assert_eq!(distro_edits.devices[0].host_path, "/var/lib/k0s/kubelet/plugins/csi/d0");
+        assert_eq!(distro_edits.devices[1].host_path, "/var/lib/rancher/k3s/agent/kubelet/plugins/csi/d1");
+        assert_eq!(distro_edits.devices[2].host_path, "/var/lib/rancher/rke2/agent/kubelet/plugins/csi/d2");
+        assert_eq!(distro_edits.devices[3].host_path, "/var/snap/microk8s/common/var/lib/kubelet/plugins/csi/d3");
+        assert!(reg2.resolve(&["csi.kiri.io/block=bad".into()]).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

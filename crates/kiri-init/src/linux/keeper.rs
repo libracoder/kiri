@@ -622,7 +622,7 @@ pub fn spawn_keeper_with_exe(
     let arg2 = CString::new(pod_id).unwrap();
     let argv = [arg0.as_ptr(), arg1.as_ptr(), arg2.as_ptr(), std::ptr::null()];
 
-    let mut env_c: Vec<CString> = Vec::with_capacity(6 + extra_env.len());
+    let mut env_c: Vec<CString> = Vec::with_capacity(8 + extra_env.len());
     let mut push_env = |k: &str, v: &[u8]| -> io::Result<()> {
         let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
         bytes.extend_from_slice(k.as_bytes());
@@ -641,6 +641,9 @@ pub fn spawn_keeper_with_exe(
     }
     if let Some(data) = std::env::var_os("KIRI_AGENT_DATA") {
         push_env("KIRI_AGENT_DATA", data.as_os_str().as_bytes())?;
+    }
+    if let Some(root) = std::env::var_os("KIRI_KUBELET_ROOT") {
+        push_env("KIRI_KUBELET_ROOT", root.as_os_str().as_bytes())?;
     }
     for (k, v) in extra_env {
         push_env(k, v.as_bytes())?;

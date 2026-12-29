@@ -12,14 +12,27 @@
 //!   `KillMode=process`. A daemon that finds controllers there anyway exits
 //!   [`EX_CONFIG`].
 //!
-//! `cri.toml` is read here and nowhere else: its top-level `key = value`
-//! lines, with the values a known key takes. Anything else is an error, so
-//! a mistyped key never leaves a setting silently unset.
+//! `cri.toml` is read here and nowhere else at startup: its top-level
+//! `key = value` lines and `[[seccomp_trusted_root]]` tables, with the values
+//! each known key takes. Anything else is an error, so a mistyped key never
+//! leaves a setting silently unset.
 
 use std::io;
+use std::path::{Component, Path};
 
 /// The node's CRI settings.
 pub const CRI_TOML: &str = "/etc/kiri/cri.toml";
+
+/// Built-in kubelet data roots accepted for CSI raw block devices (in addition
+/// to `/dev` and any configured `kubelet_root` in `cri.toml`). Covers kubeadm,
+/// AWS EKS/GKE/AKS, k0s, k3s, RKE2, and MicroK8s out of the box.
+pub const BUILTIN_KUBELET_ROOTS: [&str; 5] = [
+    "/var/lib/kubelet",
+    "/var/lib/k0s/kubelet",
+    "/var/lib/rancher/k3s/agent/kubelet",
+    "/var/lib/rancher/rke2/agent/kubelet",
+    "/var/snap/microk8s/common/var/lib/kubelet",
+];
 
 /// sysexits' EX_CONFIG: what the daemon exits with when only a person can
 /// fix what it found. `node.conf` keeps systemd from restarting it.
@@ -33,9 +46,17 @@ const NODE_CONF_TEXT: &str = include_str!("../../../packaging/linux/kiri.service
 
 const USAGE: &str = "usage: kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (Linux hosts with systemd)";
 
-/// Each key `cri.toml` may hold, and whether it takes `true`/`false` or a
-/// string.
-const KEYS: [(&str, Kind); 4] = [("node", Kind::Bool), ("seccomp_root", Kind::Str), ("cni_conf_dir", Kind::Str), ("cni_bin_dirs", Kind::Str)];
+const TRUSTED_SECCOMP_TABLE: &str = "seccomp_trusted_root";
+
+/// Each top-level key `cri.toml` may hold, and whether it takes `true`/`false`
+/// or a string.
+const KEYS: [(&str, Kind); 5] = [
+    ("node", Kind::Bool),
+    ("kubelet_root", Kind::Str),
+    ("seccomp_root", Kind::Str),
+    ("cni_conf_dir", Kind::Str),
+    ("cni_bin_dirs", Kind::Str),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -49,29 +70,152 @@ pub enum Value {
     Str(String),
 }
 
+/// One `[[seccomp_trusted_root]]` entry in `cri.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedSeccompRoot {
+    pub path: String,
+    pub owners: Vec<u32>,
+}
+
 /// What `cri.toml` holds.
 #[derive(Debug, Default, PartialEq)]
 pub struct CriToml {
     values: Vec<(String, Value)>,
+    trusted_seccomp_roots: Vec<TrustedSeccompRoot>,
+}
+
+/// Validates a directory path in `cri.toml`: absolute, no `.`, `..`, NUL, or
+/// control chars, and not `/`. Returns the path with trailing slashes stripped.
+/// Preserves consecutive interior slashes (for example `/var/lib//kubelet/seccomp`)
+/// for backwards compatibility with existing `seccomp_root` configs.
+pub fn valid_dir_path(key: &str, p: &str) -> Result<String, String> {
+    if !p.starts_with('/') || p.contains(['\0', '\t', '\n', '\r']) || p.split('/').any(|c| c == "." || c == "..") {
+        return Err(format!("{key} {p:?} must be an absolute path without . or .."));
+    }
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("{key} must not be /: profiles are read only from a directory kept for them"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates `kubelet_root`: a clean non-`/` directory path without empty
+/// interior segments (`//`) that does not overlap `/dev`, `/proc`, or `/sys`
+/// (preventing unprivileged block-device root escalation).
+pub fn valid_kubelet_root(p: &str) -> Result<String, String> {
+    let norm = valid_dir_path("kubelet_root", p)?;
+    if norm.contains("//") {
+        return Err(format!("kubelet_root {p:?} must not contain empty path segments"));
+    }
+    for forbidden in ["/dev", "/proc", "/sys"] {
+        if norm == forbidden || norm.starts_with(&format!("{forbidden}/")) {
+            return Err(format!("kubelet_root must not be under {forbidden}"));
+        }
+    }
+    Ok(norm)
+}
+
+/// Parses a one-line TOML list of numeric UIDs (`< u32::MAX`), non-empty,
+/// allowing an optional trailing comma and trailing `# comment`.
+pub fn parse_uid_list(v: &str) -> Option<Vec<u32>> {
+    let (list, rest) = v.strip_prefix('[')?.split_once(']')?;
+    let rest = rest.trim();
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    let body = list.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let body = body.strip_suffix(',').map(str::trim).unwrap_or(body);
+    if body.is_empty() {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for item in body.split(',') {
+        let s = item.trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let u = s.parse::<u32>().ok().filter(|u| *u != u32::MAX)?;
+        ids.push(u);
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Returns true iff `p` is a clean path strictly beneath `root` (with no
+/// control characters or `..` components).
+fn clean_under_root(p: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() || p.contains(['\t', '\n', '\r', '\0']) {
+        return false;
+    }
+    let Some(rest) = p.strip_prefix(root).and_then(|s| s.strip_prefix('/')) else {
+        return false;
+    };
+    !rest.is_empty() && !Path::new(p).components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Returns true iff a CRI/CDI device `host_path` is a clean path under `/dev`,
+/// any built-in Linux Kubernetes kubelet root, or an optional configured
+/// `kubelet_root`.
+pub fn allowed_device_host_path(host_path: &str, extra_kubelet_root: Option<&str>) -> bool {
+    if clean_under_root(host_path, "/dev") {
+        return true;
+    }
+    if BUILTIN_KUBELET_ROOTS.iter().any(|r| clean_under_root(host_path, r)) {
+        return true;
+    }
+    extra_kubelet_root
+        .and_then(|r| valid_kubelet_root(r).ok())
+        .is_some_and(|r| clean_under_root(host_path, &r))
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl CriToml {
-    /// The text of the file, checked whole: top-level keys only (no
-    /// tables), each known and set once, `#` comments.
+    /// The text of the file, checked whole: top-level keys plus optional
+    /// `[[seccomp_trusted_root]]` tables, each known and set once, `#` comments.
     pub fn parse(text: &str) -> Result<CriToml, String> {
         let mut values: Vec<(String, Value)> = Vec::new();
+        let mut in_seccomp_table = false;
+        let mut root_entries: Vec<(Option<String>, Option<Vec<u32>>)> = Vec::new();
         for (n, line) in text.lines().enumerate() {
             let at = |why: String| format!("{CRI_TOML} line {}: {why}", n + 1);
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line.starts_with('[') {
-                return Err(at("tables are not read: put every key at the top level".into()));
+            if let Some(header) = line.strip_prefix('[') {
+                let parsed = header.strip_prefix('[').and_then(|t| t.split_once("]]")).and_then(|(t, rest)| {
+                    let rest = rest.trim();
+                    (rest.is_empty() || rest.starts_with('#')).then_some(t.trim())
+                });
+                if parsed == Some(TRUSTED_SECCOMP_TABLE) {
+                    in_seccomp_table = true;
+                    root_entries.push((None, None));
+                    continue;
+                }
+                return Err(at(format!("unknown table header {line:?} (only [[{TRUSTED_SECCOMP_TABLE}]] is read)")));
             }
             let Some((key, value)) = line.split_once('=') else { return Err(at("expected key = value".into())) };
             let key = key.trim();
+            if in_seccomp_table {
+                let entry = root_entries.last_mut().expect("table opened");
+                match key {
+                    "path" if entry.0.is_none() => {
+                        let raw = string_value(value.trim()).ok_or_else(|| at("path must be a quoted string without escapes".into()))?;
+                        let norm = valid_dir_path(TRUSTED_SECCOMP_TABLE, raw).map_err(at)?;
+                        entry.0 = Some(norm);
+                    }
+                    "owners" if entry.1.is_none() => {
+                        let list = parse_uid_list(value.trim()).ok_or_else(|| at("owners must be a list of uids, such as [0, 65535]".into()))?;
+                        entry.1 = Some(list);
+                    }
+                    "path" | "owners" => return Err(at(format!("{key} is set twice in [[{TRUSTED_SECCOMP_TABLE}]]"))),
+                    _ => return Err(at(format!("unknown key {key:?} in [[{TRUSTED_SECCOMP_TABLE}]]"))),
+                }
+                continue;
+            }
             let Some(&(_, kind)) = KEYS.iter().find(|(k, _)| *k == key) else {
                 let known: Vec<&str> = KEYS.iter().map(|(k, _)| *k).collect();
                 return Err(at(format!("unknown key {key:?} (known: {})", known.join(", "))));
@@ -81,11 +225,45 @@ impl CriToml {
             }
             let value = match kind {
                 Kind::Bool => bool_value(value.trim()).map(Value::Bool).ok_or_else(|| at(format!("{key} must be true or false")))?,
-                Kind::Str => string_value(value.trim()).map(|s| Value::Str(s.to_owned())).ok_or_else(|| at(format!("{key} must be a quoted string without escapes")))?,
+                Kind::Str => {
+                    let s = string_value(value.trim()).ok_or_else(|| at(format!("{key} must be a quoted string without escapes")))?;
+                    let norm = match key {
+                        "kubelet_root" => valid_kubelet_root(s).map_err(at)?,
+                        "seccomp_root" => valid_dir_path("seccomp_root", s).map_err(at)?,
+                        _ => s.to_owned(),
+                    };
+                    Value::Str(norm)
+                }
             };
             values.push((key.to_owned(), value));
         }
-        Ok(CriToml { values })
+
+        let explicit_seccomp = values.iter().find_map(|(k, v)| match v {
+            Value::Str(s) if k == "seccomp_root" => Some(s.as_str()),
+            _ => None,
+        });
+        let configured_kubelet = values.iter().find_map(|(k, v)| match v {
+            Value::Str(s) if k == "kubelet_root" => Some(s.as_str()),
+            _ => None,
+        });
+        let primary_seccomp = explicit_seccomp
+            .map(str::to_owned)
+            .or_else(|| configured_kubelet.map(|k| format!("{k}/seccomp")))
+            .unwrap_or_else(|| "/var/lib/kubelet/seccomp".to_owned());
+
+        let mut seen = vec![primary_seccomp];
+        let mut trusted_seccomp_roots = Vec::with_capacity(root_entries.len());
+        for (path, owners) in root_entries {
+            let path = path.ok_or_else(|| format!("{CRI_TOML}: a [[{TRUSTED_SECCOMP_TABLE}]] has no path"))?;
+            let owners = owners.ok_or_else(|| format!("{CRI_TOML}: [[{TRUSTED_SECCOMP_TABLE}]] {path:?} has no owners"))?;
+            if seen.iter().any(|p| p == &path) {
+                return Err(format!("{CRI_TOML}: {path} is listed twice"));
+            }
+            seen.push(path.clone());
+            trusted_seccomp_roots.push(TrustedSeccompRoot { path, owners });
+        }
+
+        Ok(CriToml { values, trusted_seccomp_roots })
     }
 
     /// `node = true`.
@@ -93,10 +271,21 @@ impl CriToml {
         self.values.iter().any(|(k, v)| k == "node" && *v == Value::Bool(true))
     }
 
-    /// A string key, if set: `seccomp_root`, for localhost seccomp profiles,
-    /// which read it here once they come; `cni_conf_dir` and `cni_bin_dirs`
-    /// (colon-separated), read by the daemon's CNI.
+    /// Configured custom kubelet root (normalized without trailing slash), if set.
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+    pub fn kubelet_root(&self) -> Option<&str> {
+        self.string("kubelet_root")
+    }
+
+    /// Parsed `[[seccomp_trusted_root]]` entries.
     #[cfg_attr(not(test), allow(dead_code))]
+    pub fn trusted_seccomp_roots(&self) -> &[TrustedSeccompRoot] {
+        &self.trusted_seccomp_roots
+    }
+
+    /// A string key, if set: `kubelet_root`, `seccomp_root`, `cni_conf_dir`,
+    /// or `cni_bin_dirs` (colon-separated).
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
     pub fn string(&self, key: &str) -> Option<&str> {
         self.values.iter().find_map(|(k, v)| match v {
             Value::Str(s) if k == key => Some(s.as_str()),
@@ -136,7 +325,20 @@ fn string_value(v: &str) -> Option<&str> {
 fn with_node(text: Option<&str>, on: bool) -> Result<Option<String>, String> {
     let text = text.unwrap_or_default();
     CriToml::parse(text)?;
-    let kept: Vec<&str> = text.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != "node" || l.trim_start().starts_with('#'))).collect();
+    let mut in_table = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for l in text.lines() {
+        let trimmed = l.trim();
+        if trimmed.starts_with('[') {
+            in_table = true;
+        }
+        let is_top_node = !in_table
+            && !trimmed.starts_with('#')
+            && trimmed.split_once('=').is_some_and(|(k, _)| k.trim() == "node");
+        if !is_top_node {
+            kept.push(l);
+        }
+    }
     let mut out = String::new();
     if on {
         out.push_str("node = true\n");
@@ -165,6 +367,15 @@ pub fn cri_toml() -> Result<&'static CriToml, String> {
 #[cfg(target_os = "linux")]
 pub fn node_mode() -> bool {
     cri_toml().is_ok_and(CriToml::node)
+}
+
+/// Configured `kubelet_root` when running in node mode, or `None`.
+pub fn kubelet_root() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if node_mode() {
+        return cri_toml().ok().and_then(CriToml::kubelet_root);
+    }
+    None
 }
 
 /// The cgroup of the unit a process runs in, from its `/proc/<pid>/cgroup`:
@@ -526,5 +737,91 @@ mod tests {
         let conf = include_str!("../../../packaging/linux/kiri.service.d/node.conf");
         let settings: Vec<&str> = conf.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).collect();
         assert_eq!(settings, ["[Service]", "KillMode=process", "RestartPreventExitStatus=78", "ManagedOOMPreference=omit"]);
+    }
+
+    #[test]
+    fn parses_seccomp_trusted_roots_and_kubelet_root() {
+        let spo = "\
+node = true
+kubelet_root = \"/mnt/kubelet/\"
+
+[[seccomp_trusted_root]] # Security Profiles Operator
+path = \"/var/lib/security-profiles-operator/\"
+owners = [0, 65535,] # operator daemon
+";
+        let c = CriToml::parse(spo).unwrap();
+        assert!(c.node());
+        assert_eq!(c.kubelet_root(), Some("/mnt/kubelet"));
+        assert_eq!(
+            c.trusted_seccomp_roots(),
+            &[TrustedSeccompRoot {
+                path: "/var/lib/security-profiles-operator".into(),
+                owners: vec![0, 65535],
+            }]
+        );
+
+        // with_node preserves [[seccomp_trusted_root]] and kubelet_root intact.
+        let disabled = with_node(Some(spo), false).unwrap().unwrap();
+        assert!(!CriToml::parse(&disabled).unwrap().node());
+        assert_eq!(CriToml::parse(&disabled).unwrap().kubelet_root(), Some("/mnt/kubelet"));
+        assert_eq!(CriToml::parse(&disabled).unwrap().trusted_seccomp_roots().len(), 1);
+        let reenabled = with_node(Some(&disabled), true).unwrap().unwrap();
+        assert!(CriToml::parse(&reenabled).unwrap().node());
+        assert_eq!(CriToml::parse(&reenabled).unwrap().trusted_seccomp_roots().len(), 1);
+
+        // Backwards compatibility: existing seccomp_root paths with interior `//`
+        // still parse cleanly (including when node = false), and error messages
+        // do not duplicate the CRI_TOML path prefix.
+        let compat = CriToml::parse("node = false\nseccomp_root = \"/var/lib//kubelet/seccomp\"\n").unwrap();
+        assert!(!compat.node());
+        assert_eq!(compat.string("seccomp_root"), Some("/var/lib//kubelet/seccomp"));
+        let err = CriToml::parse("kubelet_root = \"/dev\"").unwrap_err();
+        assert_eq!(err.matches(CRI_TOML).count(), 1, "error should not repeat CRI_TOML: {err}");
+
+        // Invalid kubelet_root, invalid trusted root tables, and duplicate paths fail fast.
+        for bad in [
+            "kubelet_root = \"/\"",
+            "kubelet_root = \"/dev\"",
+            "kubelet_root = \"/dev/kubelet\"",
+            "kubelet_root = \"/proc/kubelet\"",
+            "kubelet_root = \"/sys/kubelet\"",
+            "kubelet_root = \"/mnt/../etc\"",
+            "kubelet_root = \"/mnt//kubelet\"",
+            "kubelet_root = \"relative/path\"",
+            "seccomp_root = \"/\"",
+            "[[other_table]]\npath = \"/a\"\nowners = [0]",
+            "[[seccomp_trusted_root]] trailing\npath = \"/a\"\nowners = [0]",
+            "[[seccomp_trusted_root]]\npath = \"/a\"",
+            "[[seccomp_trusted_root]]\nowners = [0]",
+            "[[seccomp_trusted_root]]\npath = \"/a\"\nowners = []",
+            "[[seccomp_trusted_root]]\npath = \"/a\"\nowners = [0,,1]",
+            "[[seccomp_trusted_root]]\npath = \"/a\"\nowners = [+0]",
+            "[[seccomp_trusted_root]]\npath = \"/a\"\nowners = [4294967295]",
+            "[[seccomp_trusted_root]]\npath = \"/a\"\nowners = [0]\nnode = true",
+            "kubelet_root = \"/mnt/kubelet\"\n[[seccomp_trusted_root]]\npath = \"/mnt/kubelet/seccomp\"\nowners = [0]",
+            "[[seccomp_trusted_root]]\npath = \"/var/lib/kubelet/seccomp\"\nowners = [0]",
+            "[[seccomp_trusted_root]]\npath = \"/a\"\nowners = [0]\n[[seccomp_trusted_root]]\npath = \"/a/\"\nowners = [1]",
+        ] {
+            assert!(CriToml::parse(bad).is_err(), "{bad:?} parsed");
+        }
+
+        // allowed_device_host_path accepts all built-in distro roots and custom kubelet_root,
+        // while rejecting traversal, exact root paths, and forbidden custom roots.
+        for ok in [
+            "/dev/null",
+            "/var/lib/kubelet/plugins/csi/vol1",
+            "/var/lib/k0s/kubelet/plugins/csi/vol1",
+            "/var/lib/rancher/k3s/agent/kubelet/plugins/csi/vol1",
+            "/var/lib/rancher/rke2/agent/kubelet/plugins/csi/vol1",
+            "/var/snap/microk8s/common/var/lib/kubelet/plugins/csi/vol1",
+        ] {
+            assert!(allowed_device_host_path(ok, None), "{ok} should be allowed");
+        }
+        assert!(allowed_device_host_path("/mnt/kubelet/plugins/csi/vol1", Some("/mnt/kubelet")));
+        assert!(!allowed_device_host_path("/mnt/kubelet/plugins/csi/vol1", None));
+        assert!(!allowed_device_host_path("/mnt/kubelet/", Some("/mnt/kubelet")));
+        assert!(!allowed_device_host_path("/mnt/kubelet/../dev/sda", Some("/mnt/kubelet")));
+        assert!(!allowed_device_host_path("/etc/passwd", Some("/")));
+        assert!(!allowed_device_host_path("/proc/1/mem", Some("/proc")));
     }
 }

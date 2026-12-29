@@ -276,6 +276,7 @@ impl Guest {
             kernel: PathBuf::new(),
             initrd: agent_binary(),
             initrd_fd: pinned_agent_fd().ok(),
+            kubelet_root: crate::node::kubelet_root().map(PathBuf::from),
             // On a node, kiri-init's only view of node mode (design D, N5).
             cmdline: {
                 let mut parts = Vec::new();

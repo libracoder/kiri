@@ -275,3 +275,96 @@ fn cri_toml_names_the_dirs() {
     let s = Settings::new(|_| None, toml.string("cni_conf_dir"), toml.string("cni_bin_dirs"));
     assert_eq!((s.conf_dir, s.bin_dirs), (PathBuf::from("/var/lib/rancher/k3s/agent/etc/cni/net.d"), vec![PathBuf::from("/var/lib/rancher/k3s/data/current/bin")]));
 }
+
+#[test]
+fn aws_vpc_cni_cilium_chaining_and_mid_chain_binary_upgrade() {
+    use std::os::unix::fs::MetadataExt;
+    // Matches Cilium v1.20 AWS VPC CNI chaining: Cilium reads 10-aws.conflist,
+    // appends cilium-cni at the end, and writes 05-cilium.conflist (which sorts
+    // ahead of 10-aws.conflist in /etc/cni/net.d).
+    const AWS_BASE: &str = r#"{
+        "cniVersion": "0.4.0",
+        "name": "aws-cni",
+        "plugins": [
+            {"type": "aws-cni", "vethPrefix": "eni", "mtu": "9001"},
+            {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}
+        ]
+    }"#;
+    const CILIUM_AWS_CHAIN: &str = r#"{
+        "cniVersion": "0.4.0",
+        "name": "aws-cni",
+        "disableCheck": true,
+        "plugins": [
+            {"type": "aws-cni", "vethPrefix": "eni", "mtu": "9001"},
+            {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true},
+            {"type": "cilium-cni", "chaining-mode": "aws-cni"}
+        ]
+    }"#;
+    let n = Node::new("aws-cilium-chain");
+    n.file("etc/cni/net.d/10-aws.conflist", AWS_BASE, 0o644);
+    n.file("etc/cni/net.d/05-cilium.conflist", CILIUM_AWS_CHAIN, 0o644);
+    let aws_script = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"cniVersion\":\"0.4.0\",\"interfaces\":[{\"name\":\"eth0\",\"sandbox\":\"/proc/1/ns/net\"}],\"ips\":[{\"version\":\"4\",\"interface\":0,\"address\":\"10.0.1.42/32\"}]}'\n";
+    let portmap_script = "#!/bin/sh\nin=$(cat)\ncase \"$in\" in *'\"prevResult\"'*'\"10.0.1.42/32\"'*);; *) echo 'missing prevResult' >&2; exit 1;; esac\ncase \"$in\" in *'\"portMappings\"'*);; *) echo 'missing portMappings' >&2; exit 1;; esac\nprintf '%s' '{\"cniVersion\":\"0.4.0\",\"interfaces\":[{\"name\":\"eth0\",\"sandbox\":\"/proc/1/ns/net\"}],\"ips\":[{\"version\":\"4\",\"interface\":0,\"address\":\"10.0.1.42/32\"}]}'\n";
+    let cilium_script = "#!/bin/sh\nin=$(cat)\ncase \"$in\" in *'\"prevResult\"'*'\"10.0.1.42/32\"'*);; *) echo 'missing prevResult' >&2; exit 1;; esac\ncase \"$in\" in *'\"chaining-mode\":\"aws-cni\"'*);; *) echo 'missing chaining-mode' >&2; exit 1;; esac\nprintf '%s' '{\"cniVersion\":\"0.4.0\",\"interfaces\":[{\"name\":\"eth0\",\"sandbox\":\"/proc/1/ns/net\"}],\"ips\":[{\"version\":\"4\",\"interface\":0,\"address\":\"10.0.1.42/32\"}]}'\n";
+    n.file("opt/cni/bin/aws-cni", aws_script, 0o755);
+    n.file("opt/cni/bin/portmap", portmap_script, 0o755);
+    n.file("opt/cni/bin/cilium-cni", cilium_script, 0o755);
+    let cni = n.cni("etc/cni/net.d", &["opt/cni/bin"]);
+
+    // 05-cilium.conflist wins over 10-aws.conflist with aws-cni -> portmap -> cilium-cni order.
+    let net1 = cni.network().unwrap();
+    assert!(net1.conf.file.ends_with("05-cilium.conflist"));
+    assert_eq!(net1.conf.name, "aws-cni");
+    assert_eq!(net1.conf.version, "0.4.0");
+    assert!(net1.conf.disable_check);
+    assert_eq!(kinds(&net1), ["aws-cni", "portmap", "cilium-cni"]);
+    let cilium_ino1 = net1.plugins[2].file.metadata().unwrap().ino();
+
+    // Verify chained stdin payloads (runtimeConfig filtering + prevResult forwarding) on all platforms.
+    let aws_out = result::RawResult::from_bytes(
+        br#"{"cniVersion":"0.4.0","interfaces":[{"name":"eth0","sandbox":"/proc/1/ns/net"}],"ips":[{"version":"4","interface":0,"address":"10.0.1.42/32"}]}"#.to_vec(),
+    )
+    .unwrap();
+    let rc = serde_json::json!({"portMappings": [{"hostPort": 8080, "containerPort": 80, "protocol": "tcp"}]});
+    let portmap_in: serde_json::Value = serde_json::from_slice(
+        &verbs::build_plugin_stdin(&net1.conf.name, net1.conf.version, &net1.conf.plugins[1].conf, &rc, Some(&aws_out), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(portmap_in["prevResult"]["ips"][0]["address"], "10.0.1.42/32");
+    assert_eq!(portmap_in["runtimeConfig"]["portMappings"][0]["hostPort"], 8080);
+    let cilium_in: serde_json::Value = serde_json::from_slice(
+        &verbs::build_plugin_stdin(&net1.conf.name, net1.conf.version, &net1.conf.plugins[2].conf, &rc, Some(&aws_out), None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cilium_in["chaining-mode"], "aws-cni");
+    assert_eq!(cilium_in["prevResult"]["ips"][0]["address"], "10.0.1.42/32");
+    assert!(cilium_in.get("runtimeConfig").is_none());
+
+    // On Linux, execute the full 3-plugin ADD chain and verify /32 ENI IP extraction.
+    #[cfg(target_os = "linux")]
+    {
+        let raw = verbs::add(
+            &cni.runner,
+            &net1,
+            &cni.settings.bin_dirs,
+            &verbs::AddRequest {
+                container_id: "a".repeat(64),
+                netns: "/proc/self/ns/net".into(),
+                ifname: "eth0".into(),
+                cni_args: "IgnoreUnknown=1;K8S_POD_NAME=web;K8S_POD_NAMESPACE=default".into(),
+                runtime_config: rc,
+            },
+            None,
+        )
+        .unwrap();
+        let ips = raw.select_ips("eth0").unwrap();
+        assert_eq!(ips.primary.as_deref(), Some("10.0.1.42"));
+    }
+
+    // Upgrading cilium-cni in place reloads the chain without modifying 05-cilium.conflist.
+    let staged = n.file("opt/cni/bin/.cilium-cni.new", &format!("{cilium_script}# v2\n"), 0o755);
+    fs::rename(&staged, &net1.plugins[2].path).unwrap();
+    let net2 = cni.network().unwrap();
+    assert!(!Arc::ptr_eq(&net1, &net2));
+    assert_ne!(net2.plugins[2].file.metadata().unwrap().ino(), cilium_ino1);
+}

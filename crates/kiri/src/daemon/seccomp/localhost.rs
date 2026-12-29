@@ -5,8 +5,8 @@
 //! containerd and CRI-O read that file wherever it is. Kiri reads it only
 //! from a root that `/etc/kiri/cri.toml` trusts:
 //!
-//! - `seccomp_root`, by default the kubelet's `/var/lib/kubelet/seccomp`
-//!   (set it where the kubelet's `--root-dir` is elsewhere). Only root may
+//! - `seccomp_root`, by default `<kubelet_root>/seccomp` (or
+//!   `/var/lib/kubelet/seccomp` when `kubelet_root` is unset). Only root may
 //!   own what is in it.
 //! - each `[[seccomp_trusted_root]]`, with the uids that may own what is in
 //!   it. There are none unless they are listed.
@@ -86,10 +86,10 @@ pub struct Root {
 }
 
 /// The roots the text of `cri.toml` gives (`None`: there is no file):
-/// `seccomp_root` (or [`DEFAULT_ROOT`]) first, owned by root, then each
-/// `[[seccomp_trusted_root]]`. Only those keys are read here, each value on
-/// its line: a path as a TOML string without escapes, owners as a list of
-/// uids. Anything else about them is an error.
+/// `seccomp_root` (or `<kubelet_root>/seccomp`, or [`DEFAULT_ROOT`]) first,
+/// owned by root, then each `[[seccomp_trusted_root]]`. Only those keys are
+/// read here, each value on its line: a path as a TOML string without escapes,
+/// owners as a list of uids. Anything else about them is an error.
 pub fn config_from(toml: Option<&str>) -> Result<Vec<Root>, String> {
     #[derive(PartialEq)]
     enum At {
@@ -99,6 +99,7 @@ pub fn config_from(toml: Option<&str>) -> Result<Vec<Root>, String> {
     }
     let mut at = At::Top;
     let mut root = None;
+    let mut kubelet_root = None;
     let mut extra: Vec<(Option<&str>, Option<Vec<u32>>)> = Vec::new();
     for (n, line) in toml.unwrap_or_default().lines().enumerate() {
         let line = line.trim();
@@ -107,12 +108,17 @@ pub fn config_from(toml: Option<&str>) -> Result<Vec<Root>, String> {
             continue;
         }
         if let Some(header) = line.strip_prefix('[') {
-            let table = header.strip_prefix('[').and_then(|t| t.split_once("]]")).map(|(t, _)| t.trim());
-            at = if table == Some(TRUSTED) {
-                extra.push((None, None));
-                At::Trusted
-            } else {
-                At::Other
+            let split = header.strip_prefix('[').and_then(|t| t.split_once("]]"));
+            at = match split {
+                Some((t, rest)) if t.trim() == TRUSTED => {
+                    let rest = rest.trim();
+                    if !(rest.is_empty() || rest.starts_with('#')) {
+                        return Err(bad(format!("unexpected text after [[{TRUSTED}]]")));
+                    }
+                    extra.push((None, None));
+                    At::Trusted
+                }
+                _ => At::Other,
             };
             continue;
         }
@@ -130,19 +136,35 @@ pub fn config_from(toml: Option<&str>) -> Result<Vec<Root>, String> {
                 }
                 root = Some(string(value).ok_or_else(|| bad("seccomp_root must be a quoted path without escapes".into()))?);
             }
+            At::Top if key == "kubelet_root" => {
+                if kubelet_root.is_some() {
+                    return Err(bad("kubelet_root is set twice".into()));
+                }
+                kubelet_root = Some(string(value).ok_or_else(|| bad("kubelet_root must be a quoted path without escapes".into()))?);
+            }
             At::Top | At::Other => {}
             At::Trusted => {
                 let e = extra.last_mut().expect("a table was opened");
                 match key {
                     "path" if e.0.is_none() => e.0 = Some(string(value).ok_or_else(|| bad("path must be a quoted path without escapes".into()))?),
-                    "owners" if e.1.is_none() => e.1 = Some(uids(value).ok_or_else(|| bad("owners must be a list of uids, such as [0, 65535]".into()))?),
+                    "owners" if e.1.is_none() => e.1 = Some(crate::node::parse_uid_list(value).ok_or_else(|| bad("owners must be a list of uids, such as [0, 65535]".into()))?),
                     "path" | "owners" => return Err(bad(format!("{key} is set twice"))),
                     k => return Err(bad(format!("unknown key {k:?} in [[{TRUSTED}]]"))),
                 }
             }
         }
     }
-    let mut roots = vec![Root { path: dir("seccomp_root", root.unwrap_or(DEFAULT_ROOT))?, owners: vec![0] }];
+    let validated_kubelet = kubelet_root
+        .map(|k| crate::node::valid_kubelet_root(k).map_err(|e| format!("{CONFIG}: {e}")))
+        .transpose()?;
+    let primary = match root {
+        Some(r) => dir("seccomp_root", r)?,
+        None => match validated_kubelet {
+            Some(k) => format!("{k}/seccomp"),
+            None => DEFAULT_ROOT.to_owned(),
+        },
+    };
+    let mut roots = vec![Root { path: primary, owners: vec![0] }];
     for (path, owners) in extra {
         let path = path.ok_or_else(|| format!("{CONFIG}: a [[{TRUSTED}]] has no path"))?;
         let owners = owners.ok_or_else(|| format!("{CONFIG}: [[{TRUSTED}]] {path:?} has no owners"))?;
@@ -157,14 +179,7 @@ pub fn config_from(toml: Option<&str>) -> Result<Vec<Root>, String> {
 
 /// A root as written: absolute, without `.` or `..`, and not `/`.
 fn dir(key: &str, p: &str) -> Result<String, String> {
-    if !p.starts_with('/') || p.contains('\0') || p.split('/').any(|c| c == "." || c == "..") {
-        return Err(format!("{CONFIG}: {key} {p:?} must be an absolute path without . or .."));
-    }
-    let trimmed = p.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(format!("{CONFIG}: {key} must not be /: profiles are read only from a directory kept for them"));
-    }
-    Ok(trimmed.to_owned())
+    crate::node::valid_dir_path(key, p).map_err(|e| format!("{CONFIG}: {e}"))
 }
 
 /// A TOML basic ("...") or literal ('...') string with nothing after it
@@ -175,18 +190,6 @@ fn string(v: &str) -> Option<&str> {
     let s = &v[1..end];
     let rest = v[end + 1..].trim();
     (!(q == '"' && s.contains('\\')) && (rest.is_empty() || rest.starts_with('#'))).then_some(s)
-}
-
-/// A one-line TOML list of uids, not empty, with nothing after it but a
-/// comment.
-fn uids(v: &str) -> Option<Vec<u32>> {
-    let (list, rest) = v.strip_prefix('[')?.split_once(']')?;
-    let rest = rest.trim();
-    if !(rest.is_empty() || rest.starts_with('#')) {
-        return None;
-    }
-    let ids: Option<Vec<u32>> = list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| s.parse::<u32>().ok().filter(|u| *u != u32::MAX)).collect();
-    ids.filter(|l| !l.is_empty())
 }
 
 /// The roots in `cri.toml`, read now; no file gives the defaults.
@@ -502,6 +505,14 @@ mod tests {
         assert_eq!(only(two).unwrap(), [root(DEFAULT_ROOT, &[0]), root("/a", &[7]), root("/b", &[0])]);
         // A key in another table is not the top-level one.
         assert_eq!(only("[cni]\nseccomp_root = \"/x\"\n").unwrap(), [root(DEFAULT_ROOT, &[0])]);
+        // kubelet_root defaults seccomp_root to <kubelet_root>/seccomp unless seccomp_root is explicit.
+        assert_eq!(only("node = true\nkubelet_root = \"/var/lib/k0s/kubelet/\"\n").unwrap(), [root("/var/lib/k0s/kubelet/seccomp", &[0])]);
+        assert_eq!(
+            only("kubelet_root = \"/mnt/kubelet\"\nseccomp_root = \"/etc/kiri/seccomp\"\n").unwrap(),
+            [root("/etc/kiri/seccomp", &[0])]
+        );
+        // Backwards compatibility: existing seccomp_root with interior `//` remains accepted.
+        assert_eq!(only("seccomp_root = \"/var/lib//kubelet/seccomp\"\n").unwrap(), [root("/var/lib//kubelet/seccomp", &[0])]);
         let t = |body: &str| format!("[[seccomp_trusted_root]]\n{body}");
         for bad in [
             "seccomp_root = /x".to_owned(),
@@ -510,6 +521,15 @@ mod tests {
             "seccomp_root = \"/a\\\\b\"".into(),
             "seccomp_root = \"/a\" b".into(),
             "seccomp_root = \"/a\nseccomp_root = \"/b\"".into(),
+            "kubelet_root = \"/\"".into(),
+            "kubelet_root = \"/dev\"".into(),
+            "kubelet_root = \"/dev/kubelet\"".into(),
+            "kubelet_root = \"/proc/kubelet\"".into(),
+            "kubelet_root = \"/sys/kubelet\"".into(),
+            "kubelet_root = \"/mnt//kubelet\"".into(),
+            "kubelet_root = \"/mnt/a\"\nkubelet_root = \"/mnt/b\"".into(),
+            "kubelet_root = \"/mnt/kubelet\"\n[[seccomp_trusted_root]]\npath = \"/mnt/kubelet/seccomp\"\nowners = [0]".into(),
+            "[[seccomp_trusted_root]] garbage\npath = \"/a\"\nowners = [0]".into(),
             // `/` is never a root.
             "seccomp_root = \"/\"".into(),
             "seccomp_root = \"//\"".into(),
@@ -517,6 +537,8 @@ mod tests {
             t("path = \"/a\""),
             t("owners = [0]"),
             t("path = \"/a\"\nowners = []"),
+            t("path = \"/a\"\nowners = [0,,1]"),
+            t("path = \"/a\"\nowners = [+0]"),
             t("path = \"/a\"\nowners = [-1]"),
             t("path = \"/a\"\nowners = [4294967295]"),
             t("path = \"/a\"\nowners = 0"),

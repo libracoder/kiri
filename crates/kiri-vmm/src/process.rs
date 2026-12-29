@@ -28,6 +28,9 @@ pub struct Config {
     /// (design.md K1, Piece 3k-4): executed via `/proc/self/fd/<n>` so an
     /// upgrade replacing the on-disk file still launches the daemon's own inode.
     pub initrd_fd: Option<OwnedFd>,
+    /// Optional custom kubelet root from `/etc/kiri/cri.toml` (`kubelet_root`),
+    /// forwarded to `kiri-init` as `KIRI_KUBELET_ROOT` for CSI raw block devices.
+    pub kubelet_root: Option<PathBuf>,
     pub cmdline: String,
     pub console: Option<OwnedFd>,
     pub agent_port: u32,
@@ -282,6 +285,11 @@ impl Vm {
             cmd.env("KIRI_AGENT_DATA", data);
         } else {
             cmd.env_remove("KIRI_AGENT_DATA");
+        }
+        if let Some(root) = &cfg.kubelet_root {
+            cmd.env("KIRI_KUBELET_ROOT", root);
+        } else {
+            cmd.env_remove("KIRI_KUBELET_ROOT");
         }
         if let Some(fd) = cfg.console {
             cmd.stderr(std::process::Stdio::from(fd.try_clone()?)).stdout(std::process::Stdio::from(fd));
