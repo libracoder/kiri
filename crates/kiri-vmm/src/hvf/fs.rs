@@ -14,7 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::Share;
@@ -69,7 +69,15 @@ const FUSE_BIG_WRITES: u32 = 1 << 5;
 const FUSE_DONT_MASK: u32 = 1 << 6;
 const FUSE_DO_READDIRPLUS: u32 = 1 << 13;
 const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
+const FUSE_PARALLEL_DIROPS: u32 = 1 << 18;
 const FUSE_MAX_PAGES: u32 = 1 << 22;
+const FUSE_CACHE_SYMLINKS: u32 = 1 << 23;
+
+/// Internal error sentinel returned only on the synchronous HVC direct path
+/// when a request must fall back to the async virtqueue pool before any host
+/// side effect occurs (e.g. `FUSE_CREATE(O_TRUNC)` hitting an existing file,
+/// or a directory larger than one `getattrlistbulk(2)` batch).
+const DIRECT_DECLINE_ERR: i32 = i32::MAX;
 
 // FUSE setattr valid bits
 const FATTR_MODE: u32 = 1 << 0;
@@ -214,6 +222,53 @@ fn path_components_ascii_lower(p: &Path) -> Vec<(Vec<u8>, bool)> {
     out
 }
 
+fn comps_match_prefix(a: &[(Vec<u8>, bool)], b: &[(Vec<u8>, bool)]) -> bool {
+    let n = a.len().min(b.len());
+    a[..n]
+        .iter()
+        .zip(&b[..n])
+        .all(|((ac, aa), (bc, ba))| if *aa && *ba { ac == bc } else { true })
+}
+
+/// Zero-allocation fast pre-filter: true only when at least one active
+/// submount could possibly equal, contain, or sit underneath a share root
+/// whose canonical path components are `root_comps`.
+fn root_has_candidate_submount(
+    root_mnton: Option<&Path>,
+    root_comps: &[(Vec<u8>, bool)],
+    submounts: &[SubmountEntry],
+) -> bool {
+    submounts.iter().any(|sm| {
+        if root_mnton.is_some_and(|rm| rm == sm.mnton.as_path()) || sm.components_lower.is_empty() {
+            return false;
+        }
+        comps_match_prefix(&sm.components_lower, root_comps)
+    })
+}
+
+/// True when `candidate` equals, sits underneath, OR is an ancestor of any
+/// active mountpoint other than `root_mnton` (used before inline directory
+/// listings so a listing never crosses into a child submount).
+fn path_touches_or_contains_submount(
+    root_mnton: Option<&Path>,
+    candidate: &Path,
+    submounts: &[SubmountEntry],
+) -> bool {
+    if submounts.is_empty() {
+        return false;
+    }
+    let cand_comps = path_components_ascii_lower(candidate);
+    for sm in submounts {
+        if root_mnton.is_some_and(|rm| rm == sm.mnton.as_path()) || sm.components_lower.is_empty() {
+            continue;
+        }
+        if comps_match_prefix(&sm.components_lower, &cand_comps) {
+            return true;
+        }
+    }
+    false
+}
+
 /// True when `candidate` equals or sits underneath any active mountpoint other
 /// than the share root's own mountpoint (`root_mnton`). Pure-ASCII components
 /// are compared case-insensitively; if either the mountpoint component or the
@@ -238,10 +293,87 @@ fn path_touches_submount(
         if n == 0 || cand_comps.len() < n {
             continue;
         }
-        let matches = sm.components_lower.iter().zip(&cand_comps[..n]).all(|((sc, sc_ascii), (cc, cc_ascii))| {
-            if *sc_ascii && *cc_ascii { sc == cc } else { true }
-        });
-        if matches {
+        if comps_match_prefix(&sm.components_lower, &cand_comps[..n]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn os_comp_eq_lower_or_non_ascii(os: &OsStr, sm_lower: &[u8], sm_is_ascii: bool) -> bool {
+    if !sm_is_ascii {
+        return true;
+    }
+    let bytes = os.as_bytes();
+    if bytes.iter().any(|&b| b >= 0x80) {
+        return true;
+    }
+    bytes.len() == sm_lower.len() && bytes.iter().zip(sm_lower).all(|(&b, &s)| b.to_ascii_lowercase() == s)
+}
+
+/// Zero-allocation submount check over `(base_comps, rel, child)`.
+/// Matches `path_touches_submount` (and `path_touches_or_contains_submount`
+/// when `check_descendants` is true) with identical ASCII case-folding and
+/// conservative Unicode non-ASCII semantics, without allocating `PathBuf` or
+/// component vectors on the hot HVC direct path.
+fn path_parts_touch_submount(
+    root_mnton: Option<&Path>,
+    base_comps: &[(Vec<u8>, bool)],
+    rel: &Path,
+    child: Option<&OsStr>,
+    submounts: &[SubmountEntry],
+    check_descendants: bool,
+) -> bool {
+    if submounts.is_empty() {
+        return false;
+    }
+    for sm in submounts {
+        if root_mnton.is_some_and(|rm| rm == sm.mnton.as_path()) || sm.components_lower.is_empty() {
+            continue;
+        }
+        let n = sm.components_lower.len();
+        let mut idx = 0usize;
+        let mut mismatch = false;
+        for (bc, ba) in base_comps {
+            if idx >= n {
+                break;
+            }
+            let (sc, sa) = &sm.components_lower[idx];
+            if *sa && *ba && sc != bc {
+                mismatch = true;
+                break;
+            }
+            idx += 1;
+        }
+        if mismatch {
+            continue;
+        }
+        for comp in rel.components() {
+            if let std::path::Component::Normal(os) = comp {
+                if idx >= n {
+                    break;
+                }
+                let (sc, sa) = &sm.components_lower[idx];
+                if !os_comp_eq_lower_or_non_ascii(os, sc, *sa) {
+                    mismatch = true;
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        if mismatch {
+            continue;
+        }
+        if let Some(os) = child
+            && idx < n
+        {
+            let (sc, sa) = &sm.components_lower[idx];
+            if !os_comp_eq_lower_or_non_ascii(os, sc, *sa) {
+                continue;
+            }
+            idx += 1;
+        }
+        if idx >= n || check_descendants {
             return true;
         }
     }
@@ -249,14 +381,20 @@ fn path_touches_submount(
 }
 
 /// Returns a cached snapshot (1 s TTL) of active macOS mountpoints other than
-/// `/`, gathered via non-blocking `getfsstat(MNT_NOWAIT)`. Used by
-/// `is_direct_safe` to decline nodes or child paths that equal or sit under a
-/// submount before `fstatat(2)` or `openat(2)` can cross into a hung mount.
+/// `/`, gathered via non-blocking `getfsstat(MNT_NOWAIT)`. Uses an `RwLock` so
+/// concurrent vCPUs on the HVC direct path share read access with no mutex
+/// contention.
 fn cached_submounts() -> Arc<Vec<SubmountEntry>> {
-    static CACHE: OnceLock<Mutex<(Instant, Arc<Vec<SubmountEntry>>)>> = OnceLock::new();
+    static CACHE: OnceLock<RwLock<(Instant, Arc<Vec<SubmountEntry>>)>> = OnceLock::new();
     const TTL: Duration = Duration::from_secs(1);
-    let mu = CACHE.get_or_init(|| Mutex::new((Instant::now() - TTL * 2, Arc::new(Vec::new()))));
-    let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+    let rw = CACHE.get_or_init(|| RwLock::new((Instant::now() - TTL * 2, Arc::new(Vec::new()))));
+    {
+        let guard = rw.read().unwrap_or_else(|e| e.into_inner());
+        if guard.0.elapsed() < TTL {
+            return Arc::clone(&guard.1);
+        }
+    }
+    let mut guard = rw.write().unwrap_or_else(|e| e.into_inner());
     if guard.0.elapsed() < TTL {
         return Arc::clone(&guard.1);
     }
@@ -753,14 +891,19 @@ fn fd_canonical_path(fd: libc::c_int) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(&buf[..nul])))
 }
 
+const MUT_GEN_STRIPES: usize = 256;
+
 struct ShareRoot {
     name: String,
     dir: PathBuf,
     ino: u64,
-    opened: Mutex<Option<OpenedRoot>>,
+    opened: RwLock<Option<OpenedRoot>>,
     /// Canonical host path populated once the root fd is opened (lock-free
     /// access for submount checks on the direct HVC path).
     canonical_dir: OnceLock<PathBuf>,
+    /// Pre-split ASCII-lowercased components of `canonical_dir` for zero-alloc
+    /// submount pre-filtering on the direct HVC path.
+    canonical_comps: OnceLock<Vec<(Vec<u8>, bool)>>,
     /// Mountpoint (`f_mntonname`) of the root's own APFS volume, so submount
     /// checks distinguish nested mounts from the root's own volume.
     root_mnton: OnceLock<PathBuf>,
@@ -772,10 +915,11 @@ struct ShareRoot {
     /// and to even after the cache update completes. Only renames advance this
     /// counter so unrelated creates/unlinks never look like directory moves.
     ns_gen: AtomicU64,
-    /// Per-root namespace mutation counter: bumped on creates, unlinks, rmdirs,
-    /// links, symlinks, and renames so `READDIRPLUS` and `LOOKUP` detect
-    /// unlink+recreate races without interfering with rename parity.
-    mut_gen: AtomicU64,
+    /// Sharded per-parent-directory mutation counters: bumped on creates,
+    /// unlinks, rmdirs, links, symlinks, and renames in a parent directory so
+    /// `READDIRPLUS` and `LOOKUP` detect same-directory races without false
+    /// conflicts across unrelated directories on multi-vCPU workloads.
+    mut_gen: Box<[AtomicU64; MUT_GEN_STRIPES]>,
     /// Leaf condvar signaled when `ns_gen` transitions back to even so concurrent
     /// lookups/stats that hit an in-flight rename wake immediately without spinning.
     ns_wait: (Mutex<()>, Condvar),
@@ -785,6 +929,16 @@ struct ShareRoot {
 }
 
 impl ShareRoot {
+    #[inline]
+    fn load_mut_gen(&self, parent_nodeid: u64) -> u64 {
+        self.mut_gen[(parent_nodeid as usize) & (MUT_GEN_STRIPES - 1)].load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_mut_gen(&self, parent_nodeid: u64) {
+        self.mut_gen[(parent_nodeid as usize) & (MUT_GEN_STRIPES - 1)].fetch_add(1, Ordering::AcqRel);
+    }
+
     fn wait_ns_even(&self, max_wait: Duration) {
         if (self.ns_gen.load(Ordering::Acquire) & 1) == 0 {
             return;
@@ -1283,7 +1437,7 @@ pub struct VirtioFs {
     tag: [u8; 36],
     roots: Vec<ShareRoot>,
     primary_dev: Option<libc::dev_t>,
-    state: Mutex<FsState>,
+    state: RwLock<FsState>,
     closing: AtomicBool,
     max_open_files: usize,
     max_open_dirs: usize,
@@ -1357,7 +1511,9 @@ impl VirtioFs {
                 .and_then(|o| o.direct_apfs.then_some(o.dev).flatten())
                 .map_or(0, |d| (1u64 << 63) | u64::from(d as u32));
             let canonical_cell = OnceLock::new();
+            let canonical_comps_cell = OnceLock::new();
             if let Some(p) = opened.as_ref().and_then(|o| o.canonical_dir.clone()) {
+                let _ = canonical_comps_cell.set(path_components_ascii_lower(&p));
                 let _ = canonical_cell.set(p);
             }
             let mnton_cell = OnceLock::new();
@@ -1368,12 +1524,13 @@ impl VirtioFs {
                 name: d.name,
                 dir: d.dir,
                 ino,
-                opened: Mutex::new(opened),
+                opened: RwLock::new(opened),
                 canonical_dir: canonical_cell,
+                canonical_comps: canonical_comps_cell,
                 root_mnton: mnton_cell,
                 apfs_root_dev: AtomicU64::new(root_apfs_tag),
                 ns_gen: AtomicU64::new(0),
-                mut_gen: AtomicU64::new(0),
+                mut_gen: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
                 ns_wait: (Mutex::new(()), Condvar::new()),
                 rename_mu: Mutex::new(()),
             });
@@ -1383,7 +1540,7 @@ impl VirtioFs {
             tag,
             roots,
             primary_dev,
-            state: Mutex::new(FsState {
+            state: RwLock::new(FsState {
                 epoch: 0,
                 inodes,
                 host_to_ino,
@@ -1413,8 +1570,12 @@ impl VirtioFs {
         self
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, FsState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> std::sync::RwLockWriteGuard<'_, FsState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn state_read(&self) -> std::sync::RwLockReadGuard<'_, FsState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Stable guest `st_ino` / `d_ino` derived from host `(st_dev, st_ino)` so
@@ -1441,7 +1602,7 @@ impl VirtioFs {
             return Err(LINUX_EIO);
         }
         let r = self.roots.get(root_idx).ok_or(LINUX_ENOENT)?;
-        if let Some(o) = r.opened.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(o) = r.opened.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok((Arc::clone(&o.fd), o.canonical_dir.clone()));
         }
         let cs = cstr_path(&r.dir)?;
@@ -1456,7 +1617,7 @@ impl VirtioFs {
         let mnton = fd_local_nonremovable_apfs_mnton(fd);
         let direct_apfs = mnton.is_some() && canonical_dir.as_deref().is_some_and(path_eligible_for_direct_root);
         let opened_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        let mut slot = r.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = r.opened.write().unwrap_or_else(|e| e.into_inner());
         if self.closing.load(Ordering::Acquire) {
             // Do not repopulate `r.opened` once VM teardown has begun.
             return Err(LINUX_EIO);
@@ -1465,6 +1626,7 @@ impl VirtioFs {
             Ok((Arc::clone(&existing.fd), existing.canonical_dir.clone()))
         } else {
             if let Some(ref p) = canonical_dir {
+                let _ = r.canonical_comps.set(path_components_ascii_lower(p));
                 let _ = r.canonical_dir.set(p.clone());
             }
             if let Some(m) = mnton {
@@ -1502,7 +1664,7 @@ impl VirtioFs {
             drained
         };
         for r in &self.roots {
-            let mut slot = r.opened.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = r.opened.write().unwrap_or_else(|e| e.into_inner());
             r.apfs_root_dev.store(0, Ordering::Release);
             if let Some(o) = slot.take() {
                 out.push(o.fd);
@@ -1546,7 +1708,7 @@ impl VirtioFs {
         let max_attempts = if wait_on_rename { 16 } else { 1 };
         for _attempt in 0..max_attempts {
             let (aliases, host_key) = {
-                let st = self.state();
+                let st = self.state_read();
                 if st.epoch != req_epoch {
                     return Err(LINUX_ESTALE);
                 }
@@ -1670,7 +1832,7 @@ impl VirtioFs {
         let mut best_err: Option<i32> = None;
         for _attempt in 0..16 {
             let (aliases, host_key) = {
-                let st = self.state();
+                let st = self.state_read();
                 if st.epoch != req_epoch {
                     return Err(LINUX_ESTALE);
                 }
@@ -1750,7 +1912,7 @@ impl VirtioFs {
         };
         for _attempt in 0..16 {
             let (aliases, host_key) = {
-                let st = self.state();
+                let st = self.state_read();
                 if st.epoch != req_epoch {
                     return Err(LINUX_ESTALE);
                 }
@@ -1926,7 +2088,7 @@ impl VirtioFs {
         let mut best_err: Option<i32> = None;
         for _attempt in 0..16 {
             let (aliases, host_key) = {
-                let st = self.state();
+                let st = self.state_read();
                 if st.epoch != req_epoch {
                     return Err(LINUX_ESTALE);
                 }
@@ -2025,6 +2187,7 @@ impl VirtioFs {
         root_idx: usize,
         dir_rel: &Path,
         plus: bool,
+        direct: bool,
         entries: &mut Vec<DirEntrySnap>,
     ) -> Result<bool, i32> {
         let mut al = if plus {
@@ -2074,6 +2237,7 @@ impl VirtioFs {
         };
 
         let initial_entries = entries.len();
+        let mut batches = 0usize;
 
         BULK_READDIR_BUF.with(|cell| {
             let mut raw_buf = cell.borrow_mut();
@@ -2104,6 +2268,14 @@ impl VirtioFs {
                 if count == 0 {
                     return Ok(true);
                 }
+                // On the synchronous HVC direct path, allow only small
+                // directories that fit in a single 64 KiB `getattrlistbulk(2)`
+                // buffer; larger directories decline cleanly to the async pool.
+                if direct && batches >= 1 {
+                    entries.truncate(initial_entries);
+                    return Err(DIRECT_DECLINE_ERR);
+                }
+                batches += 1;
 
                 // SAFETY: `raw_buf` is initialized with `BULK_READDIR_BUF_BYTES` bytes.
                 let buf: &[u8] =
@@ -2387,6 +2559,10 @@ impl VirtioFs {
                     let is_msdos_empty = file_id == Some(MSDOSFS_FILENO_EMPTY);
 
                     if entry_err != 0 || is_special_dir || is_msdos_empty {
+                        if direct {
+                            entries.truncate(initial_entries);
+                            return Err(DIRECT_DECLINE_ERR);
+                        }
                         self.push_entry_via_fstatat(list_fd, root_idx, dir_rel, name_bytes, entries)?;
                         continue;
                     }
@@ -2408,6 +2584,9 @@ impl VirtioFs {
                                 rel: Some((root_idx, child_rel)),
                                 stat: None,
                             });
+                        } else if direct {
+                            entries.truncate(initial_entries);
+                            return Err(DIRECT_DECLINE_ERR);
                         } else {
                             self.push_entry_via_fstatat(list_fd, root_idx, dir_rel, name_bytes, entries)?;
                         }
@@ -2498,6 +2677,9 @@ impl VirtioFs {
                             rel: Some((root_idx, child_rel)),
                             stat: Some(st),
                         });
+                    } else if direct {
+                        entries.truncate(initial_entries);
+                        return Err(DIRECT_DECLINE_ERR);
                     } else {
                         self.push_entry_via_fstatat(list_fd, root_idx, dir_rel, name_bytes, entries)?;
                     }
@@ -2557,7 +2739,7 @@ impl VirtioFs {
         Ok(())
     }
 
-    fn snapshot_dir(&self, nodeid: u64, req_epoch: u64, plus: bool) -> Result<Vec<DirEntrySnap>, i32> {
+    fn snapshot_dir(&self, nodeid: u64, req_epoch: u64, plus: bool, direct: bool) -> Result<Vec<DirEntrySnap>, i32> {
         let mut entries = Vec::new();
         if nodeid == ROOT_INODE {
             entries.push(DirEntrySnap {
@@ -2577,7 +2759,7 @@ impl VirtioFs {
             for (idx, r) in self.roots.iter().enumerate() {
                 let fd = r
                     .opened
-                    .lock()
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|o| Arc::clone(&o.fd));
@@ -2608,7 +2790,10 @@ impl VirtioFs {
                 rel: None,
                 stat: None,
             });
-            let use_bulk = fd_is_apfs(dfd.as_raw_fd());
+            let use_bulk = self.dev_matches_local_apfs_root(dir_st.st_dev) || fd_is_apfs(dfd.as_raw_fd());
+            if direct && !use_bulk {
+                return Err(DIRECT_DECLINE_ERR);
+            }
             let mut bulk_done = false;
             if use_bulk {
                 // For a share root (`dir_rel` is empty), `dfd` is the long-lived shared
@@ -2633,9 +2818,12 @@ impl VirtioFs {
                     None
                 };
                 let list_fd = owned_cursor.as_ref().map_or_else(|| dfd.as_raw_fd(), AsRawFd::as_raw_fd);
-                bulk_done = self.snapshot_dir_bulk(list_fd, root_idx, &dir_rel, plus, &mut entries)?;
+                bulk_done = self.snapshot_dir_bulk(list_fd, root_idx, &dir_rel, plus, direct, &mut entries)?;
             }
             if !bulk_done {
+                if direct {
+                    return Err(DIRECT_DECLINE_ERR);
+                }
                 self.snapshot_dir_readdir_fallback(dfd.as_raw_fd(), root_idx, &dir_rel, &mut entries)?;
             }
         }
@@ -2645,10 +2833,10 @@ impl VirtioFs {
     #[cfg(test)]
     fn handle_fuse(&self, req: &[u8]) -> Option<Vec<u8>> {
         let epoch = self.state().epoch;
-        self.handle_fuse_at_epoch(req, epoch)
+        self.handle_fuse_at_epoch(req, epoch, false)
     }
 
-    fn handle_fuse_at_epoch(&self, req: &[u8], req_epoch: u64) -> Option<Vec<u8>> {
+    fn handle_fuse_at_epoch(&self, req: &[u8], req_epoch: u64, direct: bool) -> Option<Vec<u8>> {
         if req.len() < 40 {
             return None;
         }
@@ -2700,9 +2888,10 @@ impl VirtioFs {
         };
         let mut out = Vec::with_capacity(initial_cap);
         out.resize(FUSE_OUT_HDR_LEN, 0);
-        let res = self.dispatch(opcode, nodeid, caller, body, req_epoch, &mut out);
+        let res = self.dispatch(opcode, nodeid, caller, body, req_epoch, direct, &mut out);
         let err = match res {
             Ok(()) => 0i32,
+            Err(DIRECT_DECLINE_ERR) if direct => return None,
             Err(e) => {
                 out.truncate(FUSE_OUT_HDR_LEN);
                 -e
@@ -2715,6 +2904,7 @@ impl VirtioFs {
         Some(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         opcode: u32,
@@ -2722,6 +2912,7 @@ impl VirtioFs {
         caller: Caller,
         body: &[u8],
         req_epoch: u64,
+        direct: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), i32> {
         match opcode {
@@ -2737,7 +2928,9 @@ impl VirtioFs {
                     | FUSE_DONT_MASK
                     | FUSE_DO_READDIRPLUS
                     | FUSE_READDIRPLUS_AUTO
-                    | FUSE_MAX_PAGES;
+                    | FUSE_PARALLEL_DIROPS
+                    | FUSE_MAX_PAGES
+                    | FUSE_CACHE_SYMLINKS;
                 let flags = guest_flags & want;
                 let minor = guest_minor.min(FUSE_KERNEL_MINOR_VERSION);
 
@@ -2745,8 +2938,8 @@ impl VirtioFs {
                 out.extend_from_slice(&minor.to_le_bytes());
                 out.extend_from_slice(&guest_max_ra.min(1024 * 1024).to_le_bytes()); // max_readahead
                 out.extend_from_slice(&flags.to_le_bytes());
-                out.extend_from_slice(&16u16.to_le_bytes()); // max_background
-                out.extend_from_slice(&12u16.to_le_bytes()); // congestion_threshold
+                out.extend_from_slice(&64u16.to_le_bytes()); // max_background
+                out.extend_from_slice(&48u16.to_le_bytes()); // congestion_threshold
                 out.extend_from_slice(&FUSE_MAX_WRITE_BYTES.to_le_bytes()); // max_write (1 MiB)
                 out.extend_from_slice(&1u32.to_le_bytes()); // time_gran
                 out.extend_from_slice(&FUSE_MAX_PAGES_VAL.to_le_bytes()); // max_pages (1 MiB)
@@ -2760,19 +2953,19 @@ impl VirtioFs {
                 for attempt in 0..16 {
                     let (root_idx, child_rel, pfd_opt, g0, m0) = if nodeid == ROOT_INODE {
                         let (ridx, rel, g0, m0) = {
-                            let st = self.state();
+                            let st = self.state_read();
                             if st.epoch != req_epoch {
                                 return Err(LINUX_ESTALE);
                             }
                             let (ridx, rel) = st.resolve_child(nodeid, name, &self.roots)?;
                             let g0 = self.roots[ridx].ns_gen.load(Ordering::Acquire);
-                            let m0 = self.roots[ridx].mut_gen.load(Ordering::Acquire);
+                            let m0 = self.roots[ridx].load_mut_gen(nodeid);
                             (ridx, rel, g0, m0)
                         };
                         (ridx, rel, None, g0, m0)
                     } else {
                         let (ridx, parent_rel, pfd, g0) = self.open_parent_verified(nodeid, req_epoch)?;
-                        let m0 = self.roots[ridx].mut_gen.load(Ordering::Acquire);
+                        let m0 = self.roots[ridx].load_mut_gen(nodeid);
                         let rel = if parent_rel.as_os_str().is_empty() {
                             PathBuf::from(name)
                         } else {
@@ -2796,7 +2989,7 @@ impl VirtioFs {
                     }
                     let (use_root, use_rel) = state.current_child_rel(nodeid, root_idx, child_rel, name);
                     let g1 = self.roots[use_root].ns_gen.load(Ordering::Acquire);
-                    let m1 = self.roots[use_root].mut_gen.load(Ordering::Acquire);
+                    let m1 = self.roots[use_root].load_mut_gen(nodeid);
                     let rename_raced = use_root != root_idx || g1 != g0 || (g0 & 1) != 0 || (g1 & 1) != 0;
                     if rename_raced || m1 != m0 {
                         if attempt < 15 {
@@ -2833,7 +3026,7 @@ impl VirtioFs {
                     let flags = u32::from_le_bytes(body[0..4].try_into().unwrap());
                     let fh = u64::from_le_bytes(body[8..16].try_into().unwrap());
                     if flags & FUSE_GETATTR_FH != 0 {
-                        let st = self.state();
+                        let st = self.state_read();
                         if st.epoch != req_epoch {
                             return Err(LINUX_ESTALE);
                         }
@@ -2853,9 +3046,9 @@ impl VirtioFs {
                     encode_fuse_attr(out, attr_ino, &st, caller);
                     return Ok(());
                 }
-                // Bind outside `if let` so the `FsState` MutexGuard drops BEFORE `fstat_fd`.
+                // Bind outside `if let` so the `FsState` RwLockReadGuard drops BEFORE `fstat_fd`.
                 let open_fd = {
-                    let st = self.state();
+                    let st = self.state_read();
                     if st.epoch != req_epoch {
                         return Err(LINUX_ESTALE);
                     }
@@ -2892,7 +3085,7 @@ impl VirtioFs {
 
                 let need_write = valid & FATTR_SIZE != 0;
                 let existing_fd = {
-                    let st = self.state();
+                    let st = self.state_read();
                     if st.epoch != req_epoch {
                         return Err(LINUX_ESTALE);
                     }
@@ -3074,7 +3267,7 @@ impl VirtioFs {
                         return Err(LINUX_ESTALE);
                     }
                     let (use_root, use_rel) = state.current_child_rel(nodeid, root_idx, link_rel, name);
-                    self.roots[use_root].mut_gen.fetch_add(1, Ordering::AcqRel);
+                    self.roots[use_root].bump_mut_gen(nodeid);
                     let allow_dir_move = use_root == root_idx
                         && (g0 & 1) == 0
                         && self.roots[use_root].ns_gen.load(Ordering::Acquire) == g0;
@@ -3105,14 +3298,25 @@ impl VirtioFs {
                 if unsafe { libc::mkdirat(pfd.as_raw_fd(), leaf_cs.as_ptr(), effective as libc::mode_t) } != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
                 }
-                // Apply exact guest-masked mode so the daemon's host umask does
-                // not double-mask permissions (FUSE_DONT_MASK).
-                unsafe {
-                    let _ = libc::fchmodat(pfd.as_raw_fd(), leaf_cs.as_ptr(), effective as libc::mode_t, libc::AT_SYMLINK_NOFOLLOW);
-                }
+                // Apply exact guest-masked mode only when host umask stripped
+                // bits (`FUSE_DONT_MASK`), avoiding a redundant `fchmodat(2)`
+                // syscall on every directory created with standard permissions.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe { libc::fstatat(pfd.as_raw_fd(), leaf_cs.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                }
+                if (u32::from(st.st_mode) & 0o1777) != effective {
+                    let _ = unsafe {
+                        libc::fchmodat(
+                            pfd.as_raw_fd(),
+                            leaf_cs.as_ptr(),
+                            effective as libc::mode_t,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    };
+                    if unsafe { libc::fstatat(pfd.as_raw_fd(), leaf_cs.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                        return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                    }
                 }
                 let ino = {
                     let mut state = self.state();
@@ -3120,7 +3324,7 @@ impl VirtioFs {
                         return Err(LINUX_ESTALE);
                     }
                     let (use_root, use_rel) = state.current_child_rel(nodeid, root_idx, child_rel, name);
-                    self.roots[use_root].mut_gen.fetch_add(1, Ordering::AcqRel);
+                    self.roots[use_root].bump_mut_gen(nodeid);
                     let allow_dir_move = use_root == root_idx
                         && (g0 & 1) == 0
                         && self.roots[use_root].ns_gen.load(Ordering::Acquire) == g0;
@@ -3191,7 +3395,7 @@ impl VirtioFs {
                         return Err(LINUX_ESTALE);
                     }
                     let (use_root, use_rel) = state.current_child_rel(nodeid, root_idx, child_rel, name);
-                    self.roots[use_root].mut_gen.fetch_add(1, Ordering::AcqRel);
+                    self.roots[use_root].bump_mut_gen(nodeid);
                     let allow_dir_move = use_root == root_idx
                         && (g0 & 1) == 0
                         && self.roots[use_root].ns_gen.load(Ordering::Acquire) == g0;
@@ -3224,7 +3428,7 @@ impl VirtioFs {
                 let mut state = self.state();
                 if state.epoch == req_epoch {
                     let (use_root, use_rel) = state.current_child_rel(nodeid, root_idx, child_rel, name);
-                    self.roots[use_root].mut_gen.fetch_add(1, Ordering::AcqRel);
+                    self.roots[use_root].bump_mut_gen(nodeid);
                     let matches_unlinked = match (state.path_to_ino.get(&(use_root, use_rel.clone())), st_before) {
                         (Some(&ino), Some(stb)) => state
                             .inodes
@@ -3233,8 +3437,12 @@ impl VirtioFs {
                         _ => true,
                     };
                     if matches_unlinked && let Some(ino) = state.index_remove_path(use_root, &use_rel) {
-                        let no_aliases_left = state.inodes.get(&ino).is_none_or(|e| e.paths.is_empty());
-                        if no_aliases_left && st_before.is_none_or(|st| st.st_nlink <= 1) {
+                        let should_mark_dead = match state.inodes.get(&ino) {
+                            None => false,
+                            Some(e) if !e.paths.is_empty() => false,
+                            Some(_) => st_before.is_none_or(|st| st.st_nlink <= 1),
+                        };
+                        if should_mark_dead {
                             state.mark_node_dead(ino);
                         }
                     }
@@ -3264,7 +3472,7 @@ impl VirtioFs {
                 let mut state = self.state();
                 if state.epoch == req_epoch {
                     let (use_root, use_rel) = state.current_child_rel(nodeid, root_idx, child_rel, name);
-                    self.roots[use_root].mut_gen.fetch_add(1, Ordering::AcqRel);
+                    self.roots[use_root].bump_mut_gen(nodeid);
                     state.mark_subtree_dead_matching(use_root, &use_rel, None, expected_key);
                 }
                 Ok(())
@@ -3410,10 +3618,8 @@ impl VirtioFs {
                     // keep the live inode untouched.
                     return Ok(());
                 }
-                self.roots[old_root].mut_gen.fetch_add(1, Ordering::AcqRel);
-                if new_root != old_root {
-                    self.roots[new_root].mut_gen.fetch_add(1, Ordering::AcqRel);
-                }
+                self.roots[old_root].bump_mut_gen(nodeid);
+                self.roots[new_root].bump_mut_gen(newdir);
                 let old_key = old_st.map(|s| (s.st_dev, s.st_ino));
                 let new_key = new_st.map(|s| (s.st_dev, s.st_ino));
                 // Distinguishes a truly post-rename concurrent replacement from
@@ -3584,7 +3790,7 @@ impl VirtioFs {
                         return Err(LINUX_ESTALE);
                     }
                     let (use_root, use_rel) = state.current_child_rel(nodeid, new_root, new_rel, name);
-                    self.roots[use_root].mut_gen.fetch_add(1, Ordering::AcqRel);
+                    self.roots[use_root].bump_mut_gen(nodeid);
                     let allow_dir_move = use_root == new_root
                         && (g0 & 1) == 0
                         && self.roots[use_root].ns_gen.load(Ordering::Acquire) == g0;
@@ -3614,24 +3820,6 @@ impl VirtioFs {
                     parent_rel.join(name)
                 };
                 let leaf_cs = CString::new(name.as_bytes()).map_err(|_| LINUX_EINVAL)?;
-                // When O_EXCL is set, openat(O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK)
-                // fails atomically with EEXIST on any existing file, FIFO, or socket
-                // without opening it or waking a host FIFO writer.
-                let existed = if (flags & LINUX_O_EXCL) != 0 {
-                    false
-                } else {
-                    let mut pre_st: libc::stat = unsafe { std::mem::zeroed() };
-                    let hit = unsafe {
-                        libc::fstatat(pfd.as_raw_fd(), leaf_cs.as_ptr(), &mut pre_st, libc::AT_SYMLINK_NOFOLLOW)
-                    } == 0;
-                    if hit {
-                        let pre_type = pre_st.st_mode & libc::S_IFMT;
-                        if pre_type == libc::S_IFIFO || pre_type == libc::S_IFSOCK {
-                            return Err(LINUX_ENXIO);
-                        }
-                    }
-                    hit
-                };
                 // Preserve O_APPEND on the host fd so direct append writes
                 // (`write(2)`) atomically append past concurrent Mac host writes,
                 // while Darwin `pwrite(2)` still honors explicit offsets.
@@ -3640,9 +3828,47 @@ impl VirtioFs {
                 let append = (flags & LINUX_O_APPEND) != 0;
                 let mflags = base_flags | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
                 let effective = (mode & !umask) & 0o1777;
-                let fd = unsafe { libc::openat(pfd.as_raw_fd(), leaf_cs.as_ptr(), mflags, effective as libc::c_uint) };
+                // Optimistically try `O_CREAT | O_EXCL` first (without `O_TRUNC`):
+                // for the 99.9% new-file case (`npm ci`, `composer install`, builds),
+                // this atomically proves the target did not exist, cannot be a FIFO
+                // or socket, and needs no `fstatat(2)` or truncation, letting
+                // `FUSE_CREATE(O_TRUNC)` execute inline on HVC Direct safely.
+                let excl_flags = (mflags & !libc::O_TRUNC) | libc::O_EXCL;
+                let mut existed = false;
+                let mut fd = unsafe {
+                    libc::openat(pfd.as_raw_fd(), leaf_cs.as_ptr(), excl_flags, effective as libc::c_uint)
+                };
                 if fd < 0 {
-                    return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+                    let err = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                    if err == libc::EEXIST && (flags & LINUX_O_EXCL) == 0 {
+                        // Existing entry hit on a non-O_EXCL create: if `O_TRUNC`
+                        // is requested on the synchronous HVC direct path, decline
+                        // cleanly BEFORE touching or truncating the existing file.
+                        if direct && (flags & LINUX_O_TRUNC) != 0 {
+                            return Err(DIRECT_DECLINE_ERR);
+                        }
+                        let mut pre_st: libc::stat = unsafe { std::mem::zeroed() };
+                        if unsafe {
+                            libc::fstatat(pfd.as_raw_fd(), leaf_cs.as_ptr(), &mut pre_st, libc::AT_SYMLINK_NOFOLLOW)
+                        } == 0
+                        {
+                            let pre_type = pre_st.st_mode & libc::S_IFMT;
+                            if pre_type == libc::S_IFIFO || pre_type == libc::S_IFSOCK {
+                                return Err(LINUX_ENXIO);
+                            }
+                            existed = true;
+                        }
+                        fd = unsafe {
+                            libc::openat(pfd.as_raw_fd(), leaf_cs.as_ptr(), mflags, effective as libc::c_uint)
+                        };
+                        if fd < 0 {
+                            return Err(macos_to_linux_errno(
+                                io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
+                            ));
+                        }
+                    } else {
+                        return Err(macos_to_linux_errno(err));
+                    }
                 }
                 let owned = unsafe { OwnedFd::from_raw_fd(fd) };
                 let mut st = fstat_fd(owned.as_raw_fd())?;
@@ -3651,9 +3877,7 @@ impl VirtioFs {
                     return Err(LINUX_ENXIO);
                 }
                 if !existed && (u32::from(st.st_mode) & 0o1777) != effective {
-                    unsafe {
-                        let _ = libc::fchmod(owned.as_raw_fd(), effective as libc::mode_t);
-                    }
+                    let _ = unsafe { libc::fchmod(owned.as_raw_fd(), effective as libc::mode_t) };
                     st = fstat_fd(owned.as_raw_fd())?;
                 }
                 // On POSIX/Darwin, O_NONBLOCK has no effect on regular files; only
@@ -3666,10 +3890,9 @@ impl VirtioFs {
                         }
                     }
                 }
-                let is_apfs = fd_is_apfs(owned.as_raw_fd());
-                let direct_safe = is_apfs
-                    && (st.st_flags & MAC_SF_DATALESS) == 0
-                    && self.dev_matches_local_apfs_root(st.st_dev);
+                let on_local_apfs = self.dev_matches_local_apfs_root(st.st_dev);
+                let is_apfs = on_local_apfs || fd_is_apfs(owned.as_raw_fd());
+                let direct_safe = on_local_apfs && (st.st_flags & MAC_SF_DATALESS) == 0;
                 let (ino, fh) = {
                     let mut state = self.state();
                     if state.epoch != req_epoch {
@@ -3677,7 +3900,7 @@ impl VirtioFs {
                     }
                     reservation.consume(&mut state);
                     let (use_root, use_rel) = state.current_child_rel(nodeid, root_idx, child_rel, name);
-                    self.roots[use_root].mut_gen.fetch_add(1, Ordering::AcqRel);
+                    self.roots[use_root].bump_mut_gen(nodeid);
                     let allow_dir_move = use_root == root_idx
                         && (g0 & 1) == 0
                         && self.roots[use_root].ns_gen.load(Ordering::Acquire) == g0;
@@ -3724,10 +3947,9 @@ impl VirtioFs {
                         }
                     }
                 }
-                let is_apfs = fd_is_apfs(owned.as_raw_fd());
-                let direct_safe = is_apfs
-                    && (st.st_flags & MAC_SF_DATALESS) == 0
-                    && self.dev_matches_local_apfs_root(st.st_dev);
+                let on_local_apfs = self.dev_matches_local_apfs_root(st.st_dev);
+                let is_apfs = on_local_apfs || fd_is_apfs(owned.as_raw_fd());
+                let direct_safe = on_local_apfs && (st.st_flags & MAC_SF_DATALESS) == 0;
                 let fh = {
                     let mut state = self.state();
                     if state.epoch != req_epoch {
@@ -3758,7 +3980,7 @@ impl VirtioFs {
                 let offset = u64::from_le_bytes(body[8..16].try_into().unwrap());
                 let size = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
                 let fd = {
-                    let st = self.state();
+                    let st = self.state_read();
                     if st.epoch != req_epoch {
                         return Err(LINUX_ESTALE);
                     }
@@ -3779,7 +4001,7 @@ impl VirtioFs {
                 let req_flags = u32::from_le_bytes(body[32..36].try_into().unwrap());
                 let data = body.get(40..40 + size).ok_or(LINUX_EINVAL)?;
                 let (fd, of_nodeid, of_append, needs_key_refresh) = {
-                    let st = self.state();
+                    let st = self.state_read();
                     if st.epoch != req_epoch {
                         return Err(LINUX_ESTALE);
                     }
@@ -3839,7 +4061,9 @@ impl VirtioFs {
                 out.extend_from_slice(&0u32.to_le_bytes());
                 Ok(())
             }
-            FUSE_FLUSH => Ok(()),
+            // Return ENOSYS so Linux FUSE sets `fc->no_flush = 1` once per mount
+            // and stops emitting no-op FUSE_FLUSH requests on every `close(2)`.
+            FUSE_FLUSH => Err(LINUX_ENOSYS),
             FUSE_FSYNC => {
                 if body.len() < 8 {
                     return Err(LINUX_EINVAL);
@@ -3943,37 +4167,167 @@ impl VirtioFs {
                 let max_size = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
                 let plus = opcode == FUSE_READDIRPLUS;
                 let fresh_snapshot = offset == 0;
-                let snap_gens: Vec<(u64, u64)> = if fresh_snapshot {
-                    self.roots
-                        .iter()
-                        .map(|r| (r.ns_gen.load(Ordering::Acquire), r.mut_gen.load(Ordering::Acquire)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let (dir_nodeid, snap) = if fresh_snapshot {
+                let base_len = out.len();
+                let mut i = offset;
+                let (dir_nodeid, snap_gens, snap) = if fresh_snapshot {
                     let dir_nodeid = {
-                        let st = self.state();
+                        let st = self.state_read();
                         if st.epoch != req_epoch {
                             return Err(LINUX_ESTALE);
                         }
                         st.open_dirs.get(&fh).ok_or(LINUX_EBADF)?.nodeid
                     };
-                    let fresh = Arc::new(self.snapshot_dir(dir_nodeid, req_epoch, plus)?);
+                    if direct && plus && dir_nodeid == ROOT_INODE {
+                        return Err(DIRECT_DECLINE_ERR);
+                    }
+                    let snap_gens: Vec<(u64, u64)> = self
+                        .roots
+                        .iter()
+                        .map(|r| (r.ns_gen.load(Ordering::Acquire), r.load_mut_gen(dir_nodeid)))
+                        .collect();
+                    let fresh = Arc::new(self.snapshot_dir(dir_nodeid, req_epoch, plus, direct)?);
+
+                    // Fast single-lock batch path for fresh APFS READDIRPLUS snapshots:
+                    // validate generation and publish `od.snap` together with entry
+                    // registration. On the synchronous HVC direct path, decline before
+                    // publishing `od.snap` or allocating any inodes whenever a concurrent
+                    // generation change or missing stat would otherwise enter the live
+                    // per-entry `fstatat(2)` fallback.
+                    if plus && dir_nodeid != ROOT_INODE {
+                        let mut batch_end = i;
+                        let mut projected = 0usize;
+                        let mut all_stat_ready = true;
+                        while batch_end < fresh.len() {
+                            let e = &fresh[batch_end];
+                            let rec_len = (128 + 24 + e.name.len() + 7) & !7;
+                            if projected + rec_len > max_size {
+                                break;
+                            }
+                            if let Some((ridx, _)) = &e.rel {
+                                let snap_gen = snap_gens.get(*ridx).copied();
+                                let can_reuse = e.stat.is_some()
+                                    && snap_gen.is_some_and(|(g0, m0)| {
+                                        (g0 & 1) == 0
+                                            && self.roots[*ridx].ns_gen.load(Ordering::Acquire) == g0
+                                            && self.roots[*ridx].load_mut_gen(dir_nodeid) == m0
+                                    });
+                                if !can_reuse {
+                                    all_stat_ready = false;
+                                    break;
+                                }
+                            }
+                            projected += rec_len;
+                            batch_end += 1;
+                        }
+                        if all_stat_ready && (batch_end > i || direct) {
+                            let mut state = self.state();
+                            if state.epoch != req_epoch {
+                                return Err(LINUX_ESTALE);
+                            }
+                            if !state.open_dirs.contains_key(&fh) {
+                                return Err(LINUX_EBADF);
+                            }
+                            if direct {
+                                // Validate the directory's own share-root generation(s)
+                                // independently of `fresh[i..batch_end]` so empty
+                                // directories and small buffers that only fit `.` / `..`
+                                // still decline before publishing `od.snap`.
+                                let dir_roots_clean = state.inodes.get(&dir_nodeid).is_some_and(|dir_e| {
+                                    !dir_e.dead
+                                        && !dir_e.paths.is_empty()
+                                        && dir_e.paths.iter().all(|(ridx, _)| {
+                                            snap_gens.get(*ridx).is_some_and(|&(g_base, m_base)| {
+                                                (g_base & 1) == 0
+                                                    && self.roots[*ridx].ns_gen.load(Ordering::Acquire) == g_base
+                                                    && self.roots[*ridx].load_mut_gen(dir_nodeid) == m_base
+                                            })
+                                        })
+                                });
+                                let entries_clean = fresh[i..batch_end].iter().all(|e| {
+                                    let Some((ridx, p)) = &e.rel else {
+                                        return true;
+                                    };
+                                    let (g_base, m_base) = snap_gens[*ridx];
+                                    let (final_ridx, _) = state.current_child_rel(
+                                        dir_nodeid,
+                                        *ridx,
+                                        p.clone(),
+                                        OsStr::from_bytes(&e.name),
+                                    );
+                                    final_ridx == *ridx
+                                        && (g_base & 1) == 0
+                                        && self.roots[final_ridx].ns_gen.load(Ordering::Acquire) == g_base
+                                        && self.roots[final_ridx].load_mut_gen(dir_nodeid) == m_base
+                                });
+                                if !dir_roots_clean || !entries_clean {
+                                    return Err(DIRECT_DECLINE_ERR);
+                                }
+                            }
+                            state.open_dirs.get_mut(&fh).ok_or(LINUX_EBADF)?.snap = Arc::clone(&fresh);
+                            while i < batch_end {
+                                let e = &fresh[i];
+                                let reported_ino = if let Some((ridx, p)) = &e.rel {
+                                    let st = e.stat.unwrap();
+                                    let (g_base, m_base) = snap_gens[*ridx];
+                                    let attr_ino = self.guest_ino(&st);
+                                    let (final_ridx, final_rel) = state.current_child_rel(
+                                        dir_nodeid,
+                                        *ridx,
+                                        p.clone(),
+                                        OsStr::from_bytes(&e.name),
+                                    );
+                                    let g_now = self.roots[final_ridx].ns_gen.load(Ordering::Acquire);
+                                    let m_now = self.roots[final_ridx].load_mut_gen(dir_nodeid);
+                                    let clean = final_ridx == *ridx
+                                        && (g_base & 1) == 0
+                                        && g_now == g_base
+                                        && m_now == m_base;
+                                    if clean {
+                                        let ino = state.alloc_or_get_ino_opts(final_ridx, &st, final_rel, true);
+                                        encode_entry_out(out, ino, attr_ino, &st, caller);
+                                    } else {
+                                        out.extend_from_slice(&[0u8; 128]);
+                                    }
+                                    attr_ino
+                                } else {
+                                    out.extend_from_slice(&[0u8; 128]);
+                                    e.ino
+                                };
+                                let next_off = (i + 1) as u64;
+                                out.extend_from_slice(&reported_ino.to_le_bytes());
+                                out.extend_from_slice(&next_off.to_le_bytes());
+                                out.extend_from_slice(&(e.name.len() as u32).to_le_bytes());
+                                out.extend_from_slice(&e.dtype.to_le_bytes());
+                                out.extend_from_slice(&e.name);
+                                while !(out.len() - base_len).is_multiple_of(8) {
+                                    out.push(0);
+                                }
+                                i += 1;
+                            }
+                            return Ok(());
+                        }
+                        if direct {
+                            return Err(DIRECT_DECLINE_ERR);
+                        }
+                    }
+
                     let mut state = self.state();
                     if state.epoch != req_epoch {
                         return Err(LINUX_ESTALE);
                     }
                     let od = state.open_dirs.get_mut(&fh).ok_or(LINUX_EBADF)?;
                     od.snap = Arc::clone(&fresh);
-                    (dir_nodeid, fresh)
+                    (dir_nodeid, snap_gens, fresh)
                 } else {
-                    let st = self.state();
+                    if direct && plus {
+                        return Err(DIRECT_DECLINE_ERR);
+                    }
+                    let st = self.state_read();
                     if st.epoch != req_epoch {
                         return Err(LINUX_ESTALE);
                     }
                     let od = st.open_dirs.get(&fh).ok_or(LINUX_EBADF)?;
-                    (od.nodeid, Arc::clone(&od.snap))
+                    (od.nodeid, Vec::new(), Arc::clone(&od.snap))
                 };
                 // For non-root READDIRPLUS batches that need live re-statting
                 // (e.g. offset > 0 or after a mutation), open `dir_nodeid` by its
@@ -3982,8 +4336,6 @@ impl VirtioFs {
                 // cross-directory stat confusion.
                 type VerifiedParent = (usize, PathBuf, Arc<OwnedFd>, u64);
                 let mut live_dir: Option<Result<VerifiedParent, i32>> = None;
-                let base_len = out.len();
-                let mut i = offset;
                 while i < snap.len() {
                     let e = &snap[i];
                     let entry_hdr = if plus { 128 + 24 } else { 24 };
@@ -4001,7 +4353,7 @@ impl VirtioFs {
                                 && snap_gen.is_some_and(|(g0, m0)| {
                                     (g0 & 1) == 0
                                         && self.roots[*ridx].ns_gen.load(Ordering::Acquire) == g0
-                                        && self.roots[*ridx].mut_gen.load(Ordering::Acquire) == m0
+                                        && self.roots[*ridx].load_mut_gen(dir_nodeid) == m0
                                 });
                             let (use_ridx, child_rel_fallback, st, g_base, m_base) =
                                 if can_reuse && let Some(s) = e.stat {
@@ -4009,7 +4361,7 @@ impl VirtioFs {
                                     (*ridx, p.clone(), s, g0, m0)
                                 } else if dir_nodeid == ROOT_INODE {
                                     let g_before = self.roots[*ridx].ns_gen.load(Ordering::Acquire);
-                                    let m_before = self.roots[*ridx].mut_gen.load(Ordering::Acquire);
+                                    let m_before = self.roots[*ridx].load_mut_gen(dir_nodeid);
                                     let s = match self.lstat_confined(*ridx, p) {
                                         Ok(s) => s,
                                         Err(_) => {
@@ -4038,7 +4390,7 @@ impl VirtioFs {
                                     // so an unrelated create earlier in the batch does not
                                     // taint subsequent entries.
                                     let g_before = self.roots[*cur_ridx].ns_gen.load(Ordering::Acquire);
-                                    let m_before = self.roots[*cur_ridx].mut_gen.load(Ordering::Acquire);
+                                    let m_before = self.roots[*cur_ridx].load_mut_gen(dir_nodeid);
                                     let mut s: libc::stat = unsafe { std::mem::zeroed() };
                                     if unsafe {
                                         libc::fstatat(
@@ -4073,7 +4425,7 @@ impl VirtioFs {
                                     OsStr::from_bytes(&e.name),
                                 );
                                 let g_now = self.roots[final_ridx].ns_gen.load(Ordering::Acquire);
-                                let m_now = self.roots[final_ridx].mut_gen.load(Ordering::Acquire);
+                                let m_now = self.roots[final_ridx].load_mut_gen(dir_nodeid);
                                 let clean = final_ridx == use_ridx
                                     && (g_base & 1) == 0
                                     && g_now == g_base
@@ -4516,7 +4868,7 @@ impl VirtioFs {
             return None;
         }
         let in_buf = super::virtio::read_chain_bounded(chain, mem, MAX_FUSE_IN_BYTES, true)?;
-        self.handle_fuse_at_epoch(&in_buf, req_epoch)
+        self.handle_fuse_at_epoch(&in_buf, req_epoch, false)
     }
 }
 
@@ -4551,7 +4903,7 @@ impl ConcurrentVirtioDevice for VirtioFs {
         if queue_idx > 1 {
             return None;
         }
-        self.handle_fuse_at_epoch(req_bytes, epoch)
+        self.handle_fuse_at_epoch(req_bytes, epoch, false)
     }
 
     fn can_execute_direct_header(
@@ -4587,7 +4939,7 @@ impl ConcurrentVirtioDevice for VirtioFs {
         {
             return None;
         }
-        let reply = self.handle_fuse_at_epoch(req_bytes, epoch)?;
+        let reply = self.handle_fuse_at_epoch(req_bytes, epoch, true)?;
         // When the vCPU thread runs with `IOPOL_MATERIALIZE_DATALESS_FILES_OFF`,
         // macOS returns `EDEADLK` instead of blocking to download an evicted
         // iCloud/FileProvider object. Decline non-mutating ops on `-EDEADLK` so
@@ -4613,7 +4965,7 @@ impl VirtioFs {
     fn is_direct_readonly_opcode(opcode: u32, body: &[u8]) -> bool {
         match opcode {
             FUSE_LOOKUP | FUSE_GETATTR | FUSE_READLINK | FUSE_OPENDIR | FUSE_READ | FUSE_READDIR
-            | FUSE_ACCESS | FUSE_GETXATTR | FUSE_LISTXATTR => true,
+            | FUSE_READDIRPLUS | FUSE_ACCESS | FUSE_GETXATTR | FUSE_LISTXATTR => true,
             FUSE_OPEN => {
                 body.len() >= 4
                     && (u32::from_le_bytes(body[0..4].try_into().unwrap()) & (LINUX_O_CREAT | LINUX_O_TRUNC)) == 0
@@ -4644,7 +4996,9 @@ impl VirtioFs {
                     && out_cap >= OUT_HDR + ATTR_OUT
             }
             FUSE_READLINK => out_cap >= OUT_HDR + libc::PATH_MAX as usize,
-            FUSE_UNLINK | FUSE_RMDIR | FUSE_RELEASE | FUSE_RELEASEDIR | FUSE_ACCESS => out_cap >= OUT_HDR,
+            FUSE_UNLINK | FUSE_RMDIR | FUSE_FLUSH | FUSE_RELEASE | FUSE_RELEASEDIR | FUSE_ACCESS => {
+                out_cap >= OUT_HDR
+            }
             FUSE_OPEN => {
                 // Decline `O_TRUNC` opens to the async worker pool.
                 body.len() >= 4
@@ -4653,9 +5007,11 @@ impl VirtioFs {
             }
             FUSE_OPENDIR => out_cap >= OUT_HDR + OPEN_OUT,
             FUSE_CREATE => {
-                body.len() >= 4
-                    && (u32::from_le_bytes(body[0..4].try_into().unwrap()) & LINUX_O_TRUNC) == 0
-                    && out_cap >= OUT_HDR + ENTRY_OUT + OPEN_OUT
+                // New-file creates (even with `O_TRUNC`, as used by `npm ci`
+                // and `composer install`) execute inline via optimistic
+                // `O_EXCL`; pre-existing files with `O_TRUNC` decline inside
+                // `FUSE_CREATE` before any truncation occurs.
+                body.len() >= 4 && out_cap >= OUT_HDR + ENTRY_OUT + OPEN_OUT
             }
             FUSE_READ => {
                 if body.len() < 20 {
@@ -4675,14 +5031,23 @@ impl VirtioFs {
                 if body.len() < 20 {
                     return false;
                 }
-                // Decline `offset == 0` so unbounded `snapshot_dir()` scans run
-                // on the async worker pool; cached `FUSE_READDIR` pages
-                // (`offset > 0`) serialize from memory with zero host syscalls.
-                // `FUSE_READDIRPLUS` stays on the async pool because `offset > 0`
-                // re-stats every child live via `fstatat(2)`.
+                // Small local APFS directories (`offset == 0`, fitting in one
+                // `getattrlistbulk(2)` batch) and cached `FUSE_READDIR` pages
+                // (`offset > 0`) execute inline; large directories decline to
+                // the async pool inside `snapshot_dir_bulk`.
+                let size = u32::from_le_bytes(body[16..20].try_into().unwrap());
+                size <= Self::MAX_DIRECT_IO_BYTES && out_cap >= OUT_HDR + size as usize
+            }
+            FUSE_READDIRPLUS => {
+                if body.len() < 20 {
+                    return false;
+                }
+                // Only `offset == 0` small local APFS directories execute inline;
+                // `offset > 0` re-stats children live via `fstatat(2)` and stays
+                // on the async pool.
                 let offset = u64::from_le_bytes(body[8..16].try_into().unwrap());
                 let size = u32::from_le_bytes(body[16..20].try_into().unwrap());
-                offset > 0 && size <= Self::MAX_DIRECT_IO_BYTES && out_cap >= OUT_HDR + size as usize
+                offset == 0 && size <= Self::MAX_DIRECT_IO_BYTES && out_cap >= OUT_HDR + size as usize
             }
             FUSE_GETXATTR | FUSE_LISTXATTR => {
                 if body.len() < 4 {
@@ -4721,7 +5086,11 @@ impl VirtioFs {
         if self.closing.load(Ordering::Acquire) {
             return false;
         }
-        let st = self.state();
+        if opcode == FUSE_FLUSH {
+            // Pure in-memory `-ENOSYS` reply; touches no host filesystem.
+            return true;
+        }
+        let st = self.state_read();
         if st.epoch != req_epoch {
             return false;
         }
@@ -4739,23 +5108,47 @@ impl VirtioFs {
 
         let submounts = cached_submounts();
 
-        let alias_touches_submount = |ridx: usize, rel: &Path, child: Option<&OsStr>| -> bool {
-            let root = &self.roots[ridx];
-            let base = root
-                .canonical_dir
-                .get()
-                .map(PathBuf::as_path)
-                .unwrap_or_else(|| root.dir.as_path());
-            let mut full = if rel.as_os_str().is_empty() {
-                base.to_path_buf()
-            } else {
-                base.join(rel)
+        let alias_touches_submount =
+            |ridx: usize, rel: &Path, child: Option<&OsStr>, check_descendants: bool| -> bool {
+                let root = &self.roots[ridx];
+                let root_mnton = root.root_mnton.get().map(PathBuf::as_path);
+                if let Some(root_comps) = root.canonical_comps.get() {
+                    if !root_has_candidate_submount(root_mnton, root_comps, &submounts) {
+                        return false;
+                    }
+                    // Zero-allocation streaming check over `(root_comps, rel, child)`.
+                    return path_parts_touch_submount(
+                        root_mnton,
+                        root_comps,
+                        rel,
+                        child,
+                        &submounts,
+                        check_descendants,
+                    );
+                }
+                let base = root
+                    .canonical_dir
+                    .get()
+                    .map(PathBuf::as_path)
+                    .unwrap_or_else(|| root.dir.as_path());
+                let mut full = if rel.as_os_str().is_empty() {
+                    base.to_path_buf()
+                } else {
+                    base.join(rel)
+                };
+                if let Some(name) = child {
+                    full.push(name);
+                }
+                if check_descendants {
+                    path_touches_or_contains_submount(root_mnton, &full, &submounts)
+                } else {
+                    path_touches_submount(root_mnton, &full, &submounts)
+                }
             };
-            if let Some(name) = child {
-                full.push(name);
-            }
-            path_touches_submount(root.root_mnton.get().map(PathBuf::as_path), &full, &submounts)
-        };
+
+        let is_cold_readdir = matches!(opcode, FUSE_READDIR | FUSE_READDIRPLUS)
+            && body.len() >= 16
+            && u64::from_le_bytes(body[8..16].try_into().unwrap()) == 0;
 
         let node_is_local_apfs = |nid: u64| -> bool {
             if nid == ROOT_INODE {
@@ -4791,12 +5184,12 @@ impl VirtioFs {
             }
             // Require every alias to stay on its share root's own opened local
             // non-removable APFS volume, have no rename in flight on that root,
-            // and neither equal nor sit underneath any nested mountpoint (e.g.
-            // a mount added over an already-cached folder like `~/Kiri`).
+            // and neither equal nor sit underneath any nested mountpoint (and
+            // for cold directory listings, contain no child mountpoints).
             e.paths.iter().all(|(ridx, rel)| {
                 root_matches_local_apfs(*ridx, dev)
                     && (self.roots[*ridx].ns_gen.load(Ordering::Acquire) & 1) == 0
-                    && !alias_touches_submount(*ridx, rel, None)
+                    && !alias_touches_submount(*ridx, rel, None, is_cold_readdir)
             })
         };
 
@@ -4809,14 +5202,20 @@ impl VirtioFs {
         }
 
         let primary_nid = match opcode {
-            FUSE_READDIR => {
-                if body.len() < 8 {
+            FUSE_READDIR | FUSE_READDIRPLUS => {
+                if body.len() < 16 {
                     return false;
                 }
                 let fh = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                let offset = u64::from_le_bytes(body[8..16].try_into().unwrap());
                 match st.open_dirs.get(&fh) {
-                    // Only serve already-populated snapshots inline.
-                    Some(od) if !od.snap.is_empty() => od.nodeid,
+                    Some(od) if offset == 0 => {
+                        if od.nodeid == ROOT_INODE {
+                            return false;
+                        }
+                        od.nodeid
+                    }
+                    Some(od) if opcode == FUSE_READDIR && !od.snap.is_empty() => od.nodeid,
                     _ => return false,
                 }
             }
@@ -4854,7 +5253,7 @@ impl VirtioFs {
             && let Some(e) = st.inodes.get(&primary_nid)
         {
             for (ridx, rel) in &e.paths {
-                if alias_touches_submount(*ridx, rel, Some(child_name)) {
+                if alias_touches_submount(*ridx, rel, Some(child_name), false) {
                     return false;
                 }
             }
@@ -6012,7 +6411,7 @@ mod tests {
         assert!(fs.state().open_files.is_empty());
         assert!(fs.state().open_dirs.is_empty());
         // Stale epoch 0 request must fail with -ESTALE and leave open_files empty.
-        let stale = fs.handle_fuse_at_epoch(&make_hdr(FUSE_LOOKUP, 90, ROOT_INODE, b"work\0"), 0).unwrap();
+        let stale = fs.handle_fuse_at_epoch(&make_hdr(FUSE_LOOKUP, 90, ROOT_INODE, b"work\0"), 0, false).unwrap();
         assert_eq!(i32::from_le_bytes(stale[4..8].try_into().unwrap()), -LINUX_ESTALE);
         let mut rbody = Vec::new();
         rbody.extend_from_slice(&fh.to_le_bytes());
@@ -6087,10 +6486,10 @@ mod tests {
 
         // 7. Stale-epoch RELEASE and RELEASEDIR must return -ESTALE and leave
         //    post-reset open handles untouched.
-        let stale_rel = fs.handle_fuse_at_epoch(&make_hdr(FUSE_RELEASE, 23, file_ino2, &fh2.to_le_bytes()), 0).unwrap();
+        let stale_rel = fs.handle_fuse_at_epoch(&make_hdr(FUSE_RELEASE, 23, file_ino2, &fh2.to_le_bytes()), 0, false).unwrap();
         assert_eq!(i32::from_le_bytes(stale_rel[4..8].try_into().unwrap()), -LINUX_ESTALE);
         assert!(fs.state().open_files.contains_key(&fh2), "stale RELEASE must not remove post-reset fh");
-        let stale_rdir = fs.handle_fuse_at_epoch(&make_hdr(FUSE_RELEASEDIR, 24, dir_ino, &dfh.to_le_bytes()), 0).unwrap();
+        let stale_rdir = fs.handle_fuse_at_epoch(&make_hdr(FUSE_RELEASEDIR, 24, dir_ino, &dfh.to_le_bytes()), 0, false).unwrap();
         assert_eq!(i32::from_le_bytes(stale_rdir[4..8].try_into().unwrap()), -LINUX_ESTALE);
         assert!(fs.state().open_dirs.contains_key(&dfh), "stale RELEASEDIR must not remove post-reset dir fh");
 
@@ -6343,7 +6742,7 @@ mod tests {
         assert!(!drained.is_empty());
         drop(drained);
         assert_eq!(fs.opened_root(0).unwrap_err(), LINUX_EIO);
-        assert!(fs.roots[0].opened.lock().unwrap().is_none());
+        assert!(fs.roots[0].opened.read().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6678,8 +7077,8 @@ mod tests {
         let mix_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
 
         let epoch = fs.state().epoch;
-        let plus_snap = fs.snapshot_dir(mix_ino, epoch, true).unwrap();
-        let plain_snap = fs.snapshot_dir(mix_ino, epoch, false).unwrap();
+        let plus_snap = fs.snapshot_dir(mix_ino, epoch, true, false).unwrap();
+        let plain_snap = fs.snapshot_dir(mix_ino, epoch, false, false).unwrap();
 
         let mix_cs = CString::new(sub.as_os_str().as_bytes()).unwrap();
         let dfd = unsafe { libc::open(mix_cs.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -6799,8 +7198,8 @@ mod tests {
         }
 
         // 9. Share-root listing twice in a row must never mutate the shared root fd cursor.
-        let s1 = fs.snapshot_dir(proj_ino, epoch, false).unwrap();
-        let s2 = fs.snapshot_dir(proj_ino, epoch, true).unwrap();
+        let s1 = fs.snapshot_dir(proj_ino, epoch, false, false).unwrap();
+        let s2 = fs.snapshot_dir(proj_ino, epoch, true, false).unwrap();
         let n1: HashSet<Vec<u8>> = s1.into_iter().map(|e| e.name).collect();
         let n2: HashSet<Vec<u8>> = s2.into_iter().map(|e| e.name).collect();
         assert_eq!(n1, n2);
@@ -7187,5 +7586,250 @@ mod tests {
             assert!(!fs.is_direct_safe(FUSE_GETATTR, fake_ino, &[0u8; 16], 0));
             assert!(!fs.is_direct_safe(FUSE_LOOKUP, fake_ino, b"Users\0", 0));
         }
+    }
+
+    #[test]
+    fn virtio_fs_parallel_dirops_sharded_mut_gen_zero_alloc_submount_and_flush_enosys() {
+        let base = std::env::temp_dir().join(format!("kiri-hvf-fs-turbo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("dir_a")).unwrap();
+        std::fs::create_dir_all(base.join("dir_b")).unwrap();
+        std::fs::write(base.join("dir_a/existing.txt"), b"keep-me-intact").unwrap();
+        let fifo_path = base.join("dir_a/existing_fifo");
+        let fifo_cs = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_cs.as_ptr(), 0o600) }, 0);
+
+        let fs = VirtioFs::new(Share {
+            tag: "kiri-mac".to_owned(),
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+        });
+
+        // 1. FUSE_INIT negotiates FUSE_PARALLEL_DIROPS, FUSE_CACHE_SYMLINKS, and max_background=64.
+        let mut init_in = Vec::new();
+        init_in.extend_from_slice(&7u32.to_le_bytes());
+        init_in.extend_from_slice(&31u32.to_le_bytes());
+        init_in.extend_from_slice(&(1024u32 * 1024).to_le_bytes());
+        init_in.extend_from_slice(&u32::MAX.to_le_bytes());
+        let init_rep = fs.handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &init_in)).unwrap();
+        assert_eq!(i32::from_le_bytes(init_rep[4..8].try_into().unwrap()), 0);
+        let negotiated = u32::from_le_bytes(init_rep[28..32].try_into().unwrap());
+        assert_ne!(negotiated & FUSE_PARALLEL_DIROPS, 0);
+        assert_ne!(negotiated & FUSE_CACHE_SYMLINKS, 0);
+        let max_bg = u16::from_le_bytes(init_rep[32..34].try_into().unwrap());
+        assert_eq!(max_bg, 64);
+
+        // 2. FUSE_FLUSH returns -ENOSYS so Linux sets `fc->no_flush = 1`.
+        let flush_rep = fs.handle_fuse(&make_hdr(FUSE_FLUSH, 2, 2, &[0u8; 24])).unwrap();
+        assert_eq!(i32::from_le_bytes(flush_rep[4..8].try_into().unwrap()), -LINUX_ENOSYS);
+
+        // 3. Lookup dir_a and dir_b; creating in dir_a advances dir_a's stripe
+        //    without advancing dir_b's stripe (different nodeid % 256).
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 3, ROOT_INODE, b"proj\0")).unwrap();
+        let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 4, proj_ino, b"dir_a\0")).unwrap();
+        let dir_a = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 5, proj_ino, b"dir_b\0")).unwrap();
+        let dir_b = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        assert_ne!(dir_a % 256, dir_b % 256);
+
+        let a_before = fs.roots[0].load_mut_gen(dir_a);
+        let b_before = fs.roots[0].load_mut_gen(dir_b);
+        let mut create_new = Vec::new();
+        create_new.extend_from_slice(&(1u32 | LINUX_O_TRUNC).to_le_bytes());
+        create_new.extend_from_slice(&0o644u32.to_le_bytes());
+        create_new.extend_from_slice(&0u32.to_le_bytes());
+        create_new.extend_from_slice(&0u32.to_le_bytes());
+        create_new.extend_from_slice(b"fresh.txt\0");
+        let rep = fs.handle_fuse_at_epoch(&make_hdr(FUSE_CREATE, 6, dir_a, &create_new), 0, true).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let fresh_fh = u64::from_le_bytes(rep[16 + 128..16 + 136].try_into().unwrap());
+        assert_eq!(fs.roots[0].load_mut_gen(dir_a), a_before + 1);
+        assert_eq!(fs.roots[0].load_mut_gen(dir_b), b_before);
+
+        // Release fresh.txt and unlink it cleanly.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_RELEASE, 7, dir_a, &fresh_fh.to_le_bytes())).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_UNLINK, 8, dir_a, b"fresh.txt\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert!(!base.join("dir_a/fresh.txt").exists());
+
+        // 3b. Unlinking one of two hard links when only the unlinked alias was cached
+        //     must keep the surviving inode's nodeid intact (st_nlink > 1), and
+        //     unlinking must not kill a replacement inode with a different host_key
+        //     already cached at the same path.
+        std::fs::write(base.join("dir_a/hl1.txt"), b"hardlink").unwrap();
+        std::fs::hard_link(base.join("dir_a/hl1.txt"), base.join("dir_a/hl2.txt")).unwrap();
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 81, dir_a, b"hl1.txt\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let hl_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_UNLINK, 82, dir_a, b"hl1.txt\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 83, dir_a, b"hl2.txt\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let hl2_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        assert_eq!(hl2_ino, hl_ino, "unlinking one hard link must preserve surviving nodeid");
+
+        std::fs::write(base.join("dir_a/swap.txt"), b"v1").unwrap();
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 831, dir_a, b"swap.txt\0")).unwrap();
+        let swap_old_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        // Simulate a replacement inode already cached at `dir_a/swap.txt` with a
+        // distinct host_key while the old host file is unlinked.
+        {
+            let mut st = fs.state();
+            st.inodes.get_mut(&swap_old_ino).unwrap().host_key = Some((0, u64::MAX - 1));
+        }
+        let rep = fs.handle_fuse(&make_hdr(FUSE_UNLINK, 832, dir_a, b"swap.txt\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert!(
+            !fs.state_read().inodes.get(&swap_old_ino).unwrap().dead,
+            "unlink with mismatched host_key must not mark a replacement inode dead"
+        );
+
+        // 3c. CREATE and MKDIR with mode wider than host umask (triggering fchmod /
+        //     fchmodat) must re-stat so reported mode and ctime match host GETATTR.
+        let mut create_wide = Vec::new();
+        create_wide.extend_from_slice(&1u32.to_le_bytes()); // O_WRONLY
+        create_wide.extend_from_slice(&0o666u32.to_le_bytes());
+        create_wide.extend_from_slice(&0u32.to_le_bytes()); // umask = 0
+        create_wide.extend_from_slice(&0u32.to_le_bytes());
+        create_wide.extend_from_slice(b"wide.txt\0");
+        let rep = fs.handle_fuse(&make_hdr(FUSE_CREATE, 84, dir_a, &create_wide)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let wide_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let wide_ctime = u64::from_le_bytes(rep[56 + 40..56 + 48].try_into().unwrap());
+        let wide_ctimensec = u32::from_le_bytes(rep[56 + 56..56 + 60].try_into().unwrap());
+        let wide_mode = u32::from_le_bytes(rep[56 + 60..56 + 64].try_into().unwrap());
+        let wide_fh = u64::from_le_bytes(rep[16 + 128..16 + 136].try_into().unwrap());
+        let rep_ga = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 85, wide_ino, &[0u8; 16])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep_ga[4..8].try_into().unwrap()), 0);
+        let ga_ctime = u64::from_le_bytes(rep_ga[32 + 40..32 + 48].try_into().unwrap());
+        let ga_ctimensec = u32::from_le_bytes(rep_ga[32 + 56..32 + 60].try_into().unwrap());
+        let ga_mode = u32::from_le_bytes(rep_ga[32 + 60..32 + 64].try_into().unwrap());
+        assert_eq!(wide_mode & 0o777, 0o666);
+        assert_eq!((wide_mode, wide_ctime, wide_ctimensec), (ga_mode, ga_ctime, ga_ctimensec));
+        let _ = fs.handle_fuse(&make_hdr(FUSE_RELEASE, 86, wide_ino, &wide_fh.to_le_bytes())).unwrap();
+
+        let mut mkdir_wide = Vec::new();
+        mkdir_wide.extend_from_slice(&0o777u32.to_le_bytes());
+        mkdir_wide.extend_from_slice(&0u32.to_le_bytes()); // umask = 0
+        mkdir_wide.extend_from_slice(b"wide_dir\0");
+        let rep = fs.handle_fuse(&make_hdr(FUSE_MKDIR, 87, dir_a, &mkdir_wide)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let wd_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let wd_ctime = u64::from_le_bytes(rep[56 + 40..56 + 48].try_into().unwrap());
+        let wd_ctimensec = u32::from_le_bytes(rep[56 + 56..56 + 60].try_into().unwrap());
+        let wd_mode = u32::from_le_bytes(rep[56 + 60..56 + 64].try_into().unwrap());
+        let rep_ga = fs.handle_fuse(&make_hdr(FUSE_GETATTR, 88, wd_ino, &[0u8; 16])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep_ga[4..8].try_into().unwrap()), 0);
+        let ga_ctime = u64::from_le_bytes(rep_ga[32 + 40..32 + 48].try_into().unwrap());
+        let ga_ctimensec = u32::from_le_bytes(rep_ga[32 + 56..32 + 60].try_into().unwrap());
+        let ga_mode = u32::from_le_bytes(rep_ga[32 + 60..32 + 64].try_into().unwrap());
+        assert_eq!(wd_mode & 0o777, 0o777);
+        assert_eq!((wd_mode, wd_ctime, wd_ctimensec), (ga_mode, ga_ctime, ga_ctimensec));
+
+        // 3d. Direct READDIRPLUS declines cleanly without publishing `od.snap` when
+        //     a rename is in flight (odd ns_gen) across full buffers, small buffers
+        //     that only fit `.`/`..` (320 bytes), and empty directories.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPENDIR, 89, dir_a, &[0u8; 8])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let rdp_fh = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let mut rdp_body = Vec::new();
+        rdp_body.extend_from_slice(&rdp_fh.to_le_bytes());
+        rdp_body.extend_from_slice(&0u64.to_le_bytes());
+        rdp_body.extend_from_slice(&8192u32.to_le_bytes());
+        rdp_body.extend_from_slice(&0u32.to_le_bytes());
+        let mut rdp_small = Vec::new();
+        rdp_small.extend_from_slice(&rdp_fh.to_le_bytes());
+        rdp_small.extend_from_slice(&0u64.to_le_bytes());
+        rdp_small.extend_from_slice(&320u32.to_le_bytes());
+        rdp_small.extend_from_slice(&0u32.to_le_bytes());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPENDIR, 891, dir_b, &[0u8; 8])).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let empty_fh = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let mut rdp_empty = Vec::new();
+        rdp_empty.extend_from_slice(&empty_fh.to_le_bytes());
+        rdp_empty.extend_from_slice(&0u64.to_le_bytes());
+        rdp_empty.extend_from_slice(&8192u32.to_le_bytes());
+        rdp_empty.extend_from_slice(&0u32.to_le_bytes());
+
+        fs.roots[0].ns_gen.fetch_add(1, Ordering::AcqRel); // odd => rename in flight
+        assert!(
+            fs.handle_fuse_at_epoch(&make_hdr(FUSE_READDIRPLUS, 90, dir_a, &rdp_body), 0, true).is_none(),
+            "direct READDIRPLUS must decline instead of entering live-stat fallback when ns_gen is odd"
+        );
+        assert!(fs.state_read().open_dirs.get(&rdp_fh).unwrap().snap.is_empty());
+        assert!(
+            fs.handle_fuse_at_epoch(&make_hdr(FUSE_READDIRPLUS, 901, dir_a, &rdp_small), 0, true).is_none(),
+            "direct READDIRPLUS with 320-byte buffer (. and .. only) must decline when ns_gen is odd"
+        );
+        assert!(fs.state_read().open_dirs.get(&rdp_fh).unwrap().snap.is_empty());
+        assert!(
+            fs.handle_fuse_at_epoch(&make_hdr(FUSE_READDIRPLUS, 902, dir_b, &rdp_empty), 0, true).is_none(),
+            "direct READDIRPLUS on empty dir must decline when ns_gen is odd"
+        );
+        assert!(fs.state_read().open_dirs.get(&empty_fh).unwrap().snap.is_empty());
+
+        fs.roots[0].ns_gen.fetch_add(1, Ordering::AcqRel); // restore even ns_gen
+        let rep = fs.handle_fuse_at_epoch(&make_hdr(FUSE_READDIRPLUS, 91, dir_a, &rdp_body), 0, true).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert!(!fs.state_read().open_dirs.get(&rdp_fh).unwrap().snap.is_empty());
+        let rep = fs.handle_fuse_at_epoch(&make_hdr(FUSE_READDIRPLUS, 911, dir_b, &rdp_empty), 0, true).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        assert!(!fs.state_read().open_dirs.get(&empty_fh).unwrap().snap.is_empty());
+        let _ = fs.handle_fuse(&make_hdr(FUSE_RELEASEDIR, 92, dir_a, &rdp_fh.to_le_bytes())).unwrap();
+        let _ = fs.handle_fuse(&make_hdr(FUSE_RELEASEDIR, 921, dir_b, &empty_fh.to_le_bytes())).unwrap();
+
+        // 4. Direct CREATE(O_TRUNC) against an existing file declines cleanly without truncating,
+        //    and CREATE against an existing FIFO returns -ENXIO without blocking.
+        let mut create_exist = Vec::new();
+        create_exist.extend_from_slice(&(1u32 | LINUX_O_TRUNC).to_le_bytes());
+        create_exist.extend_from_slice(&0o644u32.to_le_bytes());
+        create_exist.extend_from_slice(&0u32.to_le_bytes());
+        create_exist.extend_from_slice(&0u32.to_le_bytes());
+        create_exist.extend_from_slice(b"existing.txt\0");
+        assert!(fs.handle_fuse_at_epoch(&make_hdr(FUSE_CREATE, 9, dir_a, &create_exist), 0, true).is_none());
+        assert_eq!(std::fs::read(base.join("dir_a/existing.txt")).unwrap(), b"keep-me-intact");
+
+        let mut create_fifo = Vec::new();
+        create_fifo.extend_from_slice(&2u32.to_le_bytes());
+        create_fifo.extend_from_slice(&0o644u32.to_le_bytes());
+        create_fifo.extend_from_slice(&0u32.to_le_bytes());
+        create_fifo.extend_from_slice(&0u32.to_le_bytes());
+        create_fifo.extend_from_slice(b"existing_fifo\0");
+        let rep = fs.handle_fuse(&make_hdr(FUSE_CREATE, 10, dir_a, &create_fifo)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_ENXIO);
+
+        // 5. Zero-allocation `path_parts_touch_submount` matches `path_touches_submount`
+        //    and `path_touches_or_contains_submount` across ASCII case, Unicode foldings,
+        //    and child submount containment for directory listings.
+        let make_sm = |p: &str| SubmountEntry {
+            mnton: PathBuf::from(p),
+            components_lower: path_components_ascii_lower(Path::new(p)),
+        };
+        let ascii_sms = vec![
+            make_sm("/System/Volumes/Data"),
+            make_sm("/Users/alice/Kiri"),
+        ];
+        let unicode_sms = vec![
+            make_sm("/System/Volumes/Data"),
+            make_sm("/Users/alice/stra\u{00df}e"),
+        ];
+        let base_comps = path_components_ascii_lower(Path::new("/Users"));
+        let rm = Some(Path::new("/System/Volumes/Data"));
+        assert!(root_has_candidate_submount(rm, &base_comps, &ascii_sms));
+        assert!(path_parts_touch_submount(rm, &base_comps, Path::new("alice"), Some(OsStr::new("kiri")), &ascii_sms, false));
+        assert!(path_parts_touch_submount(rm, &base_comps, Path::new("alice"), Some(OsStr::new("\u{212a}iri")), &ascii_sms, false));
+        assert!(path_parts_touch_submount(rm, &base_comps, Path::new("alice/KIRI/sub"), None, &ascii_sms, false));
+        assert!(!path_parts_touch_submount(rm, &base_comps, Path::new("alice/proj"), Some(OsStr::new("app.ts")), &ascii_sms, false));
+        assert!(path_parts_touch_submount(rm, &base_comps, Path::new("alice"), Some(OsStr::new("strasse")), &unicode_sms, false));
+        assert!(!path_parts_touch_submount(rm, &base_comps, Path::new("bob/proj"), Some(OsStr::new("app.ts")), &unicode_sms, false));
+        // Ancestor directory `/Users/alice` contains submount `/Users/alice/Kiri`:
+        // `check_descendants = false` allows non-listing lookups of unrelated children,
+        // while `check_descendants = true` declines inline directory listings of `/Users/alice`.
+        assert!(!path_parts_touch_submount(rm, &base_comps, Path::new("alice"), None, &ascii_sms, false));
+        assert!(path_parts_touch_submount(rm, &base_comps, Path::new("alice"), None, &ascii_sms, true));
+        assert!(!path_parts_touch_submount(rm, &base_comps, Path::new("alice/proj"), None, &ascii_sms, true));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

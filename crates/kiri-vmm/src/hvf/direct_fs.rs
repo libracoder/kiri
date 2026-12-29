@@ -716,6 +716,32 @@ mod tests {
         assert_eq!(call_op(4, 17, keep_ino, &setattr_size, 104), KIRI_FS_HVC_DECLINED);
         assert_eq!(std::fs::read(base.join("keep.txt")).unwrap(), b"must-not-truncate");
 
+        // 4b. CREATE(O_TRUNC) succeeds inline for a brand-new file (optimistic
+        //     O_EXCL), and declines WITHOUT truncating when targeting an existing file.
+        let mut create_trunc_new = Vec::new();
+        create_trunc_new.extend_from_slice(&(1u32 | 0o1000).to_le_bytes()); // O_WRONLY | O_TRUNC
+        create_trunc_new.extend_from_slice(&0o644u32.to_le_bytes());
+        create_trunc_new.extend_from_slice(&0u32.to_le_bytes());
+        create_trunc_new.extend_from_slice(&0u32.to_le_bytes());
+        create_trunc_new.extend_from_slice(b"brand_new_trunc.txt\0");
+        assert_eq!(call_op(35, 170, proj_ino, &create_trunc_new, 128 + 16), 160);
+        assert!(base.join("brand_new_trunc.txt").exists());
+
+        let mut create_trunc_existing = Vec::new();
+        create_trunc_existing.extend_from_slice(&(1u32 | 0o1000).to_le_bytes()); // O_WRONLY | O_TRUNC
+        create_trunc_existing.extend_from_slice(&0o644u32.to_le_bytes());
+        create_trunc_existing.extend_from_slice(&0u32.to_le_bytes());
+        create_trunc_existing.extend_from_slice(&0u32.to_le_bytes());
+        create_trunc_existing.extend_from_slice(b"keep.txt\0");
+        assert_eq!(call_op(35, 171, proj_ino, &create_trunc_existing, 128 + 16), KIRI_FS_HVC_DECLINED);
+        assert_eq!(std::fs::read(base.join("keep.txt")).unwrap(), b"must-not-truncate");
+
+        // 4c. FUSE_FLUSH (25) returns -ENOSYS (-38) inline so Linux sets fc->no_flush = 1.
+        assert_eq!(call_op(25, 172, keep_ino, &[0u8; 24], 0), 16);
+        let mut flush_hdr = [0u8; 16];
+        mem.read_bytes(out_hdr_addr, &mut flush_hdr).unwrap();
+        assert_eq!(i32::from_le_bytes(flush_hdr[4..8].try_into().unwrap()), -38);
+
         // 5. RENAME (12) and RENAME2 (45) must decline so vCPUs never wait on rename_mu.
         let mut rename_body = Vec::new();
         rename_body.extend_from_slice(&proj_ino.to_le_bytes());
@@ -724,8 +750,9 @@ mod tests {
         assert!(base.join("keep.txt").exists());
         assert!(!base.join("moved.txt").exists());
 
-        // 6. Cold READDIR (offset == 0) and READDIRPLUS (any offset, since
-        //    offset > 0 re-stats children live) must decline to the worker pool.
+        // 6. Small local APFS directories execute READDIR/READDIRPLUS(offset == 0)
+        //    inline in one `getattrlistbulk(2)` batch; READDIRPLUS(offset > 0) and
+        //    multi-batch large directories decline cleanly to the async worker pool.
         assert_eq!(call_op(27, 19, proj_ino, &[0u8; 8], 16), 32); // FUSE_OPENDIR
         let mut opendir_out = [0u8; 16];
         mem.read_bytes(out_body_addr, &mut opendir_out).unwrap();
@@ -734,9 +761,28 @@ mod tests {
         readdir_body[0..8].copy_from_slice(&dir_fh.to_le_bytes());
         readdir_body[8..16].copy_from_slice(&0u64.to_le_bytes()); // offset == 0
         readdir_body[16..20].copy_from_slice(&4096u32.to_le_bytes());
-        assert_eq!(call_op(28, 20, proj_ino, &readdir_body, 4096), KIRI_FS_HVC_DECLINED);
+        let rd_rc = call_op(28, 20, proj_ino, &readdir_body, 4096);
+        assert!(rd_rc > 16 && rd_rc < KIRI_FS_HVC_STATUS, "small APFS READDIR(0) should succeed inline, got {rd_rc}");
+        let rdp_rc = call_op(44, 201, proj_ino, &readdir_body, 4096);
+        assert!(rdp_rc > 16 && rdp_rc < KIRI_FS_HVC_STATUS, "small APFS READDIRPLUS(0) should succeed inline, got {rdp_rc}");
         readdir_body[8..16].copy_from_slice(&1u64.to_le_bytes()); // offset == 1
         assert_eq!(call_op(44, 21, proj_ino, &readdir_body, 4096), KIRI_FS_HVC_DECLINED);
+
+        // Large directory (> 1 64 KiB getattrlistbulk batch) must decline READDIRPLUS(0).
+        let big_dir = base.join("bigdir");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        for i in 0..700 {
+            std::fs::write(big_dir.join(format!("long_benchmark_entry_name_{i:04}.txt")), b"").unwrap();
+        }
+        assert_eq!(call_op(1, 202, proj_ino, b"bigdir\0", 128), 144);
+        mem.read_bytes(out_body_addr, &mut entry_out).unwrap();
+        let big_ino = u64::from_le_bytes(entry_out[0..8].try_into().unwrap());
+        assert_eq!(call_op(27, 203, big_ino, &[0u8; 8], 16), 32);
+        mem.read_bytes(out_body_addr, &mut opendir_out).unwrap();
+        let big_fh = u64::from_le_bytes(opendir_out[0..8].try_into().unwrap());
+        readdir_body[0..8].copy_from_slice(&big_fh.to_le_bytes());
+        readdir_body[8..16].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(call_op(44, 204, big_ino, &readdir_body, 4096), KIRI_FS_HVC_DECLINED);
 
         // 7. Oversized FUSE_WRITE (> 128 KiB) declines via header pre-check before copying payload.
         let mut write_hdr = [0u8; 40];
