@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -47,16 +47,58 @@ const GW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x01];
 const TCP_MSS: usize = 1460;
 const TCP_RECV_WIN: u16 = 65535;
 /// RFC 7323 Window Scale shift advertised when the guest offers WScale on SYN.
-/// Shift 2 scales 16-bit window values up to 262,140 bytes (`MAX_TCP_TO_HOST`).
-const TCP_OUR_WSCALE: u8 = 2;
+/// Shift 3 scales 16-bit window values up to 524,280 bytes (`MAX_TCP_TO_HOST`).
+const TCP_OUR_WSCALE: u8 = 3;
 const TCP_MAX_INFLIGHT: usize = 1024 * 1024;
 const MAX_UDP_PAYLOAD: usize = 1472;
 const MAX_UDP_FLOWS: usize = 2048;
 const MAX_UDP_RECV_PER_TICK: usize = 64;
 const MAX_TCP_FLOWS: usize = 1024;
-const MAX_TCP_TO_HOST: usize = 256 * 1024;
+const MAX_TCP_TO_HOST: usize = 512 * 1024;
 const RX_DATA_CAP: usize = 1024;
+/// Global byte ceiling for queued RX data frames so concurrent GSO4 super-frames
+/// stay bounded in host RAM while still saturating multi-GiB/s links.
+const RX_DATA_BYTES_CAP: usize = 8 * 1024 * 1024;
 const RX_CTRL_CAP: usize = 4096;
+/// Fixed Ethernet + IPv4 + TCP header size for a TCP data segment (14 + 20 + 20).
+const TCP_FRAME_OVERHEAD: usize = ETH_HLEN + 40;
+/// Maximum Ethernet + IPv4 + UDP/ICMP datagram frame size (14 + 1500).
+const MAX_DATAGRAM_FRAME_BYTES: usize = ETH_HLEN + 1500;
+
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+
+/// An Ethernet frame queued for guest delivery, paired with its 12-byte
+/// virtio-net offload header (all zeros for plain full-checksum MTU frames).
+#[derive(Clone, Debug)]
+pub struct RxFrame {
+    pub hdr: [u8; 12],
+    pub data: Vec<u8>,
+}
+
+impl RxFrame {
+    #[inline]
+    pub fn plain(data: Vec<u8>) -> Self {
+        Self { hdr: [0u8; 12], data }
+    }
+}
+
+impl From<Vec<u8>> for RxFrame {
+    #[inline]
+    fn from(data: Vec<u8>) -> Self {
+        Self::plain(data)
+    }
+}
+
+impl std::ops::Deref for RxFrame {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const UDP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_RETX_INTERVAL: Duration = Duration::from_millis(250);
@@ -140,47 +182,53 @@ fn read_host_dns_ip(allow_loopback: bool) -> IpAddr {
     }
 }
 
-fn ip_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
+#[inline]
+fn checksum_add_bytes(mut sum: u64, data: &[u8]) -> u64 {
+    let (chunks, rem) = data.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_be_bytes(*c);
+        sum += (w >> 48) + ((w >> 32) & 0xffff) + ((w >> 16) & 0xffff) + (w & 0xffff);
+    }
     let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+    while i + 1 < rem.len() {
+        sum += u16::from_be_bytes([rem[i], rem[i + 1]]) as u64;
         i += 2;
     }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
+    if i < rem.len() {
+        sum += (rem[i] as u64) << 8;
     }
+    sum
+}
+
+#[inline]
+fn fold_checksum(mut sum: u64) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    sum as u16
+}
+
+fn ip_checksum(data: &[u8]) -> u16 {
+    !fold_checksum(checksum_add_bytes(0, data))
+}
+
+#[inline]
+fn pseudo_header_sum(src: [u8; 4], dst: [u8; 4], proto: u8, len: usize) -> u64 {
+    let mut sum: u64 = 0;
+    sum += u16::from_be_bytes([src[0], src[1]]) as u64;
+    sum += u16::from_be_bytes([src[2], src[3]]) as u64;
+    sum += u16::from_be_bytes([dst[0], dst[1]]) as u64;
+    sum += u16::from_be_bytes([dst[2], dst[3]]) as u64;
+    sum += proto as u64;
+    sum += len as u64;
+    sum
 }
 
 fn transport_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
-    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
-    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
-    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
-    sum += proto as u32;
-    sum += payload.len() as u32;
-    let mut i = 0;
-    while i + 1 < payload.len() {
-        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < payload.len() {
-        sum += (payload[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+    !fold_checksum(checksum_add_bytes(pseudo_header_sum(src, dst, proto, payload.len()), payload))
 }
 
-fn build_eth_ipv4(dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
-    let total_len = 20 + payload.len();
-    let mut frame = Vec::with_capacity(ETH_HLEN + total_len);
+fn write_eth_ipv4_header(frame: &mut Vec<u8>, dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, total_ip_len: u16) {
     frame.extend_from_slice(&dst_mac);
     frame.extend_from_slice(&GW_MAC);
     frame.extend_from_slice(&ETH_P_IPV4.to_be_bytes());
@@ -188,7 +236,7 @@ fn build_eth_ipv4(dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8,
     let ip_start = frame.len();
     frame.push(0x45); // IPv4, IHL=5
     frame.push(0); // DSCP/ECN
-    frame.extend_from_slice(&(total_len as u16).to_be_bytes());
+    frame.extend_from_slice(&total_ip_len.to_be_bytes());
     frame.extend_from_slice(&0u16.to_be_bytes()); // ID
     frame.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
     frame.push(64); // TTL
@@ -198,24 +246,33 @@ fn build_eth_ipv4(dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8,
     frame.extend_from_slice(&dst_ip);
     let csum = ip_checksum(&frame[ip_start..ip_start + 20]);
     frame[ip_start + 10..ip_start + 12].copy_from_slice(&csum.to_be_bytes());
+}
+
+fn build_eth_ipv4(dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
+    let total_len = 20 + payload.len();
+    let mut frame = Vec::with_capacity(ETH_HLEN + total_len);
+    write_eth_ipv4_header(&mut frame, dst_mac, src_ip, dst_ip, proto, total_len as u16);
     frame.extend_from_slice(payload);
     frame
 }
 
 fn build_udp_frame(dst_mac: [u8; 6], src_ip: [u8; 4], src_port: u16, dst_ip: [u8; 4], dst_port: u16, data: &[u8]) -> Vec<u8> {
     let udp_len = (8 + data.len()) as u16;
-    let mut udp = Vec::with_capacity(udp_len as usize);
-    udp.extend_from_slice(&src_port.to_be_bytes());
-    udp.extend_from_slice(&dst_port.to_be_bytes());
-    udp.extend_from_slice(&udp_len.to_be_bytes());
-    udp.extend_from_slice(&0u16.to_be_bytes());
-    udp.extend_from_slice(data);
-    let mut csum = transport_checksum(src_ip, dst_ip, IPPROTO_UDP, &udp);
+    let total_ip_len = (20 + usize::from(udp_len)) as u16;
+    let mut frame = Vec::with_capacity(ETH_HLEN + usize::from(total_ip_len));
+    write_eth_ipv4_header(&mut frame, dst_mac, src_ip, dst_ip, IPPROTO_UDP, total_ip_len);
+    let udp_start = frame.len();
+    frame.extend_from_slice(&src_port.to_be_bytes());
+    frame.extend_from_slice(&dst_port.to_be_bytes());
+    frame.extend_from_slice(&udp_len.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(data);
+    let mut csum = transport_checksum(src_ip, dst_ip, IPPROTO_UDP, &frame[udp_start..]);
     if csum == 0 {
         csum = 0xffff;
     }
-    udp[6..8].copy_from_slice(&csum.to_be_bytes());
-    build_eth_ipv4(dst_mac, src_ip, dst_ip, IPPROTO_UDP, &udp)
+    frame[udp_start + 6..udp_start + 8].copy_from_slice(&csum.to_be_bytes());
+    frame
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,28 +307,77 @@ fn build_tcp_frame_opts(
     wscale_opt: Option<u8>,
     data: &[u8],
 ) -> Vec<u8> {
-    let hdr_len = 20 + if mss_opt { 4 } else { 0 } + if wscale_opt.is_some() { 4 } else { 0 };
-    let mut tcp = Vec::with_capacity(hdr_len + data.len());
-    tcp.extend_from_slice(&src_port.to_be_bytes());
-    tcp.extend_from_slice(&dst_port.to_be_bytes());
-    tcp.extend_from_slice(&seq.to_be_bytes());
-    tcp.extend_from_slice(&ack.to_be_bytes());
-    tcp.push(((hdr_len / 4) as u8) << 4);
-    tcp.push(flags);
-    tcp.extend_from_slice(&window.to_be_bytes());
-    tcp.extend_from_slice(&0u16.to_be_bytes()); // checksum
-    tcp.extend_from_slice(&0u16.to_be_bytes()); // urgent
+    build_tcp_rx_frame(
+        dst_mac, src_ip, src_port, dst_ip, dst_port, seq, ack, flags, window, mss_opt, wscale_opt, data, false, 0,
+    )
+    .data
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_rx_frame(
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    src_port: u16,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss_opt: bool,
+    wscale_opt: Option<u8>,
+    data: &[u8],
+    needs_csum: bool,
+    gso_mss: u16,
+) -> RxFrame {
+    let tcp_hdr_len = 20 + if mss_opt { 4 } else { 0 } + if wscale_opt.is_some() { 4 } else { 0 };
+    let tcp_len = tcp_hdr_len + data.len();
+    let total_ip_len = 20 + tcp_len;
+    debug_assert!(total_ip_len <= u16::MAX as usize);
+    let mut frame = Vec::with_capacity(ETH_HLEN + total_ip_len);
+    write_eth_ipv4_header(&mut frame, dst_mac, src_ip, dst_ip, IPPROTO_TCP, total_ip_len as u16);
+
+    let tcp_start = frame.len();
+    frame.extend_from_slice(&src_port.to_be_bytes());
+    frame.extend_from_slice(&dst_port.to_be_bytes());
+    frame.extend_from_slice(&seq.to_be_bytes());
+    frame.extend_from_slice(&ack.to_be_bytes());
+    frame.push(((tcp_hdr_len / 4) as u8) << 4);
+    frame.push(flags);
+    frame.extend_from_slice(&window.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes()); // checksum placeholder
+    frame.extend_from_slice(&0u16.to_be_bytes()); // urgent
     if mss_opt {
-        tcp.extend_from_slice(&[2, 4, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xff) as u8]);
+        frame.extend_from_slice(&[2, 4, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xff) as u8]);
     }
     if let Some(ws) = wscale_opt {
         // NOP (1) + Window Scale (kind=3, len=3, shift=ws) keeps 32-bit alignment.
-        tcp.extend_from_slice(&[1, 3, 3, ws.min(14)]);
+        frame.extend_from_slice(&[1, 3, 3, ws.min(14)]);
     }
-    tcp.extend_from_slice(data);
-    let csum = transport_checksum(src_ip, dst_ip, IPPROTO_TCP, &tcp);
-    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-    build_eth_ipv4(dst_mac, src_ip, dst_ip, IPPROTO_TCP, &tcp)
+    frame.extend_from_slice(data);
+    let csum = if needs_csum {
+        // Virtio 1.0 §5.1.6.2 / Linux CHECKSUM_PARTIAL: seed with un-inverted
+        // IPv4 TCP pseudo-header ones' complement sum including full `tcp_len`.
+        fold_checksum(pseudo_header_sum(src_ip, dst_ip, IPPROTO_TCP, tcp_len))
+    } else {
+        transport_checksum(src_ip, dst_ip, IPPROTO_TCP, &frame[tcp_start..])
+    };
+    frame[tcp_start + 16..tcp_start + 18].copy_from_slice(&csum.to_be_bytes());
+
+    let mut hdr = [0u8; 12];
+    if needs_csum {
+        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        if gso_mss > 0 && data.len() > usize::from(gso_mss) {
+            hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
+            hdr[2..4].copy_from_slice(&((ETH_HLEN + 20 + tcp_hdr_len) as u16).to_le_bytes());
+            hdr[4..6].copy_from_slice(&gso_mss.to_le_bytes());
+        } else {
+            hdr[1] = VIRTIO_NET_HDR_GSO_NONE;
+        }
+        hdr[6..8].copy_from_slice(&((ETH_HLEN + 20) as u16).to_le_bytes()); // csum_start = 34
+        hdr[8..10].copy_from_slice(&16u16.to_le_bytes()); // csum_offset = 16 (TCP checksum)
+    }
+    RxFrame { hdr, data: frame }
 }
 
 fn set_cloexec(fd: RawFd) {
@@ -925,7 +1031,7 @@ struct NetState {
     router_port: Option<fn(u16) -> bool>,
     dns_pool: Option<Arc<DnsPool>>,
     frags: FragTable,
-    rx_frames: VecDeque<Vec<u8>>,
+    rx_frames: VecDeque<RxFrame>,
     tcp: HashMap<FlowKey, TcpFlow>,
     udp: HashMap<FlowKey, UdpFlow>,
     icmp: Vec<IcmpFlow>,
@@ -981,18 +1087,27 @@ fn resolve_nat_dst_ip(
     Some(IpAddr::V4(addr))
 }
 
+struct TxBatchCtx {
+    dirty_uploads: Vec<(FlowKey, u64)>,
+    need_wake: bool,
+}
+
 impl NetState {
-    fn push_rx(&mut self, frame: Vec<u8>) {
+    fn push_rx(&mut self, frame: impl Into<RxFrame>) {
+        let frame = frame.into();
         if self.rx_frames.len() < RX_DATA_CAP {
-            self.rx_frames.push_back(frame);
+            let cur_bytes: usize = self.rx_frames.iter().map(|f| f.data.len()).sum();
+            if cur_bytes.saturating_add(frame.data.len()) <= RX_DATA_BYTES_CAP {
+                self.rx_frames.push_back(frame);
+            }
         }
     }
 
     /// Queues control frames (ARP, DHCP, TCP SYN+ACK, FIN, RST, pure ACK) with
     /// headroom above `RX_DATA_CAP` so burst downloads cannot drop control state.
-    fn push_rx_control(&mut self, frame: Vec<u8>) {
+    fn push_rx_control(&mut self, frame: impl Into<RxFrame>) {
         if self.rx_frames.len() < RX_CTRL_CAP {
-            self.rx_frames.push_back(frame);
+            self.rx_frames.push_back(frame.into());
         }
     }
 
@@ -1002,13 +1117,17 @@ impl NetState {
     }
 
     fn handle_tx_frame(&mut self, frame: &[u8]) {
+        self.handle_tx_frame_inner(frame, None);
+    }
+
+    fn handle_tx_frame_inner(&mut self, frame: &[u8], batch: Option<&mut TxBatchCtx>) {
         if frame.len() < ETH_HLEN {
             return;
         }
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
             ETH_P_ARP => self.handle_arp(&frame[ETH_HLEN..]),
-            ETH_P_IPV4 => self.handle_ipv4(&frame[ETH_HLEN..]),
+            ETH_P_IPV4 => self.handle_ipv4_inner(&frame[ETH_HLEN..], batch),
             _ => {}
         }
     }
@@ -1043,7 +1162,7 @@ impl NetState {
         self.push_rx_control(reply);
     }
 
-    fn handle_ipv4(&mut self, pkt: &[u8]) {
+    fn handle_ipv4_inner(&mut self, pkt: &[u8], batch: Option<&mut TxBatchCtx>) {
         if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
             return;
         }
@@ -1070,6 +1189,9 @@ impl NetState {
             }
             let key = FragKey { src_ip, dst_ip, ip_id, proto };
             if let Some(full) = self.frags.insert(key, ihl, frag_off, mf, body, Instant::now()) {
+                if let Some(b) = batch {
+                    b.need_wake = true;
+                }
                 match proto {
                     IPPROTO_UDP => self.handle_udp(src_ip, dst_ip, &full),
                     IPPROTO_ICMP => self.handle_icmp(src_ip, dst_ip, &full),
@@ -1080,9 +1202,19 @@ impl NetState {
         }
 
         match proto {
-            IPPROTO_UDP => self.handle_udp(src_ip, dst_ip, body),
-            IPPROTO_TCP => self.handle_tcp(src_ip, dst_ip, body),
-            IPPROTO_ICMP => self.handle_icmp(src_ip, dst_ip, body),
+            IPPROTO_UDP => {
+                if let Some(b) = batch {
+                    b.need_wake = true;
+                }
+                self.handle_udp(src_ip, dst_ip, body);
+            }
+            IPPROTO_TCP => self.handle_tcp_inner(src_ip, dst_ip, body, batch),
+            IPPROTO_ICMP => {
+                if let Some(b) = batch {
+                    b.need_wake = true;
+                }
+                self.handle_icmp(src_ip, dst_ip, body);
+            }
             _ => {}
         }
     }
@@ -1569,7 +1701,7 @@ impl NetState {
         }
     }
 
-    fn handle_tcp(&mut self, src_ip: [u8; 4], dst_ip: [u8; 4], tcp: &[u8]) {
+    fn handle_tcp_inner(&mut self, src_ip: [u8; 4], dst_ip: [u8; 4], tcp: &[u8], mut batch: Option<&mut TxBatchCtx>) {
         if tcp.len() < 20 {
             return;
         }
@@ -1587,11 +1719,34 @@ impl NetState {
         let key = FlowKey { guest_ip: src_ip, guest_port: src_port, remote_ip: dst_ip, remote_port: dst_port };
 
         if flags & TCP_RST != 0 {
-            self.tcp.remove(&key);
+            if let Some(mut flow) = self.tcp.remove(&key) {
+                if !flow.to_host.is_empty() {
+                    let _ = drain_tcp_to_host(&mut flow);
+                }
+                if let Some(b) = batch.as_deref_mut() {
+                    b.dirty_uploads.retain(|(k, _)| *k != key);
+                    b.need_wake = true;
+                }
+            }
             return;
         }
 
         if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
+            if let Some(b) = batch.as_deref_mut() {
+                b.need_wake = true;
+                // Only clear `dirty_uploads` and flush `to_host` if this SYN is
+                // replacing a live flow (not a duplicate SYN for an existing flow).
+                if let Some(existing) = self.tcp.get_mut(&key)
+                    && !(seq.wrapping_add(1) == existing.guest_rcv_nxt
+                        && (existing.state == TcpState::Connecting
+                            || (existing.state == TcpState::Established && existing.syn_ack_seq.is_some())))
+                {
+                    if !existing.to_host.is_empty() {
+                        let _ = drain_tcp_to_host(existing);
+                    }
+                    b.dirty_uploads.retain(|(k, _)| *k != key);
+                }
+            }
             self.handle_tcp_syn(src_ip, src_port, dst_ip, dst_port, seq, win, tcp, data_off, MAX_TCP_FLOWS);
             return;
         }
@@ -1606,6 +1761,12 @@ impl NetState {
         };
         let now = Instant::now();
         flow.last_active = now;
+
+        let flow_id = flow.id;
+        let prev_syn_ack = flow.syn_ack_seq.is_some();
+        let prev_guest_win_before_ack = flow.guest_win;
+        let prev_max_send = flow.guest_win.min(TCP_MAX_INFLIGHT);
+        let was_rx_blocked = flow.guest_win == 0 || flow.unacked.len() >= prev_max_send;
 
         let mut fast_retx_frame: Option<Vec<u8>> = None;
         if flags & TCP_ACK != 0 {
@@ -1688,9 +1849,20 @@ impl NetState {
             }
         }
 
+        let new_max_send = flow.guest_win.min(TCP_MAX_INFLIGHT);
+        if let Some(b) = batch.as_deref_mut()
+            && ((prev_syn_ack && flow.syn_ack_seq.is_none())
+                || (prev_guest_win_before_ack > 0 && flow.guest_win == 0)
+                || (was_rx_blocked && flow.guest_win > 0 && flow.unacked.len() < new_max_send)
+                || fast_retx_frame.is_some())
+        {
+            b.need_wake = true;
+        }
+
         let mut need_ack = false;
         let mut accepted_all = true;
         let mut host_reset = false;
+        let can_defer_upload = batch.is_some() && (flags & TCP_FIN == 0) && flow.tcp_dns.is_none();
         if !payload.is_empty() {
             if seq == flow.guest_rcv_nxt {
                 if flow.host_write_closed {
@@ -1704,24 +1876,64 @@ impl NetState {
                         host_reset = true;
                     }
                 } else {
-                    let room = MAX_TCP_TO_HOST.saturating_sub(flow.to_host.len());
-                    let take = payload.len().min(room);
-                    if take > 0 {
-                        flow.to_host.extend(&payload[..take]);
-                        flow.guest_rcv_nxt = flow.guest_rcv_nxt.wrapping_add(take as u32);
-                        if drain_tcp_to_host(flow) {
-                            flow.host_write_closed = true;
-                            flow.to_host.clear();
-                            if flow.state != TcpState::Established || flow.syn_ack_seq.is_some() {
-                                host_reset = true;
-                            }
+                    // Pre-drain buffered upload bytes whenever remaining room
+                    // cannot fit `payload` (including FIN+payload segments).
+                    if !flow.to_host.is_empty()
+                        && MAX_TCP_TO_HOST.saturating_sub(flow.to_host.len()) < payload.len()
+                        && drain_tcp_to_host(flow)
+                    {
+                        flow.host_write_closed = true;
+                        flow.to_host.clear();
+                        if flow.state != TcpState::Established || flow.syn_ack_seq.is_some() {
+                            host_reset = true;
                         }
                     }
-                    accepted_all = take == payload.len();
-                    need_ack = true;
+                    if !host_reset && flow.host_write_closed {
+                        flow.guest_rcv_nxt = flow.guest_rcv_nxt.wrapping_add(payload.len() as u32);
+                        need_ack = true;
+                    } else if !host_reset {
+                        let room = MAX_TCP_TO_HOST.saturating_sub(flow.to_host.len());
+                        let take = payload.len().min(room);
+                        if take > 0 {
+                            flow.to_host.extend(&payload[..take]);
+                            flow.guest_rcv_nxt = flow.guest_rcv_nxt.wrapping_add(take as u32);
+                        }
+                        accepted_all = take == payload.len();
+                        let flush_now = !can_defer_upload || !accepted_all || flow.to_host.len() >= MAX_TCP_TO_HOST / 2;
+                        if flush_now && !flow.to_host.is_empty() {
+                            if drain_tcp_to_host(flow) {
+                                flow.host_write_closed = true;
+                                flow.to_host.clear();
+                                if flow.state != TcpState::Established || flow.syn_ack_seq.is_some() {
+                                    host_reset = true;
+                                }
+                            } else if !flow.to_host.is_empty()
+                                && let Some(b) = batch.as_deref_mut()
+                            {
+                                b.need_wake = true;
+                            }
+                        }
+                        if can_defer_upload && accepted_all && !host_reset && !flow.host_write_closed {
+                            if let Some(b) = batch.as_deref_mut()
+                                && !b.dirty_uploads.contains(&(key, flow_id))
+                            {
+                                b.dirty_uploads.push((key, flow_id));
+                            }
+                        } else {
+                            need_ack = true;
+                        }
+                    }
                 }
             } else {
-                // Out-of-order or retransmit: ACK our current expected seq.
+                // Out-of-order or retransmit: flush any buffered upload bytes
+                // from earlier in this batch so the advertised window is fresh.
+                if !flow.to_host.is_empty() && drain_tcp_to_host(flow) {
+                    flow.host_write_closed = true;
+                    flow.to_host.clear();
+                    if flow.state != TcpState::Established || flow.syn_ack_seq.is_some() {
+                        host_reset = true;
+                    }
+                }
                 accepted_all = false;
                 need_ack = true;
             }
@@ -1729,6 +1941,24 @@ impl NetState {
             // Zero-window or keep-alive probe (empty segment with old seq): reply
             // with a pure ACK carrying our live receive window.
             need_ack = true;
+        }
+
+        // Before emitting an immediate ACK (which clears `dirty_uploads` for this
+        // flow to avoid duplicate pure ACKs), flush any upload bytes buffered
+        // earlier in this TX batch and wake the poll worker if the host socket
+        // hits `WouldBlock` so acknowledged upload data can never be stranded.
+        if need_ack && !host_reset && !flow.to_host.is_empty() {
+            if drain_tcp_to_host(flow) {
+                flow.host_write_closed = true;
+                flow.to_host.clear();
+                if flow.state != TcpState::Established || flow.syn_ack_seq.is_some() {
+                    host_reset = true;
+                }
+            } else if !flow.to_host.is_empty()
+                && let Some(b) = batch.as_deref_mut()
+            {
+                b.need_wake = true;
+            }
         }
 
         if host_reset {
@@ -1747,13 +1977,25 @@ impl NetState {
             );
             self.tcp.remove(&key);
             self.push_rx_control(rst);
+            if let Some(b) = batch.as_deref_mut() {
+                b.dirty_uploads.retain(|(k, _)| *k != key);
+                b.need_wake = true;
+            }
             return;
         }
 
         if flags & TCP_FIN != 0 && accepted_all && seq.wrapping_add(payload.len() as u32) == flow.guest_rcv_nxt {
+            if !flow.to_host.is_empty() && drain_tcp_to_host(flow) {
+                flow.host_write_closed = true;
+                flow.to_host.clear();
+            }
             flow.guest_fin = true;
             flow.guest_rcv_nxt = flow.guest_rcv_nxt.wrapping_add(1);
             need_ack = true;
+            if let Some(b) = batch.as_deref_mut() {
+                b.dirty_uploads.retain(|(k, _)| *k != key);
+                b.need_wake = true;
+            }
             if flow.to_host.is_empty() {
                 if let Some(fd) = flow.fd.as_ref() {
                     unsafe {
@@ -1769,6 +2011,11 @@ impl NetState {
         let is_tcp_dns = flow.tcp_dns.is_some();
         let closed = flow.state == TcpState::Closed;
         let ack_frame = if need_ack {
+            // An immediate ACK covers all bytes accepted so far; clear any
+            // deferred ACK entry for this flow so we never emit a duplicate ACK.
+            if let Some(b) = batch.as_deref_mut() {
+                b.dirty_uploads.retain(|(k, _)| *k != key);
+            }
             let rx_win = tcp_recv_win(flow);
             flow.last_rx_win = rx_win;
             Some(build_tcp_frame(
@@ -1796,7 +2043,14 @@ impl NetState {
 
         if closed {
             self.tcp.remove(&key);
+            if let Some(b) = batch {
+                b.dirty_uploads.retain(|(k, _)| *k != key);
+                b.need_wake = true;
+            }
         } else if is_tcp_dns {
+            if let Some(b) = batch {
+                b.need_wake = true;
+            }
             self.pump_tcp_dns(key);
         }
     }
@@ -1810,6 +2064,8 @@ impl NetState {
         let mut out_frames: Vec<(Vec<u8>, bool)> = Vec::new();
         let guest_mac = self.guest_mac;
         let rx_base = self.rx_frames.len();
+        let rx_bytes_base: usize = self.rx_frames.iter().map(|f| f.data.len()).sum();
+        let mut out_bytes: usize = 0;
         let pool = self.dns_pool.clone();
         let allow_host_loopback = self.host_loopback;
         let skip_loopback_53 = SKIP_LOOPBACK_DNS_REFS.load(Ordering::Relaxed) > 0;
@@ -1825,13 +2081,19 @@ impl NetState {
                     let avail_win = flow.guest_win.saturating_sub(flow.unacked.len());
                     let max_in_flight = TCP_MAX_INFLIGHT.saturating_sub(flow.unacked.len());
                     let budget = avail_win.min(max_in_flight);
+                    let rx_bytes_rem = RX_DATA_BYTES_CAP.saturating_sub(rx_bytes_base.saturating_add(out_bytes));
                     let has_tx = flow.tcp_dns.as_ref().is_some_and(|d| !d.tx_buf.is_empty());
-                    if !has_tx || budget == 0 || rx_base + out_frames.len() >= RX_DATA_CAP {
+                    if !has_tx
+                        || budget == 0
+                        || rx_base + out_frames.len() >= RX_DATA_CAP
+                        || rx_bytes_rem <= TCP_FRAME_OVERHEAD
+                    {
                         break;
                     }
                     let take = {
                         let dns = flow.tcp_dns.as_mut().unwrap();
-                        let n = budget.min(flow.mss.max(64)).min(dns.tx_buf.len());
+                        let max_by_bytes = rx_bytes_rem.saturating_sub(TCP_FRAME_OVERHEAD);
+                        let n = budget.min(flow.mss.max(64)).min(max_by_bytes).min(dns.tx_buf.len());
                         dns.tx_buf.drain(..n).collect::<Vec<u8>>()
                     };
                     let seq = flow.host_seq;
@@ -1845,22 +2107,21 @@ impl NetState {
                     flow.last_active = now;
                     let rx_win = tcp_recv_win(flow);
                     flow.last_rx_win = rx_win;
-                    out_frames.push((
-                        build_tcp_frame(
-                            guest_mac,
-                            key.remote_ip,
-                            key.remote_port,
-                            key.guest_ip,
-                            key.guest_port,
-                            seq,
-                            flow.guest_rcv_nxt,
-                            TCP_ACK | TCP_PSH,
-                            rx_win,
-                            false,
-                            &take,
-                        ),
+                    let frame = build_tcp_frame(
+                        guest_mac,
+                        key.remote_ip,
+                        key.remote_port,
+                        key.guest_ip,
+                        key.guest_port,
+                        seq,
+                        flow.guest_rcv_nxt,
+                        TCP_ACK | TCP_PSH,
+                        rx_win,
                         false,
-                    ));
+                        &take,
+                    );
+                    out_bytes = out_bytes.saturating_add(frame.len());
+                    out_frames.push((frame, false));
                     produced = true;
                 }
             }
@@ -2368,10 +2629,32 @@ fn next_poll_timeout_ms(g: &NetState) -> libc::c_int {
     -1
 }
 
+/// Whether `rx_frames` has enough slot and byte room for at least a 1-byte TCP
+/// data frame (`TCP_FRAME_OVERHEAD + 1` bytes). Shared across `spawn_net_worker`,
+/// `pop_rx_batch`, and `finish_rx_batch` so `POLLIN` is never armed in a deadband
+/// where `process_tcp_poll_event_ex` cannot read any bytes.
+fn rx_has_tcp_room(rx_frames: &VecDeque<RxFrame>) -> bool {
+    let bytes: usize = rx_frames.iter().map(|f| f.data.len()).sum();
+    rx_frames.len() < RX_DATA_CAP && bytes.saturating_add(TCP_FRAME_OVERHEAD) < RX_DATA_BYTES_CAP
+}
+
+/// Whether `rx_frames` has enough slot and byte room for a full MTU UDP/ICMP
+/// datagram frame (`MAX_DATAGRAM_FRAME_BYTES`) without exceeding `RX_DATA_BYTES_CAP`.
+fn rx_has_dgram_room(rx_frames: &VecDeque<RxFrame>) -> bool {
+    let bytes: usize = rx_frames.iter().map(|f| f.data.len()).sum();
+    rx_frames.len() < RX_DATA_CAP && bytes.saturating_add(MAX_DATAGRAM_FRAME_BYTES) <= RX_DATA_BYTES_CAP
+}
+
+const RX_BACKPRESSURE_TCP: u8 = 1 << 0;
+const RX_BACKPRESSURE_DGRAM: u8 = 1 << 1;
+
 pub struct NetHost {
     state: Arc<Mutex<NetState>>,
     wake_w: OwnedFd,
     stop: Arc<AtomicBool>,
+    /// Packed offload flags (bit 0 = guest_csum, bit 1 = guest_tso4) so reads
+    /// never observe a torn `(false, true)` pair.
+    rx_offload: AtomicU8,
 }
 
 impl NetHost {
@@ -2412,12 +2695,26 @@ impl NetHost {
             })),
             wake_w,
             stop: Arc::new(AtomicBool::new(false)),
+            rx_offload: AtomicU8::new(0),
         });
         if let Some(resolver) = dns_resolver {
             let pool = Arc::new(DnsPool::spawn(resolver, Arc::downgrade(&host), fast_cores)?);
             host.state().dns_pool = Some(pool);
         }
         Ok((host, wake_r))
+    }
+
+    /// Configures host->guest virtio-net checksum and TSO4 offloads negotiated
+    /// by the guest driver. Disabled by default (including on `SocketLink`).
+    pub fn set_rx_offload(&self, guest_csum: bool, guest_tso4: bool) {
+        let bits = u8::from(guest_csum) | (u8::from(guest_csum && guest_tso4) << 1);
+        self.rx_offload.store(bits, Ordering::Release);
+    }
+
+    /// Returns `(guest_csum, guest_tso4)` atomically.
+    pub fn rx_offload(&self) -> (bool, bool) {
+        let bits = self.rx_offload.load(Ordering::Acquire);
+        ((bits & 1) != 0, (bits & 2) != 0)
     }
 
     pub fn wake(&self) {
@@ -2440,13 +2737,55 @@ impl NetHost {
     }
 
     /// The next frame for the guest, if any.
-    pub fn pop_rx(&self) -> Option<Vec<u8>> {
+    pub fn pop_rx(&self) -> Option<RxFrame> {
         self.state().rx_frames.pop_front()
     }
 
+    /// Pops up to `max` frames for the guest under a single lock acquisition.
+    /// Returns a bitmask of RX backpressure states active prior to popping
+    /// (`RX_BACKPRESSURE_TCP` / `RX_BACKPRESSURE_DGRAM`).
+    pub fn pop_rx_batch(&self, dst: &mut VecDeque<RxFrame>, max: usize) -> u8 {
+        if max == 0 {
+            return 0;
+        }
+        let mut g = self.state();
+        let mut was_full = 0u8;
+        if !rx_has_tcp_room(&g.rx_frames) {
+            was_full |= RX_BACKPRESSURE_TCP;
+        }
+        if (!g.udp.is_empty() || !g.icmp.is_empty()) && !rx_has_dgram_room(&g.rx_frames) {
+            was_full |= RX_BACKPRESSURE_DGRAM;
+        }
+        for _ in 0..max {
+            let Some(frame) = g.rx_frames.pop_front() else { break };
+            dst.push_back(frame);
+        }
+        was_full
+    }
+
     /// Puts back a frame the guest could not take yet, first in line.
-    pub fn unpop_rx(&self, frame: Vec<u8>) {
+    pub fn unpop_rx(&self, frame: RxFrame) {
         self.state().rx_frames.push_front(frame);
+    }
+
+    /// Returns any undelivered frames from `src` to the front of `rx_frames`
+    /// preserving order, then reports whether any backpressure condition in
+    /// `was_full_mask` genuinely cleared (so `VirtioNet` wakes `kiri-net-io`
+    /// only when socket `POLLIN` can resume).
+    pub fn finish_rx_batch(&self, src: &mut VecDeque<RxFrame>, was_full_mask: u8) -> bool {
+        if src.is_empty() && was_full_mask == 0 {
+            return false;
+        }
+        let mut g = self.state();
+        while let Some(frame) = src.pop_back() {
+            g.rx_frames.push_front(frame);
+        }
+        if was_full_mask == 0 {
+            return false;
+        }
+        let tcp_released = (was_full_mask & RX_BACKPRESSURE_TCP != 0) && rx_has_tcp_room(&g.rx_frames);
+        let dgram_released = (was_full_mask & RX_BACKPRESSURE_DGRAM != 0) && rx_has_dgram_room(&g.rx_frames);
+        tcp_released || dgram_released
     }
 
     /// Whether frames are waiting for the guest.
@@ -2459,9 +2798,80 @@ impl NetHost {
         self.state().handle_tx_frame(frame);
     }
 
+    /// Processes a batch of guest Ethernet frames under a single lock,
+    /// coalescing contiguous in-order TCP upload writes and pure ACKs per flow.
+    /// Returns `true` if the host poll worker should be woken.
+    pub fn from_guest_batch(&self, slab: &[u8], ranges: &[(usize, usize)]) -> bool {
+        if ranges.is_empty() {
+            return false;
+        }
+        let mut g = self.state();
+        let mut ctx = TxBatchCtx { dirty_uploads: Vec::new(), need_wake: false };
+        for &(start, end) in ranges {
+            if start <= end && end <= slab.len() {
+                g.handle_tx_frame_inner(&slab[start..end], Some(&mut ctx));
+            }
+        }
+        let guest_mac = g.guest_mac;
+        let mut rst_keys = Vec::new();
+        let mut out_ctrl = Vec::new();
+        for (key, flow_id) in ctx.dirty_uploads {
+            let Some(flow) = g.tcp.get_mut(&key).filter(|f| f.id == flow_id) else { continue };
+            if !flow.to_host.is_empty() {
+                if drain_tcp_to_host(flow) {
+                    flow.host_write_closed = true;
+                    flow.to_host.clear();
+                    if flow.state != TcpState::Established || flow.syn_ack_seq.is_some() {
+                        out_ctrl.push(build_tcp_frame(
+                            guest_mac,
+                            key.remote_ip,
+                            key.remote_port,
+                            key.guest_ip,
+                            key.guest_port,
+                            flow.host_seq,
+                            flow.guest_rcv_nxt,
+                            TCP_RST | TCP_ACK,
+                            0,
+                            false,
+                            &[],
+                        ));
+                        rst_keys.push(key);
+                        ctx.need_wake = true;
+                        continue;
+                    }
+                } else if !flow.to_host.is_empty() {
+                    ctx.need_wake = true;
+                }
+            }
+            let rx_win = tcp_recv_win(flow);
+            flow.last_rx_win = rx_win;
+            out_ctrl.push(build_tcp_frame(
+                guest_mac,
+                key.remote_ip,
+                key.remote_port,
+                key.guest_ip,
+                key.guest_port,
+                flow.host_seq,
+                flow.guest_rcv_nxt,
+                TCP_ACK,
+                rx_win,
+                false,
+                &[],
+            ));
+        }
+        for key in rst_keys {
+            g.tcp.remove(&key);
+        }
+        for f in out_ctrl {
+            g.push_rx_control(f);
+        }
+        ctx.need_wake
+    }
+
     /// Clears active NAT sessions, reassembly fragments, and queued RX frames
     /// when the guest resets the virtio-net device.
     pub fn reset(&self) {
+        self.set_rx_offload(false, false);
         let mut g = self.state();
         g.reset_gen = g.reset_gen.wrapping_add(1);
         g.tcp.clear();
@@ -2563,8 +2973,8 @@ impl std::fmt::Debug for SocketLink {
 impl GuestLink for SocketLink {
     fn deliver(&mut self, host: &NetHost) {
         while let Some(frame) = host.pop_rx() {
-            // SAFETY: a valid socket and a buffer of `frame.len()` bytes.
-            let n = unsafe { libc::send(self.fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
+            // SAFETY: a valid socket and a buffer of `frame.data.len()` bytes.
+            let n = unsafe { libc::send(self.fd.as_raw_fd(), frame.data.as_ptr().cast(), frame.data.len(), 0) };
             if n < 0 {
                 let e = io::Error::last_os_error();
                 if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ENOBUFS)) {
@@ -2661,12 +3071,14 @@ fn process_tcp_poll_event(
     rev: i16,
     now: Instant,
     pkt_buf: &mut [u8],
-    out_frames: &mut Vec<(Vec<u8>, bool)>,
+    out_frames: &mut Vec<(RxFrame, bool)>,
 ) -> (bool, bool) {
     let mut unlimited = usize::MAX;
     process_tcp_poll_event_budgeted(guest_mac, k, f, rev, now, pkt_buf, out_frames, &mut unlimited)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn process_tcp_poll_event_budgeted(
     guest_mac: [u8; 6],
     k: FlowKey,
@@ -2674,8 +3086,38 @@ fn process_tcp_poll_event_budgeted(
     rev: i16,
     now: Instant,
     pkt_buf: &mut [u8],
-    out_frames: &mut Vec<(Vec<u8>, bool)>,
+    out_frames: &mut Vec<(RxFrame, bool)>,
     rx_budget: &mut usize,
+) -> (bool, bool) {
+    let mut bytes_unlimited = usize::MAX;
+    process_tcp_poll_event_ex(
+        guest_mac,
+        k,
+        f,
+        rev,
+        now,
+        pkt_buf,
+        out_frames,
+        rx_budget,
+        &mut bytes_unlimited,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_tcp_poll_event_ex(
+    guest_mac: [u8; 6],
+    k: FlowKey,
+    f: &mut TcpFlow,
+    rev: i16,
+    now: Instant,
+    pkt_buf: &mut [u8],
+    out_frames: &mut Vec<(RxFrame, bool)>,
+    rx_budget: &mut usize,
+    rx_bytes_budget: &mut usize,
+    guest_csum: bool,
+    guest_tso4: bool,
 ) -> (bool, bool) {
     let Some(fd) = f.fd.as_ref().map(AsRawFd::as_raw_fd) else {
         return (false, false);
@@ -2698,6 +3140,18 @@ fn process_tcp_poll_event_budgeted(
                 &mut len,
             );
         }
+        fn stage_ctrl(
+            out_frames: &mut Vec<(RxFrame, bool)>,
+            rx_budget: &mut usize,
+            rx_bytes_budget: &mut usize,
+            frame: Vec<u8>,
+        ) {
+            let len = frame.len();
+            out_frames.push((RxFrame::plain(frame), true));
+            *rx_budget = rx_budget.saturating_sub(1);
+            *rx_bytes_budget = rx_bytes_budget.saturating_sub(len);
+        }
+
         if so_err == 0 && rev & libc::POLLERR == 0 {
             let isn = f.host_seq;
             f.host_seq = isn.wrapping_add(1);
@@ -2708,7 +3162,10 @@ fn process_tcp_poll_event_budgeted(
             f.retransmit_at = now;
             f.last_ack_progress = now;
             let ws_opt = tcp_syn_wscale_opt(f);
-            out_frames.push((
+            stage_ctrl(
+                out_frames,
+                rx_budget,
+                rx_bytes_budget,
                 build_tcp_frame_opts(
                     guest_mac,
                     k.remote_ip,
@@ -2723,11 +3180,13 @@ fn process_tcp_poll_event_budgeted(
                     ws_opt,
                     &[],
                 ),
-                true,
-            ));
+            );
             return (true, false);
         }
-        out_frames.push((
+        stage_ctrl(
+            out_frames,
+            rx_budget,
+            rx_bytes_budget,
             build_tcp_frame(
                 guest_mac,
                 k.remote_ip,
@@ -2741,8 +3200,7 @@ fn process_tcp_poll_event_budgeted(
                 false,
                 &[],
             ),
-            true,
-        ));
+        );
         return (true, true);
     }
 
@@ -2755,27 +3213,30 @@ fn process_tcp_poll_event_budgeted(
             f.host_write_closed = true;
             f.to_host.clear();
             if f.state != TcpState::Established || f.syn_ack_seq.is_some() {
-                out_frames.push((
-                    build_tcp_frame(
-                        guest_mac,
-                        k.remote_ip,
-                        k.remote_port,
-                        k.guest_ip,
-                        k.guest_port,
-                        f.host_seq,
-                        f.guest_rcv_nxt,
-                        TCP_RST | TCP_ACK,
-                        0,
-                        false,
-                        &[],
-                    ),
-                    true,
-                ));
+                let frame = build_tcp_frame(
+                    guest_mac,
+                    k.remote_ip,
+                    k.remote_port,
+                    k.guest_ip,
+                    k.guest_port,
+                    f.host_seq,
+                    f.guest_rcv_nxt,
+                    TCP_RST | TCP_ACK,
+                    0,
+                    false,
+                    &[],
+                );
+                let len = frame.len();
+                out_frames.push((RxFrame::plain(frame), true));
+                *rx_budget = rx_budget.saturating_sub(1);
+                *rx_bytes_budget = rx_bytes_budget.saturating_sub(len);
                 return (true, true);
             }
         } else if let Some(ack) = win_ack {
-            out_frames.push((ack, true));
+            let len = ack.len();
+            out_frames.push((RxFrame::plain(ack), true));
             *rx_budget = rx_budget.saturating_sub(1);
+            *rx_bytes_budget = rx_bytes_budget.saturating_sub(len);
             produced = true;
         }
     }
@@ -2785,32 +3246,36 @@ fn process_tcp_poll_event_budgeted(
     if f.state == TcpState::Established && f.syn_ack_seq.is_none() && rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
         f.last_active = now;
         let mss = f.mss.max(64);
-        for _ in 0..16 {
-            if *rx_budget == 0 {
-                break;
-            }
-            let max_send = f.guest_win.min(TCP_MAX_INFLIGHT);
-            let room = max_send.saturating_sub(f.unacked.len()).min(mss);
-            if room == 0 {
-                break;
-            }
-            let n = unsafe { libc::read(fd, pkt_buf.as_mut_ptr().cast(), room) };
-            if n > 0 {
-                let n = n as usize;
-                let was_empty = f.unacked.is_empty();
-                let seq = f.host_seq;
-                f.host_seq = seq.wrapping_add(n as u32);
-                f.unacked.extend(&pkt_buf[..n]);
-                if was_empty {
-                    f.last_ack_progress = now;
-                    f.retransmit_at = now;
+        if guest_tso4 {
+            // Single large reads emitted as Virtio GSO_TCPV4 super-frames
+            // (up to 44 * 1460 = 64,240 bytes <= IPv4 65,535 - 40).
+            let max_gso_payload = ((usize::from(u16::MAX) - 40) / mss).max(1) * mss;
+            for _ in 0..4 {
+                if *rx_budget == 0 || *rx_bytes_budget <= TCP_FRAME_OVERHEAD {
+                    break;
                 }
-                f.last_tx = now;
-                let rx_win = tcp_recv_win(f);
-                f.last_rx_win = rx_win;
-                *rx_budget = rx_budget.saturating_sub(1);
-                out_frames.push((
-                    build_tcp_frame(
+                let max_send = f.guest_win.min(TCP_MAX_INFLIGHT);
+                let avail = max_send.saturating_sub(f.unacked.len());
+                let max_payload_by_bytes = rx_bytes_budget.saturating_sub(TCP_FRAME_OVERHEAD);
+                let room = avail.min(max_gso_payload).min(pkt_buf.len()).min(max_payload_by_bytes);
+                if room == 0 {
+                    break;
+                }
+                let n = unsafe { libc::read(fd, pkt_buf.as_mut_ptr().cast(), room) };
+                if n > 0 {
+                    let n = n as usize;
+                    let was_empty = f.unacked.is_empty();
+                    let seq = f.host_seq;
+                    f.host_seq = seq.wrapping_add(n as u32);
+                    f.unacked.extend(&pkt_buf[..n]);
+                    if was_empty {
+                        f.last_ack_progress = now;
+                        f.retransmit_at = now;
+                    }
+                    f.last_tx = now;
+                    let rx_win = tcp_recv_win(f);
+                    f.last_rx_win = rx_win;
+                    let frame = build_tcp_rx_frame(
                         guest_mac,
                         k.remote_ip,
                         k.remote_port,
@@ -2821,63 +3286,185 @@ fn process_tcp_poll_event_budgeted(
                         TCP_ACK | TCP_PSH,
                         rx_win,
                         false,
+                        None,
                         &pkt_buf[..n],
-                    ),
-                    false,
-                ));
-                produced = true;
-            } else if n == 0 {
-                let seq = f.host_seq;
-                f.host_fin_seq = Some(seq);
-                f.host_seq = seq.wrapping_add(1);
-                f.state = TcpState::FinSent;
-                f.last_tx = now;
-                if f.unacked.is_empty() {
-                    f.retransmit_at = now;
-                }
-                let rx_win = tcp_recv_win(f);
-                f.last_rx_win = rx_win;
-                out_frames.push((
-                    build_tcp_frame(
-                        guest_mac,
-                        k.remote_ip,
-                        k.remote_port,
-                        k.guest_ip,
-                        k.guest_port,
-                        seq,
-                        f.guest_rcv_nxt,
-                        TCP_FIN | TCP_ACK,
-                        rx_win,
-                        false,
-                        &[],
-                    ),
-                    true,
-                ));
-                produced = true;
-                break;
-            } else {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
+                        true,
+                        mss as u16,
+                    );
+                    *rx_budget = rx_budget.saturating_sub(1);
+                    *rx_bytes_budget = rx_bytes_budget.saturating_sub(frame.data.len());
+                    out_frames.push((frame, false));
+                    produced = true;
+                } else if n == 0 {
+                    let seq = f.host_seq;
+                    f.host_fin_seq = Some(seq);
+                    f.host_seq = seq.wrapping_add(1);
+                    f.state = TcpState::FinSent;
+                    f.last_tx = now;
+                    if f.unacked.is_empty() {
+                        f.retransmit_at = now;
+                    }
+                    let rx_win = tcp_recv_win(f);
+                    f.last_rx_win = rx_win;
                     out_frames.push((
-                        build_tcp_frame(
+                        RxFrame::plain(build_tcp_frame(
                             guest_mac,
                             k.remote_ip,
                             k.remote_port,
                             k.guest_ip,
                             k.guest_port,
-                            f.host_seq,
+                            seq,
                             f.guest_rcv_nxt,
-                            TCP_RST | TCP_ACK,
-                            0,
+                            TCP_FIN | TCP_ACK,
+                            rx_win,
                             false,
                             &[],
-                        ),
+                        )),
                         true,
                     ));
-                    dropped = true;
                     produced = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
+                        out_frames.push((
+                            RxFrame::plain(build_tcp_frame(
+                                guest_mac,
+                                k.remote_ip,
+                                k.remote_port,
+                                k.guest_ip,
+                                k.guest_port,
+                                f.host_seq,
+                                f.guest_rcv_nxt,
+                                TCP_RST | TCP_ACK,
+                                0,
+                                false,
+                                &[],
+                            )),
+                            true,
+                        ));
+                        dropped = true;
+                        produced = true;
+                    }
+                    break;
                 }
-                break;
+            }
+        } else {
+            // Non-TSO path (SocketLink / VZ or non-TSO guest): coalesce up to
+            // 16 MSS segments into a single `libc::read()` and segment in RAM,
+            // accounting for full Ethernet+IP+TCP frame overhead per segment.
+            let mut segs_left = 16usize;
+            let seg_wire = mss + TCP_FRAME_OVERHEAD;
+            while segs_left > 0 && *rx_budget > 0 && *rx_bytes_budget > TCP_FRAME_OVERHEAD {
+                let max_send = f.guest_win.min(TCP_MAX_INFLIGHT);
+                let avail = max_send.saturating_sub(f.unacked.len());
+                let max_segs = segs_left.min(*rx_budget);
+                let full_segs = *rx_bytes_budget / seg_wire;
+                let max_payload_by_bytes = if full_segs >= max_segs {
+                    max_segs.saturating_mul(mss)
+                } else {
+                    let rem = *rx_bytes_budget % seg_wire;
+                    full_segs.saturating_mul(mss).saturating_add(rem.saturating_sub(TCP_FRAME_OVERHEAD))
+                };
+                let room = avail.min(max_segs.saturating_mul(mss)).min(pkt_buf.len()).min(max_payload_by_bytes);
+                if room == 0 {
+                    break;
+                }
+                let n = unsafe { libc::read(fd, pkt_buf.as_mut_ptr().cast(), room) };
+                if n > 0 {
+                    let n = n as usize;
+                    let was_empty = f.unacked.is_empty();
+                    let base_seq = f.host_seq;
+                    f.host_seq = base_seq.wrapping_add(n as u32);
+                    f.unacked.extend(&pkt_buf[..n]);
+                    if was_empty {
+                        f.last_ack_progress = now;
+                        f.retransmit_at = now;
+                    }
+                    f.last_tx = now;
+                    let rx_win = tcp_recv_win(f);
+                    f.last_rx_win = rx_win;
+                    let mut off = 0usize;
+                    while off < n {
+                        let end = (off + mss).min(n);
+                        let is_last = end == n;
+                        let flags = if is_last { TCP_ACK | TCP_PSH } else { TCP_ACK };
+                        let frame = build_tcp_rx_frame(
+                            guest_mac,
+                            k.remote_ip,
+                            k.remote_port,
+                            k.guest_ip,
+                            k.guest_port,
+                            base_seq.wrapping_add(off as u32),
+                            f.guest_rcv_nxt,
+                            flags,
+                            rx_win,
+                            false,
+                            None,
+                            &pkt_buf[off..end],
+                            guest_csum,
+                            0,
+                        );
+                        segs_left = segs_left.saturating_sub(1);
+                        *rx_budget = rx_budget.saturating_sub(1);
+                        *rx_bytes_budget = rx_bytes_budget.saturating_sub(frame.data.len());
+                        out_frames.push((frame, false));
+                        off = end;
+                    }
+                    produced = true;
+                } else if n == 0 {
+                    let seq = f.host_seq;
+                    f.host_fin_seq = Some(seq);
+                    f.host_seq = seq.wrapping_add(1);
+                    f.state = TcpState::FinSent;
+                    f.last_tx = now;
+                    if f.unacked.is_empty() {
+                        f.retransmit_at = now;
+                    }
+                    let rx_win = tcp_recv_win(f);
+                    f.last_rx_win = rx_win;
+                    out_frames.push((
+                        RxFrame::plain(build_tcp_frame(
+                            guest_mac,
+                            k.remote_ip,
+                            k.remote_port,
+                            k.guest_ip,
+                            k.guest_port,
+                            seq,
+                            f.guest_rcv_nxt,
+                            TCP_FIN | TCP_ACK,
+                            rx_win,
+                            false,
+                            &[],
+                        )),
+                        true,
+                    ));
+                    produced = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
+                        out_frames.push((
+                            RxFrame::plain(build_tcp_frame(
+                                guest_mac,
+                                k.remote_ip,
+                                k.remote_port,
+                                k.guest_ip,
+                                k.guest_port,
+                                f.host_seq,
+                                f.guest_rcv_nxt,
+                                TCP_RST | TCP_ACK,
+                                0,
+                                false,
+                                &[],
+                            )),
+                            true,
+                        ));
+                        dropped = true;
+                        produced = true;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -2910,7 +3497,7 @@ pub fn spawn_net_worker(
                 let now = Instant::now();
                 let before = g.rx_frames.len();
                 retransmit_tcp_frames(&mut g, now);
-                if g.rx_frames.len() < RX_DATA_CAP {
+                if rx_has_tcp_room(&g.rx_frames) {
                     let dns_keys: Vec<FlowKey> = g
                         .tcp
                         .iter()
@@ -2937,7 +3524,8 @@ pub fn spawn_net_worker(
 
             let poll_timeout_ms = {
                 let g = host.state.lock().unwrap_or_else(|e| e.into_inner());
-                let rx_has_room = g.rx_frames.len() < RX_DATA_CAP;
+                let tcp_has_room = rx_has_tcp_room(&g.rx_frames);
+                let dgram_has_room = rx_has_dgram_room(&g.rx_frames);
                 for (&k, f) in &g.tcp {
                     let Some(fd) = f.fd.as_ref() else { continue };
                     let mut ev = 0i16;
@@ -2945,7 +3533,7 @@ pub fn spawn_net_worker(
                         TcpState::Connecting => ev |= libc::POLLOUT,
                         TcpState::Established => {
                             let max_send = f.guest_win.min(TCP_MAX_INFLIGHT);
-                            if f.syn_ack_seq.is_none() && f.unacked.len() < max_send && rx_has_room {
+                            if f.syn_ack_seq.is_none() && f.unacked.len() < max_send && tcp_has_room {
                                 ev |= libc::POLLIN;
                             }
                             if !f.to_host.is_empty() {
@@ -2964,9 +3552,10 @@ pub fn spawn_net_worker(
                         tags.push(PollTag::Tcp(k, f.id));
                     }
                 }
-                // Suspend UDP/ICMP read interest while the guest RX queue is full
-                // so readable host datagrams cannot spin `poll()` in a tight loop.
-                if rx_has_room {
+                // Suspend UDP/ICMP read interest unless a full MTU datagram
+                // fits within `RX_DATA_CAP` and `RX_DATA_BYTES_CAP` so readable
+                // host datagrams cannot spin `poll()` or overshoot the cap.
+                if dgram_has_room {
                     for (&k, f) in &g.udp {
                         pollfds.push(libc::pollfd { fd: f.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
                         tags.push(PollTag::Udp(k));
@@ -3001,15 +3590,18 @@ pub fn spawn_net_worker(
 
             let mut produced = false;
             {
+                let (guest_csum, guest_tso4) = host.rx_offload();
                 let mut g = host.state.lock().unwrap_or_else(|e| e.into_inner());
                 let guest_mac = g.guest_mac;
                 let now = Instant::now();
                 // Single ordered queue of `(frame, is_ctrl)` preserves wire order
                 // (e.g. data before FIN) while letting control frames use RX_CTRL_CAP.
-                let mut out_frames: Vec<(Vec<u8>, bool)> = Vec::new();
+                let mut out_frames: Vec<(RxFrame, bool)> = Vec::new();
                 let mut drop_tcp: Vec<FlowKey> = Vec::new();
                 let mut done_icmp: Vec<usize> = Vec::new();
                 let rx_base = g.rx_frames.len();
+                let rx_bytes_base: usize = g.rx_frames.iter().map(|f| f.data.len()).sum();
+                let mut out_bytes: usize = 0;
                 let ntags = tags.len();
                 let start = if ntags == 0 { 0 } else { rr_cursor % ntags };
                 rr_cursor = rr_cursor.wrapping_add(1);
@@ -3021,17 +3613,19 @@ pub fn spawn_net_worker(
                     if rev == 0 {
                         continue;
                     }
-                    // Recompute remaining RX data budget from total queued frames
-                    // (including control and ICMP frames already staged in `out_frames`)
+                    // Recompute remaining RX data budgets (frame count and total bytes,
+                    // including control and ICMP frames already staged in `out_frames`)
                     // so `push_rx` never silently drops data already read from a socket.
                     let mut rx_budget = RX_DATA_CAP.saturating_sub(rx_base + out_frames.len());
+                    let mut rx_bytes_budget = RX_DATA_BYTES_CAP.saturating_sub(rx_bytes_base.saturating_add(out_bytes));
+                    let prev_out = out_frames.len();
                     match *tag {
                         PollTag::Tcp(k, tag_id) => {
                             let Some(f) = g.tcp.get_mut(&k) else { continue };
                             if f.id != tag_id {
                                 continue;
                             }
-                            let (p, drop_it) = process_tcp_poll_event_budgeted(
+                            let (p, drop_it) = process_tcp_poll_event_ex(
                                 guest_mac,
                                 k,
                                 f,
@@ -3040,6 +3634,9 @@ pub fn spawn_net_worker(
                                 &mut pkt_buf,
                                 &mut out_frames,
                                 &mut rx_budget,
+                                &mut rx_bytes_budget,
+                                guest_csum,
+                                guest_tso4,
                             );
                             if p {
                                 produced = true;
@@ -3053,7 +3650,7 @@ pub fn spawn_net_worker(
                             // Bound per-tick datagrams per UDP flow so a noisy
                             // UDP stream cannot starve TCP/ARP/DHCP or spin the worker.
                             for _ in 0..MAX_UDP_RECV_PER_TICK {
-                                if rx_base + out_frames.len() >= RX_DATA_CAP {
+                                if rx_base + out_frames.len() >= RX_DATA_CAP || rx_bytes_budget < MAX_DATAGRAM_FRAME_BYTES {
                                     break;
                                 }
                                 let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -3074,17 +3671,16 @@ pub fn spawn_net_worker(
                                     f.last_active = now;
                                     let len = n as usize;
                                     if len <= MAX_UDP_PAYLOAD && udp_reply_matches_peer_storage(&from, from_len, f.expected_peer_ip, f.expected_peer_port) {
-                                        out_frames.push((
-                                            build_udp_frame(
-                                                guest_mac,
-                                                f.reply_src_ip,
-                                                f.reply_src_port,
-                                                k.guest_ip,
-                                                k.guest_port,
-                                                &pkt_buf[..len],
-                                            ),
-                                            false,
+                                        let frame = RxFrame::plain(build_udp_frame(
+                                            guest_mac,
+                                            f.reply_src_ip,
+                                            f.reply_src_port,
+                                            k.guest_ip,
+                                            k.guest_port,
+                                            &pkt_buf[..len],
                                         ));
+                                        rx_bytes_budget = rx_bytes_budget.saturating_sub(frame.data.len());
+                                        out_frames.push((frame, false));
                                         produced = true;
                                     }
                                 } else {
@@ -3093,7 +3689,7 @@ pub fn spawn_net_worker(
                             }
                         }
                         PollTag::Icmp(idx) => {
-                            if rx_base + out_frames.len() >= RX_DATA_CAP {
+                            if rx_base + out_frames.len() >= RX_DATA_CAP || rx_bytes_budget < MAX_DATAGRAM_FRAME_BYTES {
                                 continue;
                             }
                             let Some(f) = g.icmp.get(idx) else { continue };
@@ -3108,21 +3704,23 @@ pub fn spawn_net_worker(
                                     raw
                                 };
                                 if let Some(reply) = rewrite_icmp_reply(icmp_slice, f.guest_id) {
-                                    out_frames.push((
-                                        build_eth_ipv4(
-                                            guest_mac,
-                                            f.remote_ip,
-                                            f.guest_ip,
-                                            IPPROTO_ICMP,
-                                            &reply,
-                                        ),
-                                        false,
+                                    let frame = RxFrame::plain(build_eth_ipv4(
+                                        guest_mac,
+                                        f.remote_ip,
+                                        f.guest_ip,
+                                        IPPROTO_ICMP,
+                                        &reply,
                                     ));
+                                    rx_bytes_budget = rx_bytes_budget.saturating_sub(frame.data.len());
+                                    out_frames.push((frame, false));
                                     done_icmp.push(idx);
                                     produced = true;
                                 }
                             }
                         }
+                    }
+                    for (frame, _) in &out_frames[prev_out..] {
+                        out_bytes = out_bytes.saturating_add(frame.data.len());
                     }
                 }
 
@@ -5095,7 +5693,7 @@ mod tests {
             &mut budget,
         );
         assert_eq!(budget, 0, "TCP poll processing must honor shared rx_budget");
-        let data_frames: Vec<&Vec<u8>> = out_frames.iter().filter(|(_, ctrl)| !ctrl).map(|(b, _)| b).collect();
+        let data_frames: Vec<&[u8]> = out_frames.iter().filter(|(_, ctrl)| !ctrl).map(|(b, _)| b.data.as_slice()).collect();
         assert_eq!(data_frames.len(), 2, "must emit exactly 2 data segments within budget");
         for fr in &data_frames {
             let ihl = ((fr[ETH_HLEN] & 0x0f) as usize) * 4;
@@ -5155,5 +5753,733 @@ mod tests {
         assert_eq!(fast.len() - ETH_HLEN - ihl - thl, 1160, "fast retransmit must obey lowered MSS 1160");
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn tcp_offload_partial_csum_gso4_and_batched_upload_coalescing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Verify VIRTIO_NET_HDR_F_NEEDS_CSUM partial checksum matches full RFC 793
+        //    checksum when finalized the way Linux `skb_checksum_help` does.
+        let payload: Vec<u8> = (0..3000).map(|i| (i * 37 + 11) as u8).collect();
+        let gso = build_tcp_rx_frame(
+            [0x02, 0, 0, 0, 0, 2],
+            GW_IP,
+            8080,
+            GUEST_IP,
+            40000,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            65535,
+            false,
+            None,
+            &payload,
+            true,
+            1460,
+        );
+        assert_eq!(gso.hdr[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(gso.hdr[1], VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(u16::from_le_bytes([gso.hdr[2], gso.hdr[3]]), 54);
+        assert_eq!(u16::from_le_bytes([gso.hdr[4], gso.hdr[5]]), 1460);
+        assert_eq!(u16::from_le_bytes([gso.hdr[6], gso.hdr[7]]), 34);
+        assert_eq!(u16::from_le_bytes([gso.hdr[8], gso.hdr[9]]), 16);
+        assert_eq!(u16::from_le_bytes([gso.hdr[10], gso.hdr[11]]), 0);
+        assert_eq!(ip_checksum(&gso.data[ETH_HLEN..ETH_HLEN + 20]), 0, "IPv4 header checksum must be valid");
+        let full = build_tcp_rx_frame(
+            [0x02, 0, 0, 0, 0, 2],
+            GW_IP,
+            8080,
+            GUEST_IP,
+            40000,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            65535,
+            false,
+            None,
+            &payload,
+            false,
+            0,
+        );
+        let finalized_partial = !fold_checksum(checksum_add_bytes(0, &gso.data[ETH_HLEN + 20..]));
+        let expected_full = u16::from_be_bytes([full.data[ETH_HLEN + 20 + 16], full.data[ETH_HLEN + 20 + 17]]);
+        assert_eq!(finalized_partial, expected_full, "partial checksum finalization must equal full TCP checksum");
+
+        // Single-MSS or smaller payload with NEEDS_CSUM keeps gso_type = NONE.
+        let small = build_tcp_rx_frame(
+            [0x02, 0, 0, 0, 0, 2],
+            GW_IP,
+            8080,
+            GUEST_IP,
+            40000,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            65535,
+            false,
+            None,
+            &payload[..1460],
+            true,
+            1460,
+        );
+        assert_eq!(small.hdr[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(small.hdr[1], VIRTIO_NET_HDR_GSO_NONE);
+
+        // 2. Live loopback test: GSO4 download coalesces 16 KiB into 1 super-frame,
+        //    and `from_guest_batch` coalesces 4 upload segments into 1 pure ACK.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = vec![0u8; 4 * 1024];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(got, vec![0x5a; 4 * 1024]);
+            s.write_all(&vec![0xa5; 16 * 1024]).unwrap();
+            let mut eof = [0u8; 8];
+            let _ = s.read(&mut eof);
+        });
+
+        let (host, _wake_r) = NetHost::new([0x02, 0, 0, 0, 0, 2], true, None).unwrap();
+        host.set_rx_offload(true, true);
+        let syn = build_tcp_frame_opts(
+            GW_MAC,
+            GUEST_IP,
+            41000,
+            GW_IP,
+            port,
+            1000,
+            0,
+            TCP_SYN,
+            TCP_RECV_WIN,
+            true,
+            Some(7),
+            &[],
+        );
+        let mut slab = syn.clone();
+        assert!(host.from_guest_batch(&slab, &[(0, syn.len())]), "new SYN must request worker wake");
+
+        let key = FlowKey { guest_ip: GUEST_IP, guest_port: 41000, remote_ip: GW_IP, remote_port: port };
+        let mut pkt_buf = vec![0u8; 65536];
+        let mut out = Vec::new();
+        {
+            let mut g = host.state();
+            let f = g.tcp.get_mut(&key).unwrap();
+            if f.state == TcpState::Connecting {
+                let fd = f.fd.as_ref().unwrap().as_raw_fd();
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+                let mut bud = 16usize;
+                let mut bbud = RX_DATA_BYTES_CAP;
+                let _ = process_tcp_poll_event_ex(
+                    [0x02, 0, 0, 0, 0, 2],
+                    key,
+                    f,
+                    libc::POLLOUT,
+                    Instant::now(),
+                    &mut pkt_buf,
+                    &mut out,
+                    &mut bud,
+                    &mut bbud,
+                    true,
+                    true,
+                );
+            }
+            g.rx_frames.clear();
+        }
+        let isn = host.state().tcp.get(&key).unwrap().host_ack_from_guest;
+        let ack_sa = build_tcp_frame(GW_MAC, GUEST_IP, 41000, GW_IP, port, 1001, isn.wrapping_add(1), TCP_ACK, 65535, false, &[]);
+        slab.clear();
+        slab.extend_from_slice(&ack_sa);
+        assert!(host.from_guest_batch(&slab, &[(0, ack_sa.len())]), "SYN+ACK completion must request worker wake");
+
+        // Send 4 contiguous 1 KiB upload segments in one TX batch: must coalesce into 1 pure ACK.
+        slab.clear();
+        let mut ranges = Vec::new();
+        for i in 0..4u32 {
+            let start = slab.len();
+            let seg = build_tcp_frame(
+                GW_MAC,
+                GUEST_IP,
+                41000,
+                GW_IP,
+                port,
+                1001 + i * 1024,
+                isn.wrapping_add(1),
+                TCP_ACK | TCP_PSH,
+                65535,
+                false,
+                &[0x5a; 1024],
+            );
+            slab.extend_from_slice(&seg);
+            ranges.push((start, slab.len()));
+        }
+        let _ = host.from_guest_batch(&slab, &ranges);
+        let mut batch_rx = VecDeque::new();
+        let _ = host.pop_rx_batch(&mut batch_rx, 16);
+        assert_eq!(batch_rx.len(), 1, "4 contiguous upload segments in one TX batch must coalesce into 1 pure ACK");
+        let ack_pkt = &batch_rx[0].data;
+        let acked_seq = u32::from_be_bytes(ack_pkt[ETH_HLEN + 20 + 8..ETH_HLEN + 20 + 12].try_into().unwrap());
+        assert_eq!(acked_seq, 1001 + 4096);
+
+        // Wait for server's 16 KiB reply and read with guest_tso4=true.
+        {
+            let mut g = host.state();
+            let f = g.tcp.get_mut(&key).unwrap();
+            let fd = f.fd.as_ref().unwrap().as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+            out.clear();
+            let mut bud = 16usize;
+            let mut bbud = RX_DATA_BYTES_CAP;
+            let (prod, drop_it) = process_tcp_poll_event_ex(
+                [0x02, 0, 0, 0, 0, 2],
+                key,
+                f,
+                libc::POLLIN,
+                Instant::now(),
+                &mut pkt_buf,
+                &mut out,
+                &mut bud,
+                &mut bbud,
+                true,
+                true,
+            );
+            assert!(prod && !drop_it);
+            let total_rx: usize = out.iter().filter(|(_, ctrl)| !ctrl).map(|(fr, _)| fr.data.len() - (ETH_HLEN + 40)).sum();
+            assert!(total_rx >= 16 * 1024 || out.iter().any(|(fr, _)| fr.hdr[1] == VIRTIO_NET_HDR_GSO_TCPV4));
+            assert!(out.iter().all(|(fr, ctrl)| *ctrl || fr.hdr[0] == VIRTIO_NET_HDR_F_NEEDS_CSUM));
+        }
+
+        // Send FIN in a batch after upload data so server thread exits cleanly.
+        let fin = build_tcp_frame(GW_MAC, GUEST_IP, 41000, GW_IP, port, 1001 + 4096, isn.wrapping_add(1), TCP_FIN | TCP_ACK, 65535, false, &[]);
+        slab.clear();
+        slab.extend_from_slice(&fin);
+        assert!(host.from_guest_batch(&slab, &[(0, fin.len())]));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_batch_rst_flushes_data_prevents_syn_ack_aliasing_and_wakes_on_zero_win() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let _ = s1.read_to_end(&mut got);
+            assert_eq!(got, b"final message", "DATA followed by RST in one TX batch must flush before close");
+
+            // Accept replacement connection on the same 4-tuple and send 8 KiB to test exact byte cap.
+            let (mut s2, _) = listener.accept().unwrap();
+            s2.write_all(&vec![0x7c; 8192]).unwrap();
+            let mut drain = [0u8; 8];
+            let _ = s2.read(&mut drain);
+        });
+
+        let (host, _wake_r) = NetHost::new([0x02, 0, 0, 0, 0, 2], true, None).unwrap();
+        let key = FlowKey { guest_ip: GUEST_IP, guest_port: 42000, remote_ip: GW_IP, remote_port: port };
+
+        // Establish connection #1.
+        let syn1 = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 100, 0, TCP_SYN, 65535, false, &[]);
+        assert!(host.from_guest_batch(&syn1, &[(0, syn1.len())]));
+        let mut pkt_buf = vec![0u8; 65536];
+        let mut out = Vec::new();
+        {
+            let mut g = host.state();
+            let f = g.tcp.get_mut(&key).unwrap();
+            if f.state == TcpState::Connecting {
+                let fd = f.fd.as_ref().unwrap().as_raw_fd();
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+                let mut bud = 16usize;
+                let mut bbud = RX_DATA_BYTES_CAP;
+                let _ = process_tcp_poll_event_ex([0x02, 0, 0, 0, 0, 2], key, f, libc::POLLOUT, Instant::now(), &mut pkt_buf, &mut out, &mut bud, &mut bbud, false, false);
+            }
+            g.rx_frames.clear();
+        }
+        let isn1 = host.state().tcp.get(&key).unwrap().host_ack_from_guest;
+        let ack1 = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 101, isn1.wrapping_add(1), TCP_ACK, 65535, false, &[]);
+        assert!(host.from_guest_batch(&ack1, &[(0, ack1.len())]));
+
+        // 1. Idle flow transitioning guest_win > 0 -> 0 must wake worker so 50 ms persist probes run.
+        let zero_win_ack = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 101, isn1.wrapping_add(1), TCP_ACK, 0, false, &[]);
+        assert!(
+            host.from_guest_batch(&zero_win_ack, &[(0, zero_win_ack.len())]),
+            "transitioning guest_win > 0 to 0 must request worker wake for persist probes"
+        );
+        let reopen_ack = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 101, isn1.wrapping_add(1), TCP_ACK, 65535, false, &[]);
+        assert!(host.from_guest_batch(&reopen_ack, &[(0, reopen_ack.len())]));
+
+        // 2. Single TX batch: [DATA("final message"), RST, replacement SYN on same 4-tuple].
+        let data_seg = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 101, isn1.wrapping_add(1), TCP_ACK | TCP_PSH, 65535, false, b"final message");
+        let rst_seg = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 101 + 13, isn1.wrapping_add(1), TCP_RST | TCP_ACK, 65535, false, &[]);
+        let syn2 = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 5000, 0, TCP_SYN, 65535, false, &[]);
+        let mut slab = Vec::new();
+        let mut ranges = Vec::new();
+        for seg in [&data_seg, &rst_seg, &syn2] {
+            let s = slab.len();
+            slab.extend_from_slice(seg);
+            ranges.push((s, slab.len()));
+        }
+        host.state().rx_frames.clear();
+        assert!(host.from_guest_batch(&slab, &ranges));
+        // Any emitted frame for replacement SYN2 must be SYN+ACK only, NEVER a spurious pure ACK.
+        let mut rx_after = VecDeque::new();
+        let _ = host.pop_rx_batch(&mut rx_after, 16);
+        for fr in &rx_after {
+            let fl = fr.data[ETH_HLEN + 20 + 13];
+            assert_eq!(
+                fl & (TCP_SYN | TCP_ACK),
+                TCP_SYN | TCP_ACK,
+                "stale dirty_uploads must never emit a spurious pure ACK on replacement flow (flags=0x{fl:02x})"
+            );
+        }
+
+        // 3. Complete connection #2 and verify exact full-frame RX_DATA_BYTES_CAP accounting (<= 4096 bytes)
+        //    on both GSO4 and non-TSO paths.
+        {
+            let mut g = host.state();
+            let f = g.tcp.get_mut(&key).unwrap();
+            if f.state == TcpState::Connecting {
+                let fd = f.fd.as_ref().unwrap().as_raw_fd();
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+                let mut bud = 16usize;
+                let mut bbud = RX_DATA_BYTES_CAP;
+                let _ = process_tcp_poll_event_ex([0x02, 0, 0, 0, 0, 2], key, f, libc::POLLOUT, Instant::now(), &mut pkt_buf, &mut out, &mut bud, &mut bbud, false, false);
+            }
+        }
+        let isn2 = host.state().tcp.get(&key).unwrap().host_ack_from_guest;
+        let ack2 = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 5001, isn2.wrapping_add(1), TCP_ACK, 65535, false, &[]);
+        let _ = host.from_guest_batch(&ack2, &[(0, ack2.len())]);
+        {
+            let mut g = host.state();
+            let f = g.tcp.get_mut(&key).unwrap();
+            let fd = f.fd.as_ref().unwrap().as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+
+            // GSO4 with 4096-byte budget: total emitted wire frame bytes <= 4096.
+            out.clear();
+            let mut bud = 16usize;
+            let mut bbud = 4096usize;
+            let _ = process_tcp_poll_event_ex([0x02, 0, 0, 0, 0, 2], key, f, libc::POLLIN, Instant::now(), &mut pkt_buf, &mut out, &mut bud, &mut bbud, true, true);
+            let gso_bytes: usize = out.iter().map(|(fr, _)| fr.data.len()).sum();
+            assert!(gso_bytes > 0 && gso_bytes <= 4096, "GSO4 emitted {gso_bytes} bytes > 4096 budget");
+
+            // Non-TSO with 4096-byte budget: total emitted wire frame bytes <= 4096.
+            out.clear();
+            let mut bud2 = 16usize;
+            let mut bbud2 = 4096usize;
+            let _ = process_tcp_poll_event_ex([0x02, 0, 0, 0, 0, 2], key, f, libc::POLLIN, Instant::now(), &mut pkt_buf, &mut out, &mut bud2, &mut bbud2, false, false);
+            let nontso_bytes: usize = out.iter().map(|(fr, _)| fr.data.len()).sum();
+            assert!(nontso_bytes > 0 && nontso_bytes <= 4096, "non-TSO emitted {nontso_bytes} bytes > 4096 budget");
+        }
+        let rst2 = build_tcp_frame(GW_MAC, GUEST_IP, 42000, GW_IP, port, 5001, isn2.wrapping_add(1), TCP_RST | TCP_ACK, 65535, false, &[]);
+        let _ = host.from_guest_batch(&rst2, &[(0, rst2.len())]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_batch_immediate_ack_drains_buffered_upload_and_rx_byte_cap_does_not_spin() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // 1. Single TX batch containing `[DATA(seq=N, "pending"), empty ACK(seq=N)]`:
+        //    the immediate ACK must flush `to_host` before clearing `dirty_uploads`
+        //    so acknowledged upload bytes are never stranded.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut got = [0u8; 7];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"pending", "immediate ACK after DATA in one batch must flush buffered upload");
+            // Keep readable data in the host socket to test the RX byte-cap deadband below.
+            s.write_all(&[0x55; 4096]).unwrap();
+            let mut eof = [0u8; 8];
+            let _ = s.read(&mut eof);
+        });
+
+        let (host, wake_r) = NetHost::new([0x02, 0, 0, 0, 0, 2], true, None).unwrap();
+        let key = FlowKey { guest_ip: GUEST_IP, guest_port: 43000, remote_ip: GW_IP, remote_port: port };
+        let syn = build_tcp_frame(GW_MAC, GUEST_IP, 43000, GW_IP, port, 200, 0, TCP_SYN, 65535, false, &[]);
+        let _ = host.from_guest_batch(&syn, &[(0, syn.len())]);
+        let mut pkt_buf = vec![0u8; 65536];
+        let mut out = Vec::new();
+        {
+            let mut g = host.state();
+            let f = g.tcp.get_mut(&key).unwrap();
+            if f.state == TcpState::Connecting {
+                let fd = f.fd.as_ref().unwrap().as_raw_fd();
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+                let mut bud = 16usize;
+                let mut bbud = RX_DATA_BYTES_CAP;
+                let _ = process_tcp_poll_event_ex([0x02, 0, 0, 0, 0, 2], key, f, libc::POLLOUT, Instant::now(), &mut pkt_buf, &mut out, &mut bud, &mut bbud, false, false);
+            }
+            g.rx_frames.clear();
+        }
+        let isn = host.state().tcp.get(&key).unwrap().host_ack_from_guest;
+        let ack_sa = build_tcp_frame(GW_MAC, GUEST_IP, 43000, GW_IP, port, 201, isn.wrapping_add(1), TCP_ACK, 65535, false, &[]);
+        let _ = host.from_guest_batch(&ack_sa, &[(0, ack_sa.len())]);
+
+        let data_seg = build_tcp_frame(GW_MAC, GUEST_IP, 43000, GW_IP, port, 201, isn.wrapping_add(1), TCP_ACK | TCP_PSH, 65535, false, b"pending");
+        // Reordered empty ACK carrying the old `seq = 201` (matches `seq != guest_rcv_nxt`).
+        let old_ack = build_tcp_frame(GW_MAC, GUEST_IP, 43000, GW_IP, port, 201, isn.wrapping_add(1), TCP_ACK, 65535, false, &[]);
+        let mut slab = Vec::new();
+        slab.extend_from_slice(&data_seg);
+        let mid = slab.len();
+        slab.extend_from_slice(&old_ack);
+        host.state().rx_frames.clear();
+        let _ = host.from_guest_batch(&slab, &[(0, mid), (mid, slab.len())]);
+        assert!(host.state().tcp.get(&key).unwrap().to_host.is_empty(), "to_host must be flushed before clearing dirty_uploads");
+        assert_eq!(host.state().rx_frames.len(), 1, "must emit exactly one ACK, not duplicate ACKs");
+
+        // Wait until the server's 4 KiB reply is readable on the host socket.
+        {
+            let g = host.state();
+            let fd = g.tcp.get(&key).unwrap().fd.as_ref().unwrap().as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+        }
+
+        // 2. Fill `rx_frames` to 30 bytes below `RX_DATA_BYTES_CAP` (inside the 54-byte
+        //    TCP header deadband) and verify the real worker does NOT busy-spin `poll()`.
+        {
+            let mut g = host.state();
+            g.rx_frames.clear();
+            let target = RX_DATA_BYTES_CAP - 30;
+            let mut queued = 0usize;
+            while queued < target {
+                let sz = (64 * 1024).min(target - queued);
+                g.rx_frames.push_back(RxFrame::plain(vec![0u8; sz]));
+                queued += sz;
+            }
+            assert!(!rx_has_tcp_room(&g.rx_frames), "30 bytes remaining must report no TCP room");
+            assert!(!rx_has_dgram_room(&g.rx_frames), "30 bytes remaining must report no datagram room");
+
+            // Gateway ICMP echo reply and UDP DNS reply paths through `push_rx`
+            // must also enforce `RX_DATA_BYTES_CAP` rather than exceeding it.
+            let len_before = g.rx_frames.len();
+            let mut icmp_echo = vec![8u8, 0, 0, 0, 0x12, 0x34, 0, 1];
+            icmp_echo.resize(1480, 0xaa);
+            let csum = ip_checksum(&icmp_echo);
+            icmp_echo[2..4].copy_from_slice(&csum.to_be_bytes());
+            g.handle_icmp(GUEST_IP, GW_IP, &icmp_echo);
+            assert_eq!(g.rx_frames.len(), len_before, "gateway ICMP reply must not exceed RX_DATA_BYTES_CAP");
+
+            let dns_frame = build_udp_frame(g.guest_mac, GW_IP, 53, GUEST_IP, 53000, &[0u8; 19]);
+            assert!(dns_frame.len() > 30);
+            g.push_rx(dns_frame);
+            assert_eq!(g.rx_frames.len(), len_before, "UDP DNS reply via push_rx must not exceed RX_DATA_BYTES_CAP");
+
+            // A frame fitting exactly within the remaining 30 bytes is accepted up to exact cap.
+            g.push_rx(vec![0u8; 30]);
+            assert_eq!(g.rx_frames.len(), len_before + 1);
+            let total_bytes: usize = g.rx_frames.iter().map(|f| f.data.len()).sum();
+            assert_eq!(total_bytes, RX_DATA_BYTES_CAP);
+            g.rx_frames.pop_back();
+        }
+        // Also verify `rx_has_dgram_room` refuses 100 bytes remaining (< MAX_DATAGRAM_FRAME_BYTES)
+        // while `rx_has_tcp_room` allows it (> TCP_FRAME_OVERHEAD).
+        {
+            let mut probe = VecDeque::new();
+            probe.push_back(RxFrame::plain(vec![0u8; RX_DATA_BYTES_CAP - 100]));
+            assert!(rx_has_tcp_room(&probe));
+            assert!(!rx_has_dgram_room(&probe));
+        }
+
+        struct NoopLink(Arc<AtomicUsize>);
+        impl GuestLink for NoopLink {
+            fn deliver(&mut self, _host: &NetHost) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let worker = spawn_net_worker(Arc::clone(&host), wake_r, NoopLink(Arc::clone(&deliveries)), false).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        host.shutdown();
+        worker.join().unwrap();
+        let count = deliveries.load(Ordering::Relaxed);
+        assert!(
+            count <= 12,
+            "readable TCP socket 30 bytes below RX_DATA_BYTES_CAP must not busy-spin (got {count} deliveries in 200 ms)"
+        );
+
+        let rst = build_tcp_frame(GW_MAC, GUEST_IP, 43000, GW_IP, port, 208, isn.wrapping_add(1), TCP_RST | TCP_ACK, 65535, false, &[]);
+        let _ = host.from_guest_batch(&rst, &[(0, rst.len())]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn staged_control_frames_deduct_from_rx_bytes_budget_for_tcp_udp_and_tcp_dns() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, UdpSocket};
+
+        let fill_rx_to = |g: &mut NetState, target: usize| {
+            g.rx_frames.clear();
+            let mut queued = 0usize;
+            while queued < target {
+                let sz = (64 * 1024).min(target - queued);
+                g.rx_frames.push_back(RxFrame::plain(vec![0u8; sz]));
+                queued += sz;
+            }
+        };
+
+        // 1. Bidirectional `process_tcp_poll_event_ex` with POLLOUT|POLLIN right near
+        //    `RX_DATA_BYTES_CAP`: staging a 54-byte `win_ack` must reduce `rx_bytes_budget`
+        //    before the same-call `POLLIN` read so `push_rx` never drops freshly read TCP data.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(&vec![0x5au8; 16 * 1024]).unwrap();
+            let mut buf = [0u8; 4096];
+            let mut got = 0usize;
+            while got < 2048 {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+        });
+
+        let (host, _wake_r) = NetHost::new([0x02, 0, 0, 0, 0, 2], true, None).unwrap();
+        let syn = build_tcp_frame(GW_MAC, GUEST_IP, 43100, GW_IP, port, 100, 0, TCP_SYN, 65535, true, &[]);
+        assert!(host.from_guest_batch(&syn, &[(0, syn.len())]));
+        let key = FlowKey { guest_ip: GUEST_IP, guest_port: 43100, remote_ip: GW_IP, remote_port: port };
+        let mut pkt_buf = vec![0u8; 65536];
+        {
+            let mut g = host.state();
+            let mut out = Vec::new();
+            let f = g.tcp.get_mut(&key).unwrap();
+            let fd = f.fd.as_ref().unwrap().as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+            let mut bud = 16usize;
+            let mut bbud = RX_DATA_BYTES_CAP;
+            let _ = process_tcp_poll_event_ex([0x02, 0, 0, 0, 0, 2], key, f, libc::POLLOUT, Instant::now(), &mut pkt_buf, &mut out, &mut bud, &mut bbud, true, true);
+        }
+        let isn = host.state().tcp.get(&key).unwrap().host_ack_from_guest;
+        let ack_sa = build_tcp_frame(GW_MAC, GUEST_IP, 43100, GW_IP, port, 101, isn.wrapping_add(1), TCP_ACK, 65535, false, &[]);
+        let _ = host.from_guest_batch(&ack_sa, &[(0, ack_sa.len())]);
+
+        // Wait until the server's 16 KiB payload is readable.
+        {
+            let g = host.state();
+            let fd = g.tcp.get(&key).unwrap().fd.as_ref().unwrap().as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+        }
+
+        // Fill `rx_frames` with 10,000 bytes of headroom, queue 2048 upload bytes with a
+        // reduced `last_rx_win` so `drain_tcp_and_maybe_ack` emits a 54-byte `win_ack`,
+        // then run `POLLOUT | POLLIN` in one call.
+        {
+            let mut g = host.state();
+            fill_rx_to(&mut g, RX_DATA_BYTES_CAP - 10_000);
+            let rx_before = g.rx_frames.len();
+            let mut out = Vec::new();
+            let mut bud = RX_DATA_CAP - rx_before;
+            let mut bbud = 10_000usize;
+            let seq_before = {
+                let f = g.tcp.get_mut(&key).unwrap();
+                f.to_host.extend(std::iter::repeat_n(0x33u8, 2048));
+                f.last_rx_win = 0;
+                let before = f.host_seq;
+                let (produced, dropped) = process_tcp_poll_event_ex(
+                    [0x02, 0, 0, 0, 0, 2],
+                    key,
+                    f,
+                    libc::POLLOUT | libc::POLLIN,
+                    Instant::now(),
+                    &mut pkt_buf,
+                    &mut out,
+                    &mut bud,
+                    &mut bbud,
+                    true,
+                    true,
+                );
+                assert!(produced && !dropped);
+                before
+            };
+            assert!(out.len() >= 2, "expected win_ack control frame plus TCP data frame");
+            assert!(out[0].1, "first staged frame must be the win_ack control frame");
+            let data_bytes_advanced = g.tcp.get(&key).unwrap().host_seq.wrapping_sub(seq_before) as usize;
+            assert!(data_bytes_advanced > 0);
+            for (frame, is_ctrl) in out {
+                if is_ctrl {
+                    g.push_rx_control(frame);
+                } else {
+                    g.push_rx(frame);
+                }
+            }
+            // Every staged frame (win_ack + data) must have been accepted by `push_rx`!
+            let pushed_data_bytes: usize = g.rx_frames.iter().skip(rx_before + 1).map(|f| f.data.len() - TCP_FRAME_OVERHEAD).sum();
+            assert_eq!(pushed_data_bytes, data_bytes_advanced, "push_rx must not drop already-read TCP data after staged win_ack");
+            let total_bytes: usize = g.rx_frames.iter().map(|f| f.data.len()).sum();
+            assert!(total_bytes <= RX_DATA_BYTES_CAP);
+        }
+        server.join().unwrap();
+
+        // 2. Real `spawn_net_worker` tick with a Connecting TCP flow (58-byte SYN+ACK)
+        //    and a readable UDP flow at exact `MAX_DATAGRAM_FRAME_BYTES` headroom:
+        //    the UDP datagram must NEVER be lost (either queued or preserved on the socket).
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_srv.local_addr().unwrap().port();
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+        let udp_srv_handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (_, peer) = udp_srv.recv_from(&mut buf).unwrap();
+            udp_srv.send_to(&vec![0xabu8; 1472], peer).unwrap();
+        });
+        let tcp_srv_handle = std::thread::spawn(move || {
+            let _ = tcp_srv.accept();
+        });
+
+        let (host2, wake_r2) = NetHost::new([0x02, 0, 0, 0, 0, 2], true, None).unwrap();
+        let udp_req = build_udp_frame(GW_MAC, GUEST_IP, 44000, GW_IP, udp_port, b"ping");
+        assert!(host2.from_guest_batch(&udp_req, &[(0, udp_req.len())]));
+        udp_srv_handle.join().unwrap();
+        // Wait until the 1472-byte UDP reply (1514-byte Ethernet frame) is readable.
+        let udp_key = FlowKey { guest_ip: GUEST_IP, guest_port: 44000, remote_ip: GW_IP, remote_port: udp_port };
+        {
+            let g = host2.state();
+            let fd = g.udp.get(&udp_key).unwrap().fd.as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+        }
+        // Start a Connecting TCP flow so its 58-byte SYN+ACK is ready in the same tick.
+        let syn2 = build_tcp_frame(GW_MAC, GUEST_IP, 44001, GW_IP, tcp_port, 500, 0, TCP_SYN, 65535, true, &[]);
+        assert!(host2.from_guest_batch(&syn2, &[(0, syn2.len())]));
+        tcp_srv_handle.join().unwrap();
+        let tcp_key2 = FlowKey { guest_ip: GUEST_IP, guest_port: 44001, remote_ip: GW_IP, remote_port: tcp_port };
+        {
+            let g = host2.state();
+            let fd = g.tcp.get(&tcp_key2).unwrap().fd.as_ref().unwrap().as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2000) } > 0);
+        }
+
+        // Fill rx_frames to exact `RX_DATA_BYTES_CAP - MAX_DATAGRAM_FRAME_BYTES`.
+        let filler_count = {
+            let mut g = host2.state();
+            fill_rx_to(&mut g, RX_DATA_BYTES_CAP - MAX_DATAGRAM_FRAME_BYTES);
+            g.rx_frames.len()
+        };
+
+        struct NotifyLink(Arc<AtomicUsize>);
+        impl GuestLink for NotifyLink {
+            fn deliver(&mut self, _host: &NetHost) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let worker2 = spawn_net_worker(Arc::clone(&host2), wake_r2, NotifyLink(Arc::clone(&delivered)), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if host2.state().rx_frames.len() > filler_count {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Drain filler frames so any UDP reply still sitting safely on the host socket gets read.
+        let mut saw_udp = false;
+        let mut saw_synack = false;
+        let check_frame = |f: &RxFrame, saw_udp: &mut bool, saw_synack: &mut bool| {
+            if f.data.len() == MAX_DATAGRAM_FRAME_BYTES && f.data[23] == IPPROTO_UDP {
+                *saw_udp = true;
+            } else if f.data.len() >= 54 && f.data[23] == IPPROTO_TCP && (f.data[47] & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) {
+                *saw_synack = true;
+            }
+        };
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        let mut batch: VecDeque<RxFrame> = VecDeque::new();
+        while Instant::now() < deadline2 && !(saw_udp && saw_synack) {
+            let before_bp = host2.pop_rx_batch(&mut batch, 64);
+            for f in &batch {
+                check_frame(f, &mut saw_udp, &mut saw_synack);
+            }
+            batch.clear();
+            let wake = host2.finish_rx_batch(&mut batch, before_bp);
+            if wake {
+                host2.wake();
+            }
+            if !(saw_udp && saw_synack) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        host2.shutdown();
+        worker2.join().unwrap();
+        assert!(saw_synack, "expected SYN+ACK from connecting TCP flow");
+        assert!(saw_udp, "UDP reply must not be lost when SYN+ACK is staged in the same tick near RX_DATA_BYTES_CAP");
+
+        // 3. `pump_tcp_dns` must respect `RX_DATA_BYTES_CAP` so buffered TCP DNS replies
+        //    stay in `dns.tx_buf` instead of advancing `host_seq` and dropping in `push_rx`.
+        {
+            let mut g = host2.state();
+            let dns_key = FlowKey { guest_ip: GUEST_IP, guest_port: 44053, remote_ip: GW_IP, remote_port: 53 };
+            let now = Instant::now();
+            g.tcp.insert(
+                dns_key,
+                TcpFlow {
+                    id: 999,
+                    fd: None,
+                    tcp_dns: Some(TcpDnsState {
+                        rx_buf: Vec::new(),
+                        tx_buf: VecDeque::from(vec![0x77u8; 200]),
+                        in_flight: false,
+                        queries_served: 1,
+                        closing: false,
+                    }),
+                    state: TcpState::Established,
+                    guest_rcv_nxt: 1,
+                    host_seq: 1000,
+                    host_ack_from_guest: 1000,
+                    syn_ack_seq: None,
+                    guest_win: 65535,
+                    guest_wscale: 0,
+                    host_wscale: 0,
+                    mss: TCP_MSS,
+                    to_host: VecDeque::new(),
+                    unacked: VecDeque::new(),
+                    host_fin_seq: None,
+                    host_fin_acked: false,
+                    guest_fin: false,
+                    host_write_closed: false,
+                    last_rx_win: TCP_RECV_WIN,
+                    last_tx: now,
+                    retransmit_at: now,
+                    dup_acks: 0,
+                    last_ack_progress: now,
+                    zero_win_since: None,
+                    last_persist_probe: now,
+                    last_active: now,
+                },
+            );
+            fill_rx_to(&mut g, RX_DATA_BYTES_CAP - 30);
+            assert!(!g.pump_tcp_dns(dns_key), "pump_tcp_dns must not drain tx_buf when remaining bytes <= TCP_FRAME_OVERHEAD");
+            assert_eq!(g.tcp.get(&dns_key).unwrap().host_seq, 1000);
+            assert_eq!(g.tcp.get(&dns_key).unwrap().tcp_dns.as_ref().unwrap().tx_buf.len(), 200);
+
+            fill_rx_to(&mut g, RX_DATA_BYTES_CAP - 100);
+            let rx_before = g.rx_frames.len();
+            assert!(g.pump_tcp_dns(dns_key), "pump_tcp_dns must drain exact fitting payload (46 bytes)");
+            assert_eq!(g.tcp.get(&dns_key).unwrap().host_seq, 1046);
+            assert_eq!(g.tcp.get(&dns_key).unwrap().tcp_dns.as_ref().unwrap().tx_buf.len(), 154);
+            assert_eq!(g.rx_frames.len(), rx_before + 1);
+            let total_bytes: usize = g.rx_frames.iter().map(|f| f.data.len()).sum();
+            assert_eq!(total_bytes, RX_DATA_BYTES_CAP);
+        }
     }
 }

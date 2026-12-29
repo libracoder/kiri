@@ -85,6 +85,7 @@ const IRQ_VRING: u32 = 1 << 0;
 const IRQ_CONFIG: u32 = 1 << 1;
 
 const VIRTIO_STATUS_DRIVER_OK: u32 = 4;
+const VIRTIO_STATUS_FEATURES_OK: u32 = 8;
 
 const QUEUE_MAX: u16 = 256;
 
@@ -126,7 +127,20 @@ impl VirtQueue {
         Some(Desc { addr, len, flags, next })
     }
 
-    pub fn pop_avail(&mut self, mem: &GuestMemory) -> Option<u16> {
+    /// Returns the number of unconsumed entries in the available ring, clamped
+    /// to `self.num` so a bogus `avail.idx` jump cannot cause unbounded work.
+    pub fn avail_count(&self, mem: &GuestMemory) -> usize {
+        if !self.ready || self.num == 0 {
+            return 0;
+        }
+        let Some(avail_idx) = self.avail_addr.checked_add(2).and_then(|a| mem.read_u16(a)) else {
+            return 0;
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        usize::from(avail_idx.wrapping_sub(self.last_avail_idx)).min(usize::from(self.num))
+    }
+
+    pub fn peek_avail(&self, mem: &GuestMemory) -> Option<u16> {
         if !self.ready || self.num == 0 {
             return None;
         }
@@ -140,8 +154,16 @@ impl VirtQueue {
         }
         let ring_slot = (self.last_avail_idx % self.num) as u64;
         let head_addr = self.avail_addr.checked_add(4)?.checked_add(ring_slot.checked_mul(2)?)?;
-        let head = mem.read_u16(head_addr)?;
+        mem.read_u16(head_addr)
+    }
+
+    pub fn advance_avail(&mut self) {
         self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
+    }
+
+    pub fn pop_avail(&mut self, mem: &GuestMemory) -> Option<u16> {
+        let head = self.peek_avail(mem)?;
+        self.advance_avail();
         Some(head)
     }
 
@@ -156,8 +178,8 @@ impl VirtQueue {
         avail_idx != self.last_avail_idx
     }
 
-    pub fn collect_chain(&self, mem: &GuestMemory, head: u16) -> Vec<Desc> {
-        let mut out = Vec::new();
+    pub fn collect_chain_into(&self, mem: &GuestMemory, head: u16, out: &mut Vec<Desc>) {
+        out.clear();
         let mut idx = head;
         let mut steps = 0usize;
         while steps < 512 && idx < self.num {
@@ -182,6 +204,11 @@ impl VirtQueue {
             idx = d.next;
             steps += 1;
         }
+    }
+
+    pub fn collect_chain(&self, mem: &GuestMemory, head: u16) -> Vec<Desc> {
+        let mut out = Vec::new();
+        self.collect_chain_into(mem, head, &mut out);
         out
     }
 
@@ -220,6 +247,89 @@ pub(super) fn write_chain_checked(chain: &[Desc], mem: &GuestMemory, data: &[u8]
         off += cap;
     }
     (off as u32, true)
+}
+
+/// Writes `first` followed immediately by `second` across the writable
+/// descriptors of `chain` with zero intermediate heap allocation or copy.
+pub(super) fn write_chain_two_checked(
+    chain: &[Desc],
+    mem: &GuestMemory,
+    first: &[u8],
+    second: &[u8],
+) -> (u32, bool) {
+    let total = first.len() + second.len();
+    let mut off = 0usize;
+    for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
+        if off >= total {
+            break;
+        }
+        let mut d_off = 0usize;
+        let d_len = d.len as usize;
+        if off < first.len() && d_off < d_len {
+            let take = (d_len - d_off).min(first.len() - off);
+            let Some(dst) = d.addr.checked_add(d_off as u64) else {
+                return (off as u32, false);
+            };
+            if mem.write_bytes(dst, &first[off..off + take]).is_err() {
+                return (off as u32, false);
+            }
+            off += take;
+            d_off += take;
+        }
+        if off >= first.len() && off < total && d_off < d_len {
+            let s_off = off - first.len();
+            let take = (d_len - d_off).min(second.len() - s_off);
+            let Some(dst) = d.addr.checked_add(d_off as u64) else {
+                return (off as u32, false);
+            };
+            if mem.write_bytes(dst, &second[s_off..s_off + take]).is_err() {
+                return (off as u32, false);
+            }
+            off += take;
+        }
+    }
+    (off as u32, true)
+}
+
+/// Appends guest descriptor payloads from `chain` into `out`, returning the
+/// `(start, end)` byte range in `out` or `None` without extending `out` if the
+/// combined length overflows or exceeds `max_bytes`, or if any descriptor GPA
+/// falls outside guest RAM.
+pub(super) fn read_chain_append_bounded(
+    chain: &[Desc],
+    mem: &GuestMemory,
+    max_bytes: usize,
+    skip_write_descs: bool,
+    out: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
+    let mut total = 0usize;
+    for d in chain {
+        if skip_write_descs && (d.flags & VRING_DESC_F_WRITE != 0) {
+            continue;
+        }
+        total = total.checked_add(d.len as usize)?;
+        if total > max_bytes {
+            return None;
+        }
+    }
+    let start = out.len();
+    out.resize(start + total, 0);
+    let mut off = start;
+    for d in chain {
+        if skip_write_descs && (d.flags & VRING_DESC_F_WRITE != 0) {
+            continue;
+        }
+        let len = d.len as usize;
+        if len == 0 {
+            continue;
+        }
+        if mem.read_bytes(d.addr, &mut out[off..off + len]).is_err() {
+            out.truncate(start);
+            return None;
+        }
+        off += len;
+    }
+    Some((start, start + total))
 }
 
 /// Reads guest descriptor payloads from `chain` into a single buffer, returning
@@ -272,6 +382,15 @@ pub trait VirtioDevice: Send {
         let _ = (offset, size, val);
     }
     fn reset(&mut self) {}
+    fn set_driver_features(&mut self, _features: u64) {}
+    fn has_immediate_rx(&self) -> bool {
+        false
+    }
+    /// Called once when inline RX delivery after a TX kick still left frames
+    /// queued (because the guest RX ring had no room), so the background
+    /// worker can switch from `poll(-1)` to bounded retry polling without
+    /// ever self-waking during `VirtioLink::deliver`.
+    fn on_pending_rx_after_tx(&self) {}
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool;
     /// Optional variant that can raise `IRQ_VRING` per completed request
     /// (for example so a slow `VIRTIO_BLK_T_FLUSH` does not delay earlier
@@ -383,7 +502,7 @@ impl IrqSink for GicIrqSink {
 /// Interrupt status kept outside the device lock so IRQ status reads (`0x060`)
 /// and acks (`0x064`) never wait for slow host I/O while keeping status updates
 /// and `set_spi` level transitions race-free.
-struct IrqState {
+pub(super) struct IrqState {
     status: Mutex<u32>,
     sink: Arc<dyn IrqSink>,
 }
@@ -393,7 +512,7 @@ impl IrqState {
         Self { status: Mutex::new(0), sink }
     }
 
-    fn read(&self) -> u32 {
+    pub(super) fn read(&self) -> u32 {
         *self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -403,7 +522,7 @@ impl IrqState {
         self.sink.set_level(*s != 0);
     }
 
-    fn ack(&self, bits: u32) {
+    pub(super) fn ack(&self, bits: u32) {
         let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         *s &= !bits;
         self.sink.set_level(*s != 0);
@@ -459,6 +578,10 @@ impl<D: VirtioDevice> VirtioMmio<D> {
         }
     }
 
+    pub(super) fn irq_handle(&self) -> Arc<IrqState> {
+        Arc::clone(&self.irq)
+    }
+
     pub fn is_driver_ok(&self) -> bool {
         self.status & VIRTIO_STATUS_DRIVER_OK != 0
     }
@@ -473,7 +596,14 @@ impl<D: VirtioDevice> VirtioMmio<D> {
     }
 
     pub fn serve_queue(&mut self, queue_idx: usize) {
-        if self.handle_queue_only(queue_idx) {
+        let mut signaled = self.handle_queue_only(queue_idx);
+        if queue_idx != 0 && self.dev.has_immediate_rx() {
+            signaled |= self.handle_queue_only(0);
+            if self.dev.has_immediate_rx() {
+                self.dev.on_pending_rx_after_tx();
+            }
+        }
+        if signaled {
             self.irq.raise(IRQ_VRING);
         }
     }
@@ -552,13 +682,20 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             0x070 => {
                 if v32 == 0 {
                     self.status = 0;
+                    self.drv_features = 0;
                     self.irq.clear();
                     for q in &mut self.queues {
                         q.reset();
                     }
                     self.dev.reset();
                 } else {
+                    let prev = self.status;
                     self.status = v32;
+                    let ready_bits = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+                    if (prev & ready_bits) == 0 && (v32 & ready_bits) != 0 {
+                        let negotiated = self.drv_features & self.dev.device_features();
+                        self.dev.set_driver_features(negotiated);
+                    }
                 }
             }
             0x080 => {

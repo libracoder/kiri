@@ -638,6 +638,8 @@ impl HvfVm {
                 wake_slots.push(CpuWakeSlot::new(None));
             }
 
+            let vsock_irq = vsock_mmio.lock().unwrap_or_else(|e| e.into_inner()).irq_handle();
+            let net_irq = net_mmio.as_ref().map(|n| n.lock().unwrap_or_else(|e| e.into_inner()).irq_handle());
             let shared = Arc::new(VmShared {
                 stop: AtomicBool::new(false),
                 mem: Arc::clone(&mem),
@@ -650,7 +652,9 @@ impl HvfVm {
                 rng: Some(Mutex::new(rng)),
                 blk,
                 vsock: Some(vsock_mmio),
+                vsock_irq: Some(vsock_irq),
                 net: net_mmio,
+                net_irq,
                 fs,
                 on_stop: Mutex::new(Some(on_stop(
                     Arc::clone(&stop_reason),
@@ -1108,7 +1112,9 @@ impl Phase0Vm {
                 rng: None,
                 blk: None,
                 vsock: None,
+                vsock_irq: None,
                 net: None,
+                net_irq: None,
                 fs: None,
                 on_stop: Mutex::new(None),
             });
