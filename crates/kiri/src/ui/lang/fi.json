@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP",
   "Collapse all": "Kutista kaikki",
   "Command": "Komento",
-  "Command to run in the container": "Kontissa ajettava komento",
   "Completed": "Valmis",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose-projekti {project} loi sen: {cmd} palauttaa compose-tiedoston mukaisen tilan, joten muuta asia myös siellä.",
   "Compose services answer at {addr}.": "Compose-palvelut vastaavat osoitteessa {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Käynnissä: lepää itsestään, kun mitään ei ajeta, ja herää, kun käytät sitä.",
   "Running: {cmd}": "Käynnissä: {cmd}",
   "Runs": "Ajot",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Ajaa jokaisen komennon tulkilla {sh} kohteessa {name}; {cd} säilyy. ↑ ja ↓ selaavat aiempia komentoja.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Toimii täällä Macillasi Kirin levykuvakopiota vasten; mitään ei ladata.",
   "Runs your containers": "Ajaa konttisi",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server ei käynnisty ilman vahvaa salasanaa sa-tilille ja hyväksyttyä käyttöoikeutta.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "yhdistetty uudelleen {n}×",
   "report ID": "raportin tunnus",
   "running on other computers on your account": "käynnissä tilisi muilla tietokoneilla",
-  "running…": "käynnissä…",
   "same as the user": "sama kuin käyttäjä",
   "saved with {v}": "tallennettu: {v}",
   "sent to visitors": "lähetetty vierailijoille",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Kontteihin välitetyt USB-laitteet.",
   "Lists and text": "Listat ja teksti",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Valitse täysleveä taulukko, joka avaa kohteet omalle sivulleen, tai pysyvä jaettu näkymä.",
-  "Rows open in a full page": "Rivit avautuvat koko sivulle"
+  "Rows open in a full page": "Rivit avautuvat koko sivulle",
+  "Interactive shell in {name}.": "Vuorovaikutteinen komentotulkki kohteessa {name}.",
+  "Shell exited": "Komentotulkki sulkeutui",
+  "Reconnect": "Yhdistä uudelleen"
 }

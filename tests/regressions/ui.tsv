@@ -43,8 +43,8 @@ tests/ui/container-health.js	#1312	a running container's health check was droppe
 tests/ui/container-menu-open.js	#1111	the container's More menu closed without sending the selected local address to the browser
 tests/ui/container-menu-terminal.js	#1076	running containers overflow menu shows grouped Open in Terminal with tm-sep dividers across rows and detail header
 tests/ui/csp.js	#1013	assembled UI HTML lacked a SHA-256 script Content-Security-Policy blocking injected scripts
-tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
-tests/ui/detail-terminal-focus.js	#1344	pressing Tab or Shift+Tab in a container's Terminal prompt moved focus out of #term-in to the search box and other controls
+tests/ui/detail-terminal-complete.js	#1463	Tab, arrows, Escape, and paste in a container's Terminal did not behave like a real interactive PTY shell
+tests/ui/detail-terminal-focus.js	#1344	pressing Tab or Shift+Tab in a container's Terminal moved focus out to the search box and other controls instead of forwarding to the shell
 tests/ui/domain-label.js	#1013	localUrl accepted non-plain hostnames or rendered non-HTTP domain URLs
 tests/ui/empty-chips.js	#1380	an empty list's command chips (docker run, the context name) were taller than the 16.8px text line, so when the text wrapped a chip ran into the one on the line above
 tests/ui/extshares.js	#1631	folded sidebar Share globes overlapped the icon from three links up, clipped 99+ outside the 60px rail, double-flipped in RTL, and dropped the folded button's accessible name
@@ -68,7 +68,8 @@ tests/ui/setup-wsl-unknown.js	#627	Windows' first start flashed Install WSL befo
 tests/ui/share-auth.js	#1267	Share UI must support password toggle, generated passcode copy, lock badges, live sharelock, pause/resume, and sign-in queueing
 tests/ui/storage-location.js	#355	Settings → Storage had no way to move images, containers, volumes and the VM disk to another folder or external drive, or recover when an external drive is unplugged
 tests/ui/storage-usage.js	#1217	Settings -> Storage counted builder volume twice or omitted asleep/Forge build cache and lacked a dismissible >2 GiB reclaim banner
-tests/ui/terminal-history.js	#1175	a container's Terminal tab lost its command history for ArrowUp and ArrowDown whenever its detail page was closed and reopened from Compose or Containers
+tests/ui/terminal-history.js	#1175	a container's Terminal tab lost its session across detail tabs or leaked sessions on Compose and Container navigation
+tests/ui/terminal-scroll.js	#338	container and machine Terminal ran one-shot sh -c without stdin (hanging interactive apt/dpkg locks) and concatenated bare carriage returns instead of emulating a real PTY
 tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/restart card and obscured its action buttons
 tests/ui/tr-markup.js	#1013	localized strings were not sanitized for safe inline tags and attribute parity at runtime
 tests/ui/typed-values.js	#1013	hub and sharing JSON renderers interpolated numeric fields without finite-number coercion

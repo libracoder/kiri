@@ -194,7 +194,6 @@
   "Cluster IP": "클러스터 IP",
   "Collapse all": "모두 접기",
   "Command": "명령",
-  "Command to run in the container": "컨테이너에서 실행할 명령",
   "Completed": "완료됨",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose 프로젝트 {project}에서 만들었습니다: {cmd}이(가) compose 파일 내용대로 되돌리므로 거기서도 변경하세요.",
   "Compose services answer at {addr}.": "Compose 서비스는 {addr}에서 응답합니다.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "실행 중: 실행할 것이 없으면 스스로 쉬고, 사용하면 깨어납니다.",
   "Running: {cmd}": "실행 중: {cmd}",
   "Runs": "실행 명령",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "각 명령을 {name}에서 {sh}(으)로 실행합니다. {cd}은(는) 이어집니다. ↑와 ↓로 이전 명령을 탐색합니다.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "이 Mac에서 Kiri의 이미지 사본을 대상으로 실행되며, 아무것도 업로드되지 않습니다.",
   "Runs your containers": "컨테이너를 실행합니다",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "sa 계정의 강력한 암호와 라이선스 동의가 없으면 SQL Server가 시작되지 않습니다.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}회 다시 연결됨",
   "report ID": "보고서 ID",
   "running on other computers on your account": "내 계정의 다른 컴퓨터에서 실행 중",
-  "running…": "실행 중…",
   "same as the user": "사용자와 같음",
   "saved with {v}": "{v}(으)로 저장됨",
   "sent to visitors": "방문자에게 보냄",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "컨테이너에 연결된 USB 장치입니다.",
   "Lists and text": "목록 및 텍스트",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "항목을 별도 페이지로 여는 전체 너비 테이블 또는 고정 분할 보기를 선택하세요.",
-  "Rows open in a full page": "행을 클릭하면 전체 페이지로 열립니다"
+  "Rows open in a full page": "행을 클릭하면 전체 페이지로 열립니다",
+  "Interactive shell in {name}.": "{name}의 대화형 셸.",
+  "Shell exited": "셸이 종료되었습니다",
+  "Reconnect": "다시 연결"
 }

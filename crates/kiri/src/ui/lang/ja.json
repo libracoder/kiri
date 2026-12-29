@@ -194,7 +194,6 @@
   "Cluster IP": "クラスタ IP",
   "Collapse all": "すべて折りたたむ",
   "Command": "コマンド",
-  "Command to run in the container": "コンテナで実行するコマンド",
   "Completed": "完了",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose プロジェクト {project} が作成しました。{cmd} を実行すると Compose ファイルの内容に戻るため、そちらも変更してください。",
   "Compose services answer at {addr}.": "Compose サービスは {addr} で応答します。",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "実行中：何も実行していないときは自動で休止し、使用すると起動します。",
   "Running: {cmd}": "実行中：{cmd}",
   "Runs": "実行コマンド",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "各コマンドを {name} 内の {sh} で実行します。{cd} は引き継がれます。↑ と ↓ で以前のコマンドをたどれます。",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "この Mac 上で Kiri のイメージのコピーに対して実行します。何もアップロードされません。",
   "Runs your containers": "コンテナを実行します",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server は、sa アカウントの強力なパスワードとライセンスへの同意がないと起動しません。",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n} 回再接続",
   "report ID": "レポート ID",
   "running on other computers on your account": "アカウントのほかのコンピュータで実行中",
-  "running…": "実行しています…",
   "same as the user": "ユーザーと同じ",
   "saved with {v}": "{v} で保存",
   "sent to visitors": "訪問者へ送信",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "コンテナに接続された USB デバイス。",
   "Lists and text": "一覧とテキスト",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "項目を専用ページで開く全幅テーブル、または常時表示の分割ビューを選択します。",
-  "Rows open in a full page": "行をクリックすると全画面ページで開きます"
+  "Rows open in a full page": "行をクリックすると全画面ページで開きます",
+  "Interactive shell in {name}.": "{name} の対話型シェル。",
+  "Shell exited": "シェルが終了しました",
+  "Reconnect": "再接続"
 }

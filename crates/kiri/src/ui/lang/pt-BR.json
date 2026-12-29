@@ -194,7 +194,6 @@
   "Cluster IP": "IP do cluster",
   "Collapse all": "Recolher tudo",
   "Command": "Comando",
-  "Command to run in the container": "Comando para rodar no contêiner",
   "Completed": "Concluído",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "O projeto Compose {project} o criou: {cmd} restaura o que o arquivo compose diz, então altere lá também.",
   "Compose services answer at {addr}.": "Os serviços do Compose respondem em {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Rodando: descansa sozinha quando nada está rodando e acorda quando você a usa.",
   "Running: {cmd}": "Rodando: {cmd}",
   "Runs": "Executa",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Roda cada comando com {sh} em {name}; o {cd} é mantido. ↑ e ↓ percorrem os comandos anteriores.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Roda aqui no seu Mac sobre a cópia da imagem no Kiri; nada é enviado.",
   "Runs your containers": "Roda seus contêineres",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "O SQL Server não inicia sem uma senha forte para a conta sa e a licença aceita.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "reconectado {n}×",
   "report ID": "ID do relatório",
   "running on other computers on your account": "rodando em outros computadores da sua conta",
-  "running…": "rodando…",
   "same as the user": "igual ao do usuário",
   "saved with {v}": "salvo com {v}",
   "sent to visitors": "enviado aos visitantes",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Dispositivos USB repassados aos contêineres.",
   "Lists and text": "Listas e texto",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Escolha uma tabela em largura total que abre os itens na própria página ou uma visualização dividida fixa.",
-  "Rows open in a full page": "As linhas abrem em página inteira"
+  "Rows open in a full page": "As linhas abrem em página inteira",
+  "Interactive shell in {name}.": "Shell interativo em {name}.",
+  "Shell exited": "O shell foi encerrado",
+  "Reconnect": "Reconectar"
 }

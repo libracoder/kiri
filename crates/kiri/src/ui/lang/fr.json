@@ -194,7 +194,6 @@
   "Cluster IP": "IP du cluster",
   "Collapse all": "Tout replier",
   "Command": "Commande",
-  "Command to run in the container": "Commande à exécuter dans le conteneur",
   "Completed": "Terminé",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Créé par le projet Compose {project} : {cmd} rétablit ce que dit le fichier compose, modifiez-le donc aussi là-bas.",
   "Compose services answer at {addr}.": "Les services Compose répondent sur {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "En marche : il se met en veille tout seul quand rien ne tourne et se réveille quand vous l’utilisez.",
   "Running: {cmd}": "Exécution : {cmd}",
   "Runs": "Exécute",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Exécute chaque commande avec {sh} dans {name} ; {cd} est conservé. ↑ et ↓ parcourent les commandes précédentes.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "S’exécute ici sur votre Mac, sur la copie de l’image dans Kiri ; rien n’est envoyé.",
   "Runs your containers": "Exécute vos conteneurs",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server ne démarrera pas sans un mot de passe robuste pour son compte sa et sans acceptation de sa licence.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "reconnecté {n}×",
   "report ID": "ID du rapport",
   "running on other computers on your account": "en marche sur d’autres ordinateurs de votre compte",
-  "running…": "en cours…",
   "same as the user": "comme l’utilisateur",
   "saved with {v}": "enregistré avec {v}",
   "sent to visitors": "envoyé aux visiteurs",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Périphériques USB transmis aux conteneurs.",
   "Lists and text": "Listes et texte",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Choisissez un tableau pleine largeur ouvrant les éléments sur leur propre page, ou une vue partagée permanente.",
-  "Rows open in a full page": "Les lignes s'ouvrent en pleine page"
+  "Rows open in a full page": "Les lignes s'ouvrent en pleine page",
+  "Interactive shell in {name}.": "Shell interactif dans {name}.",
+  "Shell exited": "Le shell s'est fermé",
+  "Reconnect": "Reconnecter"
 }

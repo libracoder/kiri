@@ -194,7 +194,6 @@
   "Cluster IP": "క్లస్టర్ IP",
   "Collapse all": "అన్నీ కుదించు",
   "Command": "కమాండ్",
-  "Command to run in the container": "కంటైనర్‌లో రన్ చేయాల్సిన కమాండ్",
   "Completed": "పూర్తయింది",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose ప్రాజెక్ట్ {project} దీన్ని తయారు చేసింది: compose ఫైల్‌లో ఉన్నదాన్ని {cmd} తిరిగి పెడుతుంది, కాబట్టి అక్కడ కూడా మార్చండి.",
   "Compose services answer at {addr}.": "Compose సర్వీస్‌లు {addr} వద్ద స్పందిస్తాయి.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "రన్ అవుతోంది: ఏదీ రన్ కానప్పుడు తనంతట తాను విశ్రాంతి తీసుకుంటుంది, మీరు వాడినప్పుడు మేల్కొంటుంది.",
   "Running: {cmd}": "రన్ అవుతోంది: {cmd}",
   "Runs": "రన్‌లు",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "ప్రతి కమాండ్‌ను {name}లో {sh}తో రన్ చేస్తుంది; {cd} కొనసాగుతుంది. ↑, ↓ మునుపటి కమాండ్‌ల ద్వారా వెళ్తాయి.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "మీ Macలోనే Kiri వద్ద ఉన్న ఇమేజ్ కాపీపై రన్ అవుతుంది; ఏదీ అప్‌లోడ్ కాదు.",
   "Runs your containers": "మీ కంటైనర్‌లను రన్ చేస్తుంది",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "sa ఖాతాకు బలమైన పాస్‌వర్డ్, లైసెన్స్ అంగీకారం లేకుండా SQL Server ప్రారంభం కాదు.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× మళ్లీ కనెక్ట్ అయింది",
   "report ID": "రిపోర్ట్ ID",
   "running on other computers on your account": "మీ ఖాతాలోని ఇతర కంప్యూటర్‌లలో రన్ అవుతోంది",
-  "running…": "రన్ అవుతోంది…",
   "same as the user": "యూజర్ లాగానే",
   "saved with {v}": "{v}తో సేవ్ అయింది",
   "sent to visitors": "సందర్శకులకు పంపినది",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "కంటైనర్లకు పంపిన USB పరికరాలు.",
   "Lists and text": "జాబితాలు మరియు టెక్స్ట్",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "అంశాలను వాటి స్వంత పేజీలో తెరిచే పూర్తి-వెడల్పు పట్టికను లేదా స్థిర విభజన వీక్షణను ఎంచుకోండి.",
-  "Rows open in a full page": "వరుసలు పూర్తి పేజీలో తెరుచుకుంటాయి"
+  "Rows open in a full page": "వరుసలు పూర్తి పేజీలో తెరుచుకుంటాయి",
+  "Interactive shell in {name}.": "{name} లో ఇంటరాక్టివ్ షెల్.",
+  "Shell exited": "షెల్ ముగిసింది",
+  "Reconnect": "మళ్లీ కనెక్ట్ చేయండి"
 }

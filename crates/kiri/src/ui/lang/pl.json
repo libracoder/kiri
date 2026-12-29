@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP",
   "Collapse all": "Zwiń wszystko",
   "Command": "Polecenie",
-  "Command to run in the container": "Polecenie do uruchomienia w kontenerze",
   "Completed": "Ukończono",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Utworzony przez projekt Compose {project}: {cmd} przywraca to, co jest w pliku compose, więc zmień to także tam.",
   "Compose services answer at {addr}.": "Usługi Compose odpowiadają pod adresem {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Działa: odpoczywa sam, gdy nic nie działa, i budzi się, gdy go używasz.",
   "Running: {cmd}": "Wykonywanie: {cmd}",
   "Runs": "Uruchomienia",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Uruchamia każde polecenie przez {sh} w {name}; {cd} jest zachowywane. ↑ i ↓ przechodzą przez wcześniejsze polecenia.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Działa tutaj, na Macu, na kopii obrazu w Kiri; nic nie jest wysyłane.",
   "Runs your containers": "Uruchamia kontenery",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server nie uruchomi się bez silnego hasła konta sa i akceptacji licencji.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "ponowne połączenia: {n}×",
   "report ID": "ID raportu",
   "running on other computers on your account": "działające na innych komputerach na Twoim koncie",
-  "running…": "wykonywanie…",
   "same as the user": "jak użytkownik",
   "saved with {v}": "zapisane z {v}",
   "sent to visitors": "wysłane do odwiedzających",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Urządzenia USB przekazane do kontenerów.",
   "Lists and text": "Listy i tekst",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Wybierz tabelę na całą szerokość otwierającą elementy na osobnej stronie albo stały widok podzielony.",
-  "Rows open in a full page": "Wiersze otwierają się na pełnej stronie"
+  "Rows open in a full page": "Wiersze otwierają się na pełnej stronie",
+  "Interactive shell in {name}.": "Interaktywna powłoka w {name}.",
+  "Shell exited": "Powłoka zakończyła działanie",
+  "Reconnect": "Połącz ponownie"
 }

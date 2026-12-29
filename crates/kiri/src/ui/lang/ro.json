@@ -194,7 +194,6 @@
   "Cluster IP": "IP cluster",
   "Collapse all": "Restrânge tot",
   "Command": "Comandă",
-  "Command to run in the container": "Comanda de rulat în container",
   "Completed": "Finalizat",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "A fost creat de proiectul Compose {project}: {cmd} readuce ce scrie în fișierul compose, așa că schimbă și acolo.",
   "Compose services answer at {addr}.": "Serviciile Compose răspund la {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Rulează: se odihnește singur când nu rulează nimic și se trezește când îl folosești.",
   "Running: {cmd}": "Rulează: {cmd}",
   "Runs": "Rulări",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Rulează fiecare comandă cu {sh} în {name}; {cd} se păstrează. ↑ și ↓ parcurg comenzile anterioare.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Rulează aici, pe Mac, pe copia imaginii din Kiri; nu se încarcă nimic.",
   "Runs your containers": "Îți rulează containerele",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server nu va porni fără o parolă puternică pentru contul sa și fără acceptarea licenței.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "reconectat de {n}×",
   "report ID": "ID raport",
   "running on other computers on your account": "rulează pe alte computere din contul tău",
-  "running…": "rulează…",
   "same as the user": "la fel ca utilizatorul",
   "saved with {v}": "salvat cu {v}",
   "sent to visitors": "trimis vizitatorilor",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Dispozitive USB transmise către containere.",
   "Lists and text": "Liste și text",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Alege un tabel pe toată lățimea care deschide elementele pe propria pagină sau o vizualizare împărțită permanentă.",
-  "Rows open in a full page": "Rândurile se deschid pe o pagină întreagă"
+  "Rows open in a full page": "Rândurile se deschid pe o pagină întreagă",
+  "Interactive shell in {name}.": "Shell interactiv în {name}.",
+  "Shell exited": "Shell-ul s-a închis",
+  "Reconnect": "Reconectare"
 }

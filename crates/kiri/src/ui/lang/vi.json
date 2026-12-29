@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP",
   "Collapse all": "Thu gọn tất cả",
   "Command": "Lệnh",
-  "Command to run in the container": "Lệnh chạy trong container",
   "Completed": "Hoàn tất",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose project {project} đã tạo nó: {cmd} sẽ khôi phục theo tệp compose, nên hãy sửa cả ở đó.",
   "Compose services answer at {addr}.": "Các service Compose phản hồi tại {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Đang chạy: tự nghỉ khi không có gì chạy và thức dậy khi bạn dùng.",
   "Running: {cmd}": "Đang chạy: {cmd}",
   "Runs": "Lần chạy",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Chạy mỗi lệnh bằng {sh} trong {name}; {cd} được giữ lại. ↑ và ↓ duyệt qua các lệnh trước.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Chạy ngay trên máy Mac của bạn với bản sao image của Kiri; không có gì được tải lên.",
   "Runs your containers": "Chạy container của bạn",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server sẽ không khởi động nếu không có mật khẩu mạnh cho tài khoản sa và chưa chấp nhận giấy phép.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "đã kết nối lại {n}×",
   "report ID": "mã báo cáo",
   "running on other computers on your account": "đang chạy trên máy tính khác trong tài khoản của bạn",
-  "running…": "đang chạy…",
   "same as the user": "giống người dùng",
   "saved with {v}": "lưu với {v}",
   "sent to visitors": "gửi đến khách truy cập",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Thiết bị USB được chuyển tiếp vào container.",
   "Lists and text": "Danh sách và văn bản",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Chọn bảng toàn chiều rộng mở mục trên trang riêng hoặc chế độ chia đôi cố định.",
-  "Rows open in a full page": "Hàng mở thành trang đầy đủ"
+  "Rows open in a full page": "Hàng mở thành trang đầy đủ",
+  "Interactive shell in {name}.": "Shell tương tác trong {name}.",
+  "Shell exited": "Shell đã thoát",
+  "Reconnect": "Kết nối lại"
 }

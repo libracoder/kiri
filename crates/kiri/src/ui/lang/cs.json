@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP",
   "Collapse all": "Sbalit vše",
   "Command": "Příkaz",
-  "Command to run in the container": "Příkaz ke spuštění v kontejneru",
   "Completed": "Dokončeno",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Vytvořil ho projekt Compose {project}: {cmd} obnoví to, co je v souboru compose, takže to změňte i tam.",
   "Compose services answer at {addr}.": "Služby Compose odpovídají na adrese {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Běží: když nic neběží, sám odpočívá, a probudí se, když ho použijete.",
   "Running: {cmd}": "Spouští se: {cmd}",
   "Runs": "Spuštění",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Spouští každý příkaz pomocí {sh} v {name}; {cd} se zachovává. ↑ a ↓ procházejí dřívější příkazy.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Běží přímo na vašem Macu nad kopií obrazu v Kiri; nic se nenahrává.",
   "Runs your containers": "Spouští vaše kontejnery",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server se nespustí bez silného hesla pro účet sa a bez přijetí licence.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "znovu připojeno {n}×",
   "report ID": "ID hlášení",
   "running on other computers on your account": "běží na jiných počítačích ve vašem účtu",
-  "running…": "probíhá…",
   "same as the user": "stejné jako uživatel",
   "saved with {v}": "uloženo s {v}",
   "sent to visitors": "odesláno návštěvníkům",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "USB zařízení připojená ke kontejnerům.",
   "Lists and text": "Seznamy a text",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Vyberte tabulku přes celou šířku, která otevírá položky na vlastní stránce, nebo trvalé rozdělené zobrazení.",
-  "Rows open in a full page": "Řádky se otevírají na celou stránku"
+  "Rows open in a full page": "Řádky se otevírají na celou stránku",
+  "Interactive shell in {name}.": "Interaktivní shell v {name}.",
+  "Shell exited": "Shell byl ukončen",
+  "Reconnect": "Znovu připojit"
 }

@@ -15,7 +15,9 @@ use std::path::Component;
 use std::path::PathBuf;
 #[cfg(any(unix, test))]
 use std::path::Path;
-use std::time::Duration;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -31,8 +33,20 @@ pub fn pipe() -> String {
         .unwrap_or_else(|| DEFAULT_PIPE.to_owned())
 }
 
+#[cfg(all(unix, test))]
+static TEST_SOCKET: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+pub(crate) fn set_test_socket(sock: Option<PathBuf>) {
+    *TEST_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = sock;
+}
+
 #[cfg(unix)]
 pub fn socket() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(p) = TEST_SOCKET.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(p);
+    }
     let kiri_socket = std::env::var_os("KIRI_SOCKET");
     let home = std::env::var_os("HOME");
     #[cfg(target_os = "linux")]
@@ -828,20 +842,6 @@ pub fn exec_stream(container: &str, cmd: &[&str], on_chunk: impl FnMut(&[u8])) -
     exec_stream_at(&socket()?, container, cmd, None, None, &[], on_chunk)
 }
 
-/// Like [`exec_stream`], running as an explicit container user, working
-/// directory, and environment variables (used by Machines' in-app terminal).
-#[cfg(unix)]
-pub fn exec_stream_as(
-    container: &str,
-    cmd: &[&str],
-    user: Option<&str>,
-    workdir: Option<&str>,
-    env: &[String],
-    on_chunk: impl FnMut(&[u8]),
-) -> io::Result<(i64, String)> {
-    exec_stream_at(&socket()?, container, cmd, user, workdir, env, on_chunk)
-}
-
 #[cfg(unix)]
 fn exec_stream_at(
     sock: &Path,
@@ -852,6 +852,7 @@ fn exec_stream_at(
     env: &[String],
     mut on_chunk: impl FnMut(&[u8]),
 ) -> io::Result<(i64, String)> {
+    valid_api_id(container)?;
     let mut spec = serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true});
     if let Some(u) = user.filter(|s| !s.is_empty()) {
         spec["User"] = serde_json::json!(u);
@@ -907,6 +908,311 @@ fn exec_stream_at(
     }
     let code = inspected.json()["ExitCode"].as_i64().unwrap_or(-1);
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
+}
+
+/// Validates a container or exec identifier before putting it into an HTTP request line.
+#[cfg(unix)]
+pub(crate) fn valid_api_id(s: &str) -> io::Result<()> {
+    if s.is_empty()
+        || s.len() > 256
+        || s.contains("..")
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid container or exec id"));
+    }
+    Ok(())
+}
+
+/// An attached interactive exec session on its own upgraded Unix stream (no idle read timeout).
+#[cfg(unix)]
+pub struct InteractiveExec {
+    id: String,
+    initial: Vec<u8>,
+    reader: UnixStream,
+    writer: UnixStream,
+}
+
+#[cfg(unix)]
+impl InteractiveExec {
+    /// Splits the session into `(exec_id, initial_buffered_bytes, read_stream, write_stream)`.
+    pub fn split(self) -> (String, Vec<u8>, UnixStream, UnixStream) {
+        (self.id, self.initial, self.reader, self.writer)
+    }
+}
+
+/// Stream wrapper enforcing one shared handshake deadline across writes and
+/// reads, tightening to 2 seconds once `cancelled` becomes true so a hung
+/// daemon aborts promptly while a healthy daemon still finishes upgrading.
+#[cfg(unix)]
+struct DeadlineStream<'a> {
+    inner: UnixStream,
+    deadline: Instant,
+    cancelled: &'a AtomicBool,
+    cancel_deadline: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl<'a> DeadlineStream<'a> {
+    fn new(inner: UnixStream, timeout: Duration, cancelled: &'a AtomicBool) -> Self {
+        Self { inner, deadline: Instant::now() + timeout, cancelled, cancel_deadline: None }
+    }
+
+    fn effective_deadline(&mut self) -> Instant {
+        if self.cancelled.load(Ordering::SeqCst) && self.cancel_deadline.is_none() {
+            self.cancel_deadline = Some(Instant::now() + Duration::from_secs(2));
+        }
+        self.cancel_deadline.map_or(self.deadline, |c| self.deadline.min(c))
+    }
+
+    fn slice(&mut self) -> io::Result<Duration> {
+        let rem = self.effective_deadline().saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+        }
+        Ok(rem.min(Duration::from_millis(100)))
+    }
+
+    fn into_inner(self) -> UnixStream {
+        self.inner
+    }
+}
+
+#[cfg(unix)]
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let slice = self.slice()?;
+            let _ = self.inner.set_read_timeout(Some(slice));
+            match self.inner.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if Instant::now() >= self.effective_deadline() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            let slice = self.slice()?;
+            let _ = self.inner.set_write_timeout(Some(slice));
+            match self.inner.write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if Instant::now() >= self.effective_deadline() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Starts an interactive PTY exec session (`AttachStdin: true`, `Tty: true`)
+/// in a running container with initial `ConsoleSize: [rows, cols]`.
+/// `on_connect` receives `(exec_id, stream_handle)` before the HTTP upgrade
+/// handshake begins so callers can record them before starting `/exec/{id}/start`;
+/// returning `false` aborts before sending `/exec/{id}/start`.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub fn exec_interactive(
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+    on_connect: impl FnOnce(&str, UnixStream) -> bool,
+) -> io::Result<InteractiveExec> {
+    exec_interactive_at(&socket()?, container, cmd, user, workdir, env, cols, rows, cancelled, on_connect)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn exec_interactive_at(
+    sock: &Path,
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+    on_connect: impl FnOnce(&str, UnixStream) -> bool,
+) -> io::Result<InteractiveExec> {
+    exec_interactive_at_with_timeout(sock, container, cmd, user, workdir, env, cols, rows, Duration::from_secs(15), cancelled, on_connect)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn exec_interactive_at_with_timeout(
+    sock: &Path,
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    cols: u16,
+    rows: u16,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    on_connect: impl FnOnce(&str, UnixStream) -> bool,
+) -> io::Result<InteractiveExec> {
+    valid_api_id(container)?;
+    let cols = cols.clamp(2, 1000);
+    let rows = rows.clamp(1, 1000);
+    let mut spec = serde_json::json!({
+        "Cmd": cmd,
+        "AttachStdin": true,
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": true,
+        "ConsoleSize": [rows, cols],
+    });
+    if let Some(u) = user.filter(|s| !s.is_empty()) {
+        spec["User"] = serde_json::json!(u);
+    }
+    if let Some(w) = workdir.filter(|s| !s.is_empty()) {
+        spec["WorkingDir"] = serde_json::json!(w);
+    }
+    if !env.is_empty() {
+        spec["Env"] = serde_json::json!(env);
+    }
+    let created = send_to(sock, "POST", &format!("/containers/{container}/exec"), Some(&spec), "")?;
+    if !created.ok() {
+        return Err(io::Error::other(created.error()));
+    }
+    let id = created.json()["Id"].as_str().unwrap_or_default().to_owned();
+    valid_api_id(&id)?;
+    let s = connect_to(sock, Some(timeout))?;
+    let cancel_handle = s.try_clone()?;
+    if !on_connect(&id, cancel_handle) {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "session closed"));
+    }
+    let mut ds = DeadlineStream::new(s, timeout, cancelled);
+    let body = format!(r#"{{"Detach":false,"Tty":true,"ConsoleSize":[{rows},{cols}]}}"#);
+    let req = format!(
+        "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    ds.write_all(req.as_bytes())?;
+    let mut r = BufReader::new(ds);
+    let (status, len, chunked) = head(&mut r)?;
+    if status != 101 && status != 200 {
+        const MAX_ERR_BODY: usize = 64 << 10;
+        let body = if chunked {
+            read_chunked_capped(&mut r, MAX_ERR_BODY)
+        } else {
+            let mut body = Vec::new();
+            let _ = (&mut r).take(len.unwrap_or(0).min(MAX_ERR_BODY) as u64).read_to_end(&mut body);
+            body
+        };
+        return Err(io::Error::other(format!("exec: {}", Response { status, body }.error())));
+    }
+    let initial = r.buffer().to_vec();
+    let reader = r.into_inner().into_inner();
+    let _ = reader.set_read_timeout(None);
+    let _ = reader.set_write_timeout(None);
+    let writer = reader.try_clone()?;
+    Ok(InteractiveExec { id, initial, reader, writer })
+}
+
+/// Resizes an interactive exec session's PTY (`POST /exec/{id}/resize`).
+#[cfg(unix)]
+pub fn exec_resize(exec_id: &str, cols: u16, rows: u16) -> io::Result<()> {
+    exec_resize_at(&socket()?, exec_id, cols, rows)
+}
+
+#[cfg(unix)]
+fn exec_resize_at(sock: &Path, exec_id: &str, cols: u16, rows: u16) -> io::Result<()> {
+    valid_api_id(exec_id)?;
+    let cols = cols.clamp(2, 1000);
+    let rows = rows.clamp(1, 1000);
+    let r = send_to(sock, "POST", &format!("/exec/{exec_id}/resize?h={rows}&w={cols}"), None, "")?;
+    if r.ok() { Ok(()) } else { Err(io::Error::other(r.error())) }
+}
+
+/// Returns whether an exec session is still reported as running.
+#[cfg(unix)]
+pub fn exec_running(exec_id: &str) -> bool {
+    socket().ok().is_some_and(|sock| exec_running_at(&sock, exec_id))
+}
+
+#[cfg(unix)]
+fn exec_running_at(sock: &Path, exec_id: &str) -> bool {
+    if valid_api_id(exec_id).is_err() {
+        return false;
+    }
+    send_to(sock, "GET", &format!("/exec/{exec_id}/json"), None, "")
+        .ok()
+        .filter(|r| r.ok())
+        .is_some_and(|r| r.json()["Running"].as_bool() == Some(true))
+}
+
+/// Sends `signal` (`HUP` or `KILL`) to a container-namespace shell process group.
+#[cfg(unix)]
+pub fn exec_signal_pid(container: &str, pid: u32, signal: &str, user: Option<&str>) {
+    if pid <= 1 || !matches!(signal, "HUP" | "KILL") || valid_api_id(container).is_err() {
+        return;
+    }
+    let Ok(sock) = socket() else { return };
+    let pid_s = pid.to_string();
+    let script = format!("kill -{signal} -\"$1\" \"$1\" 2>/dev/null || kill -{signal} \"$1\" 2>/dev/null || true");
+    let _ = exec_stream_at(&sock, container, &["sh", "-c", &script, "--", &pid_s], user, None, &[], |_| {});
+}
+
+/// Fallback reaper when a session closes before its PID marker arrives: signals
+/// any container process whose `/proc/<pid>/environ` carries `KIRI_CTERM_SID=<token>`.
+#[cfg(unix)]
+pub fn exec_signal_token(container: &str, token: &str, signal: &str, user: Option<&str>) {
+    if token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !matches!(signal, "HUP" | "KILL")
+        || valid_api_id(container).is_err()
+    {
+        return;
+    }
+    let Ok(sock) = socket() else { return };
+    let script = format!(
+        "nl='\n'; for f in /proc/[0-9]*/environ; do p=${{f#/proc/}}; p=${{p%/environ}}; [ \"$p\" = \"$$\" ] || [ \"$p\" -le 1 ] 2>/dev/null && continue; case \"${{nl}}$(tr '\\0' '\\n' < \"$f\" 2>/dev/null)${{nl}}\" in *\"${{nl}}KIRI_CTERM_SID=$1${{nl}}\"*) kill -{signal} -\"$p\" \"$p\" 2>/dev/null || kill -{signal} \"$p\" 2>/dev/null || true ;; esac; done"
+    );
+    let _ = exec_stream_at(&sock, container, &["sh", "-c", &script, "--", token], user, None, &[], |_| {});
+}
+
+/// Reads an exited exec session's exit code (`GET /exec/{id}/json`), if available.
+#[cfg(unix)]
+pub fn exec_exit_code(exec_id: &str) -> Option<i32> {
+    let sock = socket().ok()?;
+    exec_exit_code_at(&sock, exec_id)
+}
+
+#[cfg(unix)]
+fn exec_exit_code_at(sock: &Path, exec_id: &str) -> Option<i32> {
+    valid_api_id(exec_id).ok()?;
+    let r = send_to(sock, "GET", &format!("/exec/{exec_id}/json"), None, "").ok()?;
+    if !r.ok() {
+        return None;
+    }
+    let v = r.json();
+    if v["Running"].as_bool() == Some(true) {
+        return None;
+    }
+    v["ExitCode"].as_i64().and_then(|c| i32::try_from(c).ok())
 }
 
 /// A docker CLI: on PATH, else the one bundled in Kiri.app or `libexec/kiri/bin` (or Kiri's bin folder on Windows).
@@ -1264,5 +1570,146 @@ mod tests {
         assert!(cursor.position() <= 128, "chunk-size line read exceeded 128 bytes: {}", cursor.position());
         let mut multi = std::io::BufReader::new(&b"3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n"[..]);
         assert_eq!(super::read_chunked_capped(&mut multi, 5), b"abcde");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_interactive_streams_bidirectional_io_resizes_and_validates_ids() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("kiri-client-iterm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("docker.sock");
+
+        let no_cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(super::exec_interactive_at(&sock, "../evil", &["sh"], None, None, &[], 80, 24, &no_cancel, |_, _| true).is_err());
+        assert!(super::exec_interactive_at(&sock, "a b", &["sh"], None, None, &[], 80, 24, &no_cancel, |_, _| true).is_err());
+        assert!(super::exec_interactive_at(&sock, "", &["sh"], None, None, &[], 80, 24, &no_cancel, |_, _| true).is_err());
+        assert!(super::exec_stream_at(&sock, "../evil", &["sh"], None, None, &[], |_| {}).is_err());
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let read_http = |s: &mut std::os::unix::net::UnixStream| {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                loop {
+                    let n = s.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: ").or_else(|| l.strip_prefix("content-length: ")))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                buf
+            };
+
+            // 1. POST /containers/c1/exec
+            let (mut c1, _) = listener.accept().unwrap();
+            let req1 = String::from_utf8(read_http(&mut c1)).unwrap();
+            assert!(req1.starts_with("POST /containers/c1/exec HTTP/1.1\r\n"), "{req1}");
+            assert!(req1.contains("\"AttachStdin\":true"), "{req1}");
+            assert!(req1.contains("\"Tty\":true"), "{req1}");
+            assert!(req1.contains("\"ConsoleSize\":[24,80]"), "{req1}");
+            c1.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 11\r\n\r\n{\"Id\":\"e1\"}").unwrap();
+
+            // 2. POST /exec/e1/start (upgrade + immediate banner + echo stdin)
+            let (mut c2, _) = listener.accept().unwrap();
+            let req2 = String::from_utf8(read_http(&mut c2)).unwrap();
+            assert!(req2.starts_with("POST /exec/e1/start HTTP/1.1\r\n"), "{req2}");
+            assert!(req2.contains("\"ConsoleSize\":[24,80]"), "{req2}");
+            c2.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n$ ").unwrap();
+            c2.flush().unwrap();
+            let mut in_buf = [0u8; 64];
+            let n = c2.read(&mut in_buf).unwrap();
+            assert_eq!(&in_buf[..n], b"pwd\r");
+            c2.write_all(b"/app\r\n").unwrap();
+            c2.flush().unwrap();
+
+            // 3. POST /exec/e1/resize?h=40&w=120
+            let (mut c3, _) = listener.accept().unwrap();
+            let req3 = String::from_utf8(read_http(&mut c3)).unwrap();
+            assert!(req3.starts_with("POST /exec/e1/resize?h=40&w=120 HTTP/1.1\r\n"), "{req3}");
+            c3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            drop(c2);
+
+            // 4. GET /exec/e1/json
+            let (mut c4, _) = listener.accept().unwrap();
+            let req4 = String::from_utf8(read_http(&mut c4)).unwrap();
+            assert!(req4.starts_with("GET /exec/e1/json HTTP/1.1\r\n"), "{req4}");
+            c4.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n{\"Running\":false,\"ExitCode\":7}").unwrap();
+        });
+
+        let sess = super::exec_interactive_at(&sock, "c1", &["sh"], None, None, &["TERM=xterm-256color".into()], 80, 24, &no_cancel, |_, _| true).unwrap();
+        let (exec_id, initial, mut reader, mut writer) = sess.split();
+        assert_eq!(exec_id, "e1");
+        let mut got = initial;
+        writer.write_all(b"pwd\r").unwrap();
+        writer.flush().unwrap();
+        let mut tmp = [0u8; 64];
+        while !got.ends_with(b"/app\r\n") {
+            let n = reader.read(&mut tmp).unwrap();
+            assert!(n > 0, "unexpected EOF before echoed reply: {:?}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(got, b"$ /app\r\n");
+        super::exec_resize_at(&sock, &exec_id, 120, 40).unwrap();
+        drop(reader);
+        drop(writer);
+        assert_eq!(super::exec_exit_code_at(&sock, &exec_id), Some(7));
+        server.join().unwrap();
+
+        // Shared handshake deadline rejects a slow multi-stage upgrade that
+        // keeps trickling headers past the total budget.
+        let sock2 = dir.join("slow.sock");
+        let listener2 = UnixListener::bind(&sock2).unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut c1, _) = listener2.accept().unwrap();
+            let mut b = [0u8; 512];
+            let _ = c1.read(&mut b);
+            c1.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 11\r\n\r\n{\"Id\":\"e2\"}").unwrap();
+            let (mut c2, _) = listener2.accept().unwrap();
+            let _ = c2.read(&mut b);
+            let _ = c2.write_all(b"HTTP/1.1 101 UPGRADED\r\n");
+            let _ = c2.flush();
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            let _ = c2.write_all(b"Connection: Upgrade\r\n");
+            let _ = c2.flush();
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            let _ = c2.write_all(b"Upgrade: tcp\r\n\r\n");
+            let _ = c2.flush();
+        });
+        let started = std::time::Instant::now();
+        let err = super::exec_interactive_at_with_timeout(
+            &sock2,
+            "c1",
+            &["sh"],
+            None,
+            None,
+            &[],
+            80,
+            24,
+            std::time::Duration::from_millis(250),
+            &no_cancel,
+            |_, _| true,
+        )
+        .err()
+        .expect("expected shared handshake deadline timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "expected TimedOut, got {err:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "handshake exceeded deadline: {:?}", started.elapsed());
+        server2.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

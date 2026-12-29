@@ -160,6 +160,7 @@ pub fn emit_coalesced(key: &'static str, json: String) {
 /// Linux's window closes. The page asks for what it needs again when it loads.
 pub fn page_gone() {
     crate::term::handle("closeall", "", &Value::Null, emit);
+    detail::cterm_close_all();
     crate::detail::stop_logs();
     crate::detail::stop_stats();
     crate::k8s::stop_logs();
@@ -2397,11 +2398,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "lastlogs" => detail::last_logs(c.id),
         "stats" => detail::stats(c.id),
         "statsstop" => detail::stop_stats(),
-        "exec" => {
-            let user = c.value.get("user").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            let home = c.value.get("home").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            detail::exec(c.id, c.path, user, home);
-        }
+        "cterm" => detail::cterm_handle(&c.name, &c.id, &c.value),
         "files" => detail::files(c.name, c.path),
         "preview" => detail::preview(c.name, c.path),
         "download" => detail::download(c.name, c.path),

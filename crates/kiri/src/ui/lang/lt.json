@@ -194,7 +194,6 @@
   "Cluster IP": "Klasterio IP",
   "Collapse all": "Sutraukti viską",
   "Command": "Komanda",
-  "Command to run in the container": "Komanda, vykdoma konteineryje",
   "Completed": "Baigta",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Jį sukūrė Compose projektas {project}: {cmd} atkuria tai, kas nurodyta compose faile, todėl pakeiskite ir ten.",
   "Compose services answer at {addr}.": "Compose paslaugos atsako adresu {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Veikia: pats ilsisi, kai niekas neveikia, ir pabunda, kai jį naudojate.",
   "Running: {cmd}": "Vykdoma: {cmd}",
   "Runs": "Vykdymai",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Kiekviena komanda vykdoma su {sh} konteineryje {name}; {cd} išlieka. ↑ ir ↓ pereina per ankstesnes komandas.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Vykdoma čia, jūsų Mac, su Kiri atvaizdo kopija; niekas neįkeliama.",
   "Runs your containers": "Paleidžia jūsų konteinerius",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server nepasileis be stipraus sa paskyros slaptažodžio ir nepriėmus licencijos.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "prisijungta iš naujo {n}×",
   "report ID": "ataskaitos ID",
   "running on other computers on your account": "veikiantys kituose jūsų paskyros kompiuteriuose",
-  "running…": "vykdoma…",
   "same as the user": "kaip naudotojo",
   "saved with {v}": "įrašyta su {v}",
   "sent to visitors": "išsiųsta lankytojams",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Į konteinerius perduoti USB įrenginiai.",
   "Lists and text": "Sąrašai ir tekstas",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Pasirinkite viso pločio lentelę, atveriančią elementus atskirame puslapyje, arba nuolatinį padalintą rodinį.",
-  "Rows open in a full page": "Eilutės atveriamos visame puslapyje"
+  "Rows open in a full page": "Eilutės atveriamos visame puslapyje",
+  "Interactive shell in {name}.": "Interaktyvus apvalkalas konteineryje {name}.",
+  "Shell exited": "Apvalkalas baigė darbą",
+  "Reconnect": "Prisijungti iš naujo"
 }

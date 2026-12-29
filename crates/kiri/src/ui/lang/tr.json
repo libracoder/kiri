@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP'si",
   "Collapse all": "Tümünü daralt",
   "Command": "Komut",
-  "Command to run in the container": "Konteynerde çalıştırılacak komut",
   "Completed": "Tamamlandı",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Bunu {project} Compose projesi oluşturdu: {cmd} compose dosyasındakini geri getirir, bu yüzden orada da değiştirin.",
   "Compose services answer at {addr}.": "Compose servisleri şu adreste yanıt verir: {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Çalışıyor: hiçbir şey çalışmadığında kendiliğinden dinlenir, kullandığınızda uyanır.",
   "Running: {cmd}": "Çalışıyor: {cmd}",
   "Runs": "Çalıştırılan",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Her komutu {name} içinde {sh} ile çalıştırır; {cd} korunur. ↑ ve ↓ ile önceki komutlar arasında gezinin.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Burada, Mac'inizde Kiri'deki imaj kopyası üzerinde çalışır; hiçbir şey yüklenmez.",
   "Runs your containers": "Konteynerlerinizi çalıştırır",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server, sa hesabı için güçlü bir parola ve lisansı kabul edilmeden başlamaz.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× yeniden bağlandı",
   "report ID": "rapor kimliği",
   "running on other computers on your account": "hesabınızdaki diğer bilgisayarlarda çalışıyor",
-  "running…": "çalışıyor…",
   "same as the user": "kullanıcıyla aynı",
   "saved with {v}": "şununla kaydedildi: {v}",
   "sent to visitors": "ziyaretçilere gönderilen",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Konteynerlere aktarılan USB aygıtları.",
   "Lists and text": "Listeler ve metin",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Öğeleri kendi sayfasında açan tam genişlikli bir tablo veya kalıcı bölünmüş görünüm seçin.",
-  "Rows open in a full page": "Satırlar tam sayfada açılır"
+  "Rows open in a full page": "Satırlar tam sayfada açılır",
+  "Interactive shell in {name}.": "{name} içinde etkileşimli kabuk.",
+  "Shell exited": "Kabuk kapandı",
+  "Reconnect": "Yeniden bağlan"
 }

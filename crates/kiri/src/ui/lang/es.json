@@ -194,7 +194,6 @@
   "Cluster IP": "IP del clúster",
   "Collapse all": "Contraer todo",
   "Command": "Comando",
-  "Command to run in the container": "Comando que ejecutar en el contenedor",
   "Completed": "Completado",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Lo creó el proyecto de Compose {project}: {cmd} restaura lo que dice el archivo compose, así que cámbialo también allí.",
   "Compose services answer at {addr}.": "Los servicios de Compose responden en {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "En marcha: descansa solo cuando no hay nada en marcha y despierta cuando lo usas.",
   "Running: {cmd}": "Ejecutando: {cmd}",
   "Runs": "Ejecuta",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Ejecuta cada comando con {sh} en {name}; {cd} se mantiene. ↑ y ↓ recorren los comandos anteriores.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Se ejecuta aquí, en tu Mac, sobre la copia de la imagen de Kiri; no se sube nada.",
   "Runs your containers": "Ejecuta tus contenedores",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server no se iniciará sin una contraseña segura para su cuenta sa y su licencia aceptada.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "reconectado {n}×",
   "report ID": "ID del informe",
   "running on other computers on your account": "en marcha en otros equipos de tu cuenta",
-  "running…": "en marcha…",
   "same as the user": "igual que el usuario",
   "saved with {v}": "guardado con {v}",
   "sent to visitors": "enviado a los visitantes",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Dispositivos USB pasados a los contenedores.",
   "Lists and text": "Listas y texto",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Elige una tabla de ancho completo que abra cada elemento en su propia página, o una vista dividida permanente.",
-  "Rows open in a full page": "Las filas se abren en una página completa"
+  "Rows open in a full page": "Las filas se abren en una página completa",
+  "Interactive shell in {name}.": "Shell interactivo en {name}.",
+  "Shell exited": "El shell ha finalizado",
+  "Reconnect": "Reconectar"
 }

@@ -194,7 +194,6 @@
   "Cluster IP": "ክላስተር IP",
   "Collapse all": "ሁሉንም ሰብስብ",
   "Command": "ትዕዛዝ",
-  "Command to run in the container": "በኮንቴይነሩ ውስጥ የሚሄድ ትዕዛዝ",
   "Completed": "ተጠናቋል",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "የCompose ፕሮጀክት {project} ነው የሠራው፤ {cmd} የcompose ፋይሉ የሚለውን መልሶ ያስቀምጣል፣ ስለዚህ እዚያም ይቀይሩት።",
   "Compose services answer at {addr}.": "የCompose ሰርቪሶች በ{addr} ምላሽ ይሰጣሉ።",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "እየሠራ ነው፦ ምንም ነገር በማይሠራበት ጊዜ በራሱ ያርፋል፣ ሲጠቀሙበት ደግሞ ይነቃል።",
   "Running: {cmd}": "በማሄድ ላይ፦ {cmd}",
   "Runs": "ሩጫዎች",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "እያንዳንዱን ትዕዛዝ በ{name} ውስጥ በ{sh} ያሄዳል፤ {cd} ይቀጥላል። ↑ እና ↓ በቀደሙ ትዕዛዞች ውስጥ ያልፋሉ።",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "እዚሁ በMacዎ ላይ በKiri የኢሜጁ ቅጂ ላይ ይሠራል፤ ምንም አይሰቀልም።",
   "Runs your containers": "ኮንቴይነሮችዎን ያሄዳል",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server ለsa መለያው ጠንካራ የይለፍ ቃል ሳይኖር እና ፈቃዱ ሳይቀበል አይጀምርም።",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× እንደገና ተገናኝቷል",
   "report ID": "የሪፖርት ID",
   "running on other computers on your account": "በመለያዎ ላይ ባሉ ሌሎች ኮምፒውተሮች ላይ እየሠራ ነው",
-  "running…": "በማሄድ ላይ…",
   "same as the user": "ከተጠቃሚው ጋር ተመሳሳይ",
   "saved with {v}": "በ{v} ተቀምጧል",
   "sent to visitors": "ወደ ጎብኚዎች የተላከ",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "ወደ ኮንቴይነሮች የተላለፉ የUSB መሣሪያዎች።",
   "Lists and text": "ዝርዝሮች እና ጽሑፍ",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "ንጥሎችን በራሳቸው ገጽ የሚከፍት ሙሉ-ስፋት ሰንጠረዥ፣ ወይም ቋሚ የተከፈለ እይታ ይምረጡ።",
-  "Rows open in a full page": "ረድፎች በሙሉ ገጽ ይከፈታሉ"
+  "Rows open in a full page": "ረድፎች በሙሉ ገጽ ይከፈታሉ",
+  "Interactive shell in {name}.": "በ{name} ውስጥ መስተጋብራዊ ሼል።",
+  "Shell exited": "ሼሉ ወጥቷል",
+  "Reconnect": "እንደገና አገናኝ"
 }

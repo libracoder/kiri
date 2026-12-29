@@ -109,5 +109,10 @@ t("zoom dropdown scales the window in 5% steps and saves", () => {
   eq(document.querySelector("#pref-scale").ssb.querySelector(".ssv").textContent, "105%", "button label");
 });
 
-t("the terminal keeps its own size", () => eq(probe("term") && (() => { const w = document.createElement("div"); w.className = "term"; w.innerHTML = '<div class="console"></div>'; document.body.append(w); const px = getComputedStyle(w.firstChild).fontSize; w.remove(); return px; })(), "12px", "terminal"));
+t("the terminal keeps its own size", () => {
+  show("containers");
+  openDetail("a1");
+  setTab("terminal");
+  eq(ct.term?.options.fontSize, 12, "terminal");
+});
 report(R);

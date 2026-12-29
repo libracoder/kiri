@@ -194,7 +194,6 @@
   "Cluster IP": "Fürt IP",
   "Collapse all": "Összes összecsukása",
   "Command": "Parancs",
-  "Command to run in the container": "A konténerben futtatandó parancs",
   "Completed": "Befejezve",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Ez a Compose-projekt hozta létre: {project}. Ez a parancs visszaállítja, amit a compose fájl ír: {cmd}, ezért ott is módosítsd.",
   "Compose services answer at {addr}.": "A Compose-szolgáltatások itt válaszolnak: {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Fut: magától pihen, ha semmi sem fut, és felébred, amikor használod.",
   "Running: {cmd}": "Fut: {cmd}",
   "Runs": "Futások",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Minden parancsot ezzel futtat: {sh}, itt: {name}; a {cd} megmarad. A ↑ és ↓ a korábbi parancsok között lépked.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Itt, a Maceden fut a Kiri image-másolatán; semmi sem töltődik fel.",
   "Runs your containers": "Futtatja a konténereidet",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "Az SQL Server nem indul el erős sa-fiókjelszó és elfogadott licenc nélkül.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× újracsatlakozott",
   "report ID": "jelentésazonosító",
   "running on other computers on your account": "a fiókodhoz tartozó más gépeken fut",
-  "running…": "fut…",
   "same as the user": "ugyanaz, mint a felhasználó",
   "saved with {v}": "mentve ezzel: {v}",
   "sent to visitors": "a látogatóknak küldve",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Konténerekhez átadott USB-eszközök.",
   "Lists and text": "Listák és szöveg",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Válassz teljes szélességű táblázatot, amely külön oldalon nyitja meg az elemeket, vagy állandó osztott nézetet.",
-  "Rows open in a full page": "A sorok teljes oldalon nyílnak meg"
+  "Rows open in a full page": "A sorok teljes oldalon nyílnak meg",
+  "Interactive shell in {name}.": "Interaktív parancsértelmező itt: {name}.",
+  "Shell exited": "A parancsértelmező kilépett",
+  "Reconnect": "Újracsatlakozás"
 }

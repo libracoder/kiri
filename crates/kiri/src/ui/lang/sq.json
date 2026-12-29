@@ -194,7 +194,6 @@
   "Cluster IP": "IP e klasterit",
   "Collapse all": "Palos të gjitha",
   "Command": "Komanda",
-  "Command to run in the container": "Komanda për t’u ekzekutuar në kontejner",
   "Completed": "Përfunduar",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Projekti Compose {project} e krijoi: {cmd} rikthen atë që thotë skedari compose, ndaj ndryshojeni edhe aty.",
   "Compose services answer at {addr}.": "Shërbimet Compose përgjigjen në {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Në punë: pushon vetë kur s’ka asgjë në punë dhe zgjohet kur e përdorni.",
   "Running: {cmd}": "Po ekzekutohet: {cmd}",
   "Runs": "Ekzekutimet",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Ekzekuton çdo komandë me {sh} në {name}; {cd} ruhet. ↑ dhe ↓ kalojnë nëpër komandat e mëparshme.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Ekzekutohet këtu në Mac-un tuaj mbi kopjen e imazhit në Kiri; asgjë nuk ngarkohet.",
   "Runs your containers": "Ekzekuton kontejnerët tuaj",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server nuk niset pa një fjalëkalim të fortë për llogarinë e tij sa dhe pa pranuar licencën.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "rilidhur {n}×",
   "report ID": "ID-në e raportit",
   "running on other computers on your account": "në punë në kompjuterë të tjerë të llogarisë suaj",
-  "running…": "po ekzekutohet…",
   "same as the user": "njësoj si përdoruesi",
   "saved with {v}": "ruajtur me {v}",
   "sent to visitors": "dërguar te vizitorët",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Pajisje USB të kaluara te kontejnerët.",
   "Lists and text": "Listat dhe teksti",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Zgjidh një tabelë me gjerësi të plotë që hap artikujt në faqen e tyre, ose një pamje të ndarë të përhershme.",
-  "Rows open in a full page": "Rreshtat hapen në një faqe të plotë"
+  "Rows open in a full page": "Rreshtat hapen në një faqe të plotë",
+  "Interactive shell in {name}.": "Shell interaktiv në {name}.",
+  "Shell exited": "Shell-i u mbyll",
+  "Reconnect": "Rilidhu"
 }

@@ -194,7 +194,6 @@
   "Cluster IP": "IP العنقود",
   "Collapse all": "طي الكل",
   "Command": "الأمر",
-  "Command to run in the container": "الأمر المراد تشغيله في الحاوية",
   "Completed": "اكتمل",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "أنشأها مشروع Compose {project}: يعيد {cmd} ما ينص عليه ملف compose، لذا أجرِ التغيير هناك أيضًا.",
   "Compose services answer at {addr}.": "خدمات Compose تستجيب على {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "يعمل: يخمل تلقائيًا عندما لا يعمل شيء ويستيقظ عند استخدامه.",
   "Running: {cmd}": "جارٍ التشغيل: {cmd}",
   "Runs": "أمر التشغيل",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "يشغّل كل أمر عبر {sh} في {name}؛ ويبقى مفعول {cd} بين الأوامر. ↑ و ↓ للتنقل بين الأوامر السابقة.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "يعمل هنا على الـ Mac، على نسخة الصورة الموجودة في Kiri؛ ولا يُرفع أي شيء.",
   "Runs your containers": "يشغّل حاوياتك",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "لن يبدأ SQL Server دون كلمة مرور قوية لحساب sa ودون قبول ترخيصه.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "أُعيد الاتصال {n}×",
   "report ID": "ID التقرير",
   "running on other computers on your account": "تعمل على أجهزة كمبيوتر أخرى في حسابك",
-  "running…": "جارٍ التشغيل…",
   "same as the user": "مثل المستخدم",
   "saved with {v}": "حُفظ باستخدام {v}",
   "sent to visitors": "مرسَل إلى الزوار",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "أجهزة USB الممرّرة إلى الحاويات.",
   "Lists and text": "القوائم والنص",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "اختر جدولاً بعرض كامل يفتح العناصر في صفحتها الخاصة، أو عرضاً مقسّماً ثابتاً.",
-  "Rows open in a full page": "تُفتح الصفوف في صفحة كاملة"
+  "Rows open in a full page": "تُفتح الصفوف في صفحة كاملة",
+  "Interactive shell in {name}.": "صدفة تفاعلية في {name}.",
+  "Shell exited": "انتهت الصدفة",
+  "Reconnect": "إعادة الاتصال"
 }

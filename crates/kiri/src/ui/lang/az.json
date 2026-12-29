@@ -194,7 +194,6 @@
   "Cluster IP": "Klaster IP-si",
   "Collapse all": "Hamısını yığ",
   "Command": "Əmr",
-  "Command to run in the container": "Konteynerdə icra olunacaq əmr",
   "Completed": "Tamamlandı",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Bunu {project} Compose layihəsi yaradıb: {cmd} əmri compose faylında yazılanları geri qaytarır, ona görə də dəyişikliyi orada da edin.",
   "Compose services answer at {addr}.": "Compose xidmətləri {addr} ünvanında cavab verir.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "İşləyir: heç nə işləmədikdə avtomatik yuxu rejiminə keçir, istifadə etdikdə yenidən işə düşür.",
   "Running: {cmd}": "İşləyir: {cmd}",
   "Runs": "İcra olunan",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Hər əmri {name} daxilində {sh} ilə icra edir; {cd} qorunur. ↑ və ↓ əvvəlki əmrlər arasında keçid edir.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Birbaşa Mac-ınızda Kiri-dəki imic nüsxəsini yoxlayır; heç nə göndərilmir.",
   "Runs your containers": "Konteynerlərinizi işlədir",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "sa hesabı üçün güclü şifrə təyin edilmədən və lisenziyası qəbul olunmadan SQL Server işə düşməyəcək.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× yenidən qoşuldu",
   "report ID": "hesabat ID-si",
   "running on other computers on your account": "hesabınızdakı digər kompüterlərdə işləyir",
-  "running…": "işləyir…",
   "same as the user": "istifadəçi ilə eyni",
   "saved with {v}": "{v} ilə saxlanıldı",
   "sent to visitors": "ziyarətçilərə göndərilən",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Konteynerlərə ötürülən USB cihazları.",
   "Lists and text": "Siyahılar və mətn",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Elementləri öz səhifəsində açan tam enli cədvəl və ya daimi bölünmüş görünüş seçin.",
-  "Rows open in a full page": "Sətirlər tam səhifədə açılır"
+  "Rows open in a full page": "Sətirlər tam səhifədə açılır",
+  "Interactive shell in {name}.": "{name} daxilində interaktiv qabıq.",
+  "Shell exited": "Qabıq bağlandı",
+  "Reconnect": "Yenidən qoşul"
 }

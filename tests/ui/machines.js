@@ -297,6 +297,47 @@ t("machines are separated from Containers and open detail tabs", () => {
   }
   mach.pending.delete("dev");
 
+  // Non-setup machine failure while on Overview closes an active terminal session,
+  // and losing the backing container closes it even when m.id is empty.
+  document.querySelector('[data-m="tab"][data-tab="terminal"]').click();
+  if (!ct.sid || ct.containerId !== "m1") throw new Error("expected active machine terminal on m1");
+  document.querySelector('[data-m="tab"][data-tab="overview"]').click();
+  const closesBeforeFail = sent.filter((x) => x.cmd === "cterm" && x.name === "close").length;
+  kiri.on({ type: "machinefail", name: "dev", s: "Could not start", what: "dev failed", why: "boom" });
+  const closesAfterFail = sent.filter((x) => x.cmd === "cterm" && x.name === "close").length;
+  if (closesAfterFail <= closesBeforeFail || ct.sid || ct.containerId) {
+    throw new Error("machinefail on Overview must close active machine terminal");
+  }
+  mach.pending.delete("dev");
+  render();
+  document.querySelector('[data-m="tab"][data-tab="terminal"]').click();
+  if (!ct.sid || ct.containerId !== "m1") throw new Error("expected terminal to reopen after clearing fail");
+  document.querySelector('[data-m="tab"][data-tab="overview"]').click();
+  mach.pending.set("dev", { name: "dev", distro: "ubuntu", image: "ubuntu:24.04", state: "creating", busy: "Creating..." });
+  const closesBeforeGone = sent.filter((x) => x.cmd === "cterm" && x.name === "close").length;
+  kiri.on({
+    type: "lists",
+    containers: [
+      { Id: "a1", Names: ["/web"], Image: "nginx:alpine", State: "running", Status: "Up 2 hours", Created: Date.now() / 1000 - 7200, Ports: [], Labels: {} },
+      { Id: "m2", Names: ["/machine-tiny"], Image: "alpine:3.22", State: "exited", Status: "Exited (0) 2 hours ago", Created: Date.now() / 1000 - 14400, Ports: [], Labels: { "dev.kiri.machine": "tiny", "dev.kiri.machine.distro": "alpine", "dev.kiri.machine.home": "host" } },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  const closesAfterGone = sent.filter((x) => x.cmd === "cterm" && x.name === "close").length;
+  if (closesAfterGone <= closesBeforeGone || ct.sid || ct.containerId) {
+    throw new Error("disappeared backing container must close active machine terminal");
+  }
+  mach.pending.delete("dev");
+  kiri.on({
+    type: "lists",
+    containers: [
+      { Id: "a1", Names: ["/web"], Image: "nginx:alpine", State: "running", Status: "Up 2 hours", Created: Date.now() / 1000 - 7200, Ports: [], Labels: {} },
+      { Id: "m1", Names: ["/machine-dev"], Image: "ubuntu:24.04", State: "running", Status: "Up 3 hours", Created: Date.now() / 1000 - 10800, Ports: [{ PublicPort: 3000, PrivatePort: 3000, Type: "tcp" }], Labels: { "dev.kiri.machine": "dev", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local", "dev.kiri.machine.systemd": "1" } },
+      { Id: "m2", Names: ["/machine-tiny"], Image: "alpine:3.22", State: "exited", Status: "Exited (0) 2 hours ago", Created: Date.now() / 1000 - 14400, Ports: [], Labels: { "dev.kiri.machine": "tiny", "dev.kiri.machine.distro": "alpine", "dev.kiri.machine.home": "host" } },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+
   // Port-conflict and network-not-found start errors must NOT be classified as missing folder/drive
   eq(mClassifyStartErr("Bind for 127.0.0.1:3000 failed: port is already allocated", "dev").kind, "other", "port conflict not drive");
   eq(mClassifyStartErr("network mynet not found", "dev").kind, "other", "network not found not drive");
@@ -319,16 +360,19 @@ t("machines are separated from Containers and open detail tabs", () => {
     if (!document.querySelector(".mhost-warn")?.textContent.includes("shared live here")) {
       throw new Error("Terminal tab must show host-home danger warning");
     }
-    const mOut = document.getElementById("term-out");
+    const mOpen = sent.filter((s) => s.type === "cterm" && s.name === "open").pop();
+    if (!mOpen || mOpen.value?.container !== "m2" || !mOpen.value?.login) {
+      throw new Error("machine terminal did not open interactive login cterm session");
+    }
     const mContent = document.getElementById("content");
-    mOut.textContent = Array.from({ length: 120 }, (_, i) => `line-${i}`).join("\n");
+    const mText = Array.from({ length: 120 }, (_, i) => `line-${i}`).join("\r\n") + "\r\n";
+    kiri.on({ type: "cterm", ev: "data", id: mOpen.id, b64: btoa(mText) });
     if (mContent.scrollHeight > mContent.clientHeight + 1) {
       throw new Error(`machine terminal overflowed outer #content (${mContent.scrollHeight} > ${mContent.clientHeight})`);
     }
-    if (termEl.scrollHeight <= termEl.clientHeight) {
-      throw new Error(`machine terminal did not scroll internally (${termEl.scrollHeight} <= ${termEl.clientHeight})`);
+    if (!ct.term || !termEl.querySelector(".xterm")) {
+      throw new Error("machine terminal did not mount xterm.js");
     }
-    mOut.textContent = "";
     mach.tab = "settings"; render();
     kiri.on({
       type: "inspect",

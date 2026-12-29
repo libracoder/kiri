@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP",
   "Collapse all": "Strni vse",
   "Command": "Ukaz",
-  "Command to run in the container": "Ukaz za zagon v kontejnerju",
   "Completed": "Dokončano",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Ustvaril ga je projekt Compose {project}: {cmd} vrne tisto, kar piše v datoteki compose, zato ga spremenite tudi tam.",
   "Compose services answer at {addr}.": "Storitve Compose odgovarjajo na {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Teče: sam počiva, ko nič ne teče, in se zbudi, ko ga uporabite.",
   "Running: {cmd}": "Izvajanje: {cmd}",
   "Runs": "Zagoni",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Vsak ukaz zažene z {sh} v {name}; {cd} se ohrani. ↑ in ↓ se pomikata po prejšnjih ukazih.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Teče tukaj na vašem Macu na Kirijevi kopiji slike; nič se ne naloži.",
   "Runs your containers": "Poganja vaše kontejnerje",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server se ne bo zagnal brez močnega gesla za račun sa in sprejete licence.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "ponovne povezave: {n}×",
   "report ID": "ID poročila",
   "running on other computers on your account": "teče na drugih računalnikih v vašem računu",
-  "running…": "izvajanje …",
   "same as the user": "enako kot uporabnik",
   "saved with {v}": "shranjeno z {v}",
   "sent to visitors": "poslano obiskovalcem",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Naprave USB, posredovane v vsebnike.",
   "Lists and text": "Seznami in besedilo",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Izberite tabelo čez celotno širino, ki odpre elemente na lastni strani, ali stalni razdeljeni pogled.",
-  "Rows open in a full page": "Vrstice se odprejo na celotni strani"
+  "Rows open in a full page": "Vrstice se odprejo na celotni strani",
+  "Interactive shell in {name}.": "Interaktivna lupina v {name}.",
+  "Shell exited": "Lupina se je končala",
+  "Reconnect": "Znova poveži"
 }

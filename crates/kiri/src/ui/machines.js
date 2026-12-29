@@ -604,7 +604,10 @@ function machClose() {
 }
 
 function mBindDetail(m, tab) {
-  if (!m.container) return;
+  if (!m.container) {
+    closeDetail();
+    return;
+  }
   const c = m.container;
   const name = c.Names[0].replace(/^\//, "");
   const execUser = !WIN && mach.info.user && mach.info.user !== "root" ? mach.info.user : "";
@@ -612,18 +615,13 @@ function mBindDetail(m, tab) {
   const execHome = mGuestHome(m);
   if (ui.detail?.id !== c.Id) {
     closeDetail();
-    let history = termHistories.get(c.Id);
-    if (!history) { history = []; termHistories.set(c.Id, history); }
     ui.detail = {
       id: c.Id, name, tab, info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
       execUser, execUid, execHome,
-      term: { history, at: history.length, user: "", host: "", cwd: "", probed: false, follow: true },
       files: { path: execHome, entries: null, selected: null, preview: null },
       stats: [],
     };
     logEl.textContent = ""; logEl._shown = 0;
-    termEl.querySelector("#term-out").textContent = "";
-    termEl.querySelector("#term-in").value = "";
     ui.partial = { false: "", true: "" }; ui.logN = 0;
     statsEl.innerHTML = "";
     send("inspect", { id: c.Id });
@@ -672,8 +670,7 @@ function openMachine(name, tab = "overview", opts = {}) {
   const host = wantFull ? el : pane;
   if (host) host.scrollTop = 0;
   if (tab === "terminal" && m.state === "running") {
-    scrollTermToPrompt();
-    setTimeout(() => { scrollTermToPrompt(); $("term-in")?.focus(); }, 0);
+    requestAnimationFrame(() => { ctFit(); ct.term?.focus(); });
   }
 }
 
@@ -689,6 +686,7 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
   const a = (k) => `data-m="${k}" data-n="${esc(m.name)}"`;
   if (m.container && ui.detail?.id !== m.id) mBindDetail(m, mach.tab);
   else if (m.container && ui.detail?.id === m.id) ui.detail.name = m.cname;
+  else if (!m.container && ui.detail) closeDetail();
   if (!inDrawer) {
     setHTML($("title"), `<span class="crumb"><button data-m="back">Machines</button><span aria-hidden="true">›</span><span>${esc(m.name)}</span></span>`);
     $("ltabs").hidden = true;
@@ -716,7 +714,10 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
     morphBefore(content, body, head);
   }
 
-  if (m.fail && !m.setupWarn && mach.tab !== "logs" && mach.tab !== "settings") {
+  const failClosed = Boolean(m.fail && !m.setupWarn);
+  if ((!up || !m.container || failClosed) && ct.containerId && (ct.containerId === m.id || !m.container)) ctClose(true);
+
+  if (failClosed && mach.tab !== "logs" && mach.tab !== "settings") {
     body.innerHTML = mWhy(m);
     return;
   }
@@ -756,6 +757,7 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
     }
   } else if (mach.tab === "terminal") {
     if (!up || !m.container) {
+      if (ct.containerId === m.id) ctClose(true);
       body.dataset.mtab = "terminal-off";
       body.innerHTML = mOff(m);
       return;
@@ -763,7 +765,7 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
     const hostWarn = m.home === "host" && !WIN
       ? `<div class="mhost-warn" role="alert">Your ${mComputer()}'s home folder (<code>~</code>) is shared live here. Changing or deleting files in <code>~</code> changes them on your ${mComputer()}.</div>`
       : "";
-    const toolbar = `${warnBanner}${hostWarn}<div class="logbar"><span class="muted">A shell in ${esc(m.name)}. Commands run inside the machine; cd carries over.</span><span style="flex:1"></span>${btn("Open in Terminal", `data-m="extterm" data-n="${esc(m.name)}"`, "primary")}</div>`;
+    const toolbar = `${warnBanner}${hostWarn}<div class="logbar"><span class="muted">Interactive shell in ${esc(m.name)}.</span><span style="flex:1"></span>${btn("Open in Terminal", `data-m="extterm" data-n="${esc(m.name)}"`, "primary")}</div>`;
     const keep = body.dataset.mtab === "terminal" && termEl.parentNode === body && body._warn === (warnBanner + hostWarn);
     if (!keep) {
       body.dataset.mtab = "terminal";
@@ -771,8 +773,7 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
       body.innerHTML = toolbar;
       body.append(termEl);
     }
-    setPrompt();
-    probePrompt();
+    ctEnsure(ui.detail, { login: true });
   } else if (mach.tab === "files") {
     if (!up || !m.container) {
       body.dataset.mtab = "files-off";

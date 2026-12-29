@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 #[path = "../../kiri/src/ui/termwire.rs"]
-mod termwire;
+pub(crate) mod termwire;
 use termwire::Shell;
 
 pub use termwire::{COPY_MAX, paste as paste_event, web_link};

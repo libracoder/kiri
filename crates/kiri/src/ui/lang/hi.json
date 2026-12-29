@@ -194,7 +194,6 @@
   "Cluster IP": "क्लस्टर IP",
   "Collapse all": "सब समेटें",
   "Command": "कमांड",
-  "Command to run in the container": "कंटेनर में चलाने के लिए कमांड",
   "Completed": "पूरा हुआ",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose प्रोजेक्ट {project} ने इसे बनाया: {cmd} वही वापस लाता है जो compose फ़ाइल कहती है, इसलिए वहाँ भी बदलें।",
   "Compose services answer at {addr}.": "Compose सर्विस {addr} पर जवाब देती हैं।",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "चल रहा है: कुछ न चलने पर यह अपने आप आराम करता है और उपयोग करने पर जाग जाता है।",
   "Running: {cmd}": "चल रहा है: {cmd}",
   "Runs": "रन",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "हर कमांड {name} में {sh} के साथ चलती है; {cd} आगे भी बना रहता है। ↑ और ↓ से पिछली कमांड पर जाएँ।",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "यहाँ आपके Mac पर Kiri की इमेज कॉपी पर चलता है; कुछ अपलोड नहीं होता।",
   "Runs your containers": "आपके कंटेनर चलाता है",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server अपने sa खाते के मज़बूत पासवर्ड और स्वीकार किए गए लाइसेंस के बिना शुरू नहीं होगा।",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× फिर से कनेक्ट हुआ",
   "report ID": "रिपोर्ट ID",
   "running on other computers on your account": "आपके खाते के दूसरे कंप्यूटर पर चल रहे",
-  "running…": "चल रहा है…",
   "same as the user": "उपयोगकर्ता जैसा ही",
   "saved with {v}": "{v} के साथ सेव किया गया",
   "sent to visitors": "विज़िटर को भेजा गया",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "कंटेनरों में पास किए गए USB डिवाइस।",
   "Lists and text": "सूचियाँ और टेक्स्ट",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "ऐसी पूर्ण-चौड़ाई तालिका चुनें जो आइटम को उनके अपने पृष्ठ पर खोले, या स्थायी विभाजित दृश्य चुनें।",
-  "Rows open in a full page": "पंक्तियाँ पूरे पृष्ठ में खुलती हैं"
+  "Rows open in a full page": "पंक्तियाँ पूरे पृष्ठ में खुलती हैं",
+  "Interactive shell in {name}.": "{name} में इंटरैक्टिव शेल।",
+  "Shell exited": "शेल बंद हो गया",
+  "Reconnect": "पुनः कनेक्ट करें"
 }

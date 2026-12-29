@@ -194,7 +194,6 @@
   "Cluster IP": "集群 IP",
   "Collapse all": "全部折叠",
   "Command": "命令",
-  "Command to run in the container": "要在容器中运行的命令",
   "Completed": "已完成",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "它由 Compose 项目 {project} 创建：{cmd} 会恢复 compose 文件中的设置，所以也请在那里修改。",
   "Compose services answer at {addr}.": "Compose 服务可通过 {addr} 访问。",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "运行中：无任务时自动休眠，使用时自动唤醒。",
   "Running: {cmd}": "运行中：{cmd}",
   "Runs": "运行",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "在 {name} 中用 {sh} 运行每条命令；{cd} 会延续到下一条。用 ↑ 和 ↓ 浏览之前的命令。",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "在你的 Mac 本地针对 Kiri 中的镜像副本运行，不会上传任何内容。",
   "Runs your containers": "运行你的容器",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server 需要为 sa 账户设置强密码并接受其许可协议才能启动。",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "已重连 {n} 次",
   "report ID": "报告 ID",
   "running on other computers on your account": "在你账号下的其他电脑上运行",
-  "running…": "正在运行…",
   "same as the user": "与用户名相同",
   "saved with {v}": "通过 {v} 保存",
   "sent to visitors": "发送给访客",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "直通到容器的 USB 设备。",
   "Lists and text": "列表与文字",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "选择点击项目后在新页面打开的全宽表格，或常驻分栏视图。",
-  "Rows open in a full page": "点击行将在完整页面打开"
+  "Rows open in a full page": "点击行将在完整页面打开",
+  "Interactive shell in {name}.": "{name} 中的交互式 Shell。",
+  "Shell exited": "Shell 已退出",
+  "Reconnect": "重新连接"
 }

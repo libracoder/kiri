@@ -1,87 +1,78 @@
 // parity: macos windows linux
+// Interactive container terminal: native PTY keys (Tab, arrows, Escape),
+// multi-line paste confirmation, shell exit, and reconnect.
 const results = [];
 const test = (name, fn) => { try { fn(); results.push("PASS " + name); } catch (e) { results.push("FAIL " + name + ": " + e.message); } };
 const check = (ok, message) => { if (!ok) throw new Error(message); };
+const decode = (b64) => new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+const cterms = (name) => sent.filter((s) => s.type === "cterm" && s.name === name);
 const container = { Id: "redis", Names: ["/redis"], Image: "redis:alpine", State: "running", Ports: [] };
 kiri.on({ type: "lists", containers: [container], images: [], volumes: [], networks: [] });
 show("containers");
 openDetail(container.Id);
 setTab("terminal");
 setTimeout(() => {
-  const input = document.getElementById("term-in");
-  const execs = () => sent.filter((m) => m.cmd === "exec");
-  const tab = (value) => {
-    input.value = value;
-    input.focus();
-    input.setSelectionRange(value.length, value.length);
-    const n = execs().length;
-    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
-    return execs().length > n ? execs().at(-1).path : null;
-  };
-  const answer = (cmd, lines, code = 0) => kiri.on({ type: "exec", id: container.Id, cmd, code, output: lines.map((l) => l + "\r\n").join("") });
-  const complete = (value, lines, code) => { const cmd = tab(value); check(cmd, "Tab asked the container nothing"); answer(cmd, lines, code); return input.value; };
-  const is = (got, want) => check(got === want, `got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+  const ta = ct.term?.textarea;
+  check(ta, "xterm textarea not mounted");
+  ct.term.focus();
 
-  test("Tab completes a file, a folder and a command", () => {
-    is(complete("cat /etc/hostn", ["/etc/hostname "]), "cat /etc/hostname ");
-    is(complete("ls /us", ["/usr/"]), "ls /usr/");
-    is(complete("ls | gre", ["grep ", "grep "]), "ls | grep ");
+  test("Tab, arrows, and Escape go straight to the PTY for native shell completion and editors", () => {
+    const sendKey = (opts) => {
+      const before = cterms("input").length;
+      ta.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...opts }));
+      check(cterms("input").length > before, `key ${opts.key} sent no input`);
+      return decode(cterms("input").at(-1).value);
+    };
+    check(sendKey({ key: "Tab", code: "Tab", keyCode: 9 }) === "\t", "Tab did not send \\t");
+    check(sendKey({ key: "ArrowUp", code: "ArrowUp", keyCode: 38 }) === "\x1b[A", "ArrowUp did not send CSI A");
+    check(sendKey({ key: "ArrowDown", code: "ArrowDown", keyCode: 40 }) === "\x1b[B", "ArrowDown did not send CSI B");
+    check(sendKey({ key: "Escape", code: "Escape", keyCode: 27 }) === "\x1b", "Escape did not send ESC");
+    check(ui.detail?.id === container.Id, "Escape closed the detail view");
   });
-  test("Tab stops where the matches part, then lists them", () => {
-    is(complete("cat /etc/ho", ["/etc/hostname ", "/etc/hosts "]), "cat /etc/host");
-    is(complete("cat Fo", ["Foo ", "Foo Bar "]), "cat Foo");
-    const n = document.querySelectorAll("#term-out .body").length;
-    is(complete("cat /etc/host", ["/etc/hostname ", "/etc/hosts "]), "cat /etc/host");
-    const bodies = document.querySelectorAll("#term-out .body");
-    check(bodies.length === n + 1, "the matches were not listed");
-    is(bodies[n].textContent, "/etc/hostname\n/etc/hosts");
+
+  test("single-line paste sends straight to PTY; multi-line paste (LF or CR) asks first and Cancel+Enter cancels", () => {
+    const sid = ct.sid;
+    const before1 = cterms("input").length;
+    kiri.on({ type: "term", ev: "paste", id: `ct:${sid}`, text: "sudo apt install -y nodejs" });
+    check(!termEl.querySelector(".htask") && cterms("input").length === before1 + 1, "single-line paste failed");
+    check(decode(cterms("input").at(-1).value) === "sudo apt install -y nodejs", "single-line paste text mismatch");
+
+    // Stale paste targeting an old session must be ignored.
+    const beforeStale = cterms("input").length;
+    kiri.on({ type: "term", ev: "paste", id: "ct:stale999", text: "rm -rf /" });
+    check(cterms("input").length === beforeStale && !termEl.querySelector(".htask"), "stale session paste was not ignored");
+
+    // Bare CR separator triggers multi-line confirmation, and pressing Enter on Cancel must not paste.
+    const beforeCr = cterms("input").length;
+    kiri.on({ type: "term", ev: "paste", id: `ct:${sid}`, text: "echo one\recho two" });
+    const askCr = termEl.querySelector(".htask");
+    check(askCr && /Paste 2 lines/.test(askCr.textContent), "CR-only multi-line paste did not prompt");
+    const cancelBtn = askCr.querySelector('[data-htask="no"]');
+    cancelBtn.focus();
+    cancelBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    check(cterms("input").length === beforeCr, "Enter on focused Cancel button pasted commands");
+    cancelBtn.click();
+    check(!termEl.querySelector(".htask") && cterms("input").length === beforeCr, "Cancel button did not close dialog");
+
+    const before2 = cterms("input").length;
+    kiri.on({ type: "term", ev: "paste", id: `ct:${sid}`, text: "echo one\necho two\n" });
+    const ask = termEl.querySelector(".htask");
+    check(ask && /Paste 2 lines/.test(ask.textContent), "multi-line paste did not prompt");
+    check(cterms("input").length === before2, "multi-line paste sent before confirmation");
+    ask.querySelector('[data-htask="yes"]').click();
+    check(cterms("input").length === before2 + 1 && decode(cterms("input").at(-1).value).includes("echo one\recho two"), "confirmed paste not delivered");
   });
-  test("a name the shell would read otherwise is escaped, and goes back unescaped", () => {
-    is(complete("cat my", ["my $(id).txt "]), "cat my\\ \\$\\(id\\).txt ");
-    check(tab("cat my\\ f").includes("p='my f'"), "the escaped space was not read back");
-    is(complete("cat it\\'", ["it's "]), "cat it\\'s ");
+
+  test("shell exit handles null exit code and offers Reconnect which opens a fresh cterm session", () => {
+    const oldSid = ct.sid;
+    const opensBefore = cterms("open").length;
+    kiri.on({ type: "cterm", ev: "exit", id: oldSid, code: null });
+    check(ct.exited, "ct.exited not set");
+    const btn = termEl.querySelector("[data-ctreconnect]");
+    check(btn, "Reconnect button missing after shell exit");
+    btn.click();
+    check(cterms("open").length === opensBefore + 1 && ct.sid !== oldSid && !ct.exited, "Reconnect did not open a new session");
   });
-  test("a word with a quote or $ in it asks nothing", () => {
-    for (const line of ["cat 'a", "cat $HO", "", 'cat "my f', "echo 'a; gr"]) check(tab(line) === null, `Tab asked about ${line}`);
-    check(tab("cat 'a b' it\\'s f"), "Tab asked nothing after quotes that were closed");
-  });
-  test("an answer for a line since changed, or a failed one, changes nothing", () => {
-    const cmd = tab("cat a");
-    input.value = "cat b";
-    answer(cmd, ["abc "]);
-    is(input.value, "cat b");
-    is(complete("cat a", ["abc "], 126), "cat a");
-  });
-  test("a late answer does not bring back the folder it was asked in", () => {
-    const cmd = tab("cat a");
-    check(!cmd.includes("$PWD"), "the completion reports a folder");
-    kiri.on({ type: "exec", id: container.Id, cmd: "cd /tmp", code: 0, output: "\n\x1eroot\x1fredis\x1f/tmp" });
-    answer(cmd, ["abc "]);
-    is(ui.detail.term.cwd, "/tmp");
-  });
-  test("a name with the prompt's marker in it is only a name", () => {
-    const { user, host, cwd } = ui.detail.term;
-    complete("cat a", ["a\x1emallory\x1fh\x1f/x "]);
-    complete("cat a", ["a\x1eb "]);
-    is(JSON.stringify([ui.detail.term.user, ui.detail.term.host, ui.detail.term.cwd]), JSON.stringify([user, host, cwd]));
-  });
-  test("half an emoji is never filled in", () => {
-    is(complete("cat a", ["a\u{1F600} ", "a\u{1F601} "]), "cat a");
-  });
-  test("overlapping Tab completions do not leak into output or corrupt the prompt", () => {
-    const { user, host, cwd } = ui.detail.term;
-    const beforeOut = document.querySelectorAll("#term-out .body").length;
-    const cmd1 = tab("cat a");
-    const cmd2 = tab("cat ab");
-    check(cmd1 && cmd2 && cmd1 !== cmd2, "two distinct Tab requests");
-    // Late reply for the superseded first Tab, containing a fake PS1 marker.
-    answer(cmd1, ["a\x1emallory\x1fh\x1f/pwn "]);
-    is(input.value, "cat ab");
-    is(document.querySelectorAll("#term-out .body").length, beforeOut);
-    is(JSON.stringify([ui.detail.term.user, ui.detail.term.host, ui.detail.term.cwd]), JSON.stringify([user, host, cwd]));
-    // The second Tab still completes normally.
-    answer(cmd2, ["abc.txt "]);
-    is(input.value, "cat abc.txt ");
-  });
+
   report(results);
-}, 20);
+}, 30);

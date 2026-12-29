@@ -1190,6 +1190,7 @@ fn trf(en: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> String {
 /// asks for what it needs again when it next loads.
 fn page_gone() {
     term::handle("closeall", "", &serde_json::Value::Null, emit);
+    detail::cterm_close_all();
     detail::stop_logs();
     detail::stop_stats();
     k8s::stop_logs();
@@ -4610,11 +4611,8 @@ fn handle_with(
             detail::stop_stats();
             Ok(())
         }
-        "exec" => {
-            let user = msg.value.get("user").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            let uid = msg.value.get("uid").and_then(serde_json::Value::as_u64).and_then(|u| u32::try_from(u).ok());
-            let home = msg.value.get("home").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            detail::exec(msg.id, msg.path, user, uid, home);
+        "cterm" => {
+            detail::cterm_handle(&msg.name, &msg.id, &msg.value);
             Ok(())
         }
         "terminal" => {

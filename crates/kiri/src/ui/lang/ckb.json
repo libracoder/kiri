@@ -194,7 +194,6 @@
   "Cluster IP": "IP ی کلەستەر",
   "Collapse all": "داخستنی هەموو",
   "Command": "فەرمان",
-  "Command to run in the container": "فەرمان بۆ کارپێکردن لە کۆنتەینەرەکەدا",
   "Completed": "تەواو بوو",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "پرۆژەی Compose {project} دروستی کرد: {cmd} ئەوەی فایلی compose دەیڵێت دەگەڕێنێتەوە، بۆیە لەوێش بیگۆڕە.",
   "Compose services answer at {addr}.": "خزمەتگوزارییەکانی Compose لەسەر {addr} وەڵام دەدەنەوە.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "کاردەکات: کاتێک هیچ کارناکات خۆی دەحەسێتەوە و کاتێک بەکاری دەهێنیت هەڵدەستێت.",
   "Running: {cmd}": "کارپێکردن: {cmd}",
   "Runs": "فەرمانی کارپێکردن",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "هەر فەرمانێک بە {sh} لە {name} دا کاردەخات؛ {cd} دەمێنێتەوە. ↑ و ↓ بە فەرمانە پێشووەکاندا دەڕۆن.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "لێرە لەسەر Mac ەکەت بەرامبەر کۆپیی Kiri ی ئیمەیجەکە کاردەکات؛ هیچ شتێک بارناکرێت.",
   "Runs your containers": "کۆنتەینەرەکانت کاردەخات",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server بەبێ وشەی نهێنیی بەهێز بۆ هەژماری sa و ڕەزامەندی لەسەر مۆڵەتەکەی دەست پێناکات.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× دووبارە پەیوەست بووەوە",
   "report ID": "ID ی ڕاپۆرت",
   "running on other computers on your account": "لەسەر کۆمپیوتەرەکانی تری هەژمارەکەت کاردەکەن",
-  "running…": "کارپێکردن…",
   "same as the user": "وەک بەکارهێنەرەکە",
   "saved with {v}": "بە {v} پاشەکەوت کراوە",
   "sent to visitors": "نێردراو بۆ سەردانکەران",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "ئامێرەکانی USB کە دەدرێن بە کۆنتەینەرەکان.",
   "Lists and text": "لیست و دەق",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "خشتەیەکی پڕپانی هەڵبژێرە کە بڕگەکان لە پەڕەی تایبەت بە خۆیان دەکاتەوە، یان دیمەنی دابەشکراوی جێگیر.",
-  "Rows open in a full page": "ڕیزەکان لە پەڕەی تەواودا دەکرێنەوە"
+  "Rows open in a full page": "ڕیزەکان لە پەڕەی تەواودا دەکرێنەوە",
+  "Interactive shell in {name}.": "شێڵی کارلێککار لە {name}.",
+  "Shell exited": "شێڵ داخرا",
+  "Reconnect": "پەیوەندی ببەستەرەوە"
 }

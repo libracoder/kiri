@@ -194,7 +194,6 @@
   "Cluster IP": "Кластер IP мекенжайы",
   "Collapse all": "Барлығын жию",
   "Command": "Команда",
-  "Command to run in the container": "Контейнерде орындалатын команда",
   "Completed": "Аяқталды",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Оны {project} Compose жобасы жасаған: {cmd} compose файлында жазылғанды қайтарады, сондықтан оны сол жерде де өзгертіңіз.",
   "Compose services answer at {addr}.": "Compose қызметтері {addr} мекенжайында жауап береді.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Жұмыс істеп тұр: ештеңе іске қосылмағанда өздігінен ұйықтап, пайдаланғанда оянады.",
   "Running: {cmd}": "Орындалуда: {cmd}",
   "Runs": "Іске қосады",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Әр команданы {name} ішінде {sh} арқылы орындайды; {cd} сақталады. ↑ және ↓ алдыңғы командаларды ақтарады.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Осы жерде, Mac-та Kiri-дегі образ көшірмесіне қарсы орындалады; ештеңе жүктелмейді.",
   "Runs your containers": "Контейнерлеріңізді іске қосады",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server sa тіркелгісінің күшті құпиясөзінсіз және лицензиясы қабылданбайынша іске қосылмайды.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "қайта қосылу: {n}",
   "report ID": "есеп ID-і",
   "running on other computers on your account": "тіркелгіңіздегі басқа компьютерлерде жұмыс істеп тұр",
-  "running…": "орындалуда…",
   "same as the user": "пайдаланушыныкіндей",
   "saved with {v}": "{v} арқылы сақталған",
   "sent to visitors": "келушілерге жіберілді",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Контейнерлерге берілген USB құрылғылары.",
   "Lists and text": "Тізімдер және мәтін",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Элементтерді жеке бетте ашатын толық енді кестені немесе тұрақты бөлінген көріністі таңдаңыз.",
-  "Rows open in a full page": "Жолдар толық бетте ашылады"
+  "Rows open in a full page": "Жолдар толық бетте ашылады",
+  "Interactive shell in {name}.": "{name} ішіндегі интерактивті қабық.",
+  "Shell exited": "Қабық аяқталды",
+  "Reconnect": "Қайта қосылу"
 }

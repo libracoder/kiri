@@ -214,7 +214,7 @@ impl Pipe {
             return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32));
         }
         // SAFETY: the OVERLAPPED outlives the call, which overlapped() waits on.
-        match overlapped(self.h, |ov| unsafe { ConnectNamedPipe(self.h, ov) }) {
+        match overlapped(self.h, &self.aborted, |ov| unsafe { ConnectNamedPipe(self.h, ov) }) {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => Ok(()),
             r => r.map(drop),
         }
@@ -232,7 +232,7 @@ impl Pipe {
         }
         let len = buf.len().min(u32::MAX as usize) as u32;
         // SAFETY: buf is valid for len bytes until overlapped() returns.
-        match overlapped_within(self.h, timeout, |ov| unsafe { ReadFile(self.h, buf.as_mut_ptr(), len, ptr::null_mut(), ov) }) {
+        match overlapped_within(self.h, &self.aborted, timeout, |ov| unsafe { ReadFile(self.h, buf.as_mut_ptr(), len, ptr::null_mut(), ov) }) {
             // The rest of a longer message comes with the next read.
             Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA as i32) => Ok(buf.len()),
             r => r.map(|n| n as usize),
@@ -241,14 +241,30 @@ impl Pipe {
 
     /// Writes `data` as one message; an empty one tells the client EOF.
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
+        self.write_within(data, None)
+    }
+
+    /// `write`, giving up (`TimedOut`) when the write does not finish within `timeout`.
+    pub fn write_within(&self, data: &[u8], timeout: Option<std::time::Duration>) -> io::Result<()> {
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut rest = data;
         loop {
             if self.is_aborted() {
                 return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32));
             }
+            let rem = match deadline {
+                Some(d) => {
+                    let r = d.saturating_duration_since(std::time::Instant::now());
+                    if r.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "Kiri did not accept input in time"));
+                    }
+                    Some(r.max(std::time::Duration::from_millis(1)))
+                }
+                None => None,
+            };
             let len = rest.len().min(u32::MAX as usize) as u32;
-            // SAFETY: rest is valid for len bytes until overlapped() returns.
-            let n = overlapped(self.h, |ov| unsafe { WriteFile(self.h, rest.as_ptr(), len, ptr::null_mut(), ov) })? as usize;
+            // SAFETY: rest is valid for len bytes until overlapped_within() returns.
+            let n = overlapped_within(self.h, &self.aborted, rem, |ov| unsafe { WriteFile(self.h, rest.as_ptr(), len, ptr::null_mut(), ov) })? as usize;
             rest = &rest[n..];
             if rest.is_empty() {
                 return Ok(());
@@ -304,13 +320,13 @@ impl Drop for Pipe {
 }
 
 /// Starts an overlapped call and waits for it, with an event of its own.
-fn overlapped(h: HANDLE, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
-    overlapped_within(h, None, call)
+fn overlapped(h: HANDLE, aborted: &AtomicBool, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
+    overlapped_within(h, aborted, None, call)
 }
 
 /// `overlapped`, cancelling the call when it has not completed within
-/// `timeout` (then TimedOut).
-fn overlapped_within(h: HANDLE, timeout: Option<std::time::Duration>, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
+/// `timeout` (then TimedOut) or if `abort()` raced with starting the I/O.
+fn overlapped_within(h: HANDLE, aborted: &AtomicBool, timeout: Option<std::time::Duration>, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
     // SAFETY: a manual-reset, unnamed event, closed below.
     let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     if event == 0 {
@@ -324,7 +340,10 @@ fn overlapped_within(h: HANDLE, timeout: Option<std::time::Duration>, call: impl
         let started = call(&mut ov) != 0 || matches!(GetLastError(), ERROR_IO_PENDING | ERROR_MORE_DATA);
         let mut n = 0u32;
         let mut timed_out = false;
-        if started && let Some(t) = timeout {
+        if started && aborted.load(Ordering::SeqCst) {
+            // `abort()` ran after the pre-check and before `call(&mut ov)` registered the IRP.
+            CancelIoEx(h, &ov);
+        } else if started && let Some(t) = timeout {
             let ms = t.as_millis().min(u32::MAX as u128 - 1) as u32;
             if WaitForSingleObject(event, ms) == WAIT_TIMEOUT {
                 timed_out = true;
@@ -336,7 +355,11 @@ fn overlapped_within(h: HANDLE, timeout: Option<std::time::Duration>, call: impl
             Err(io::Error::last_os_error())
         } else if GetOverlappedResult(h, &ov, &mut n, 1) == 0 {
             let e = io::Error::last_os_error();
-            if timed_out { Err(io::Error::new(io::ErrorKind::TimedOut, "Kiri did not answer in time")) } else { Err(e) }
+            if timed_out && e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Kiri did not answer in time"))
+            } else {
+                Err(e)
+            }
         } else {
             Ok(n)
         }

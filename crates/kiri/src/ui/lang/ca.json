@@ -194,7 +194,6 @@
   "Cluster IP": "IP del clúster",
   "Collapse all": "Replega-ho tot",
   "Command": "Ordre",
-  "Command to run in the container": "Ordre que s'executarà al contenidor",
   "Completed": "Completat",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "El va crear el projecte de Compose {project}: {cmd} restaura el que diu el fitxer compose, així que canvia-ho també allà.",
   "Compose services answer at {addr}.": "Els serveis de Compose responen a {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "En execució: reposa sol quan no s'executa res i es desperta quan el fas servir.",
   "Running: {cmd}": "En execució: {cmd}",
   "Runs": "Execucions",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Executa cada ordre amb {sh} a {name}; {cd} es manté. ↑ i ↓ recorren les ordres anteriors.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "S'executa aquí al Mac amb la còpia de la imatge de Kiri; no es puja res.",
   "Runs your containers": "Executa els teus contenidors",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server no s'iniciarà sense una contrasenya segura per al compte sa i sense haver-ne acceptat la llicència.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "reconnectat {n}×",
   "report ID": "ID de l'informe",
   "running on other computers on your account": "s'executa en altres ordinadors del teu compte",
-  "running…": "executant…",
   "same as the user": "igual que l'usuari",
   "saved with {v}": "desat amb {v}",
   "sent to visitors": "enviat als visitants",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Dispositius USB passats als contenidors.",
   "Lists and text": "Llistes i text",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Tria una taula d'amplada completa que obri els elements a la seva pròpia pàgina, o una vista dividida fixa.",
-  "Rows open in a full page": "Les files s'obren en una pàgina completa"
+  "Rows open in a full page": "Les files s'obren en una pàgina completa",
+  "Interactive shell in {name}.": "Intèrpret d'ordres interactiu a {name}.",
+  "Shell exited": "La sessió ha acabat",
+  "Reconnect": "Torna a connectar"
 }

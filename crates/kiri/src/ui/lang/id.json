@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP",
   "Collapse all": "Ciutkan semua",
   "Command": "Perintah",
-  "Command to run in the container": "Perintah yang dijalankan di kontainer",
   "Completed": "Selesai",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Proyek Compose {project} yang membuatnya: {cmd} mengembalikan apa yang tertulis di file compose, jadi ubah juga di sana.",
   "Compose services answer at {addr}.": "Service Compose merespons di {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Berjalan: beristirahat sendiri saat tidak ada yang berjalan dan bangun saat Anda memakainya.",
   "Running: {cmd}": "Menjalankan: {cmd}",
   "Runs": "Menjalankan",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Menjalankan setiap perintah dengan {sh} di {name}; {cd} tetap berlaku. ↑ dan ↓ menelusuri perintah sebelumnya.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Berjalan di sini, di Mac Anda, terhadap salinan image milik Kiri; tidak ada yang diunggah.",
   "Runs your containers": "Menjalankan kontainer Anda",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server tidak akan dimulai tanpa kata sandi yang kuat untuk akun sa-nya, dan lisensinya diterima.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "terhubung ulang {n}×",
   "report ID": "ID laporan",
   "running on other computers on your account": "berjalan di komputer lain di akun Anda",
-  "running…": "berjalan…",
   "same as the user": "sama dengan pengguna",
   "saved with {v}": "disimpan dengan {v}",
   "sent to visitors": "dikirim ke pengunjung",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Perangkat USB yang diteruskan ke kontainer.",
   "Lists and text": "Daftar dan teks",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Pilih tabel lebar penuh yang membuka item di halamannya sendiri, atau tampilan bagi permanen.",
-  "Rows open in a full page": "Baris terbuka di halaman penuh"
+  "Rows open in a full page": "Baris terbuka di halaman penuh",
+  "Interactive shell in {name}.": "Shell interaktif di {name}.",
+  "Shell exited": "Shell keluar",
+  "Reconnect": "Sambungkan ulang"
 }

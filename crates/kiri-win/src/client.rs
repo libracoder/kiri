@@ -7,9 +7,13 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -737,21 +741,10 @@ pub fn exec(container: &str, cmd: &[&str]) -> io::Result<(i64, String)> {
 /// container and dropping the upgraded pipe before inspecting `/exec/{id}/json`.
 #[cfg(windows)]
 pub fn exec_stream(container: &str, cmd: &[&str], on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
-    exec_stream_as(container, cmd, None, None, &[], on_chunk)
-}
-
-#[cfg(windows)]
-pub fn exec_stream_as(
-    container: &str,
-    cmd: &[&str],
-    user: Option<&str>,
-    working_dir: Option<&str>,
-    env: &[String],
-    mut on_chunk: impl FnMut(&[u8]),
-) -> io::Result<(i64, String)> {
-    let mut e = exec_start_as(container, cmd, user, working_dir, env, false)?;
+    let mut e = exec_start_as(container, cmd, None, None, &[], false)?;
     let id = e.id.clone();
     let mut out = Vec::new();
+    let mut on_chunk = on_chunk;
     loop {
         let buf = e.fill_buf()?;
         if buf.is_empty() {
@@ -765,6 +758,247 @@ pub fn exec_stream_as(
     drop(e);
     let code = get(&format!("/exec/{id}/json"))?["ExitCode"].as_i64().unwrap_or(-1);
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
+}
+
+/// Validates a container or exec identifier before placing it into an HTTP path.
+#[cfg(windows)]
+pub(crate) fn valid_api_id(s: &str) -> io::Result<()> {
+    if s.is_empty()
+        || s.len() > 256
+        || s.contains("..")
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid container or exec id"));
+    }
+    Ok(())
+}
+
+/// An attached interactive exec session on its own overlapped named pipe.
+#[cfg(windows)]
+pub struct InteractiveExec {
+    id: String,
+    initial: Vec<u8>,
+    pipe: Arc<Pipe>,
+}
+
+#[cfg(windows)]
+impl InteractiveExec {
+    pub fn split(self) -> (String, Vec<u8>, Arc<Pipe>) {
+        (self.id, self.initial, self.pipe)
+    }
+}
+
+/// Pipe wrapper that enforces one shared handshake deadline across writes and
+/// reads, and tightens that deadline once `cancelled` is set so a hung daemon
+/// cannot block shutdown while a healthy daemon still finishes upgrading.
+#[cfg(windows)]
+struct DeadlinePipe<'a> {
+    pipe: Arc<Pipe>,
+    deadline: Instant,
+    cancelled: &'a AtomicBool,
+    cancel_deadline: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl<'a> DeadlinePipe<'a> {
+    fn new(pipe: Arc<Pipe>, timeout: Duration, cancelled: &'a AtomicBool) -> Self {
+        Self { pipe, deadline: Instant::now() + timeout, cancelled, cancel_deadline: None }
+    }
+
+    fn effective_deadline(&mut self) -> Instant {
+        if self.cancelled.load(Ordering::SeqCst) && self.cancel_deadline.is_none() {
+            self.cancel_deadline = Some(Instant::now() + Duration::from_secs(2));
+        }
+        self.cancel_deadline.map_or(self.deadline, |c| self.deadline.min(c))
+    }
+
+    fn slice(&mut self) -> io::Result<Duration> {
+        let rem = self.effective_deadline().saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+        }
+        Ok(rem.min(Duration::from_millis(100)).max(Duration::from_millis(1)))
+    }
+}
+
+#[cfg(windows)]
+impl Read for DeadlinePipe<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let slice = self.slice()?;
+            match self.pipe.read_client(buf, Some(slice)) {
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    if Instant::now() >= self.effective_deadline() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Write for DeadlinePipe<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let slice = self.slice()?;
+            match self.pipe.write_within(buf, Some(slice)) {
+                Ok(()) => return Ok(buf.len()),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    if Instant::now() >= self.effective_deadline() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Starts an interactive PTY exec session (`AttachStdin: true`, `Tty: true`)
+/// in a running container with initial `ConsoleSize: [rows, cols]`.
+/// `on_connect` receives `(exec_id, pipe)` before the HTTP upgrade handshake
+/// begins so callers can record them before starting `/exec/{id}/start`.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn exec_interactive(
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    working_dir: Option<&str>,
+    env: &[String],
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+    on_connect: impl FnOnce(&str, Arc<Pipe>) -> bool,
+) -> io::Result<InteractiveExec> {
+    valid_api_id(container)?;
+    let cols = cols.clamp(2, 1000);
+    let rows = rows.clamp(1, 1000);
+    let mut spec = serde_json::json!({
+        "Cmd": cmd,
+        "AttachStdin": true,
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": true,
+        "ConsoleSize": [rows, cols],
+    });
+    if let Some(u) = user.filter(|s| !s.is_empty()) {
+        spec["User"] = serde_json::json!(u);
+    }
+    if let Some(d) = working_dir.filter(|s| !s.is_empty()) {
+        spec["WorkingDir"] = serde_json::json!(d);
+    }
+    if !env.is_empty() {
+        spec["Env"] = serde_json::json!(env);
+    }
+    let created = request_with("POST", &format!("/containers/{container}/exec"), Some(&spec), false)?;
+    if !created.ok() {
+        return Err(io::Error::other(created.error()));
+    }
+    let id = created.json()["Id"].as_str().unwrap_or_default().to_owned();
+    valid_api_id(&id)?;
+    let pipe = connect()?;
+    if !on_connect(&id, pipe.clone()) {
+        pipe.abort();
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "session closed"));
+    }
+    let mut s = DeadlinePipe::new(pipe.clone(), Duration::from_secs(15), cancelled);
+    let body = format!(r#"{{"Detach":false,"Tty":true,"ConsoleSize":[{rows},{cols}]}}"#);
+    let req = format!(
+        "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes())?;
+    let mut reader = BufReader::new(s);
+    let (status, len, chunked) = head(&mut reader)?;
+    if status != 101 && status != 200 {
+        const MAX_ERR_BODY: usize = 64 << 10;
+        let body = if chunked {
+            read_chunked_capped(&mut reader, MAX_ERR_BODY)
+        } else {
+            let mut body = Vec::new();
+            let _ = (&mut reader).take(len.unwrap_or(0).min(MAX_ERR_BODY) as u64).read_to_end(&mut body);
+            body
+        };
+        return Err(io::Error::other(format!("exec: {}", Response { status, body }.error())));
+    }
+    let initial = reader.buffer().to_vec();
+    Ok(InteractiveExec { id, initial, pipe })
+}
+
+/// Resizes an interactive exec session's PTY (`POST /exec/{id}/resize`).
+#[cfg(windows)]
+pub fn exec_resize(exec_id: &str, cols: u16, rows: u16) -> io::Result<()> {
+    valid_api_id(exec_id)?;
+    let cols = cols.clamp(2, 1000);
+    let rows = rows.clamp(1, 1000);
+    let r = request_with("POST", &format!("/exec/{exec_id}/resize?h={rows}&w={cols}"), None, false)?;
+    if r.ok() { Ok(()) } else { Err(io::Error::other(r.error())) }
+}
+
+/// Returns whether an exec session is still reported as running.
+#[cfg(windows)]
+pub fn exec_running(exec_id: &str) -> bool {
+    if valid_api_id(exec_id).is_err() {
+        return false;
+    }
+    get(&format!("/exec/{exec_id}/json"))
+        .ok()
+        .is_some_and(|v| v["Running"].as_bool() == Some(true))
+}
+
+/// Sends `signal` (`HUP` or `KILL`) to a container-namespace shell process group.
+#[cfg(windows)]
+pub fn exec_signal_pid(container: &str, pid: u32, signal: &str, user: Option<&str>) {
+    if pid <= 1 || !matches!(signal, "HUP" | "KILL") || valid_api_id(container).is_err() {
+        return;
+    }
+    let pid_s = pid.to_string();
+    let script = format!("kill -{signal} -\"$1\" \"$1\" 2>/dev/null || kill -{signal} \"$1\" 2>/dev/null || true");
+    let _ = exec_start_as(container, &["sh", "-c", &script, "--", &pid_s], user, None, &[], true).map(|mut e| {
+        let mut sink = [0u8; 256];
+        while e.read(&mut sink).unwrap_or(0) > 0 {}
+    });
+}
+
+/// Fallback reaper when a session closes before its PID marker arrives: signals
+/// any container process whose `/proc/<pid>/environ` carries `KIRI_CTERM_SID=<token>`.
+#[cfg(windows)]
+pub fn exec_signal_token(container: &str, token: &str, signal: &str, user: Option<&str>) {
+    if token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !matches!(signal, "HUP" | "KILL")
+        || valid_api_id(container).is_err()
+    {
+        return;
+    }
+    let script = format!(
+        "nl='\n'; for f in /proc/[0-9]*/environ; do p=${{f#/proc/}}; p=${{p%/environ}}; [ \"$p\" = \"$$\" ] || [ \"$p\" -le 1 ] 2>/dev/null && continue; case \"${{nl}}$(tr '\\0' '\\n' < \"$f\" 2>/dev/null)${{nl}}\" in *\"${{nl}}KIRI_CTERM_SID=$1${{nl}}\"*) kill -{signal} -\"$p\" \"$p\" 2>/dev/null || kill -{signal} \"$p\" 2>/dev/null || true ;; esac; done"
+    );
+    let _ = exec_start_as(container, &["sh", "-c", &script, "--", token], user, None, &[], true).map(|mut e| {
+        let mut sink = [0u8; 256];
+        while e.read(&mut sink).unwrap_or(0) > 0 {}
+    });
+}
+
+/// Reads an exited exec session's exit code (`GET /exec/{id}/json`), if available.
+#[cfg(windows)]
+pub fn exec_exit_code(exec_id: &str) -> Option<i32> {
+    valid_api_id(exec_id).ok()?;
+    let v = get(&format!("/exec/{exec_id}/json")).ok()?;
+    if v["Running"].as_bool() == Some(true) {
+        return None;
+    }
+    v["ExitCode"].as_i64().and_then(|c| i32::try_from(c).ok())
 }
 
 #[cfg(test)]

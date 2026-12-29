@@ -194,7 +194,6 @@
   "Cluster IP": "IP کلاستر",
   "Collapse all": "جمع کردن همه",
   "Command": "فرمان",
-  "Command to run in the container": "فرمانی که در کانتینر اجرا شود",
   "Completed": "کامل شد",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "پروژهٔ Compose {project} آن را ساخته است: {cmd} آنچه را فایل compose می‌گوید برمی‌گرداند، پس آنجا هم تغییرش دهید.",
   "Compose services answer at {addr}.": "سرویس‌های Compose روی {addr} پاسخ می‌دهند.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "در حال اجرا: وقتی چیزی اجرا نمی‌شود خودش استراحت می‌کند و با استفادهٔ شما بیدار می‌شود.",
   "Running: {cmd}": "در حال اجرا: {cmd}",
   "Runs": "دستور اجرا",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "هر فرمان را با {sh} در {name} اجرا می‌کند؛ {cd} حفظ می‌شود. ↑ و ↓ فرمان‌های قبلی را مرور می‌کنند.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "همین‌جا روی Mac شما روی نسخهٔ ایمیج در Kiri اجرا می‌شود؛ چیزی بارگذاری نمی‌شود.",
   "Runs your containers": "کانتینرهای شما را اجرا می‌کند",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server بدون گذرواژهٔ قوی برای حساب sa و پذیرش مجوز آن شروع نمی‌شود.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× دوباره متصل شد",
   "report ID": "شناسهٔ گزارش",
   "running on other computers on your account": "در حال اجرا روی رایانه‌های دیگر حساب شما",
-  "running…": "در حال اجرا…",
   "same as the user": "همانند کاربر",
   "saved with {v}": "ذخیره‌شده با {v}",
   "sent to visitors": "فرستاده‌شده به بازدیدکنندگان",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "دستگاه‌های USB متصل‌شده به کانتینرها.",
   "Lists and text": "فهرست‌ها و متن",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "جدولی تمام‌عرض انتخاب کنید که موارد را در صفحهٔ خودشان باز کند، یا نمای تقسیم‌شدهٔ ثابت.",
-  "Rows open in a full page": "ردیف‌ها در صفحهٔ کامل باز می‌شوند"
+  "Rows open in a full page": "ردیف‌ها در صفحهٔ کامل باز می‌شوند",
+  "Interactive shell in {name}.": "پوسته تعاملی در {name}.",
+  "Shell exited": "پوسته بسته شد",
+  "Reconnect": "اتصال دوباره"
 }

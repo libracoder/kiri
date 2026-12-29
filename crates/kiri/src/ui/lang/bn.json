@@ -194,7 +194,6 @@
   "Cluster IP": "ক্লাস্টার IP",
   "Collapse all": "সব গুটিয়ে নিন",
   "Command": "কমান্ড",
-  "Command to run in the container": "কন্টেইনারে চালানোর কমান্ড",
   "Completed": "সম্পন্ন",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose প্রজেক্ট {project} এটি বানিয়েছে: {cmd} compose ফাইলে যা আছে তা ফিরিয়ে আনে, তাই সেখানেও বদলান।",
   "Compose services answer at {addr}.": "Compose সার্ভিসগুলো {addr}-এ সাড়া দেয়।",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "চলছে: কিছু না চললে এটি নিজে থেকেই বিশ্রাম নেয় এবং ব্যবহার করলে জেগে ওঠে।",
   "Running: {cmd}": "চলছে: {cmd}",
   "Runs": "চালানো কমান্ড",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "প্রতিটি কমান্ড {name}-এ {sh} দিয়ে চালায়; {cd} বজায় থাকে। ↑ ও ↓ দিয়ে আগের কমান্ডগুলোতে যাওয়া যায়।",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "এখানে আপনার Mac-এই Kiri-র ইমেজ কপির উপর চলে; কিছুই আপলোড হয় না।",
   "Runs your containers": "আপনার কন্টেইনার চালায়",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "sa অ্যাকাউন্টের শক্তিশালী পাসওয়ার্ড এবং লাইসেন্স গ্রহণ ছাড়া SQL Server চালু হবে না।",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "{n}× আবার সংযুক্ত",
   "report ID": "রিপোর্ট ID",
   "running on other computers on your account": "আপনার অ্যাকাউন্টের অন্য কম্পিউটারে চলছে",
-  "running…": "চলছে…",
   "same as the user": "ইউজারের মতোই",
   "saved with {v}": "{v} দিয়ে সেভ করা",
   "sent to visitors": "ভিজিটরদের কাছে পাঠানো",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "কনটেইনারে যুক্ত করা USB ডিভাইস।",
   "Lists and text": "তালিকা ও লেখা",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "আইটেমগুলো নিজস্ব পৃষ্ঠায় খোলার জন্য পূর্ণ-প্রস্থ টেবিল অথবা স্থায়ী বিভক্ত দৃশ্য বেছে নিন।",
-  "Rows open in a full page": "সারিগুলো পূর্ণ পৃষ্ঠায় খোলে"
+  "Rows open in a full page": "সারিগুলো পূর্ণ পৃষ্ঠায় খোলে",
+  "Interactive shell in {name}.": "{name}-এ ইন্টারেক্টিভ শেল।",
+  "Shell exited": "শেল বন্ধ হয়েছে",
+  "Reconnect": "পুনরায় সংযোগ করুন"
 }

@@ -194,7 +194,6 @@
   "Cluster IP": "IP кластера",
   "Collapse all": "Свернуть все",
   "Command": "Команда",
-  "Command to run in the container": "Команда для запуска в контейнере",
   "Completed": "Завершено",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Создан проектом Compose {project}: {cmd} вернёт всё, как указано в Compose-файле, поэтому внесите изменения и туда.",
   "Compose services answer at {addr}.": "Сервисы Compose доступны по адресу {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Работает: засыпает сам, когда ничего не запущено, и просыпается, когда нужен.",
   "Running: {cmd}": "Работает: {cmd}",
   "Runs": "Запускает",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Каждая команда выполняется через {sh} в {name}; {cd} сохраняется между командами. ↑ и ↓ листают предыдущие команды.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Выполняется здесь, на вашем Mac, по копии образа в Kiri; образ никуда не отправляется.",
   "Runs your containers": "Запускает ваши контейнеры",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server не запустится без надёжного пароля для учётной записи sa и принятия лицензионного соглашения.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "переподключений: {n}",
   "report ID": "ID отчёта",
   "running on other computers on your account": "работают на других компьютерах вашей учётной записи",
-  "running…": "выполняется…",
   "same as the user": "как у пользователя",
   "saved with {v}": "сохранено через {v}",
   "sent to visitors": "отправлено посетителям",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "USB-устройства, проброшенные в контейнеры.",
   "Lists and text": "Списки и текст",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Выберите таблицу на всю ширину, открывающую элементы на отдельной странице, или постоянный раздельный вид.",
-  "Rows open in a full page": "Строки открываются на отдельной странице"
+  "Rows open in a full page": "Строки открываются на отдельной странице",
+  "Interactive shell in {name}.": "Интерактивная оболочка в {name}.",
+  "Shell exited": "Оболочка завершила работу",
+  "Reconnect": "Переподключить"
 }

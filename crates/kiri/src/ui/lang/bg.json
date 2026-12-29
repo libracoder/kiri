@@ -194,7 +194,6 @@
   "Cluster IP": "IP на клъстера",
   "Collapse all": "Свиване на всички",
   "Command": "Команда",
-  "Command to run in the container": "Команда за изпълнение в контейнера",
   "Completed": "Завършено",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Създаден е от Compose проекта {project}: {cmd} връща това, което пише в compose файла, затова го променете и там.",
   "Compose services answer at {addr}.": "Услугите на Compose отговарят на {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Работи: заспива сам, когато нищо не се изпълнява, и се събужда, когато го ползвате.",
   "Running: {cmd}": "Изпълнява се: {cmd}",
   "Runs": "Изпълнява",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Изпълнява всяка команда с {sh} в {name}; {cd} се запазва. ↑ и ↓ преминават през предишните команди.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Изпълнява се тук, на вашия Mac, върху копието на образа в Kiri; нищо не се качва.",
   "Runs your containers": "Изпълнява контейнерите ви",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server няма да се стартира без силна парола за акаунта sa и приет лиценз.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "повторни свързвания: {n}",
   "report ID": "ID на отчета",
   "running on other computers on your account": "работят на други компютри в акаунта ви",
-  "running…": "изпълнява се…",
   "same as the user": "като на потребителя",
   "saved with {v}": "запазено с {v}",
   "sent to visitors": "изпратено на посетителите",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "USB устройства, препратени към контейнери.",
   "Lists and text": "Списъци и текст",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Изберете таблица на цяла ширина, която отваря елементите на отделна страница, или постоянен разделен изглед.",
-  "Rows open in a full page": "Редовете се отварят на цяла страница"
+  "Rows open in a full page": "Редовете се отварят на цяла страница",
+  "Interactive shell in {name}.": "Интерактивна обвивка в {name}.",
+  "Shell exited": "Обвивката приключи",
+  "Reconnect": "Свържи отново"
 }

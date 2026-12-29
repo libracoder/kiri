@@ -194,7 +194,6 @@
   "Cluster IP": "Klynge-IP",
   "Collapse all": "Skjul alle",
   "Command": "Kommando",
-  "Command to run in the container": "Kommando som skal kjøres i containeren",
   "Completed": "Fullført",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Compose-prosjektet {project} laget den: {cmd} setter tilbake det compose-filen sier, så endre det der også.",
   "Compose services answer at {addr}.": "Compose-tjenester svarer på {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Kjører: den hviler av seg selv når ingenting kjører, og våkner når du bruker den.",
   "Running: {cmd}": "Kjører: {cmd}",
   "Runs": "Kjøringer",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Kjører hver kommando med {sh} i {name}; {cd} følger med. ↑ og ↓ blar gjennom tidligere kommandoer.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Kjører her på Mac-en mot Kiris kopi av bildet; ingenting lastes opp.",
   "Runs your containers": "Kjører containerne dine",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server starter ikke uten et sterkt passord for sa-kontoen og godtatt lisens.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "koblet til igjen {n}×",
   "report ID": "rapport-ID",
   "running on other computers on your account": "kjører på andre datamaskiner på kontoen din",
-  "running…": "kjører…",
   "same as the user": "samme som brukeren",
   "saved with {v}": "lagret med {v}",
   "sent to visitors": "sendt til besøkende",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "USB-enheter som sendes videre til containere.",
   "Lists and text": "Lister og tekst",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Velg en tabell i full bredde som åpner elementer på sin egen side, eller en fast delt visning.",
-  "Rows open in a full page": "Rader åpnes på en hel side"
+  "Rows open in a full page": "Rader åpnes på en hel side",
+  "Interactive shell in {name}.": "Interaktivt skall i {name}.",
+  "Shell exited": "Skallet avsluttet",
+  "Reconnect": "Koble til på nytt"
 }

@@ -194,7 +194,6 @@
   "Cluster IP": "Cluster IP",
   "Collapse all": "Σύμπτυξη όλων",
   "Command": "Εντολή",
-  "Command to run in the container": "Εντολή για εκτέλεση στο κοντέινερ",
   "Completed": "Ολοκληρώθηκε",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Το δημιούργησε το έργο Compose {project}: το {cmd} επαναφέρει ό,τι λέει το αρχείο compose, οπότε αλλάξτε το κι εκεί.",
   "Compose services answer at {addr}.": "Οι υπηρεσίες Compose αποκρίνονται στο {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Εκτελείται: ξεκουράζεται μόνο του όταν δεν εκτελείται τίποτα και ξυπνά όταν το χρησιμοποιείτε.",
   "Running: {cmd}": "Εκτέλεση: {cmd}",
   "Runs": "Εκτελέσεις",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Εκτελεί κάθε εντολή με {sh} στο {name}· το {cd} διατηρείται. Τα ↑ και ↓ περνούν από προηγούμενες εντολές.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Εκτελείται εδώ στο Mac σας, στο αντίγραφο της εικόνας του Kiri· τίποτα δεν ανεβαίνει.",
   "Runs your containers": "Εκτελεί τα κοντέινερ σας",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "Ο SQL Server δεν θα ξεκινήσει χωρίς ισχυρό κωδικό για τον λογαριασμό sa και αποδοχή της άδειας χρήσης.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "επανασυνδέθηκε {n}×",
   "report ID": "ID αναφοράς",
   "running on other computers on your account": "εκτελούνται σε άλλους υπολογιστές του λογαριασμού σας",
-  "running…": "εκτελείται…",
   "same as the user": "ίδιος με τον χρήστη",
   "saved with {v}": "αποθηκεύεται με {v}",
   "sent to visitors": "στάλθηκαν σε επισκέπτες",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "Συσκευές USB που προωθούνται σε containers.",
   "Lists and text": "Λίστες και κείμενο",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Επιλέξτε έναν πίνακα πλήρους πλάτους που ανοίγει τα στοιχεία στη δική τους σελίδα ή μια μόνιμη διαιρεμένη προβολή.",
-  "Rows open in a full page": "Οι γραμμές ανοίγουν σε πλήρη σελίδα"
+  "Rows open in a full page": "Οι γραμμές ανοίγουν σε πλήρη σελίδα",
+  "Interactive shell in {name}.": "Διαδραστικό κέλυφος στο {name}.",
+  "Shell exited": "Το κέλυφος τερματίστηκε",
+  "Reconnect": "Επανασύνδεση"
 }

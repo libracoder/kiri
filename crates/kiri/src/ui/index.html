@@ -944,14 +944,12 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .logbar select { height: 30px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: var(--fs) var(--ui-font); }
 .console .hide { display: none; }
 .console .quiet { color: var(--faint); }
-.term .console { font-size: var(--fs); height: auto; min-height: 0; overflow: visible; border: 0; border-radius: 0; background: none; padding: 0; }
-.term .console:empty { display: none; }
-.term .cmd { color: #F2F0EB; }
-.term .ps1 { color: #8FD3FF; white-space: pre; }
-.term .exit { color: var(--faint); }
-/* One full-height console, as in a terminal: the prompt follows the output and the whole thing scrolls. */
-.term { background: #0A0E12; border: 1px solid var(--line); border-radius: 10px; height: calc(100vh - 260px); min-height: 220px; overflow: auto;
-        padding: 10px 12px; cursor: text; }
+/* Full interactive xterm.js terminal for container and machine detail tabs. */
+.term { position: relative; display: flex; flex-direction: column; background: var(--term-bg); border: 1px solid var(--line); border-radius: 10px; height: calc(100vh - 260px); min-height: 220px; overflow: hidden; padding: 8px 6px 8px 10px; cursor: text; }
+.term .ctx { flex: 1; min-height: 0; min-width: 0; padding: 0; overflow: hidden; zoom: var(--ht-unzoom, 1); }
+.term .ctx .xterm { height: 100%; }
+.term .ctx .xterm-viewport { scrollbar-width: thin; }
+.term .ct-exit { position: absolute; inset-inline-end: 12px; bottom: 12px; z-index: 3; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); font: var(--fs) var(--ui-font); box-shadow: 0 8px 24px rgba(0, 0, 0, .24); }
 /* Fit detail Logs and Terminal (Containers and Machines, full page and Split pane) cleanly to the remaining height,
    so the scrollbar stays inside the terminal/log box at normal sizes while staying usable (>= 160px) at 760x480. */
 :is(#content, #dr-pane):has(> :is(#dbody, #mbody) > :is(.term, .console)) { display: flex; flex-direction: column; overflow: auto; }
@@ -961,10 +959,6 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 :is(#content, #dr-pane) > :is(#dbody, #mbody):has(> :is(.term, .console)) { flex: 1 0 auto; min-height: 0; display: flex; flex-direction: column; overflow: visible; }
 :is(#content, #dr-pane) > :is(#dbody, #mbody) > :not(.term, .console) { flex-shrink: 0; }
 :is(#content, #dr-pane) > :is(#dbody, #mbody) > :is(.term, .console) { flex: 1 0 160px; height: auto; min-height: 160px; }
-.term form { display: flex; align-items: center; gap: 8px; }
-.term form { gap: 0; }
-.term form span { color: #8FD3FF; font: var(--fs)/1.55 var(--mono-font); white-space: pre; }
-.term input { flex: 1; background: none; border: 0; outline: none; padding: 0; color: #F2F0EB; font: var(--fs)/1.55 var(--mono-font); }
 .crumbs { display: flex; flex-wrap: wrap; gap: 2px; font: var(--fs-mono) var(--mono-font); }
 .crumbs button { border: 0; background: none; color: var(--blue-light); font: inherit; padding: 2px 3px; cursor: pointer; border-radius: 4px; }
 .crumbs button:hover { background: var(--raised); }
@@ -3383,7 +3377,7 @@ html[dir="rtl"] .ws-split.mode-table .dr-pane { box-shadow: 8px 0 28px rgba(0, 0
 :root[data-look="g"] .settings .tabs button { border-radius: 10px; }
 :root[data-look="g"] main:has(.settings) .toolbar h2 { font-size: var(--fs-head); }
 :root[data-look="g"] main:has(.settings) { padding-top: 12px; }
-/* the top bar's groups: one glass shape each, with short dividers between the buttons on it */
+/* the top bar's groups: one glass shape each */
 :root[data-look="g"] .strip .lights { grid-column: 1; }
 :root[data-look="g"] #rail-toggle { grid-column: 2; }
 :root[data-look="g"] .strip .gap { grid-column: 3; }
@@ -3400,7 +3394,6 @@ html[dir="rtl"] .ws-split.mode-table .dr-pane { box-shadow: 8px 0 28px rgba(0, 0
 :root[data-look="g"] .gfind:focus-within { outline: 2px solid var(--blue-light); outline-offset: 1px; }
 :root[data-look="g"] :is(#nav-back, #nav-fwd, #strip-settings, #tacct, .strip .sb:has(+ #strip-settings)) { position: relative; z-index: 1; width: 37px; height: 34px; margin: 0; border: 0; border-radius: 99px; background: none; box-shadow: none; color: var(--text); opacity: 1; }
 :root[data-look="g"] :is(#nav-back, #nav-fwd, #strip-settings, #tacct, .strip .sb:has(+ #strip-settings)):hover:not(:disabled) { background: var(--raised); }
-:root[data-look="g"] :is(#nav-fwd, #strip-settings, #tacct)::before { content: ""; position: absolute; inset-inline-start: 0; top: 9px; bottom: 9px; width: 1px; background: color-mix(in srgb, var(--text) 17%, transparent); pointer-events: none; }
 :root[data-look="g"] main:has(.settings) .toolbar { position: absolute; top: -52px; inset-inline-start: 104px; height: 52px; padding: 0; pointer-events: none; }
 :root[data-look="g"] body.rail main:has(.settings) .toolbar { inset-inline-start: 160px; }
 /* icon tiles as in the Mac's own Settings: flat, so only the icon has colour; a selected row leaves its icon as it was */
@@ -4181,6 +4174,16 @@ document.addEventListener("contextmenu", (ev) => {
     ].join(""));
     return;
   }
+  if (ev.target.closest?.(".term .ctx, .term .xterm") && ct.term) {
+    const selected = ct.term.getSelection() || "";
+    ctxTarget = { kind: "cterm", text: selected };
+    const tk = WIN || LINUX ? "Ctrl+Shift+" : "⌘";
+    openAppCtx(ev, [
+      ctxItem("copy", tr("Copy"), `${tk}C`, !selected),
+      ctxItem("paste", tr("Paste"), `${tk}V`, Boolean(ct.exited)),
+    ].join(""));
+    return;
+  }
   const selected = String(getSelection());
   if (!selected.trim()) { hideAppCtx(); return; }
   ctxTarget = { kind: "selection", text: selected };
@@ -4195,12 +4198,14 @@ appCtxEl.addEventListener("click", (ev) => {
   if (!t) return;
   if (act === "copy") {
     if (t.kind === "term") htCopy(t.pane);
+    else if (t.kind === "cterm") ctCopy();
     else if (t.text) send("term", { name: "copy", value: t.text });
   } else if (act === "cut" && t.kind === "field" && t.writable && t.text) {
     send("term", { name: "copy", value: t.text });
     replaceFieldText(t.el, "", t.start, t.end, t.hasRange);
   } else if (act === "paste") {
     if (t.kind === "term") send("term", { name: "paste", id: t.pane.id });
+    else if (t.kind === "cterm" && ct.sid) send("term", { name: "paste", id: `ct:${ct.sid}` });
     else if (t.kind === "field" && t.writable) { ctxPasteField = t.el; send("term", { name: "paste", id: "__field" }); }
   } else if (act === "selectall" && t.kind === "field") {
     t.el.focus();
@@ -4597,22 +4602,189 @@ function makeLogConsole() {
 const logEl = makeLogConsole();
 const termEl = document.createElement("div");
 termEl.className = "term";
-termEl.innerHTML = `<div class="console" id="term-out" tabindex="0"></div>
-  <form id="term-form"><span>$</span><input id="term-in" spellcheck="false" autocomplete="off" aria-label="${tr("Command to run in the container")}"></form>`;
-// A click on the console's empty space types at the prompt, unless text is being selected.
-termEl.addEventListener("click", () => { if (!getSelection().toString()) termEl.querySelector("#term-in").focus(); });
-const termAtBottom = () => termEl.scrollHeight - termEl.scrollTop - termEl.clientHeight < 32;
-termEl.addEventListener("scroll", () => { if (ui.detail?.term) ui.detail.term.follow = termAtBottom(); });
-function scrollTermToPrompt() {
-  if (ui.detail?.term) ui.detail.term.follow = true;
-  termEl.scrollTop = termEl.scrollHeight;
-  const host = (ui.drawer && !ui.drawer.full) ? $("dr-pane") : $("content"), form = termEl.querySelector("#term-form");
-  if (host && form && host.contains(form)) {
-    const cr = host.getBoundingClientRect(), fr = form.getBoundingClientRect();
-    if (fr.bottom > cr.bottom) host.scrollTop += fr.bottom - cr.bottom + 12;
-    else if (fr.top < cr.top) host.scrollTop -= cr.top - fr.top + 12;
+termEl.innerHTML = `<div class="ctx"></div>`;
+const CT_PAGE = Math.random().toString(36).slice(2, 6) || "p";
+var ct = { n: 0, sid: null, containerId: null, login: false, term: null, fit: null, opened: false, exited: false };
+const ctHasFocus = () => termEl.isConnected && termEl.contains(document.activeElement);
+function ctFit() {
+  if (!ct.term || !termEl.isConnected || !termEl.offsetWidth || !termEl.offsetHeight) return;
+  try { ct.fit.fit(); } catch { return; }
+  const screen = termEl.querySelector(".xterm-screen");
+  const host = termEl.querySelector(".ctx");
+  if (screen && host && ct.term.rows > 2) {
+    const hr = host.getBoundingClientRect(), sr = screen.getBoundingClientRect();
+    if (sr.bottom > hr.bottom + 0.5) {
+      const cellH = sr.height / ct.term.rows;
+      if (cellH > 0) {
+        const drop = Math.ceil((sr.bottom - hr.bottom) / cellH);
+        if (drop > 0 && ct.term.rows - drop >= 2) ct.term.resize(ct.term.cols, ct.term.rows - drop);
+      }
+    }
   }
 }
+let ctFitQueued = false;
+function ctQueueFit() {
+  if (ctFitQueued) return;
+  ctFitQueued = true;
+  requestAnimationFrame(() => { ctFitQueued = false; ctFit(); });
+}
+new ResizeObserver(ctQueueFit).observe(termEl);
+function ctCopy() {
+  const text = ct.term?.getSelection();
+  if (!text) return false;
+  send("term", { name: "copy", value: text });
+  return true;
+}
+function ctPaste(text) {
+  if (!ct.term || !text || ct.exited) return;
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n").length;
+  if (lines < 2) return ct.term.paste(text);
+  termEl.querySelector(".htask")?.remove();
+  const ask = document.createElement("div");
+  ask.className = "htask";
+  ask.setAttribute("role", "alertdialog");
+  ask.innerHTML = `<p>${tr("Paste {n} lines? Each line runs as a command.", { n: lines })}</p><pre>${esc(text.slice(0, 400))}</pre><div class="acts"><button class="btn" data-htask="no">${tr("Cancel")}</button><button class="btn primary" data-htask="yes">${tr("Paste")}</button></div>`;
+  termEl.append(ask);
+  const done = (yes) => { ask.remove(); if (yes) ct.term?.paste(text); ct.term?.focus(); };
+  ask.addEventListener("click", (ev) => { const b = ev.target.closest("[data-htask]"); if (b) done(b.dataset.htask === "yes"); });
+  ask.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Escape") { ev.preventDefault(); done(false); }
+    else if (ev.key === "Enter" && !ev.target.closest("button")) { ev.preventDefault(); done(true); }
+  });
+  ask.querySelector('[data-htask="yes"]').focus();
+}
+function ctKey(ev) {
+  if (ev.type !== "keydown") return true;
+  if (typeof htToggleKey === "function" && htToggleKey(ev)) { ev.preventDefault(); ev.stopPropagation(); htToggle(); return false; }
+  if (ct.exited && ev.key === "Enter" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    ctReconnect();
+    return false;
+  }
+  const k = ev.key, low = k.length === 1 ? k.toLowerCase() : k;
+  const mod = WIN || LINUX ? ev.ctrlKey && !ev.metaKey : ev.metaKey && !ev.ctrlKey;
+  if (WIN || LINUX) {
+    if (ev.ctrlKey && ev.shiftKey && !ev.altKey) {
+      if (low === "c") { ev.preventDefault(); ev.stopPropagation(); ctCopy(); return false; }
+      if (low === "v" && ct.sid) { ev.preventDefault(); ev.stopPropagation(); send("term", { name: "paste", id: `ct:${ct.sid}` }); return false; }
+    }
+    if (WIN && ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+      if (low === "v" && ct.sid) { ev.preventDefault(); ev.stopPropagation(); send("term", { name: "paste", id: `ct:${ct.sid}` }); return false; }
+      if (low === "c" && ct.term?.hasSelection()) { ev.preventDefault(); ev.stopPropagation(); ctCopy(); return false; }
+    }
+  } else if (mod && !ev.altKey && !ev.shiftKey) {
+    if (low === "c") { ev.preventDefault(); ev.stopPropagation(); ctCopy(); return false; }
+    if (low === "v" && ct.sid) { ev.preventDefault(); ev.stopPropagation(); send("term", { name: "paste", id: `ct:${ct.sid}` }); return false; }
+    if (low === "k") { ev.preventDefault(); ev.stopPropagation(); ct.term?.clear(); return false; }
+  }
+  if (mod && !ev.altKey && (k === "=" || k === "+")) { ev.preventDefault(); ev.stopPropagation(); htStep(1); return false; }
+  if (mod && !ev.altKey && !ev.shiftKey && k === "-") { ev.preventDefault(); ev.stopPropagation(); htStep(-1); return false; }
+  if (mod && !ev.altKey && !ev.shiftKey && k === "0") { ev.preventDefault(); ev.stopPropagation(); htStep(0); return false; }
+  return true;
+}
+function ctClose(sendClose = true) {
+  termEl.querySelector(".ct-exit")?.remove();
+  termEl.querySelector(".htask")?.remove();
+  if (ct.sid && sendClose && !ct.exited) send("cterm", { name: "close", id: ct.sid });
+  ct.term?.dispose();
+  ct.sid = null;
+  ct.containerId = null;
+  ct.term = null;
+  ct.fit = null;
+  ct.opened = false;
+  ct.exited = false;
+  const host = termEl.querySelector(".ctx");
+  if (host) host.textContent = "";
+}
+function ctReconnect() {
+  if (!ui.detail) return;
+  ctEnsure(ui.detail, { login: ct.login, force: true });
+  requestAnimationFrame(() => ct.term?.focus());
+}
+function ctEnsure(d, opts = {}) {
+  if (!d) return;
+  const login = !!opts.login;
+  if (ct.sid && ct.containerId === d.id && !opts.force) {
+    ctQueueFit();
+    return;
+  }
+  ctClose(true);
+  ct.containerId = d.id;
+  ct.login = login;
+  if (typeof Terminal !== "function") return;
+  const sid = `c${CT_PAGE}${++ct.n}`;
+  ct.sid = sid;
+  termEl.style.setProperty("--ht-unzoom", String(1 / (Number(prefs.scale) || 1)));
+  const term = new Terminal({
+    fontFamily: htFont(), fontSize: htFs(), theme: htTheme(), cursorBlink: true, scrollback: 10000,
+    scrollOnUserInput: true, allowProposedApi: true, macOptionIsMeta: false, rightClickSelectsWord: false, drawBoldTextInBrightColors: true,
+  });
+  const fit = new FitAddon.FitAddon();
+  ct.term = term;
+  ct.fit = fit;
+  term.loadAddon(fit);
+  term.loadAddon(new WebLinksAddon.WebLinksAddon((ev, uri) => { ev.preventDefault?.(); send("term", { name: "link", value: uri }); }));
+  term.open(termEl.querySelector(".ctx"));
+  term.attachCustomKeyEventHandler((ev) => ctKey(ev));
+  const isTermQueryReply = (d) => /^\x1b(?:\[[\d;?]*[RnMc]|\]\d+;[^\x07\x1b]*(?:\x07|\x1b\\))$/.test(d);
+  const snapInput = (d) => {
+    if (isTermQueryReply(d)) return;
+    const b = term.buffer?.active;
+    if (b && b.viewportY !== b.baseY) term.scrollToBottom();
+  };
+  term.onData((data) => { if (ct.sid !== sid || ct.exited) return; snapInput(data); send("cterm", { name: "input", id: sid, value: htB64(data) }); });
+  term.onBinary((data) => { if (ct.sid !== sid || ct.exited) return; snapInput(data); send("cterm", { name: "input", id: sid, value: btoa(data) }); });
+  term.onResize(({ cols, rows }) => { if (ct.sid === sid && ct.opened && !ct.exited) send("cterm", { name: "resize", id: sid, value: { cols, rows } }); });
+  ctFit();
+  const value = { container: d.id, cols: term.cols || 80, rows: term.rows || 24, login };
+  if (d.execUser) value.user = d.execUser;
+  if (d.execUid != null) value.uid = d.execUid;
+  if (d.execHome) value.home = d.execHome;
+  send("cterm", { name: "open", id: sid, value });
+  ct.opened = true;
+}
+function ctOn(e) {
+  if (!ct.sid || e.id !== ct.sid || !ct.term) return;
+  if (e.ev === "data") {
+    ct.term.write(htUnB64(e.b64));
+  } else if (e.ev === "exit") {
+    ct.exited = true;
+    if (e.error) ct.term.write(`\r\n\x1b[31m${String(e.error).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}\x1b[0m\r\n`);
+    else ct.term.write(`\r\n\x1b[90m[${tr("Shell exited")}${e.code == null ? "" : ` (${e.code})`}]\x1b[0m\r\n`);
+    termEl.querySelector(".ct-exit")?.remove();
+    const bar = document.createElement("div");
+    bar.className = "ct-exit";
+    bar.innerHTML = `<span>${tr("Shell exited")}</span><button type="button" class="btn primary" data-ctreconnect>${tr("Reconnect")}</button>`;
+    bar.querySelector("[data-ctreconnect]").addEventListener("click", (ev) => { ev.stopPropagation(); ctReconnect(); });
+    termEl.append(bar);
+  }
+}
+function ctApply() {
+  termEl.style.setProperty("--ht-unzoom", String(1 / (Number(prefs.scale) || 1)));
+  if (!ct.term) return;
+  ct.term.options.theme = htTheme();
+  ct.term.options.fontFamily = htFont();
+  ct.term.options.fontSize = htFs();
+  ctQueueFit();
+}
+termEl.addEventListener("click", (ev) => {
+  if (ev.target.closest(".ct-exit, .htask")) return;
+  if (!ct.term?.hasSelection() && !getSelection().toString()) ct.term?.focus();
+});
+termEl.addEventListener("paste", (ev) => {
+  if (!ev.target.closest?.(".ctx, .xterm")) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  ctPaste(ev.clipboardData?.getData("text/plain") || "");
+}, true);
+termEl.addEventListener("wheel", (ev) => {
+  if (!(WIN || LINUX ? ev.ctrlKey : ev.metaKey || ev.ctrlKey)) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  htStep(ev.deltaY < 0 ? 1 : -1);
+}, { passive: false, capture: true });
 const LOG_MAX = 5000;
 const LOG_LINE_MAX = 8192;
 const statsEl = Object.assign(document.createElement("div"), { className: "statsrow" });
@@ -4630,17 +4802,6 @@ function openDetailLogs(id) {
 }
 /* A container's section: Machines for Kiri machines, Compose for a project's, Containers for the rest. Its page opens there. */
 const ctrHome = (c) => (typeof mIsGenuineMachine === "function" && mIsGenuineMachine(c) ? "machines" : c?.Labels?.["com.docker.compose.project"] ? "compose" : "containers");
-/* Each container's Terminal commands, kept while the window is open (capped at TERM_HISTORY_MAX) and pruned when the container is removed. */
-const TERM_HISTORY_MAX = 200;
-const termHistories = new Map();
-function pruneTermHistories() {
-  if (!termHistories.size) return;
-  const keep = new Set(ui.containers.map((c) => c.Id));
-  if (ui.detail?.id) keep.add(ui.detail.id);
-  for (const id of termHistories.keys()) {
-    if (!keep.has(id)) termHistories.delete(id);
-  }
-}
 const DR_VIEWS = new Set(["containers", "compose", "images", "volumes", "networks", "builds", "pods", "services", "machines"]);
 const listMode = () => (prefs.listLayout === "split" ? "split" : "table");
 const isSplitView = (v = ui.view) => listMode() === "split" && DR_VIEWS.has(v);
@@ -4669,14 +4830,10 @@ function openDetail(id, opts = {}) {
   closeDetail();
   ui.drawer.full = !(opts?.drawer && isSplitView(ui.view));
   const name = c.Names[0].replace(/^\//, "");
-  let history = termHistories.get(id);
-  if (!history) { history = []; termHistories.set(id, history); }
   const req = (ui.inspectSeq = (ui.inspectSeq || 0) + 1);
   ui.detail = { id, name, req, tab: "overview", info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
-                term: { history, at: history.length, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
+                files: { path: "/", entries: null, selected: null, preview: null } };
   logEl.textContent = ""; logEl._shown = 0;
-  termEl.querySelector("#term-out").textContent = "";
-  termEl.querySelector("#term-in").value = "";
   ui.partial = { false: "", true: "" }; ui.logN = 0;
   ui.detail.stats = [];
   statsEl.innerHTML = "";
@@ -4769,6 +4926,7 @@ function closeDetail() {
   delete $("dr-pane").dataset.imgd;
   if (ui.detail?.logsOn) send("logsstop");
   if (ui.detail?.statsOn) send("statsstop");
+  ctClose(true);
   ui.detail = null;
   if (ui.drawer) ui.drawer.full = true;
 }
@@ -4782,8 +4940,7 @@ function setTab(tab) {
   watchStats();
   render();
   if (tab === "terminal") {
-    scrollTermToPrompt();
-    setTimeout(() => { scrollTermToPrompt(); $("term-in")?.focus(); }, 0);
+    requestAnimationFrame(() => { ctFit(); ct.term?.focus(); });
   }
 }
 
@@ -4959,185 +5116,6 @@ function logCount() { updateLogCount(logEl, "log-count", ui.detail); }
 function addLogs(parts) { appendLogParts(logEl, "log-count", ui.detail, ui.partial, () => ++ui.logN, parts); }
 function filterLogs() { applyLogFilter(logEl, "log-count", ui.detail); }
 
-/* The prompt, as a shell shows it: user@host:dir# (or $ for other users).
-   Until the container has answered, it comes from the inspect data. */
-function ps1(t, info) {
-  const cfg = info?.Config || {};
-  const user = t.user || (cfg.User || "root").split(":")[0];
-  const host = t.host || cfg.Hostname || (ui.detail?.id || "").slice(0, 12);
-  return `${user}@${host}:${t.cwd || cfg.WorkingDir || "/"}${user === "root" || user === "0" ? "#" : "$"} `;
-}
-function setPrompt() {
-  const d = ui.detail;
-  if (d) termEl.querySelector("#term-form span").textContent = ps1(d.term, d.info);
-  termEl.querySelector("#term-in").setAttribute("aria-label", tr("Command to run in the container"));
-}
-/* Each command runs on its own (sh -c), so it starts in the directory the
-   last one ended in, and reports back who and where it is, after a marker. */
-const PS1_MARK = "\x1e";
-const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
-function wrapped(t, cmd) {
-  const cd = t.cwd ? `cd -- ${shq(t.cwd)} 2>/dev/null\n` : "";
-  const who = t.user && t.host
-    ? `printf '\\n\\036%s\\037%s\\037%s' ${shq(t.user)} ${shq(t.host)} "$PWD"`
-    : `printf '\\n\\036%s\\037%s\\037%s' "$(id -un 2>/dev/null || whoami 2>/dev/null)" "$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null)" "$PWD"`;
-  return `${cd}${cmd}\n__kiri=$?; ${who}; exit $__kiri`;
-}
-function execExtra(d) {
-  if (!d?.execUser && !d?.execHome && d?.execUid == null) return {};
-  const value = { user: d.execUser || "", home: d.execHome || "" };
-  if (d.execUid != null) value.uid = d.execUid;
-  return { value };
-}
-function probePrompt() {
-  const d = ui.detail;
-  if (!d || d.term.probed) return;
-  d.term.probed = wrapped(d.term, ":");
-  send("exec", { id: d.id, path: d.term.probed, ...execExtra(d) });
-}
-
-/* Tab: no shell waits behind the prompt, so the container is asked what the word before the caret can become:
-   a command on PATH for a command's own name, a file anywhere else. A word with $ or ~, or inside quotes, is left as typed. */
-function completeTerm(input) {
-  const d = ui.detail, at = input.selectionStart;
-  if (!d || at !== input.selectionEnd) return;
-  const raw = input.value.slice(0, at).match(/(?:\\.|[^\s\\;|&<>()])*$/)[0], before = input.value.slice(0, at - raw.length);
-  const name = /(^|[;|&(])\s*$/.test(before) && !raw.includes("/");
-  // A quote still open once the closed ones are gone: the word began before its last space.
-  const open = /['"`]/.test(before.replace(/\\./g, "").replace(/'[^']*'|"[^"]*"|`[^`]*`/g, ""));
-  if (open || /['"`$~]/.test(raw.replace(/\\./g, "")) || (name && !raw)) return;
-  const word = raw.replace(/\\(.)/g, "$1");
-  // Not `wrapped`: an answer that comes late must not bring back the folder it was asked in.
-  const path = (d.term.cwd ? `cd -- ${shq(d.term.cwd)} 2>/dev/null\n` : "") + `p=${shq(word)}\n` + (name
-    ? `(IFS=:; for d in $PATH; do for f in "$d/$p"*; do if [ -f "$f" ] && [ -x "$f" ]; then printf '%s \\n' "\${f##*/}"; fi; done; done)`
-    : `for f in "$p"*; do if [ -d "$f" ]; then printf '%s/\\n' "$f"; elif [ -e "$f" ] || [ -L "$f" ]; then printf '%s \\n' "$f"; fi; done`) + "\n:";
-  const pending = d.term.completing || (d.term.completing = []);
-  pending.push({ path, word, raw, at, value: input.value });
-  send("exec", { id: d.id, path, ...execExtra(d) });
-}
-function finishComplete(c, output) {
-  const input = termEl.querySelector("#term-in");
-  // Typed on since: the answer is for a line that is gone.
-  if (input.value !== c.value || input.selectionStart !== c.at || input.selectionEnd !== c.at) return;
-  const found = [...new Set(output.split("\n"))].filter((f) => f.length > c.word.length && f.startsWith(c.word));
-  if (!found.length) return;
-  // Each line ends in what follows the name: a space, or a folder's slash.
-  const names = found.map((f) => f.replace(/ $/, "")), end = found.length === 1 && found[0].endsWith(" ") ? " " : "";
-  let common = names[0];
-  for (const f of names) while (!f.startsWith(common)) common = common.slice(0, -1);
-  common = common.replace(/[\uD800-\uDBFF]$/, ""); // Never half an emoji.
-  if (common.length + end.length > c.word.length) {
-    const text = common.replace(/[\s\\'"`$&|;<>()*?[\]{}!#~]/g, "\\$&") + end;
-    input.setRangeText(text, c.at - c.raw.length, c.at, "end");
-    return;
-  }
-  const block = document.createElement("div");
-  block.innerHTML = `<div class="cmd"><span class="ps1"></span><span class="typed"></span></div><div class="body"></div>`;
-  block.querySelector(".ps1").textContent = ps1(ui.detail.term, ui.detail.info);
-  block.querySelector(".typed").textContent = c.value;
-  block.querySelector(".body").textContent = names.slice(0, 200).join("\n") + (found.length > 200 ? "\n…" : "");
-  termEl.querySelector("#term-out").append(block);
-  scrollTermToPrompt();
-}
-
-function runCommand(cmd) {
-  const d = ui.detail, out = $("term-out") ?? termEl.querySelector("#term-out");
-  termHistories.set(d.id, d.term.history);
-  d.term.history.push(cmd);
-  while (d.term.history.length > TERM_HISTORY_MAX) d.term.history.shift();
-  d.term.at = d.term.history.length;
-  const block = document.createElement("div"), path = wrapped(d.term, cmd);
-  // The reply names the command it ran, so it finds its own block even when a later one finished first.
-  block.dataset.pending = path;
-  block.innerHTML = `<div class="cmd"><span class="ps1"></span><span class="typed"></span></div><div class="body quiet">${tr("running…")}</div>`;
-  block.querySelector(".ps1").textContent = ps1(d.term, d.info);
-  block.querySelector(".typed").textContent = cmd;
-  out.append(block);
-  scrollTermToPrompt();
-  send("exec", { id: d.id, path, ...execExtra(d) });
-}
-
-function streamExec(e) {
-  if (!e.chunk || e.cmd === ui.detail.term.probed) return;
-  const out = $("term-out") ?? termEl.querySelector("#term-out");
-  const block = [...out.querySelectorAll("[data-pending]")].find((b) => b.dataset.pending === e.cmd);
-  if (!block) return;
-  const follow = ui.detail.term.follow !== false && termAtBottom();
-  block._stream = (block._stream || "") + e.chunk.replace(/\r\n/g, "\n");
-  let text = block._stream;
-  const at = text.lastIndexOf(PS1_MARK);
-  if (at >= 0) text = text.slice(0, at);
-  const body = block.querySelector(".body");
-  body.className = "body";
-  body.textContent = text.replace(ansi, "").replace(/\n$/, "");
-  if (follow) scrollTermToPrompt();
-}
-
-function finishExec(e) {
-  let output = e.output.replace(/\r\n/g, "\n");
-  const pending = ui.detail.term.completing;
-  const idx = Array.isArray(pending) ? pending.findIndex((c) => c.path === e.cmd) : -1;
-  if (idx >= 0) {
-    const [c] = pending.splice(idx, 1);
-    if (e.code === 0) finishComplete(c, output);
-    return;
-  }
-  // Split off what the shell reported (user, host, directory) and keep it for the prompt.
-  const at = output.lastIndexOf(PS1_MARK);
-  if (at >= 0) {
-    const [user, host, cwd] = output.slice(at + 1).split("\x1f");
-    Object.assign(ui.detail.term, { user: user.trim(), host: host.trim(), cwd: cwd.trim() });
-    output = output.slice(0, at).replace(/\n$/, "");
-    setPrompt();
-  }
-  const out = $("term-out") ?? termEl.querySelector("#term-out");
-  const block = [...out.querySelectorAll("[data-pending]")].find((b) => b.dataset.pending === e.cmd);
-  // The opening probe has no block of its own.
-  if (!block || e.cmd === ui.detail.term.probed) return;
-  const follow = ui.detail.term.follow !== false && termAtBottom();
-  block.removeAttribute("data-pending");
-  delete block._stream;
-  const body = block.querySelector(".body");
-  body.className = "body";
-  body.textContent = output.replace(ansi, "").replace(/\n$/, "");
-  if (e.code !== 0) {
-    const x = document.createElement("div");
-    x.className = "exit";
-    x.textContent = `exit ${e.code}`;
-    block.append(x);
-  }
-  if (follow) scrollTermToPrompt();
-}
-
-termEl.querySelector("#term-form").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  const input = termEl.querySelector("#term-in");
-  const cmd = input.value.trim();
-  scrollTermToPrompt();
-  if (!cmd) return;
-  if (cmd === "clear") { if (ui.detail?.term) ui.detail.term.at = ui.detail.term.history.length; termEl.querySelector("#term-out").textContent = ""; input.value = ""; scrollTermToPrompt(); return; }
-  runCommand(cmd);
-  input.value = "";
-});
-termEl.querySelector("#term-in").addEventListener("input", scrollTermToPrompt);
-termEl.querySelector("#term-in").addEventListener("keydown", (ev) => {
-  if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-    ev.preventDefault();
-    if (!ev.shiftKey && !ev.repeat) completeTerm(ev.target);
-    return;
-  }
-  if (ev.key === "Escape" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-    ev.target.blur();
-    return;
-  }
-  const t = ui.detail?.term;
-  if (!t || !["ArrowUp", "ArrowDown"].includes(ev.key)) return;
-  ev.preventDefault();
-  t.at = Math.max(0, Math.min(t.history.length, t.at + (ev.key === "ArrowUp" ? -1 : 1)));
-  ev.target.value = t.history[t.at] ?? "";
-  scrollTermToPrompt();
-});
-
 function renderDetail(content = $("content"), inDrawer = false) {
   const d = ui.detail;
   const c = ui.containers.find((x) => x.Id === d.id);
@@ -5189,6 +5167,7 @@ function renderDetail(content = $("content"), inDrawer = false) {
     body._head = heading;
   }
   watchStats();
+  if (!running && ct.containerId === d.id) ctClose(true);
   if (d.focusFix && $("fix-val")) { d.focusFix = false; $("fix-val").focus(); }
   if (d.tab !== "logs" && logEl.parentNode === body) d._logTop = logEl.scrollTop;
   if (d.tab === "overview") {
@@ -5223,8 +5202,9 @@ function renderDetail(content = $("content"), inDrawer = false) {
       else if (d._logTop != null) logEl.scrollTop = d._logTop;
     }
   } else if (d.tab === "terminal") {
+    if (!running && ct.containerId === d.id) ctClose(true);
     const toolbar = running
-      ? `<div class="logbar"><span class="muted">${tr("Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.", { sh: '<span class="mono">sh -c</span>', name: esc(d.name), cd: '<span class="mono">cd</span>' })}</span><span style="flex:1"></span>${btn(tr("Open in Terminal"), "data-terminal", "primary")}</div>`
+      ? `<div class="logbar"><span class="muted">${tr("Interactive shell in {name}.", { name: esc(d.name) })}</span><span style="flex:1"></span>${btn(tr("Open in Terminal"), "data-terminal", "primary")}</div>`
       : `<div class="logbar"><span class="muted">${tr("Start the container to run commands in it.")}</span></div>`;
     const keepTerminal = body.dataset.tab === "terminal" && running && termEl.parentNode === body;
     if (keepTerminal) {
@@ -5234,7 +5214,7 @@ function renderDetail(content = $("content"), inDrawer = false) {
       body.innerHTML = toolbar;
       if (running) body.append(termEl);
     }
-    if (running) { setPrompt(); probePrompt(); }
+    if (running) ctEnsure(d, { login: false });
   } else {
     const fvHtml = filesView(d), fileState = `${d.files.path}|${d.files.selected || ""}`;
     if (body.dataset.tab === "files") {
@@ -11934,7 +11914,6 @@ window.kiri = {
         k8sSide();
         if (ui.view === "compose") cmpAsk();
         render();
-        if (Array.isArray(e.containers) && (e.containers.length > 0 || ui.vm === "running")) pruneTermHistories();
         paintEngine();
         if (ui.openAfter && ui.containers.some((c) => c.Id === ui.openAfter)) { openDetail(ui.openAfter); ui.openAfter = null; openedTab(); }
         break;
@@ -11993,8 +11972,9 @@ window.kiri = {
         break;
       case "removed": if (!batchHas("images", e.name)) removedToast(e); break;
       // ⌘+ / ⌘− / ⌘0 size the terminal's text while it has the focus.
-      case "textsize": if (htHasFocus()) htStep(e.step); else stepTextSize(e.step); break;
+      case "textsize": if (htHasFocus() || ctHasFocus()) htStep(e.step); else stepTextSize(e.step); break;
       case "term": htOn(e); break;
+      case "cterm": ctOn(e); break;
       case "closekey": htCloseKey(); break;
       case "vmrestarted": if (e.ok) { ui.resSaved = false; ui.vmNetSaved = false; } if (ui.restarting?.kind === "vm") stopRestartOverlay(); if (ui.view === "settings") render(); break;
       case "enginerestarted": if (ui.restarting?.kind === "engine") stopRestartOverlay(); if (!e.error) engineToast(e); break;
@@ -12277,7 +12257,7 @@ window.kiri = {
           // Save and start: the environment is in; start it if the engine didn't.
           const fx = ui.detail.fixing;
           if (fx && !fx.started && e.info?.Config?.Env?.some((v) => v.startsWith(`${fx.name}=`))) { fx.started = true; if (!e.info.State?.Running) send("container", { action: "start", id: e.id }); }
-          render(); setPrompt();
+          render();
         }
         break;
       case "needs": gotNeeds(e); break;
@@ -12308,8 +12288,6 @@ window.kiri = {
       case "stats-end": if (ui.detail?.id === e.id) ui.detail.statsOn = false; break;
       case "logs": if (ui.detail?.id === e.id) addLogs(e.parts); break;
       case "logs-end": if (ui.detail?.id === e.id) { appendLogEnd(logEl, tr("— the log stream ended —"), ui.detail.logNewest); ui.detail.logsOn = false; } break;
-      case "exec-out": if (ui.detail?.id === e.id) streamExec(e); break;
-      case "exec": if (ui.detail?.id === e.id) finishExec(e); break;
       case "files": if (ui.detail?.name === e.name) { Object.assign(ui.detail.files, { path: e.path, entries: e.entries, error: e.error, loading: false }); render(); } break;
       case "preview": if (ui.detail?.name === e.name && ui.detail.files.selected === e.path) { ui.detail.files.preview = e; render(); } break;
       case "fonts": fontLists.families = e.families || []; fontLists.mono = e.mono || []; if (ui.view === "settings") render(); if (!htQ(".htpop").hidden) htFontMenu(); break;
@@ -12665,6 +12643,7 @@ $("gq").addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") { ev.target.value = ""; ui.filter = ""; ev.target.blur(); render(); }
 });
 document.addEventListener("keydown", (ev) => {
+  if (ev.defaultPrevented || ev.target.closest?.(".xterm")) return;
   if ((WIN ? ev.ctrlKey : ev.metaKey) && !ev.altKey && !ev.shiftKey && (ev.key.toLowerCase() === "k" || ev.key.toLowerCase() === "f")) {
     ev.preventDefault();
     // In a container's logs, ⌘F finds in the logs.
@@ -17133,6 +17112,7 @@ function htSetFs(v, quiet) {
   const fs = Math.max(HT_FS.min, Math.min(HT_FS.max, v));
   if (fs !== htFs()) { prefs.termFs = fs; send("setpref", { name: "termFs", value: fs }); }
   for (const p of ht.panes.values()) if (p.term) p.term.options.fontSize = fs;
+  if (ct.term) { ct.term.options.fontSize = fs; ctQueueFit(); }
   htQ("input[type=range]").value = fs;
   htQ(".htfsv").textContent = `${fs} px`;
   htQueueFit();
@@ -17146,6 +17126,7 @@ function htApply() {
   htEl.style.setProperty("--ht-unzoom", String(1 / (Number(prefs.scale) || 1)));
   const theme = htTheme(), font = htFont();
   for (const p of ht.panes.values()) if (p.term) { p.term.options.theme = theme; p.term.options.fontFamily = font; }
+  ctApply();
   htQueueFit();
 }
 window.htApply = htApply;
@@ -17193,7 +17174,7 @@ htQ(".htfind input").addEventListener("keydown", (ev) => {
 function htPaste(id, text) {
   const p = htPane(id);
   if (!p?.term || !text || p.exited) return;
-  const lines = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").length;
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n").length;
   if (lines < 2) return p.term.paste(text);
   p.el.querySelector(".htask")?.remove();
   const ask = document.createElement("div");
@@ -17203,7 +17184,11 @@ function htPaste(id, text) {
   p.el.append(ask);
   const done = (yes) => { ask.remove(); if (yes) p.term.paste(text); p.term.focus(); };
   ask.addEventListener("click", (ev) => { const b = ev.target.closest("[data-htask]"); if (b) done(b.dataset.htask === "yes"); });
-  ask.addEventListener("keydown", (ev) => { ev.stopPropagation(); if (ev.key === "Escape") done(false); else if (ev.key === "Enter") done(true); });
+  ask.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Escape") { ev.preventDefault(); done(false); }
+    else if (ev.key === "Enter" && !ev.target.closest("button")) { ev.preventDefault(); done(true); }
+  });
   ask.querySelector('[data-htask="yes"]').focus();
 }
 function htCopy(p) {
@@ -17398,6 +17383,10 @@ function htOn(e) {
     if (ht.wantTab) { const want = ht.wantTab; ht.wantTab = false; htNewTab(want === true ? undefined : want); }
     return;
   }
+  if (e.ev === "paste" && typeof e.id === "string" && e.id.startsWith("ct:")) {
+    if (ct.sid && e.id === `ct:${ct.sid}`) ctPaste(e.text || "");
+    return;
+  }
   if (e.ev === "paste" && e.id === "__field") {
     const el = ctxPasteField;
     ctxPasteField = null;
@@ -17440,6 +17429,7 @@ function htStatusItem() {
 htApply();
 // Shells from before a reload have nothing on screen any more.
 send("term", { name: "closeall" });
+send("cterm", { name: "closeall" });
 
 /*MACHINES_JS*/
 /*PLUGINS_JS*/

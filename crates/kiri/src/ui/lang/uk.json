@@ -194,7 +194,6 @@
   "Cluster IP": "IP кластера",
   "Collapse all": "Згорнути все",
   "Command": "Команда",
-  "Command to run in the container": "Команда для запуску в контейнері",
   "Completed": "Завершено",
   "Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.": "Створено проєктом Compose {project}: {cmd} поверне все так, як зазначено в compose-файлі, тож змініть і його.",
   "Compose services answer at {addr}.": "Сервіси Compose відповідають на {addr}.",
@@ -909,7 +908,6 @@
   "Running: it rests by itself when nothing runs and wakes when you use it.": "Працює: засинає сам, коли нічого не запущено, і прокидається, коли потрібен.",
   "Running: {cmd}": "Працює: {cmd}",
   "Runs": "Запускає",
-  "Runs each command with {sh} in {name}; {cd} carries over. ↑ and ↓ go through earlier commands.": "Кожна команда виконується через {sh} у {name}; {cd} зберігається між командами. ↑ і ↓ гортають попередні команди.",
   "Runs here on your Mac against Kiri's copy of the image; nothing is uploaded.": "Виконується тут, на вашому Mac, для копії образу в Kiri; нічого не вивантажується.",
   "Runs your containers": "Запускає ваші контейнери",
   "SQL Server won't start without a strong password for its sa account, and its licence accepted.": "SQL Server не запуститься без надійного пароля для облікового запису sa і прийнятої ліцензії.",
@@ -1483,7 +1481,6 @@
   "reconnected {n}×": "перепідключень: {n}",
   "report ID": "ID звіту",
   "running on other computers on your account": "працюють на інших комп’ютерах вашого облікового запису",
-  "running…": "виконується…",
   "same as the user": "як у користувача",
   "saved with {v}": "збережено через {v}",
   "sent to visitors": "надіслано відвідувачам",
@@ -2250,5 +2247,8 @@
   "USB devices passed through to containers.": "USB-пристрої, передані до контейнерів.",
   "Lists and text": "Списки й текст",
   "Choose a full-width table that opens items on their own page, or a persistent Split view.": "Виберіть таблицю на всю ширину, що відкриває елементи на окремій сторінці, або постійний роздільний вигляд.",
-  "Rows open in a full page": "Рядки відкриваються на повній сторінці"
+  "Rows open in a full page": "Рядки відкриваються на повній сторінці",
+  "Interactive shell in {name}.": "Інтерактивна оболонка в {name}.",
+  "Shell exited": "Оболонка завершила роботу",
+  "Reconnect": "Перепідключити"
 }
