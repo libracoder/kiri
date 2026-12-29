@@ -276,7 +276,11 @@ function mFromContainer(c) {
   const nets = info?.NetworkSettings?.Networks || {};
   const ip = Object.values(nets).find((n) => n?.IPAddress)?.IPAddress || "";
   const acting = ui.acting.get(c.Id);
-  const busy = pending?.busy || (mach.deleting.has(c.Id) ? "Deleting…" : acting ? ({ start: "Starting…", stop: "Stopping…", restart: "Restarting…", remove: "Deleting…" }[acting.action] || "Working…") : "");
+  const deleting = mach.deleting.has(c.Id);
+  const busy = pending?.busy
+    || (deleting
+      ? (c.State === "running" || c.State === "paused" || c.State === "restarting" ? "Stopping…" : "Deleting…")
+      : acting ? ({ start: "Starting…", stop: "Stopping…", restart: "Restarting…", remove: "Deleting…" }[acting.action] || "Working…") : "");
   const startErr = ui.startErr[c.Id];
   const fail = pending?.fail || (startErr ? mClassifyStartErr(startErr, name) : null);
   const setupWarn = fail?.kind === "setup" && c.State === "running";
@@ -1120,12 +1124,13 @@ function mAct(k, m) {
 }
 
 function mRemoveNow(m) {
+  if (m.id && mach.deleting.has(m.id)) return;
   if (mach.open === m.name || (mach.openId && mach.openId === m.id)) machClose();
   mach.pending.delete(m.name);
   if (m.id) {
     mach.deleting.set(m.id, m.name);
     ctrActing("remove", m.id);
-    send("container", { action: "remove", id: m.id });
+    send("machinedelete", { value: { id: m.id, name: m.name } });
   } else {
     toast("ok", `${m.name} deleted`);
   }
@@ -1134,11 +1139,12 @@ function mRemoveNow(m) {
 
 function mDelete(m) {
   const comp = mComputer();
+  const stopping = m.state === "running" || m.container?.State === "paused" || m.container?.State === "restarting" ? "It will be stopped first. " : "";
   const body = m.home === "folder"
-    ? `Its packages and files go. The folder <span class="mono">${esc(m.folder)}</span> stays.`
+    ? `${stopping}Its packages and files go. The folder <span class="mono">${esc(m.folder)}</span> stays.`
     : m.home === "local"
-      ? `Everything in it goes, <b>its home folder too</b>.${mach.info.hostDir ? ` Files under <span class="mono">${esc(mach.info.hostDir)}</span> stay.` : ""}`
-      : `Its packages and files go.${WIN ? "" : ` Your home folder on this ${comp} stays.`}`;
+      ? `${stopping}Everything in it goes, <b>its home folder too</b>.${mach.info.hostDir ? ` Files under <span class="mono">${esc(mach.info.hostDir)}</span> stay.` : ""}`
+      : `${stopping}Its packages and files go.${WIN ? "" : ` Your home folder on this ${comp} stays.`}`;
   confirmRemove(`Delete ${esc(m.name)}?`, body, "Delete", () => {
     mRemoveNow(m);
   });

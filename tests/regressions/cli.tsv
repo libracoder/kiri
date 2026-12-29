@@ -64,6 +64,7 @@ crates/kiri/src/k8s.rs::set_parses_persists_resets_and_builds_k3s_server_command
 crates/kiri/src/kubeconfig.rs::rejects_exec_auth_provider_and_host_file_read_payloads	#1013	kubeconfig::from_k3s passed untrusted k3s YAML lines through to ~/.kube/config without an inline credential allowlist and k8s.rs did not pin rancher/k3s by digest
 crates/kiri/src/machine.rs::create_says_why_no_command_runs_in_the_machine	#1556	kiri machine create said "exec: HTTP 500" when no command could run in the new machine, without the reason
 crates/kiri/src/machine.rs::create_with_cleans_up_orphan_container_on_start_or_setup_failure	#1556	failed kiri machine create left an orphan container blocking retries
+crates/kiri/src/machine.rs::delete_with_stops_before_deleting_and_aborts_on_stop_error	#1556	kiri machine delete sent DELETE ?force=1 directly, SIGKILLing running machines instead of stopping them cleanly first and aborting if stop fails
 crates/kiri/src/machine.rs::local_home_step_is_safe_to_run_again	#976	the --home local step runs on every start of a machine and must neither replace an existing home nor leave a half-made one
 crates/kiri/src/machine.rs::local_image_skips_pull_and_creates_container_immediately	#935	kiri machine create always pulled --image instead of probing local images first, and --systemd machines mounted /tmp and /run with noexec
 crates/kiri/src/machine.rs::machine_state_and_lifecycle_return_clear_errors	#1556	kiri machine shell/start/stop/delete must return machine-level errors for missing or stopped machines

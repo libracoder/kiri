@@ -533,7 +533,17 @@ where
     Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
 {
     let (id, _) = inspect_machine_with(name, &mut req)?;
-    let r = req("DELETE", &format!("/containers/{}?force=1&v=1", urlish(&id)), None)?;
+    // Stop cleanly before deleting so systemd, services, and open host-home
+    // writes flush before the container is removed. Already-stopped machines
+    // answer 304 immediately without waking a sleeping VM.
+    let stop = req("POST", &format!("/containers/{}/stop", urlish(&id)), None)?;
+    if stop.status == 404 {
+        return Err(io::Error::other(format!("no such machine: {name}")));
+    }
+    if !stop.ok() && stop.status != 304 {
+        return Err(io::Error::other(stop.error()));
+    }
+    let r = req("DELETE", &format!("/containers/{}?v=1", urlish(&id)), None)?;
     if r.status == 404 {
         return Err(io::Error::other(format!("no such machine: {name}")));
     }
@@ -2661,17 +2671,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(stop_path, "/containers/cid123/stop", "lifecycle must act on immutable container ID");
-        let mut delete_path = String::new();
+        let mut delete_calls = Vec::new();
         delete_with("dev", |m, p, _| {
+            delete_calls.push((m.to_owned(), p.to_owned()));
             if m == "GET" {
                 Ok(resp(200, labeled_running))
             } else {
-                delete_path = p.to_owned();
                 Ok(resp(204, b""))
             }
         })
         .unwrap();
-        assert_eq!(delete_path, "/containers/cid123?force=1&v=1", "delete must act on immutable container ID");
+        assert_eq!(
+            delete_calls,
+            vec![
+                ("GET".to_owned(), "/containers/machine-dev/json".to_owned()),
+                ("POST".to_owned(), "/containers/cid123/stop".to_owned()),
+                ("DELETE".to_owned(), "/containers/cid123?v=1".to_owned()),
+            ],
+            "delete must stop then delete by immutable container ID"
+        );
         assert_eq!(
             delete_with("dev", |_, _, _| Ok(resp(200, unlabeled))).unwrap_err().to_string(),
             "no such machine: dev"
@@ -2680,6 +2698,49 @@ mod tests {
             delete_with("ghost", |_, _, _| Ok(resp(404, br#"{"message":"No such container"}"#))).unwrap_err().to_string(),
             "no such machine: ghost"
         );
+    }
+
+    #[test]
+    fn delete_with_stops_before_deleting_and_aborts_on_stop_error() {
+        let labeled_running = br#"{"Id":"cid123","Config":{"Labels":{"dev.kiri.machine":"dev"}},"State":{"Running":true}}"#;
+        let labeled_stopped = br#"{"Id":"cid456","Config":{"Labels":{"dev.kiri.machine":"idle"}},"State":{"Running":false}}"#;
+
+        // 1. Already-stopped machine: 304 from stop proceeds to DELETE without force=1.
+        let mut calls = Vec::new();
+        delete_with("idle", |m, p, _| {
+            calls.push((m.to_owned(), p.to_owned()));
+            match (m, p) {
+                ("GET", "/containers/machine-idle/json") => Ok(resp(200, labeled_stopped)),
+                ("POST", "/containers/cid456/stop") => Ok(resp(304, b"")),
+                ("DELETE", "/containers/cid456?v=1") => Ok(resp(204, b"")),
+                other => panic!("unexpected call: {other:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+
+        // 2. Stop failure aborts delete without sending DELETE.
+        let mut calls = Vec::new();
+        let err = delete_with("dev", |m, p, _| {
+            calls.push((m.to_owned(), p.to_owned()));
+            match (m, p) {
+                ("GET", "/containers/machine-dev/json") => Ok(resp(200, labeled_running)),
+                ("POST", "/containers/cid123/stop") => Ok(resp(500, br#"{"message":"stop timed out"}"#)),
+                other => panic!("must not delete after stop error: {other:?}"),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "stop timed out");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+
+        // 3. Concurrent removal during stop returns machine-level 404 without DELETE.
+        let err = delete_with("dev", |m, p, _| match (m, p) {
+            ("GET", "/containers/machine-dev/json") => Ok(resp(200, labeled_running)),
+            ("POST", "/containers/cid123/stop") => Ok(resp(404, br#"{"message":"No such container"}"#)),
+            other => panic!("must not delete after 404 on stop: {other:?}"),
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no such machine: dev");
     }
 
     #[test]

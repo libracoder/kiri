@@ -442,15 +442,44 @@ t("machines are separated from Containers and open detail tabs", () => {
   if (sh.items.get(79)?.state !== "paused" || !sh.items.get(79)?.paused) throw new Error("post-connecting resume failure must restore paused state");
   sh.items.clear();
 
-  // Failed delete must clear Deleting... state and restore row buttons instead of getting stuck
+  // Deleting a running machine notes it will be stopped first, sends machinedelete,
+  // shows Stopping... while running then Deleting... once stopped, ignores duplicate
+  // delete triggers while in flight, and clears cleanly on removefailed.
   show("machines");
   const boxM = mFind("box");
-  mRemoveNow(boxM);
-  if (!mFind("box").busy) throw new Error("delete in flight should show Deleting...");
+  mDelete(boxM);
+  const delDlg = document.querySelector(".dialog");
+  if (!delDlg || !delDlg.textContent.includes("It will be stopped first.")) {
+    throw new Error("running machine delete dialog must state it will be stopped first");
+  }
+  sent.length = 0;
+  delDlg.querySelector(".btn.danger").click();
+  const delCmds = sent.filter((x) => x.cmd === "machinedelete");
+  eq(delCmds.length, 1, "confirming delete must send machinedelete");
+  eq(delCmds[0].value?.id, "m1", "machinedelete id");
+  if (sent.some((x) => x.cmd === "container" && x.action === "remove")) {
+    throw new Error("machine delete must use machinedelete, not raw force container remove");
+  }
+  eq(mFind("box").busy, "Stopping…", "running machine delete should show Stopping...");
+  mRemoveNow(mFind("box"));
+  eq(sent.filter((x) => x.cmd === "machinedelete").length, 1, "in-flight machine delete must not send duplicate machinedelete");
+  kiri.on({
+    type: "lists",
+    containers: [{ ...ui.containers[0], State: "exited", Status: "Exited (0) 1 second ago" }],
+    images: [], volumes: [], networks: [],
+  });
+  eq(mFind("box").busy, "Deleting…", "stopped machine with delete still in flight should show Deleting...");
   kiri.on({ type: "removefailed", id: "m1", error: "could not remove container" });
   kiri.on({ type: "lists", containers: ui.containers, images: [], volumes: [], networks: [] });
   if (mFind("box").busy) throw new Error("failed delete left machine stuck in Deleting...");
   if (!document.querySelector('[data-m="delete"][data-n="box"]')) throw new Error("row action buttons missing after failed delete");
+  // Stopped machine delete dialog omits "It will be stopped first."
+  mDelete(mFind("box"));
+  const stoppedDlg = document.querySelector(".dialog");
+  if (!stoppedDlg || stoppedDlg.textContent.includes("It will be stopped first.")) {
+    throw new Error("stopped machine delete dialog must not say it will be stopped first");
+  }
+  stoppedDlg.querySelector("[data-close]").click();
 
   // Guest home stays inside machine even for custom host folder
   eq(mGuestHome({ home: "folder", folder: "/Volumes/T7/work" }), mach.info.ownHome, "custom folder guest home");

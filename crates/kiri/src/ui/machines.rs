@@ -37,7 +37,7 @@ const DISTROS: [(&str, &str); 7] = [
 const WAIT_USER_CMD: &str = "for i in $(seq 1800); do [ -f /run/kiri-ready ] && [ -s /etc/sudoers.d/kiri ] && id -u \"$(cut -d' ' -f1 /etc/sudoers.d/kiri)\" >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1";
 
 pub(crate) fn is_machine_cmd(cmd: &str) -> bool {
-    matches!(cmd, "machineinfo" | "machinecreate" | "machineupdate" | "machineports" | "machinessh" | "machinesetup")
+    matches!(cmd, "machineinfo" | "machinecreate" | "machineupdate" | "machinedelete" | "machineports" | "machinessh" | "machinesetup")
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -221,6 +221,10 @@ pub(crate) fn handle(cmd: &str, value: &Value, emit: fn(String), refresh: impl F
         "machineupdate" => {
             let v = value.clone();
             std::thread::spawn(move || update_machine(v, emit, refresh));
+        }
+        "machinedelete" => {
+            let v = value.clone();
+            std::thread::spawn(move || delete_machine(v, emit, refresh));
         }
         "machineports" => {
             let id = value["id"].as_str().unwrap_or("").trim().to_owned();
@@ -1685,6 +1689,66 @@ fn update_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
     emit(json!({"type": "machineupdated", "oldName": old_name, "name": new_name}).to_string());
 }
 
+fn delete_machine_with<Req>(id: &str, mut req: Req) -> Result<(), String>
+where
+    Req: FnMut(&str, &str, Option<&Value>) -> io::Result<client::Response>,
+{
+    let id = id.trim();
+    if id.is_empty() || id.contains(['/', '?', '#', '\\', '\r', '\n', '\0']) {
+        return Err("invalid machine id".to_owned());
+    }
+    let escaped = urlish(id);
+    let info = req("GET", &format!("/containers/{escaped}/json"), None).map_err(|e| e.to_string())?;
+    if info.status == 404 {
+        return Ok(());
+    }
+    if !info.ok() {
+        return Err(info.error());
+    }
+    let info_json = info.json();
+    if !info_json["Config"]["Labels"][LABEL].as_str().is_some_and(valid_name) {
+        return Err("not a Kiri machine".to_owned());
+    }
+    let inspected_id = info_json["Id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['/', '?', '#', '\\', '\r', '\n', '\0']));
+    if inspected_id != Some(id) {
+        return Err("machine id mismatch".to_owned());
+    }
+    // Always stop cleanly before deleting so systemd, services, and open host
+    // writes flush cleanly. Already-stopped machines return 304 immediately
+    // without waking a sleeping VM.
+    let stop = req("POST", &format!("/containers/{escaped}/stop"), None).map_err(|e| e.to_string())?;
+    if stop.status == 404 {
+        return Ok(());
+    }
+    if !stop.ok() && stop.status != 304 {
+        return Err(stop.error());
+    }
+    let rm = req("DELETE", &format!("/containers/{escaped}?v=1"), None).map_err(|e| e.to_string())?;
+    if rm.ok() || rm.status == 404 {
+        Ok(())
+    } else {
+        Err(rm.error())
+    }
+}
+
+fn delete_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
+    let id = v["id"].as_str().unwrap_or("").trim().to_owned();
+    match delete_machine_with(&id, client::request) {
+        Ok(()) => {
+            sync_ssh_config_if_enabled();
+            refresh();
+        }
+        Err(msg) => {
+            emit(json!({"type": "removefailed", "id": id, "error": msg}).to_string());
+            emit(json!({"type": "notice", "kind": "error", "text": msg}).to_string());
+            refresh();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1733,5 +1797,93 @@ mod tests {
             "# Managed by Kiri\n\nHost box1.kiri-machine\n    User ubuntu\n",
         );
         assert_eq!(parsed.get("box1").map(String::as_str), Some("ubuntu"));
+    }
+
+    #[test]
+    fn delete_machine_stops_before_deleting_and_aborts_on_stop_error() {
+        let resp = |status: u16, body: &[u8]| client::Response { status, body: body.to_vec() };
+        let machine_json = br#"{"Id":"m1","Config":{"Labels":{"dev.kiri.machine":"ubuntu"}}}"#;
+        let non_machine_json = br#"{"Id":"c1","Config":{"Labels":{}}}"#;
+
+        // 1. Running machine: inspect -> stop -> delete without force=1.
+        let mut calls = Vec::new();
+        delete_machine_with("m1", |m, p, _| {
+            calls.push((m.to_owned(), p.to_owned()));
+            match (m, p) {
+                ("GET", "/containers/m1/json") => Ok(resp(200, machine_json)),
+                ("POST", "/containers/m1/stop") => Ok(resp(204, b"")),
+                ("DELETE", "/containers/m1?v=1") => Ok(resp(204, b"")),
+                other => panic!("unexpected call: {other:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("GET".to_owned(), "/containers/m1/json".to_owned()),
+                ("POST".to_owned(), "/containers/m1/stop".to_owned()),
+                ("DELETE".to_owned(), "/containers/m1?v=1".to_owned()),
+            ]
+        );
+
+        // 2. Already-stopped machine (304) still deletes cleanly.
+        let mut calls = Vec::new();
+        delete_machine_with("m1", |m, p, _| {
+            calls.push((m.to_owned(), p.to_owned()));
+            match (m, p) {
+                ("GET", "/containers/m1/json") => Ok(resp(200, machine_json)),
+                ("POST", "/containers/m1/stop") => Ok(resp(304, b"")),
+                ("DELETE", "/containers/m1?v=1") => Ok(resp(204, b"")),
+                other => panic!("unexpected call: {other:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+
+        // 3. Stop failure aborts delete without calling DELETE.
+        let err = delete_machine_with("m1", |m, p, _| match (m, p) {
+            ("GET", "/containers/m1/json") => Ok(resp(200, machine_json)),
+            ("POST", "/containers/m1/stop") => Ok(resp(500, br#"{"message":"stop failed"}"#)),
+            other => panic!("must not delete after stop failure: {other:?}"),
+        })
+        .unwrap_err();
+        assert_eq!(err, "stop failed");
+
+        // 4. Non-machine container is refused before stop or delete.
+        let err = delete_machine_with("c1", |m, p, _| match (m, p) {
+            ("GET", "/containers/c1/json") => Ok(resp(200, non_machine_json)),
+            other => panic!("must not stop or delete non-machine: {other:?}"),
+        })
+        .unwrap_err();
+        assert_eq!(err, "not a Kiri machine");
+
+        // 4b. Name, short prefix, or missing inspect Id is refused before stop or delete.
+        let err = delete_machine_with("machine-ubuntu", |m, p, _| match (m, p) {
+            ("GET", "/containers/machine-ubuntu/json") => Ok(resp(200, machine_json)),
+            other => panic!("must not stop or delete when inspect Id mismatches: {other:?}"),
+        })
+        .unwrap_err();
+        assert_eq!(err, "machine id mismatch");
+        let missing_id_json = br#"{"Config":{"Labels":{"dev.kiri.machine":"ubuntu"}}}"#;
+        let err = delete_machine_with("m1", |m, p, _| match (m, p) {
+            ("GET", "/containers/m1/json") => Ok(resp(200, missing_id_json)),
+            other => panic!("must not stop or delete when inspect Id is missing: {other:?}"),
+        })
+        .unwrap_err();
+        assert_eq!(err, "machine id mismatch");
+
+        // 5. Already-removed container (404 on inspect, stop, or delete) succeeds idempotently.
+        assert!(delete_machine_with("gone", |_, _, _| Ok(resp(404, b""))).is_ok());
+        assert!(delete_machine_with("m1", |m, _, _| match m {
+            "GET" => Ok(resp(200, machine_json)),
+            "POST" => Ok(resp(404, b"")),
+            other => panic!("unexpected after 404 stop: {other}"),
+        }).is_ok());
+        assert!(delete_machine_with("m1", |m, _, _| match m {
+            "GET" => Ok(resp(200, machine_json)),
+            "POST" => Ok(resp(204, b"")),
+            "DELETE" => Ok(resp(404, b"")),
+            other => panic!("unexpected: {other}"),
+        }).is_ok());
     }
 }
