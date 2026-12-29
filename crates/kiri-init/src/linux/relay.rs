@@ -28,7 +28,12 @@ pub const UDP_PORT: u32 = 1029;
 pub const FRAMED_PORT: u32 = 1030;
 /// Largest UDP payload.
 const MAX_DATAGRAM: usize = 65_507;
-const BUF: usize = 64 * 1024;
+/// Maximum per-direction relay buffer (grown lazily from `INITIAL_BUF` on bulk streams).
+const BUF: usize = 256 * 1024;
+/// Initial lazy per-direction allocation so small/idle relays avoid 256 KiB upfront.
+const INITIAL_BUF: usize = 16 * 1024;
+/// Maximum read+write iterations per `pump()` call when draining a bulk stream.
+const PUMP_ROUNDS: usize = 4;
 
 pub fn listen() -> io::Result<OwnedFd> {
     listen_vsock(PORT)
@@ -70,6 +75,10 @@ fn note_fd_error(what: &str, e: &io::Error) {
 /// One direction of a relay.
 struct Pipe {
     buf: Vec<u8>,
+    /// Start of unread bytes inside `buf`; avoids shifting on partial writes.
+    head: usize,
+    /// Lazy buffer ceiling (`INITIAL_BUF -> 64 KiB -> BUF`) grown on bulk reads.
+    cap_hint: usize,
     /// The reading side reached EOF; once `buf` drains, shut the writer.
     eof: bool,
     shut: bool,
@@ -80,7 +89,57 @@ struct Pipe {
 
 impl Pipe {
     fn new() -> Pipe {
-        Pipe { buf: Vec::with_capacity(BUF), eof: false, shut: false, last_io: Instant::now() }
+        Pipe {
+            buf: Vec::new(),
+            head: 0,
+            cap_hint: INITIAL_BUF,
+            eof: false,
+            shut: false,
+            last_io: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn unread_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.head)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.head >= self.buf.len()
+    }
+
+    #[inline]
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.head = (self.head + n).min(self.buf.len());
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        }
+    }
+
+    /// Reclaims consumed prefix bytes only when the tail cannot fit `min_room`
+    /// below `max`, avoiding O(n) `memmove` on every partial write.
+    fn compact_for(&mut self, min_room: usize, max: usize) {
+        if self.head == 0 {
+            return;
+        }
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+            return;
+        }
+        if self.buf.len().saturating_add(min_room) > max {
+            let rem = self.buf.len() - self.head;
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+            self.head = 0;
+        }
     }
 }
 
@@ -164,50 +223,65 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
 
 fn read_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
     let start = buf.len();
-    let room = max - start;
+    let room = max.saturating_sub(start);
     if room == 0 {
         return Ok(1); // not EOF; just full
     }
-    buf.resize(start + room, 0);
-    // SAFETY: reading into the spare part of a buffer we own.
-    let n = unsafe { libc::read(fd, buf[start..].as_mut_ptr().cast(), room) };
+    buf.reserve(room);
+    let spare = buf.spare_capacity_mut();
+    let to_read = spare.len().min(room);
+    // SAFETY: `spare[..to_read]` is valid writable memory owned by `buf`;
+    // `libc::read` initializes `0..n` bytes before `set_len(start + n)`.
+    let n = unsafe { libc::read(fd, spare.as_mut_ptr().cast(), to_read) };
     if n < 0 {
-        buf.truncate(start);
         return Err(io::Error::last_os_error());
     }
-    buf.truncate(start + n as usize);
-    Ok(n as usize)
+    let n = n as usize;
+    debug_assert!(n <= to_read);
+    // SAFETY: kernel initialized `n <= to_read <= spare.len()` bytes.
+    unsafe { buf.set_len(start + n) };
+    Ok(n)
 }
 
 /// `read_into` as one frame for the host: `u32 len | bytes`. EOF adds the
 /// empty frame that ends the stream.
 fn read_frame_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
     let start = buf.len();
-    if max <= start + 4 {
+    let room = max.saturating_sub(start);
+    if room <= 4 {
         return Ok(1); // not EOF; just full
     }
-    buf.resize(max, 0);
-    // SAFETY: reading into the spare part of a buffer we own, after the frame's length.
-    let n = unsafe { libc::read(fd, buf[start + 4..].as_mut_ptr().cast(), max - start - 4) };
+    buf.reserve(room);
+    let spare = buf.spare_capacity_mut();
+    let payload_room = spare.len().min(room) - 4;
+    // SAFETY: `spare[4..4 + payload_room]` is valid writable memory owned by `buf`.
+    let n = unsafe { libc::read(fd, spare.as_mut_ptr().add(4).cast(), payload_room) };
     if n < 0 {
-        buf.truncate(start);
         return Err(io::Error::last_os_error());
     }
-    buf[start..start + 4].copy_from_slice(&(n as u32).to_be_bytes());
-    buf.truncate(start + 4 + n as usize);
-    Ok(n as usize)
+    let n = n as usize;
+    debug_assert!(n <= payload_room);
+    let hdr = (n as u32).to_be_bytes();
+    // SAFETY: `spare[0..4]` is within the reserved `room >= 5` bytes, and
+    // `spare[4..4 + n]` was initialized by `libc::read`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(hdr.as_ptr(), spare.as_mut_ptr().cast(), 4);
+        buf.set_len(start + 4 + n);
+    }
+    Ok(n)
 }
 
-fn write_from(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<()> {
-    if buf.is_empty() {
+fn write_from_pipe(fd: RawFd, pipe: &mut Pipe) -> io::Result<()> {
+    let slice = pipe.unread();
+    if slice.is_empty() {
         return Ok(());
     }
-    // SAFETY: writing from a buffer we own.
-    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+    // SAFETY: writing from a slice inside a buffer we own.
+    let n = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    buf.drain(..n as usize);
+    pipe.consume(n as usize);
     Ok(())
 }
 
@@ -300,11 +374,11 @@ impl Relay {
         let host_ev = if self.udp && self.target.is_some() && !self.connected {
             libc::POLLOUT
         } else {
-            (if self.target.is_none() || (self.connected && !self.up.eof && self.up.buf.len() < BUF) {
+            (if self.target.is_none() || (self.connected && !self.up.eof && self.up.unread_len() < BUF) {
                 libc::POLLIN
             } else {
                 0
-            }) | if self.down.buf.is_empty() { 0 } else { libc::POLLOUT }
+            }) | if self.down.is_empty() { 0 } else { libc::POLLOUT }
         };
         // Never register a descriptor with `events == 0`: Linux `poll()` always
         // reports `POLLHUP` regardless of `events`, which busy-spins the loop
@@ -313,7 +387,7 @@ impl Relay {
             out.push(libc::pollfd { fd: self.host.as_raw_fd(), events: host_ev, revents: 0 });
         }
         if let (Some(t), true) = (&self.target, self.udp) {
-            if self.down.buf.len() + 2 + MAX_DATAGRAM <= BUF * 2 {
+            if self.down.unread_len() + 2 + MAX_DATAGRAM <= BUF * 2 {
                 out.push(libc::pollfd { fd: t.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             }
             return;
@@ -323,8 +397,8 @@ impl Relay {
             let ev = if !self.connected {
                 libc::POLLOUT
             } else {
-                (if !self.down.eof && self.down.buf.len() < down_cap { libc::POLLIN } else { 0 })
-                    | if self.up.buf.is_empty() { 0 } else { libc::POLLOUT }
+                (if !self.down.eof && self.down.unread_len() < down_cap { libc::POLLIN } else { 0 })
+                    | if self.up.is_empty() { 0 } else { libc::POLLOUT }
             };
             if ev != 0 {
                 out.push(libc::pollfd { fd: t.as_raw_fd(), events: ev, revents: 0 });
@@ -346,7 +420,9 @@ impl Relay {
     /// it had come through the socket. Dropped when the host is too far
     /// behind, as UDP may.
     pub fn feed_datagram(&mut self, datagram: &[u8]) {
-        if 2 + datagram.len() <= BUF * 2 - self.down.buf.len() {
+        let need = 2 + datagram.len();
+        if need <= (BUF * 2).saturating_sub(self.down.unread_len()) {
+            self.down.compact_for(need, BUF * 2);
             self.down.buf.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
             self.down.buf.extend_from_slice(datagram);
             self.down.last_io = Instant::now();
@@ -482,33 +558,66 @@ impl Relay {
 /// Moves bytes from `from` to `to` through `pipe`, passing EOF on as a
 /// half-close once everything read has been written.
 fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()> {
+    let min_room = if framed { 5 } else { 1 };
     let cap = if framed { BUF.saturating_sub(4) } else { BUF };
-    if !pipe.eof && pipe.buf.len() < cap {
-        let read = if framed { read_frame_into(from, &mut pipe.buf, BUF) } else { read_into(from, &mut pipe.buf, BUF) };
-        let mut moved = false;
-        match read {
-            Ok(0) => { pipe.eof = true; moved = true; }
-            Ok(_) => moved = true,
+    for _ in 0..PUMP_ROUNDS {
+        let mut read_n = 0usize;
+        let mut read_room = 0usize;
+        if !pipe.eof && pipe.unread_len() < cap {
+            let target = pipe.cap_hint.max(pipe.unread_len().saturating_add(min_room)).min(BUF);
+            pipe.compact_for(min_room, target);
+            let before_read = pipe.buf.len();
+            read_room = if framed {
+                target.saturating_sub(before_read + 4)
+            } else {
+                target.saturating_sub(before_read)
+            };
+            let read = if framed {
+                read_frame_into(from, &mut pipe.buf, target)
+            } else {
+                read_into(from, &mut pipe.buf, target)
+            };
+            let mut moved = false;
+            match read {
+                Ok(0) => {
+                    pipe.eof = true;
+                    moved = true;
+                }
+                Ok(n) => {
+                    read_n = n;
+                    moved = true;
+                    if read_room > 0 && n >= read_room && pipe.cap_hint < BUF {
+                        pipe.cap_hint = (pipe.cap_hint.saturating_mul(4)).min(BUF);
+                    }
+                }
+                Err(e) if would_block(&e) => {}
+                Err(e) => return Err(e),
+            }
+            if moved {
+                pipe.last_io = Instant::now();
+            }
+        }
+        let before = pipe.unread_len();
+        match write_from_pipe(to, pipe) {
+            Ok(()) => {}
             Err(e) if would_block(&e) => {}
             Err(e) => return Err(e),
         }
-        if moved {
+        if pipe.unread_len() != before {
             pipe.last_io = Instant::now();
         }
-    }
-    let before = pipe.buf.len();
-    match write_from(to, &mut pipe.buf) {
-        Ok(()) => {}
-        Err(e) if would_block(&e) => {}
-        Err(e) => return Err(e),
-    }
-    if pipe.buf.len() != before {
-        pipe.last_io = Instant::now();
-    }
-    if pipe.eof && pipe.buf.is_empty() && !pipe.shut {
-        // SAFETY: half-closing a socket we own.
-        unsafe { libc::shutdown(to, libc::SHUT_WR) };
-        pipe.shut = true;
+        if pipe.eof && pipe.is_empty() && !pipe.shut {
+            // SAFETY: half-closing a socket we own.
+            unsafe { libc::shutdown(to, libc::SHUT_WR) };
+            pipe.shut = true;
+        }
+        // Only issue additional read+write rounds within the same poll tick
+        // on bulk transfers (filled a full chunk and drained cleanly); small
+        // RPC/keep-alive pings finish in one read + one write without an extra
+        // EAGAIN syscall.
+        if pipe.eof || !pipe.is_empty() || read_n == 0 || (read_n < read_room && read_n < INITIAL_BUF) {
+            break;
+        }
     }
     Ok(())
 }
@@ -517,12 +626,13 @@ fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()>
 /// socket buffer drops datagrams, as UDP may.
 fn drain_udp_target(target: RawFd, down: &mut Pipe) {
     let mut d = [0u8; MAX_DATAGRAM];
-    while down.buf.len() + 2 + MAX_DATAGRAM <= BUF * 2 {
+    while down.unread_len() + 2 + MAX_DATAGRAM <= BUF * 2 {
         // SAFETY: receiving into a local buffer.
         let n = unsafe { libc::recv(target, d.as_mut_ptr().cast(), d.len(), libc::MSG_DONTWAIT) };
         if n < 0 {
             break; // EAGAIN, or ECONNREFUSED from an ICMP: nothing to pass on
         }
+        down.compact_for(2 + n as usize, BUF * 2);
         down.buf.extend_from_slice(&(n as u16).to_be_bytes());
         down.buf.extend_from_slice(&d[..n as usize]);
         down.last_io = Instant::now();
@@ -530,7 +640,8 @@ fn drain_udp_target(target: RawFd, down: &mut Pipe) {
 }
 
 fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::Result<()> {
-    if !up.eof && up.buf.len() < BUF {
+    if !up.eof && up.unread_len() < BUF {
+        up.compact_for(1, BUF);
         match read_into(host, &mut up.buf, BUF) {
             Ok(0) => { up.eof = true; up.last_io = Instant::now(); }
             Ok(_) => up.last_io = Instant::now(),
@@ -538,21 +649,22 @@ fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::R
             Err(e) => return Err(e),
         }
     }
-    while up.buf.len() >= 2 {
-        let len = u16::from_be_bytes([up.buf[0], up.buf[1]]) as usize;
-        // A frame that can never fit the buffer would stop the relay for
+    while up.unread_len() >= 2 {
+        let unread = up.unread();
+        let len = u16::from_be_bytes([unread[0], unread[1]]) as usize;
+        // A frame that can never fit a UDP datagram would stop the relay for
         // good: it ends the session instead.
-        if 2 + len > BUF {
+        if len > MAX_DATAGRAM {
             up.shut = true;
             down.shut = true;
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a datagram frame longer than the relay's buffer"));
         }
-        if up.buf.len() < 2 + len {
+        if unread.len() < 2 + len {
             break;
         }
         // SAFETY: sending from a buffer we own on a connected socket.
-        unsafe { libc::send(target, up.buf[2..].as_ptr().cast(), len, libc::MSG_DONTWAIT) };
-        up.buf.drain(..2 + len);
+        unsafe { libc::send(target, unread[2..].as_ptr().cast(), len, libc::MSG_DONTWAIT) };
+        up.consume(2 + len);
         up.last_io = Instant::now();
     }
     if up.eof {
@@ -562,13 +674,13 @@ fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::R
         return Ok(());
     }
     drain_udp_target(target, down);
-    let before = down.buf.len();
-    let out = match write_from(host, &mut down.buf) {
+    let before = down.unread_len();
+    let out = match write_from_pipe(host, down) {
         Ok(()) => Ok(()),
         Err(e) if would_block(&e) => Ok(()),
         Err(e) => Err(e),
     };
-    if down.buf.len() != before {
+    if down.unread_len() != before {
         down.last_io = Instant::now();
     }
     out
@@ -805,6 +917,17 @@ pub fn accept_host_bound_with(
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let client = unsafe { OwnedFd::from_raw_fd(fd) };
+    let one: libc::c_int = 1;
+    // SAFETY: setting TCP_NODELAY on a stream socket we own.
+    unsafe {
+        libc::setsockopt(
+            client.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            (&one as *const libc::c_int).cast(),
+            4,
+        );
+    }
     let Some(port) = original_dst_port(client.as_raw_fd(), host_addr, relay_port) else {
         return Some(Relay::dead_one(client));
     };
@@ -2939,5 +3062,110 @@ mod tests {
         let mut relays = vec![a, b, c];
         assert!(super::retire_stalest_half_closed(&mut relays));
         assert!(!relays[0].dead && relays[1].dead && !relays[2].dead, "only the stalest is retired");
+    }
+
+    #[test]
+    fn pipe_zero_memset_cursor_lazy_growth_and_bulk_framed_pump() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        // 1. Pipe starts unallocated (0 capacity), advances `head` on partial
+        //    consume without shifting, compacts only when tail room runs out,
+        //    and resets cleanly to head == 0 when drained.
+        let mut p = super::Pipe::new();
+        assert_eq!(p.buf.capacity(), 0);
+        assert_eq!(p.cap_hint, super::INITIAL_BUF);
+        p.buf.extend_from_slice(b"abcdefghij");
+        p.consume(4);
+        assert_eq!(p.head, 4);
+        assert_eq!(p.unread(), b"efghij");
+        p.compact_for(5, 12); // 10 + 5 > 12 -> compacts
+        assert_eq!(p.head, 0);
+        assert_eq!(p.unread(), b"efghij");
+        p.consume(6);
+        assert!(p.is_empty());
+        assert_eq!(p.head, 0);
+        assert!(p.buf.is_empty());
+
+        // 2. Bulk 512 KiB framed pump grows `cap_hint` to `BUF` (256 KiB),
+        //    delivers every payload byte intact across partial reads/writes,
+        //    emits the trailing empty frame, and shuts down the writer.
+        let (mut src_w, src_r) = UnixStream::pair().unwrap();
+        let (dst_w, mut dst_r) = UnixStream::pair().unwrap();
+        src_r.set_nonblocking(true).unwrap();
+        dst_w.set_nonblocking(true).unwrap();
+
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 29 + 11) % 251) as u8).collect();
+        let expected = payload.clone();
+        let writer = std::thread::spawn(move || {
+            src_w.write_all(&payload).unwrap();
+            drop(src_w);
+        });
+        let reader = std::thread::spawn(move || {
+            let mut framed_raw = Vec::new();
+            dst_r.read_to_end(&mut framed_raw).unwrap();
+            framed_raw
+        });
+
+        let mut pipe = super::Pipe::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pipe.shut {
+            assert!(Instant::now() < deadline, "bulk framed pump did not complete");
+            super::pump(src_r.as_raw_fd(), dst_w.as_raw_fd(), &mut pipe, true).unwrap();
+            if !pipe.shut {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(pipe.cap_hint, super::BUF, "bulk stream must grow lazy cap_hint to BUF");
+        writer.join().unwrap();
+        let raw = reader.join().unwrap();
+
+        // Decode `u32 len | bytes` frames up to the empty end frame.
+        let mut pos = 0usize;
+        let mut decoded = Vec::with_capacity(expected.len());
+        let mut saw_end = false;
+        while pos + 4 <= raw.len() {
+            let len = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if len == 0 {
+                saw_end = true;
+                break;
+            }
+            assert!(pos + len <= raw.len());
+            decoded.extend_from_slice(&raw[pos..pos + len]);
+            pos += len;
+        }
+        assert!(saw_end, "framed stream must terminate with an empty 0-length frame");
+        assert_eq!(pos, raw.len());
+        assert_eq!(decoded, expected);
+
+        // 3. `udp_step` with `Pipe::head` cursor delivers consecutive datagrams
+        //    and rejects frames exceeding `MAX_DATAGRAM`.
+        let (mut uh_w, uh_r) = UnixStream::pair().unwrap();
+        let (ut_a, ut_b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        uh_r.set_nonblocking(true).unwrap();
+        ut_a.set_nonblocking(true).unwrap();
+        ut_b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut wire = Vec::new();
+        for msg in [b"one".as_slice(), b"two-second".as_slice()] {
+            wire.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+            wire.extend_from_slice(msg);
+        }
+        uh_w.write_all(&wire).unwrap();
+        let mut up = super::Pipe::new();
+        let mut down = super::Pipe::new();
+        super::udp_step(uh_r.as_raw_fd(), ut_a.as_raw_fd(), &mut up, &mut down).unwrap();
+        assert!(up.is_empty());
+        let mut recv_buf = [0u8; 64];
+        let n1 = ut_b.recv(&mut recv_buf).unwrap();
+        assert_eq!(&recv_buf[..n1], b"one");
+        let n2 = ut_b.recv(&mut recv_buf).unwrap();
+        assert_eq!(&recv_buf[..n2], b"two-second");
+
+        // Oversized (> MAX_DATAGRAM) frame returns InvalidData.
+        let bad_len = (super::MAX_DATAGRAM as u16 + 1).to_be_bytes();
+        uh_w.write_all(&bad_len).unwrap();
+        let err = super::udp_step(uh_r.as_raw_fd(), ut_a.as_raw_fd(), &mut up, &mut down).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

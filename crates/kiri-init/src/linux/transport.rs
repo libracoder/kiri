@@ -13,6 +13,36 @@ use super::sys;
 
 const VMADDR_CID_HOST: u32 = 2;
 
+/// Linux `AF_VSOCK` buffer-size socket options (`linux/vm_sockets.h`),
+/// raised to match HVF's 1 MiB `HOST_BUF_ALLOC` for published-port throughput.
+const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+const VSOCK_BUF_SIZE: u64 = 1024 * 1024;
+
+/// Best-effort raises a guest `AF_VSOCK` socket's buffer ceiling and target
+/// size to 1 MiB (inherited by sockets accepted from a listener).
+fn tune_vsock_buf(fd: RawFd) {
+    let sz: u64 = VSOCK_BUF_SIZE;
+    let len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: valid owned `AF_VSOCK` descriptor and `u64` stack value.
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::AF_VSOCK,
+            SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+            (&sz as *const u64).cast(),
+            len,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::AF_VSOCK,
+            SO_VM_SOCKETS_BUFFER_SIZE,
+            (&sz as *const u64).cast(),
+            len,
+        );
+    }
+}
+
 /// The unix-socket directory when running as a host process.
 pub fn host_dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -65,6 +95,7 @@ pub fn listen(port: u32) -> io::Result<OwnedFd> {
         }
         let fd = sys::check(libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _, "vsock socket")?;
         let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        tune_vsock_buf(sock.as_raw_fd());
         let mut addr: libc::sockaddr_vm = std::mem::zeroed();
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_cid = libc::VMADDR_CID_ANY;
@@ -141,6 +172,7 @@ pub fn dial_nonblock(port: u32) -> io::Result<(OwnedFd, bool)> {
             "vsock socket",
         )?;
         let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        tune_vsock_buf(sock.as_raw_fd());
         let mut addr: libc::sockaddr_vm = std::mem::zeroed();
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_cid = VMADDR_CID_HOST;
@@ -169,6 +201,7 @@ pub fn dial(port: u32) -> io::Result<OwnedFd> {
         }
         let fd = sys::check(libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) as _, "vsock socket")?;
         let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        tune_vsock_buf(sock.as_raw_fd());
         let mut addr: libc::sockaddr_vm = std::mem::zeroed();
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_cid = VMADDR_CID_HOST;
@@ -193,6 +226,7 @@ pub fn dial_within(port: u32, timeout: std::time::Duration) -> io::Result<OwnedF
     unsafe {
         let fd = sys::check(libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) as _, "vsock socket")?;
         let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        tune_vsock_buf(sock.as_raw_fd());
         let tv = libc::timeval { tv_sec: timeout.as_secs() as _, tv_usec: timeout.subsec_micros() as _ };
         sys::check(
             libc::setsockopt(sock.as_raw_fd(), libc::AF_VSOCK, SO_VM_SOCKETS_CONNECT_TIMEOUT, (&tv as *const libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as u32) as _,
