@@ -203,6 +203,8 @@ const USAGE_LINES: &[&str] = &[
     "       kiri PORT [NAME]           share a local port on the internet (same as kiri share PORT)",
     "       kiri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
     "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
+    "       kiri hive deploy | list | status | plan | scale | rollback | migrate | secret | routes | rm   deploy and manage Kiri Hive applications on a Kiri Fleet",
+    "       kiri fleet login | logout | whoami | overview | machines | cluster | node | observe | audit   manage Kiri Linux clusters and Fleet nodes",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       kiri gpu [status | enable | disable | setup | inference | test]   GPU passthrough, Metal bridge, and Linux CDI setup",
     "       kiri machine create NAME [--distro D | --image IMAGE] [--home local|host] [--systemd] | list | shell NAME | start | stop | restart | delete NAME",
@@ -323,6 +325,8 @@ enum Command<'a> {
     Plugin(&'a [String]),
     #[cfg(unix)]
     K8s(&'a [String]),
+    Hive(&'a [String]),
+    Fleet(&'a [String]),
     #[cfg(unix)]
     Machine(&'a [String]),
     #[cfg(any(unix, windows))]
@@ -421,6 +425,8 @@ impl<'a> Command<'a> {
             Some("plugin") => Some(Command::Plugin(&args[1..])),
             #[cfg(unix)]
             Some("k8s") => Some(Command::K8s(&args[1..])),
+            Some("hive" | "hives") => Some(Command::Hive(&args[1..])),
+            Some("fleet") => Some(Command::Fleet(&args[1..])),
             #[cfg(unix)]
             Some("machine") => Some(Command::Machine(&args[1..])),
             #[cfg(any(unix, windows))]
@@ -673,6 +679,12 @@ fn main() -> ExitCode {
         Some(Command::Plugin(rest)) => std::process::exit(plugins::cli::run(rest)),
         #[cfg(unix)]
         Some(Command::K8s(rest)) => k8s::run(rest),
+        Some(Command::Hive(rest)) => kiri_node_ctl::run_hive(rest).map_err(std::io::Error::other),
+        Some(Command::Fleet(rest)) => match kiri_node_ctl::run_fleet(rest) {
+            Ok(0) => Ok(()),
+            Ok(code) => return ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            Err(e) => Err(std::io::Error::other(e)),
+        },
         #[cfg(unix)]
         Some(Command::Machine(rest)) => machine::run(rest),
         #[cfg(unix)]
@@ -1362,5 +1374,20 @@ mod tests {
         assert_eq!(super::window_binary(Some(&dir)), bundled);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hive_and_fleet_commands_parse_on_every_system() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let hive_args = s(&["hive", "list", "--json"]);
+        assert_eq!(super::Command::parse(&hive_args), Some(super::Command::Hive(&hive_args[1..])));
+        let hives_args = s(&["hives", "status", "web"]);
+        assert_eq!(super::Command::parse(&hives_args), Some(super::Command::Hive(&hives_args[1..])));
+        let fleet_args = s(&["fleet", "--json", "overview"]);
+        assert_eq!(super::Command::parse(&fleet_args), Some(super::Command::Fleet(&fleet_args[1..])));
+        // Listed in top-level help on every platform (macOS, Windows, Linux).
+        assert!(super::usage().contains("kiri hive deploy | list | status | plan | scale | rollback | migrate | secret | routes | rm"));
+        assert!(!super::usage().contains("secret | logs | rm"));
+        assert!(super::usage().contains("kiri fleet login"));
     }
 }

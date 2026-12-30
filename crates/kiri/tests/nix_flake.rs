@@ -301,3 +301,58 @@ fn flake_nix_exports_packages_overlay_module_options_and_matches_kiri_service() 
         );
     }
 }
+
+#[test]
+fn cargo_lock_git_deps_have_flake_output_hashes() {
+    let root = repo_root();
+    let flake = std::fs::read_to_string(root.join("flake.nix")).expect("read flake.nix");
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+
+    // Group locked git packages by their source (`git+<url>#<rev>`).
+    let mut git_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_ver: Option<String> = None;
+    let mut cur_src: Option<String> = None;
+    let flush = |groups: &mut BTreeMap<String, Vec<String>>,
+                 name: &mut Option<String>,
+                 ver: &mut Option<String>,
+                 src: &mut Option<String>| {
+        if let (Some(n), Some(v), Some(s)) = (name.take(), ver.take(), src.take())
+            && s.starts_with("git+")
+        {
+            groups.entry(s).or_default().push(format!("{n}-{v}"));
+        }
+    };
+    for raw in lock.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" {
+            flush(&mut git_groups, &mut cur_name, &mut cur_ver, &mut cur_src);
+        } else if let Some(v) = line.strip_prefix("name = ") {
+            cur_name = Some(v.trim_matches('"').to_owned());
+        } else if let Some(v) = line.strip_prefix("version = ") {
+            cur_ver = Some(v.trim_matches('"').to_owned());
+        } else if let Some(v) = line.strip_prefix("source = ") {
+            cur_src = Some(v.trim_matches('"').to_owned());
+        }
+    }
+    flush(&mut git_groups, &mut cur_name, &mut cur_ver, &mut cur_src);
+
+    assert!(
+        !git_groups.is_empty(),
+        "expected at least one git dependency in Cargo.lock"
+    );
+    assert!(
+        flake.contains("outputHashes"),
+        "flake.nix must define cargoLock.outputHashes when Cargo.lock contains git dependencies"
+    );
+    for (source, keys) in &git_groups {
+        let matched = keys.iter().any(|k| {
+            let needle = format!("\"{k}\" = \"sha256-");
+            flake.contains(&needle)
+        });
+        assert!(
+            matched,
+            "flake.nix cargoLock.outputHashes is missing a sha256 SRI hash for git source `{source}` (candidate keys: {keys:?})"
+        );
+    }
+}
