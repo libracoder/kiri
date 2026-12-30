@@ -3590,6 +3590,17 @@ t stdin-slow-reader "30000000" bash -c "head -c 30000000 /dev/zero | $D run --rm
 t seccomp-fork "node ok" $D run --rm node:22-alpine node -e 'require("child_process").execSync("true"); console.log("node ok")'
 t cap-default "00000000a80425fb" $D run --rm alpine grep CapEff /proc/self/status
 t cap-drop-all "0000000000000000" $D run --rm --cap-drop ALL alpine grep CapEff /proc/self/status
+# A non-root program with file capabilities, under no-new-privileges, gets
+# those the container has, as under Docker; a program without gets none, and
+# neither does anything below --init.
+$D volume rm -f filecaps >/dev/null 2>&1
+$D run --rm -v filecaps:/v alpine sh -c 'apk add -q libcap && cp /bin/busybox /v/cat && chmod 755 /v/cat && setcap cap_chown=ep /v/cat' >/dev/null 2>&1
+FC="--security-opt no-new-privileges -u 10001:10001 -v filecaps:/v"
+t filecaps-nonroot-nnp "CapEff:	0000000000000001" $D run --rm $FC alpine /v/cat /proc/self/status
+t filecaps-nonroot-nnp-plain "CapPrm:	0000000000000000" $D run --rm $FC alpine cat /proc/self/status
+t filecaps-nonroot-nnp-init "CapPrm:	0000000000000000" $D run --rm --init $FC alpine /v/cat /proc/self/status
+t filecaps-nonroot-nnp-exec "CapEff:	0000000000000001" bash -c "c=\$($D run -d $FC alpine sleep 30) && $D exec \$c /v/cat /proc/self/status; $D rm -f \$c >/dev/null"
+$D volume rm -f filecaps >/dev/null 2>&1
 # ping needs no NET_RAW: it uses ping sockets, which ping_group_range opens
 # to every group, as on Docker. Without them, dropping NET_RAW stops it.
 t cap-drop-net-raw-ping "round-trip" $D run --rm --cap-drop NET_RAW alpine ping -c1 -W1 127.0.0.1

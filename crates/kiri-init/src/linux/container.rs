@@ -6295,6 +6295,17 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // exec's user (#1461). Only `exec_setup` passes `console = false`.
     let create_cwd = console;
     let cwd_res = enter_cwd(&p.cwd, create_cwd);
+    // Under no-new-privileges `execve` gives a program's file capabilities only
+    // what is already permitted, so a non-root one keeps that set through the
+    // switch, as under Docker (#1725). `execve` then clears it for a program
+    // without any. A holder and `--init` never `execve` themselves: none.
+    let keep_for_exec = uid != 0 && p.no_new_privs && !p.pause && !(console && p.init);
+    if keep_for_exec {
+        // SAFETY: a plain prctl; `execve` resets it.
+        if unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) } != 0 {
+            fail("capabilities", io::Error::last_os_error());
+        }
+    }
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
@@ -6306,7 +6317,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // clear ambient caps so root processes that never `execve` (`--init` and
     // CRI pod holders) never retain host capabilities, and no `CapInh` leaks
     // across `execve` (H1 / CVE-2022-24769).
-    apply_capset(uid, cap_mask, p.privileged && !p.pause).unwrap_or_else(|e| fail("capabilities", e));
+    apply_capset(uid, cap_mask, p.privileged && !p.pause, keep_for_exec).unwrap_or_else(|e| fail("capabilities", e));
     // Whatever the route, a working directory outside the container's root
     // fails the start, as runc 1.1.12 does.
     if let Err(e) = cwd_res {
@@ -6840,10 +6851,12 @@ fn kernel_last_cap() -> u32 {
         .unwrap_or(LAST_CAP)
 }
 
-/// Applies `capset` (setting `effective = permitted`, `inheritable = 0`) and
-/// clears ambient capabilities so `--init`, CRI pod holders, and `execve`
-/// children never retain unwanted host capabilities (H1 / CVE-2022-24769).
-fn apply_capset(uid: libc::uid_t, caps: u64, keep_all: bool) -> io::Result<()> {
+/// Applies `capset` (setting `effective = permitted`, `inheritable = 0`; for a
+/// non-root user nothing effective, and nothing permitted unless
+/// `keep_for_exec`) and clears ambient capabilities so `--init`, CRI pod
+/// holders, and `execve` children never retain unwanted host capabilities
+/// (H1 / CVE-2022-24769).
+fn apply_capset(uid: libc::uid_t, caps: u64, keep_all: bool, keep_for_exec: bool) -> io::Result<()> {
     #[repr(C)]
     struct CapHeader {
         version: u32,
@@ -6866,16 +6879,17 @@ fn apply_capset(uid: libc::uid_t, caps: u64, keep_all: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let cur_perm = (cur[0].permitted as u64) | ((cur[1].permitted as u64) << 32);
-    let want = if uid != 0 {
+    let permitted = if uid != 0 && !keep_for_exec {
         0
     } else if keep_all {
         cur_perm
     } else {
         caps & cur_perm
     };
+    let effective = if uid == 0 { permitted } else { 0 };
     let next = [
-        CapData { effective: want as u32, permitted: want as u32, inheritable: 0 },
-        CapData { effective: (want >> 32) as u32, permitted: (want >> 32) as u32, inheritable: 0 },
+        CapData { effective: effective as u32, permitted: permitted as u32, inheritable: 0 },
+        CapData { effective: (effective >> 32) as u32, permitted: (permitted >> 32) as u32, inheritable: 0 },
     ];
     // SAFETY: capset applies reduced capability masks to this thread.
     if unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, next.as_ptr()) } != 0 {

@@ -123,6 +123,8 @@ exec-user-unknown-said-once	#1121	docker exec -u with an unknown user printed th
 exec-workdir-missing-fails	#1461	docker exec -w with a missing directory created it as root and ran the command instead of failing with no such file or directory
 exec-workdir-missing-not-made	#1461	docker exec -w with a missing directory left that directory behind, owned by root, in the container
 export-has-marker	#131	docker export must include /.dockerenv as Docker does
+filecaps-nonroot-nnp	#1725	a non-root program with file capabilities got none under no-new-privileges, though the container had them (--cap-add)
+filecaps-nonroot-nnp-exec	#1725	`docker exec` of a non-root program with file capabilities got none under no-new-privileges
 finder-mount-nobrowse	#929	Finder showed an automatic < sidebar entry for the local NFS socket mount
 finder-no-proc-sys	#648	the Finder NFS mount exposed the kernel's /proc and /sys filesystems, whose symlink cycles and pseudo-files kept Spotlight and the VM at 100% CPU
 finder-symlink-is-link	#648	the Finder NFS mount reported container symlinks as their targets instead of symlinks, so directory symlink loops (/usr/bin/X11 -> .) caused infinite Finder and Spotlight recursion
