@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "வரிசைகள் முழுப் பக்கத்தில் திறக்கும்",
   "Interactive shell in {name}.": "{name} இல் ஊடாடும் ஷெல்.",
   "Shell exited": "ஷெல் வெளியேறியது",
-  "Reconnect": "மீண்டும் இணை"
+  "Reconnect": "மீண்டும் இணை",
+  "Normalizes to {pool}.": "{pool} என இயல்பாக்கப்படும்.",
+  "Normalizes to {pool} (default).": "{pool} (இயல்புநிலை) என இயல்பாக்கப்படும்."
 }

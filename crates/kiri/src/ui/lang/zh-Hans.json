@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "点击行将在完整页面打开",
   "Interactive shell in {name}.": "{name} 中的交互式 Shell。",
   "Shell exited": "Shell 已退出",
-  "Reconnect": "重新连接"
+  "Reconnect": "重新连接",
+  "Normalizes to {pool}.": "将归一化为 {pool}。",
+  "Normalizes to {pool} (default).": "将归一化为 {pool}（默认）。"
 }

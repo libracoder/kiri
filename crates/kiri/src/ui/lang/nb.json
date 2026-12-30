@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Rader åpnes på en hel side",
   "Interactive shell in {name}.": "Interaktivt skall i {name}.",
   "Shell exited": "Skallet avsluttet",
-  "Reconnect": "Koble til på nytt"
+  "Reconnect": "Koble til på nytt",
+  "Normalizes to {pool}.": "Normaliseres til {pool}.",
+  "Normalizes to {pool} (default).": "Normaliseres til {pool} (standard)."
 }

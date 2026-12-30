@@ -3057,27 +3057,47 @@ fn forge_update() {
 }
 
 /// Settings → Network: the daemon's proxy settings.
+/// The answer to a save says whether it was saved (`saved`), so the page knows
+/// its own save's answer from a read that crossed it.
 fn proxy(set: Option<Value>) {
-    send_windows_proxy();
-    if let Some(body) = set {
-        match expect_ok(client::request("POST", "/kiri/proxy", Some(&body))) {
-            Ok(()) => {
-                // A custom proxy on Windows' loopback needs the relay too.
-                send_windows_proxy();
-                emit(notice("ok", &tr("Network settings saved")));
-            }
-            Err(e) => emit(notice("error", &trf("Could not save the proxy settings: {error}", &[("error", &e)]))),
+    proxy_with(
+        set,
+        send_windows_proxy,
+        |body| expect_ok(client::request("POST", "/kiri/proxy", Some(body))),
+        || client::get("/kiri/proxy"),
+        emit,
+    );
+}
+
+fn proxy_with(
+    set: Option<Value>,
+    mut sync_host: impl FnMut(),
+    post: impl FnOnce(&Value) -> io::Result<()>,
+    get: impl FnOnce() -> io::Result<Value>,
+    mut send_ev: impl FnMut(String),
+) {
+    sync_host();
+    let saved = set.map(|body| match post(&body) {
+        Ok(()) => {
+            // A custom proxy on Windows' loopback needs the relay too.
+            sync_host();
+            send_ev(notice("ok", &tr("Network settings saved")));
+            true
         }
-    }
-    let ev = match client::get("/kiri/proxy") {
-        Ok(v) => {
-            let mut v = v;
-            v["type"] = json!("proxy");
-            v
+        Err(e) => {
+            send_ev(notice("error", &trf("Could not save the proxy settings: {error}", &[("error", &e)])));
+            false
         }
-        Err(e) => json!({"type": "proxy", "error": e.to_string()}),
+    });
+    let mut ev = match get() {
+        Ok(v) => v,
+        Err(e) => json!({"error": e.to_string()}),
     };
-    emit(ev.to_string());
+    ev["type"] = json!("proxy");
+    if let Some(saved) = saved {
+        ev["saved"] = json!(saved);
+    }
+    send_ev(ev.to_string());
 }
 
 /// Settings → Registries: the engine's daemon.json (in its WSL distro):
@@ -3395,5 +3415,77 @@ mod plugin_open_tests {
             assert!((1..=32).contains(&bits), "invalid prefix in {net}");
             assert!(!ip.starts_with("127.") && !ip.starts_with("169.254."), "loopback/link-local leaked: {net}");
         }
+    }
+
+    #[test]
+    fn proxy_attaches_saved_only_on_save_replies() {
+        use serde_json::{Value, json};
+        use std::io;
+
+        let pool_json = || Ok(json!({"settings": {"mode": "system"}, "pool": {"pool": "10.200.0.0/16"}}));
+
+        // Plain read syncs host proxy once and omits `saved`.
+        let mut syncs = 0usize;
+        let mut events: Vec<Value> = Vec::new();
+        super::proxy_with(
+            None,
+            || syncs += 1,
+            |_| unreachable!("read must not POST"),
+            pool_json,
+            |s| events.push(serde_json::from_str(&s).unwrap()),
+        );
+        assert_eq!(syncs, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "proxy");
+        assert!(events[0].get("saved").is_none());
+
+        // Successful save syncs host proxy twice, emits ok notice, and sets `saved: true`.
+        syncs = 0;
+        events.clear();
+        super::proxy_with(
+            Some(json!({"pool": "10.200.0.0/16"})),
+            || syncs += 1,
+            |_| Ok(()),
+            pool_json,
+            |s| events.push(serde_json::from_str(&s).unwrap()),
+        );
+        assert_eq!(syncs, 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "notice");
+        assert_eq!(events[0]["kind"], "ok");
+        assert_eq!(events[1]["type"], "proxy");
+        assert_eq!(events[1]["saved"], true);
+
+        // Failed save emits error notice and sets `saved: false`.
+        syncs = 0;
+        events.clear();
+        super::proxy_with(
+            Some(json!({"pool": "bad"})),
+            || syncs += 1,
+            |_| Err(io::Error::other("bad pool")),
+            pool_json,
+            |s| events.push(serde_json::from_str(&s).unwrap()),
+        );
+        assert_eq!(syncs, 1);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "notice");
+        assert_eq!(events[0]["kind"], "error");
+        assert_eq!(events[1]["type"], "proxy");
+        assert_eq!(events[1]["saved"], false);
+
+        // Save + read failure still emits `type: "proxy"`, `error`, and `saved: false`.
+        events.clear();
+        super::proxy_with(
+            Some(json!({"pool": "10.200.0.0/16"})),
+            || {},
+            |_| Err(io::Error::other("daemon offline")),
+            || Err(io::Error::other("daemon offline")),
+            |s| events.push(serde_json::from_str(&s).unwrap()),
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["kind"], "error");
+        assert_eq!(events[1]["type"], "proxy");
+        assert_eq!(events[1]["saved"], false);
+        assert_eq!(events[1]["error"], "daemon offline");
     }
 }

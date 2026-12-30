@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "تُفتح الصفوف في صفحة كاملة",
   "Interactive shell in {name}.": "صدفة تفاعلية في {name}.",
   "Shell exited": "انتهت الصدفة",
-  "Reconnect": "إعادة الاتصال"
+  "Reconnect": "إعادة الاتصال",
+  "Normalizes to {pool}.": "تُسوّى إلى {pool}.",
+  "Normalizes to {pool} (default).": "تُسوّى إلى {pool} (افتراضي)."
 }

@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Οι γραμμές ανοίγουν σε πλήρη σελίδα",
   "Interactive shell in {name}.": "Διαδραστικό κέλυφος στο {name}.",
   "Shell exited": "Το κέλυφος τερματίστηκε",
-  "Reconnect": "Επανασύνδεση"
+  "Reconnect": "Επανασύνδεση",
+  "Normalizes to {pool}.": "Κανονικοποιείται σε {pool}.",
+  "Normalizes to {pool} (default).": "Κανονικοποιείται σε {pool} (προεπιλογή)."
 }

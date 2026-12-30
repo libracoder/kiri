@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "行をクリックすると全画面ページで開きます",
   "Interactive shell in {name}.": "{name} の対話型シェル。",
   "Shell exited": "シェルが終了しました",
-  "Reconnect": "再接続"
+  "Reconnect": "再接続",
+  "Normalizes to {pool}.": "{pool} に正規化されます。",
+  "Normalizes to {pool} (default).": "{pool}（デフォルト）に正規化されます。"
 }

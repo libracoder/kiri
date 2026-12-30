@@ -3781,7 +3781,7 @@ function htmlVal(v) {
   return esc(v);
 }
 
-const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched: new Map(), runWatch: new Map(), need: null, probed: new Map(), probing: new Set(), why: new Map(), startErr: {}, fixed: null, openTab: null, listening: new Map(), starting: new Map(), scans: new Map(), scanf: { sev: "", fix: false, own: false }, view: "containers", vm: "stopped", containers: [], images: [], volumes: [], volSizes: {}, volSizesLoading: false, volSizesAt: 0, volSizesKey: "", volSizesInFlight: 0, networks: [], sort: { images: { key: "pulled", desc: true } }, filter: "", suffix: "kiri.localhost", collapsed: new Set(), res: null, resDraft: {}, gpu: null, gpuBusy: false, gpuSavePending: 0, gpuSavedInf: null, gpuTest: null, gpuTesting: false, gpuDetect: null, gpuDetecting: false, gpuInfDraft: null, gpuRefreshing: false, gpuCheckedAt: 0, gpuCheckedTimer: null, gpuPicked: "", gpuOnly: { containers: false, compose: false }, storage: null, stErr: "", stReclaiming: false, stReclaimed: null, stPruning: false, stPruned: null, bset: null, bsetDraft: null, vmnet: null, shellPath: null, shellPathBusy: false, proxy: null, pxDraft: {}, rports: null, rpDraft: {}, rpAt: 0, regcfg: null, regBase: null, regDraft: { insecure: [], mirrors: [] }, regAdd: { insecure: "", mirrors: "" }, dockersock: null, sockTaking: false, ctxSwitching: false,
+const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched: new Map(), runWatch: new Map(), need: null, probed: new Map(), probing: new Set(), why: new Map(), startErr: {}, fixed: null, openTab: null, listening: new Map(), starting: new Map(), scans: new Map(), scanf: { sev: "", fix: false, own: false }, view: "containers", vm: "stopped", containers: [], images: [], volumes: [], volSizes: {}, volSizesLoading: false, volSizesAt: 0, volSizesKey: "", volSizesInFlight: 0, networks: [], sort: { images: { key: "pulled", desc: true } }, filter: "", suffix: "kiri.localhost", collapsed: new Set(), res: null, resDraft: {}, gpu: null, gpuBusy: false, gpuSavePending: 0, gpuSavedInf: null, gpuTest: null, gpuTesting: false, gpuDetect: null, gpuDetecting: false, gpuInfDraft: null, gpuRefreshing: false, gpuCheckedAt: 0, gpuCheckedTimer: null, gpuPicked: "", gpuOnly: { containers: false, compose: false }, storage: null, stErr: "", stReclaiming: false, stReclaimed: null, stPruning: false, stPruned: null, bset: null, bsetDraft: null, vmnet: null, shellPath: null, shellPathBusy: false, proxy: null, pxDraft: {}, pxPoolDirty: false, pxDirty: false, pxSaving: false, pxSavePending: 0, pxSavedPool: null, pxSavedSettings: null, rports: null, rpDraft: {}, rpAt: 0, regcfg: null, regBase: null, regDraft: { insecure: [], mirrors: [] }, regAdd: { insecure: "", mirrors: "" }, dockersock: null, sockTaking: false, ctxSwitching: false,
   imp: { sources: null, source: null, inv: null, picked: { images: new Set(), volumes: new Set(), containers: new Set() }, steps: {}, running: false, summary: "" },
   upd: null, updGateLeft: false, engineStale: null, staleHidden: false, restarting: null,
   forgeCheck: null, forgeUpdating: false, forgeUpdatingTarget: "", forgeCardHidden: false, forgeHiddenVer: "", forgeSnoozing: false, forgeJustUpdated: null,
@@ -6142,6 +6142,11 @@ function poolDraw() {
   let text = c.text;
   if (c.cls !== "err") {
     const bridge = info.bridge && netParse(info.bridge);
+    if (p && v !== norm) {
+      text += " " + (norm === info.default
+        ? tr("Normalizes to {pool} (default).", { pool: esc(norm) })
+        : tr("Normalizes to {pool}.", { pool: esc(norm) }));
+    }
     if (norm !== info.pool) text += " " + tr("Existing networks keep their addresses.");
     if (bridge && !poolInside(bridge, p)) text += " " + tr("The default network moves on next restart.");
   }
@@ -6980,6 +6985,10 @@ function renderSettings() {
   const ilistScrolls = sameTab && bodyElPrev ? [...bodyElPrev.querySelectorAll(".ilist")].map((x) => x.scrollTop) : [];
   const crashScrolls = new Map();
   if (sameTab && bodyElPrev) for (const x of bodyElPrev.querySelectorAll("pre.dg-stack[data-crashstack]")) crashScrolls.set(x.dataset.crashstack, [x.scrollTop, x.scrollLeft]);
+  const activeEl = sameTab && bodyElPrev && bodyElPrev.contains(document.activeElement) ? document.activeElement : null;
+  const pxFocus = activeEl && (activeEl.id === "px-pool" || activeEl.id === "px-http" || activeEl.id === "px-https" || activeEl.id === "px-no_proxy")
+    ? { id: activeEl.id, start: activeEl.selectionStart, end: activeEl.selectionEnd, dir: activeEl.selectionDirection || "none" }
+    : null;
   let bodyEl;
   if (sameShell && bodyElPrev && tabsElPrev) {
     // Keep the Settings tab rail intact across live data refreshes so mid-click
@@ -7021,9 +7030,18 @@ function renderSettings() {
   }
   settingsShown.html = html; settingsShown.body = body; settingsShown.tabsKey = tabsKey; settingsShown.el = c.firstElementChild; settingsShown.tab = curTab;
   diagDrawn();
-  for (const k of ["http", "https", "no_proxy"]) $(`px-${k}`)?.addEventListener("input", (ev) => { ui.pxDraft[k] = ev.target.value; });
-  $("px-pool")?.addEventListener("input", (ev) => { ui.pxDraft.pool = ev.target.value.trim(); ui.pxPoolDirty = true; ui.pxSaving = false; poolDraw(); });
+  for (const k of ["http", "https", "no_proxy"]) $(`px-${k}`)?.addEventListener("input", (ev) => { ui.pxDraft[k] = ev.target.value; ui.pxDirty = true; });
+  $("px-pool")?.addEventListener("input", (ev) => { ui.pxDraft.pool = ev.target.value.trim(); ui.pxPoolDirty = true; poolDraw(); });
   poolDraw();
+  if (pxFocus) {
+    const el = $(pxFocus.id);
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (pxFocus.start != null && pxFocus.end != null) {
+        try { el.setSelectionRange(pxFocus.start, pxFocus.end, pxFocus.dir); } catch {}
+      }
+    }
+  }
   for (const k of ["insecure", "mirrors"]) {
     $(`reg-${k}`)?.addEventListener("input", (ev) => { ui.regAdd[k] = ev.target.value; });
     $(`reg-${k}`)?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); regListAdd(k); } });
@@ -12318,12 +12336,43 @@ window.kiri = {
       case "gputest": ui.gpuTesting = false; ui.gpuTest = e; if (ui.view === "settings") render(); break;
       case "gpudetect": ui.gpuDetecting = false; ui.gpuDetect = e; if (ui.view === "settings") render(); break;
       case "proxy": {
-        const keepPool = ui.pxPoolDirty && !ui.pxSaving && e.pool;
-        const prevPool = keepPool ? ui.pxDraft?.pool : undefined;
-        ui.proxy = e;
-        ui.pxSaving = false;
-        if (!keepPool) ui.pxPoolDirty = false;
-        ui.pxDraft = { ...(e.settings || {}), ...(e.pool ? { pool: keepPool ? prevPool : e.pool.pool } : {}) };
+        const answer = "saved" in e;
+        if (answer) {
+          ui.pxSavePending = Math.max(0, (ui.pxSavePending || 0) - 1);
+          if (ui.pxSavePending === 0) ui.pxSaving = false;
+        }
+        const applied = answer || ui.pxSavePending === 0;
+        const settled = answer && e.saved === true && !e.error && ui.pxSavePending === 0;
+        const poolSent = ui.pxSavedPool !== null;
+        const poolEditedDuringSave = poolSent && ui.pxDraft?.pool !== ui.pxSavedPool;
+        const pxSame = (a, b) => !!a && !!b
+          && (a.mode || "") === (b.mode || "")
+          && (a.http || "") === (b.http || "")
+          && (a.https || "") === (b.https || "")
+          && (a.no_proxy || "") === (b.no_proxy || "")
+          && !!a.containers === !!b.containers;
+        const settingsEditedDuringSave = ui.pxSavedSettings !== null && !pxSame(ui.pxDraft, ui.pxSavedSettings);
+        const keepPool = !!(ui.pxPoolDirty && (!settled || !poolSent || poolEditedDuringSave));
+        const keepSettings = !!(ui.pxDirty && (!settled || settingsEditedDuringSave));
+        const prevDraft = ui.pxDraft || {};
+        if (settled && poolSent && !poolEditedDuringSave) ui.pxPoolDirty = false;
+        if (settled && !settingsEditedDuringSave) ui.pxDirty = false;
+        if (answer && ui.pxSavePending === 0) {
+          ui.pxSavedPool = null;
+          ui.pxSavedSettings = null;
+        }
+        if (applied) {
+          ui.proxy = e;
+          if (!e.error) {
+            if (!e.pool) ui.pxPoolDirty = false;
+            const baseSettings = keepSettings
+              ? { ...(e.settings || {}), ...Object.fromEntries(["mode", "http", "https", "no_proxy", "containers"].filter((k) => k in prevDraft).map((k) => [k, prevDraft[k]])) }
+              : (e.settings || {});
+            ui.pxDraft = { ...baseSettings, ...(e.pool ? { pool: keepPool ? prevDraft.pool : e.pool.pool } : {}) };
+          } else if (keepPool || keepSettings) {
+            ui.pxDraft = { ...prevDraft };
+          }
+        }
         if (ui.view === "settings") render();
         break;
       }
@@ -12659,16 +12708,23 @@ $("ws-split").addEventListener("click", (ev) => {
   else if ((el = t("[data-https]"))) { if (!!+el.dataset.https !== !!ui.https) send("https", { value: !!+el.dataset.https }); }
   else if ((el = t("[data-impsrc]"))) { ui.imp.source = el.dataset.impsrc; ui.imp.inv = null; resetPicks(); const s = ui.imp.sources.find((x) => x.id === ui.imp.source); if (s?.running) send("inventory", { name: s.id }); render(); }
   else if (importClick(ev.target)) render();
-  else if ((el = t("[data-pxmode]"))) { ui.pxDraft.mode = el.dataset.pxmode; render(); }
-  else if ((el = t("[data-pxc]"))) { ui.pxDraft.containers = !!+el.dataset.pxc; render(); }
-  else if ((el = t("[data-poolreset]"))) { const f = $("px-pool"); if (f && ui.proxy?.pool) { f.value = ui.pxDraft.pool = ui.proxy.pool.default; ui.pxPoolDirty = true; ui.pxSaving = false; poolDraw(); } }
+  else if ((el = t("[data-pxmode]"))) { ui.pxDraft.mode = el.dataset.pxmode; ui.pxDirty = true; render(); }
+  else if ((el = t("[data-pxc]"))) { ui.pxDraft.containers = !!+el.dataset.pxc; ui.pxDirty = true; render(); }
+  else if ((el = t("[data-poolreset]"))) { const f = $("px-pool"); if (f && ui.proxy?.pool) { f.value = ui.pxDraft.pool = ui.proxy.pool.default; ui.pxPoolDirty = true; poolDraw(); } }
   else if ((el = t("[data-savepx]"))) {
     const f = $("px-pool");
     if (f) ui.pxDraft.pool = f.value.trim();
     if (!el.disabled && !(ui.proxy?.pool && poolCheck(ui.pxDraft.pool, ui.proxy.pool).cls === "err")) {
       const value = { ...ui.pxDraft };
-      if (!ui.pxPoolDirty) delete value.pool;
+      const p = ui.proxy?.pool && poolParse(ui.pxDraft.pool);
+      const changed = !!(p && poolCidr(p) !== ui.proxy.pool.pool);
+      const sendPool = !!(ui.proxy?.pool && (ui.pxPoolDirty || changed));
+      if (changed) ui.pxPoolDirty = true;
+      if (!sendPool) delete value.pool;
+      ui.pxSavePending = (ui.pxSavePending || 0) + 1;
       ui.pxSaving = true;
+      ui.pxSavedPool = sendPool ? value.pool : null;
+      ui.pxSavedSettings = { mode: value.mode, http: value.http || "", https: value.https || "", no_proxy: value.no_proxy || "", containers: !!value.containers };
       send("setproxy", { value });
     }
   }

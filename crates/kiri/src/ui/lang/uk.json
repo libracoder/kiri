@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Рядки відкриваються на повній сторінці",
   "Interactive shell in {name}.": "Інтерактивна оболонка в {name}.",
   "Shell exited": "Оболонка завершила роботу",
-  "Reconnect": "Перепідключити"
+  "Reconnect": "Перепідключити",
+  "Normalizes to {pool}.": "Нормалізується до {pool}.",
+  "Normalizes to {pool} (default).": "Нормалізується до {pool} (типово)."
 }

@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Las filas se abren en una página completa",
   "Interactive shell in {name}.": "Shell interactivo en {name}.",
   "Shell exited": "El shell ha finalizado",
-  "Reconnect": "Reconectar"
+  "Reconnect": "Reconectar",
+  "Normalizes to {pool}.": "Se normaliza a {pool}.",
+  "Normalizes to {pool} (default).": "Se normaliza a {pool} (predeterminado)."
 }

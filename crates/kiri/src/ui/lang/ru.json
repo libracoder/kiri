@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Строки открываются на отдельной странице",
   "Interactive shell in {name}.": "Интерактивная оболочка в {name}.",
   "Shell exited": "Оболочка завершила работу",
-  "Reconnect": "Переподключить"
+  "Reconnect": "Переподключить",
+  "Normalizes to {pool}.": "Нормализуется к {pool}.",
+  "Normalizes to {pool} (default).": "Нормализуется к {pool} (по умолчанию)."
 }

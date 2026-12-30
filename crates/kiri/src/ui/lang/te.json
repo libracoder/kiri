@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "వరుసలు పూర్తి పేజీలో తెరుచుకుంటాయి",
   "Interactive shell in {name}.": "{name} లో ఇంటరాక్టివ్ షెల్.",
   "Shell exited": "షెల్ ముగిసింది",
-  "Reconnect": "మళ్లీ కనెక్ట్ చేయండి"
+  "Reconnect": "మళ్లీ కనెక్ట్ చేయండి",
+  "Normalizes to {pool}.": "{pool}కు సాధారణీకరించబడుతుంది.",
+  "Normalizes to {pool} (default).": "{pool} (డిఫాల్ట్)కు సాధారణీకరించబడుతుంది."
 }

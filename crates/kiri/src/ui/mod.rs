@@ -1585,21 +1585,41 @@ fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
 
 
 /// Reads (or saves, then reads) the proxy settings and what is in effect.
+/// The answer to a save says whether it was saved (`saved`), so the page knows
+/// its own save's answer from a read that crossed it.
 fn proxy(save: Option<serde_json::Value>) {
-    if let Some(body) = save {
-        match client::request("POST", "/kiri/proxy", Some(&body)) {
-            Ok(r) if r.ok() => emit(notice("ok", &tr("Network settings saved"))),
-            Ok(r) => emit(notice("error", &r.error())),
-            Err(e) => emit(notice("error", &e.to_string())),
+    proxy_with(save, |body| client::request("POST", "/kiri/proxy", Some(body)), || client::get("/kiri/proxy"), emit);
+}
+
+fn proxy_with(
+    save: Option<serde_json::Value>,
+    post: impl FnOnce(&serde_json::Value) -> io::Result<client::Response>,
+    get: impl FnOnce() -> io::Result<serde_json::Value>,
+    mut send_ev: impl FnMut(String),
+) {
+    let saved = save.map(|body| match post(&body) {
+        Ok(r) if r.ok() => {
+            send_ev(notice("ok", &tr("Network settings saved")));
+            true
         }
-    }
-    match client::get("/kiri/proxy") {
-        Ok(mut v) => {
-            v["type"] = "proxy".into();
-            emit(v.to_string());
+        Ok(r) => {
+            send_ev(notice("error", &r.error()));
+            false
         }
-        Err(e) => emit(serde_json::json!({"type": "proxy", "error": e.to_string()}).to_string()),
+        Err(e) => {
+            send_ev(notice("error", &e.to_string()));
+            false
+        }
+    });
+    let mut v = match get() {
+        Ok(v) => v,
+        Err(e) => serde_json::json!({"error": e.to_string()}),
+    };
+    v["type"] = "proxy".into();
+    if let Some(saved) = saved {
+        v["saved"] = saved.into();
     }
+    send_ev(v.to_string());
 }
 
 /// Settings → Registries: reads (or saves, then reads) daemon.json's
@@ -5017,5 +5037,54 @@ mod webview_reload_tests {
         assert!(!super::should_auto_restart_stale_engine(true, true));
         assert!(!super::should_auto_restart_stale_engine(true, false));
         assert!(super::should_auto_restart_stale_engine(false, false), "macOS auto-restarts silently on background update check");
+    }
+
+    #[test]
+    fn proxy_attaches_saved_only_on_save_replies() {
+        use serde_json::{Value, json};
+        use std::io;
+
+        let ok_resp = || Ok(super::client::Response { status: 200, body: Vec::new() });
+        let bad_resp = || Ok(super::client::Response { status: 400, body: br#"{"message":"bad pool"}"#.to_vec() });
+        let pool_json = || Ok(json!({"settings": {"mode": "system"}, "pool": {"pool": "10.200.0.0/16"}}));
+
+        // Plain read omits `saved`.
+        let mut events: Vec<Value> = Vec::new();
+        super::proxy_with(None, |_| unreachable!("read must not POST"), pool_json, |s| events.push(serde_json::from_str(&s).unwrap()));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "proxy");
+        assert!(events[0].get("saved").is_none());
+
+        // Successful save emits ok notice and `saved: true`.
+        events.clear();
+        super::proxy_with(Some(json!({"pool": "10.200.0.0/16"})), |_| ok_resp(), pool_json, |s| events.push(serde_json::from_str(&s).unwrap()));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "notice");
+        assert_eq!(events[0]["kind"], "ok");
+        assert_eq!(events[1]["type"], "proxy");
+        assert_eq!(events[1]["saved"], true);
+
+        // Failed save (HTTP 400) emits error notice and `saved: false`.
+        events.clear();
+        super::proxy_with(Some(json!({"pool": "bad"})), |_| bad_resp(), pool_json, |s| events.push(serde_json::from_str(&s).unwrap()));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "notice");
+        assert_eq!(events[0]["kind"], "error");
+        assert_eq!(events[1]["type"], "proxy");
+        assert_eq!(events[1]["saved"], false);
+
+        // Transport failure on save + read still emits `type: "proxy"`, `error`, and `saved: false`.
+        events.clear();
+        super::proxy_with(
+            Some(json!({"pool": "10.200.0.0/16"})),
+            |_| Err(io::Error::other("daemon offline")),
+            || Err(io::Error::other("daemon offline")),
+            |s| events.push(serde_json::from_str(&s).unwrap()),
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["kind"], "error");
+        assert_eq!(events[1]["type"], "proxy");
+        assert_eq!(events[1]["saved"], false);
+        assert_eq!(events[1]["error"], "daemon offline");
     }
 }

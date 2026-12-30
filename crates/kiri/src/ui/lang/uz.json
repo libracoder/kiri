@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Qatorlar toʻliq sahifada ochiladi",
   "Interactive shell in {name}.": "{name} ichidagi interaktiv qobiq.",
   "Shell exited": "Qobiq yopildi",
-  "Reconnect": "Qayta ulanish"
+  "Reconnect": "Qayta ulanish",
+  "Normalizes to {pool}.": "{pool} ko‘rinishiga normallashtiriladi.",
+  "Normalizes to {pool} (default).": "{pool} (standart) ko‘rinishiga normallashtiriladi."
 }

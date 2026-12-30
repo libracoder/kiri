@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Rivit avautuvat koko sivulle",
   "Interactive shell in {name}.": "Vuorovaikutteinen komentotulkki kohteessa {name}.",
   "Shell exited": "Komentotulkki sulkeutui",
-  "Reconnect": "Yhdistä uudelleen"
+  "Reconnect": "Yhdistä uudelleen",
+  "Normalizes to {pool}.": "Normalisoituu muotoon {pool}.",
+  "Normalizes to {pool} (default).": "Normalisoituu muotoon {pool} (oletus)."
 }

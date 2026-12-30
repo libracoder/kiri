@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Hàng mở thành trang đầy đủ",
   "Interactive shell in {name}.": "Shell tương tác trong {name}.",
   "Shell exited": "Shell đã thoát",
-  "Reconnect": "Kết nối lại"
+  "Reconnect": "Kết nối lại",
+  "Normalizes to {pool}.": "Chuẩn hóa thành {pool}.",
+  "Normalizes to {pool} (default).": "Chuẩn hóa thành {pool} (mặc định)."
 }

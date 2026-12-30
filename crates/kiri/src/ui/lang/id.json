@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Baris terbuka di halaman penuh",
   "Interactive shell in {name}.": "Shell interaktif di {name}.",
   "Shell exited": "Shell keluar",
-  "Reconnect": "Sambungkan ulang"
+  "Reconnect": "Sambungkan ulang",
+  "Normalizes to {pool}.": "Dinormalisasi ke {pool}.",
+  "Normalizes to {pool} (default).": "Dinormalisasi ke {pool} (bawaan)."
 }

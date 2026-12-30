@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "ረድፎች በሙሉ ገጽ ይከፈታሉ",
   "Interactive shell in {name}.": "በ{name} ውስጥ መስተጋብራዊ ሼል።",
   "Shell exited": "ሼሉ ወጥቷል",
-  "Reconnect": "እንደገና አገናኝ"
+  "Reconnect": "እንደገና አገናኝ",
+  "Normalizes to {pool}.": "ወደ {pool} ይስተካከላል።",
+  "Normalizes to {pool} (default).": "ወደ {pool} (ነባሪ) ይስተካከላል።"
 }

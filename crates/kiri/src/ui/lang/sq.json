@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Rreshtat hapen në një faqe të plotë",
   "Interactive shell in {name}.": "Shell interaktiv në {name}.",
   "Shell exited": "Shell-i u mbyll",
-  "Reconnect": "Rilidhu"
+  "Reconnect": "Rilidhu",
+  "Normalizes to {pool}.": "Normalizohet në {pool}.",
+  "Normalizes to {pool} (default).": "Normalizohet në {pool} (parazgjedhje)."
 }
