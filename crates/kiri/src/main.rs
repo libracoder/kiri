@@ -99,6 +99,8 @@ mod k8s;
 mod kubeconfig;
 #[cfg(unix)]
 mod machine;
+#[cfg(unix)]
+mod sandbox;
 // `kiri node enable | disable`: a Linux host as a Kubernetes node.
 #[cfg(any(unix, windows))]
 mod node;
@@ -204,6 +206,8 @@ const USAGE_LINES: &[&str] = &[
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       kiri gpu [status | enable | disable | setup | inference | test]   GPU passthrough, Metal bridge, and Linux CDI setup",
     "       kiri machine create NAME [--distro D | --image IMAGE] [--home local|host] [--systemd] | list | shell NAME | start | stop | restart | delete NAME",
+    #[cfg(any(unix, windows))]
+    "       kiri box create | exec | shell | run | ls | stop | rm | policy | export | snapshot | pool ...   isolated agent sandboxes",
     #[cfg(target_os = "linux")]
     "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd hosts)",
     #[cfg(target_os = "macos")]
@@ -322,6 +326,8 @@ enum Command<'a> {
     #[cfg(unix)]
     Machine(&'a [String]),
     #[cfg(any(unix, windows))]
+    Box(&'a [String]),
+    #[cfg(any(unix, windows))]
     Node(&'a [String]),
     #[cfg(any(unix, windows))]
     Keeper(&'a [String]),
@@ -417,6 +423,8 @@ impl<'a> Command<'a> {
             Some("k8s") => Some(Command::K8s(&args[1..])),
             #[cfg(unix)]
             Some("machine") => Some(Command::Machine(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("box") => Some(Command::Box(&args[1..])),
             #[cfg(any(unix, windows))]
             Some("node") => Some(Command::Node(&args[1..])),
             #[cfg(any(unix, windows))]
@@ -667,6 +675,10 @@ fn main() -> ExitCode {
         Some(Command::K8s(rest)) => k8s::run(rest),
         #[cfg(unix)]
         Some(Command::Machine(rest)) => machine::run(rest),
+        #[cfg(unix)]
+        Some(Command::Box(rest)) => sandbox::run(rest),
+        #[cfg(windows)]
+        Some(Command::Box(rest)) => wsl::run_box(rest),
         #[cfg(any(unix, windows))]
         Some(Command::Node(rest)) => node::run(rest),
         #[cfg(any(unix, windows))]

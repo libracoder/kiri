@@ -5,7 +5,7 @@
 #[cfg(target_os = "linux")]
 pub mod access;
 mod api;
-mod apparmor;
+pub(crate) mod apparmor;
 pub(crate) mod binds;
 #[cfg(target_os = "linux")]
 mod bindstage;
@@ -76,7 +76,7 @@ mod treecopy;
 #[cfg(target_os = "macos")]
 mod usb;
 mod vmcpu;
-mod vmlink;
+pub(crate) mod vmlink;
 pub(crate) mod vmnet;
 mod volumes;
 #[cfg(target_os = "macos")]

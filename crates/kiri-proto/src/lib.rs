@@ -779,6 +779,11 @@ pub const HOST_UDP_PORT: u32 = 1042;
 /// relayed to `~/.kiri/run/gpu.sock` on the Mac.
 pub const GPU_BRIDGE_PORT: u32 = 1043;
 
+/// vsock port of a sandbox (`kiri box`) host L7 egress proxy. In sandbox VMs
+/// (`kiri.box` on the kernel command line), the guest agent listens on
+/// `127.0.0.1:1044` and relays each TCP connection to this vsock port.
+pub const BOX_EGRESS_PORT: u32 = 1044;
+
 /// Path where the guest agent listens for GPU bridge connections (inside a
 /// root-only `0700` directory in the VM). Bind-mounted ONLY into containers
 /// created with `--gpus`, never visible to other containers.

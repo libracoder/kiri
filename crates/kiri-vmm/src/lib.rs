@@ -13,6 +13,9 @@ use std::path::PathBuf;
 pub struct ShareDir {
     pub name: String,
     pub dir: PathBuf,
+    /// When true, the hypervisor/virtiofs layer rejects all mutations
+    /// (`EROFS`) for any file or directory under this share.
+    pub read_only: bool,
 }
 
 /// The host directories shared with the guest, under one virtiofs tag.

@@ -147,6 +147,10 @@ impl Pipe {
 /// so a `--gpus` container cannot exhaust PID 1 descriptors or starve other relays.
 pub const MAX_GPU_RELAYS: usize = 64;
 
+/// Maximum concurrent sandbox L7 egress relays accepted by the VM agent so
+/// a hostile guest cannot exhaust host or PID 1 descriptors.
+pub const MAX_BOX_EGRESS_RELAYS: usize = 32;
+
 /// Deadline for a non-blocking host vsock connect on a GPU bridge relay.
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -158,6 +162,8 @@ pub struct Relay {
     host_connecting: bool,
     /// True for GPU bridge relays (tracked against [`MAX_GPU_RELAYS`]).
     gpu_bridge: bool,
+    /// True for sandbox L7 egress relays (tracked against [`MAX_BOX_EGRESS_RELAYS`]).
+    box_egress: bool,
     header: Vec<u8>,
     /// host → container, container → host.
     up: Pipe,
@@ -200,6 +206,7 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
                     connected: false,
                     host_connecting: false,
                     gpu_bridge: false,
+        box_egress: false,
                     header: Vec::with_capacity(6),
                     up: Pipe::new(),
                     down: Pipe::new(),
@@ -318,6 +325,10 @@ pub const HALF_CLOSED_POLL_MS: libc::c_int = 250;
 impl Relay {
     pub fn is_gpu_bridge(&self) -> bool {
         self.gpu_bridge
+    }
+
+    pub fn is_box_egress(&self) -> bool {
+        self.box_egress
     }
 
     pub fn is_host_connecting(&self) -> bool {
@@ -883,6 +894,7 @@ pub fn accept_egress_with(
         connected: true,
         host_connecting: false,
         gpu_bridge: false,
+        box_egress: false,
         header: Vec::new(),
         up: Pipe::new(),
         down: Pipe::new(),
@@ -954,6 +966,7 @@ pub fn accept_host_bound_with(
         connected: true,
         host_connecting: false,
         gpu_bridge: false,
+        box_egress: false,
         header: Vec::new(),
         up: Pipe::new(),
         down: Pipe::new(),
@@ -1019,12 +1032,12 @@ impl Relay {
         if sys::set_nonblocking(host.as_raw_fd()).is_err() {
             return Relay::dead_one(client);
         }
-        Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None }
+        Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None }
     }
 
     /// A relay that only exists to close `fd` on the next sweep.
     pub fn dead_one(fd: OwnedFd) -> Relay {
-        Relay { host: fd, target: None, connected: false, host_connecting: false, gpu_bridge: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, udp_peer: None }
+        Relay { host: fd, target: None, connected: false, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, udp_peer: None }
     }
 }
 
@@ -1141,6 +1154,82 @@ pub fn accept_gpu_bridge(listener: &OwnedFd) -> Option<Relay> {
     accept_unix_vsock(listener, GPU_VSOCK_PORT, true)
 }
 
+/// Sandbox (`kiri box`) egress proxy listener inside the VM: binds
+/// `127.0.0.1:1044` and relays each TCP connection over vsock to the host
+/// L7 proxy on [`kiri_proto::BOX_EGRESS_PORT`].
+pub const BOX_EGRESS_VSOCK_PORT: u32 = kiri_proto::BOX_EGRESS_PORT;
+
+pub fn listen_box_egress() -> io::Result<OwnedFd> {
+    // SAFETY: plain TCP loopback listener; fd is owned immediately.
+    unsafe {
+        let fd = sys::check(
+            libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _,
+            "box egress socket",
+        )?;
+        let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        let one: libc::c_int = 1;
+        let _ = libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&one as *const libc::c_int).cast(), 4);
+        let mut a: libc::sockaddr_in = std::mem::zeroed();
+        a.sin_family = libc::AF_INET as libc::sa_family_t;
+        a.sin_addr.s_addr = u32::from_be_bytes([127, 0, 0, 1]).to_be();
+        a.sin_port = (BOX_EGRESS_VSOCK_PORT as u16).to_be();
+        sys::check(
+            libc::bind(sock.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _,
+            "box egress bind",
+        )?;
+        sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "box egress listen")?;
+        Ok(sock)
+    }
+}
+
+pub fn accept_box_egress(listener: &OwnedFd) -> Option<Relay> {
+    // SAFETY: accept4 on a listening socket we own; fd is owned immediately.
+    let fd = unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        if !would_block(&e) {
+            note_fd_error("accept box egress", &e);
+        }
+        return None;
+    }
+    // SAFETY: fresh descriptor.
+    let client = unsafe { OwnedFd::from_raw_fd(fd) };
+    let one: libc::c_int = 1;
+    // SAFETY: setting TCP_NODELAY on a stream socket we own.
+    unsafe {
+        libc::setsockopt(client.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY, (&one as *const libc::c_int).cast(), 4);
+    }
+    let (host, host_connecting) = match super::transport::dial_nonblock(BOX_EGRESS_VSOCK_PORT) {
+        Ok(pair) => pair,
+        Err(e) => {
+            note_fd_error("box egress dial", &e);
+            return Some(Relay::dead_one(client));
+        }
+    };
+    Some(Relay {
+        host,
+        target: Some(client),
+        connected: true,
+        host_connecting,
+        gpu_bridge: false,
+        box_egress: true,
+        header: Vec::new(),
+        up: Pipe::new(),
+        down: Pipe::new(),
+        dead: false,
+        udp: false,
+        framed: false,
+        udp_peer: None,
+    })
+}
+
 fn accept_unix_vsock(listener: &OwnedFd, vsock_port: u32, gpu_bridge: bool) -> Option<Relay> {
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
@@ -1174,6 +1263,7 @@ fn accept_unix_vsock(listener: &OwnedFd, vsock_port: u32, gpu_bridge: bool) -> O
         connected: true,
         host_connecting,
         gpu_bridge,
+        box_egress: false,
         header: Vec::new(),
         up: Pipe::new(),
         down: Pipe::new(),
@@ -1231,7 +1321,7 @@ pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
+    Some(Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
 }
 
 /// The agent's listener for datagrams to the host's address in the VM, on
@@ -1403,7 +1493,7 @@ impl HostUdp<'_> {
             let mut header = [127, 0, 0, 1, 0, 0];
             header[4..].copy_from_slice(&port.to_be_bytes());
             down.buf.extend_from_slice(&header);
-            let mut relay = Relay { host, target: Some(socket), connected: !connecting, host_connecting: false, gpu_bridge: false, header: Vec::new(), up: Pipe::new(), down, dead: false, udp: true, framed: false, udp_peer: Some(key) };
+            let mut relay = Relay { host, target: Some(socket), connected: !connecting, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down, dead: false, udp: true, framed: false, udp_peer: Some(key) };
             relay.feed_datagram(&self.buf[..n]);
             relays.push(relay);
         }
@@ -2327,6 +2417,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
+        box_egress: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2377,6 +2468,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
+        box_egress: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2417,6 +2509,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
+        box_egress: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2452,6 +2545,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
+        box_egress: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2477,6 +2571,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
+        box_egress: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2507,6 +2602,7 @@ mod tests {
                 connected: false,
                 host_connecting: false,
                 gpu_bridge: false,
+        box_egress: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2966,6 +3062,7 @@ mod tests {
             connected: true,
             host_connecting: false,
             gpu_bridge: false,
+        box_egress: false,
             header: Vec::new(),
             up: super::Pipe::new(),
             down: super::Pipe::new(),

@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -896,6 +896,7 @@ const MUT_GEN_STRIPES: usize = 256;
 struct ShareRoot {
     name: String,
     dir: PathBuf,
+    read_only: bool,
     ino: u64,
     opened: RwLock<Option<OpenedRoot>>,
     /// Canonical host path populated once the root fd is opened (lock-free
@@ -1436,6 +1437,7 @@ impl FsState {
 pub struct VirtioFs {
     tag: [u8; 36],
     roots: Vec<ShareRoot>,
+    ro_roots: Vec<(PathBuf, Vec<OsString>)>,
     primary_dev: Option<libc::dev_t>,
     state: RwLock<FsState>,
     closing: AtomicBool,
@@ -1520,9 +1522,11 @@ impl VirtioFs {
             if let Some(m) = init_mnton {
                 let _ = mnton_cell.set(m);
             }
+            let canonical_root_dir = std::fs::canonicalize(&d.dir).unwrap_or_else(|_| d.dir.clone());
             roots.push(ShareRoot {
                 name: d.name,
-                dir: d.dir,
+                dir: canonical_root_dir,
+                read_only: d.read_only,
                 ino,
                 opened: RwLock::new(opened),
                 canonical_dir: canonical_cell,
@@ -1536,9 +1540,26 @@ impl VirtioFs {
             });
         }
 
+        let ro_roots: Vec<(PathBuf, Vec<OsString>)> = roots
+            .iter()
+            .filter(|r| r.read_only)
+            .map(|r| {
+                let comps = r
+                    .dir
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => Some(s.to_os_string()),
+                        _ => None,
+                    })
+                    .collect();
+                (r.dir.clone(), comps)
+            })
+            .collect();
+
         Self {
             tag,
             roots,
+            ro_roots,
             primary_dev,
             state: RwLock::new(FsState {
                 epoch: 0,
@@ -2904,6 +2925,144 @@ impl VirtioFs {
         Some(out)
     }
 
+    fn ro_comp_eq(a: &OsStr, b: &OsStr) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a.to_str(), b.to_str()) {
+            (Some(sa), Some(sb)) => {
+                if sa.is_ascii() && sb.is_ascii() {
+                    sa.eq_ignore_ascii_case(sb)
+                } else {
+                    sa.to_lowercase() == sb.to_lowercase()
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn path_covered_by_ro_roots(&self, full: &Path, include_ancestors: bool) -> bool {
+        if self.ro_roots.is_empty() {
+            return false;
+        }
+        let full_comps: Vec<&OsStr> = full
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        self.ro_roots.iter().any(|(ro_dir, ro_comps)| {
+            if full == *ro_dir || full.starts_with(ro_dir) {
+                return true;
+            }
+            if !ro_comps.is_empty()
+                && full_comps.len() >= ro_comps.len()
+                && full_comps[..ro_comps.len()]
+                    .iter()
+                    .zip(ro_comps)
+                    .all(|(a, b)| Self::ro_comp_eq(a, b))
+            {
+                return true;
+            }
+            if include_ancestors {
+                if ro_dir.starts_with(full) {
+                    return true;
+                }
+                if !full_comps.is_empty()
+                    && ro_comps.len() > full_comps.len()
+                    && ro_comps[..full_comps.len()]
+                        .iter()
+                        .zip(&full_comps)
+                        .all(|(a, b)| Self::ro_comp_eq(a, b))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// True when `nodeid` is the synthetic root, has any alias inside a
+    /// `read_only` share root, or resolves to a host path covered by any
+    /// `read_only` share root (protects even overlapping share configurations
+    /// on case-insensitive APFS). Fast-paths with zero locks when no root is
+    /// read-only, and uses a shared read lock otherwise so concurrent writes
+    /// are never serialized.
+    fn is_node_read_only(&self, nodeid: u64, req_epoch: u64) -> Result<bool, i32> {
+        if nodeid == ROOT_INODE {
+            return Ok(true);
+        }
+        if self.ro_roots.is_empty() {
+            return Ok(false);
+        }
+        let st = self.state_read();
+        if st.epoch != req_epoch {
+            return Err(LINUX_ESTALE);
+        }
+        let Some(entry) = st.inodes.get(&nodeid) else {
+            return Ok(false);
+        };
+        if entry
+            .paths
+            .iter()
+            .any(|(ridx, _)| self.roots.get(*ridx).is_some_and(|r| r.read_only))
+        {
+            return Ok(true);
+        }
+        // Also check canonical containment against every read-only root so
+        // overlapping RW/RO shares never lose read-only protection when an
+        // inode alias is cached through the RW share.
+        for (ridx, rel) in &entry.paths {
+            let Some(root) = self.roots.get(*ridx) else { continue };
+            let full = if rel.as_os_str().is_empty() {
+                root.dir.clone()
+            } else {
+                root.dir.join(rel)
+            };
+            if self.path_covered_by_ro_roots(&full, false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// True when a child named `name` inside `parent` resolves to, beneath, or
+    /// as an ancestor of any `read_only` share root (protects overlapping RW
+    /// parents from unlinking, rmdiring, or renaming a read-only child or its
+    /// parent directory).
+    fn is_child_read_only(&self, parent: u64, name: &[u8], req_epoch: u64) -> Result<bool, i32> {
+        if self.ro_roots.is_empty() || name.is_empty() {
+            return Ok(false);
+        }
+        if parent == ROOT_INODE {
+            return Ok(true);
+        }
+        let st = self.state_read();
+        if st.epoch != req_epoch {
+            return Err(LINUX_ESTALE);
+        }
+        let Some(entry) = st.inodes.get(&parent) else {
+            return Ok(false);
+        };
+        let name_os = OsStr::from_bytes(name);
+        for (ridx, rel) in &entry.paths {
+            let Some(root) = self.roots.get(*ridx) else { continue };
+            if root.read_only {
+                return Ok(true);
+            }
+            let full = if rel.as_os_str().is_empty() {
+                root.dir.join(name_os)
+            } else {
+                root.dir.join(rel).join(name_os)
+            };
+            if self.path_covered_by_ro_roots(&full, true) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
@@ -2915,6 +3074,85 @@ impl VirtioFs {
         direct: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), i32> {
+        // Enforce hypervisor-level read-only share protection before any mutating opcode.
+        match opcode {
+            FUSE_SETATTR | FUSE_SYMLINK | FUSE_MKNOD | FUSE_MKDIR | FUSE_CREATE | FUSE_WRITE
+            | FUSE_SETXATTR | FUSE_REMOVEXATTR | FUSE_FALLOCATE => {
+                if self.is_node_read_only(nodeid, req_epoch)? {
+                    return Err(LINUX_EROFS);
+                }
+            }
+            FUSE_UNLINK | FUSE_RMDIR => {
+                if self.is_node_read_only(nodeid, req_epoch)? {
+                    return Err(LINUX_EROFS);
+                }
+                if !self.ro_roots.is_empty() {
+                    let name = body.split(|&b| b == 0).next().unwrap_or(&[]);
+                    if self.is_child_read_only(nodeid, name, req_epoch)? {
+                        return Err(LINUX_EROFS);
+                    }
+                }
+            }
+            FUSE_RENAME | FUSE_RENAME2 => {
+                if self.is_node_read_only(nodeid, req_epoch)? {
+                    return Err(LINUX_EROFS);
+                }
+                if body.len() >= 8 {
+                    let newdir = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                    if self.is_node_read_only(newdir, req_epoch)? {
+                        return Err(LINUX_EROFS);
+                    }
+                    if !self.ro_roots.is_empty() {
+                        let names_off = if opcode == FUSE_RENAME2 { 16 } else { 8 };
+                        if let Some(names) = body.get(names_off..) {
+                            let mut parts = names.split(|&b| b == 0);
+                            if let Some(old_name) = parts.next()
+                                && self.is_child_read_only(nodeid, old_name, req_epoch)?
+                            {
+                                return Err(LINUX_EROFS);
+                            }
+                            if let Some(new_name) = parts.next()
+                                && self.is_child_read_only(newdir, new_name, req_epoch)?
+                            {
+                                return Err(LINUX_EROFS);
+                            }
+                        }
+                    }
+                }
+            }
+            FUSE_LINK => {
+                if self.is_node_read_only(nodeid, req_epoch)? {
+                    return Err(LINUX_EROFS);
+                }
+                // Refuse hardlinking a read-only file into a writable share, which
+                // would allow mutating the read-only host file via the new alias.
+                if body.len() >= 8 {
+                    let oldnodeid = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                    if self.is_node_read_only(oldnodeid, req_epoch)? {
+                        return Err(LINUX_EROFS);
+                    }
+                }
+            }
+            FUSE_OPEN => {
+                if body.len() >= 4 {
+                    let flags = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let wants_write = (flags & LINUX_O_ACCMODE) != 0
+                        || (flags & (LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_APPEND)) != 0;
+                    if wants_write && self.is_node_read_only(nodeid, req_epoch)? {
+                        return Err(LINUX_EROFS);
+                    }
+                }
+            }
+            FUSE_ACCESS => {
+                if body.len() >= 4 {
+                    let mask = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                    if (mask & 2) != 0 && self.is_node_read_only(nodeid, req_epoch)? {
+                        return Err(LINUX_EROFS);
+                    }
+                }
+            }
+            _ => {}
+        }
         match opcode {
             FUSE_INIT => {
                 if body.len() < 16 {
@@ -4006,6 +4244,12 @@ impl VirtioFs {
                         return Err(LINUX_ESTALE);
                     }
                     let of = st.open_files.get(&fh).ok_or(LINUX_EBADF)?;
+                    if of.nodeid != nodeid {
+                        return Err(LINUX_EBADF);
+                    }
+                    if !of.writable {
+                        return Err(LINUX_EROFS);
+                    }
                     // On APFS inode numbers never change as a 0-byte file grows,
                     // so skip the post-write `fstat` and second `FsState` lock
                     // when the open fd is bound to APFS and `host_key` is
@@ -4550,6 +4794,12 @@ impl VirtioFs {
                         return Err(LINUX_ESTALE);
                     }
                     let of = st.open_files.get(&fh).ok_or(LINUX_EBADF)?;
+                    if of.nodeid != nodeid {
+                        return Err(LINUX_EBADF);
+                    }
+                    if !of.writable {
+                        return Err(LINUX_EROFS);
+                    }
                     (Arc::clone(&of.fd), of.nodeid)
                 };
                 let raw = fd.as_raw_fd();
@@ -5334,7 +5584,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f"), b"x").unwrap();
-        let fs = VirtioFs::new(Share { tag: "kiri-mac".to_owned(), dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }] });
+        let fs = VirtioFs::new(Share { tag: "kiri-mac".to_owned(), dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone(), read_only: false }] });
         let ask = |opcode, nodeid, uid: u32, gid: u32, body: &[u8]| {
             let mut req = make_hdr(opcode, 1, nodeid, body);
             req[24..28].copy_from_slice(&uid.to_le_bytes());
@@ -5382,7 +5632,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone(), read_only: false }],
         });
 
         // Lookup synthetic root -> "proj"
@@ -5471,7 +5721,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone(), read_only: false }],
         });
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
         let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
@@ -5620,7 +5870,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: share_dir.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: share_dir.clone(), read_only: false }],
         });
 
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
@@ -5725,7 +5975,7 @@ mod tests {
 
         let mut fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone(), read_only: false }],
         });
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
         let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
@@ -5771,7 +6021,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone(), read_only: false }],
         });
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
         let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
@@ -5854,7 +6104,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone(), read_only: false }],
         });
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
         let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
@@ -6003,7 +6253,7 @@ mod tests {
         // 7. Open-file FD cap returns -EMFILE without exhausting daemon descriptors.
         let capped = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: dir.clone(), read_only: false }],
         })
         .with_max_open_files(2);
         let rep = capped.handle_fuse(&make_hdr(FUSE_LOOKUP, 20, ROOT_INODE, b"proj\0")).unwrap();
@@ -6094,8 +6344,8 @@ mod tests {
         let mut fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
             dirs: vec![
-                ShareDir { name: "r1".to_owned(), dir: root1.clone() },
-                ShareDir { name: "r2".to_owned(), dir: root2.clone() },
+                ShareDir { name: "r1".to_owned(), dir: root1.clone(), read_only: false },
+                ShareDir { name: "r2".to_owned(), dir: root2.clone(), read_only: false },
             ],
         });
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"r1\0")).unwrap();
@@ -6314,7 +6564,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".into(),
-            dirs: vec![crate::ShareDir { name: "work".into(), dir: root.clone() }],
+            dirs: vec![crate::ShareDir { name: "work".into(), dir: root.clone(), read_only: false }],
         });
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"work\0")).unwrap();
         let dir_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
@@ -6357,7 +6607,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".into(),
-            dirs: vec![crate::ShareDir { name: "work".into(), dir: root.clone() }],
+            dirs: vec![crate::ShareDir { name: "work".into(), dir: root.clone(), read_only: false }],
         })
         .with_max_open_dirs(2);
 
@@ -6432,7 +6682,7 @@ mod tests {
         // 5. Open-file slot reservation prevents creating/truncating a file when capped.
         let capped = VirtioFs::new(Share {
             tag: "kiri-mac".into(),
-            dirs: vec![crate::ShareDir { name: "work".into(), dir: root.clone() }],
+            dirs: vec![crate::ShareDir { name: "work".into(), dir: root.clone(), read_only: false }],
         })
         .with_max_open_files(1);
         let rep = capped.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"work\0")).unwrap();
@@ -6758,7 +7008,7 @@ mod tests {
 
         let fs = Arc::new(VirtioFs::new(Share {
             tag: "kiri-mac".into(),
-            dirs: vec![ShareDir { name: "work".into(), dir: root.clone() }],
+            dirs: vec![ShareDir { name: "work".into(), dir: root.clone(), read_only: false }],
         }));
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"work\0")).unwrap();
         let root_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
@@ -6835,7 +7085,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false }],
         });
         let init = fs.handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &[7, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
         assert_eq!(i32::from_le_bytes(init[4..8].try_into().unwrap()), 0);
@@ -6898,7 +7148,7 @@ mod tests {
 
         let mut fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false }],
         });
 
         // 1. Both VirtioDevice and ConcurrentVirtioDevice advertise a 1,024-slot ring.
@@ -7068,7 +7318,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false }],
         });
 
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
@@ -7221,7 +7471,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false }],
         });
         let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"proj\0")).unwrap();
         let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
@@ -7331,7 +7581,7 @@ mod tests {
 
         let mut fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false }],
         });
 
         // 1. FUSE_INIT advertises max_write = 1 MiB.
@@ -7565,7 +7815,7 @@ mod tests {
         if Path::new("/System/Volumes/Data").exists() {
             let fs = VirtioFs::new(Share {
                 tag: "kiri-mac".to_owned(),
-                dirs: vec![ShareDir { name: "sysvol".to_owned(), dir: PathBuf::from("/System/Volumes") }],
+                dirs: vec![ShareDir { name: "sysvol".to_owned(), dir: PathBuf::from("/System/Volumes"), read_only: false }],
             });
             let root_dev = fs.state().inodes.get(&2).and_then(|e| e.host_key).map(|(d, _)| d).unwrap();
             let fake_ino = 999u64;
@@ -7601,7 +7851,7 @@ mod tests {
 
         let fs = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false }],
         });
 
         // 1. FUSE_INIT negotiates FUSE_PARALLEL_DIROPS, FUSE_CACHE_SYMLINKS, and max_background=64.
@@ -7829,6 +8079,158 @@ mod tests {
         assert!(!path_parts_touch_submount(rm, &base_comps, Path::new("alice"), None, &ascii_sms, false));
         assert!(path_parts_touch_submount(rm, &base_comps, Path::new("alice"), None, &ascii_sms, true));
         assert!(!path_parts_touch_submount(rm, &base_comps, Path::new("alice/proj"), None, &ascii_sms, true));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn virtio_fs_read_only_share_rejects_mutations_and_hardlink_escape() {
+        let base = std::env::temp_dir().join(format!("kiri-hvf-fs-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ro_dir = base.join("ro");
+        let rw_dir = base.join("rw");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::create_dir_all(&rw_dir).unwrap();
+        std::fs::write(ro_dir.join("secret.txt"), b"immutable").unwrap();
+
+        let fs = VirtioFs::new(Share {
+            tag: "kiri-mac".to_owned(),
+            dirs: vec![
+                ShareDir { name: "ro".to_owned(), dir: ro_dir.clone(), read_only: true },
+                ShareDir { name: "rw".to_owned(), dir: rw_dir.clone(), read_only: false },
+            ],
+        });
+        let init = fs.handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &[7, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
+        assert_eq!(i32::from_le_bytes(init[4..8].try_into().unwrap()), 0);
+
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, 1, b"ro\0")).unwrap();
+        let ro_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 3, 1, b"rw\0")).unwrap();
+        let rw_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 4, ro_ino, b"secret.txt\0")).unwrap();
+        let file_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+
+        // Read-only open succeeds.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPEN, 5, file_ino, &0u32.to_le_bytes())).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+
+        // Write open, truncate, create, unlink, mkdir, setattr all fail with EROFS.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPEN, 6, file_ino, &2u32.to_le_bytes())).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EROFS);
+
+        let mut cbody = Vec::new();
+        cbody.extend_from_slice(&2u32.to_le_bytes());
+        cbody.extend_from_slice(&0o644u32.to_le_bytes());
+        cbody.extend_from_slice(&0u32.to_le_bytes());
+        cbody.extend_from_slice(&0u32.to_le_bytes());
+        cbody.extend_from_slice(b"evil.txt\0");
+        let rep = fs.handle_fuse(&make_hdr(FUSE_CREATE, 7, ro_ino, &cbody)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EROFS);
+
+        let rep = fs.handle_fuse(&make_hdr(FUSE_UNLINK, 8, ro_ino, b"secret.txt\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EROFS);
+
+        // Cross-root hardlink from RO share into RW share must also fail with EROFS.
+        let mut lbody = Vec::new();
+        lbody.extend_from_slice(&file_ino.to_le_bytes());
+        lbody.extend_from_slice(b"escaped.txt\0");
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LINK, 9, rw_ino, &lbody)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EROFS);
+
+        // Host file remains untouched.
+        assert_eq!(std::fs::read(ro_dir.join("secret.txt")).unwrap(), b"immutable");
+        assert!(!ro_dir.join("evil.txt").exists());
+        assert!(!rw_dir.join("escaped.txt").exists());
+
+        // Overlapping RW/RO shares: case-insensitive APFS lookup + parent-dir
+        // unlink/rename of a nested RO child must still return EROFS, and
+        // `is_node_read_only` must never require an exclusive write lock.
+        let overlap_ro = rw_dir.join("ro_nested");
+        std::fs::create_dir_all(&overlap_ro).unwrap();
+        std::fs::write(overlap_ro.join("locked.txt"), b"locked").unwrap();
+        let fs_overlap = VirtioFs::new(Share {
+            tag: "kiri-overlap".to_owned(),
+            dirs: vec![
+                ShareDir { name: "rw".to_owned(), dir: rw_dir.clone(), read_only: false },
+                ShareDir { name: "ro".to_owned(), dir: overlap_ro.clone(), read_only: true },
+            ],
+        });
+        let init = fs_overlap
+            .handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &[7, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(init[4..8].try_into().unwrap()), 0);
+        let rep = fs_overlap.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, 1, b"rw\0")).unwrap();
+        let rw_parent_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        // Read lock held simultaneously must not deadlock `is_node_read_only` or `is_child_read_only`.
+        {
+            let _read_guard = fs_overlap.state_read();
+            assert!(!fs_overlap.is_node_read_only(rw_parent_ino, 0).unwrap());
+            assert!(fs_overlap.is_child_read_only(rw_parent_ino, b"RO_NESTED", 0).unwrap());
+        }
+        // Unlink/rmdir/rename targeting the RO child (even with different ASCII case) is refused.
+        let rep = fs_overlap.handle_fuse(&make_hdr(FUSE_RMDIR, 3, rw_parent_ino, b"RO_NESTED\0")).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EROFS);
+        let mut rbody = Vec::new();
+        rbody.extend_from_slice(&rw_parent_ino.to_le_bytes());
+        rbody.extend_from_slice(b"RO_NESTED\0moved\0");
+        let rep = fs_overlap.handle_fuse(&make_hdr(FUSE_RENAME, 4, rw_parent_ino, &rbody)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EROFS);
+        assert_eq!(std::fs::read(overlap_ro.join("locked.txt")).unwrap(), b"locked");
+
+        // Renaming an ancestor directory containing a nested RO root is also refused.
+        let nested_parent = rw_dir.join("parent_a");
+        let nested_ro = nested_parent.join("ro_deep");
+        std::fs::create_dir_all(&nested_ro).unwrap();
+        let fs_anc = VirtioFs::new(Share {
+            tag: "kiri-anc".to_owned(),
+            dirs: vec![
+                ShareDir { name: "rw".to_owned(), dir: rw_dir.clone(), read_only: false },
+                ShareDir { name: "ro".to_owned(), dir: nested_ro.clone(), read_only: true },
+            ],
+        });
+        let init = fs_anc
+            .handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &[7, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(init[4..8].try_into().unwrap()), 0);
+        let rep = fs_anc.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, 1, b"rw\0")).unwrap();
+        let anc_rw_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let mut anc_rbody = Vec::new();
+        anc_rbody.extend_from_slice(&anc_rw_ino.to_le_bytes());
+        anc_rbody.extend_from_slice(b"parent_a\0parent_moved\0");
+        let rep = fs_anc.handle_fuse(&make_hdr(FUSE_RENAME, 3, anc_rw_ino, &anc_rbody)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EROFS);
+
+        // Non-ASCII RO share alongside a separate RW share must NEVER make the RW share EROFS.
+        let uni_ro = base.join("日本");
+        let uni_rw = base.join("state/vol");
+        std::fs::create_dir_all(&uni_ro).unwrap();
+        std::fs::create_dir_all(&uni_rw).unwrap();
+        let fs_uni = VirtioFs::new(Share {
+            tag: "kiri-uni".to_owned(),
+            dirs: vec![
+                ShareDir { name: "ro".to_owned(), dir: uni_ro.clone(), read_only: true },
+                ShareDir { name: "rw".to_owned(), dir: uni_rw.clone(), read_only: false },
+            ],
+        });
+        let init = fs_uni
+            .handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &[7, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(init[4..8].try_into().unwrap()), 0);
+        let rep = fs_uni.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, 1, b"rw\0")).unwrap();
+        let uni_rw_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let mut uni_cbody = Vec::new();
+        uni_cbody.extend_from_slice(&2u32.to_le_bytes());
+        uni_cbody.extend_from_slice(&0o644u32.to_le_bytes());
+        uni_cbody.extend_from_slice(&0u32.to_le_bytes());
+        uni_cbody.extend_from_slice(&0u32.to_le_bytes());
+        uni_cbody.extend_from_slice("café.txt\0".as_bytes());
+        let rep = fs_uni.handle_fuse(&make_hdr(FUSE_CREATE, 3, uni_rw_ino, &uni_cbody)).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(rep[4..8].try_into().unwrap()),
+            0,
+            "non-ASCII RO share must not cause false EROFS on sibling RW share"
+        );
+        assert!(uni_rw.join("café.txt").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

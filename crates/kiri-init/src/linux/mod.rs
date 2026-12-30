@@ -166,6 +166,14 @@ fn run(init_start_ns: u64) -> io::Result<()> {
                 node_daemon = Some(keeper::capture_parent_daemon_exe());
                 host_dirs(true)?
             }
+            InitMode::Box { id } => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "KIRI_AGENT_DIR must be set for box agent"));
+                }
+                agent::mark_box_mode();
+                sys::set_proc_name(c"kiri-box-init");
+                box_host_dirs(&id)?
+            }
             InitMode::Default => {
                 if !transport::is_host_process() {
                     return Err(io::Error::new(
@@ -203,10 +211,16 @@ fn run(init_start_ns: u64) -> io::Result<()> {
     if transport::is_host_process() {
         // However the agent stops (Shutdown, its daemon gone, SIGTERM, an
         // error), nothing of the engine stays behind on a Linux host.
+        // In box mode, sweep only this box's private cgroup and never touch
+        // the host's network stack or bridges.
         // In node mode (Piece 3f-2, p9), preserve IPv6 forwarding because
         // CNI plugins and running pods rely on it across agent restarts.
         container::sweep(&paths, &paths.cgroup);
-        net::remove_host_network(node_daemon.is_some());
+        if agent::is_box_mode() {
+            let _ = std::fs::remove_dir(&paths.cgroup);
+        } else {
+            net::remove_host_network(node_daemon.is_some());
+        }
     }
     served
 }
@@ -216,14 +230,22 @@ fn run(init_start_ns: u64) -> io::Result<()> {
 enum InitMode {
     Default,
     Node,
+    Box { id: String },
     Keeper { pod_id: String },
     ScopeHelper,
+}
+
+fn is_valid_box_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// A host agent's or keeper's arguments:
 /// - none -> default host agent
 /// - `--node` -> Kubernetes node agent (the only way kiri-init learns node
 ///   mode; it never reads `cri.toml`)
+/// - `--box <id>` -> isolated `kiri box` sandbox agent (private empty netns + per-box cgroup + data dir)
 /// - `--keeper <64-hex pod-id>` -> per-pod keeper process
 /// - `--scope-helper` -> short-lived systemd scope bootstrap helper (exits on stdin EOF)
 ///
@@ -240,6 +262,21 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Init
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
             }
             Ok(InitMode::Node)
+        }
+        Some("--box") => {
+            let Some(id_os) = iter.next() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--box requires a box id"));
+            };
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            let Some(id) = id_os.to_str() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid non-utf8 box id"));
+            };
+            if !is_valid_box_id(id) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid box id {id:?}")));
+            }
+            Ok(InitMode::Box { id: id.to_owned() })
         }
         Some("--scope-helper") => {
             if let Some(extra) = iter.next() {
@@ -475,6 +512,81 @@ fn mount_kernel_filesystems() -> io::Result<()> {
     m(c"run", c"/run", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some(c"mode=0755"))?;
     m(c"tmp", c"/tmp", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some(c"mode=1777"))?;
     Ok(())
+}
+
+/// On a Linux host (including shared cloud VMs and WSL 2): isolated per-box
+/// runtime directory, private empty network namespace (`lo` only), and private
+/// per-box cgroup v2 subtree named after the box ID (never PID-reusable).
+/// Enforces strict cgroup v2 core controllers so memory/CPU/PID limits never
+/// fail open. Never touches `/var/lib/kiri`, host bridges, or other boxes.
+fn box_host_dirs(box_id: &str) -> io::Result<container::Paths> {
+    // SAFETY: umask only changes this process's file-creation mask.
+    unsafe { libc::umask(0o022) };
+    let data = std::env::var_os("KIRI_AGENT_DATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p != std::path::Path::new(DATA))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "KIRI_AGENT_DATA must be set to a dedicated per-box directory for --box",
+            )
+        })?;
+    // Move this sandbox agent into its own completely empty network namespace
+    // with ONLY `lo` up before binding `127.0.0.1:1044` or launching the box
+    // container. Host `AF_UNIX` control/egress sockets under `KIRI_AGENT_DIR`
+    // remain reachable across network namespaces, while the sandbox container
+    // has zero host network access, zero internet, and zero port conflicts.
+    // SAFETY: single-threaded process before serve_loop starts.
+    check(unsafe { libc::unshare(libc::CLONE_NEWNET) } as _, "unshare box netns")?;
+    sys::loopback_up()?;
+
+    let mkdir = |p: &std::path::Path, mode: u32| -> io::Result<()> {
+        std::fs::create_dir_all(p)?;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+    };
+    mkdir(&data, 0o700)?;
+    mkdir(&data.join("layers"), 0o700)?;
+    mkdir(&data.join("containers"), 0o700)?;
+    mkdir(&data.join("run"), 0o700)?;
+    mkdir(&data.join(".trash"), 0o700)?;
+
+    let cgroup_root = cgroup2_root()?;
+    let boxes_parent = ensure_cgroup_parent(&cgroup_root, "/kiri-boxes")?;
+    let box_cg = boxes_parent.join(format!("box-{box_id}"));
+    // Strict mode: fail closed unless ALL core cgroup v2 controllers (cpu,
+    // memory, pids) are actually enabled in `box_cg/cgroup.subtree_control`,
+    // regardless of what `cgroup.controllers` advertises (hybrid cgroup trees
+    // or stripped hosts must never silently fail open).
+    containers_cgroup_checked(&cgroup_root, &box_cg, true)?;
+    let missing = box_missing_core_subtree_controllers(&box_cg);
+    if !missing.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cgroup v2 core controllers [{}] are unavailable under {}; refusing to start sandbox without resource limits",
+                missing.join(", "),
+                box_cg.display()
+            ),
+        ));
+    }
+    // Atomically record our per-box cgroup path so host-side teardown and
+    // orphan-reaper can always find it (never leaving a truncated record).
+    let cg_tmp = data.join("box.cgroup.tmp");
+    let cg_rec = data.join("box.cgroup");
+    std::fs::write(&cg_tmp, box_cg.as_os_str().as_encoded_bytes())?;
+    std::fs::rename(&cg_tmp, &cg_rec)?;
+
+    let paths = container::Paths {
+        layers: data.join("layers"),
+        containers: data.join("containers"),
+        cgroup: box_cg,
+        cgroup_root,
+        cgroup_strict: true,
+        run_dir: data.join("run"),
+        record_extra_cgroups: false,
+    };
+    std::env::set_current_dir(&paths.layers)?;
+    Ok(paths)
 }
 
 /// On a Linux host: images and containers under /var/lib/kiri, as in the
@@ -1352,6 +1464,17 @@ pub fn cgroup_missing_core_subtree_controllers(
     ["cpu", "memory", "pids"]
         .iter()
         .any(|c| avail.iter().any(|a| a == c) && !active.iter().any(|a| a == c))
+}
+
+/// Core cgroup v2 controllers (`cpu`, `memory`, `pids`) missing from
+/// `dir/cgroup.subtree_control`, regardless of `cgroup.controllers`. Used by
+/// sandbox (`--box`) mode so missing/un-delegated controllers always fail closed.
+pub fn box_missing_core_subtree_controllers(dir: &std::path::Path) -> Vec<&'static str> {
+    let active = read_cgroup_controllers(dir, "cgroup.subtree_control").unwrap_or_default();
+    ["cpu", "memory", "pids"]
+        .into_iter()
+        .filter(|c| !active.iter().any(|a| a == c))
+        .collect()
 }
 
 /// Creates `kiri` and enables controllers on its parent and on `kiri`. Also
@@ -2324,6 +2447,10 @@ mod node_arg_tests {
     fn only_node_or_keeper_is_taken_and_anything_else_is_refused() {
         assert_eq!(super::parse_args(args(&[])).unwrap(), super::InitMode::Default);
         assert_eq!(super::parse_args(args(&["--node"])).unwrap(), super::InitMode::Node);
+        assert_eq!(
+            super::parse_args(args(&["--box", "a1b2c3d4e5f6"])).unwrap(),
+            super::InitMode::Box { id: "a1b2c3d4e5f6".to_owned() }
+        );
         let valid_pod = "a".repeat(64);
         assert_eq!(
             super::parse_args(args(&["--keeper", &valid_pod])).unwrap(),
@@ -2333,6 +2460,10 @@ mod node_arg_tests {
             &["--nodes"][..],
             &["node"],
             &["--node", "--debug"],
+            &["--box"],
+            &["--box", "../escape"],
+            &["--box", "UPPER"],
+            &["--box", "a1b2c3", "extra"],
             &["--node", "--keeper", &valid_pod],
             &["--keeper"],
             &["--keeper", "not-64-hex"],
@@ -2386,5 +2517,34 @@ mod cgroup_parent_tests {
 
         let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn box_missing_core_subtree_controllers_fails_closed_even_when_controllers_empty() {
+        let dir = std::env::temp_dir().join(format!("kiri-box-cg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty cgroup.controllers and empty cgroup.subtree_control must fail closed.
+        std::fs::write(dir.join("cgroup.controllers"), "").unwrap();
+        std::fs::write(dir.join("cgroup.subtree_control"), "").unwrap();
+        assert_eq!(
+            super::box_missing_core_subtree_controllers(&dir),
+            vec!["cpu", "memory", "pids"]
+        );
+
+        // Missing memory controller alone must still fail closed.
+        std::fs::write(dir.join("cgroup.controllers"), "cpu pids\n").unwrap();
+        std::fs::write(dir.join("cgroup.subtree_control"), "cpu pids\n").unwrap();
+        assert_eq!(
+            super::box_missing_core_subtree_controllers(&dir),
+            vec!["memory"]
+        );
+
+        // All three present passes.
+        std::fs::write(dir.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+        assert!(super::box_missing_core_subtree_controllers(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

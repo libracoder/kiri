@@ -1066,7 +1066,7 @@ fn build(
             for d in &s.dirs {
                 let dir_url = url(&d.dir)?;
                 names.push(NSString::from_str(&d.name));
-                dirs.push(VZSharedDirectory::initWithURL_readOnly(VZSharedDirectory::alloc(), &dir_url, false));
+                dirs.push(VZSharedDirectory::initWithURL_readOnly(VZSharedDirectory::alloc(), &dir_url, d.read_only));
             }
             let (keys, values): (Vec<&NSString>, Vec<&VZSharedDirectory>) = (names.iter().map(|n| &**n).collect(), dirs.iter().map(|d| &**d).collect());
             let directories = NSDictionary::from_slices(&keys, &values);

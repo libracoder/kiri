@@ -69,12 +69,12 @@ fn mac_optional_share_missing(host_real: &str, recorded: bool, opt: bool, usr_lo
 fn mac_share_dirs_for(exists: impl Fn(&std::path::Path) -> bool) -> Vec<kiri_vmm::ShareDir> {
     let mut out: Vec<kiri_vmm::ShareDir> = ["Users", "Volumes", "private"]
         .iter()
-        .map(|name| kiri_vmm::ShareDir { name: (*name).to_owned(), dir: PathBuf::from("/").join(name) })
+        .map(|name| kiri_vmm::ShareDir { name: (*name).to_owned(), dir: PathBuf::from("/").join(name), read_only: false })
         .collect();
     for (name, dir) in [("opt", "/opt"), ("usr-local", "/usr/local")] {
         let p = std::path::Path::new(dir);
         if exists(p) {
-            out.push(kiri_vmm::ShareDir { name: name.to_owned(), dir: p.to_path_buf() });
+            out.push(kiri_vmm::ShareDir { name: name.to_owned(), dir: p.to_path_buf(), read_only: false });
         }
     }
     out
@@ -167,6 +167,20 @@ pub struct BootOptions {
     /// device I/O threads on the performance cores (`None` reads
     /// `KIRI_FAST_CORES` / `vm.json`'s `fast_cores`, default `true`) (#1609).
     pub fast_cores: Option<bool>,
+    /// Explicit host directories to share with a sandbox microVM under
+    /// [`MAC_TAG`] (`/mnt/mac/<name>`), with hypervisor-enforced read-only flags.
+    pub share_dirs: Vec<kiri_vmm::ShareDir>,
+    /// Boot as an isolated `kiri box` sandbox: on macOS, a dedicated microVM
+    /// with no NIC; on Linux (including shared cloud VMs and WSL 2), an isolated
+    /// `kiri-init --box` agent in a private empty netns + per-box cgroup + data dir.
+    pub sandbox: bool,
+    /// Per-box isolated `KIRI_AGENT_DATA` directory on Linux when `sandbox` is true.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub sandbox_data_dir: Option<PathBuf>,
+    /// Box ID passed to `kiri-init --box <id>` on Linux so each box gets a
+    /// non-reusable per-box cgroup (`/sys/fs/cgroup/kiri-boxes/box-<id>`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub sandbox_id: Option<String>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -264,7 +278,11 @@ impl Guest {
         }
         if !Vm::is_supported() {
             return Err(io::Error::other(if cfg!(target_os = "linux") {
-                "on Linux, Kiri runs containers on this machine's kernel and needs root: sudo kiri daemon"
+                if opts.sandbox {
+                    "on Linux, `kiri box` needs root for namespaces, cgroups, and isolated networking: run with `sudo kiri box ...`"
+                } else {
+                    "on Linux, Kiri runs containers on this machine's kernel and needs root: sudo kiri daemon"
+                }
             } else {
                 "this Mac does not support virtualization"
             }));
@@ -278,7 +296,14 @@ impl Guest {
             initrd_fd: pinned_agent_fd().ok(),
             kubelet_root: crate::node::kubelet_root().map(PathBuf::from),
             // On a node, kiri-init's only view of node mode (design D, N5).
-            cmdline: {
+            // In sandbox mode, pass `--box` exclusively so kiri-init isolates
+            // its netns, cgroup, and data directory without touching host state.
+            cmdline: if opts.sandbox {
+                let id = opts.sandbox_id.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "sandbox_id is required for Linux sandbox boot")
+                })?;
+                format!("--box {id}")
+            } else {
                 let mut parts = Vec::new();
                 if let Some(p) = crate::daemon::mirror::port() {
                     parts.push(format!("kiri.mirror_port={p}"));
@@ -290,7 +315,13 @@ impl Guest {
             },
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
-            disk: if opts.data_disk { linux_agent_data()? } else { None },
+            disk: if opts.sandbox {
+                opts.sandbox_data_dir.clone()
+            } else if opts.data_disk {
+                linux_agent_data()?
+            } else {
+                None
+            },
             share: None,
             rosetta_tag: None,
             nat_mac: None,
@@ -334,6 +365,9 @@ impl Guest {
         if let Some(mib) = opts.swap_mib.filter(|_| opts.data_disk) {
             cmdline.push_str(&format!(" kiri.swap={mib}"));
         }
+        if opts.sandbox {
+            cmdline.push_str(" kiri.box dummy.numdummies=0");
+        }
         cmdline
     }
 
@@ -342,12 +376,24 @@ impl Guest {
     fn vm_config(opts: &BootOptions) -> io::Result<Config> {
         let dir = guest_dir();
         let cmdline = Self::kernel_cmdline(opts);
-        let (shared_nat, userspace_nat) = crate::daemon::engine::effective_nat_modes(
-            opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat),
-            opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat),
-            kiri_vmm::hvf_active(),
-        );
-        let nested_virtualization = opts.nested_virtualization.unwrap_or(false);
+        let (shared_nat, userspace_nat) = if opts.sandbox {
+            (false, false)
+        } else {
+            crate::daemon::engine::effective_nat_modes(
+                opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat),
+                opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat),
+                kiri_vmm::hvf_active(),
+            )
+        };
+        let nested_virtualization = !opts.sandbox && opts.nested_virtualization.unwrap_or(false);
+        let share = if opts.sandbox {
+            (!opts.share_dirs.is_empty()).then(|| kiri_vmm::Share {
+                tag: MAC_TAG.to_owned(),
+                dirs: opts.share_dirs.clone(),
+            })
+        } else {
+            opts.data_disk.then(mac_share)
+        };
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
@@ -356,15 +402,15 @@ impl Guest {
             cmdline,
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
-            disk: if opts.data_disk { Some(data_disk(&dir, opts.disk_gb)?) } else { None },
-            nat_mac: if opts.data_disk && (shared_nat || userspace_nat) { Some(mac_address()?) } else { None },
+            disk: if !opts.sandbox && opts.data_disk { Some(data_disk(&dir, opts.disk_gb)?) } else { None },
+            nat_mac: if !opts.sandbox && opts.data_disk && (shared_nat || userspace_nat) { Some(mac_address()?) } else { None },
             nat_userspace: userspace_nat,
-            host_loopback: crate::daemon::ports::host_loopback(),
-            router_port: Some(crate::daemon::domains::routes),
-            dns_resolver: Some(kiri_vmm::DnsResolver(std::sync::Arc::new(crate::daemon::dns::resolve_wire_query))),
+            host_loopback: !opts.sandbox && crate::daemon::ports::host_loopback(),
+            router_port: (!opts.sandbox).then_some(crate::daemon::domains::routes as fn(u16) -> bool),
+            dns_resolver: (!opts.sandbox).then(|| kiri_vmm::DnsResolver(std::sync::Arc::new(crate::daemon::dns::resolve_wire_query))),
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
-            share: opts.data_disk.then(mac_share),
-            rosetta_tag: (opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),
+            share,
+            rosetta_tag: (!opts.sandbox && opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),
             nested_virtualization,
             fast_cores: opts.fast_cores.unwrap_or_else(crate::daemon::engine::fast_cores),
         };

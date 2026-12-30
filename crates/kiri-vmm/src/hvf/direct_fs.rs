@@ -352,7 +352,7 @@ mod tests {
         let mem = Arc::new(GuestMemory::new_for_test(2 * 1024 * 1024));
         let fs_dev = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
-            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false }],
         });
         let pooled = PooledVirtioMmio::spawn_with_sink(
             "test-direct-fs",
@@ -566,9 +566,9 @@ mod tests {
         let fs_dev = VirtioFs::new(Share {
             tag: "kiri-mac".to_owned(),
             dirs: vec![
-                ShareDir { name: "proj".to_owned(), dir: base.clone() },
-                ShareDir { name: "Volumes".to_owned(), dir: std::path::PathBuf::from("/Volumes") },
-                ShareDir { name: "rootdir".to_owned(), dir: std::path::PathBuf::from("/") },
+                ShareDir { name: "proj".to_owned(), dir: base.clone(), read_only: false },
+                ShareDir { name: "Volumes".to_owned(), dir: std::path::PathBuf::from("/Volumes"), read_only: false },
+                ShareDir { name: "rootdir".to_owned(), dir: std::path::PathBuf::from("/"), read_only: false },
             ],
         });
         let pooled = PooledVirtioMmio::spawn_with_sink(
@@ -634,6 +634,7 @@ mod tests {
                 dirs: vec![ShareDir {
                     name: "sysvol".to_owned(),
                     dir: std::path::PathBuf::from("/System/Volumes"),
+                    read_only: false,
                 }],
             });
             let sys_pooled = PooledVirtioMmio::spawn_with_sink(

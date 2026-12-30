@@ -2711,7 +2711,10 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
     }
     // Detach any loopback ext4 image mounted for `kiri-k8s` on a ZFS host so
     // the filesystem flushes cleanly and no orphan loop mount remains.
-    super::volmount::release_k8s_ext4_if_mounted();
+    // Never touch `/var/lib/kiri` host mounts from isolated `--box` agents.
+    if !super::agent::is_box_mode() {
+        super::volmount::release_k8s_ext4_if_mounted();
+    }
 }
 
 /// Kills and removes a single container cgroup directory (used by startup sweep
@@ -3614,15 +3617,30 @@ pub(super) fn check_vm_mount_source_resolved_for(
         return Err(deny("indirect mount of /mnt/mac is not permitted"));
     }
     if from_mac {
-        let allowed = [
-            mnt_mac.join("Users"),
-            mnt_mac.join("Volumes"),
-            mnt_mac.join("private"),
-            mnt_mac.join("opt"),
-            mnt_mac.join("usr-local"),
-        ];
-        if !allowed.iter().any(|dir| resolved == *dir || resolved.starts_with(dir)) {
-            return Err(deny("mount source escapes shared Mac directories"));
+        if super::agent::booted_as_box() {
+            // Sandbox VMs share only explicit per-box host folders (`m0`, `m1`, ...)
+            // and an optional read-only CA folder (`ca`) under `/mnt/mac/`.
+            let sub = resolved.strip_prefix(&mnt_mac).ok().and_then(|p| p.components().next());
+            let ok = sub.and_then(|c| c.as_os_str().to_str()).is_some_and(|name| {
+                name == "ca"
+                    || name
+                        .strip_prefix('m')
+                        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if !ok {
+                return Err(deny("mount source escapes sandbox shared directories"));
+            }
+        } else {
+            let allowed = [
+                mnt_mac.join("Users"),
+                mnt_mac.join("Volumes"),
+                mnt_mac.join("private"),
+                mnt_mac.join("opt"),
+                mnt_mac.join("usr-local"),
+            ];
+            if !allowed.iter().any(|dir| resolved == *dir || resolved.starts_with(dir)) {
+                return Err(deny("mount source escapes shared Mac directories"));
+            }
         }
     }
     Ok(())
@@ -3867,10 +3885,15 @@ fn parse_mount_lines_opts<'a>(
                     return Err(e);
                 }
             };
-            // Canonicalize and re-validate VM bind sources up front; the setup
-            // child pins an `O_PATH | O_CLOEXEC | O_NOFOLLOW` descriptor right
-            // before `mount(2)` (after `close_range` closes parent fds).
-            let pinned_src = if !super::transport::is_host_process() && within.is_none() && subpath.is_none() && !has_driver_fields {
+            // Canonicalize and re-validate VM and sandbox bind sources up front;
+            // the setup child pins an `O_PATH | O_CLOEXEC | O_NOFOLLOW`
+            // descriptor right before `mount(2)` (after `close_range` closes parent fds).
+            // In Linux box mode, NEVER replace `src` with the canonicalized target:
+            // reject any path that is not already canonical (contains a symlink or
+            // resolves elsewhere) and pass the untouched `src` to the setup child so
+            // descriptor pinning verifies `read_link(/proc/self/fd/N) == src`.
+            let pin_bind = !super::transport::is_host_process() || super::agent::is_box_mode();
+            let pinned_src = if pin_bind && within.is_none() && subpath.is_none() && !has_driver_fields {
                 let real = match fs::canonicalize(src) {
                     Ok(p) => p,
                     Err(e) => {
@@ -3892,13 +3915,32 @@ fn parse_mount_lines_opts<'a>(
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {src}: non-UTF-8 canonical path")));
                 };
-                if let Err(e) = check_vm_mount_source_resolved(src, &real, gpu_bridge) {
-                    if let Some(path) = &loop_mount {
-                        super::volmount::release_loop(path);
+                if !super::transport::is_host_process() {
+                    if let Err(e) = check_vm_mount_source_resolved(src, &real, gpu_bridge) {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
+                    Some(s.to_owned())
+                } else {
+                    if real == Path::new("/") {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to mount host '/' into a box"));
+                    }
+                    if real != Path::new(src) {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("sandbox mount source {src} changed or contains symlink (resolved to {})", real.display()),
+                        ));
+                    }
+                    None
                 }
-                Some(s.to_owned())
             } else {
                 None
             };
@@ -4616,7 +4658,7 @@ pub(super) fn apply_mount_labeled(
     let staged = match (resolved_subpath, &m.within) {
         (Some((fd, _)), _) => Some(fd),
         (None, Some(w)) => Some(super::stepmounts::resolve_within(src_path, w)?),
-        (None, None) if !super::transport::is_host_process() => {
+        (None, None) if !super::transport::is_host_process() || super::agent::is_box_mode() => {
             // SAFETY: O_PATH|O_CLOEXEC|O_NOFOLLOW opens `src` without following symlinks.
             let raw_fd = unsafe { libc::open(src.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
             if raw_fd < 0 {
@@ -4632,7 +4674,16 @@ pub(super) fn apply_mount_labeled(
             if real.to_str().is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount source resolved to non-UTF-8 path"));
             }
-            check_vm_mount_source_resolved(src_str, &real, m.gpu_bridge)?;
+            if !super::transport::is_host_process() {
+                check_vm_mount_source_resolved(src_str, &real, m.gpu_bridge)?;
+            } else if real == Path::new("/") {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to mount host '/' into a box"));
+            } else if real != src_path {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("sandbox mount source {} changed or contains symlink (resolved to {})", src_path.display(), real.display()),
+                ));
+            }
             if m.gpu_bridge {
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: fstat on an owned O_PATH descriptor.

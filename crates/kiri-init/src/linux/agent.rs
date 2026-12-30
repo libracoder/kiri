@@ -103,29 +103,57 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
     super::layers::stop_measuring();
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BOX_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Marks this `kiri-init` host process as running in isolated `--box` mode.
+pub(super) fn mark_box_mode() {
+    BOX_MODE.store(true, Ordering::Release);
+}
+
+/// True when booted as a `kiri box` sandbox microVM (`kiri.box` on `/proc/cmdline`).
+/// Sandbox VMs strip all host-daemon relays (DHCP, DNS relay, VM host/egress
+/// relays, SSH agent, GPU bridge, engine/containerd sockets, USB) and expose
+/// only the control vsock channel plus the loopback L7 egress proxy listener.
+pub(super) fn booted_as_box() -> bool {
+    std::fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == "kiri.box"))
+        .unwrap_or(false)
+}
+
+/// True when running in `kiri box` sandbox mode (either `kiri.box` inside a
+/// macOS microVM or `--box` on a Linux host/WSL 2).
+pub(super) fn is_box_mode() -> bool {
+    BOX_MODE.load(Ordering::Acquire) || (!super::transport::is_host_process() && booted_as_box())
+}
+
 fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
     let sigfd = child_signals()?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
     let host_process = super::transport::is_host_process();
+    let sandbox = is_box_mode();
     // The published ports the kernel forwards, by container (on a Linux
     // host; in the VM, TCP ones reached over the NAT network).
     let mut published: Vec<(String, super::netlink::Dnat)> = Vec::new();
     let mut guarded: Vec<(String, Vec<super::netlink::InternalPortGuard>)> = Vec::new();
     let mut host_dns = HostDns::default();
-    if host_process {
+    if host_process && !sandbox {
         host_dns.get();
         if super::sys::is_wsl()
             && let Err(e) = super::localtime::ensure_localtime()
         {
             eprintln!("kiri-init: localtime: {e}");
         }
-    } else {
+    } else if !host_process {
         // Warm up the guest kernel IORING_OP_SOCKET(AF_VSOCK) boundary probe
         // once before any container forks (#1238).
         let _ = super::seccomp::warm_guest_io_uring_vsock_probe();
     }
-    let mut dhcp: Option<Dhcp> = if host_process {
+    let mut dhcp: Option<Dhcp> = if sandbox {
+        None
+    } else if host_process {
         if let Err(e) = net::host_uplink() {
             if e.kind() == io::ErrorKind::AddrInUse {
                 return Err(e);
@@ -146,48 +174,53 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     let term = if host_process { Some(term_signals()?) } else { None };
     // On a Linux host, its firewall may start, reload or flush after the engine,
     // and interfaces/routes (foreign bridges, default-route bridges, VPNs) may appear or change.
-    let firewall = if host_process { net::firewall_events() } else { None };
-    let link_events = if host_process { net::link_route_events() } else { None };
-    let netns_lock = if host_process { net::netns_lock_fd() } else { None };
+    let firewall = if host_process && !sandbox { net::firewall_events() } else { None };
+    let link_events = if host_process && !sandbox { net::link_route_events() } else { None };
+    let netns_lock = if host_process && !sandbox { net::netns_lock_fd() } else { None };
     let mut bridges = Bridges::default();
     // In the VM, lookups the gateway's resolver fails go through the host.
     let mut dns = super::dns::Dns::default();
-    dns.relay = !host_process;
+    dns.relay = !host_process && !sandbox;
     let forward = super::relay::listen()?;
     // host.docker.internal (`:1026`) and host egress (`:1038`) relays to the
     // Mac (VM only), served in a forked worker process (#1085) so kernel
     // sockets (such as `mount(2)` for an NFS or CIFS volume) never deadlock
     // against this single-threaded event loop. A Linux host maps
     // host.docker.internal to the bridge gateway and redirects nothing here.
-    let mut vm_relays = if host_process {
+    let mut vm_relays = if host_process || sandbox {
         None
     } else {
         Some(super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)?)
     };
     let framed = super::relay::listen_framed()?;
-    let ssh_agent = super::relay::listen_ssh_agent()?;
+    let box_egress = if sandbox {
+        Some(super::relay::listen_box_egress()?)
+    } else {
+        None
+    };
+    let ssh_agent = if sandbox { None } else { Some(super::relay::listen_ssh_agent()?) };
     // Per-container GPU bridge socket (VM only; mounted only into `--gpus` containers).
-    let gpu_bridge = if host_process {
+    let gpu_bridge = if host_process || sandbox {
         None
     } else {
         super::relay::listen_gpu_bridge().inspect_err(|e| eprintln!("kiri-init: no GPU bridge socket: {e}")).ok()
     };
     // The engine's API for containers that mount the docker socket (VM only).
-    let engine_api = if host_process {
+    let engine_api = if host_process || sandbox {
         None
     } else {
         super::relay::listen_engine().inspect_err(|e| eprintln!("kiri-init: no engine socket for containers: {e}")).ok()
     };
     // containerd's API for containers that mount its socket (VM only).
-    let containerd_api = if host_process {
+    let containerd_api = if host_process || sandbox {
         None
     } else {
         super::relay::listen_unix(super::peerio::CONTAINERD_SOCK).inspect_err(|e| eprintln!("kiri-init: no containerd socket for containers: {e}")).ok()
     };
     let copies = super::copy::listen()?;
     // USB passthrough (VM only: on a Linux host containers see the host's devices).
-    let usb = if host_process { None } else { super::usb::listen().inspect_err(|e| eprintln!("kiri-init: no USB passthrough: {e}")).ok() };
-    let udp = super::relay::listen_udp()?;
+    let usb = if host_process || sandbox { None } else { super::usb::listen().inspect_err(|e| eprintln!("kiri-init: no USB passthrough: {e}")).ok() };
+    let udp = if sandbox { None } else { Some(super::relay::listen_udp()?) };
     let pressure = memory_pressure_trigger();
     let mut last_pressure = std::time::Instant::now() - std::time::Duration::from_secs(1);
     // `docker system df`: measured in a child process (never a thread: see
@@ -227,7 +260,14 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         dns.interest(&mut fds);
         fds.push(libc::pollfd { fd: forward.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: framed.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let box_egress_relays = relays.iter().filter(|r| !r.dead && r.is_box_egress()).count();
+        let box_egress_fd = if box_egress_relays < super::relay::MAX_BOX_EGRESS_RELAYS {
+            box_egress.as_ref().map_or(-1, |l| l.as_raw_fd())
+        } else {
+            -1
+        };
+        fds.push(libc::pollfd { fd: box_egress_fd, events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: ssh_agent.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         let gpu_relays = relays.iter().filter(|r| !r.dead && r.is_gpu_bridge()).count();
         let gpu_fd = if gpu_relays < super::relay::MAX_GPU_RELAYS {
             gpu_bridge.as_ref().map_or(-1, |l| l.as_raw_fd())
@@ -239,7 +279,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         fds.push(libc::pollfd { fd: containerd_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: copies.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: usb.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: udp.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: pressure.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLPRI, revents: 0 });
         fds.push(libc::pollfd { fd: term.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: firewall.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
@@ -373,6 +413,20 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 }
                 continue;
             }
+            if let Some(l) = box_egress.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                let mut active = relays.iter().filter(|r| !r.dead && r.is_box_egress()).count();
+                for _ in 0..16 {
+                    if active >= super::relay::MAX_BOX_EGRESS_RELAYS {
+                        break;
+                    }
+                    let Some(r) = super::relay::accept_box_egress(l) else { break };
+                    if !r.dead {
+                        active += 1;
+                    }
+                    relays.push(r);
+                }
+                continue;
+            }
             if pressure.as_ref().is_some_and(|f| f.as_raw_fd() == pfd.fd) {
                 // At most ten a second: the host reacts to the first one.
                 if last_pressure.elapsed() >= std::time::Duration::from_millis(100) {
@@ -385,8 +439,8 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 }
                 continue;
             }
-            if pfd.fd == udp.as_raw_fd() {
-                while let Some(r) = super::relay::accept_udp(&udp) {
+            if let Some(l) = udp.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                while let Some(r) = super::relay::accept_udp(l) {
                     relays.push(r);
                 }
                 continue;
@@ -408,8 +462,8 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 super::copy::accept(&copies, &running, paths);
                 continue;
             }
-            if pfd.fd == ssh_agent.as_raw_fd() {
-                while let Some(r) = super::relay::accept_ssh_agent(&ssh_agent) {
+            if let Some(l) = ssh_agent.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                while let Some(r) = super::relay::accept_ssh_agent(l) {
                     relays.push(r);
                 }
                 continue;
@@ -521,7 +575,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             drain_signals(&sigfd);
             reap(procs);
         }
-        if !host_process && super::relay::take_vm_relays_crash() {
+        if !host_process && !sandbox && super::relay::take_vm_relays_crash() {
             vm_relays = super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)
                 .inspect_err(|e| eprintln!("kiri-init: restarting VM host relays: {e}"))
                 .ok();

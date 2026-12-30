@@ -68,6 +68,15 @@ fn preflight_control(
                         ));
                     }
                     Ok(false) => {
+                        if super::agent::is_box_mode() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!(
+                                    "{file} unavailable in {} (controller {controller} is not available in cgroup v2; refusing to start sandbox without resource limits)",
+                                    dir.display()
+                                ),
+                            ));
+                        }
                         eprintln!("kiri-init: {file} unavailable in this cgroup v2 hierarchy (controller held by cgroup v1 or not delegated); skipping limit");
                     }
                 }
