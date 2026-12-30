@@ -2996,7 +2996,22 @@ impl Session {
 
 /// The tunnel name in a Welcome URL: the first label of its host.
 fn issued_name(url: &str) -> String {
-    url.trim_start_matches("https://").split(['.', ':', '/']).next().unwrap_or("").to_owned()
+    let rest = match url.split_once("://") {
+        Some((scheme, after)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => after,
+        _ => url,
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    host.split('.').next().unwrap_or("").to_owned()
+}
+
+/// Whether the CLI should print the "reserved names are in use, so this address
+/// gets a random ending" note when a tunnel goes live at `url` for `--name wanted`.
+/// Suppresses the warning when the edge actually granted `wanted` (e.g. a reclaimed
+/// recent random link), and shows it whenever the granted subdomain differs.
+fn should_warn_full_quota(wanted: &str, url: &str) -> bool {
+    let got = issued_name(url);
+    got.is_empty() || !got.eq_ignore_ascii_case(wanted)
 }
 
 /// One connection to the edge, until it ends. Returns how it ended and,
@@ -3173,8 +3188,8 @@ pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
     let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
         i += 1;
     }
     if i == 0 { format!("{n} B") } else if v >= 100.0 { format!("{v:.0} {}", UNITS[i]) } else { format!("{v:.1} {}", UNITS[i]) }
@@ -3215,7 +3230,7 @@ fn shorten(path: &str, max: usize) -> String {
 }
 
 /// Prints events the way `kiri share` shows them.
-fn printer(target: String, protected: bool) -> impl Fn(Event) + Send + Sync + 'static {
+fn printer(target: String, protected: bool, full_warning: Option<(String, u64)>) -> impl Fn(Event) + Send + Sync + 'static {
     let p = Paint::new();
     let shown_url = Mutex::new(None::<String>);
     let header_done = AtomicBool::new(false);
@@ -3237,6 +3252,15 @@ fn printer(target: String, protected: bool) -> impl Fn(Event) + Send + Sync + 's
             if !first {
                 println!("  {}  {} {}", p.accent("●"), p.dim("new address:"), p.bold(&url));
                 return;
+            }
+            if let Some((ref wanted, limit)) = full_warning
+                && should_warn_full_quota(wanted, &url)
+            {
+                println!(
+                    "  {}  {}",
+                    p.dim("·"),
+                    p.dim(&format!("Your plan's {limit} reserved name{} in use, so this address gets a random ending. See `kiri share names`.", if limit == 1 { " is" } else { "s are" }))
+                );
             }
             println!("  {}  {:<9}{}", p.accent("●"), "linked", target);
             println!("  {}  {:<9}{}", p.accent("●"), "live", p.accent(&p.bold(&url)));
@@ -3401,6 +3425,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 Err(e) => return Err(e),
             };
             let name = parsed.name;
+            let mut full_warning: Option<(String, u64)> = None;
             if let Some(n) = name.as_ref().filter(|_| !parsed.no_reserve) {
                 let p = Paint::new();
                 match auto_reserve(n) {
@@ -3419,19 +3444,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
                         println!("  {}  {}", p.accent("◌"), p.dim(&format!("{n} is waiting for review, so this share gets a random address for now.")));
                     }
                     Ok(AutoReserve::Full(limit)) => {
-                        println!();
-                        println!(
-                            "  {}  {}",
-                            p.dim("·"),
-                            p.dim(&format!("Your plan's {limit} reserved name{} in use, so this address gets a random ending. See `kiri share names`.", if limit == 1 { " is" } else { "s are" }))
-                        );
+                        full_warning = Some((n.clone(), limit));
                     }
                     Ok(AutoReserve::Mine | AutoReserve::Unavailable) | Err(_) => {}
                 }
             }
             let failed = Arc::new(Mutex::new(None::<String>));
             let protected = parsed.auth.is_some();
-            let print: Box<dyn Fn(Event) + Send + Sync> = if parsed.json { Box::new(|e| println!("{}", event_json(&e))) } else { Box::new(printer(target.display.clone(), protected)) };
+            let print: Box<dyn Fn(Event) + Send + Sync> = if parsed.json { Box::new(|e| println!("{}", event_json(&e))) } else { Box::new(printer(target.display.clone(), protected, full_warning)) };
             let f = failed.clone();
             let traffic = TrafficFile::start();
             let handle = start(Options { target, name, app: false, auth: parsed.auth }, move |e| {
@@ -3834,10 +3854,25 @@ mod tests {
     #[test]
     fn sizes_and_limits() {
         assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(1536), "1.5 KB");
-        assert_eq!(human_bytes(512 * 1024), "512 KB");
-        assert_eq!(limits_line(512 * 1024, 10 << 30, true), "512 KB/s · 10.0 GB left this month · browsers see a warning page first");
+        assert_eq!(human_bytes(1500), "1.5 KB");
+        assert_eq!(human_bytes(500_000), "500 KB");
+        assert_eq!(human_bytes(10_000_000_000), "10.0 GB");
+        assert_eq!(human_bytes(250_000_000_000), "250 GB");
+        assert_eq!(limits_line(500_000, 10_000_000_000, true), "500 KB/s · 10.0 GB left this month · browsers see a warning page first");
         assert_eq!(limits_line(0, u64::MAX, false), "no speed limit");
+    }
+
+    #[test]
+    fn full_quota_warning_matches_granted_url() {
+        assert_eq!(issued_name("https://berth-ts7hv4.runkiri.cloud"), "berth-ts7hv4");
+        assert_eq!(issued_name("HTTPS://Staging-k9m2p7.runkiri.cloud:8443/path"), "Staging-k9m2p7");
+        // Reclaimed exact name: do not print a false "gets a random ending" warning.
+        assert!(!should_warn_full_quota("berth-ts7hv4", "https://berth-ts7hv4.runkiri.cloud"));
+        assert!(!should_warn_full_quota("Berth-TS7HV4", "https://berth-ts7hv4.runkiri.cloud"));
+        // Random ending added (ordinary name or expired random name): warn.
+        assert!(should_warn_full_quota("my-server", "https://my-server-k9m2p7.runkiri.cloud"));
+        assert!(should_warn_full_quota("berth-ts7hv4", "https://berth-x9k2p4.runkiri.cloud"));
+        assert!(should_warn_full_quota("my-server", ""));
     }
 
     #[test]
