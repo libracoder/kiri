@@ -1075,7 +1075,9 @@ impl VmLink {
         #[cfg(target_os = "linux")]
         let agent_dir = vm.agent_dir().to_owned();
         #[cfg(target_os = "linux")]
-        if let Some(port) = super::mirror::port() {
+        if !agent_dir.as_os_str().is_empty()
+            && let Some(port) = super::mirror::port()
+        {
             let _ = std::fs::write(agent_dir.join("mirror-port"), format!("{port}\n"));
         }
         let stop_reason = vm.stop_reason_handle();
@@ -1564,7 +1566,9 @@ impl VmLink {
     /// them through. A VM has no host firewall to warn about.
     pub fn host_warnings(&self) -> Vec<String> {
         #[cfg(target_os = "linux")]
-        if let Ok(text) = std::fs::read_to_string(self.agent_dir.join("firewall-warnings")) {
+        if !self.agent_dir.as_os_str().is_empty()
+            && let Ok(text) = std::fs::read_to_string(self.agent_dir.join("firewall-warnings"))
+        {
             return text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         }
         Vec::new()
@@ -1575,7 +1579,7 @@ impl VmLink {
     /// `kiri+` to reach the mirror even when `INPUT` drops incoming traffic.
     pub fn write_mirror_port(&self, port: u16) {
         #[cfg(target_os = "linux")]
-        {
+        if !self.agent_dir.as_os_str().is_empty() {
             let _ = std::fs::write(self.agent_dir.join("mirror-port"), format!("{port}\n"));
         }
         #[cfg(not(target_os = "linux"))]

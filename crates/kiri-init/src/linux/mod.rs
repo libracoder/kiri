@@ -1874,6 +1874,14 @@ fn power_off() -> ! {
     // SAFETY: sync and reboot take no pointers.
     unsafe {
         libc::sync();
+        // On x86_64 KVM without ACPI, LINUX_REBOOT_CMD_POWER_OFF falls back to
+        // `cli; hlt`, which KVM's in-kernel IRQCHIP absorbs indefinitely. When
+        // ACPI is absent, request keyboard-controller restart (`reboot=k`),
+        // which exits KVM immediately via i8042 port 0x64.
+        #[cfg(target_arch = "x86_64")]
+        if !std::path::Path::new("/sys/firmware/acpi").exists() {
+            libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+        }
         libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
     }
     // reboot only returns on failure; PID 1 must never exit.

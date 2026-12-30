@@ -81,6 +81,7 @@ fn parse_discard_segments(
     Ok(out)
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct Fpunchhole {
     fp_flags: libc::c_uint,
@@ -192,18 +193,40 @@ impl VirtioBlk {
         if end <= start {
             return;
         }
-        let mut arg = Fpunchhole {
-            fp_flags: 0,
-            reserved: 0,
-            fp_offset: start as libc::off_t,
-            fp_length: (end - start) as libc::off_t,
-        };
-        // SAFETY: `F_PUNCHHOLE` takes `*mut Fpunchhole` on macOS.
-        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) } != 0 {
-            let err = io::Error::last_os_error();
-            let raw = err.raw_os_error().unwrap_or(0);
-            if raw != libc::ENOTSUP && raw != libc::EOPNOTSUPP && raw != libc::EINVAL {
-                eprintln!("[kiri-vmm/hvf/blk] F_PUNCHHOLE failed at {start}+{}: {err}", end - start);
+        #[cfg(target_os = "macos")]
+        {
+            let mut arg = Fpunchhole {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: start as libc::off_t,
+                fp_length: (end - start) as libc::off_t,
+            };
+            // SAFETY: `F_PUNCHHOLE` takes `*mut Fpunchhole` on macOS.
+            if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) } != 0 {
+                let err = io::Error::last_os_error();
+                let raw = err.raw_os_error().unwrap_or(0);
+                if raw != libc::ENOTSUP && raw != libc::EOPNOTSUPP && raw != libc::EINVAL {
+                    eprintln!("[kiri-vmm/hvf/blk] F_PUNCHHOLE failed at {start}+{}: {err}", end - start);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: standard Linux fallocate hole-punching on an open fd.
+            let rc = unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    start as libc::off_t,
+                    (end - start) as libc::off_t,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                let raw = err.raw_os_error().unwrap_or(0);
+                if raw != libc::ENOTSUP && raw != libc::EOPNOTSUPP && raw != libc::EINVAL {
+                    eprintln!("[kiri-vmm/kvm/blk] fallocate(PUNCH_HOLE) failed at {start}+{}: {err}", end - start);
+                }
             }
         }
     }

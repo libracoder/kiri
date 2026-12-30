@@ -410,7 +410,12 @@ fn canonical_mount_key(m: &Mount, is_clone_workdir: bool) -> (String, String, bo
 
 /// Checks whether an existing running box matches all requested isolation,
 /// mount, network, and resource settings before allowing rejoin.
-fn rejoin_matches(existing: &wire::BoxInfo, want: &wire::BoxInfo) -> bool {
+fn rejoin_matches(
+    existing: &wire::BoxInfo,
+    existing_iso: &str,
+    want: &wire::BoxInfo,
+    want_iso: crate::guest::BoxIsolationWant,
+) -> bool {
     let mut want_allow = want.allow_hosts.clone();
     want_allow.sort();
     let mut ex_allow = existing.allow_hosts.clone();
@@ -449,6 +454,7 @@ fn rejoin_matches(existing: &wire::BoxInfo, want: &wire::BoxInfo) -> bool {
         && existing.tmpfs_mib == want.tmpfs_mib
         && existing.idle_timeout == want.idle_timeout
         && existing.max_duration == want.max_duration
+        && want_iso.accepts(existing_iso)
         && ex_allow == want_allow
         && ex_deny == want_deny
         && ex_ports == want_ports
@@ -522,6 +528,8 @@ pub fn run(a: &Agent, args: &[String]) -> io::Result<i32> {
         }
     }
     // Build expected mount count for rejoin comparison (including clone mount).
+    let want_iso = crate::guest::requested_box_isolation_want()?;
+    c.info.isolation = want_iso.preferred().to_owned();
     let mut want_for_cmp = c.info.clone();
     if c.clone_spec.is_some() {
         want_for_cmp.mounts.push(Mount { host: String::new(), path: work.clone(), rw: true });
@@ -530,7 +538,11 @@ pub fn run(a: &Agent, args: &[String]) -> io::Result<i32> {
     let existing = boxes()?.into_iter().find(|(_, i)| i.name == name);
     let joined = if let Some((ref ex_dir, ref existing_info)) = existing {
         if wire::connect(ex_dir).is_ok() {
-            if !rejoin_matches(existing_info, &want_for_cmp) {
+            // Re-read `box.json` after connecting so any `auto` fallback write
+            // by `serve` before binding `sock` is reflected in rejoin matching.
+            let fresh_info = wire::read_info(ex_dir)?;
+            let existing_iso = super::pool::effective_isolation(ex_dir, &fresh_info);
+            if !rejoin_matches(&fresh_info, existing_iso, &want_for_cmp, want_iso) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!(
@@ -559,6 +571,8 @@ pub fn run(a: &Agent, args: &[String]) -> io::Result<i32> {
         false
     };
     if !joined {
+        #[cfg(target_os = "linux")]
+        let use_kvm = crate::guest::linux_box_preflight()?;
         let env_var = key_env_var(a)?;
         let secret = key(a, env_var)?;
         if o.update || store::load(&snapshot_name(a)).is_err() {
@@ -566,12 +580,13 @@ pub fn run(a: &Agent, args: &[String]) -> io::Result<i32> {
         }
         let n = c.info.allow_hosts.len();
         c.secrets.push(secret);
-        // On Linux/WSL, bind mounts preserve host uid:gid (unlike macOS virtiofs).
+        // On Linux/WSL process mode and root KVM, host uid:gid is preserved.
         // Chown the box-private settings volume and `--clone` workspace to the
         // `node` user inside the box (uid/gid 1000) BEFORE booting so `claude`
-        // and `codex` can read/write them while keeping mode 0700.
+        // and `codex` can read/write them while keeping mode 0700. Unprivileged
+        // KVM maps ownership in virtiofs (like macOS) and skips host chown.
         #[cfg(target_os = "linux")]
-        {
+        if !use_kvm || unsafe { libc::geteuid() == 0 } {
             const NODE_UID: u32 = 1000;
             const NODE_GID: u32 = 1000;
             store::chown_tree_nofollow(&vol_path, NODE_UID, NODE_GID)?;
@@ -736,46 +751,55 @@ mod tests {
         // Same config with clone host placeholder matches.
         let mut same = base.clone();
         same.mounts[0].host.clear();
-        assert!(rejoin_matches(&base, &same));
+        let exact_vm = crate::guest::BoxIsolationWant::Exact("microvm");
+        assert!(rejoin_matches(&base, "microvm", &same, exact_vm));
+        // Strict microvm request refuses rejoining a linux-namespace box, while AutoPrefer accepts it.
+        assert!(!rejoin_matches(&base, "linux-namespace", &same, exact_vm));
+        assert!(rejoin_matches(
+            &base,
+            "linux-namespace",
+            &same,
+            crate::guest::BoxIsolationWant::AutoPrefer("microvm"),
+        ));
 
         // Adding --deny-host refuses rejoin.
         let mut with_deny = same.clone();
         with_deny.deny_hosts.push("github.com".into());
-        assert!(!rejoin_matches(&base, &with_deny));
+        assert!(!rejoin_matches(&base, "microvm", &with_deny, exact_vm));
 
         // Different --allow-host refuses rejoin.
         let mut diff_allow = same.clone();
         diff_allow.allow_hosts.push("pypi.org".into());
-        assert!(!rejoin_matches(&base, &diff_allow));
+        assert!(!rejoin_matches(&base, "microvm", &diff_allow, exact_vm));
 
         // Different extra mount refuses rejoin even with same mount count.
         let mut m1 = base.clone();
         m1.mounts.push(Mount { host: "/a".into(), path: "/data".into(), rw: false });
         let mut m2 = same.clone();
         m2.mounts.push(Mount { host: "/b".into(), path: "/data".into(), rw: false });
-        assert!(!rejoin_matches(&m1, &m2));
+        assert!(!rejoin_matches(&m1, "microvm", &m2, exact_vm));
 
         // Different rw flag on extra mount refuses rejoin.
         let mut m3 = m1.clone();
         m3.mounts[1].rw = true;
-        assert!(!rejoin_matches(&m1, &m3));
+        assert!(!rejoin_matches(&m1, "microvm", &m3, exact_vm));
 
         // Different CPU, tmpfs, idle_timeout, or max_duration refuses rejoin.
         let mut diff_cpu = same.clone();
         diff_cpu.cpus = 2;
-        assert!(!rejoin_matches(&base, &diff_cpu));
+        assert!(!rejoin_matches(&base, "microvm", &diff_cpu, exact_vm));
 
         let mut diff_tmpfs = same.clone();
         diff_tmpfs.tmpfs_mib = 128;
-        assert!(!rejoin_matches(&base, &diff_tmpfs));
+        assert!(!rejoin_matches(&base, "microvm", &diff_tmpfs, exact_vm));
 
         let mut diff_idle = same.clone();
         diff_idle.idle_timeout = 60;
-        assert!(!rejoin_matches(&base, &diff_idle));
+        assert!(!rejoin_matches(&base, "microvm", &diff_idle, exact_vm));
 
         let mut diff_max = same.clone();
         diff_max.max_duration = 300;
-        assert!(!rejoin_matches(&base, &diff_max));
+        assert!(!rejoin_matches(&base, "microvm", &diff_max, exact_vm));
     }
 
     #[test]

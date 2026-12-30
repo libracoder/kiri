@@ -548,25 +548,34 @@ fn create(mut o: CreateOpts) -> io::Result<(BoxInfo, bool)> {
             return Err(usage("--copy refuses / or a host drive/profile root"));
         }
     }
+    // Validate backend selection upfront (e.g. invalid KIRI_BOX_BACKEND or
+    // missing /dev/kvm / root on Linux) BEFORE `--replace` stops any existing box.
+    #[cfg(target_os = "linux")]
+    let use_kvm = crate::guest::linux_box_preflight()?;
+    o.info.isolation = crate::guest::requested_box_isolation()?.to_owned();
     // On Linux, resolve effective `--clone` workspace ownership (including the
     // image's own default `USER` when `-u` is omitted) BEFORE `--replace` stops
     // any existing box so validation failures never destroy an existing box.
+    // Unprivileged KVM maps guest ownership in virtiofs (like macOS) and cannot
+    // chown host files, so skip host chown there; root KVM and process mode both
+    // preserve real host uid:gid and chown the box-private clone.
     #[cfg(target_os = "linux")]
-    let resolved_clone_owner: Option<(u32, u32)> = if o.clone_spec.is_some() {
-        if let Some(owner) = o.clone_owner {
-            Some(owner)
-        } else {
-            let effective_user = if !o.info.user.trim().is_empty() {
-                o.info.user.trim().to_owned()
+    let resolved_clone_owner: Option<(u32, u32)> =
+        if o.clone_spec.is_some() && (!use_kvm || unsafe { libc::geteuid() == 0 }) {
+            if let Some(owner) = o.clone_owner {
+                Some(owner)
             } else {
-                let (image, _pins) = store::resolve_image(&o.info.image)?;
-                image.config.user.trim().to_owned()
-            };
-            resolve_linux_clone_owner(&effective_user)?
-        }
-    } else {
-        None
-    };
+                let effective_user = if !o.info.user.trim().is_empty() {
+                    o.info.user.trim().to_owned()
+                } else {
+                    let (image, _pins) = store::resolve_image(&o.info.image)?;
+                    image.config.user.trim().to_owned()
+                };
+                resolve_linux_clone_owner(&effective_user)?
+            }
+        } else {
+            None
+        };
     if let Some((dir, _)) = boxes()?.into_iter().find(|(_, i)| i.name == name) {
         if !o.replace {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("a box named {name} exists (--replace replaces it)")));

@@ -607,12 +607,38 @@ pub fn start_box(info: &BoxInfo) -> io::Result<(PathBuf, std::process::Child)> {
     Ok((dir, child))
 }
 
-pub fn claim(want: &BoxInfo) -> io::Result<Option<(PathBuf, BoxInfo)>> {
+pub(crate) fn effective_isolation<'a>(dir: &Path, info: &'a BoxInfo) -> &'a str {
+    if !info.isolation.is_empty() {
+        &info.isolation
+    } else if cfg!(target_os = "linux") && dir.join("agent-data").exists() {
+        "linux-namespace"
+    } else {
+        "microvm"
+    }
+}
+
+fn claim_in(
+    root: &Path,
+    want: &BoxInfo,
+    want_iso: crate::guest::BoxIsolationWant,
+) -> io::Result<Option<(PathBuf, BoxInfo)>> {
     if !boot_plain(want) {
         return Ok(None);
     }
-    for (dir, info) in all_boxes()? {
-        if !info.pooled || !same_kind(&info, &want.image, want.cpus, want.memory_mib) {
+    // Prefer an exact preferred-backend warm box first (e.g. "microvm" over
+    // "linux-namespace" in `AutoPrefer`), falling back to any accepted warm box.
+    let mut candidates = all_boxes_in(root)?;
+    let preferred = want_iso.preferred();
+    candidates.sort_by_key(|(dir, info)| {
+        let iso = effective_isolation(dir, info);
+        (if iso == preferred { 0u8 } else { 1u8 }, info.created)
+    });
+    for (dir, info) in candidates {
+        let actual_iso = effective_isolation(&dir, &info).to_owned();
+        if !info.pooled
+            || !same_kind(&info, &want.image, want.cpus, want.memory_mib)
+            || !want_iso.accepts(&actual_iso)
+        {
             continue;
         }
         if std::fs::rename(dir.join("free"), dir.join("claimed")).is_err() {
@@ -647,10 +673,36 @@ pub fn claim(want: &BoxInfo) -> io::Result<Option<(PathBuf, BoxInfo)>> {
             }
             continue;
         }
+        // Re-read `box.json` AFTER acquiring `claimed` and connecting so a
+        // concurrent `auto` fallback write by `serve` (e.g. `microvm` ->
+        // `linux-namespace`) is never overwritten with stale metadata or
+        // claimed by a strict `Exact("microvm")` caller.
+        let latest = match read_info(&dir) {
+            Ok(i) => i,
+            Err(_) => {
+                if alive(&dir) {
+                    let _ = std::fs::rename(&claimed_path, dir.join("free"));
+                }
+                continue;
+            }
+        };
+        let fresh_iso = effective_isolation(&dir, &latest).to_owned();
+        if !latest.pooled
+            || !same_kind(&latest, &want.image, want.cpus, want.memory_mib)
+            || !want_iso.accepts(&fresh_iso)
+        {
+            if latest.pooled && alive(&dir) {
+                let _ = std::fs::rename(&claimed_path, dir.join("free"));
+            } else {
+                let _ = std::fs::remove_file(&claimed_path);
+            }
+            continue;
+        }
         let mine = BoxInfo {
-            id: info.id.clone(),
+            id: latest.id.clone(),
             pooled: false,
             created: now_secs(),
+            isolation: fresh_iso,
             ..want.clone()
         };
         write_info(&dir, &mine)?;
@@ -660,9 +712,15 @@ pub fn claim(want: &BoxInfo) -> io::Result<Option<(PathBuf, BoxInfo)>> {
     Ok(None)
 }
 
+pub fn claim(want: &BoxInfo) -> io::Result<Option<(PathBuf, BoxInfo)>> {
+    let want_iso = crate::guest::requested_box_isolation_want()?;
+    claim_in(&root()?, want, want_iso)
+}
+
 pub fn refill(conf: &PoolConf, stop: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let want_iso = crate::guest::requested_box_isolation_want()?;
     let root = root()?;
-    refill_in(&root, conf, stop, start_box)
+    refill_in(&root, conf, want_iso, stop, start_box)
 }
 
 fn claim_age_secs(claimed: &Path) -> Option<u64> {
@@ -687,6 +745,7 @@ fn claim_age_secs(claimed: &Path) -> Option<u64> {
 fn refill_in<FStop, FStart>(
     root: &Path,
     conf: &PoolConf,
+    want_iso: crate::guest::BoxIsolationWant,
     stop: FStop,
     mut start: FStart,
 ) -> io::Result<()>
@@ -744,7 +803,7 @@ where
             if !claim_age_secs(&claimed).is_some_and(|age| age >= 60) {
                 continue;
             }
-            if conf.fits(&latest) && waiting < conf.size {
+            if conf.fits(&latest) && want_iso.accepts(effective_isolation(&dir, &latest)) && waiting < conf.size {
                 if std::fs::rename(&claimed, dir.join("free")).is_ok() {
                     waiting += 1;
                 }
@@ -758,7 +817,7 @@ where
                 net::wipe_secrets_on_disk(&dir);
                 let _ = std::fs::remove_dir_all(&dir);
             }
-        } else if !conf.fits(&info) || waiting >= conf.size {
+        } else if !conf.fits(&info) || !want_iso.accepts(effective_isolation(&dir, &info)) || waiting >= conf.size {
             if std::fs::rename(dir.join("free"), dir.join("claimed")).is_ok() {
                 let _ = stop(&dir);
             }
@@ -774,6 +833,7 @@ where
             memory_mib: conf.memory_mib,
             created: now_secs(),
             pooled: true,
+            isolation: want_iso.preferred().to_owned(),
             ..Default::default()
         };
         start(&info)?;
@@ -1068,6 +1128,7 @@ mod tests {
         refill_in(
             &root,
             &conf0,
+            crate::guest::BoxIsolationWant::Exact("microvm"),
             |_| {
                 stopped.set(true);
                 Ok(())
@@ -1084,6 +1145,7 @@ mod tests {
         let _ = refill_in(
             &root,
             &conf1,
+            crate::guest::BoxIsolationWant::Exact("microvm"),
             |_| {
                 stopped.set(true);
                 Ok(())
@@ -1096,6 +1158,83 @@ mod tests {
         assert!(!stopped.get());
         assert!(!dir.join("free").exists(), "freshly claimed warm VM must not be reverted to free");
         assert_eq!(started.get(), 1, "refill should treat the active claim as unavailable and start a replacement");
+
+        drop(_live);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pool_claim_and_refill_never_cross_isolation_backends() {
+        let root = std::env::temp_dir().join(format!("kiri-pool-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("warm-ns");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_info(
+            &dir,
+            &BoxInfo {
+                id: "warm-ns".into(),
+                image: "alpine".into(),
+                cpus: 2,
+                memory_mib: 1024,
+                created: now_secs(),
+                pooled: true,
+                isolation: "linux-namespace".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _live = acquire_serve_lock(&dir).unwrap();
+        File::create(dir.join("free")).unwrap();
+
+        let want = BoxInfo {
+            image: "alpine".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            ..Default::default()
+        };
+        // Strict microvm request (KIRI_BOX_BACKEND=kvm) must NEVER claim a warm linux-namespace box.
+        assert!(
+            claim_in(&root, &want, crate::guest::BoxIsolationWant::Exact("microvm"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(dir.join("free").exists(), "mismatched warm box must remain unclaimed");
+
+        // Auto mode (AutoPrefer("microvm")) keeps an already-warm linux-namespace fallback box
+        // instead of throwing it away in an infinite cold-boot loop.
+        let stopped_auto = std::cell::Cell::new(false);
+        let conf = PoolConf { size: 1, ..Default::default() };
+        refill_in(
+            &root,
+            &conf,
+            crate::guest::BoxIsolationWant::AutoPrefer("microvm"),
+            |_| {
+                stopped_auto.set(true);
+                Ok(())
+            },
+            |_| unreachable!("warm fallback box satisfies size 1 in auto mode"),
+        )
+        .unwrap();
+        assert!(!stopped_auto.get(), "auto mode refill must keep a live fallback warm box");
+
+        // Strict microvm refill stops the mismatched linux-namespace box and starts a microvm replacement.
+        let stopped = std::cell::Cell::new(false);
+        let started_iso = std::cell::RefCell::new(String::new());
+        let _ = refill_in(
+            &root,
+            &conf,
+            crate::guest::BoxIsolationWant::Exact("microvm"),
+            |_| {
+                stopped.set(true);
+                Ok(())
+            },
+            |info| {
+                *started_iso.borrow_mut() = info.isolation.clone();
+                Err(io::Error::other("stop after recording"))
+            },
+        );
+        assert!(stopped.get(), "mismatched isolation pool box must be retired by strict refill");
+        assert_eq!(started_iso.borrow().as_str(), "microvm");
 
         drop(_live);
         let _ = std::fs::remove_dir_all(&root);

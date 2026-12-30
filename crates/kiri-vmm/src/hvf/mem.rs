@@ -1,21 +1,55 @@
-//! Guest physical memory management and live macOS host page reclaim.
+//! Guest physical memory management and live host page reclaim (macOS HVF and Linux KVM).
 
 use std::ffi::c_void;
 use std::io;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use super::ffi::{
     HV_ALLOCATE_DEFAULT, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, MADV_FREE, MADV_FREE_REUSABLE,
     hv_err, hv_return_t, hv_vm_allocate, hv_vm_deallocate, hv_vm_map, hv_vm_unmap,
 };
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub const RAM_BASE: u64 = 0x8000_0000;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const RAM_BASE: u64 = 0x0;
+
+/// On x86_64 KVM, guest RAM above 3 GiB is placed at 4 GiB so the standard
+/// `[0xc000_0000, 0x1_0000_0000)` 32-bit MMIO/PCI/IOAPIC hole stays clear.
+pub const X86_LOW_MEM_LIMIT: u64 = 0xc000_0000;
+pub const X86_HIGH_MEM_BASE: u64 = 0x1_0000_0000;
+
+#[cfg(target_os = "macos")]
 pub const HOST_PAGE_SIZE: usize = 16384;
+#[cfg(not(target_os = "macos"))]
+pub const HOST_PAGE_SIZE: usize = 4096;
+
+#[cfg(target_os = "macos")]
 pub const DEFAULT_RECLAIM_MODE: ReclaimMode = ReclaimMode::UnmapFree;
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_RECLAIM_MODE: ReclaimMode = ReclaimMode::MadvDontNeed;
+
+#[cfg(target_os = "macos")]
 const REMAP_RETRIES: usize = 3;
+
+#[inline]
+pub fn host_page_size() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        HOST_PAGE_SIZE
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // SAFETY: sysconf(_SC_PAGESIZE) is thread-safe and returns > 0 on Linux.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 { (ps as usize).max(HOST_PAGE_SIZE) } else { HOST_PAGE_SIZE }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocKind {
@@ -31,6 +65,9 @@ pub enum ReclaimMode {
     UnmapReusable,
     UnmapFree,
     RemapZero,
+    /// Linux KVM: `madvise(MADV_DONTNEED)` drops the host anonymous backing
+    /// pages and notifies KVM MMU notifiers to zap EPT/stage-2 entries.
+    MadvDontNeed,
 }
 
 #[derive(Debug)]
@@ -39,10 +76,11 @@ pub struct GuestMemory {
     size: usize,
     alloc_kind: AllocKind,
     reclaim_mode: ReclaimMode,
-    /// False only for unit-test `GuestMemory::new_for_test` allocations that
-    /// have no stage-2 Hypervisor mapping.
+    /// True only when macOS `hv_vm_map` owns a stage-2 Hypervisor mapping.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     mapped: bool,
     /// Serializes `hv_vm_unmap` / host page reclaim / `hv_vm_map`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     remap_lock: Mutex<()>,
     /// Set once if a reclaim unmap cannot be mapped back into the guest.
     fatal: OnceLock<String>,
@@ -58,6 +96,7 @@ unsafe impl Send for GuestMemory {}
 unsafe impl Sync for GuestMemory {}
 
 impl GuestMemory {
+    #[cfg(target_os = "macos")]
     pub fn new(size_bytes: usize, alloc_kind: AllocKind, reclaim_mode: ReclaimMode) -> io::Result<Self> {
         let size = (size_bytes + HOST_PAGE_SIZE - 1) & !(HOST_PAGE_SIZE - 1);
         let base_ptr = match alloc_kind {
@@ -122,9 +161,54 @@ impl GuestMemory {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn new_kvm(size_bytes: usize, reclaim_mode: ReclaimMode) -> io::Result<Self> {
+        let page = host_page_size();
+        let size = (size_bytes.checked_add(page - 1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "guest memory size overflow")
+        })?) & !(page - 1);
+        if size == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "guest memory size must be > 0"));
+        }
+        // SAFETY: anonymous private mapping, page-aligned by Linux.
+        let p = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            base_ptr: p.cast::<u8>(),
+            size,
+            alloc_kind: AllocKind::Mmap,
+            reclaim_mode,
+            mapped: false,
+            remap_lock: Mutex::new(()),
+            fatal: OnceLock::new(),
+            reclaimed_bytes: AtomicU64::new(0),
+            reclaim_calls: AtomicU64::new(0),
+            reclaim_errors: AtomicU64::new(0),
+        })
+    }
+
+    /// Returns `(slot, guest_phys_addr, userspace_addr, memory_size)` tuples
+    /// ready to register with `KVM_SET_USER_MEMORY_REGION`.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn kvm_regions(&self) -> Vec<(u32, u64, u64, u64)> {
+        kvm_regions_for(self.base_ptr as u64, self.size, cfg!(all(target_os = "linux", target_arch = "x86_64")))
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_test(size_bytes: usize) -> Self {
-        let size = (size_bytes + HOST_PAGE_SIZE - 1) & !(HOST_PAGE_SIZE - 1);
+        let page = host_page_size();
+        let size = (size_bytes + page - 1) & !(page - 1);
         // SAFETY: anonymous private mapping for host-only unit tests (no hv_vm_map).
         let p = unsafe {
             libc::mmap(
@@ -176,13 +260,8 @@ impl GuestMemory {
 
     #[inline]
     pub fn gpa_to_ptr(&self, gpa: u64, len: usize) -> Option<*mut u8> {
-        let off = gpa.checked_sub(RAM_BASE)?;
-        let off = usize::try_from(off).ok()?;
-        let end = off.checked_add(len)?;
-        if end > self.size {
-            return None;
-        }
-        // SAFETY: `off..end` is strictly within `self.size`.
+        let off = gpa_to_offset(gpa, len, self.size)?;
+        // SAFETY: `off..off + len` is strictly within `self.size`.
         Some(unsafe { self.base_ptr.add(off) })
     }
 
@@ -230,6 +309,7 @@ impl GuestMemory {
         Some(u64::from_le_bytes(b))
     }
 
+    #[cfg(target_os = "macos")]
     fn map_back(&self, hva: *mut c_void, aligned_gpa: u64, aligned_len: usize, mode: &str) -> bool {
         match remap_with_retries(|| unsafe {
             hv_vm_map(hva, aligned_gpa, aligned_len, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
@@ -245,22 +325,17 @@ impl GuestMemory {
         }
     }
 
-    /// Reclaims a guest-reported free range `[gpa, gpa + len)` back to macOS,
-    /// trimming inward to 16 KiB host page boundaries so adjacent live pages
-    /// are never touched.
+    /// Reclaims a guest-reported free range `[gpa, gpa + len)` back to the host,
+    /// trimming inward to host page boundaries so adjacent live pages are never
+    /// touched.
+    #[cfg(target_os = "macos")]
     pub fn reclaim(&self, gpa: u64, len: usize) {
         if self.reclaim_mode == ReclaimMode::None || len < HOST_PAGE_SIZE || self.fatal.get().is_some() {
             return;
         }
-        let Some(off) = gpa.checked_sub(RAM_BASE).and_then(|o| usize::try_from(o).ok()) else {
+        let Some(off) = gpa_to_offset(gpa, len, self.size) else {
             return;
         };
-        let Some(end) = off.checked_add(len) else {
-            return;
-        };
-        if end > self.size {
-            return;
-        }
         // Align inward to 16 KiB host page boundaries.
         let Some((aligned_start, aligned_len)) = align_inward(off, len, HOST_PAGE_SIZE) else {
             return;
@@ -273,6 +348,7 @@ impl GuestMemory {
             ReclaimMode::None => true,
             ReclaimMode::MadvFree => unsafe { libc::madvise(hva, aligned_len, MADV_FREE) == 0 },
             ReclaimMode::MadvFreeReusable => unsafe { libc::madvise(hva, aligned_len, MADV_FREE_REUSABLE) == 0 },
+            ReclaimMode::MadvDontNeed => unsafe { libc::madvise(hva, aligned_len, libc::MADV_DONTNEED) == 0 },
             ReclaimMode::UnmapReusable => {
                 let _g = self.remap_lock.lock().unwrap_or_else(|e| e.into_inner());
                 unsafe {
@@ -342,10 +418,89 @@ impl GuestMemory {
             self.reclaim_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// Reclaims a guest-reported free range `[gpa, gpa + len)` back to Linux
+    /// via `madvise(MADV_DONTNEED)`, trimming inward to host page boundaries.
+    #[cfg(not(target_os = "macos"))]
+    pub fn reclaim(&self, gpa: u64, len: usize) {
+        let page = host_page_size();
+        if self.reclaim_mode == ReclaimMode::None || len < page || self.fatal.get().is_some() {
+            return;
+        }
+        let Some(off) = gpa_to_offset(gpa, len, self.size) else {
+            return;
+        };
+        let Some((aligned_start, aligned_len)) = align_inward(off, len, page) else {
+            return;
+        };
+        // SAFETY: `aligned_start..aligned_start + aligned_len` is inside `self.size`
+        // and aligned to the host page size.
+        let hva = unsafe { self.base_ptr.add(aligned_start) }.cast::<c_void>();
+        let ok = unsafe { libc::madvise(hva, aligned_len, libc::MADV_DONTNEED) == 0 };
+        if ok {
+            self.reclaimed_bytes.fetch_add(aligned_len as u64, Ordering::Relaxed);
+            self.reclaim_calls.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.reclaim_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn gpa_to_offset_arch(gpa: u64, len: usize, ram_size: usize, x86_hole: bool) -> Option<usize> {
+    if x86_hole {
+        let low_limit = X86_LOW_MEM_LIMIT;
+        let low_len = (ram_size as u64).min(low_limit);
+        let len_u64 = u64::try_from(len).ok()?;
+        if gpa < low_limit {
+            let end = gpa.checked_add(len_u64)?;
+            if end > low_len {
+                return None;
+            }
+            usize::try_from(gpa).ok()
+        } else if gpa >= X86_HIGH_MEM_BASE {
+            let high_len = (ram_size as u64).saturating_sub(low_limit);
+            let hi_off = gpa - X86_HIGH_MEM_BASE;
+            let end = hi_off.checked_add(len_u64)?;
+            if end > high_len {
+                return None;
+            }
+            usize::try_from(low_limit.checked_add(hi_off)?).ok()
+        } else {
+            None
+        }
+    } else {
+        let off = gpa.checked_sub(RAM_BASE)?;
+        let off = usize::try_from(off).ok()?;
+        let end = off.checked_add(len)?;
+        (end <= ram_size).then_some(off)
+    }
+}
+
+#[inline]
+fn gpa_to_offset(gpa: u64, len: usize, ram_size: usize) -> Option<usize> {
+    gpa_to_offset_arch(gpa, len, ram_size, cfg!(all(target_os = "linux", target_arch = "x86_64")))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn kvm_regions_for(base_hva: u64, ram_size: usize, x86_hole: bool) -> Vec<(u32, u64, u64, u64)> {
+    let size = ram_size as u64;
+    if x86_hole {
+        let low = size.min(X86_LOW_MEM_LIMIT);
+        let mut out = vec![(0u32, 0u64, base_hva, low)];
+        if size > X86_LOW_MEM_LIMIT {
+            let high = size - X86_LOW_MEM_LIMIT;
+            out.push((1u32, X86_HIGH_MEM_BASE, base_hva + X86_LOW_MEM_LIMIT, high));
+        }
+        out
+    } else {
+        vec![(0u32, 0x8000_0000u64, base_hva, size)]
+    }
 }
 
 /// Issues `advise` one `HOST_PAGE_SIZE` (16 KiB) page at a time across
 /// `[base, base + len)` without coalescing into a multi-page call.
+#[cfg(target_os = "macos")]
 fn advise_free_each_page<F>(base: usize, len: usize, mut advise: F) -> bool
 where
     F: FnMut(usize, usize) -> bool,
@@ -357,13 +512,14 @@ where
     all_ok
 }
 
-/// Checks whether a guest physical address falls inside guest RAM `[RAM_BASE, RAM_BASE + size)`.
+/// Checks whether a guest physical address falls inside guest RAM.
 #[inline]
 pub fn ipa_in_ram(ipa: u64, ram_size: usize) -> bool {
-    ipa >= RAM_BASE && ipa < RAM_BASE.saturating_add(ram_size as u64)
+    gpa_to_offset(ipa, 1, ram_size).is_some()
 }
 
 /// Retries `hv_vm_map` briefly after `hv_vm_unmap` in case of a transient failure.
+#[cfg(target_os = "macos")]
 fn remap_with_retries<F>(mut map_fn: F) -> Result<(), hv_return_t>
 where
     F: FnMut() -> hv_return_t,
@@ -384,6 +540,7 @@ where
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
+            #[cfg(target_os = "macos")]
             if self.mapped {
                 let _ = hv_vm_unmap(RAM_BASE, self.size);
             }
@@ -392,6 +549,7 @@ impl Drop for GuestMemory {
                     libc::munmap(self.base_ptr.cast::<c_void>(), self.size);
                 }
                 AllocKind::HvAllocate => {
+                    #[cfg(target_os = "macos")]
                     let _ = hv_vm_deallocate(self.base_ptr.cast::<c_void>(), self.size);
                 }
             }
@@ -415,14 +573,39 @@ mod tests {
     #[test]
     fn align_inward_never_expands_past_guest_range() {
         // Exact 2 MiB block aligned to 16 KiB
-        assert_eq!(align_inward(0x20_0000, 0x20_0000, HOST_PAGE_SIZE), Some((0x20_0000, 0x20_0000)));
+        assert_eq!(align_inward(0x20_0000, 0x20_0000, 16384), Some((0x20_0000, 0x20_0000)));
         // Unaligned 4 KiB-offset 32 KiB range -> trims to the single enclosed 16 KiB page
-        assert_eq!(align_inward(4096, 32768, HOST_PAGE_SIZE), Some((16384, 16384)));
+        assert_eq!(align_inward(4096, 32768, 16384), Some((16384, 16384)));
         // Range smaller than one full enclosed 16 KiB host page -> None
-        assert_eq!(align_inward(4096, 16384, HOST_PAGE_SIZE), None);
-        assert_eq!(align_inward(0, 12288, HOST_PAGE_SIZE), None);
+        assert_eq!(align_inward(4096, 16384, 16384), None);
+        assert_eq!(align_inward(0, 12288, 16384), None);
     }
 
+    #[test]
+    fn kvm_x86_hole_splits_ram_above_3gib_and_rejects_mmio_hole() {
+        // 1 GiB fits in slot 0 below the 3 GiB MMIO hole.
+        assert_eq!(kvm_regions_for(0x7000_0000, 1 << 30, true), vec![(0, 0, 0x7000_0000, 1 << 30)]);
+        // 4 GiB splits into 3 GiB low RAM (slot 0) + 1 GiB high RAM at 4 GiB (slot 1).
+        let ram_4g = 4usize << 30;
+        assert_eq!(
+            kvm_regions_for(0x1_0000_0000, ram_4g, true),
+            vec![
+                (0, 0, 0x1_0000_0000, X86_LOW_MEM_LIMIT),
+                (1, X86_HIGH_MEM_BASE, 0x1_0000_0000 + X86_LOW_MEM_LIMIT, 1 << 30),
+            ]
+        );
+        // Low RAM valid, straddling 3 GiB rejected, MMIO hole rejected, high RAM mapped after 3 GiB.
+        assert_eq!(gpa_to_offset_arch(0x1000, 4096, ram_4g, true), Some(0x1000));
+        assert_eq!(gpa_to_offset_arch(X86_LOW_MEM_LIMIT - 4, 8, ram_4g, true), None);
+        assert_eq!(gpa_to_offset_arch(X86_LOW_MEM_LIMIT, 4, ram_4g, true), None);
+        assert_eq!(gpa_to_offset_arch(0xd000_0000, 4, ram_4g, true), None);
+        assert_eq!(gpa_to_offset_arch(X86_HIGH_MEM_BASE, 4096, ram_4g, true), Some(X86_LOW_MEM_LIMIT as usize));
+        assert_eq!(gpa_to_offset_arch(X86_HIGH_MEM_BASE + (1 << 30), 4, ram_4g, true), None);
+        // ARM64 uses single contiguous slot at 0x8000_0000.
+        assert_eq!(kvm_regions_for(0x2_0000_0000, ram_4g, false), vec![(0, 0x8000_0000, 0x2_0000_0000, ram_4g as u64)]);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn remap_with_retries_recovers_transient_failure_and_reports_permanent_error() {
         let mut attempts = 0usize;
@@ -442,6 +625,7 @@ mod tests {
         assert_eq!(fail_attempts, REMAP_RETRIES);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn advise_free_each_page_issues_one_call_per_host_page() {
         let base = 0x1_0000_0000usize;

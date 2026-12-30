@@ -238,7 +238,7 @@ pub struct VirtioLink {
 }
 
 impl VirtioLink {
-    pub(super) fn new(mmio: Arc<Mutex<VirtioMmio<VirtioNet>>>, exit_guard: Option<ExitGuard>) -> Self {
+    pub(crate) fn new(mmio: Arc<Mutex<VirtioMmio<VirtioNet>>>, exit_guard: Option<ExitGuard>) -> Self {
         Self { mmio, _exit_guard: exit_guard }
     }
 }

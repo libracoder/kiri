@@ -276,19 +276,104 @@ impl Guest {
                 && kiri_vmm::nested_virtualization_supported_for(vmm_pref);
             kiri_vmm::set_vmm_state(vmm_pref, nested);
         }
-        if !Vm::is_supported() {
-            return Err(io::Error::other(if cfg!(target_os = "linux") {
-                if opts.sandbox {
-                    "on Linux, `kiri box` needs root for namespaces, cgroups, and isolated networking: run with `sudo kiri box ...`"
-                } else {
-                    "on Linux, Kiri runs containers on this machine's kernel and needs root: sudo kiri daemon"
-                }
-            } else {
-                "this Mac does not support virtualization"
-            }));
+        #[cfg(target_os = "macos")]
+        {
+            if !Vm::is_supported() {
+                return Err(io::Error::other("this Mac does not support virtualization"));
+            }
+            let cfg = Self::vm_config(opts)?;
+            return Self::start(cfg);
         }
         #[cfg(target_os = "linux")]
-        let cfg = Config {
+        {
+            if opts.sandbox {
+                let mode = linux_box_backend_mode(std::env::var("KIRI_BOX_BACKEND").ok().as_deref())?;
+                let guest_dir = linux_kvm_guest_dir();
+                let use_kvm = select_linux_box_kvm(mode, Vm::kvm_supported(), guest_dir.is_some())?;
+                if use_kvm {
+                    let cfg = Self::linux_kvm_config(opts, guest_dir)?;
+                    match Self::start(cfg) {
+                        Ok(guest) => return Ok(guest),
+                        Err(kvm_err) if mode == LinuxBoxBackendMode::Auto && Vm::is_supported() => {
+                            eprintln!(
+                                "kiri box: KVM microVM boot failed ({kvm_err}); falling back to Linux namespace isolation"
+                            );
+                        }
+                        Err(kvm_err) => return Err(kvm_err),
+                    }
+                }
+            }
+            let cfg = Self::linux_process_config(opts)?;
+            Self::start(cfg)
+        }
+    }
+
+    /// True when this guest runs inside an isolated microVM (macOS VZ/HVF or
+    /// Linux KVM) rather than as a host-kernel `kiri-init` process.
+    pub fn uses_microvm(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.vm.is_kvm()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_kvm_config(opts: &BootOptions, guest_dir: Option<PathBuf>) -> io::Result<Config> {
+        let dir = guest_dir.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "KIRI_BOX_BACKEND=kvm requires guest kernel ({KERNEL}) and initramfs.cpio (set KIRI_GUEST_DIR)"
+                ),
+            )
+        })?;
+        let share = (!opts.share_dirs.is_empty()).then(|| kiri_vmm::Share {
+            tag: MAC_TAG.to_owned(),
+            dirs: opts.share_dirs.clone(),
+        });
+        Ok(Config {
+            cpus: opts.cpus.unwrap_or(2),
+            memory_mib: opts.memory_mib.unwrap_or(1024),
+            kernel: dir.join(KERNEL),
+            initrd: dir.join("initramfs.cpio"),
+            initrd_fd: None,
+            kubelet_root: None,
+            cmdline: Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64")),
+            console: console_output(opts)?,
+            agent_port: kiri_proto::HOST_PORT,
+            disk: None,
+            share,
+            rosetta_tag: None,
+            nat_mac: None,
+            nat_userspace: false,
+            host_loopback: false,
+            router_port: None,
+            dns_resolver: None,
+            nested_virtualization: false,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_process_config(opts: &BootOptions) -> io::Result<Config> {
+        if !Vm::is_supported() {
+            return Err(io::Error::other(if opts.sandbox {
+                "on Linux without /dev/kvm + guest kernel, `kiri box` falls back to namespace/cgroup isolation and needs root: grant /dev/kvm access or run with `sudo kiri box ...`"
+            } else {
+                "on Linux, Kiri runs containers on this machine's kernel and needs root: sudo kiri daemon"
+            }));
+        }
+        if opts.sandbox
+            && let Some(ref agent_data) = opts.sandbox_data_dir
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(agent_data)?;
+            std::fs::set_permissions(agent_data, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Config {
             cpus: 0,
             memory_mib: 0,
             kernel: PathBuf::new(),
@@ -330,10 +415,7 @@ impl Guest {
             router_port: None,
             dns_resolver: None,
             nested_virtualization: false,
-        };
-        #[cfg(target_os = "macos")]
-        let cfg = Self::vm_config(opts)?;
-        Self::start(cfg)
+        })
     }
 
     /// The guest kernel's command line.
@@ -342,7 +424,6 @@ impl Guest {
         Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"))
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn kernel_cmdline_for(opts: &BootOptions, x86_64: bool) -> String {
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
         // the kernel's 64 MB bounce buffer would sit there unused.
@@ -1088,6 +1169,164 @@ fn missing_kernel(kernel: &std::path::Path, exe: Option<&std::path::Path>) -> io
     io::Error::new(io::ErrorKind::NotFound, msg)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", test))]
+enum LinuxBoxBackendMode {
+    Auto,
+    Kvm,
+    Process,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_box_backend_mode(raw: Option<&str>) -> io::Result<LinuxBoxBackendMode> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(LinuxBoxBackendMode::Auto),
+        Some(v) if v.eq_ignore_ascii_case("auto") => Ok(LinuxBoxBackendMode::Auto),
+        Some(v) if v.eq_ignore_ascii_case("kvm") => Ok(LinuxBoxBackendMode::Kvm),
+        Some(v) if v.eq_ignore_ascii_case("process") => Ok(LinuxBoxBackendMode::Process),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid KIRI_BOX_BACKEND={other:?} (expected auto, kvm, or process)"),
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_box_kvm(mode: LinuxBoxBackendMode, kvm_ok: bool, has_guest_assets: bool) -> io::Result<bool> {
+    match mode {
+        LinuxBoxBackendMode::Process => Ok(false),
+        LinuxBoxBackendMode::Auto => Ok(kvm_ok && has_guest_assets),
+        LinuxBoxBackendMode::Kvm => {
+            if !kvm_ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "KIRI_BOX_BACKEND=kvm requires readable/writable /dev/kvm",
+                ));
+            }
+            if !has_guest_assets {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "KIRI_BOX_BACKEND=kvm requires guest kernel ({KERNEL}) and initramfs.cpio (set KIRI_GUEST_DIR)"
+                    ),
+                ));
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Returns whether a Linux `kiri box` boot under the current `KIRI_BOX_BACKEND`
+/// setting will launch a native KVM microVM (`true`) or fall back to a
+/// host-kernel namespace/cgroup sandbox (`false`). Fails closed on invalid
+/// `KIRI_BOX_BACKEND` values or when `KIRI_BOX_BACKEND=kvm` lacks `/dev/kvm`
+/// or guest kernel assets.
+#[cfg(target_os = "linux")]
+pub fn linux_box_will_use_kvm() -> io::Result<bool> {
+    let mode = linux_box_backend_mode(std::env::var("KIRI_BOX_BACKEND").ok().as_deref())?;
+    select_linux_box_kvm(mode, Vm::kvm_supported(), linux_kvm_guest_dir().is_some())
+}
+
+/// Validates that the selected Linux `kiri box` backend can run on this host
+/// (either KVM microVM or root for namespace/cgroup fallback) before mutating
+/// host state or pulling images.
+#[cfg(target_os = "linux")]
+pub fn linux_box_preflight() -> io::Result<bool> {
+    let use_kvm = linux_box_will_use_kvm()?;
+    if !use_kvm && !Vm::is_supported() {
+        return Err(io::Error::other(
+            "on Linux without /dev/kvm + guest kernel, `kiri box` falls back to namespace/cgroup isolation and needs root: grant /dev/kvm access or run with `sudo kiri box ...`",
+        ));
+    }
+    Ok(use_kvm)
+}
+
+/// Desired box isolation policy for pool matching and agent rejoin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxIsolationWant {
+    /// Strictly require this isolation backend (`KIRI_BOX_BACKEND=kvm` or
+    /// `process`, or macOS).
+    Exact(&'static str),
+    /// `KIRI_BOX_BACKEND=auto` on Linux when KVM + guest assets exist: prefers
+    /// `"microvm"`, while accepting `"linux-namespace"` if KVM boot failed and
+    /// fell back automatically.
+    AutoPrefer(&'static str),
+}
+
+impl BoxIsolationWant {
+    /// Backend label to target when creating a fresh box.
+    pub fn preferred(self) -> &'static str {
+        match self {
+            Self::Exact(s) | Self::AutoPrefer(s) => s,
+        }
+    }
+
+    /// True if an existing live box running `actual` satisfies this request.
+    pub fn accepts(self, actual: &str) -> bool {
+        match self {
+            Self::Exact(want) => actual == want,
+            Self::AutoPrefer(_) => actual == "microvm" || actual == "linux-namespace",
+        }
+    }
+}
+
+/// Returns the expected `BoxInfo.isolation` backend (`"microvm"` or
+/// `"linux-namespace"`) for the current platform and `KIRI_BOX_BACKEND` setting.
+pub fn requested_box_isolation() -> io::Result<&'static str> {
+    Ok(requested_box_isolation_want()?.preferred())
+}
+
+/// Returns whether the caller strictly requires one isolation backend (`Exact`)
+/// or allows `auto` fallback (`AutoPrefer`) for pool claim/refill and rejoin.
+pub fn requested_box_isolation_want() -> io::Result<BoxIsolationWant> {
+    #[cfg(target_os = "linux")]
+    {
+        let mode = linux_box_backend_mode(std::env::var("KIRI_BOX_BACKEND").ok().as_deref())?;
+        let use_kvm = select_linux_box_kvm(mode, Vm::kvm_supported(), linux_kvm_guest_dir().is_some())?;
+        Ok(match (mode, use_kvm) {
+            (LinuxBoxBackendMode::Auto, true) => BoxIsolationWant::AutoPrefer("microvm"),
+            (LinuxBoxBackendMode::Auto, false) => BoxIsolationWant::Exact("linux-namespace"),
+            (LinuxBoxBackendMode::Kvm, _) => BoxIsolationWant::Exact("microvm"),
+            (LinuxBoxBackendMode::Process, _) => BoxIsolationWant::Exact("linux-namespace"),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(BoxIsolationWant::Exact("microvm"))
+    }
+}
+
+/// Locates Linux KVM guest assets (`KERNEL` + `initramfs.cpio`) when installed
+/// beside `kiri`, under `/usr/share/kiri/guest`, in `~/.kiri/guest`, or in a
+/// repo checkout (`guest/out[/x86_64]`).
+#[cfg(target_os = "linux")]
+fn linux_kvm_guest_dir() -> Option<PathBuf> {
+    let has_assets = |d: &std::path::Path| d.join(KERNEL).is_file() && d.join("initramfs.cpio").is_file();
+    if let Some(d) = std::env::var_os("KIRI_GUEST_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(d);
+        return has_assets(&p).then_some(p);
+    }
+    let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e));
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.as_ref().and_then(|e| e.parent()) {
+        candidates.push(dir.join("guest"));
+        candidates.push(dir.join("../share/kiri/guest"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        candidates.push(PathBuf::from(home).join(".kiri/guest"));
+    }
+    candidates.push(PathBuf::from("/usr/local/share/kiri/guest"));
+    candidates.push(PathBuf::from("/usr/share/kiri/guest"));
+    let built = if cfg!(target_arch = "x86_64") { "guest/out/x86_64" } else { "guest/out" };
+    if let Some(repo) = exe
+        .as_ref()
+        .and_then(|e| e.ancestors().find(|d| d.join("Cargo.lock").is_file() && d.join("guest").is_dir()))
+    {
+        candidates.push(repo.join(built));
+    }
+    candidates.into_iter().find(|d| has_assets(d))
+}
+
 #[cfg(target_os = "macos")]
 /// Where the kernel and initramfs live: `KIRI_GUEST_DIR`, else
 /// `Kiri.app/Contents/Resources/guest` when running from the app, else the
@@ -1170,6 +1409,28 @@ mod tests {
         assert_eq!(mac_host_path("/mnt/mac/usr-local/share/app").as_deref(), Some("/usr/local/share/app"));
         assert_eq!(mac_host_path("/mnt/mac/usr-local2/x").as_deref(), Some("/usr-local2/x"));
         assert_eq!(mac_host_path("/var/lib/kiri/volumes/v/_data"), None);
+    }
+
+    #[test]
+    fn linux_box_backend_selection_prefers_kvm_in_auto_and_fails_closed_when_forced() {
+        assert_eq!(linux_box_backend_mode(None).unwrap(), LinuxBoxBackendMode::Auto);
+        assert_eq!(linux_box_backend_mode(Some("kvm")).unwrap(), LinuxBoxBackendMode::Kvm);
+        assert_eq!(linux_box_backend_mode(Some("process")).unwrap(), LinuxBoxBackendMode::Process);
+        assert!(linux_box_backend_mode(Some("bogus")).is_err());
+
+        assert!(select_linux_box_kvm(LinuxBoxBackendMode::Auto, true, true).unwrap());
+        assert!(!select_linux_box_kvm(LinuxBoxBackendMode::Auto, true, false).unwrap());
+        assert!(!select_linux_box_kvm(LinuxBoxBackendMode::Auto, false, true).unwrap());
+        assert!(!select_linux_box_kvm(LinuxBoxBackendMode::Process, true, true).unwrap());
+        assert!(select_linux_box_kvm(LinuxBoxBackendMode::Kvm, true, true).unwrap());
+        assert_eq!(
+            select_linux_box_kvm(LinuxBoxBackendMode::Kvm, false, true).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            select_linux_box_kvm(LinuxBoxBackendMode::Kvm, true, false).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
 
         // Poison / prefix-confusion inputs never collapse onto /usr/local.
         assert_eq!(mac_guest_path("/usr/local_evil/x"), "/mnt/mac/usr/local_evil/x");

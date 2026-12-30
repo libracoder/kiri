@@ -53,57 +53,77 @@ pub enum Event {
     Stopped(Option<String>),
 }
 
-/// Lock-free (from `Vm`) handle that reports why the agent stopped, probing
-/// `child.try_wait()` immediately when `kiri-vm-reader` observes EOF before
-/// the background `watch` thread's next tick (#1444).
+/// Lock-free (from `Vm`) handle that reports why the agent or KVM guest stopped,
+/// probing `child.try_wait()` immediately for host-process agents when
+/// `kiri-vm-reader` observes EOF before the background `watch` thread's next tick (#1444).
 #[derive(Clone)]
 pub struct StopReason {
-    reason: Arc<Mutex<Option<String>>>,
-    child: Arc<Mutex<Child>>,
+    inner: StopReasonInner,
+}
+
+#[derive(Clone)]
+enum StopReasonInner {
+    Process {
+        reason: Arc<Mutex<Option<String>>>,
+        child: Arc<Mutex<Child>>,
+    },
+    #[cfg(target_os = "linux")]
+    Kvm(Arc<Mutex<Option<String>>>),
 }
 
 impl std::fmt::Debug for StopReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StopReason").field("reason", &self.reason.lock().ok().and_then(|g| g.clone())).finish()
+        let reason = match &self.inner {
+            StopReasonInner::Process { reason, .. } => reason.lock().ok().and_then(|g| g.clone()),
+            #[cfg(target_os = "linux")]
+            StopReasonInner::Kvm(reason) => reason.lock().ok().and_then(|g| g.clone()),
+        };
+        f.debug_struct("StopReason").field("reason", &reason).finish()
     }
 }
 
 impl StopReason {
     pub fn get(&self) -> Option<String> {
-        if let Some(why) = self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            return Some(why);
-        }
-        // `exit_files()` closes the control socket slightly before `exit_notify()`
-        // makes the zombie reapable by `waitpid(WNOHANG)`; retry briefly.
-        for i in 0..10 {
-            if let Ok(mut ch) = self.child.try_lock() {
-                match ch.try_wait() {
-                    Ok(Some(s)) => {
-                        let why = if s.success() {
-                            "the agent exited cleanly (status 0)".to_owned()
-                        } else {
-                            format!("the agent exited: {s}")
-                        };
-                        let mut slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(why.clone());
-                        }
-                        return slot.clone();
-                    }
-                    Ok(None) => {}
-                    Err(e) => return Some(e.to_string()),
+        match &self.inner {
+            #[cfg(target_os = "linux")]
+            StopReasonInner::Kvm(reason) => reason.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            StopReasonInner::Process { reason, child } => {
+                if let Some(why) = reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    return Some(why);
                 }
-            }
-            if i < 9 {
-                std::thread::sleep(Duration::from_millis(2));
+                // `exit_files()` closes the control socket slightly before `exit_notify()`
+                // makes the zombie reapable by `waitpid(WNOHANG)`; retry briefly.
+                for i in 0..10 {
+                    if let Ok(mut ch) = child.try_lock() {
+                        match ch.try_wait() {
+                            Ok(Some(s)) => {
+                                let why = if s.success() {
+                                    "the agent exited cleanly (status 0)".to_owned()
+                                } else {
+                                    format!("the agent exited: {s}")
+                                };
+                                let mut slot = reason.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(why.clone());
+                                }
+                                return slot.clone();
+                            }
+                            Ok(None) => {}
+                            Err(e) => return Some(e.to_string()),
+                        }
+                    }
+                    if i < 9 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
             }
         }
-        self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
 #[derive(Debug)]
-pub struct Vm {
+struct ProcessVm {
     dir: PathBuf,
     child: Arc<Mutex<Child>>,
     events: Receiver<Event>,
@@ -111,6 +131,26 @@ pub struct Vm {
     retired: bool,
     stopped: Arc<Mutex<OnStop>>,
     stop_reason: Arc<Mutex<Option<String>>>,
+}
+
+enum VmBackend {
+    Process(ProcessVm),
+    #[cfg(target_os = "linux")]
+    Kvm(crate::kvm::KvmVm),
+}
+
+pub struct Vm {
+    backend: VmBackend,
+}
+
+impl std::fmt::Debug for Vm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.backend {
+            VmBackend::Process(p) => f.debug_tuple("Vm::Process").field(p).finish(),
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(_) => f.write_str("Vm::Kvm(..)"),
+        }
+    }
 }
 
 /// See `Vm::on_stop`.
@@ -234,7 +274,34 @@ impl Vm {
         unsafe { libc::geteuid() == 0 }
     }
 
+    /// True when `/dev/kvm` is accessible on this Linux host for Tier-2 KVM microVMs.
+    pub fn kvm_supported() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::kvm::is_supported()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// True when this `Vm` instance is backed by a Linux KVM microVM rather
+    /// than a host-kernel `kiri-init` process.
+    pub fn is_kvm(&self) -> bool {
+        match &self.backend {
+            VmBackend::Process(_) => false,
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(_) => true,
+        }
+    }
+
     pub fn start(cfg: Config) -> io::Result<Vm> {
+        #[cfg(target_os = "linux")]
+        if !cfg.kernel.as_os_str().is_empty() {
+            let kvm = crate::kvm::KvmVm::start(cfg)?;
+            return Ok(Vm { backend: VmBackend::Kvm(kvm) });
+        }
         // The agent's sockets take root commands, so their folder must be
         // root's alone: /run, not an inherited XDG_RUNTIME_DIR (`sudo -E`
         // keeps the user's, where they could have put the folder first).
@@ -301,88 +368,154 @@ impl Vm {
         let stopped = Arc::new(Mutex::new(OnStop::default()));
         let stop_reason = Arc::new(Mutex::new(None));
         watch(child.clone(), sender, stopped.clone(), stop_reason.clone())?;
-        Ok(Vm { dir, child, events, closing: Arc::new(AtomicBool::new(false)), retired: false, stopped, stop_reason })
+        Ok(Vm {
+            backend: VmBackend::Process(ProcessVm {
+                dir,
+                child,
+                events,
+                closing: Arc::new(AtomicBool::new(false)),
+                retired: false,
+                stopped,
+                stop_reason,
+            }),
+        })
     }
 
-    /// The folder of the agent's sockets, private to root, where it also
-    /// leaves notes for the engine.
+    /// The folder of the host-process agent's sockets, private to root, where
+    /// it also leaves notes for the engine. Empty for KVM microVMs.
     pub fn agent_dir(&self) -> &Path {
-        &self.dir
+        match &self.backend {
+            VmBackend::Process(p) => &p.dir,
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(_) => Path::new(""),
+        }
     }
 
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
-        self.events.recv_timeout(timeout).ok()
+        match &self.backend {
+            VmBackend::Process(p) => p.events.recv_timeout(timeout).ok(),
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => k.next_event(timeout),
+        }
     }
 
-    /// Shared handle reporting the agent's exit status when it exits, so
-    /// the daemon can log why it stopped without locking the `Vm`.
+    /// Shared handle reporting why the agent or microVM stopped, so the daemon
+    /// can log it without locking the `Vm`.
     pub fn stop_reason_handle(&self) -> StopReason {
-        StopReason { reason: self.stop_reason.clone(), child: self.child.clone() }
+        match &self.backend {
+            VmBackend::Process(p) => StopReason {
+                inner: StopReasonInner::Process {
+                    reason: p.stop_reason.clone(),
+                    child: p.child.clone(),
+                },
+            },
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => StopReason { inner: StopReasonInner::Kvm(k.stop_reason()) },
+        }
     }
 
-    /// Runs `hook` once the agent process has exited (at once if it has).
-    /// Its connection can outlive it: a child it started holds a copy until
-    /// it closes it, and one that hung before then kept it open for good,
-    /// so the host never heard the agent was gone.
+    /// Runs `hook` once the agent process or KVM microVM has exited (at once if it has).
     pub fn on_stop(&self, hook: Box<dyn FnOnce() + Send>) {
-        let mut g = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
-        if g.stopped {
-            drop(g);
-            hook();
-        } else {
-            g.hook = Some(hook);
+        match &self.backend {
+            VmBackend::Process(p) => {
+                let mut g = p.stopped.lock().unwrap_or_else(|e| e.into_inner());
+                if g.stopped {
+                    drop(g);
+                    hook();
+                } else {
+                    g.hook = Some(hook);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => k.on_stop(hook),
         }
     }
 
     pub fn force_stop(&self) {
-        let _ = self.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        match &self.backend {
+            VmBackend::Process(p) => {
+                let _ = p.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            }
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => k.force_stop(),
+        }
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(), Ok(None))
+        match &self.backend {
+            VmBackend::Process(p) => matches!(p.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(), Ok(None)),
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => k.is_running(),
+        }
     }
 
-    /// Confirms process exit and completes cleanup before a successor starts.
+    /// Confirms exit and completes cleanup before a successor starts.
     pub fn retire(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
-        if self.retired {
-            return Ok(());
+        match &mut self.backend {
+            VmBackend::Process(p) => {
+                if p.retired {
+                    return Ok(());
+                }
+                p.closing.store(true, Ordering::Release);
+                let child = &p.child;
+                super::stop::retire(
+                    || child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().map(|s| s.is_some()),
+                    |_| child.lock().unwrap_or_else(|e| e.into_inner()).kill(),
+                    graceful,
+                    forced,
+                )?;
+                match std::fs::remove_dir_all(&p.dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                p.retired = true;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => k.retire(graceful, forced),
         }
-        self.closing.store(true, Ordering::Release);
-        let child = &self.child;
-        super::stop::retire(
-            || child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().map(|s| s.is_some()),
-            |_| child.lock().unwrap_or_else(|e| e.into_inner()).kill(),
-            graceful,
-            forced,
-        )?;
-        match std::fs::remove_dir_all(&self.dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        self.retired = true;
-        Ok(())
     }
 
-    /// No balloon: the agent shares the host's memory as it is.
-    pub fn set_memory_target(&self, _bytes: u64) -> Option<u64> {
-        None
+    /// Sets the guest balloon target for KVM microVMs; returns `None` for
+    /// host-process agents that share the host kernel's memory directly.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
+        match &self.backend {
+            VmBackend::Process(_) => None,
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => k.set_memory_target(bytes),
+        }
     }
 
     /// Accepts the agent's connections to `port`.
     pub fn listen(&self, port: u32, handler: Handler) -> io::Result<()> {
-        if self.closing.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "the VM is retiring"));
-        }
-        let path = self.dir.join(format!("h{port}.sock"));
-        let _ = std::fs::remove_file(&path);
-        let l = UnixListener::bind(&path)?;
-        std::thread::Builder::new().name(format!("kiri-agent-{port}")).spawn(move || {
-            for s in l.incoming().flatten() {
-                handler(VsockStream { fd: OwnedFd::from(s) });
+        match &self.backend {
+            VmBackend::Process(p) => {
+                if p.closing.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::NotConnected, "the VM is retiring"));
+                }
+                let path = p.dir.join(format!("h{port}.sock"));
+                let _ = std::fs::remove_file(&path);
+                let l = UnixListener::bind(&path)?;
+                std::thread::Builder::new().name(format!("kiri-agent-{port}")).spawn(move || {
+                    for s in l.incoming().flatten() {
+                        handler(VsockStream { fd: OwnedFd::from(s) });
+                    }
+                })?;
+                Ok(())
             }
-        })?;
-        Ok(())
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => {
+                let handler = Arc::new(handler);
+                k.listen(
+                    port,
+                    Arc::new(move |fd| {
+                        handler(VsockStream { fd });
+                    }),
+                )
+            }
+        }
     }
 
     /// Opens a stream to a port the agent listens on.
@@ -393,45 +526,77 @@ impl Vm {
     /// What opens streams to the agent's ports from any thread, while the
     /// `Vm` itself is kept elsewhere.
     pub fn connector(&self) -> Connector {
-        Connector { dir: self.dir.clone(), closing: self.closing.clone() }
+        match &self.backend {
+            VmBackend::Process(p) => Connector {
+                inner: ConnectorInner::Process { dir: p.dir.clone(), closing: p.closing.clone() },
+            },
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => Connector { inner: ConnectorInner::Kvm(k.connector()) },
+        }
     }
 }
 
+enum ConnectorInner {
+    Process {
+        dir: PathBuf,
+        closing: Arc<AtomicBool>,
+    },
+    #[cfg(target_os = "linux")]
+    Kvm(crate::kvm::KvmConnector),
+}
+
 /// Opens streams to the agent's ports (`Vm::connector`).
-#[derive(Debug)]
 pub struct Connector {
-    dir: PathBuf,
-    closing: Arc<AtomicBool>,
+    inner: ConnectorInner,
+}
+
+impl std::fmt::Debug for Connector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            ConnectorInner::Process { dir, .. } => f.debug_struct("Connector::Process").field("dir", dir).finish(),
+            #[cfg(target_os = "linux")]
+            ConnectorInner::Kvm(_) => f.write_str("Connector::Kvm(..)"),
+        }
+    }
 }
 
 impl Connector {
     /// Opens a stream to a port the agent listens on. Its listeners appear
     /// just after it connects, so a moment of waiting is allowed for.
     pub fn connect(&self, port: u32) -> io::Result<VsockStream> {
-        let path = self.dir.join(format!("g{port}.sock"));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if self.closing.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::NotConnected, "the VM is retiring"));
-            }
-            match UnixStream::connect(&path) {
-                Ok(s) => return Ok(VsockStream { fd: OwnedFd::from(s) }),
-                Err(e) if Instant::now() < deadline && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                    std::thread::sleep(Duration::from_millis(5));
+        match &self.inner {
+            #[cfg(target_os = "linux")]
+            ConnectorInner::Kvm(k) => k.connect(port).map(|fd| VsockStream { fd }),
+            ConnectorInner::Process { dir, closing } => {
+                let path = dir.join(format!("g{port}.sock"));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if closing.load(Ordering::Acquire) {
+                        return Err(io::Error::new(io::ErrorKind::NotConnected, "the VM is retiring"));
+                    }
+                    match UnixStream::connect(&path) {
+                        Ok(s) => return Ok(VsockStream { fd: OwnedFd::from(s) }),
+                        Err(e)
+                            if Instant::now() < deadline
+                                && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
     }
 }
 
-impl Drop for Vm {
+impl Drop for ProcessVm {
     fn drop(&mut self) {
         if self.retired {
             return;
         }
         self.closing.store(true, Ordering::Release);
-        self.force_stop();
+        let _ = self.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
         let _ = self.child.lock().unwrap_or_else(|e| e.into_inner()).wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -454,13 +619,15 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             let (_, events) = mpsc::channel();
             Vm {
-                dir,
-                child: Arc::new(Mutex::new(child)),
-                events,
-                closing: Arc::new(AtomicBool::new(false)),
-                retired: false,
-                stopped: Default::default(),
-                stop_reason: Arc::new(Mutex::new(None)),
+                backend: VmBackend::Process(ProcessVm {
+                    dir,
+                    child: Arc::new(Mutex::new(child)),
+                    events,
+                    closing: Arc::new(AtomicBool::new(false)),
+                    retired: false,
+                    stopped: Default::default(),
+                    stop_reason: Arc::new(Mutex::new(None)),
+                }),
             }
         }
     }
@@ -470,15 +637,31 @@ mod tests {
         }
     }
 
+    fn as_process(vm: &Vm) -> &ProcessVm {
+        match &vm.backend {
+            VmBackend::Process(p) => p,
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(_) => unreachable!(),
+        }
+    }
+
+    fn as_process_mut(vm: &mut Vm) -> &mut ProcessVm {
+        match &mut vm.backend {
+            VmBackend::Process(p) => p,
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(_) => unreachable!(),
+        }
+    }
+
     #[test]
     fn retirement_waits_for_a_natural_exit_and_finishes_cleanup() {
         let fixture = Fixture::new();
         let marker = fixture.0.join("flushed");
         let child = Command::new("/bin/sh").args(["-c", "printf flushed > \"$1\"", "sh"]).arg(&marker).spawn().unwrap();
         let mut vm = fixture.vm("natural", child);
-        let dir = vm.dir.clone();
+        let dir = as_process(&vm).dir.clone();
         vm.retire(Duration::from_secs(2), Duration::from_secs(1)).unwrap();
-        assert!(vm.child.lock().unwrap().try_wait().unwrap().unwrap().success(), "retirement must allow the graceful flush to finish");
+        assert!(as_process(&vm).child.lock().unwrap().try_wait().unwrap().unwrap().success(), "retirement must allow the graceful flush to finish");
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "flushed");
         assert!(!dir.exists());
         vm.retire(Duration::ZERO, Duration::ZERO).unwrap();
@@ -490,9 +673,9 @@ mod tests {
         let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         let mut old = fixture.vm("generation", child);
         let connector = old.connector();
-        let dir = old.dir.clone();
+        let dir = as_process(&old).dir.clone();
         old.retire(Duration::ZERO, Duration::from_secs(2)).unwrap();
-        assert!(old.child.lock().unwrap().try_wait().unwrap().is_some(), "force-stop success must mean the child was reaped");
+        assert!(as_process(&old).child.lock().unwrap().try_wait().unwrap().is_some(), "force-stop success must mean the child was reaped");
         assert!(!dir.exists());
         std::fs::create_dir(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("g123.sock")).unwrap();
@@ -508,15 +691,16 @@ mod tests {
         let fixture = Fixture::new();
         let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         let mut vm = fixture.vm("cleanup", child);
-        std::fs::remove_dir(&vm.dir).unwrap();
-        std::fs::write(&vm.dir, b"not a directory").unwrap();
+        let dir = as_process(&vm).dir.clone();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
         assert!(vm.retire(Duration::ZERO, Duration::from_secs(2)).is_err());
-        assert!(!vm.retired, "cleanup failure must not authorize a successor");
-        assert!(vm.dir.is_file());
-        std::fs::remove_file(&vm.dir).unwrap();
-        std::fs::create_dir(&vm.dir).unwrap();
+        assert!(!as_process(&vm).retired, "cleanup failure must not authorize a successor");
+        assert!(dir.is_file());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         vm.retire(Duration::ZERO, Duration::from_secs(2)).unwrap();
-        assert!(vm.retired);
+        assert!(as_process(&vm).retired);
     }
 
     /// The hook runs once the agent process exits, whatever still holds its
@@ -543,7 +727,7 @@ mod tests {
         // Given after the exit: at once.
         let fixture = Fixture::new();
         let mut vm = fixture.vm("late", Command::new("/bin/sh").args(["-c", "true"]).spawn().unwrap());
-        vm.stopped = on_stop;
+        as_process_mut(&mut vm).stopped = on_stop;
         vm.on_stop(Box::new(move || ran.send(Duration::ZERO).unwrap()));
         assert_eq!(seen.try_recv(), Ok(Duration::ZERO));
     }

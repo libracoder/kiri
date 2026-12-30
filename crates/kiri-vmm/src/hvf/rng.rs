@@ -1,7 +1,35 @@
-//! Virtio-RNG device (device ID 4) backed by macOS `getentropy(2)`.
+//! Virtio-RNG device (device ID 4) backed by OS CSPRNG (`getentropy(2)` on macOS, `getrandom(2)` on Linux).
 
 use super::mem::GuestMemory;
 use super::virtio::{VIRTIO_F_VERSION_1, VRING_DESC_F_WRITE, VirtQueue, VirtioDevice};
+
+fn fill_random(buf: &mut [u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: valid slice of <= 256 bytes, macOS `getentropy` limit.
+        unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) == 0 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut off = 0usize;
+        while off < buf.len() {
+            // SAFETY: valid mutable slice within `buf`.
+            let n = unsafe { libc::getrandom(buf[off..].as_mut_ptr().cast(), buf.len() - off, 0) };
+            if n > 0 {
+                off += n as usize;
+            } else if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 #[derive(Default)]
 pub struct VirtioRng;
@@ -51,8 +79,7 @@ impl VirtioDevice for VirtioRng {
                 while off < len {
                     let chunk = (len - off).min(chunk_buf.len());
                     let Some(dst) = d.addr.checked_add(off as u64) else { break };
-                    // SAFETY: valid slice of <= 256 bytes, macOS `getentropy` limit.
-                    if unsafe { libc::getentropy(chunk_buf.as_mut_ptr().cast(), chunk) } != 0 {
+                    if !fill_random(&mut chunk_buf[..chunk]) {
                         break;
                     }
                     if mem.write_bytes(dst, &chunk_buf[..chunk]).is_err() {

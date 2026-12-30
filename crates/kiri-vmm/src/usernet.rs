@@ -123,7 +123,18 @@ pub fn enter_skip_loopback_dns() {
 }
 
 pub fn leave_skip_loopback_dns() {
-    let _ = SKIP_LOOPBACK_DNS_REFS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+    let mut cur = SKIP_LOOPBACK_DNS_REFS.load(Ordering::Relaxed);
+    while cur > 0 {
+        match SKIP_LOOPBACK_DNS_REFS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 fn udp_idle_timeout(remote_port: u16) -> Duration {
@@ -390,6 +401,35 @@ fn set_cloexec(fd: RawFd) {
     }
 }
 
+#[cfg(target_os = "linux")]
+const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(not(target_os = "linux"))]
+const SEND_FLAGS: libc::c_int = 0;
+
+fn make_sockaddr_in(ip: [u8; 4], port: u16) -> libc::sockaddr_in {
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    #[cfg(target_os = "macos")]
+    {
+        sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    }
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_port = port.to_be();
+    sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(ip) };
+    sa
+}
+
+fn make_sockaddr_in6(v6: Ipv6Addr, port: u16) -> libc::sockaddr_in6 {
+    let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    #[cfg(target_os = "macos")]
+    {
+        sa.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+    }
+    sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+    sa.sin6_port = port.to_be();
+    sa.sin6_addr = libc::in6_addr { s6_addr: v6.octets() };
+    sa
+}
+
 fn make_nonblock_sock(domain: libc::c_int, ty: libc::c_int, proto: libc::c_int) -> io::Result<OwnedFd> {
     // SAFETY: standard POSIX socket creation.
     let fd = unsafe { libc::socket(domain, ty, proto) };
@@ -403,14 +443,17 @@ fn make_nonblock_sock(domain: libc::c_int, ty: libc::c_int, proto: libc::c_int) 
         if flags >= 0 {
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
-        let one: libc::c_int = 1;
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        #[cfg(target_os = "macos")]
+        {
+            let one: libc::c_int = 1;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
     Ok(owned)
 }
@@ -418,13 +461,7 @@ fn make_nonblock_sock(domain: libc::c_int, ty: libc::c_int, proto: libc::c_int) 
 fn connect_sock_ip(fd: RawFd, ip: IpAddr, port: u16) -> libc::c_int {
     match ip {
         IpAddr::V4(v4) => {
-            let sa = libc::sockaddr_in {
-                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-                sin_family: libc::AF_INET as libc::sa_family_t,
-                sin_port: port.to_be(),
-                sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.octets()) },
-                sin_zero: [0; 8],
-            };
+            let sa = make_sockaddr_in(v4.octets(), port);
             unsafe {
                 libc::connect(
                     fd,
@@ -434,14 +471,7 @@ fn connect_sock_ip(fd: RawFd, ip: IpAddr, port: u16) -> libc::c_int {
             }
         }
         IpAddr::V6(v6) => {
-            let sa = libc::sockaddr_in6 {
-                sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
-                sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                sin6_port: port.to_be(),
-                sin6_flowinfo: 0,
-                sin6_addr: libc::in6_addr { s6_addr: v6.octets() },
-                sin6_scope_id: 0,
-            };
+            let sa = make_sockaddr_in6(v6, port);
             unsafe {
                 libc::connect(
                     fd,
@@ -1494,13 +1524,7 @@ impl NetState {
         let allow_lb = self.allow_loopback_dns();
         self.handle_udp_with_ip_and_dns(src_ip, dst_ip, udp, max_flows, || read_host_dns_ip(allow_lb), |fd, ip, port| match ip {
             IpAddr::V4(v4) => {
-                let sa = libc::sockaddr_in {
-                    sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: port.to_be(),
-                    sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.octets()) },
-                    sin_zero: [0; 8],
-                };
+                let sa = make_sockaddr_in(v4.octets(), port);
                 connect_fn(fd, &sa)
             }
             IpAddr::V6(_) => -1,
@@ -1612,7 +1636,7 @@ impl NetState {
 
         // SAFETY: valid connected UDP socket and payload buffer.
         unsafe {
-            let _ = libc::send(fd, payload.as_ptr().cast(), payload.len(), 0);
+            let _ = libc::send(fd, payload.as_ptr().cast(), payload.len(), SEND_FLAGS);
         }
     }
 
@@ -1673,13 +1697,7 @@ impl NetState {
         // Unprivileged macOS ICMP datagram socket!
         let Ok(sock) = make_nonblock_sock(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) else { return };
         let guest_id = u16::from_be_bytes([icmp[4], icmp[5]]);
-        let sa = libc::sockaddr_in {
-            sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: 0,
-            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(dst_ip) },
-            sin_zero: [0; 8],
-        };
+        let sa = make_sockaddr_in(dst_ip, 0);
         let sent = unsafe {
             libc::sendto(
                 sock.as_raw_fd(),
@@ -2458,6 +2476,16 @@ fn drain_tcp_to_host(flow: &mut TcpFlow) -> bool {
             flow.to_host.make_contiguous();
             continue;
         }
+        #[cfg(target_os = "linux")]
+        let n = {
+            let r = unsafe { libc::send(fd, front.as_ptr().cast(), front.len(), SEND_FLAGS) };
+            if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSOCK) {
+                unsafe { libc::write(fd, front.as_ptr().cast(), front.len()) }
+            } else {
+                r
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let n = unsafe { libc::write(fd, front.as_ptr().cast(), front.len()) };
         if n > 0 {
             flow.to_host.drain(..(n as usize));
@@ -2974,7 +3002,7 @@ impl GuestLink for SocketLink {
     fn deliver(&mut self, host: &NetHost) {
         while let Some(frame) = host.pop_rx() {
             // SAFETY: a valid socket and a buffer of `frame.data.len()` bytes.
-            let n = unsafe { libc::send(self.fd.as_raw_fd(), frame.data.as_ptr().cast(), frame.data.len(), 0) };
+            let n = unsafe { libc::send(self.fd.as_raw_fd(), frame.data.as_ptr().cast(), frame.data.len(), SEND_FLAGS) };
             if n < 0 {
                 let e = io::Error::last_os_error();
                 if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ENOBUFS)) {
@@ -3802,6 +3830,7 @@ mod tests {
         assert_eq!(&reply[22..28], &GW_MAC);
         assert_eq!(&reply[28..32], &GW_IP);
         // Virtualization.framework's SocketNat leaves its worker at the ordinary class.
+        #[cfg(target_os = "macos")]
         {
             use std::os::unix::thread::JoinHandleExt;
             let tid = nat.worker.as_ref().unwrap().as_pthread_t();
@@ -3811,6 +3840,7 @@ mod tests {
     }
 
     /// `spawn_net_worker` runs at the QoS class configured by `fast_cores`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_worker_asks_for_the_fast_cores() {
         use std::sync::mpsc;
@@ -3837,6 +3867,7 @@ mod tests {
     }
 
     /// `DnsPool` workers (`kiri-dns-nat-*`) run at the QoS class configured by `fast_cores`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn dns_pool_workers_run_at_the_class_they_were_given() {
         use std::sync::mpsc;
@@ -3934,13 +3965,7 @@ mod tests {
 
         let make_sa = |ip: [u8; 4], port: u16| -> libc::sockaddr_storage {
             let mut st: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            let sa = libc::sockaddr_in {
-                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-                sin_family: libc::AF_INET as libc::sa_family_t,
-                sin_port: port.to_be(),
-                sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(ip) },
-                sin_zero: [0; 8],
-            };
+            let sa = make_sockaddr_in(ip, port);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     (&sa as *const libc::sockaddr_in).cast::<u8>(),
@@ -4803,10 +4828,12 @@ mod tests {
             assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
             let a = unsafe { OwnedFd::from_raw_fd(fds[0]) };
             let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            #[cfg(target_os = "macos")]
             let one: libc::c_int = 1;
             let sz: libc::c_int = 128 * 1024;
             for fd in [&a, &b] {
                 unsafe {
+                    #[cfg(target_os = "macos")]
                     libc::setsockopt(
                         fd.as_raw_fd(),
                         libc::SOL_SOCKET,

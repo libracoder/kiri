@@ -1,13 +1,17 @@
-//! The priority of the VM's own threads on macOS.
+//! The priority of the VM's own threads on macOS (no-op on Linux).
 
+#[cfg(target_os = "macos")]
 use std::io;
+#[cfg(target_os = "macos")]
 use std::sync::Once;
 
 /// The first refusal is logged, not one for every thread of every VM.
+#[cfg(target_os = "macos")]
 static REFUSED: Once = Once::new();
 
 /// Wraps a thread body so it asks macOS for the performance cores first when
-/// `fast_cores` is enabled.
+/// `fast_cores` is enabled. On Linux this is a no-op pass-through.
+#[cfg(target_os = "macos")]
 pub(crate) fn with_fast_cores<T>(fast_cores: bool, body: impl FnOnce() -> T) -> impl FnOnce() -> T {
     move || {
         if fast_cores {
@@ -17,11 +21,17 @@ pub(crate) fn with_fast_cores<T>(fast_cores: bool, body: impl FnOnce() -> T) -> 
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn with_fast_cores<T>(_fast_cores: bool, body: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    body
+}
+
 /// Asks macOS to keep the calling thread on the performance cores while other
 /// programs are busy; at the default class macOS moves much of the VM's work
 /// to the efficiency cores under contention. Uses `QOS_CLASS_USER_INITIATED`
 /// (not `USER_INTERACTIVE`) so the VM does not compete with UI drawing. A
 /// refusal is non-fatal and logged once.
+#[cfg(target_os = "macos")]
 fn prefer_fast_cores() {
     // SAFETY: sets only the calling thread's own QoS class.
     let rc = unsafe {
@@ -38,7 +48,7 @@ fn prefer_fast_cores() {
 }
 
 /// The QoS class `thread` asked for.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn class_of(thread: libc::pthread_t) -> u32 {
     let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
     let mut relative = 0;
@@ -49,18 +59,18 @@ pub(crate) fn class_of(thread: libc::pthread_t) -> u32 {
 }
 
 /// The QoS class of the calling thread.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn class_here() -> u32 {
     // SAFETY: always the calling thread's own handle.
     class_of(unsafe { libc::pthread_self() })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) const FAST: u32 = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) const ORDINARY: u32 = libc::qos_class_t::QOS_CLASS_DEFAULT as u32;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::thread;

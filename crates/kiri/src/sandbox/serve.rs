@@ -165,6 +165,9 @@ struct Box_ {
     booted: Instant,
     /// Tracks active L7 egress connections for immediate policy revocation and teardown.
     egress: Arc<EgressTracker>,
+    /// True when backed by a microVM (macOS VZ/HVF or Linux KVM) rather than
+    /// a host-kernel `kiri-init --box` namespace sandbox.
+    use_microvm: bool,
     /// Held for the lifetime of `serve` (released automatically by OS on exit).
     _serve_lock: File,
 }
@@ -191,13 +194,15 @@ pub(crate) fn build_guest_limits(info: &BoxInfo) -> kiri_proto::Limits {
 }
 
 /// Builds guest host options (`RLIMIT_NOFILE = 7` on Linux, plus AppArmor
-/// `kiri-default` profile on Linux hosts where AppArmor is active).
-pub(crate) fn build_guest_opts(info: &BoxInfo) -> io::Result<Vec<String>> {
+/// `kiri-default` profile on Linux host-process sandboxes where AppArmor is active).
+pub(crate) fn build_guest_opts(info: &BoxInfo, use_microvm: bool) -> io::Result<Vec<String>> {
     let nofile = if info.nofile == 0 { DEFAULT_NOFILE } else { info.nofile };
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut opts = vec![format!("rlimit\t7\t{nofile}\t{nofile}")];
+    #[cfg(not(target_os = "linux"))]
+    let _ = use_microvm;
     #[cfg(target_os = "linux")]
-    {
+    if !use_microvm {
         match crate::daemon::apparmor::host() {
             crate::daemon::apparmor::Host::Loaded => {
                 opts.push(crate::daemon::apparmor::guest_line(
@@ -231,17 +236,18 @@ pub(crate) fn build_run_flags(info: &BoxInfo) -> u32 {
 /// tmpfs when `read_only_rootfs` is enabled and no explicit `/tmp` mount exists,
 /// plus an optional read-only CA directory mount at `/run/kiri-box-ca`.
 ///
-/// On macOS, host shares arrive inside the microVM at `/mnt/mac/m{i}` and
-/// `/mnt/mac/ca` via virtiofs. On Linux (including shared cloud VMs and WSL 2),
-/// `kiri-init --box` bind-mounts the canonical host directories directly with
-/// kernel-enforced `ro` unless `:rw` was requested.
-pub(crate) fn build_mounts(info: &BoxInfo, has_ca_share: bool, ca_dir: &Path) -> Vec<String> {
+/// Inside a microVM (`use_virtiofs == true`, on macOS or Linux KVM), host
+/// shares arrive at `/mnt/mac/m{i}` and `/mnt/mac/ca` via virtiofs with
+/// hypervisor-enforced read-only protection. On Linux host-process fallback
+/// (`use_virtiofs == false`), `kiri-init --box` bind-mounts the canonical host
+/// directories directly with kernel-enforced `ro` unless `:rw` was requested.
+pub(crate) fn build_mounts(info: &BoxInfo, has_ca_share: bool, ca_dir: &Path, use_virtiofs: bool) -> Vec<String> {
     let mut mounts: Vec<String> = info
         .mounts
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            if cfg!(target_os = "macos") {
+            if use_virtiofs {
                 format!("/mnt/mac/m{i}\t{}\t{}", m.path, if m.rw { "" } else { "ro" })
             } else {
                 // On Linux hosts, always add `nosuid,nodev` to bind mounts so
@@ -253,7 +259,7 @@ pub(crate) fn build_mounts(info: &BoxInfo, has_ca_share: bool, ca_dir: &Path) ->
         })
         .collect();
     if has_ca_share {
-        if cfg!(target_os = "macos") {
+        if use_virtiofs {
             mounts.push(format!("/mnt/mac/ca\t{}\tro", super::net::CA_RO_MOUNT_DIR));
         } else {
             let ca_src = std::fs::canonicalize(ca_dir).unwrap_or_else(|_| ca_dir.to_path_buf());
@@ -285,9 +291,6 @@ pub fn serve(id: &str) -> io::Result<()> {
     let info = read_info(&dir)?;
     #[cfg(target_os = "linux")]
     {
-        if let Ok(state) = crate::daemon::state_dir() {
-            crate::daemon::apparmor::init(&state);
-        }
         // Revalidate every stored host bind source on Linux before booting so a
         // swapped symlink cannot redirect a restarted box to a different host path.
         for m in &info.mounts {
@@ -336,14 +339,9 @@ pub fn serve(id: &str) -> io::Result<()> {
         });
     }
 
-    let sandbox_data_dir = if cfg!(target_os = "linux") {
-        let agent_data = dir.join("agent-data");
-        std::fs::create_dir_all(&agent_data)?;
-        std::fs::set_permissions(&agent_data, std::fs::Permissions::from_mode(0o700))?;
-        Some(agent_data)
-    } else {
-        None
-    };
+    // Only create `agent-data` inside `Guest::boot` when actually booting the
+    // Linux host-process fallback, so KVM microVM boxes leave no empty folder.
+    let sandbox_data_dir = cfg!(target_os = "linux").then(|| dir.join("agent-data"));
 
     let mut guest = Guest::boot(&BootOptions {
         memory_mib: Some(info.memory_mib),
@@ -355,6 +353,23 @@ pub fn serve(id: &str) -> io::Result<()> {
         ..Default::default()
     })?;
     let booted = t0.elapsed();
+    let use_microvm = guest.uses_microvm();
+    #[cfg(target_os = "linux")]
+    if !use_microvm
+        && let Ok(state) = crate::daemon::state_dir()
+    {
+        crate::daemon::apparmor::init(&state);
+    }
+    let actual_iso = if use_microvm { "microvm" } else { "linux-namespace" };
+    let info = if info.isolation != actual_iso {
+        let (updated, _) = update_info(&dir, |i| {
+            i.isolation = actual_iso.to_owned();
+            Ok(())
+        })?;
+        updated
+    } else {
+        info
+    };
     crate::run::ensure_layers(&mut guest, &store, &image)?;
     for d in &info.layers {
         guest.send_layer(d, d, &super::store::blob_path(d)?)?;
@@ -366,9 +381,9 @@ pub fn serve(id: &str) -> io::Result<()> {
         .cloned()
         .chain(crate::run::layers_top_down(&image))
         .collect();
-    let mounts = build_mounts(&info, has_ca_share, &ca_dir);
+    let mounts = build_mounts(&info, has_ca_share, &ca_dir, use_microvm);
     let limits = build_guest_limits(&info);
-    let guest_opts = build_guest_opts(&info)?;
+    let guest_opts = build_guest_opts(&info, use_microvm)?;
     let flags = build_run_flags(&info);
     let (vm, conn, hello) = guest.into_parts();
     let store_id = hello.store_id;
@@ -424,6 +439,7 @@ pub fn serve(id: &str) -> io::Result<()> {
         layers,
         guest_opts: guest_opts.clone(),
         paused: AtomicBool::new(false),
+        use_microvm,
         shutting_down: AtomicBool::new(false),
         shutdown_done: (Mutex::new(None), Condvar::new()),
         last_info: Mutex::new(info.clone()),
@@ -929,7 +945,7 @@ impl Box_ {
             "jobs_running": jobs.values().filter(|j| j.code.is_none()).count(),
             "egress_active": self.egress.active_count(),
             "egress_closed": self.egress.is_closed(),
-            "isolation": if cfg!(target_os = "macos") { "microvm" } else { "linux-namespace" },
+            "isolation": if self.use_microvm { "microvm" } else { "linux-namespace" },
             "pid": std::process::id(),
         })
         .to_string()
@@ -1408,7 +1424,7 @@ mod tests {
         assert_eq!(lim.cpu_period, 100_000);
         assert_eq!(lim.cpu_quota, 400_000);
         assert_eq!(lim.pids_max, DEFAULT_PIDS_MAX);
-        assert_eq!(build_guest_opts(&info).unwrap(), vec!["rlimit\t7\t1024\t1024"]);
+        assert_eq!(build_guest_opts(&info, true).unwrap(), vec!["rlimit\t7\t1024\t1024"]);
         assert_ne!(build_run_flags(&info) & run_flags::NO_NEW_PRIVS, 0);
         assert_eq!(build_run_flags(&info) & run_flags::READONLY_ROOTFS, 0);
     }
@@ -1426,19 +1442,24 @@ mod tests {
         };
         let lim = build_guest_limits(&info);
         assert_eq!(lim.pids_max, 64);
-        assert_eq!(build_guest_opts(&info).unwrap(), vec!["rlimit\t7\t512\t512"]);
+        assert_eq!(build_guest_opts(&info, true).unwrap(), vec!["rlimit\t7\t512\t512"]);
         assert_ne!(build_run_flags(&info) & run_flags::READONLY_ROOTFS, 0);
         let ca_dir = Path::new("/tmp/box-ca");
-        let mounts = build_mounts(&info, true, ca_dir);
-        let expected_ca_mount = if cfg!(target_os = "macos") {
-            format!("/mnt/mac/ca\t{}\tro", super::super::net::CA_RO_MOUNT_DIR)
-        } else {
-            format!("/tmp/box-ca\t{}\tro,nosuid,nodev", super::super::net::CA_RO_MOUNT_DIR)
-        };
+        // MicroVM mode (macOS or Linux KVM) uses virtiofs `/mnt/mac/ca`.
+        let vm_mounts = build_mounts(&info, true, ca_dir, true);
         assert_eq!(
-            mounts,
+            vm_mounts,
             vec![
-                expected_ca_mount,
+                format!("/mnt/mac/ca\t{}\tro", super::super::net::CA_RO_MOUNT_DIR),
+                "tmpfs\t/tmp\ttmpfs,noexec,nosuid,nodev,size=128m".to_owned(),
+            ]
+        );
+        // Host-process fallback mode binds the host CA directory directly with nosuid,nodev.
+        let proc_mounts = build_mounts(&info, true, ca_dir, false);
+        assert_eq!(
+            proc_mounts,
+            vec![
+                format!("/tmp/box-ca\t{}\tro,nosuid,nodev", super::super::net::CA_RO_MOUNT_DIR),
                 "tmpfs\t/tmp\ttmpfs,noexec,nosuid,nodev,size=128m".to_owned(),
             ]
         );

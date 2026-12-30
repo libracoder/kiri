@@ -156,6 +156,13 @@ fn reg_u64_pair(addr: u64, size: u64) -> [u32; 4] {
 }
 
 pub fn build_fdt(cfg: &FdtConfig<'_>) -> Vec<u8> {
+    build_fdt_with_gic(cfg, None)
+}
+
+/// Builds an ARM64 FDT, emitting a GICv3 node by default (`gic_v2_gicc == None`)
+/// or a GICv2 (`arm,cortex-a15-gic`) node with `<GICD, GICC>` when `gic_v2_gicc`
+/// is provided.
+pub fn build_fdt_with_gic(cfg: &FdtConfig<'_>, gic_v2_gicc: Option<(u64, u64)>) -> Vec<u8> {
     let mut b = FdtBuilder::new();
     b.begin_node("");
     b.prop_str("compatible", "linux,dummy-virt");
@@ -198,18 +205,31 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Vec<u8> {
     b.prop_str("method", "hvc");
     b.end_node();
 
-    // /intc (GICv3)
+    // /intc (GICv3 or GICv2)
     b.begin_node(&format!("intc@{:x}", cfg.gicd_base));
-    b.prop_str("compatible", "arm,gic-v3");
-    b.prop_u32("#interrupt-cells", 3);
-    b.prop_u32("#address-cells", 2);
-    b.prop_u32("#size-cells", 2);
-    b.prop_empty("interrupt-controller");
-    b.prop_u32("phandle", GIC_PHANDLE);
-    let mut gic_reg = Vec::with_capacity(8);
-    gic_reg.extend_from_slice(&reg_u64_pair(cfg.gicd_base, cfg.gicd_size));
-    gic_reg.extend_from_slice(&reg_u64_pair(cfg.gicr_base, cfg.gicr_size));
-    b.prop_u32s("reg", &gic_reg);
+    if let Some((gicc_base, gicc_size)) = gic_v2_gicc {
+        b.prop_str("compatible", "arm,cortex-a15-gic");
+        b.prop_u32("#interrupt-cells", 3);
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop_empty("interrupt-controller");
+        b.prop_u32("phandle", GIC_PHANDLE);
+        let mut gic_reg = Vec::with_capacity(8);
+        gic_reg.extend_from_slice(&reg_u64_pair(cfg.gicd_base, cfg.gicd_size));
+        gic_reg.extend_from_slice(&reg_u64_pair(gicc_base, gicc_size));
+        b.prop_u32s("reg", &gic_reg);
+    } else {
+        b.prop_str("compatible", "arm,gic-v3");
+        b.prop_u32("#interrupt-cells", 3);
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop_empty("interrupt-controller");
+        b.prop_u32("phandle", GIC_PHANDLE);
+        let mut gic_reg = Vec::with_capacity(8);
+        gic_reg.extend_from_slice(&reg_u64_pair(cfg.gicd_base, cfg.gicd_size));
+        gic_reg.extend_from_slice(&reg_u64_pair(cfg.gicr_base, cfg.gicr_size));
+        b.prop_u32s("reg", &gic_reg);
+    }
     b.end_node();
 
     // /timer (ARMv8 architectural timer; PPI numbers are intid - 16)
@@ -246,6 +266,31 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fdt_supports_gicv2_and_gicv3_layouts() {
+        let cfg = FdtConfig {
+            cpus: 2,
+            ram_base: 0x8000_0000,
+            ram_size: 256 << 20,
+            gicd_base: 0x0800_0000,
+            gicd_size: 0x1_0000,
+            gicr_base: 0x080a_0000,
+            gicr_size: 0x4_0000,
+            vtimer_ppi: 27,
+            ptimer_ppi: 30,
+            cmdline: "console=hvc0",
+            initrd: None,
+            virtio_slots: &[],
+        };
+        let v3 = build_fdt_with_gic(&cfg, None);
+        assert!(v3.windows(b"arm,gic-v3".len()).any(|w| w == b"arm,gic-v3"));
+        assert!(!v3.windows(b"arm,cortex-a15-gic".len()).any(|w| w == b"arm,cortex-a15-gic"));
+
+        let v2 = build_fdt_with_gic(&cfg, Some((0x0801_0000, 0x1_0000)));
+        assert!(v2.windows(b"arm,cortex-a15-gic".len()).any(|w| w == b"arm,cortex-a15-gic"));
+        assert!(!v2.windows(b"arm,gic-v3".len()).any(|w| w == b"arm,gic-v3"));
+    }
 
     #[test]
     fn fdt_has_valid_header_and_nodes() {

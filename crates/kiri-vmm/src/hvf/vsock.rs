@@ -316,6 +316,48 @@ fn set_nonblock(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(not(target_os = "linux"))]
+const SEND_FLAGS: libc::c_int = 0;
+
+#[cfg(target_os = "linux")]
+impl Drop for Conn {
+    fn drop(&mut self) {
+        close_vmm_fd_cleanly(self.vmm_fd.as_raw_fd());
+    }
+}
+
+/// Non-blockingly discards unread bytes already queued in `fd`'s receive buffer.
+/// On Linux `AF_UNIX`, `shutdown(fd, SHUT_RD)` does not flush already-buffered
+/// receive data, and closing a socket with unread receive data sends `ECONNRESET`
+/// to the peer (`unix_release_sock`). Draining before close or after `SHUT_RD`
+/// preserves clean EOF semantics on both Linux and macOS.
+#[cfg(target_os = "linux")]
+fn drain_nonblock_rx(fd: RawFd) {
+    let mut discard = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < (SOCKETPAIR_BUF as usize) * 2 {
+        // SAFETY: `fd` is a non-blocking unix stream socket.
+        let n = unsafe { libc::recv(fd, discard.as_mut_ptr().cast(), discard.len(), libc::MSG_DONTWAIT) };
+        if n <= 0 {
+            break;
+        }
+        drained += n as usize;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn close_vmm_fd_cleanly(fd: RawFd) {
+    unsafe {
+        let _ = libc::shutdown(fd, libc::SHUT_WR);
+    }
+    drain_nonblock_rx(fd);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drain_nonblock_rx(_fd: RawFd) {}
+
 fn make_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1i32; 2];
     // SAFETY: valid 2-element array for `socketpair`.
@@ -326,16 +368,19 @@ fn make_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     let vmm_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     for fd in [host_fd.as_raw_fd(), vmm_fd.as_raw_fd()] {
         set_cloexec(fd);
-        let one: libc::c_int = 1;
         // SAFETY: valid socket fd.
         unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&one as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+            #[cfg(target_os = "macos")]
+            {
+                let one: libc::c_int = 1;
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
             let sz: libc::c_int = SOCKETPAIR_BUF;
             let fallback: libc::c_int = 256 * 1024;
             if libc::setsockopt(
@@ -489,7 +534,7 @@ impl VsockHost {
     pub fn reset(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for (_, c) in g.conns.drain() {
-            if let Some(p) = c.pending_dial {
+            if let Some(ref p) = c.pending_dial {
                 let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
                 if r.is_none() {
                     *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionReset, "vsock device reset")));
@@ -632,7 +677,7 @@ impl VsockHost {
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for (_, c) in g.conns.drain() {
-                if let Some(p) = c.pending_dial {
+                if let Some(ref p) = c.pending_dial {
                     let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
                     if r.is_none() {
                         *r = Some(Err(io::Error::new(io::ErrorKind::NotConnected, "VM stopped")));
@@ -808,7 +853,7 @@ impl VirtioVsock {
             OP_RST => {
                 if let Some(c) = g.conns.remove(&key) {
                     need_wake = true;
-                    if let Some(p) = c.pending_dial {
+                    if let Some(ref p) = c.pending_dial {
                         let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
                         if r.is_none() {
                             *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "vsock connection refused")));
@@ -840,11 +885,13 @@ impl VirtioVsock {
                     if hdr.flags & SHUTDOWN_RCV != 0 {
                         c.host_sent_eof = true;
                         need_wake = true;
-                        // Propagate guest `SHUT_RD` to `vmm_fd` so the kernel
-                        // flushes unread receive buffers immediately.
+                        // Propagate guest `SHUT_RD` to `vmm_fd` and discard any
+                        // already-queued rx bytes (required on Linux AF_UNIX)
+                        // so subsequent reads return EOF immediately.
                         unsafe {
                             let _ = libc::shutdown(c.vmm_fd.as_raw_fd(), libc::SHUT_RD);
                         }
+                        drain_nonblock_rx(c.vmm_fd.as_raw_fd());
                     }
                     if (c.guest_sent_shutdown || c.host_write_closed) && c.host_sent_eof && c.to_host.is_empty() {
                         send_rst = true;
@@ -855,7 +902,7 @@ impl VirtioVsock {
                 if send_rst {
                     let existed = if let Some(c) = g.conns.remove(&key) {
                         need_wake = true;
-                        if let Some(p) = c.pending_dial {
+                        if let Some(ref p) = c.pending_dial {
                             let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
                             if r.is_none() {
                                 *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "vsock connection closed")));
@@ -947,7 +994,7 @@ impl VirtioVsock {
                 if send_rst {
                     let existed = if let Some(c) = g.conns.remove(&key) {
                         need_wake = true;
-                        if let Some(p) = c.pending_dial {
+                        if let Some(ref p) = c.pending_dial {
                             let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
                             if r.is_none() {
                                 *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "vsock connection reset")));
@@ -1055,8 +1102,8 @@ fn write_direct_to_host(c: &mut Conn, payload: &[u8]) -> bool {
     let fd = c.vmm_fd.as_raw_fd();
     let mut written = 0usize;
     while written < payload.len() {
-        // SAFETY: valid non-blocking unix stream socket with `SO_NOSIGPIPE`.
-        let n = unsafe { libc::write(fd, payload[written..].as_ptr().cast(), payload.len() - written) };
+        // SAFETY: valid non-blocking unix stream socket with SIGPIPE suppressed.
+        let n = unsafe { libc::send(fd, payload[written..].as_ptr().cast(), payload.len() - written, SEND_FLAGS) };
         if n > 0 {
             let n = n as usize;
             written += n;
@@ -1096,8 +1143,8 @@ fn drain_to_host(c: &mut Conn) -> bool {
             c.to_host.make_contiguous();
             continue;
         }
-        // SAFETY: valid non-blocking unix stream socket with `SO_NOSIGPIPE`.
-        let n = unsafe { libc::write(fd, front.as_ptr().cast(), front.len()) };
+        // SAFETY: valid non-blocking unix stream socket with SIGPIPE suppressed.
+        let n = unsafe { libc::send(fd, front.as_ptr().cast(), front.len(), SEND_FLAGS) };
         if n > 0 {
             let n = n as usize;
             c.to_host.drain(..n);
@@ -1463,34 +1510,143 @@ fn process_conn_poll_event(
     (produced, remove_with_rst)
 }
 
-fn make_eof_kqueue() -> io::Result<OwnedFd> {
-    // SAFETY: standard macOS kqueue creation.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    set_cloexec(kq);
-    Ok(unsafe { OwnedFd::from_raw_fd(kq) })
+#[cfg(target_os = "macos")]
+struct EofWatcher {
+    fd: OwnedFd,
 }
 
-/// Registers `fd` for edge-triggered `EVFILT_WRITE` on `eof_kq` without
-/// consuming any queued events, so events belonging to other sockets are never
-/// lost. If the peer has already fully closed, macOS marks `eof_kq` readable
-/// immediately and the main `poll()` loop drains `EV_EOF`.
-fn register_eof_watch(kq: RawFd, fd: RawFd) -> io::Result<()> {
-    let change = libc::kevent {
-        ident: fd as usize,
-        filter: libc::EVFILT_WRITE,
-        flags: libc::EV_ADD | libc::EV_CLEAR,
-        fflags: 0,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    let rc = unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+#[cfg(target_os = "macos")]
+impl EofWatcher {
+    fn new() -> io::Result<Self> {
+        // SAFETY: standard macOS kqueue creation.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        set_cloexec(kq);
+        Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(kq) } })
     }
-    Ok(())
+
+    fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// Registers `fd` for edge-triggered `EVFILT_WRITE` on `eof_kq` without
+    /// consuming any queued events, so events belonging to other sockets are never
+    /// lost. If the peer has already fully closed, macOS marks `eof_kq` readable
+    /// immediately and the main `poll()` loop drains `EV_EOF`.
+    fn register(&self, fd: RawFd) -> io::Result<()> {
+        let change = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_WRITE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc = unsafe { libc::kevent(self.fd.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn unregister(&self, _fd: RawFd) {}
+
+    fn drain_eof(&mut self, mut on_eof: impl FnMut(RawFd)) {
+        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut kevs: [libc::kevent; 32] = [unsafe { std::mem::zeroed() }; 32];
+        loop {
+            let n = unsafe {
+                libc::kevent(
+                    self.fd.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    kevs.as_mut_ptr(),
+                    kevs.len() as i32,
+                    &zero,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            for ev in &kevs[..n as usize] {
+                if (ev.flags & libc::EV_EOF) != 0 {
+                    on_eof(ev.ident as RawFd);
+                }
+            }
+            if (n as usize) < kevs.len() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct EofWatcher {
+    fd: OwnedFd,
+    events: [libc::epoll_event; 32],
+}
+
+#[cfg(target_os = "linux")]
+impl EofWatcher {
+    fn new() -> io::Result<Self> {
+        // SAFETY: standard Linux epoll_create1 with CLOEXEC.
+        let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if ep < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(ep) },
+            events: [unsafe { std::mem::zeroed() }; 32],
+        })
+    }
+
+    fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    fn register(&self, fd: RawFd) -> io::Result<()> {
+        let mut ev = libc::epoll_event {
+            events: (libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLET) as u32,
+            u64: fd as u64,
+        };
+        let rc = unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn unregister(&self, fd: RawFd) {
+        let _ = unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
+    }
+
+    fn drain_eof(&mut self, mut on_eof: impl FnMut(RawFd)) {
+        loop {
+            let n = unsafe {
+                libc::epoll_wait(
+                    self.fd.as_raw_fd(),
+                    self.events.as_mut_ptr(),
+                    self.events.len() as i32,
+                    0,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            for ev in &self.events[..n as usize] {
+                if (ev.events & (libc::EPOLLHUP | libc::EPOLLERR) as u32) != 0 {
+                    let fd = ev.u64 as RawFd;
+                    self.unregister(fd);
+                    on_eof(fd);
+                }
+            }
+            if (n as usize) < self.events.len() {
+                break;
+            }
+        }
+    }
 }
 
 /// Spawns the background vsock I/O worker that polls host socketpairs and
@@ -1503,12 +1659,11 @@ pub fn spawn_vsock_worker(
     mut serve_queue: impl FnMut(usize) + Send + 'static,
     fast_cores: bool,
 ) -> io::Result<JoinHandle<()>> {
-    let eof_kq = make_eof_kqueue()?;
+    let mut eof_watcher = EofWatcher::new()?;
     thread::Builder::new().name("kiri-vsock-io".into()).spawn(with_fast_cores(fast_cores, move || {
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
         let mut keys: Vec<ConnKey> = Vec::new();
         let mut eof_watched: HashMap<RawFd, ConnKey> = HashMap::new();
-        let mut kevs: [libc::kevent; 32] = [unsafe { std::mem::zeroed() }; 32];
         let mut read_buf = vec![0u8; RX_READ_CHUNK];
         let mut rr_cursor: usize = 0;
 
@@ -1516,7 +1671,7 @@ pub fn spawn_vsock_worker(
             pollfds.clear();
             keys.clear();
             pollfds.push(libc::pollfd { fd: wake_r.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            pollfds.push(libc::pollfd { fd: eof_kq.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            pollfds.push(libc::pollfd { fd: eof_watcher.raw_fd(), events: libc::POLLIN, revents: 0 });
 
             let guest_stopped = host.guest_stopped.load(Ordering::Acquire);
             if guest_stopped {
@@ -1540,7 +1695,13 @@ pub fn spawn_vsock_worker(
                 } else {
                     // Prune stale EOF watches for connections that closed or changed fd.
                     eof_watched.retain(|&fd, k| {
-                        conns.get(k).is_some_and(|c| c.vmm_fd.as_raw_fd() == fd && c.host_sent_eof && !c.host_write_closed)
+                        let keep = conns
+                            .get(k)
+                            .is_some_and(|c| c.vmm_fd.as_raw_fd() == fd && c.host_sent_eof && !c.host_write_closed);
+                        if !keep {
+                            eof_watcher.unregister(fd);
+                        }
+                        keep
                     });
                 }
 
@@ -1602,11 +1763,11 @@ pub fn spawn_vsock_worker(
                     if !c.to_host.is_empty() {
                         ev |= libc::POLLOUT;
                     } else if !guest_stopped && c.established && c.host_sent_eof && !c.host_write_closed {
-                        // Watch for full host close (`EV_EOF` on `EVFILT_WRITE`) so
+                        // Watch for full host close (`EV_EOF` / `EPOLLHUP`) so
                         // half-closed connections don't leak when the host drops its fd.
                         let fd = c.vmm_fd.as_raw_fd();
                         if let std::collections::hash_map::Entry::Vacant(e) = eof_watched.entry(fd)
-                            && register_eof_watch(eof_kq.as_raw_fd(), fd).is_ok()
+                            && eof_watcher.register(fd).is_ok()
                         {
                             e.insert(k);
                         }
@@ -1648,35 +1809,21 @@ pub fn spawn_vsock_worker(
                 let in_flight = *rx_in_flight_pkts;
                 let mut to_remove = Vec::new();
 
-                // Handle full-close (`EV_EOF`) notifications on half-closed connections.
+                // Handle full-close (`EV_EOF` / `EPOLLHUP`) notifications on half-closed connections.
                 if pollfds[1].revents & libc::POLLIN != 0 {
-                    let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-                    loop {
-                        let n = unsafe {
-                            libc::kevent(eof_kq.as_raw_fd(), std::ptr::null(), 0, kevs.as_mut_ptr(), kevs.len() as i32, &zero)
-                        };
-                        if n <= 0 {
-                            break;
-                        }
-                        for ev in &kevs[..n as usize] {
-                            let fd = ev.ident as RawFd;
-                            if (ev.flags & libc::EV_EOF) != 0
-                                && let Some(&key) = eof_watched.get(&fd)
-                                && let Some(c) = conns.get_mut(&key)
-                                && c.vmm_fd.as_raw_fd() == fd
-                            {
-                                eof_watched.remove(&fd);
-                                let done = mark_host_write_closed(key, c, rx_packets);
-                                produced = true;
-                                if done {
-                                    to_remove.push((key, true));
-                                }
+                    eof_watcher.drain_eof(|fd| {
+                        if let Some(&key) = eof_watched.get(&fd)
+                            && let Some(c) = conns.get_mut(&key)
+                            && c.vmm_fd.as_raw_fd() == fd
+                        {
+                            eof_watched.remove(&fd);
+                            let done = mark_host_write_closed(key, c, rx_packets);
+                            produced = true;
+                            if done {
+                                to_remove.push((key, true));
                             }
                         }
-                        if (n as usize) < kevs.len() {
-                            break;
-                        }
-                    }
+                    });
                 }
 
                 // Rotate starting index across ready connections so one busy
@@ -2585,6 +2732,7 @@ mod tests {
     }
 
     /// The vsock worker runs at the QoS class configured by `fast_cores`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_worker_runs_at_the_class_it_was_given() {
         use crate::qos::{FAST, ORDINARY, class_here};

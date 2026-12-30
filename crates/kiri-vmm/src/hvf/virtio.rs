@@ -8,18 +8,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 use super::ffi::{GicApi, HV_SUCCESS};
 use super::mem::{GuestMemory, ipa_in_ram};
 use crate::qos::with_fast_cores;
 
 /// Tracks live VM worker/vCPU threads so `HvfVm::retire` can wait up to a
 /// bounded deadline instead of blocking forever on a hung host I/O thread.
-pub(super) struct ExitTracker {
+pub(crate) struct ExitTracker {
     live: Mutex<usize>,
     cv: Condvar,
 }
 
-pub(super) struct ExitGuard {
+pub(crate) struct ExitGuard {
     tracker: Arc<ExitTracker>,
 }
 
@@ -34,17 +35,17 @@ impl Drop for ExitGuard {
 }
 
 impl ExitTracker {
-    pub(super) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self { live: Mutex::new(0), cv: Condvar::new() })
     }
 
-    pub(super) fn track(self: &Arc<Self>) -> ExitGuard {
+    pub(crate) fn track(self: &Arc<Self>) -> ExitGuard {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         *live += 1;
         ExitGuard { tracker: Arc::clone(self) }
     }
 
-    pub(super) fn wait_zero(&self, deadline: Instant) -> bool {
+    pub(crate) fn wait_zero(&self, deadline: Instant) -> bool {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         while *live > 0 {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -471,18 +472,21 @@ pub trait IrqSink: Send + Sync {
     fn set_level(&self, level: bool);
 }
 
+#[cfg(target_os = "macos")]
 struct GicIrqSink {
     gic: &'static GicApi,
     irq_intid: u32,
     errors: AtomicU64,
 }
 
+#[cfg(target_os = "macos")]
 impl GicIrqSink {
     fn new(gic: &'static GicApi, irq_intid: u32) -> Self {
         Self { gic, irq_intid, errors: AtomicU64::new(0) }
     }
 }
 
+#[cfg(target_os = "macos")]
 impl IrqSink for GicIrqSink {
     fn set_level(&self, level: bool) {
         // SAFETY: `gic` was created before vCPUs; `irq_intid` is a valid SPI.
@@ -501,8 +505,8 @@ impl IrqSink for GicIrqSink {
 
 /// Interrupt status kept outside the device lock so IRQ status reads (`0x060`)
 /// and acks (`0x064`) never wait for slow host I/O while keeping status updates
-/// and `set_spi` level transitions race-free.
-pub(super) struct IrqState {
+/// and IRQ line transitions race-free.
+pub(crate) struct IrqState {
     status: Mutex<u32>,
     sink: Arc<dyn IrqSink>,
 }
@@ -512,7 +516,7 @@ impl IrqState {
         Self { status: Mutex::new(0), sink }
     }
 
-    pub(super) fn read(&self) -> u32 {
+    pub(crate) fn read(&self) -> u32 {
         *self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -522,7 +526,7 @@ impl IrqState {
         self.sink.set_level(*s != 0);
     }
 
-    pub(super) fn ack(&self, bits: u32) {
+    pub(crate) fn ack(&self, bits: u32) {
         let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         *s &= !bits;
         self.sink.set_level(*s != 0);
@@ -551,8 +555,14 @@ pub struct VirtioMmio<D: VirtioDevice> {
 }
 
 impl<D: VirtioDevice> VirtioMmio<D> {
+    #[cfg(target_os = "macos")]
     pub fn new(base: u64, size: u64, irq_intid: u32, gic: &'static GicApi, mem: Arc<GuestMemory>, dev: D) -> Self {
         let irq = Arc::new(IrqState::new(Arc::new(GicIrqSink::new(gic, irq_intid))));
+        Self::with_irq(base, size, irq, mem, dev)
+    }
+
+    pub fn new_with_sink(base: u64, size: u64, sink: Arc<dyn IrqSink>, mem: Arc<GuestMemory>, dev: D) -> Self {
+        let irq = Arc::new(IrqState::new(sink));
         Self::with_irq(base, size, irq, mem, dev)
     }
 
@@ -578,7 +588,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
         }
     }
 
-    pub(super) fn irq_handle(&self) -> Arc<IrqState> {
+    pub(crate) fn irq_handle(&self) -> Arc<IrqState> {
         Arc::clone(&self.irq)
     }
 
@@ -760,6 +770,7 @@ pub struct AsyncVirtioMmio<D: VirtioDevice + 'static> {
 }
 
 impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
+    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         name: &str,
@@ -774,6 +785,7 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         Self::spawn_tracked(name, base, size, irq_intid, gic, mem, dev, None, fast_cores)
     }
 
+    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_tracked(
         name: &str,
@@ -812,7 +824,7 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_with_sink_tracked(
+    pub(crate) fn spawn_with_sink_tracked(
         name: &str,
         base: u64,
         size: u64,
@@ -982,6 +994,7 @@ pub struct PooledVirtioMmio<D: ConcurrentVirtioDevice + 'static> {
 }
 
 impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
+    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_tracked(
         name_prefix: &str,
@@ -1016,7 +1029,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_with_sink_tracked(
+    pub(crate) fn spawn_with_sink_tracked(
         name_prefix: &str,
         worker_count: usize,
         sink: Arc<dyn IrqSink>,
@@ -1915,7 +1928,12 @@ mod tests {
         // Out-of-RAM PFNs are ignored and allocate zero tracker chunks.
         let ram_size = 64 << 20;
         let base_pfn = (super::super::mem::RAM_BASE >> 12) as u32;
-        assert_eq!(tracker.record_inflate_in_ram(&[0, 1, 2, 3, u32::MAX - 3, u32::MAX], ram_size), []);
+        let past_end_pfn = base_pfn + (ram_size >> 12) as u32;
+        let mut out_of_ram = vec![past_end_pfn, past_end_pfn + 1, past_end_pfn + 2, past_end_pfn + 3, u32::MAX - 3, u32::MAX];
+        if base_pfn >= 4 {
+            out_of_ram.extend_from_slice(&[0, 1, 2, 3]);
+        }
+        assert_eq!(tracker.record_inflate_in_ram(&out_of_ram, ram_size), []);
         assert!(tracker.chunks.is_empty());
         assert_eq!(
             tracker.record_inflate_in_ram(&[base_pfn, base_pfn + 1, base_pfn + 2, base_pfn + 3], ram_size),
@@ -2439,6 +2457,7 @@ mod tests {
     }
 
     /// Disk I/O (`AsyncVirtioMmio`) runs at the QoS class configured by `fast_cores`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_worker_runs_at_the_class_it_was_given() {
         use crate::qos::{FAST, ORDINARY, class_here};
@@ -2474,6 +2493,7 @@ mod tests {
     }
 
     /// Shared-folder workers (`PooledVirtioMmio`) all run at the QoS class configured by `fast_cores`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn pooled_workers_run_at_the_class_they_were_given() {
         use crate::qos::{FAST, ORDINARY, class_here};

@@ -112,6 +112,10 @@ pub struct BoxInfo {
     /// (0 means [`DEFAULT_TMPFS_MIB`]).
     #[serde(default)]
     pub tmpfs_mib: u64,
+    /// Active isolation backend (`"microvm"` or `"linux-namespace"`). Empty in
+    /// legacy records created before this field existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub isolation: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

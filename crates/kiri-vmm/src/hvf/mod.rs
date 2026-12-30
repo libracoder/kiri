@@ -1,31 +1,67 @@
-//! Kiri's native ARM64 `Hypervisor.framework` VMM backend.
+//! Kiri's native VMM device modules (`virtio`, `blk`, `net`, `rng`, `vsock`,
+//! `fdt`, `mem`) and ARM64 `Hypervisor.framework` backend.
 //!
-//! Phase 1 provides hardware GICv3 (macOS 15+ via `dlsym`), guest RAM with
-//! live `UnmapFree` (`hv_vm_unmap` + per-page `madvise(MADV_FREE)` +
-//! `hv_vm_map`) host reclaim, pure-Rust FDT generation, PSCI 1.0 SMP boot,
-//! `virtio-console`, `virtio-rng`, `virtio-blk` (with APFS `F_PUNCHHOLE`),
-//! `virtio-vsock`, and `virtio-balloon` (`VIRTIO_BALLOON_F_REPORTING`).
+//! The pure-Rust virtio device submodules are shared with the Linux KVM
+//! backend (`crate::kvm`); the macOS `Hypervisor.framework` VM runner lives
+//! in `#[cfg(all(target_os = "macos", target_arch = "aarch64"))]`.
 
 #![allow(missing_debug_implementations)]
 
 pub mod blk;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod direct_fs;
 pub mod fdt;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ffi;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fs;
 pub mod mem;
 pub mod net;
 pub mod rng;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod vcpu;
 pub mod virtio;
 pub mod vsock;
+
+pub use mem::RAM_BASE;
+
+/// What the daemon logs for a stop. `None` for one Kiri asked for itself, as
+/// Virtualization.framework reports none then either.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(crate) fn why_stopped(err: Option<&str>, closing: bool) -> Option<String> {
+    match err {
+        Some(e) => Some(format!("VM stopped with error: {e}")),
+        None if closing => None,
+        None => Some("guest powered off".to_owned()),
+    }
+}
+
+/// Runs once, when the VM stops, whoever stopped it.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(crate) fn on_stop(
+    reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    vsock: std::sync::Arc<vsock::VsockHost>,
+    events: std::sync::mpsc::Sender<crate::Event>,
+) -> Box<dyn FnOnce(Option<String>) + Send> {
+    Box::new(move |err| {
+        *reason.lock().unwrap_or_else(|e| e.into_inner()) =
+            why_stopped(err.as_deref(), closing.load(std::sync::atomic::Ordering::Acquire));
+        vsock.set_guest_stopped();
+        let _ = events.send(crate::Event::Stopped(err));
+    })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod hvf_vm {
+use super::{blk, fdt, ffi, fs, mem, net, on_stop, rng, vcpu, virtio, vsock};
 
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,7 +76,7 @@ use fs::VirtioFs;
 use mem::{AllocKind, DEFAULT_RECLAIM_MODE, GuestMemory, RAM_BASE, ReclaimMode};
 use net::{NetHost, VirtioLink, VirtioNet, parse_mac, spawn_net_worker};
 use rng::VirtioRng;
-use vcpu::{CpuStart, CpuWakeSlot, MmioRange, MmioTarget, StartRendezvous, StopCallback, VmShared, run_vcpu};
+use vcpu::{CpuStart, CpuWakeSlot, MmioRange, MmioTarget, StartRendezvous, VmShared, run_vcpu};
 use virtio::{AsyncVirtioMmio, ExitTracker, PooledVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
 use vsock::{ListenerCallback, VirtioVsock, VsockHost, spawn_vsock_worker};
 
@@ -221,34 +257,6 @@ pub fn enabled_by_env() -> bool {
 
 /// Why containers get no `/dev/kvm` with this backend, whatever the Mac.
 pub const NO_NESTED_VIRTUALIZATION: &str = "not available with the Hypervisor.framework backend";
-
-/// What the daemon logs for a stop. `None` for one Kiri asked for itself, as
-/// Virtualization.framework reports none then either.
-fn why_stopped(err: Option<&str>, closing: bool) -> Option<String> {
-    match err {
-        Some(e) => Some(format!("VM stopped with error: {e}")),
-        None if closing => None,
-        None => Some("guest powered off".to_owned()),
-    }
-}
-
-/// Runs once, when the VM stops, whoever stopped it.
-fn on_stop(
-    reason: Arc<Mutex<Option<String>>>,
-    closing: Arc<AtomicBool>,
-    vsock: Arc<VsockHost>,
-    events: Sender<crate::Event>,
-) -> StopCallback {
-    Box::new(move |err| {
-        // Before the close and the event, so whoever they wake finds the reason.
-        *reason.lock().unwrap_or_else(|e| e.into_inner()) =
-            why_stopped(err.as_deref(), closing.load(Ordering::Acquire));
-        // The daemon takes the VM for lost when the agent's connection closes,
-        // which Virtualization.framework does by itself.
-        vsock.set_guest_stopped();
-        let _ = events.send(crate::Event::Stopped(err));
-    })
-}
 
 struct GicLayout {
     gic: &'static ffi::GicApi,
@@ -1192,6 +1200,7 @@ impl Phase0Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::why_stopped;
 
     /// As Virtualization.framework's delegate says it (#1444), and nothing
     /// for a stop Kiri asked for.
@@ -1279,3 +1288,7 @@ mod tests {
         assert!(err2.to_string().contains("hv_vm_destroy failed"), "{err2}");
     }
 }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use hvf_vm::*;
