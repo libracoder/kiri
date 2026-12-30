@@ -27,6 +27,12 @@ pub(crate) const LABEL_SYSTEMD: &str = "dev.kiri.machine.systemd";
 pub(crate) const LABEL_ARCH: &str = "dev.kiri.machine.arch";
 pub(crate) const LABEL_AUTOPORTS: &str = "dev.kiri.machine.autoports";
 pub(crate) const LABEL_STORAGE: &str = "dev.kiri.machine.storage";
+pub(crate) const LABEL_MOUNTS: &str = "dev.kiri.machine.mounts";
+pub(crate) const LABEL_DOCKER: &str = "dev.kiri.machine.docker";
+pub(crate) const LABEL_SSH_AGENT: &str = "dev.kiri.machine.ssh_agent";
+
+const DOCKER_SOCK: &str = "/var/run/docker.sock";
+const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
 /// `kiri machine create NAME --distro ubuntu` picks one of these.
 pub(crate) const DISTROS: [(&str, &str); 7] = [
@@ -52,7 +58,7 @@ fn ok(r: io::Result<client::Response>) -> io::Result<client::Response> {
     if r.ok() { Ok(r) } else { Err(io::Error::other(r.error())) }
 }
 
-pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME";
+pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME";
 
 /// Where a machine's user home directory lives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -66,13 +72,72 @@ pub(crate) enum HomeMode {
     Folder(String),
 }
 
+/// An explicit host-to-guest bind mount (`--mount HOST:GUEST[:ro|rw]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtraMount {
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+}
+
+/// Supported external editors for `kiri machine code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EditorKind {
+    #[default]
+    Code,
+    Cursor,
+    Windsurf,
+    Zed,
+}
+
+impl EditorKind {
+    pub(crate) fn parse(raw: &str) -> io::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "code" | "vscode" => Ok(Self::Code),
+            "cursor" => Ok(Self::Cursor),
+            "windsurf" => Ok(Self::Windsurf),
+            "zed" => Ok(Self::Zed),
+            _ => Err(io::Error::other(format!("unknown editor {raw:?} (choose code, cursor, windsurf, or zed)"))),
+        }
+    }
+
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::Code => "VS Code",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::Zed => "Zed",
+        }
+    }
+
+    pub(crate) fn cli_name(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::Zed => "zed",
+        }
+    }
+}
+
+/// Per-machine entry rendered into `~/.kiri/ssh/config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshMachineEntry {
+    pub name: String,
+    pub user: String,
+    pub forward_agent: bool,
+}
+
 /// Options for creating a machine (CLI and UI share this struct).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct CreateOptions {
     pub distro: Option<String>,
     pub systemd: bool,
+    pub docker: bool,
+    pub ssh_agent: bool,
     pub home: HomeMode,
     pub folder: Option<String>,
+    pub mounts: Vec<ExtraMount>,
     pub cpus: Option<f64>,
     pub memory_mb: Option<u64>,
     pub storage_mb: Option<u64>,
@@ -246,6 +311,172 @@ pub(crate) fn is_fat_fs(_path: &Path) -> bool {
     false
 }
 
+fn valid_ssh_user(u: &str) -> bool {
+    !u.is_empty()
+        && !u.starts_with('-')
+        && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_wsl_env() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some() || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+}
+
+/// Rejects host root `/` and Windows drive roots (`C:\`, `\\?\C:\`, `C:\Users`,
+/// and `/mnt/<c>` / `/mnt/<c>/Users` under WSL).
+pub(crate) fn is_forbidden_host_source(raw: &str, wsl: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let slash_trimmed = trimmed.trim_end_matches('/');
+    if slash_trimmed.is_empty() || slash_trimmed == "/." {
+        return true;
+    }
+    // Windows drive roots (e.g. `C:`, `C:\`, `C:/`, `\\?\C:\`, `C:\Users`).
+    let win_body = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = win_body.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = win_body[2..].trim_matches(['\\', '/']);
+        if rest.is_empty() || rest.eq_ignore_ascii_case("users") {
+            return true;
+        }
+    }
+    if wsl {
+        if slash_trimmed == "/mnt" {
+            return true;
+        }
+        if let Some(rest) = slash_trimmed.strip_prefix("/mnt/") {
+            let mut parts = rest.split('/');
+            if let Some(drive) = parts.next()
+                && drive.len() == 1
+                && drive.as_bytes()[0].is_ascii_alphabetic()
+            {
+                match (parts.next(), parts.next()) {
+                    (None, _) => return true,
+                    (Some(u), None) if u.eq_ignore_ascii_case("users") => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Normalizes and validates an absolute guest mount target path.
+pub(crate) fn normalize_mount_target(raw: &str, systemd: bool) -> io::Result<String> {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control() || b == 0) {
+        return Err(io::Error::other("mount target path is empty or contains invalid characters"));
+    }
+    if raw.contains(':') {
+        return Err(io::Error::other(format!("mount target must not contain ':': {raw:?}")));
+    }
+    if !raw.starts_with('/') {
+        return Err(io::Error::other(format!("mount target must be an absolute path inside the machine: {raw:?}")));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(io::Error::other(format!("mount target must not contain '..': {raw:?}")));
+        }
+        parts.push(seg);
+    }
+    let norm = format!("/{}", parts.join("/"));
+    if matches!(norm.as_str(), "/" | "/proc" | "/sys" | "/dev" | "/run" | "/var/run" | "/etc")
+        || norm.starts_with("/proc/")
+        || norm.starts_with("/sys/")
+        || norm.starts_with("/dev/")
+        || norm.starts_with("/run/")
+        || norm.starts_with("/var/run/")
+    {
+        return Err(io::Error::other(format!("mount target {norm:?} is reserved by the machine")));
+    }
+    if systemd && norm == "/tmp" {
+        return Err(io::Error::other("mount target \"/tmp\" conflicts with --systemd tmpfs"));
+    }
+    Ok(norm)
+}
+
+/// Parses `--mount HOST:GUEST[:ro|rw]` right-to-left so colons in host paths
+/// (`/tmp/proj:2026:/workspace:ro`), relative folders (`p:/workspace:ro`),
+/// Windows drive paths (`C:\work:/workspace:ro`), and extended-length paths
+/// (`\\?\C:\work:/workspace:ro`) all round-trip cleanly.
+pub(crate) fn parse_mount_spec(raw: &str) -> io::Result<ExtraMount> {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control() || b == 0) {
+        return Err(io::Error::other(format!("invalid --mount value {raw:?} (expected HOST:GUEST[:ro|rw])")));
+    }
+    let Some(last_colon) = raw.rfind(':') else {
+        return Err(io::Error::other(format!("--mount requires HOST:GUEST[:ro|rw], got {raw:?}")));
+    };
+    let tail = &raw[last_colon + 1..];
+    let (rest, read_only) = if tail.starts_with('/') {
+        (raw, false)
+    } else {
+        let ro = match tail {
+            "ro" => true,
+            "rw" => false,
+            other => return Err(io::Error::other(format!("invalid --mount option {other:?} (use ro or rw)"))),
+        };
+        (&raw[..last_colon], ro)
+    };
+    let Some(split_at) = rest.rfind(":/") else {
+        return Err(io::Error::other(format!("--mount requires HOST:GUEST[:ro|rw] with an absolute guest path, got {raw:?}")));
+    };
+    let source = &rest[..split_at];
+    let target_raw = &rest[split_at + 1..];
+    if source.is_empty() {
+        return Err(io::Error::other(format!("--mount host path cannot be empty: {raw:?}")));
+    }
+    if is_forbidden_host_source(source, is_wsl_env()) {
+        return Err(io::Error::other(format!("refusing to mount host root {source:?} into a machine")));
+    }
+    let target = normalize_mount_target(target_raw, false)?;
+    Ok(ExtraMount {
+        source: source.to_owned(),
+        target,
+        read_only,
+    })
+}
+
+/// Validates extra mounts against reserved machine paths, implicit home and
+/// host-home binds, `--folder` targets, `--systemd` tmpfs mounts, and
+/// duplicate guest mount points.
+pub(crate) fn validate_extra_mounts(
+    mounts: &[ExtraMount],
+    occupied_targets: &[&str],
+    systemd: bool,
+) -> io::Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for m in mounts {
+        if m.source.is_empty()
+            || m.source.bytes().any(|b| b.is_ascii_control() || b == 0)
+            || is_forbidden_host_source(&m.source, is_wsl_env())
+        {
+            return Err(io::Error::other(format!("invalid mount source: {:?}", m.source)));
+        }
+        let target = normalize_mount_target(&m.target, systemd)?;
+        for &occ in occupied_targets {
+            if !occ.is_empty() && target == occ {
+                return Err(io::Error::other(format!("mount target {target:?} collides with an existing machine mount")));
+            }
+        }
+        if !seen.insert(target.clone()) {
+            return Err(io::Error::other(format!("duplicate mount target: {target:?}")));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an absolute path inside a machine (e.g. for `kiri machine code`).
+pub(crate) fn validate_guest_path(path: &str) -> io::Result<()> {
+    if path.is_empty() || !path.starts_with('/') || path.bytes().any(|b| b.is_ascii_control() || b == 0) {
+        return Err(io::Error::other(format!("guest path must be an absolute path without control characters: {path:?}")));
+    }
+    Ok(())
+}
+
 /// Parses `kiri machine create` CLI args into `(name, pick, CreateOptions)`.
 fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptions)> {
     let mut name: Option<String> = None;
@@ -270,6 +501,10 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
         };
         if a == "--systemd" {
             opts.systemd = true;
+        } else if a == "--docker" {
+            opts.docker = true;
+        } else if a == "--ssh-agent" {
+            opts.ssh_agent = true;
         } else if a == "--distro" {
             distro = Some(next_val("--distro", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--distro=") {
@@ -286,6 +521,10 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
             opts.folder = Some(next_val("--folder", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--folder=") {
             opts.folder = Some(eq_val("--folder", v)?);
+        } else if a == "--mount" {
+            opts.mounts.push(parse_mount_spec(&next_val("--mount", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--mount=") {
+            opts.mounts.push(parse_mount_spec(&eq_val("--mount", v)?)?);
         } else if a == "--cpus" {
             opts.cpus = Some(parse_cpus(&next_val("--cpus", &mut i)?)?);
         } else if let Some(v) = a.strip_prefix("--cpus=") {
@@ -390,6 +629,36 @@ fn parse_update_args(args: &[String]) -> io::Result<(String, UpdateOptions)> {
     Ok((name, opts))
 }
 
+fn parse_code_args(args: &[String]) -> io::Result<(String, Option<String>, EditorKind)> {
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut editor = EditorKind::Code;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--editor" {
+            i += 1;
+            let val = args.get(i).ok_or_else(|| io::Error::other(format!("--editor needs a value\n{USAGE}")))?;
+            editor = EditorKind::parse(val)?;
+        } else if let Some(v) = a.strip_prefix("--editor=") {
+            editor = EditorKind::parse(v)?;
+        } else if a.starts_with('-') {
+            return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+        } else if name.is_none() {
+            name = Some(a.to_owned());
+        } else if path.is_none() {
+            validate_guest_path(a)?;
+            path = Some(a.to_owned());
+        } else {
+            return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| io::Error::other("name a machine"))?;
+    validate_machine_name(&name)?;
+    Ok((name, path, editor))
+}
+
 fn parse_bool_flag(raw: &str) -> io::Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Ok(true),
@@ -457,9 +726,10 @@ pub fn run(args: &[String]) -> io::Result<()> {
     if args[0] == "ssh-config" {
         return ssh_config_cli(&args[1..]);
     }
-    // Validate create/update flags and machine names before checking daemon connectivity.
+    // Validate create/update/code flags and machine names before checking daemon connectivity.
     let parsed_create = if args[0] == "create" { Some(parse_create_args(args)?) } else { None };
     let parsed_update = if args[0] == "update" { Some(parse_update_args(args)?) } else { None };
+    let parsed_code = if args[0] == "code" { Some(parse_code_args(args)?) } else { None };
     let name = args.get(1).map(String::as_str).unwrap_or_default();
     let need_name = || {
         if name.is_empty() || name.starts_with('-') {
@@ -482,6 +752,10 @@ pub fn run(args: &[String]) -> io::Result<()> {
         Some("update") => {
             let (name, opts) = parsed_update.expect("parsed above");
             update(&name, &opts)
+        }
+        Some("code") => {
+            let (name, path, editor) = parsed_code.expect("parsed above");
+            code_open(&name, path.as_deref(), editor)
         }
         Some("list" | "ls") => list(args.iter().any(|a| a == "--json")),
         Some("shell") => {
@@ -554,8 +828,9 @@ where
 }
 
 /// Checks that `machine-{name}` exists, is a Kiri machine, and is running,
-/// returning its immutable container ID and configured home mode.
-fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, HomeMode)>
+/// returning its immutable container ID, configured home mode, and whether
+/// opt-in SSH agent forwarding is enabled.
+fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, HomeMode, bool)>
 where
     Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
 {
@@ -569,7 +844,8 @@ where
         Some(dir) if !dir.is_empty() => HomeMode::Folder(dir.to_owned()),
         _ => HomeMode::Host,
     };
-    Ok((id, home_mode))
+    let ssh_agent = info["Config"]["Labels"][LABEL_SSH_AGENT].as_str() == Some("1");
+    Ok((id, home_mode, ssh_agent))
 }
 
 /// Quotes `s` as one POSIX shell word. Safe identifier/path words stay
@@ -850,11 +1126,13 @@ pub(crate) fn create_body_for(name: &str, image: &str, user: &str, uid: u32, gid
     let make_local = if matches!(opts.home, HomeMode::Local) { "1" } else { "0" };
     let force_home = if matches!(opts.home, HomeMode::Host) { "0" } else { "1" };
     let want_systemd = if opts.systemd { "1" } else { "0" };
-    // Dynamic values are passed as positional parameters ($1..$8), never interpolated
+    let want_docker = if opts.docker { "1" } else { "0" };
+    let want_ssh_agent = if opts.ssh_agent { "1" } else { "0" };
+    // Dynamic values are passed as positional parameters ($1..$10), never interpolated
     // into shell source. sudo and systemd are installed synchronously before the
     // readiness marker is written so recipes never race the package manager lock.
     let init = r#"set -e
-u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"
+u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"; wantdocker="$9"; wantsshagent="${10}"
 if ! id -u "$u" >/dev/null 2>&1; then
   old=$(getent passwd "$uid" | cut -d: -f1 || true)
   oldhome=$(getent passwd "$uid" | cut -d: -f6 || true)
@@ -917,8 +1195,17 @@ if [ "$mklocal" = "1" ]; then
     if [ -d /etc/skel ]; then cp -a /etc/skel/. "$stage"/; fi
     chown -R "$uid:$gid" "$stage"
     mv "$stage" "$thome"
+    touch /etc/.kiri-local-home-seeded 2>/dev/null || true
   else
     chown "$uid:$gid" "$thome"
+    if [ ! -f /etc/.kiri-local-home-seeded ] && [ -d /etc/skel ]; then
+      for sf in /etc/skel/.[!.]* /etc/skel/*; do
+        [ -e "$sf" ] || continue
+        sb=$(basename "$sf")
+        [ -e "$thome/$sb" ] || { cp -a "$sf" "$thome/$sb" && chown -R "$uid:$gid" "$thome/$sb"; } || true
+      done
+      touch /etc/.kiri-local-home-seeded 2>/dev/null || true
+    fi
   fi
 fi
 final="$u"
@@ -930,6 +1217,29 @@ if [ -f /etc/shadow ] && awk -F: -v u="$final" '$1==u && ($2=="!" || $2=="!!") {
   } 2>/dev/null || true
 fi
 mkdir -p /etc/sudoers.d && printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$final" > /etc/sudoers.d/kiri && chmod 440 /etc/sudoers.d/kiri
+if [ "$wantdocker" = "1" ] && [ -S /var/run/docker.sock ] && [ "$uid" != "0" ]; then
+  sock_uid=$(stat -c '%u' /var/run/docker.sock 2>/dev/null || true)
+  sock_gid=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || true)
+  cur_gid=$(id -g "$final" 2>/dev/null || printf '%s' "$gid")
+  if [ -n "$sock_gid" ] && [ "$uid" != "$sock_uid" ] && [ "$cur_gid" != "$sock_gid" ]; then
+    dg=$(getent group "$sock_gid" | head -n1 | cut -d: -f1 || true)
+    if [ -z "$dg" ]; then
+      dg=docker
+      groupadd -g "$sock_gid" "$dg" 2>/dev/null || addgroup -g "$sock_gid" "$dg" 2>/dev/null || {
+        dg=kiri-docker
+        groupadd -g "$sock_gid" "$dg" 2>/dev/null || addgroup -g "$sock_gid" "$dg" 2>/dev/null || dg=
+      }
+    fi
+    if [ -n "$dg" ]; then
+      usermod -aG "$dg" "$final" 2>/dev/null || addgroup "$final" "$dg" 2>/dev/null || true
+    fi
+  fi
+fi
+if [ "$wantsshagent" = "1" ]; then
+  mkdir -p /etc/profile.d
+  printf 'if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S /run/host-services/ssh-auth.sock ]; then export SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock; fi\n' > /etc/profile.d/kiri-ssh-agent.sh
+  chmod 644 /etc/profile.d/kiri-ssh-agent.sh
+fi
 if ! command -v sudo >/dev/null 2>&1; then
   (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo || apk add -q sudo || dnf -y -q install sudo || pacman -Sy --noconfirm sudo || zypper -n -q in sudo) >/dev/null 2>&1 || true
 fi
@@ -968,6 +1278,13 @@ while :; do sleep 3600 & wait $!; done"#;
             binds.push(format!("{host_home}:{host_home}"));
         }
     }
+    if opts.docker {
+        let docker_src = docker_sock_source();
+        binds.push(format!("{docker_src}:{DOCKER_SOCK}"));
+    }
+    if opts.ssh_agent {
+        binds.push(format!("{SSH_AGENT_SOCK}:{SSH_AGENT_SOCK}"));
+    }
     if let HomeMode::Folder(ref dir) = opts.home {
         mounts.push(json!({"Type": "bind", "Source": dir, "Target": target_home}));
     }
@@ -975,6 +1292,13 @@ while :; do sleep 3600 & wait $!; done"#;
         && !extra.trim().is_empty()
     {
         mounts.push(json!({"Type": "bind", "Source": extra.trim(), "Target": extra_mount_target(extra.trim())}));
+    }
+    for m in &opts.mounts {
+        if m.read_only {
+            mounts.push(json!({"Type": "bind", "Source": m.source, "Target": m.target, "ReadOnly": true}));
+        } else {
+            mounts.push(json!({"Type": "bind", "Source": m.source, "Target": m.target}));
+        }
     }
     let mut labels = serde_json::Map::new();
     labels.insert(LABEL.to_owned(), name.into());
@@ -993,6 +1317,20 @@ while :; do sleep 3600 & wait $!; done"#;
         && !extra.trim().is_empty()
     {
         labels.insert(LABEL_FOLDER.to_owned(), extra.trim().into());
+    }
+    if !opts.mounts.is_empty() {
+        let serialized: Vec<serde_json::Value> = opts
+            .mounts
+            .iter()
+            .map(|m| json!({"source": m.source, "target": m.target, "ro": m.read_only}))
+            .collect();
+        labels.insert(LABEL_MOUNTS.to_owned(), serde_json::Value::String(json!(serialized).to_string()));
+    }
+    if opts.docker {
+        labels.insert(LABEL_DOCKER.to_owned(), "1".into());
+    }
+    if opts.ssh_agent {
+        labels.insert(LABEL_SSH_AGENT.to_owned(), "1".into());
     }
     if opts.systemd {
         labels.insert(LABEL_SYSTEMD.to_owned(), "1".into());
@@ -1037,7 +1375,7 @@ while :; do sleep 3600 & wait $!; done"#;
         "Image": image,
         "Entrypoint": [],
         "User": "0:0",
-        "Cmd": ["/bin/sh", "-c", init, "--", user, uid.to_string(), gid.to_string(), target_home, HOMES, make_local, want_systemd, force_home],
+        "Cmd": ["/bin/sh", "-c", init, "--", user, uid.to_string(), gid.to_string(), target_home, HOMES, make_local, want_systemd, force_home, want_docker, want_ssh_agent],
         "Hostname": name,
         "Labels": labels,
         "HostConfig": host_config,
@@ -1049,6 +1387,18 @@ while :; do sleep 3600 & wait $!; done"#;
         body["HostConfig"]["Tmpfs"] = json!({"/run": "exec", "/run/lock": "", "/tmp": "exec"});
     }
     body
+}
+
+fn docker_sock_source() -> String {
+    // On Linux, point explicitly at Kiri's own socket so a co-installed Docker CE
+    // daemon at `/var/run/docker.sock` is never accidentally handed to the machine.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(p) = client::socket() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    DOCKER_SOCK.to_owned()
 }
 
 pub(crate) fn create_container_path(name: &str, arch: Option<&str>) -> String {
@@ -1125,6 +1475,40 @@ where
         }
         if let Ok(abs) = std::fs::canonicalize(p) {
             resolved_opts.folder = Some(abs.to_string_lossy().into_owned());
+        }
+    }
+    let target_home = match resolved_opts.home {
+        HomeMode::Host => home(user),
+        HomeMode::Local | HomeMode::Folder(_) => local_home(user),
+    };
+    let host_home_bind = if matches!(resolved_opts.home, HomeMode::Host | HomeMode::Local) {
+        Some(if user == "root" { HOMES.to_owned() } else { home(user) })
+    } else {
+        None
+    };
+    let folder_target = resolved_opts.folder.as_deref().filter(|s| !s.trim().is_empty()).map(extra_mount_target);
+    let mut occupied: Vec<&str> = vec![target_home.as_str()];
+    if let Some(ref hh) = host_home_bind {
+        occupied.push(hh.as_str());
+    }
+    if let Some(ref ft) = folder_target {
+        occupied.push(ft.as_str());
+    }
+    if !resolved_opts.mounts.is_empty() {
+        validate_extra_mounts(&resolved_opts.mounts, &occupied, resolved_opts.systemd)?;
+        let wsl = is_wsl_env();
+        for m in &mut resolved_opts.mounts {
+            let p = Path::new(&m.source);
+            if !p.exists() {
+                return Err(io::Error::other(format!("mount source {} is not available; check the path and try again", m.source)));
+            }
+            let abs = std::fs::canonicalize(p)
+                .map_err(|e| io::Error::other(format!("could not resolve mount source {}: {e}", m.source)))?;
+            let abs_str = abs.to_string_lossy().into_owned();
+            if is_forbidden_host_source(&abs_str, wsl) {
+                return Err(io::Error::other(format!("refusing to mount host root {abs_str:?} into a machine")));
+            }
+            m.source = abs_str;
         }
     }
     ensure_machine_image_with(&image, resolved_opts.arch.as_deref(), &mut req, on_pull)?;
@@ -1517,10 +1901,10 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Formats a per-machine OpenSSH config with literal `Host <name>.kiri-machine`
 /// blocks (never `Host *.kiri-machine` with `%n`, closing CVE-2023-51385 on
-/// older OpenSSH clients), shell-safe `ProxyCommand` quoting, `ForwardAgent no`,
-/// `ForwardX11 no`, and each machine's effective guest user.
+/// older OpenSSH clients), shell-safe `ProxyCommand` quoting, opt-in per-machine
+/// `ForwardAgent`, `ForwardX11 no`, and each machine's effective guest user.
 pub(crate) fn render_ssh_config_for(
-    entries: &[(String, String)],
+    entries: &[SshMachineEntry],
     exe: &Path,
     key: &Path,
     is_windows: bool,
@@ -1552,7 +1936,9 @@ pub(crate) fn render_ssh_config_for(
     let mut body = String::from(
         "# Managed by Kiri. Connections pass through `kiri machine ssh-proxy`; no SSH port is opened.\n",
     );
-    for (name, guest_user) in entries {
+    for entry in entries {
+        let name = entry.name.as_str();
+        let guest_user = entry.user.as_str();
         if !valid_name(name) {
             continue;
         }
@@ -1560,17 +1946,18 @@ pub(crate) fn render_ssh_config_for(
             && !guest_user.starts_with('-')
             && guest_user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         {
-            guest_user.as_str()
+            guest_user
         } else {
             continue;
         };
+        let forward_agent = if entry.forward_agent { "yes" } else { "no" };
         body.push_str(&format!(
             "\nHost {name}.kiri-machine\n\
              \x20   User {u}\n\
              \x20   ProxyCommand {quoted_exe} machine ssh-proxy {name}.kiri-machine\n\
              \x20   IdentityFile \"{key_escaped}\"\n\
              \x20   IdentitiesOnly yes\n\
-             \x20   ForwardAgent no\n\
+             \x20   ForwardAgent {forward_agent}\n\
              \x20   ForwardX11 no\n\
              \x20   StrictHostKeyChecking no\n\
              \x20   UserKnownHostsFile {known_hosts}\n\
@@ -1609,13 +1996,12 @@ fn parse_existing_ssh_users(content: &str) -> std::collections::BTreeMap<String,
     map
 }
 
-/// Lists all genuine Kiri machines and their effective guest SSH usernames
-/// (resolving preserved image accounts when running, keeping previously
-/// resolved usernames for stopped machines, and falling back to `default_user`).
+/// Lists all genuine Kiri machines and their effective guest SSH usernames and
+/// opt-in agent forwarding settings.
 fn list_machine_ssh_entries(
     default_user: &str,
     existing: &std::collections::BTreeMap<String, String>,
-) -> io::Result<Vec<(String, String)>> {
+) -> io::Result<Vec<SshMachineEntry>> {
     let filters = format!("{{\"label\":[\"{LABEL}\"]}}");
     let rows = client::get(&format!("/containers/json?all=1&filters={}", urlish(&filters)))?;
     let (_, uid, _) = user();
@@ -1628,6 +2014,7 @@ fn list_machine_ssh_entries(
             continue;
         }
         let id = c["Id"].as_str().unwrap_or_default();
+        let forward_agent = c["Labels"][LABEL_SSH_AGENT].as_str() == Some("1");
         let fallback = existing.get(name).map(String::as_str).unwrap_or(default_user);
         let guest_user = if !id.is_empty() && c["State"].as_str() == Some("running") {
             client::exec(
@@ -1650,9 +2037,13 @@ fn list_machine_ssh_entries(
         } else {
             fallback.to_owned()
         };
-        out.push((name.to_owned(), guest_user));
+        out.push(SshMachineEntry {
+            name: name.to_owned(),
+            user: guest_user,
+            forward_agent,
+        });
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -1745,13 +2136,171 @@ fn ssh_config_cli(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Ensures `~/.ssh/config` includes Kiri's managed SSH config (enabling it on
+/// first use) and refreshes per-machine entries. Returns `true` if SSH config
+/// was newly enabled.
+fn ensure_ssh_config_enabled() -> io::Result<bool> {
+    let _guard = SSH_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = lock_ssh_config_file()?;
+    let user_cfg = user_ssh_config()?;
+    let existing_bytes = read_ssh_config_strict(&user_cfg)?;
+    let existing_str = match existing_bytes {
+        Some(ref b) => Some(std::str::from_utf8(b).map_err(|_| io::Error::other("~/.ssh/config is not valid UTF-8; refusing to modify it"))?),
+        None => None,
+    };
+    let (_, cfg) = ensure_ssh_files()?;
+    let was_enabled = existing_str.is_some_and(|s| is_ssh_enabled_in(s, &cfg));
+    if !was_enabled {
+        let updated = enable_ssh_in(existing_str.unwrap_or(""), &cfg);
+        write_atomic_0600(&user_cfg, updated.as_bytes())?;
+    }
+    Ok(!was_enabled)
+}
+
+fn percent_encode_uri_path(path: &str) -> String {
+    path.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn editor_launch_args(editor: EditorKind, name: &str, guest_user: &str, target_path: &str) -> io::Result<Vec<String>> {
+    validate_machine_name(name)?;
+    validate_guest_path(target_path)?;
+    match editor {
+        EditorKind::Code | EditorKind::Cursor | EditorKind::Windsurf => {
+            Ok(vec!["--remote".to_owned(), format!("ssh-remote+{name}.kiri-machine"), target_path.to_owned()])
+        }
+        EditorKind::Zed => {
+            if !valid_ssh_user(guest_user) {
+                return Err(io::Error::other(format!("invalid guest SSH username: {guest_user:?}")));
+            }
+            let encoded = percent_encode_uri_path(target_path);
+            Ok(vec![format!("ssh://{guest_user}@{name}.kiri-machine{encoded}")])
+        }
+    }
+}
+
+fn find_editor_cli(editor: EditorKind) -> Option<std::path::PathBuf> {
+    let candidates: &[&str] = match editor {
+        EditorKind::Code => {
+            if cfg!(target_os = "macos") {
+                &[
+                    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+                    "/usr/local/bin/code",
+                    "/opt/homebrew/bin/code",
+                    "code",
+                ]
+            } else {
+                &["/usr/bin/code", "/usr/local/bin/code", "/snap/bin/code", "code"]
+            }
+        }
+        EditorKind::Cursor => {
+            if cfg!(target_os = "macos") {
+                &[
+                    "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+                    "/usr/local/bin/cursor",
+                    "/opt/homebrew/bin/cursor",
+                    "cursor",
+                ]
+            } else {
+                &["/usr/bin/cursor", "/usr/local/bin/cursor", "cursor"]
+            }
+        }
+        EditorKind::Windsurf => {
+            if cfg!(target_os = "macos") {
+                &[
+                    "/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf",
+                    "/usr/local/bin/windsurf",
+                    "/opt/homebrew/bin/windsurf",
+                    "windsurf",
+                ]
+            } else {
+                &["/usr/bin/windsurf", "/usr/local/bin/windsurf", "windsurf"]
+            }
+        }
+        EditorKind::Zed => {
+            if cfg!(target_os = "macos") {
+                &[
+                    "/Applications/Zed.app/Contents/MacOS/cli",
+                    "/usr/local/bin/zed",
+                    "/opt/homebrew/bin/zed",
+                    "zed",
+                ]
+            } else {
+                &["/usr/bin/zed", "/usr/local/bin/zed", "/usr/bin/zeditor", "zed", "zeditor"]
+            }
+        }
+    };
+    for c in candidates {
+        let p = Path::new(c);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(p.to_path_buf());
+            }
+        } else if Command::new(c)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(std::path::PathBuf::from(c));
+        }
+    }
+    None
+}
+
+fn code_open(name: &str, requested_path: Option<&str>, editor: EditorKind) -> io::Result<()> {
+    let (id, home_mode, _) = ensure_machine_running_with(name, client::request)?;
+    let (host_user, uid, _) = user();
+    let probe_script = shell_probe_script(&host_user, uid, None);
+    let probe = client::exec(&id, &["sh", "-c", &probe_script])
+        .ok()
+        .filter(|(code, _)| *code == 0)
+        .map(|(_, out)| out)
+        .unwrap_or_default();
+    let (probed_user, guest_home, _) = shell_user_from_probe_for(&probe, &host_user, None, &home_mode);
+    let guest_user = if valid_ssh_user(&probed_user) { probed_user } else { host_user };
+    let target_path = requested_path.unwrap_or(&guest_home);
+    validate_guest_path(target_path)?;
+    // Verify editor availability and build launch args BEFORE touching ~/.ssh/config.
+    let bin = find_editor_cli(editor).ok_or_else(|| {
+        io::Error::other(format!(
+            "{} CLI (`{}`) was not found in PATH or standard install locations. Install {} or connect to SSH host {name}.kiri-machine.",
+            editor.display_name(),
+            editor.cli_name(),
+            editor.display_name()
+        ))
+    })?;
+    let launch_args = editor_launch_args(editor, name, &guest_user, target_path)?;
+    if ensure_ssh_config_enabled()? {
+        println!("Enabled SSH config for *.kiri-machine (using Kiri's own key, no port opened)");
+    }
+    Command::new(&bin)
+        .args(&launch_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| io::Error::other(format!("could not launch {}: {e}", editor.display_name())))?;
+    println!("Opening {name}:{target_path} in {}", editor.display_name());
+    Ok(())
+}
+
 /// OpenSSH `ProxyCommand` bridge for `*.kiri-machine`: stores Kiri's public key
 /// inside guest-only `/run/kiri-ssh/authorized_keys` (never modifying the user's
 /// host `~/.ssh/authorized_keys`) and runs `sshd -i` over `docker exec -i` with
 /// zero network ports opened.
 fn ssh_proxy(raw_host: &str) -> io::Result<()> {
     let name = raw_host.strip_suffix(".kiri-machine").unwrap_or(raw_host);
-    let cid = resolve_machine_id(name)?;
+    let (cid, info) = inspect_machine_with(name, client::request)?;
+    let ssh_agent = info["Config"]["Labels"][LABEL_SSH_AGENT].as_str() == Some("1");
     let pub_path = kiri_ssh_dir()?.join("id_ed25519.pub");
     let pub_key = match std::fs::read_to_string(&pub_path) {
         Ok(k) => k.trim().to_owned(),
@@ -1816,6 +2365,8 @@ chmod 644 /run/kiri-ssh/authorized_keys"#;
         "PasswordAuthentication=no",
         "-o",
         "PubkeyAuthentication=yes",
+        "-o",
+        if ssh_agent { "AllowAgentForwarding=yes" } else { "AllowAgentForwarding=no" },
         "-o",
         "AuthorizedKeysFile=/run/kiri-ssh/authorized_keys",
     ]);
@@ -1929,7 +2480,7 @@ fn shell_user_from_probe(probe_output: &str, host_user: &str, cwd: Option<&std::
     shell_user_from_probe_for(probe_output, host_user, cwd, &HomeMode::Host)
 }
 
-fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, target: &str, cmd: &[&str]) -> Vec<String> {
+fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, ssh_agent: bool, target: &str, cmd: &[&str]) -> Vec<String> {
     let mut args = vec![
         "exec".to_owned(),
         if tty { "-it" } else { "-i" }.to_owned(),
@@ -1943,8 +2494,12 @@ fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, target: &str, c
         format!("USER={user}"),
         "-e".to_owned(),
         format!("LOGNAME={user}"),
-        target.to_owned(),
     ];
+    if ssh_agent {
+        args.push("-e".to_owned());
+        args.push(format!("SSH_AUTH_SOCK={SSH_AGENT_SOCK}"));
+    }
+    args.push(target.to_owned());
     if cmd.is_empty() {
         // bash when the distro has it, else its sh.
         args.extend(["sh", "-c", "exec $(command -v bash || command -v sh) -l"].into_iter().map(str::to_owned));
@@ -1957,7 +2512,7 @@ fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, target: &str, c
 /// A login shell as the machine's user (shell_user). The docker CLI handles
 /// the terminal.
 fn shell(name: &str, cmd: &[&str]) -> io::Result<()> {
-    let (id, home_mode) = ensure_machine_running_with(name, client::request)?;
+    let (id, home_mode, ssh_agent) = ensure_machine_running_with(name, client::request)?;
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found (Kiri.app bundles one)"))?;
     let (host_user, uid, _) = user();
     let host_cwd = std::env::current_dir().ok();
@@ -1978,7 +2533,7 @@ fn shell(name: &str, cmd: &[&str]) -> io::Result<()> {
     crate::dockerctx::ensure_cred_helper_path(&mut c, crate::flavor::STATE.get());
     // SAFETY: isatty has no preconditions.
     let tty = unsafe { libc::isatty(0) } == 1;
-    c.args(shell_exec_args(tty, &user, &home, &cwd, &id, cmd));
+    c.args(shell_exec_args(tty, &user, &home, &cwd, ssh_agent, &id, cmd));
     let status = c.status()?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
@@ -2434,7 +2989,9 @@ mod tests {
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         let home = root.join(local_home("alice").trim_start_matches('/'));
         let run_raw = |thome: &std::path::Path| {
-            let patched = step.replace("/etc/skel", &format!("{at}/etc/skel"));
+            let patched = step
+                .replace("/etc/skel", &format!("{at}/etc/skel"))
+                .replace("/etc/.kiri-local-home-seeded", &format!("{at}/etc/.kiri-local-home-seeded"));
             let script = format!("set -e\nmklocal=1; uid={uid}; gid={gid}; thome=\"$1\"\n{patched}\necho done");
             Command::new("/bin/sh").args(["-c", &script, "--", thome.to_str().unwrap()]).output().unwrap()
         };
@@ -2446,12 +3003,19 @@ mod tests {
         // Fresh local home is created atomically from skel.
         assert_eq!(run_ok(&home), "done\n");
         assert_eq!(std::fs::read_to_string(home.join(".profile")).unwrap(), "from skel\n");
-        // Next start keeps existing files untouched.
-        std::fs::write(home.join(".profile"), "mine\n").unwrap();
+        // Next start keeps existing files untouched and does not resurrect deleted skel files.
+        std::fs::remove_file(home.join(".profile")).unwrap();
         std::fs::write(home.join("work"), "kept").unwrap();
         assert_eq!(run_ok(&home), "done\n");
-        assert_eq!(std::fs::read_to_string(home.join(".profile")).unwrap(), "mine\n");
+        assert!(!home.join(".profile").exists(), "deleted .profile must not be resurrected after initial seed");
         assert!(home.join("work").exists());
+        // Pre-existing local home (e.g. from a nested extra mount) still seeds remaining skel files once.
+        std::fs::remove_file(root.join("etc/.kiri-local-home-seeded")).unwrap();
+        std::fs::write(root.join("etc/skel/.bashrc"), "bashrc from skel\n").unwrap();
+        std::fs::write(home.join(".profile"), "mounted profile\n").unwrap();
+        assert_eq!(run_ok(&home), "done\n");
+        assert_eq!(std::fs::read_to_string(home.join(".profile")).unwrap(), "mounted profile\n");
+        assert_eq!(std::fs::read_to_string(home.join(".bashrc")).unwrap(), "bashrc from skel\n");
         // Symlinked local home destination is refused.
         std::fs::remove_dir_all(&home).unwrap();
         let escape = root.join("escape");
@@ -2614,13 +3178,17 @@ mod tests {
 
     #[test]
     fn shell_exec_args_passes_user_and_logname() {
-        let args = shell_exec_args(false, "alice", "/home/alice", "/home/alice/src", "cid123", &["id"]);
+        let args = shell_exec_args(false, "alice", "/home/alice", "/home/alice/src", false, "cid123", &["id"]);
         assert!(args.windows(2).any(|w| w == ["-u", "alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-e", "HOME=/home/alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-e", "USER=alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-e", "LOGNAME=alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-w", "/home/alice/src"]), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("SSH_AUTH_SOCK=")), "ssh-agent must stay off by default: {args:?}");
         assert!(args.contains(&"cid123".to_owned()), "{args:?}");
+
+        let with_agent = shell_exec_args(true, "alice", "/home/alice", "/home/alice/src", true, "cid123", &["ssh-add", "-l"]);
+        assert!(with_agent.windows(2).any(|w| w == ["-e", "SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock"]), "{with_agent:?}");
     }
 
     #[test]
@@ -2650,7 +3218,12 @@ mod tests {
         );
         assert_eq!(
             ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, labeled_running))).unwrap(),
-            ("cid123".to_owned(), HomeMode::Local)
+            ("cid123".to_owned(), HomeMode::Local, false)
+        );
+        let labeled_with_agent = br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.home":"local","dev.kiri.machine.ssh_agent":"1"}}}"#;
+        assert_eq!(
+            ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, labeled_with_agent))).unwrap(),
+            ("cid123".to_owned(), HomeMode::Local, true)
         );
         assert_eq!(
             lifecycle_with("start", "ghost", |_, _, _| Ok(resp(404, br#"{"message":"No such container"}"#))).unwrap_err().to_string(),
@@ -2895,7 +3468,10 @@ mod tests {
     #[test]
     fn render_ssh_config_uses_literal_hosts_no_percent_tokens_and_hardened_options() {
         let cfg = super::render_ssh_config_for(
-            &[("dev".into(), "alice".into()), ("custom".into(), "ubuntu".into())],
+            &[
+                SshMachineEntry { name: "dev".into(), user: "alice".into(), forward_agent: false },
+                SshMachineEntry { name: "custom".into(), user: "ubuntu".into(), forward_agent: true },
+            ],
             std::path::Path::new("/Applications/Kiri $(id) 100%.app/Contents/MacOS/kiri"),
             std::path::Path::new("/Users/alice/.kiri/ssh/id_ed25519"),
             false,
@@ -2906,9 +3482,156 @@ mod tests {
         assert!(!cfg.contains("%h") && !cfg.contains("%r"), "no ssh percent tokens: {cfg}");
         assert!(cfg.contains("Host dev.kiri-machine\n    User alice\n"), "{cfg}");
         assert!(cfg.contains("Host custom.kiri-machine\n    User ubuntu\n"), "{cfg}");
-        assert!(cfg.contains("ForwardAgent no\n"), "{cfg}");
+        // Only the opted-in machine gets ForwardAgent yes; sibling machines keep ForwardAgent no.
+        let dev_block = cfg.split("Host custom.kiri-machine").next().unwrap();
+        let custom_block = cfg.split("Host custom.kiri-machine").nth(1).unwrap();
+        assert!(dev_block.contains("ForwardAgent no\n"), "{dev_block}");
+        assert!(!dev_block.contains("ForwardAgent yes\n"), "{dev_block}");
+        assert!(custom_block.contains("ForwardAgent yes\n"), "{custom_block}");
+        assert!(!custom_block.contains("ForwardAgent no\n"), "{custom_block}");
         assert!(cfg.contains("ForwardX11 no\n"), "{cfg}");
         assert!(cfg.contains("'/Applications/Kiri $(id) 100%%.app/Contents/MacOS/kiri' machine ssh-proxy dev.kiri-machine"), "{cfg}");
+    }
+
+    #[test]
+    fn mount_docker_ssh_agent_and_code_flags_enforce_opt_in_and_validation() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+        // 1. parse_mount_spec handles Unix paths, colons in host paths, relative dirs, Windows drives,
+        // extended-length paths, ro/rw modes, and rejects unsafe sources/targets.
+        let m1 = parse_mount_spec("/tmp/proj:/workspace:ro").unwrap();
+        assert_eq!(m1, ExtraMount { source: "/tmp/proj".into(), target: "/workspace".into(), read_only: true });
+        let m2 = parse_mount_spec(r"C:\Users\ada\repo:/work/repo:rw").unwrap();
+        assert_eq!(m2, ExtraMount { source: r"C:\Users\ada\repo".into(), target: "/work/repo".into(), read_only: false });
+        let m3 = parse_mount_spec("/data/cache:/cache/").unwrap();
+        assert_eq!(m3, ExtraMount { source: "/data/cache".into(), target: "/cache".into(), read_only: false });
+        let m4 = parse_mount_spec("/tmp/project:2026:/workspace:ro").unwrap();
+        assert_eq!(m4, ExtraMount { source: "/tmp/project:2026".into(), target: "/workspace".into(), read_only: true });
+        let m5 = parse_mount_spec("p:/workspace:ro").unwrap();
+        assert_eq!(m5, ExtraMount { source: "p".into(), target: "/workspace".into(), read_only: true });
+        let m6 = parse_mount_spec(r"\\?\C:\work:/workspace:ro").unwrap();
+        assert_eq!(m6, ExtraMount { source: r"\\?\C:\work".into(), target: "/workspace".into(), read_only: true });
+
+        for bad in [
+            "",
+            "/tmp/only-host",
+            ":/workspace",
+            "/:/mnt/root",
+            "//:/mnt/root",
+            "/.:/mnt/root",
+            r"C:\:/workspace",
+            r"\\?\C:\:/workspace",
+            r"C:\Users:/workspace",
+            "/tmp/a:relative/path",
+            "/tmp/a:/work/../etc",
+            "/tmp/a:/",
+            "/tmp/a:/proc",
+            "/tmp/a:/proc/1",
+            "/tmp/a:/sys/fs",
+            "/tmp/a:/dev/shm",
+            "/tmp/a:/run",
+            "/tmp/a:/run/kiri-ssh",
+            "/tmp/a:/var/run",
+            "/tmp/a:/var/run/docker.sock",
+            "/tmp/a:/var/run/host-services/ssh-auth.sock",
+            "/tmp/a:/run/host-services/ssh-auth.sock",
+            "/tmp/a:/etc",
+            "/tmp/a:/work:exec",
+            "/x:/y:ro:ro",
+        ] {
+            assert!(parse_mount_spec(bad).is_err(), "must reject bad mount spec {bad:?}");
+        }
+
+        // WSL drive roots are forbidden when running under WSL.
+        assert!(is_forbidden_host_source("/mnt/c", true));
+        assert!(is_forbidden_host_source("/mnt/c/", true));
+        assert!(is_forbidden_host_source("/mnt/c/Users", true));
+        assert!(!is_forbidden_host_source("/mnt/c/Users/ada/work", true));
+
+        // Duplicate targets, home / implicit host-home / --folder collisions, and /tmp with --systemd are refused.
+        assert!(validate_extra_mounts(&[m1.clone(), m1.clone()], &["/home/ada"], false).is_err());
+        assert!(validate_extra_mounts(&[ExtraMount { source: "/tmp/a".into(), target: "/home/ada".into(), read_only: false }], &["/home/ada"], false).is_err());
+        assert!(validate_extra_mounts(&[ExtraMount { source: "/tmp/a".into(), target: "/Users/ada".into(), read_only: false }], &["/home/ada", "/Users/ada"], false).is_err());
+        assert!(validate_extra_mounts(&[ExtraMount { source: "/tmp/a".into(), target: "/mnt/work".into(), read_only: false }], &["/home/ada", "/mnt/work"], false).is_err());
+        assert!(validate_extra_mounts(&[ExtraMount { source: "/tmp/a".into(), target: "/tmp".into(), read_only: false }], &["/home/ada"], true).is_err());
+        assert!(validate_extra_mounts(&[ExtraMount { source: "/tmp/a".into(), target: "/tmp".into(), read_only: false }], &["/home/ada"], false).is_ok());
+
+        // 2. Default create does NOT mount docker.sock or ssh-auth.sock.
+        let plain = create_body_for("plain", "ubuntu:24.04", "ada", 501, 20, &default_opts(false));
+        let plain_binds = plain["HostConfig"]["Binds"].as_array().unwrap();
+        assert!(!plain_binds.iter().any(|b| b.as_str().is_some_and(|s| s.contains("docker.sock"))), "{plain_binds:?}");
+        assert!(!plain_binds.iter().any(|b| b.as_str().is_some_and(|s| s.contains("ssh-auth.sock"))), "{plain_binds:?}");
+        assert!(plain["Labels"].get(LABEL_DOCKER).is_none());
+        assert!(plain["Labels"].get(LABEL_SSH_AGENT).is_none());
+        assert!(plain["Labels"].get(LABEL_MOUNTS).is_none());
+
+        // 3. Opt-in --mount (repeatable), --docker, and --ssh-agent wire binds, mounts, labels, and init args.
+        let (name, _, opts) = parse_create_args(&s(&[
+            "create",
+            "work",
+            "--home",
+            "local",
+            "--mount",
+            "/tmp/src:/workspace",
+            "--mount=/tmp/ro:/data:ro",
+            "--docker",
+            "--ssh-agent",
+        ]))
+        .unwrap();
+        assert_eq!(name, "work");
+        assert!(opts.docker);
+        assert!(opts.ssh_agent);
+        assert_eq!(opts.mounts.len(), 2);
+
+        let body = create_body_for("work", "ubuntu:24.04", "ada", 501, 20, &opts);
+        let binds = body["HostConfig"]["Binds"].as_array().unwrap();
+        assert!(binds.iter().any(|b| b.as_str().is_some_and(|s| s.ends_with(":/var/run/docker.sock"))), "{binds:?}");
+        assert!(binds.iter().any(|b| b.as_str() == Some("/run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock")), "{binds:?}");
+        assert_eq!(body["Labels"][LABEL_DOCKER], "1");
+        assert_eq!(body["Labels"][LABEL_SSH_AGENT], "1");
+        let persisted_mounts: serde_json::Value = serde_json::from_str(body["Labels"][LABEL_MOUNTS].as_str().unwrap()).unwrap();
+        assert_eq!(persisted_mounts.as_array().unwrap().len(), 2);
+        assert_eq!(persisted_mounts[1]["ro"], true);
+        let hc_mounts = body["HostConfig"]["Mounts"].as_array().unwrap();
+        assert_eq!(hc_mounts.len(), 2);
+        assert_eq!(hc_mounts[0]["Target"], "/workspace");
+        assert!(hc_mounts[0].get("ReadOnly").is_none());
+        assert_eq!(hc_mounts[1]["Target"], "/data");
+        assert_eq!(hc_mounts[1]["ReadOnly"], true);
+        let cmd = body["Cmd"].as_array().unwrap();
+        assert_eq!(cmd[cmd.len() - 2], "1", "wantdocker positional arg");
+        assert_eq!(cmd[cmd.len() - 1], "1", "wantsshagent positional arg");
+
+        // 4. `kiri machine code` arg parsing, guest path validation, editor launch args, and Zed URI safety.
+        let (cn, cp, ce) = parse_code_args(&s(&["code", "dev"])).unwrap();
+        assert_eq!((cn, cp, ce), ("dev".into(), None, EditorKind::Code));
+        let (cn, cp, ce) = parse_code_args(&s(&["code", "dev", "/workspace/app", "--editor", "cursor"])).unwrap();
+        assert_eq!((cn, cp, ce), ("dev".into(), Some("/workspace/app".into()), EditorKind::Cursor));
+        let (cn, cp, ce) = parse_code_args(&s(&["code", "dev", "--editor=zed", "/home/ada/my project"])).unwrap();
+        assert_eq!((cn, cp, ce), ("dev".into(), Some("/home/ada/my project".into()), EditorKind::Zed));
+        assert!(parse_code_args(&s(&["code", "dev", "relative/path"])).is_err());
+        assert!(parse_code_args(&s(&["code", "dev", "--editor", "vim"])).is_err());
+
+        assert_eq!(
+            editor_launch_args(EditorKind::Code, "dev", "ada", "/home/ada/app").unwrap(),
+            vec!["--remote", "ssh-remote+dev.kiri-machine", "/home/ada/app"]
+        );
+        assert_eq!(
+            editor_launch_args(EditorKind::Cursor, "dev", "ada", "/workspace").unwrap(),
+            vec!["--remote", "ssh-remote+dev.kiri-machine", "/workspace"]
+        );
+        assert_eq!(
+            editor_launch_args(EditorKind::Windsurf, "dev", "ada", "/workspace").unwrap(),
+            vec!["--remote", "ssh-remote+dev.kiri-machine", "/workspace"]
+        );
+        assert_eq!(
+            editor_launch_args(EditorKind::Zed, "dev", "ada", "/home/ada/my app").unwrap(),
+            vec!["ssh://ada@dev.kiri-machine/home/ada/my%20app"]
+        );
+        // Malicious container /etc/passwd usernames must never inject authority into Zed ssh:// URIs.
+        for bad_user in ["", "-dash", "evil@attacker.com#", "attacker.com/", "a b"] {
+            assert!(editor_launch_args(EditorKind::Zed, "dev", bad_user, "/workspace").is_err(), "must reject {bad_user:?}");
+        }
     }
 
     #[test]

@@ -70,6 +70,7 @@ crates/kiri/src/machine.rs::delete_with_stops_before_deleting_and_aborts_on_stop
 crates/kiri/src/machine.rs::local_home_step_is_safe_to_run_again	#976	the --home local step runs on every start of a machine and must neither replace an existing home nor leave a half-made one
 crates/kiri/src/machine.rs::local_image_skips_pull_and_creates_container_immediately	#935	kiri machine create always pulled --image instead of probing local images first, and --systemd machines mounted /tmp and /run with noexec
 crates/kiri/src/machine.rs::machine_state_and_lifecycle_return_clear_errors	#1556	kiri machine shell/start/stop/delete must return machine-level errors for missing or stopped machines
+crates/kiri/src/machine.rs::mount_docker_ssh_agent_and_code_flags_enforce_opt_in_and_validation	#976	kiri machine create --mount/--docker/--ssh-agent and kiri machine code must enforce opt-in boundaries, reject reserved or duplicate mount targets, and build safe multi-editor launch arguments
 crates/kiri/src/machine.rs::parse_create_args_supports_equals_and_rejects_bad_flags	#976	kiri machine create must parse --distro=/--image= and reject unknown flags, missing values, unknown distros, and conflicting --distro + --image
 crates/kiri/src/machine.rs::shell_exec_args_passes_user_and_logname	#976	kiri machine shell must pass USER and LOGNAME alongside HOME
 crates/kiri/src/machine.rs::shell_probe_falls_back_to_home_when_cwd_missing_in_machine	#976	kiri machine shell must fall back to HOME when host cwd does not exist inside the machine

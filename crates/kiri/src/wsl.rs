@@ -882,7 +882,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
             "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "machine" => Some(
-            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME",
+            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME",
         ),
         "diag" => Some(
             "usage: kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [--op ID] [-n N]\n       kiri diag report [--out PATH] [--send]",
@@ -2014,10 +2014,73 @@ pub(crate) fn translate_proxy_args(args: &[String], cwd: &str, engine_distro: Op
     out
 }
 
+/// Translates the Windows host-path portion of `--mount HOST:GUEST[:ro|rw]`
+/// into a WSL path while preserving `:GUEST[:ro|rw]`, handling Windows drive
+/// paths (`C:\work:/workspace:ro`) and extended-length paths (`\\?\C:\work:/workspace:ro`).
+fn translate_mount_spec(val: &str, cwd: &str, engine_distro: Option<&str>) -> Option<String> {
+    let last_colon = val.rfind(':')?;
+    let tail = &val[last_colon + 1..];
+    let (rest, mode_suffix) = if tail.starts_with('/') {
+        (val, "")
+    } else if matches!(tail, "ro" | "rw") {
+        (&val[..last_colon], &val[last_colon..])
+    } else {
+        return None;
+    };
+    let split_at = rest.rfind(":/")?;
+    let host_part = &rest[..split_at];
+    let guest_part = &rest[split_at..];
+    if host_part.is_empty() {
+        return None;
+    }
+    // Strip `\\?\` extended-length prefix before converting drive path to WSL.
+    let clean_host = host_part.strip_prefix(r"\\?\").unwrap_or(host_part);
+    let wsl_host = win_to_wsl_path(clean_host, cwd, engine_distro)?;
+    Some(format!("{wsl_host}{guest_part}{mode_suffix}"))
+}
+
+/// Rejects forbidden Windows drive/system roots in translated `kiri machine create --mount` args.
+fn validate_translated_machine_mounts(args: &[String]) -> io::Result<()> {
+    if args.first().map(String::as_str) != Some("machine") || args.get(1).map(String::as_str) != Some("create") {
+        return Ok(());
+    }
+    let check_spec = |spec: &str| -> io::Result<()> {
+        let rest = match spec.rfind(':') {
+            Some(pos) if matches!(&spec[pos + 1..], "ro" | "rw") => &spec[..pos],
+            _ => spec,
+        };
+        if let Some(split_at) = rest.rfind(":/") {
+            let host = &rest[..split_at];
+            if is_forbidden_windows_root(host) {
+                return Err(io::Error::other(format!("refusing to mount Windows drive or system root {host:?} into a machine")));
+            }
+        }
+        Ok(())
+    };
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--mount" {
+            if let Some(v) = args.get(i + 1) {
+                check_spec(v)?;
+            }
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--mount=") {
+            check_spec(v)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Translates Windows host paths in `kiri machine create` flags
-/// (`--image`/`-i`, `--home`, `--folder`, `--setup`) into WSL `/mnt/...` paths
-/// while preserving registry refs (`ubuntu:24.04`) and keywords (`host`, `local`,
-/// `node`, `python`, `rust`).
+/// (`--image`/`-i`, `--home`, `--folder`, `--mount`, `--setup`) into WSL
+/// `/mnt/...` paths while preserving registry refs (`ubuntu:24.04`) and
+/// keywords (`host`, `local`, `node`, `python`, `rust`).
 pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: Option<&str>) -> Vec<String> {
     let mut out = args.to_vec();
     if out.first().map(String::as_str) != Some("machine") || out.get(1).map(String::as_str) != Some("create") {
@@ -2050,7 +2113,19 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
         if arg == "--" {
             break;
         }
-        if matches!(arg.as_str(), "--home" | "--folder" | "--setup" | "--image" | "-i") {
+        if arg == "--mount" {
+            if let Some(val) = out.get(i + 1).cloned() {
+                if let Some(translated) = translate_mount_spec(&val, cwd, engine_distro) {
+                    out[i + 1] = translated;
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--mount=") {
+            if let Some(translated) = translate_mount_spec(val, cwd, engine_distro) {
+                out[i] = format!("--mount={translated}");
+            }
+        } else if matches!(arg.as_str(), "--home" | "--folder" | "--setup" | "--image" | "-i") {
             if let Some(val) = out.get(i + 1).cloned() {
                 if should_translate(&arg, &val)
                     && let Some(wsl_path) = win_to_wsl_path(&val, cwd, engine_distro)
@@ -2089,6 +2164,9 @@ pub fn run(args: &[String]) -> io::Result<()> {
         {
             return machine_shell(name, tail);
         }
+        if verb == "code" {
+            return machine_code_windows(rest);
+        }
         if verb == "ssh-config" {
             return machine_ssh_config_windows(rest);
         }
@@ -2120,6 +2198,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let distro = distro().ok_or_else(|| io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first"))?;
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let forwarded = translate_machine_args(&translate_proxy_args(args, &cwd, Some(&distro)), &cwd, Some(&distro));
+    validate_translated_machine_mounts(&forwarded)?;
     // wsl.exe from System32, never one found in the current folder.
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let status = Command::new(system.join("System32").join("wsl.exe"))
@@ -2161,6 +2240,8 @@ pub(crate) fn distro() -> Option<String> {
 }
 
 const MACHINE_LABEL: &str = "dev.kiri.machine";
+const MACHINE_SSH_AGENT_LABEL: &str = "dev.kiri.machine.ssh_agent";
+const MACHINE_SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
 fn validate_machine_name(name: &str) -> io::Result<()> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || name.starts_with('-') {
@@ -2170,8 +2251,8 @@ fn validate_machine_name(name: &str) -> io::Result<()> {
 }
 
 /// Checks that `machine-{name}` exists, carries Kiri's machine label, and is
-/// running, giving Windows the same clear errors as macOS and Linux.
-fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<String>
+/// running, returning `(container_id, ssh_agent_enabled)`.
+fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, bool)>
 where
     Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<crate::client::Response>,
 {
@@ -2194,7 +2275,8 @@ where
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| io::Error::other(format!("machine {name} inspect response missing container id")))?;
-    Ok(id.to_owned())
+    let ssh_agent = info["Config"]["Labels"][MACHINE_SSH_AGENT_LABEL].as_str() == Some("1");
+    Ok((id.to_owned(), ssh_agent))
 }
 
 /// `kiri machine shell NAME [-- CMD...]` on Windows: Kiri's docker.exe runs
@@ -2204,13 +2286,17 @@ where
 /// WSL, so the shell is root's, in /root.
 fn machine_shell(name: &str, rest: &[String]) -> io::Result<()> {
     use std::io::IsTerminal;
-    let id = ensure_machine_running_with(name, crate::client::request)?;
+    let (id, ssh_agent) = ensure_machine_running_with(name, crate::client::request)?;
     let tty = if std::io::stdin().is_terminal() { "-it" } else { "-i" };
     let mut args: Vec<String> = [
         "exec", tty, "-u", "root", "-w", "/root", "-e", "HOME=/root", "-e", "USER=root", "-e", "LOGNAME=root",
     ]
     .map(str::to_owned)
     .to_vec();
+    if ssh_agent {
+        args.push("-e".to_owned());
+        args.push(format!("SSH_AUTH_SOCK={MACHINE_SSH_AGENT_SOCK}"));
+    }
     args.push(id);
     match rest {
         [dd, cmd @ ..] if dd == "--" && !cmd.is_empty() => args.extend(cmd.iter().cloned()),
@@ -2400,11 +2486,11 @@ fn machine_ssh_config_windows_inner(args: &[String], quiet: bool) -> io::Result<
             "--filter",
             "label=dev.kiri.machine",
             "--format",
-            "{{.ID}}\t{{.Names}}\t{{.Label \"dev.kiri.machine\"}}\t{{.State}}",
+            "{{.ID}}\t{{.Names}}\t{{.Label \"dev.kiri.machine\"}}\t{{.State}}\t{{.Label \"dev.kiri.machine.ssh_agent\"}}",
         ]);
         match ps_res {
             Ok(out) => {
-                let mut entries: Vec<(String, String)> = out
+                let mut entries: Vec<(String, String, bool)> = out
                     .lines()
                     .filter_map(|line| {
                         let mut parts = line.split('\t');
@@ -2412,6 +2498,7 @@ fn machine_ssh_config_windows_inner(args: &[String], quiet: bool) -> io::Result<
                         let cname = parts.next()?.trim().trim_start_matches('/');
                         let label = parts.next()?.trim();
                         let state = parts.next().unwrap_or("").trim();
+                        let forward_agent = parts.next().unwrap_or("").trim() == "1";
                         if cid.is_empty()
                             || label.is_empty()
                             || label.starts_with('-')
@@ -2441,7 +2528,7 @@ fn machine_ssh_config_windows_inner(args: &[String], quiet: bool) -> io::Result<
                         } else {
                             fallback.to_owned()
                         };
-                        Some((label.to_owned(), guest_user))
+                        Some((label.to_owned(), guest_user, forward_agent))
                     })
                     .collect();
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2449,14 +2536,15 @@ fn machine_ssh_config_windows_inner(args: &[String], quiet: bool) -> io::Result<
                 let mut body = String::from(
                     "# Managed by Kiri. Connections pass through `kiri machine ssh-proxy`; no SSH port is opened.\n",
                 );
-                for (name, guest_user) in &entries {
+                for (name, guest_user, forward_agent) in &entries {
+                    let fa = if *forward_agent { "yes" } else { "no" };
                     body.push_str(&format!(
                         "\nHost {name}.kiri-machine\n\
                          \x20   User {guest_user}\n\
                          \x20   ProxyCommand \"{exe_s}\" machine ssh-proxy {name}.kiri-machine\n\
                          \x20   IdentityFile \"{key_escaped}\"\n\
                          \x20   IdentitiesOnly yes\n\
-                         \x20   ForwardAgent no\n\
+                         \x20   ForwardAgent {fa}\n\
                          \x20   ForwardX11 no\n\
                          \x20   StrictHostKeyChecking no\n\
                          \x20   UserKnownHostsFile NUL\n\
@@ -2499,6 +2587,198 @@ fn machine_ssh_config_windows_inner(args: &[String], quiet: bool) -> io::Result<
     }
     let enabled = existing_str.as_deref().is_some_and(|s| s.lines().any(|l| l.trim() == exact));
     println!("{}", if enabled { "enabled" } else { "disabled" });
+    Ok(())
+}
+
+fn valid_win_ssh_user(u: &str) -> bool {
+    !u.is_empty()
+        && !u.starts_with('-')
+        && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn validate_windows_guest_path(path: &str) -> io::Result<()> {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b.is_ascii_control() || b == 0)
+        || path.contains(['"', '%', '&', '|', '<', '>', '^', '!'])
+    {
+        return Err(io::Error::other(format!(
+            "guest path must be an absolute path without control or Windows command metacharacters: {path:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_windows_code_args(args: &[String]) -> io::Result<(String, Option<String>, &'static str)> {
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut editor = "code";
+    let mut i = 0;
+    let parse_editor = |raw: &str| -> io::Result<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "code" | "vscode" => Ok("code"),
+            "cursor" => Ok("cursor"),
+            "windsurf" => Ok("windsurf"),
+            "zed" => Ok("zed"),
+            _ => Err(io::Error::other(format!("unknown editor {raw:?} (choose code, cursor, windsurf, or zed)"))),
+        }
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--editor" {
+            i += 1;
+            let val = args.get(i).ok_or_else(|| io::Error::other("--editor needs a value"))?;
+            editor = parse_editor(val)?;
+        } else if let Some(v) = a.strip_prefix("--editor=") {
+            editor = parse_editor(v)?;
+        } else if a.starts_with('-') {
+            return Err(io::Error::other(format!("unknown option {a:?}")));
+        } else if name.is_none() {
+            name = Some(a.to_owned());
+        } else if path.is_none() {
+            validate_windows_guest_path(a)?;
+            path = Some(a.to_owned());
+        } else {
+            return Err(io::Error::other(format!("unexpected argument {a:?}")));
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| io::Error::other("name a machine"))?;
+    validate_machine_name(&name)?;
+    Ok((name, path, editor))
+}
+
+fn windows_editor_launch_args(editor: &str, name: &str, guest_user: &str, target_path: &str) -> io::Result<Vec<String>> {
+    validate_machine_name(name)?;
+    validate_windows_guest_path(target_path)?;
+    if editor == "zed" {
+        if !valid_win_ssh_user(guest_user) {
+            return Err(io::Error::other(format!("invalid guest SSH username: {guest_user:?}")));
+        }
+        let encoded: String = target_path
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        Ok(vec![format!("ssh://{guest_user}@{name}.kiri-machine{encoded}")])
+    } else {
+        Ok(vec!["--remote".to_owned(), format!("ssh-remote+{name}.kiri-machine"), target_path.to_owned()])
+    }
+}
+
+fn probe_windows_machine_user_and_home(cid: &str) -> (String, String) {
+    let out = crate::docker::output(&[
+        "exec",
+        cid,
+        "sh",
+        "-c",
+        "u=$(if [ -s /etc/sudoers.d/kiri ]; then cut -d' ' -f1 /etc/sudoers.d/kiri; else echo root; fi); h=$(getent passwd \"$u\" 2>/dev/null | cut -d: -f6); printf '%s\\t%s\\n' \"$u\" \"$h\"",
+    ])
+    .unwrap_or_default();
+    let line = out.lines().next().unwrap_or("").trim();
+    let mut parts = line.split('\t');
+    let u = parts.next().map(str::trim).filter(|s| valid_win_ssh_user(s)).unwrap_or("root").to_owned();
+    let h = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| validate_windows_guest_path(s).is_ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| if u == "root" { "/root".to_owned() } else { format!("/home/{u}") });
+    (u, h)
+}
+
+fn find_windows_editor_cli(editor: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let prog = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    match editor {
+        "code" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\Microsoft VS Code\bin\code.cmd"));
+            }
+            if let Some(ref d) = prog {
+                candidates.push(d.join(r"Microsoft VS Code\bin\code.cmd"));
+            }
+            candidates.push(PathBuf::from("code.cmd"));
+            candidates.push(PathBuf::from("code"));
+        }
+        "cursor" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\cursor\resources\app\bin\cursor.cmd"));
+            }
+            candidates.push(PathBuf::from("cursor.cmd"));
+            candidates.push(PathBuf::from("cursor"));
+        }
+        "windsurf" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\Windsurf\bin\windsurf.cmd"));
+            }
+            candidates.push(PathBuf::from("windsurf.cmd"));
+            candidates.push(PathBuf::from("windsurf"));
+        }
+        "zed" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\Zed\bin\zed.exe"));
+                candidates.push(d.join(r"Programs\Zed\Zed.exe"));
+            }
+            candidates.push(PathBuf::from("zed.exe"));
+            candidates.push(PathBuf::from("zed"));
+        }
+        _ => {}
+    }
+    for cand in candidates {
+        if cand.is_absolute() {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        } else {
+            let mut c = Command::new(&cand);
+            c.arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x08000000);
+            }
+            if c.status().is_ok_and(|s| s.success()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn machine_code_windows(args: &[String]) -> io::Result<()> {
+    let (name, path, editor) = parse_windows_code_args(args)?;
+    let (cid, _) = ensure_machine_running_with(&name, crate::client::request)?;
+    let (guest_user, guest_home) = probe_windows_machine_user_and_home(&cid);
+    let target_path = path.as_deref().unwrap_or(&guest_home);
+    // Verify editor availability and build launch args BEFORE touching %USERPROFILE%\.ssh\config.
+    let bin = find_windows_editor_cli(editor).ok_or_else(|| {
+        io::Error::other(format!(
+            "Editor CLI `{editor}` was not found in PATH or standard install locations. Install it or connect to SSH host {name}.kiri-machine."
+        ))
+    })?;
+    let launch_args = windows_editor_launch_args(editor, &name, &guest_user, target_path)?;
+    machine_ssh_config_windows_inner(&["--enable".to_owned()], true)?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(&launch_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.spawn().map_err(|e| io::Error::other(format!("could not launch {editor}: {e}")))?;
+    println!("Opening {name}:{target_path} in {editor}");
     Ok(())
 }
 
@@ -3161,8 +3441,67 @@ mod tests {
         );
         assert_eq!(
             super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#))).unwrap(),
-            "cid123"
+            ("cid123".to_owned(), false)
         );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.ssh_agent":"1"}}}"#))).unwrap(),
+            ("cid123".to_owned(), true)
+        );
+
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let translated = super::translate_machine_args(
+            &s(&[
+                "machine",
+                "create",
+                "dev",
+                "--mount",
+                r"C:\Users\ada\work:/workspace:ro",
+                r"--mount=\\?\D:\data:/data",
+                "--docker",
+                "--ssh-agent",
+            ]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert_eq!(
+            translated,
+            s(&[
+                "machine",
+                "create",
+                "dev",
+                "--mount",
+                "/mnt/c/Users/ada/work:/workspace:ro",
+                "--mount=/mnt/d/data:/data",
+                "--docker",
+                "--ssh-agent",
+            ])
+        );
+        assert!(super::validate_translated_machine_mounts(&translated).is_ok());
+
+        // Windows drive roots (including C:\ and \\?\C:\) must be rejected after translation.
+        for bad_mount in [r"C:\:/workspace", r"\\?\C:\:/workspace", r"C:\Users:/workspace"] {
+            let bad_args = super::translate_machine_args(
+                &s(&["machine", "create", "dev", "--mount", bad_mount]),
+                r"C:\Users\ada",
+                Some("kiri"),
+            );
+            assert!(
+                super::validate_translated_machine_mounts(&bad_args).is_err(),
+                "must reject Windows root mount {bad_mount:?} -> {bad_args:?}"
+            );
+        }
+
+        assert_eq!(
+            super::parse_windows_code_args(&s(&["dev", "/workspace", "--editor", "cursor"])).unwrap(),
+            ("dev".into(), Some("/workspace".into()), "cursor")
+        );
+        assert!(super::parse_windows_code_args(&s(&["dev", "/workspace/%PATH%"])).is_err());
+        assert!(super::parse_windows_code_args(&s(&["dev", "/workspace&calc"])).is_err());
+        assert_eq!(
+            super::windows_editor_launch_args("zed", "dev", "devuser", "/home/devuser/my app").unwrap(),
+            vec!["ssh://devuser@dev.kiri-machine/home/devuser/my%20app"]
+        );
+        assert!(super::windows_editor_launch_args("zed", "dev", "evil@attacker.com#", "/root").is_err());
     }
 
     #[cfg(windows)]

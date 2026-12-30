@@ -568,4 +568,121 @@ t("machines are separated from Containers and open detail tabs", () => {
   }
 });
 
+// 4. New machine extra mounts, opt-in Docker access, SSH agent forwarding, and multi-editor launcher
+t("workflow essentials: mounts, docker, ssh-agent, and multi-editor menu", () => {
+  newMachine("ubuntu");
+  const dlg = document.querySelector(".dialog.nm");
+  if (!dlg) throw new Error("dialog did not open");
+
+  // Add an extra mount via #n-addmount, edit target, toggle RO, and verify CLI command preview + payload
+  dlg.querySelector("#n-addmount").click();
+  kiri.on({ type: "machinepicked", kind: "dir", path: "/Users/ada/src", fat: false });
+  const tgtIn = dlg.querySelector('[data-mtgt="0"]');
+  if (!tgtIn || tgtIn.value !== "/mnt/src") throw new Error("default mount target mismatch: " + tgtIn?.value);
+  tgtIn.value = "/workspace"; tgtIn.dispatchEvent(new Event("input", { bubbles: true }));
+  const roBox = dlg.querySelector('[data-mro="0"]');
+  roBox.checked = true; roBox.dispatchEvent(new Event("change", { bubbles: true }));
+
+  // Reserved mount targets (/etc, /var/run, /run/kiri-ssh), home collisions, and /tmp with systemd disable Create
+  for (const badTarget of ["/etc", "/var/run", "/run/kiri-ssh", "/Users/ada", "/workspace:ro"]) {
+    tgtIn.value = badTarget; tgtIn.dispatchEvent(new Event("input", { bubbles: true }));
+    if (!dlg.querySelector("#n-go").disabled) throw new Error(`mount target ${badTarget} must disable Create`);
+  }
+  const sysSw = dlg.querySelector("#n-sys");
+  sysSw.checked = true; sysSw.dispatchEvent(new Event("change", { bubbles: true }));
+  tgtIn.value = "/tmp"; tgtIn.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!dlg.querySelector("#n-go").disabled) throw new Error("/tmp with systemd must disable Create");
+  sysSw.checked = false; sysSw.dispatchEvent(new Event("change", { bubbles: true }));
+  tgtIn.value = "/workspace"; tgtIn.dispatchEvent(new Event("input", { bubbles: true }));
+
+  // Forbidden host/drive roots (//, /., C:\Users, \\?\C:\Users) disable Create on every OS
+  for (const badHost of ["//", "/.", "C:\\Users", "\\\\?\\C:\\Users"]) {
+    dlg.querySelector("#n-addmount").click();
+    kiri.on({ type: "machinepicked", kind: "dir", path: badHost, fat: false });
+    if (!dlg.querySelector("#n-go").disabled) throw new Error(`forbidden host root ${badHost} must disable Create`);
+    dlg.querySelector('[data-mrm="1"]').click();
+  }
+  // On non-WSL Unix, a regular drive mounted at /mnt/d is allowed; under WSL, /mnt, /mnt/c, and /mnt/c/Users are blocked
+  if (!WIN) {
+    mach.info.wsl = false;
+    dlg.querySelector("#n-addmount").click();
+    kiri.on({ type: "machinepicked", kind: "dir", path: "/mnt/d", fat: false });
+    if (dlg.querySelector("#n-go").disabled) throw new Error("native non-WSL /mnt/d mount must remain allowed");
+    dlg.querySelector('[data-mrm="1"]').click();
+  }
+  mach.info.wsl = true;
+  for (const badWsl of ["/mnt", "/mnt/c", "/mnt/c/Users"]) {
+    dlg.querySelector("#n-addmount").click();
+    kiri.on({ type: "machinepicked", kind: "dir", path: badWsl, fat: false });
+    if (!dlg.querySelector("#n-go").disabled) throw new Error(`forbidden WSL root ${badWsl} must disable Create`);
+    dlg.querySelector('[data-mrm="1"]').click();
+  }
+  mach.info.wsl = false;
+
+  // Toggle opt-in SSH agent and Docker access
+  const sshSw = dlg.querySelector("#n-sshagent");
+  sshSw.checked = true; sshSw.dispatchEvent(new Event("change", { bubbles: true }));
+  const docSw = dlg.querySelector("#n-docker");
+  docSw.checked = true; docSw.dispatchEvent(new Event("change", { bubbles: true }));
+
+  const cmd = dlg.querySelector("#n-cmd code").textContent;
+  for (const part of ["--mount /Users/ada/src:/workspace:ro", "--docker", "--ssh-agent"]) {
+    if (!cmd.includes(part)) throw new Error(`missing ${part} in ${cmd}`);
+  }
+  const badges = dlg.querySelector("#nm-h-badges").textContent;
+  if (!badges.includes("docker") || !badges.includes("ssh-agent")) {
+    throw new Error("missing docker/ssh-agent hero badges: " + badges);
+  }
+  dlg.querySelector("#n-go").click();
+  const req = sent.findLast((x) => x.cmd === "machinecreate");
+  if (!req || !req.value.docker || !req.value.sshAgent) throw new Error("docker/sshAgent flags missing in machinecreate");
+  eq(req.value.mounts?.length, 1, "mounts count");
+  eq(req.value.mounts[0].target, "/workspace", "mount target");
+  eq(req.value.mounts[0].ro, true, "mount ro");
+  mach.pending.clear();
+
+  // Machine with docker, ssh-agent, and mounts labels renders chips, Overview rows, and detected editors menu
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "mw1",
+        Names: ["/machine-work"],
+        Image: "ubuntu:24.04",
+        State: "running",
+        Status: "Up 5m",
+        Ports: [],
+        Labels: {
+          "dev.kiri.machine": "work",
+          "dev.kiri.machine.distro": "ubuntu",
+          "dev.kiri.machine.home": "local",
+          "dev.kiri.machine.docker": "1",
+          "dev.kiri.machine.ssh_agent": "1",
+          "dev.kiri.machine.mounts": JSON.stringify([{ source: "/Users/ada/src", target: "/workspace", ro: true }]),
+        },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  kiri.on({ type: "machinessh", enabled: true, hasCode: true, editors: ["code", "cursor", "zed"] });
+  openMachine("work", "overview");
+  const headText = document.querySelector(".dhead").textContent;
+  if (!headText.includes("docker") || !headText.includes("ssh-agent") || !headText.includes("1 mount")) {
+    throw new Error("missing workflow chips in header: " + headText);
+  }
+  const ovText = document.getElementById("mbody").textContent;
+  for (const s of ["/Users/ada/src", "/workspace", "/var/run/docker.sock", "host agent forwarded", "kiri machine code work"]) {
+    if (!ovText.includes(s)) throw new Error(`Overview missing ${s}`);
+  }
+  document.querySelector('.dacts [data-m="menu"]').click();
+  const cursorBtn = document.querySelector('.mmenu [data-m="editor"][data-ed="cursor"]');
+  const zedBtn = document.querySelector('.mmenu [data-m="editor"][data-ed="zed"]');
+  if (!cursorBtn || !zedBtn) throw new Error("detected Cursor and Zed menu items missing");
+  cursorBtn.click();
+  const edReq = sent.findLast((x) => x.cmd === "machinessh");
+  if (!edReq || edReq.value.action !== "editor" || edReq.value.editor !== "cursor") {
+    throw new Error("editor click did not send cursor action: " + JSON.stringify(edReq));
+  }
+});
+
 report(R);
