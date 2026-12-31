@@ -4947,8 +4947,10 @@ function addSample(s) {
   drawStats();
 }
 
-/* One sparkline: an area under a 2 px line, scaled 0..max, newest on the right. */
-function spark(values, max, color, dashed = false, fill = true) {
+/* One sparkline: an area under a 2 px line, scaled 0..max, newest on the right.
+   Not `spark`: that is the Images list's sparkle, further down, and a second
+   function of that name would replace this one. */
+function sparkline(values, max, color, dashed = false, fill = true) {
   const n = STATS_KEEP - 1, w = 200, h = 44;
   const pts = values.map((v, i) => [(STATS_KEEP - values.length + i) / n * w, h - 2 - Math.min(1, v / (max || 1)) * (h - 6)]);
   if (!pts.length) return "";
@@ -4969,12 +4971,12 @@ function drawStats() {
     `<div class="scard" data-chart="${key}"><span class="k">${label}${extra}</span><span class="v">${value}</span><span class="sub">${sub}</span>
       <svg viewBox="0 0 200 44" preserveAspectRatio="none" role="img" aria-label="${tr("{label}, last minute", { label })}">${grid}${chart}<line class="hair" x1="0" x2="0" y1="0" y2="44" stroke="var(--muted)" stroke-width="1" vector-effect="non-scaling-stroke" visibility="hidden"/></svg></div>`;
   statsEl.innerHTML = [
-    card("cpu", tr("CPU"), pct(last.cpu), tr("of all {cpus} CPUs · peak {peak}", { cpus: last.cpus, peak: pct(peak("cpu")) }), spark(list.map((s) => s.cpu), cpuMax, "#3D8BFF")),
-    card("mem", tr("Memory"), size(last.mem), tr("of {limit} · peak {peak}", { limit: size(last.limit), peak: size(peak("mem")) }), spark(list.map((s) => s.mem), Math.min(last.limit, peak("mem") * 1.25), "#3D8BFF")),
+    card("cpu", tr("CPU"), pct(last.cpu), tr("of all {cpus} CPUs · peak {peak}", { cpus: last.cpus, peak: pct(peak("cpu")) }), sparkline(list.map((s) => s.cpu), cpuMax, "#3D8BFF")),
+    card("mem", tr("Memory"), size(last.mem), tr("of {limit} · peak {peak}", { limit: size(last.limit), peak: size(peak("mem")) }), sparkline(list.map((s) => s.mem), Math.min(last.limit, peak("mem") * 1.25), "#3D8BFF")),
     card("net", tr("Network"), `↓ ${rate(last.rxr)} · ↑ ${rate(last.txr)}`, tr("total ↓ {rx} · ↑ {tx}", { rx: size(last.rx), tx: size(last.tx) }),
-      spark(list.map((s) => s.rxr), netMax, SERIES.rx) + spark(list.map((s) => s.txr), netMax, SERIES.tx, true, false),
+      sparkline(list.map((s) => s.rxr), netMax, SERIES.rx) + sparkline(list.map((s) => s.txr), netMax, SERIES.tx, true, false),
       `<span class="key"><i style="background:${SERIES.rx}"></i>${tr("in")}</span><span class="key"><i style="background:${SERIES.tx}"></i>${tr("out")}</span>`),
-    card("pids", tr("Processes"), `${last.pids}`, tr("disk read {read} · write {write}", { read: size(last.read), write: size(last.write) }), spark(list.map((s) => s.pids), Math.max(4, peak("pids") * 1.25), "#3D8BFF")),
+    card("pids", tr("Processes"), `${last.pids}`, tr("disk read {read} · write {write}", { read: size(last.read), write: size(last.write) }), sparkline(list.map((s) => s.pids), Math.max(4, peak("pids") * 1.25), "#3D8BFF")),
   ].join("");
 }
 
