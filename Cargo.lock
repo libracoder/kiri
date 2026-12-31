@@ -1359,6 +1359,7 @@ name = "kiri-win"
 version = "0.0.0"
 dependencies = [
  "embed-resource",
+ "flate2",
  "kiri-share-proto",
  "libc",
  "rcgen 0.14.10",

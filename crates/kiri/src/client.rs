@@ -480,6 +480,273 @@ fn answer(s: impl Read) -> io::Result<Response> {
     Ok(Response { status, body })
 }
 
+/// A GET whose response body is streamed directly into `on_body` without
+/// buffering the entire payload in memory (used by `kiri machine export`).
+/// Rejects truncated chunked or Content-Length bodies with `UnexpectedEof`.
+#[cfg(unix)]
+pub fn get_stream(path: &str, on_body: impl FnOnce(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
+    line_safe(path, "path")?;
+    let mut s = connect(None)?;
+    let op = op_header();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{op}\r\n").as_bytes())?;
+    read_stream_response(s, on_body)
+}
+
+#[cfg(windows)]
+pub fn get_stream(path: &str, on_body: impl FnOnce(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
+    line_safe(path, "path")?;
+    let mut s = WinPipe::open(&pipe())?;
+    let op = op_header();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{op}\r\n").as_bytes())?;
+    s.flush()?;
+    read_stream_response(s, on_body)
+}
+
+fn read_stream_response(s: impl Read, on_body: impl FnOnce(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
+    let mut r = BufReader::with_capacity(64 << 10, s);
+    let (status, len, chunked) = head(&mut r)?;
+    if !(200..300).contains(&status) {
+        let mut body = Vec::new();
+        if status != 204 && status != 304 {
+            if chunked {
+                body = read_chunked_capped(&mut r, 64 << 10);
+            } else if let Some(n) = len {
+                let take = n.min(64 << 10);
+                let _ = r.take(take as u64).read_to_end(&mut body);
+            } else {
+                let _ = r.take(64 << 10).read_to_end(&mut body);
+            }
+        }
+        return Err(io::Error::other(Response { status, body }.error()));
+    }
+    if chunked {
+        let mut cr = ChunkedReader::new(&mut r);
+        on_body(&mut cr)?;
+        // Drain any remaining bytes up to the terminating 0-chunk so a premature
+        // EOF from the daemon is never silently accepted.
+        if !cr.done {
+            io::copy(&mut cr, &mut io::sink())?;
+        }
+        Ok(())
+    } else if let Some(n) = len {
+        let mut er = ExactReader { inner: &mut r, remaining: n as u64 };
+        on_body(&mut er)?;
+        if er.remaining > 0 {
+            io::copy(&mut er, &mut io::sink())?;
+        }
+        Ok(())
+    } else {
+        on_body(&mut r)
+    }
+}
+
+struct ExactReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max = buf.len().min(self.remaining as usize);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated response body"));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Validates RFC 9112 `chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`
+/// starting right after the first `;`.
+fn valid_chunk_ext(b: &[u8]) -> bool {
+    let mut i = 0;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < b.len() && is_tchar(b[i]) {
+            i += 1;
+        }
+        if i == name_start {
+            return false;
+        }
+        let mut ws = i;
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i >= b.len() {
+                return false;
+            }
+            if b[i] == b'"' {
+                i += 1;
+                let mut closed = false;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 1;
+                        if i >= b.len() || !(b[i] == b'\t' || (0x20..=0x7e).contains(&b[i]) || b[i] >= 0x80) {
+                            return false;
+                        }
+                        i += 1;
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if b[i] == b'\t' || b[i] == b' ' || (0x21..=0x7e).contains(&b[i]) || b[i] >= 0x80 {
+                        i += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            } else {
+                let val_start = i;
+                while i < b.len() && is_tchar(b[i]) {
+                    i += 1;
+                }
+                if i == val_start {
+                    return false;
+                }
+            }
+            ws = i;
+            while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+        if i == b.len() {
+            // Trailing BWS without a following `;` is invalid per RFC 9112.
+            return i == ws;
+        }
+        if b[i] != b';' {
+            return false;
+        }
+        i += 1;
+    }
+}
+
+struct ChunkedReader<R> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> ChunkedReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, remaining: 0, done: false }
+    }
+
+    fn read_crlf(&mut self) -> io::Result<()> {
+        let mut crlf = [0u8; 2];
+        self.inner.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk terminator"));
+        }
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        const MAX_CHUNK_LINE: u64 = 128;
+        const MAX_TRAILER_LINES: usize = 64;
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut line = Vec::new();
+            let n_read = (&mut self.inner).take(MAX_CHUNK_LINE).read_until(b'\n', &mut line)?;
+            if n_read == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked stream"));
+            }
+            if !line.ends_with(b"\r\n") {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk header terminator"));
+            }
+            let raw_head = &line[..line.len() - 2];
+            let (hex_bytes, ext_bytes) = match raw_head.iter().position(|&b| b == b';') {
+                Some(semi) => {
+                    let mut h = &raw_head[..semi];
+                    while let Some(&last) = h.last() {
+                        if matches!(last, b' ' | b'\t') {
+                            h = &h[..h.len() - 1];
+                        } else {
+                            break;
+                        }
+                    }
+                    (h, Some(&raw_head[semi + 1..]))
+                }
+                None => (raw_head, None),
+            };
+            if hex_bytes.is_empty() || !hex_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"));
+            }
+            if let Some(ext) = ext_bytes
+                && !valid_chunk_ext(ext)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed chunk extension"));
+            }
+            let hex = std::str::from_utf8(hex_bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            let size = usize::from_str_radix(hex, 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            if size == 0 {
+                // Consume optional trailer lines through the required final CRLF.
+                for _ in 0..=MAX_TRAILER_LINES {
+                    let mut trailer = String::new();
+                    let t = (&mut self.inner).take(1024).read_line(&mut trailer)?;
+                    if t == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked trailer"));
+                    }
+                    if !trailer.ends_with("\r\n") {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunked trailer line"));
+                    }
+                    if trailer == "\r\n" {
+                        self.done = true;
+                        return Ok(0);
+                    }
+                    let header_line = &trailer[..trailer.len() - 2];
+                    let Some((field_name, _)) = header_line.split_once(':') else {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed chunked trailer header"));
+                    };
+                    if field_name.is_empty()
+                        || !field_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                    {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunked trailer field name"));
+                    }
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "too many chunked trailer lines"));
+            }
+            self.remaining = size;
+        }
+        let take = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..take])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk payload"));
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            self.read_crlf()?;
+        }
+        Ok(n)
+    }
+}
+
 /// A POST whose body `write` streams, chunked, so its length need not be
 /// known first: `kiri import`'s copy of a container's writable layer. A
 /// body `write` gives up on is never ended, so the daemon sees it cut
@@ -1711,5 +1978,84 @@ mod tests {
         server2.join().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_response_decodes_chunked_and_rejects_truncation() {
+        let ok_resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut got = Vec::new();
+        super::read_stream_response(&ok_resp[..], |r| {
+            r.read_to_end(&mut got)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, b"hello world");
+
+        let trunc = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
+        let err = super::read_stream_response(&trunc[..], |r| {
+            let mut b = Vec::new();
+            r.read_to_end(&mut b)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let missing_zero = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+        let err = super::read_stream_response(&missing_zero[..], |r| {
+            let mut b = Vec::new();
+            r.read_to_end(&mut b)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let exact_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello";
+        let err = super::read_stream_response(&exact_trunc[..], |r| {
+            let mut b = Vec::new();
+            r.read_to_end(&mut b)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let err_resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 27\r\n\r\n{\"message\":\"no such thing\"}";
+        let err = super::read_stream_response(&err_resp[..], |_| panic!("must not call body on error")).unwrap_err();
+        assert_eq!(err.to_string(), "no such thing");
+
+        // Strict RFC 9112 chunked parsing: reject +hex, bare LF, malformed chunk ext,
+        // trailer without colon, truncated 0-chunk, and truncated trailer.
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;=bad\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=x \r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a \r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nBadTrailerNoColon\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Check: 1"[..],
+        ] {
+            let res = super::read_stream_response(bad, |r| {
+                let mut b = Vec::new();
+                r.read_to_end(&mut b)?;
+                Ok(())
+            });
+            assert!(res.is_err(), "must reject malformed/truncated chunked response");
+        }
+        for ok_ext in [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"x;;y\";flag\r\nhello\r\n0\r\nX-Ok: 1\r\n\r\n".as_bytes(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"café\"\r\nhello\r\n0\r\n\r\n".as_bytes(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"caf\xe9\"\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let mut got2 = Vec::new();
+            super::read_stream_response(ok_ext, |r| {
+                r.read_to_end(&mut got2)?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got2, b"hello");
+        }
     }
 }

@@ -695,10 +695,11 @@ pub(super) fn pick_image_file(title: &str, done: impl FnOnce(Option<std::path::P
         let parent = WINDOW.with(|v| v.borrow().clone());
         let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Open, None, None);
         let archives = gtk::FileFilter::new();
-        archives.set_name(Some("Image archives (*.tar, *.tar.gz, *.tgz)"));
+        archives.set_name(Some("Image archives (*.tar, *.tar.gz, *.tgz, *.tar.zst)"));
         archives.add_pattern("*.tar");
         archives.add_pattern("*.tar.gz");
         archives.add_pattern("*.tgz");
+        archives.add_pattern("*.tar.zst");
         dialog.add_filter(archives);
         let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
         dialog.destroy();
@@ -720,6 +721,27 @@ pub(super) fn pick_script_file(title: &str, done: impl FnOnce(Option<std::path::
         all.add_pattern("*");
         dialog.add_filter(sh);
         dialog.add_filter(all);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
+/// Machine Export: GTK's save dialog for choosing a `.tar` or `.tar.gz` output path.
+pub(super) fn pick_save_file(title: &str, default_name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    let default_name = default_name.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Save, None, None);
+        dialog.set_do_overwrite_confirmation(true);
+        dialog.set_current_name(&default_name);
+        let archives = gtk::FileFilter::new();
+        archives.set_name(Some("Machine archives (*.tar.gz, *.tar)"));
+        archives.add_pattern("*.tar.gz");
+        archives.add_pattern("*.tgz");
+        archives.add_pattern("*.tar");
+        dialog.add_filter(archives);
         let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
         dialog.destroy();
         done(picked);

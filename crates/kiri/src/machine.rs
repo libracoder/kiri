@@ -30,9 +30,13 @@ pub(crate) const LABEL_STORAGE: &str = "dev.kiri.machine.storage";
 pub(crate) const LABEL_MOUNTS: &str = "dev.kiri.machine.mounts";
 pub(crate) const LABEL_DOCKER: &str = "dev.kiri.machine.docker";
 pub(crate) const LABEL_SSH_AGENT: &str = "dev.kiri.machine.ssh_agent";
+pub(crate) const LABEL_SNAP: &str = "dev.kiri.machine.snapshot";
+pub(crate) const LABEL_SNAP_MACHINE: &str = "dev.kiri.machine.snapshot.machine";
 
 const DOCKER_SOCK: &str = "/var/run/docker.sock";
 const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
+const SNAP_REPO_PREFIX: &str = "kiri-machine-snap/";
+const BASE_REPO_PREFIX: &str = "kiri-machine-base/";
 
 /// `kiri machine create NAME --distro ubuntu` picks one of these.
 pub(crate) const DISTROS: [(&str, &str); 7] = [
@@ -50,7 +54,56 @@ pub(crate) fn container(name: &str) -> String {
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub(crate) fn valid_snapshot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Lowercase, mathematically injective, OCI-valid image repository slug for a
+/// machine name. Plain lowercase names not ending in `-` map 1:1; names with
+/// uppercase letters or trailing `-` use `x_<hex>` (where `_` is forbidden by
+/// `valid_name` and valid in OCI repo names), guaranteeing zero collisions for
+/// any two distinct machine names and a valid `[a-z0-9]` final character.
+pub(crate) fn machine_repo_slug(name: &str) -> String {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) || name.ends_with('-') {
+        let mut out = String::with_capacity(2 + name.len() * 2);
+        out.push_str("x_");
+        for b in name.bytes() {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    } else {
+        name.to_owned()
+    }
+}
+
+pub(crate) fn snapshot_repo(machine: &str) -> String {
+    format!("{SNAP_REPO_PREFIX}{}", machine_repo_slug(machine))
+}
+
+pub(crate) fn base_repo(machine: &str) -> String {
+    format!("{BASE_REPO_PREFIX}{}", machine_repo_slug(machine))
+}
+
+pub(crate) fn snapshot_ref(machine: &str, snap: &str) -> String {
+    format!("{}:{snap}", snapshot_repo(machine))
+}
+
+fn unique_tag_suffix() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{:x}-{:x}-{}", std::process::id(), nanos, n)
 }
 
 fn ok(r: io::Result<client::Response>) -> io::Result<client::Response> {
@@ -58,7 +111,7 @@ fn ok(r: io::Result<client::Response>) -> io::Result<client::Response> {
     if r.ok() { Ok(r) } else { Err(io::Error::other(r.error())) }
 }
 
-pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start | stop | restart | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | ssh-config [--enable|--disable|--status] | delete NAME";
+pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME";
 
 /// Where a machine's user home directory lives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -144,7 +197,36 @@ pub(crate) struct CreateOptions {
     pub arch: Option<String>,
     pub setup: Option<String>,
     pub auto_start: bool,
+    pub autoports_off: bool,
     pub explicit_image: bool,
+}
+
+/// Optional overrides for `kiri machine clone SRC DST`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct CloneOverrides {
+    pub home: Option<HomeMode>,
+    pub cpus: Option<f64>,
+    pub memory_mb: Option<u64>,
+    pub storage_mb: Option<u64>,
+}
+
+/// Parsed subcommand for `kiri machine snapshot ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SnapshotCmd {
+    Create { name: String, snap: String, force: bool },
+    List { name: String, json: bool },
+    Restore { name: String, snap: String },
+    Remove { name: String, snap: String },
+}
+
+/// One listed snapshot of a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotInfo {
+    pub name: String,
+    pub created: i64,
+    pub size: u64,
+    pub id: String,
+    pub reference: String,
 }
 
 /// Options for live-updating a machine (without a restart).
@@ -674,6 +756,279 @@ fn validate_machine_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_snapshot_name(snap: &str) -> io::Result<()> {
+    if !valid_snapshot_name(snap) {
+        return Err(io::Error::other(
+            "a snapshot name must start with a letter or digit and use only letters, digits, dots, underscores and dashes (max 64 chars)",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_clone_args(args: &[String]) -> io::Result<(String, String, CloneOverrides)> {
+    let mut src: Option<String> = None;
+    let mut dst: Option<String> = None;
+    let mut ov = CloneOverrides::default();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next_val = |flag: &str, idx: &mut usize| -> io::Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .cloned()
+                .ok_or_else(|| io::Error::other(format!("{flag} needs a value\n{USAGE}")))
+        };
+        let eq_val = |flag: &str, v: &str| -> io::Result<String> {
+            if v.is_empty() || v.starts_with('-') {
+                return Err(io::Error::other(format!("{flag} needs a value\n{USAGE}")));
+            }
+            Ok(v.to_owned())
+        };
+        if a == "--home" {
+            ov.home = Some(parse_home_mode(&next_val("--home", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--home=") {
+            ov.home = Some(parse_home_mode(&eq_val("--home", v)?)?);
+        } else if a == "--cpus" {
+            ov.cpus = Some(parse_cpus(&next_val("--cpus", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--cpus=") {
+            ov.cpus = Some(parse_cpus(&eq_val("--cpus", v)?)?);
+        } else if a == "--memory" {
+            ov.memory_mb = Some(parse_memory_mb(&next_val("--memory", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--memory=") {
+            ov.memory_mb = Some(parse_memory_mb(&eq_val("--memory", v)?)?);
+        } else if a == "--storage" {
+            ov.storage_mb = Some(parse_storage_mb(&next_val("--storage", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--storage=") {
+            ov.storage_mb = Some(parse_storage_mb(&eq_val("--storage", v)?)?);
+        } else if a.starts_with('-') {
+            return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+        } else if src.is_none() {
+            src = Some(a.to_owned());
+        } else if dst.is_none() {
+            dst = Some(a.to_owned());
+        } else {
+            return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+        }
+        i += 1;
+    }
+    let src = src.ok_or_else(|| io::Error::other(format!("usage: kiri machine clone SRC DST\n{USAGE}")))?;
+    let dst = dst.ok_or_else(|| io::Error::other(format!("usage: kiri machine clone SRC DST\n{USAGE}")))?;
+    validate_machine_name(&src)?;
+    validate_machine_name(&dst)?;
+    if src == dst {
+        return Err(io::Error::other("source and destination machine names must be different"));
+    }
+    Ok((src, dst, ov))
+}
+
+fn parse_snapshot_args(args: &[String]) -> io::Result<SnapshotCmd> {
+    let sub = args.get(1).map(String::as_str).unwrap_or_default();
+    match sub {
+        "create" => {
+            let mut name: Option<String> = None;
+            let mut snap: Option<String> = None;
+            let mut force = false;
+            for a in &args[2..] {
+                if a == "--force" || a == "-f" {
+                    force = true;
+                } else if a.starts_with('-') {
+                    return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+                } else if name.is_none() {
+                    name = Some(a.clone());
+                } else if snap.is_none() {
+                    snap = Some(a.clone());
+                } else {
+                    return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+                }
+            }
+            let name = name.ok_or_else(|| io::Error::other("usage: kiri machine snapshot create NAME SNAP [--force]"))?;
+            let snap = snap.ok_or_else(|| io::Error::other("usage: kiri machine snapshot create NAME SNAP [--force]"))?;
+            validate_machine_name(&name)?;
+            validate_snapshot_name(&snap)?;
+            Ok(SnapshotCmd::Create { name, snap, force })
+        }
+        "list" | "ls" => {
+            let mut name: Option<String> = None;
+            let mut json = false;
+            for a in &args[2..] {
+                if a == "--json" {
+                    json = true;
+                } else if a.starts_with('-') {
+                    return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+                } else if name.is_none() {
+                    name = Some(a.clone());
+                } else {
+                    return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+                }
+            }
+            let name = name.ok_or_else(|| io::Error::other("usage: kiri machine snapshot list NAME [--json]"))?;
+            validate_machine_name(&name)?;
+            Ok(SnapshotCmd::List { name, json })
+        }
+        "restore" => {
+            let mut name: Option<String> = None;
+            let mut snap: Option<String> = None;
+            for a in &args[2..] {
+                if a.starts_with('-') {
+                    return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+                } else if name.is_none() {
+                    name = Some(a.clone());
+                } else if snap.is_none() {
+                    snap = Some(a.clone());
+                } else {
+                    return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+                }
+            }
+            let name = name.ok_or_else(|| io::Error::other("usage: kiri machine snapshot restore NAME SNAP"))?;
+            let snap = snap.ok_or_else(|| io::Error::other("usage: kiri machine snapshot restore NAME SNAP"))?;
+            validate_machine_name(&name)?;
+            validate_snapshot_name(&snap)?;
+            Ok(SnapshotCmd::Restore { name, snap })
+        }
+        "rm" | "delete" => {
+            let mut name: Option<String> = None;
+            let mut snap: Option<String> = None;
+            for a in &args[2..] {
+                if a.starts_with('-') {
+                    return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+                } else if name.is_none() {
+                    name = Some(a.clone());
+                } else if snap.is_none() {
+                    snap = Some(a.clone());
+                } else {
+                    return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+                }
+            }
+            let name = name.ok_or_else(|| io::Error::other("usage: kiri machine snapshot rm NAME SNAP"))?;
+            let snap = snap.ok_or_else(|| io::Error::other("usage: kiri machine snapshot rm NAME SNAP"))?;
+            validate_machine_name(&name)?;
+            validate_snapshot_name(&snap)?;
+            Ok(SnapshotCmd::Remove { name, snap })
+        }
+        _ => Err(io::Error::other(format!(
+            "usage: kiri machine snapshot create NAME SNAP [--force] | list NAME [--json] | restore NAME SNAP | rm NAME SNAP\n{USAGE}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportFormat {
+    Tar,
+    TarGz,
+}
+
+pub(crate) fn export_format_for(path: &Path) -> io::Result<ExportFormat> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Ok(ExportFormat::TarGz)
+    } else if lower.ends_with(".tar") {
+        Ok(ExportFormat::Tar)
+    } else {
+        Err(io::Error::other("export path must end with .tar, .tar.gz, or .tgz"))
+    }
+}
+
+fn parse_export_args(args: &[String]) -> io::Result<(String, std::path::PathBuf, ExportFormat)> {
+    let mut name: Option<String> = None;
+    let mut out: Option<String> = None;
+    for a in &args[1..] {
+        if a.starts_with('-') {
+            return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+        } else if name.is_none() {
+            name = Some(a.clone());
+        } else if out.is_none() {
+            out = Some(a.clone());
+        } else {
+            return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+        }
+    }
+    let name = name.ok_or_else(|| io::Error::other("usage: kiri machine export NAME OUT.tar[.gz]"))?;
+    let out = out.ok_or_else(|| io::Error::other("usage: kiri machine export NAME OUT.tar[.gz]"))?;
+    validate_machine_name(&name)?;
+    if out.trim().is_empty() {
+        return Err(io::Error::other("export path cannot be empty"));
+    }
+    let path = std::path::PathBuf::from(&out);
+    let fmt = export_format_for(&path)?;
+    Ok((name, path, fmt))
+}
+
+fn parse_import_args(args: &[String]) -> io::Result<(String, std::path::PathBuf, CreateOptions)> {
+    let mut name: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut opts = CreateOptions { auto_start: true, distro: Some("custom".to_owned()), explicit_image: true, ..CreateOptions::default() };
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next_val = |flag: &str, idx: &mut usize| -> io::Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .cloned()
+                .ok_or_else(|| io::Error::other(format!("{flag} needs a value\n{USAGE}")))
+        };
+        let eq_val = |flag: &str, v: &str| -> io::Result<String> {
+            if v.is_empty() || v.starts_with('-') {
+                return Err(io::Error::other(format!("{flag} needs a value\n{USAGE}")));
+            }
+            Ok(v.to_owned())
+        };
+        if a == "--systemd" {
+            opts.systemd = true;
+        } else if a == "--docker" {
+            opts.docker = true;
+        } else if a == "--ssh-agent" {
+            opts.ssh_agent = true;
+        } else if a == "--home" {
+            opts.home = parse_home_mode(&next_val("--home", &mut i)?)?;
+        } else if let Some(v) = a.strip_prefix("--home=") {
+            opts.home = parse_home_mode(&eq_val("--home", v)?)?;
+        } else if a == "--folder" {
+            opts.folder = Some(next_val("--folder", &mut i)?);
+        } else if let Some(v) = a.strip_prefix("--folder=") {
+            opts.folder = Some(eq_val("--folder", v)?);
+        } else if a == "--mount" {
+            opts.mounts.push(parse_mount_spec(&next_val("--mount", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--mount=") {
+            opts.mounts.push(parse_mount_spec(&eq_val("--mount", v)?)?);
+        } else if a == "--cpus" {
+            opts.cpus = Some(parse_cpus(&next_val("--cpus", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--cpus=") {
+            opts.cpus = Some(parse_cpus(&eq_val("--cpus", v)?)?);
+        } else if a == "--memory" {
+            opts.memory_mb = Some(parse_memory_mb(&next_val("--memory", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--memory=") {
+            opts.memory_mb = Some(parse_memory_mb(&eq_val("--memory", v)?)?);
+        } else if a == "--storage" {
+            opts.storage_mb = Some(parse_storage_mb(&next_val("--storage", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--storage=") {
+            opts.storage_mb = Some(parse_storage_mb(&eq_val("--storage", v)?)?);
+        } else if a == "--arch" {
+            opts.arch = Some(next_val("--arch", &mut i)?);
+        } else if let Some(v) = a.strip_prefix("--arch=") {
+            opts.arch = Some(eq_val("--arch", v)?);
+        } else if a == "--setup" {
+            opts.setup = Some(next_val("--setup", &mut i)?);
+        } else if let Some(v) = a.strip_prefix("--setup=") {
+            opts.setup = Some(eq_val("--setup", v)?);
+        } else if a.starts_with('-') {
+            return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
+        } else if name.is_none() {
+            name = Some(a.to_owned());
+        } else if file.is_none() {
+            file = Some(a.to_owned());
+        } else {
+            return Err(io::Error::other(format!("unexpected argument {a:?}\n{USAGE}")));
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| io::Error::other("usage: kiri machine import NAME IN.tar[.gz|.zst]"))?;
+    let file = file.ok_or_else(|| io::Error::other("usage: kiri machine import NAME IN.tar[.gz|.zst]"))?;
+    validate_machine_name(&name)?;
+    Ok((name, std::path::PathBuf::from(file), opts))
+}
+
 fn validate_username(user: &str) -> io::Result<()> {
     if user.is_empty()
         || user == "."
@@ -726,10 +1081,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
     if args[0] == "ssh-config" {
         return ssh_config_cli(&args[1..]);
     }
-    // Validate create/update/code flags and machine names before checking daemon connectivity.
+    // Validate create/update/code/clone/snapshot/export/import flags before checking daemon connectivity.
     let parsed_create = if args[0] == "create" { Some(parse_create_args(args)?) } else { None };
     let parsed_update = if args[0] == "update" { Some(parse_update_args(args)?) } else { None };
     let parsed_code = if args[0] == "code" { Some(parse_code_args(args)?) } else { None };
+    let parsed_clone = if args[0] == "clone" { Some(parse_clone_args(args)?) } else { None };
+    let parsed_snapshot = if args[0] == "snapshot" { Some(parse_snapshot_args(args)?) } else { None };
+    let parsed_export = if args[0] == "export" { Some(parse_export_args(args)?) } else { None };
+    let parsed_import = if args[0] == "import" { Some(parse_import_args(args)?) } else { None };
     let name = args.get(1).map(String::as_str).unwrap_or_default();
     let need_name = || {
         if name.is_empty() || name.starts_with('-') {
@@ -740,6 +1099,15 @@ pub fn run(args: &[String]) -> io::Result<()> {
     };
     if matches!(args.first().map(String::as_str), Some("shell" | "start" | "stop" | "restart" | "delete" | "rm")) {
         need_name()?;
+    }
+    if matches!(args.first().map(String::as_str), Some("start" | "stop" | "restart" | "delete" | "rm")) && args.len() > 2 {
+        let extra = &args[2];
+        if matches!(args[0].as_str(), "delete" | "rm") {
+            return Err(io::Error::other(format!(
+                "unexpected argument {extra:?} (to delete a snapshot, use: kiri machine snapshot rm NAME SNAP)"
+            )));
+        }
+        return Err(io::Error::other(format!("unexpected argument {extra:?}\n{USAGE}")));
     }
     if !client::alive() {
         return Err(io::Error::other("kiri daemon is not running: open Kiri.app or run `kiri daemon`"));
@@ -756,6 +1124,22 @@ pub fn run(args: &[String]) -> io::Result<()> {
         Some("code") => {
             let (name, path, editor) = parsed_code.expect("parsed above");
             code_open(&name, path.as_deref(), editor)
+        }
+        Some("clone") => {
+            let (src, dst, ov) = parsed_clone.expect("parsed above");
+            clone_cli(&src, &dst, &ov)
+        }
+        Some("snapshot") => {
+            let cmd = parsed_snapshot.expect("parsed above");
+            snapshot_cli(cmd)
+        }
+        Some("export") => {
+            let (name, out, fmt) = parsed_export.expect("parsed above");
+            export_cli(&name, &out, fmt)
+        }
+        Some("import") => {
+            let (name, file, opts) = parsed_import.expect("parsed above");
+            import_cli(&name, &file, &opts)
         }
         Some("list" | "ls") => list(args.iter().any(|a| a == "--json")),
         Some("shell") => {
@@ -777,6 +1161,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
         }
         Some("delete" | "rm") => {
             delete_with(name, client::request)?;
+            let _ = cleanup_machine_images_with(name, client::request);
             let _ = sync_ssh_config_if_enabled();
             println!("deleted machine {name}");
             Ok(())
@@ -1031,9 +1416,11 @@ pub(crate) fn load_image_file(path: &Path, machine_name: &str, arch: Option<&str
     if !load_err.contains("not an image archive: no manifest.json or index.json") {
         return Err(io::Error::other(format!("could not load image archive: {load_err}")));
     }
-    // Not a docker-save archive: import as an exported rootfs tarball.
-    let repo = format!("kiri-machine-{}", machine_name.to_ascii_lowercase());
-    let mut import_path = format!("/images/create?fromSrc=-&repo={}&tag=imported", urlish(&repo));
+    // Not a docker-save archive: import as an exported rootfs tarball under the
+    // machine's managed base repo so deleting the machine cleans it up cleanly.
+    let repo = base_repo(machine_name);
+    let tag = format!("imported-{}", unique_tag_suffix());
+    let mut import_path = format!("/images/create?fromSrc=-&repo={}&tag={}", urlish(&repo), urlish(&tag));
     if let Some(a) = arch.filter(|a| !a.is_empty()) {
         let plat = if a.contains('/') { a.to_owned() } else { format!("linux/{a}") };
         import_path.push_str(&format!("&platform={}", urlish(&plat)));
@@ -1044,7 +1431,7 @@ pub(crate) fn load_image_file(path: &Path, machine_name: &str, arch: Option<&str
         Ok(())
     })?;
     if imported.ok() {
-        return Ok(format!("{repo}:imported"));
+        return Ok(format!("{repo}:{tag}"));
     }
     Err(io::Error::other(format!(
         "{} could not be imported as a root filesystem: {}",
@@ -1250,14 +1637,14 @@ if [ "$wantsys" = "1" ]; then
   fi
   for i in /lib/systemd/systemd /usr/lib/systemd/systemd; do
     if [ -x "$i" ]; then
-      touch /run/kiri-ready
+      printf '%s\n' "${11:-ready}" > /run/kiri-ready
       exec "$i"
     fi
   done
   echo 'no systemd for this distro' >&2
   exit 1
 fi
-touch /run/kiri-ready
+printf '%s\n' "${11:-ready}" > /run/kiri-ready
 trap 'exit 0' TERM INT
 while :; do sleep 3600 & wait $!; done"#;
     // For Host and Local home modes, bind only the current user's host home
@@ -1340,7 +1727,7 @@ while :; do sleep 3600 & wait $!; done"#;
     {
         labels.insert(LABEL_ARCH.to_owned(), arch.trim().into());
     }
-    labels.insert(LABEL_AUTOPORTS.to_owned(), "on".into());
+    labels.insert(LABEL_AUTOPORTS.to_owned(), if opts.autoports_off { "off" } else { "on" }.into());
     if let Some(mb) = opts.storage_mb
         && checked_storage_bytes(mb).is_ok()
     {
@@ -1412,6 +1799,65 @@ pub(crate) fn create_container_path(name: &str, arch: Option<&str>) -> String {
 
 pub(crate) const WAIT_USER_CMD: &str = "for i in $(seq 1800); do [ -f /run/kiri-ready ] && [ -s /etc/sudoers.d/kiri ] && id -u \"$(cut -d' ' -f1 /etc/sudoers.d/kiri)\" >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1";
 
+fn wait_user_cmd(boot_token: Option<&str>) -> String {
+    match boot_token {
+        Some(tok) if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) => format!(
+            "for i in $(seq 1800); do [ \"$(cat /run/kiri-ready 2>/dev/null)\" = \"{tok}\" ] && [ -s /etc/sudoers.d/kiri ] && id -u \"$(cut -d' ' -f1 /etc/sudoers.d/kiri)\" >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1"
+        ),
+        _ => WAIT_USER_CMD.to_owned(),
+    }
+}
+
+/// Reconstructs `CreateOptions` from a container inspect JSON payload so
+/// `clone` and `snapshot restore` faithfully preserve all machine settings.
+pub(crate) fn opts_from_inspect(info: &serde_json::Value) -> CreateOptions {
+    let labels = &info["Config"]["Labels"];
+    let hc = &info["HostConfig"];
+    let distro = labels[LABEL_DISTRO].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let home = match labels[LABEL_HOME].as_str() {
+        Some("local") => HomeMode::Local,
+        Some("host") | None => HomeMode::Host,
+        Some(dir) if !dir.is_empty() => HomeMode::Folder(dir.to_owned()),
+        _ => HomeMode::Host,
+    };
+    let folder = labels[LABEL_FOLDER].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let mounts: Vec<ExtraMount> = labels[LABEL_MOUNTS]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| {
+                    let source = v["source"].as_str()?.to_owned();
+                    let target = v["target"].as_str()?.to_owned();
+                    let read_only = v["ro"] == true;
+                    Some(ExtraMount { source, target, read_only })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let cpus = hc["NanoCpus"].as_i64().filter(|&n| n > 0).map(|n| ((n as f64 / 1_000_000_000.0) * 100.0).round() / 100.0);
+    let memory_mb = hc["Memory"].as_u64().filter(|&b| b > 0).map(|b| b / (1024 * 1024));
+    let storage_mb = labels[LABEL_STORAGE].as_str().and_then(|s| s.parse::<u64>().ok()).filter(|&m| m >= 64);
+    let auto_start = hc["RestartPolicy"]["Name"].as_str().is_none_or(|n| n != "no");
+    CreateOptions {
+        distro,
+        systemd: labels[LABEL_SYSTEMD].as_str() == Some("1"),
+        docker: labels[LABEL_DOCKER].as_str() == Some("1"),
+        ssh_agent: labels[LABEL_SSH_AGENT].as_str() == Some("1"),
+        home,
+        folder,
+        mounts,
+        cpus,
+        memory_mb,
+        storage_mb,
+        arch: labels[LABEL_ARCH].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+        setup: None,
+        auto_start,
+        autoports_off: labels[LABEL_AUTOPORTS].as_str() == Some("off"),
+        explicit_image: false,
+    }
+}
+
 /// Decodes Docker's multiplexed container log frames (or plain text) into a
 /// compact tail snippet for diagnostics when machine setup fails.
 fn decode_log_tail(raw: &[u8]) -> String {
@@ -1437,9 +1883,9 @@ fn create_with<Req, Exec, OnPull>(
     name: &str,
     pick: &str,
     opts: &CreateOptions,
-    (user, uid, gid): (&str, u32, u32),
-    mut req: Req,
-    mut exec: Exec,
+    user_info: (&str, u32, u32),
+    req: Req,
+    exec: Exec,
     on_pull: OnPull,
 ) -> io::Result<(String, String)>
 where
@@ -1447,15 +1893,40 @@ where
     Exec: FnMut(&str, &[&str]) -> io::Result<(i64, String)>,
     OnPull: FnMut(&str),
 {
-    validate_machine_name(name)?;
-    validate_username(user)?;
+    create_with_boot_token(name, pick, opts, user_info, None, req, exec, on_pull)
+}
+
+/// Converts a Windows drive path (`C:\Users\ada` or `\\?\C:\Users\ada`) to a
+/// WSL `/mnt/<drive>/...` path when running inside WSL so machines created from
+/// the Windows desktop UI can be cloned or restored from the Windows CLI.
+fn maybe_win_path_to_wsl(raw: &str, wsl: bool) -> String {
+    if !wsl {
+        return raw.to_owned();
+    }
+    let body = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let b = body.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let drive = (b[0] as char).to_ascii_lowercase();
+        let rest = body[2..].replace('\\', "/");
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            return format!("/mnt/{drive}");
+        }
+        return format!("/mnt/{drive}/{rest}");
+    }
+    raw.to_owned()
+}
+
+fn validate_and_resolve_create_opts(opts: &CreateOptions, user: &str, pick: &str) -> io::Result<CreateOptions> {
     let mut resolved_opts = opts.clone();
+    let wsl = is_wsl_env();
     let image = parse_machine_image(pick);
     if resolved_opts.systemd && (resolved_opts.distro.as_deref() == Some("alpine") || image.from_image == "alpine") {
         return Err(io::Error::other("Alpine does not support systemd; create without --systemd or choose another distro"));
     }
     if let HomeMode::Folder(ref dir) = opts.home {
-        let p = Path::new(dir);
+        let mapped = maybe_win_path_to_wsl(dir, wsl);
+        let p = Path::new(&mapped);
         if !p.is_dir() {
             return Err(io::Error::other(format!("home folder {dir} is not available; connect its drive and try again")));
         }
@@ -1464,17 +1935,22 @@ where
         }
         if let Ok(abs) = std::fs::canonicalize(p) {
             resolved_opts.home = HomeMode::Folder(abs.to_string_lossy().into_owned());
+        } else {
+            resolved_opts.home = HomeMode::Folder(mapped);
         }
     }
     if let Some(ref extra) = opts.folder
         && !extra.trim().is_empty()
     {
-        let p = Path::new(extra.trim());
+        let mapped = maybe_win_path_to_wsl(extra.trim(), wsl);
+        let p = Path::new(&mapped);
         if !p.is_dir() {
             return Err(io::Error::other(format!("extra folder {} is not available; connect its drive and try again", extra.trim())));
         }
         if let Ok(abs) = std::fs::canonicalize(p) {
             resolved_opts.folder = Some(abs.to_string_lossy().into_owned());
+        } else {
+            resolved_opts.folder = Some(mapped);
         }
     }
     let target_home = match resolved_opts.home {
@@ -1495,8 +1971,10 @@ where
         occupied.push(ft.as_str());
     }
     if !resolved_opts.mounts.is_empty() {
+        for m in &mut resolved_opts.mounts {
+            m.source = maybe_win_path_to_wsl(&m.source, wsl);
+        }
         validate_extra_mounts(&resolved_opts.mounts, &occupied, resolved_opts.systemd)?;
-        let wsl = is_wsl_env();
         for m in &mut resolved_opts.mounts {
             let p = Path::new(&m.source);
             if !p.exists() {
@@ -1511,8 +1989,36 @@ where
             m.source = abs_str;
         }
     }
+    Ok(resolved_opts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_with_boot_token<Req, Exec, OnPull>(
+    name: &str,
+    pick: &str,
+    opts: &CreateOptions,
+    (user, uid, gid): (&str, u32, u32),
+    boot_token: Option<&str>,
+    mut req: Req,
+    mut exec: Exec,
+    on_pull: OnPull,
+) -> io::Result<(String, String)>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+    Exec: FnMut(&str, &[&str]) -> io::Result<(i64, String)>,
+    OnPull: FnMut(&str),
+{
+    validate_machine_name(name)?;
+    validate_username(user)?;
+    let resolved_opts = validate_and_resolve_create_opts(opts, user, pick)?;
+    let image = parse_machine_image(pick);
     ensure_machine_image_with(&image, resolved_opts.arch.as_deref(), &mut req, on_pull)?;
-    let body = create_body_for(name, &image.full, user, uid, gid, &resolved_opts);
+    let mut body = create_body_for(name, &image.full, user, uid, gid, &resolved_opts);
+    if let Some(tok) = boot_token
+        && let Some(arr) = body["Cmd"].as_array_mut()
+    {
+        arr.push(serde_json::Value::String(tok.to_owned()));
+    }
     let created = ok(req("POST", &create_container_path(name, resolved_opts.arch.as_deref()), Some(&body)))?;
     // Retain the immutable container ID from create so start, exec, log
     // collection, and cleanup on failure never act on a different container.
@@ -1550,7 +2056,8 @@ where
     // a `machine shell` straight after was "unknown user" (seen on Fedora).
     // Its sudoers line is written once the user is settled, and names it:
     // the host user, or the image's own user with the uid (create_body_for).
-    let (code, said) = match exec(&cid, &["sh", "-c", WAIT_USER_CMD]) {
+    let wait_cmd = wait_user_cmd(boot_token);
+    let (code, said) = match exec(&cid, &["sh", "-c", &wait_cmd]) {
         Ok(res) => res,
         Err(e) => {
             let (log_note, cleanup_note) = cleanup(&mut req, true);
@@ -1570,12 +2077,32 @@ where
 
 fn create(name: &str, pick: &str, opts: &CreateOptions) -> io::Result<()> {
     let (user, uid, gid) = user();
-    let effective_pick = if opts.explicit_image && looks_like_file(pick) {
+    let is_file = opts.explicit_image && looks_like_file(pick);
+    let effective_pick = if is_file {
         load_image_file(Path::new(pick), name, opts.arch.as_deref())?
     } else {
         pick.to_owned()
     };
-    let (image, cid) = create_with(name, &effective_pick, opts, (&user, uid, gid), client::request, client::exec, |img| println!("pulling {img}…"))?;
+    let owns_base = is_file && effective_pick.starts_with(&format!("{}:", base_repo(name)));
+    let boot_token = is_file.then(|| format!("kiri-boot-{}", unique_tag_suffix()));
+    let (image, cid) = match create_with_boot_token(
+        name,
+        &effective_pick,
+        opts,
+        (&user, uid, gid),
+        boot_token.as_deref(),
+        client::request,
+        client::exec,
+        |img| println!("pulling {img}…"),
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            if owns_base {
+                let _ = client::request("DELETE", &format!("/images/{}", urlish(&effective_pick)), None);
+            }
+            return Err(e);
+        }
+    };
     if let Some(ref setup) = opts.setup
         && !setup.trim().is_empty()
     {
@@ -1743,8 +2270,625 @@ fn update(name: &str, opts: &UpdateOptions) -> io::Result<()> {
         && new_name != name
     {
         ok(client::request("POST", &format!("/containers/{}/rename?name={}", urlish(&id), urlish(&container(new_name))), None))?;
+        let _ = transfer_machine_images_with(name, new_name, client::request);
         let _ = sync_ssh_config_if_enabled();
     }
+    Ok(())
+}
+
+/// Transfers snapshot and managed base image tags when a machine is renamed
+/// so existing snapshots remain attached to the renamed machine.
+pub(crate) fn transfer_machine_images_with<Req>(old_name: &str, new_name: &str, mut req: Req) -> io::Result<()>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    let old_snap_prefix = format!("{}:", snapshot_repo(old_name));
+    let new_snap_repo = snapshot_repo(new_name);
+    let old_base_prefix = format!("{}:", base_repo(old_name));
+    let new_base_repo = base_repo(new_name);
+    let imgs = ok(req("GET", "/images/json", None))?.json();
+    for img in imgs.as_array().into_iter().flatten() {
+        for rtag in img["RepoTags"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            let (new_repo, tag) = if let Some(t) = rtag.strip_prefix(&old_snap_prefix) {
+                (new_snap_repo.as_str(), t)
+            } else if let Some(t) = rtag.strip_prefix(&old_base_prefix) {
+                (new_base_repo.as_str(), t)
+            } else {
+                continue;
+            };
+            if tag.is_empty() {
+                continue;
+            }
+            if req("POST", &format!("/images/{}/tag?repo={}&tag={}", urlish(rtag), urlish(new_repo), urlish(tag)), None)
+                .is_ok_and(|r| r.ok())
+            {
+                let _ = req("DELETE", &format!("/images/{}", urlish(rtag)), None);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort removes a deleted machine's managed base images and snapshots
+/// (ignoring 404/409 so shared tags used by another container stay safe).
+pub(crate) fn cleanup_machine_images_with<Req>(name: &str, mut req: Req) -> io::Result<()>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    let snap_prefix = format!("{}:", snapshot_repo(name));
+    let base_prefix = format!("{}:", base_repo(name));
+    let imgs = ok(req("GET", "/images/json", None))?.json();
+    for img in imgs.as_array().into_iter().flatten() {
+        for rtag in img["RepoTags"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            if rtag.starts_with(&snap_prefix) || rtag.starts_with(&base_prefix) {
+                let _ = req("DELETE", &format!("/images/{}", urlish(rtag)), None);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_machine_not_exists<Req>(name: &str, mut req: Req) -> io::Result<()>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    let probe = req("GET", &format!("/containers/{}/json", urlish(&container(name))), None)?;
+    if probe.status == 200 {
+        return Err(io::Error::other(format!("machine {name} already exists")));
+    }
+    if probe.status != 404 {
+        return Err(io::Error::other(probe.error()));
+    }
+    Ok(())
+}
+
+fn clone_with<Req, Exec>(
+    src: &str,
+    dst: &str,
+    ov: &CloneOverrides,
+    (user, uid, gid): (&str, u32, u32),
+    mut req: Req,
+    exec: Exec,
+) -> io::Result<String>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+    Exec: FnMut(&str, &[&str]) -> io::Result<(i64, String)>,
+{
+    validate_machine_name(src)?;
+    validate_machine_name(dst)?;
+    if src == dst {
+        return Err(io::Error::other("source and destination machine names must be different"));
+    }
+    ensure_machine_not_exists(dst, &mut req)?;
+    let (src_id, src_info) = inspect_machine_with(src, &mut req)?;
+    let mut opts = opts_from_inspect(&src_info);
+    if let Some(ref h) = ov.home {
+        opts.home = h.clone();
+    }
+    if let Some(c) = ov.cpus {
+        opts.cpus = Some(c);
+    }
+    if let Some(m) = ov.memory_mb {
+        opts.memory_mb = Some(m);
+    }
+    if let Some(s) = ov.storage_mb {
+        opts.storage_mb = Some(s);
+    }
+    // Validate mounts and home mode before spending time committing the rootfs.
+    let base_repo_name = base_repo(dst);
+    let base_tag = format!("clone-{}", unique_tag_suffix());
+    let base_ref = format!("{base_repo_name}:{base_tag}");
+    let _ = validate_and_resolve_create_opts(&opts, user, &base_ref)?;
+    let commit_path = format!(
+        "/commit?container={}&repo={}&tag={}&pause=1",
+        urlish(&src_id),
+        urlish(&base_repo_name),
+        urlish(&base_tag),
+    );
+    ok(req("POST", &commit_path, Some(&json!({}))))?;
+    let boot_token = format!("kiri-boot-{}", unique_tag_suffix());
+    match create_with_boot_token(dst, &base_ref, &opts, (user, uid, gid), Some(&boot_token), &mut req, exec, |_| {}) {
+        Ok((_, cid)) => Ok(cid),
+        Err(e) => {
+            let _ = req("DELETE", &format!("/images/{}", urlish(&base_ref)), None);
+            Err(e)
+        }
+    }
+}
+
+fn clone_cli(src: &str, dst: &str, ov: &CloneOverrides) -> io::Result<()> {
+    let (u, uid, gid) = user();
+    println!("cloning machine {src} to {dst}…");
+    clone_with(src, dst, ov, (&u, uid, gid), client::request, client::exec)?;
+    let _ = sync_ssh_config_if_enabled();
+    println!("cloned machine {src} to {dst}: kiri machine shell {dst}");
+    Ok(())
+}
+
+pub(crate) fn snapshot_create_with<Req>(name: &str, snap: &str, force: bool, mut req: Req) -> io::Result<bool>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    validate_machine_name(name)?;
+    validate_snapshot_name(snap)?;
+    let (cid, info) = inspect_machine_with(name, &mut req)?;
+    let repo = snapshot_repo(name);
+    let reference = format!("{repo}:{snap}");
+    if !force {
+        let probe = req("GET", &format!("/images/{}/json", urlish(&reference)), None)?;
+        if probe.status == 200 {
+            return Err(io::Error::other(format!(
+                "snapshot {snap:?} already exists for machine {name} (use --force to overwrite)"
+            )));
+        }
+        if probe.status != 404 {
+            return Err(io::Error::other(probe.error()));
+        }
+    }
+    let ch1 = format!("LABEL {LABEL_SNAP}={snap}");
+    let ch2 = format!("LABEL {LABEL_SNAP_MACHINE}={name}");
+    let commit_path = format!(
+        "/commit?container={}&repo={}&tag={}&pause=1&changes={}&changes={}",
+        urlish(&cid),
+        urlish(&repo),
+        urlish(snap),
+        urlish(&ch1),
+        urlish(&ch2),
+    );
+    ok(req("POST", &commit_path, Some(&json!({}))))?;
+    let external_home = info["Config"]["Labels"][LABEL_HOME].as_str().is_none_or(|h| h != "local");
+    Ok(external_home)
+}
+
+pub(crate) fn snapshot_list_with<Req>(name: &str, mut req: Req) -> io::Result<Vec<SnapshotInfo>>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    let _ = inspect_machine_with(name, &mut req)?;
+    let prefix = format!("{}:", snapshot_repo(name));
+    let imgs = ok(req("GET", "/images/json", None))?.json();
+    let mut out = Vec::new();
+    for img in imgs.as_array().into_iter().flatten() {
+        let Some(tags) = img["RepoTags"].as_array() else { continue };
+        let created = img["Created"].as_i64().unwrap_or(0);
+        let size = img["Size"].as_u64().unwrap_or(0);
+        let id = img["Id"].as_str().unwrap_or_default().to_owned();
+        let has_snap_label = img["Labels"][LABEL_SNAP].as_str().is_some_and(valid_snapshot_name);
+        for t in tags.iter().filter_map(|v| v.as_str()) {
+            let Some(snap) = t.strip_prefix(&prefix) else { continue };
+            if !valid_snapshot_name(snap) || !has_snap_label {
+                continue;
+            }
+            out.push(SnapshotInfo {
+                name: snap.to_owned(),
+                created,
+                size,
+                id: id.clone(),
+                reference: t.to_owned(),
+            });
+        }
+    }
+    out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+pub(crate) fn snapshot_rm_with<Req>(name: &str, snap: &str, mut req: Req) -> io::Result<()>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    validate_machine_name(name)?;
+    validate_snapshot_name(snap)?;
+    let _ = inspect_machine_with(name, &mut req)?;
+    let reference = snapshot_ref(name, snap);
+    let probe = req("GET", &format!("/images/{}/json", urlish(&reference)), None)?;
+    if probe.status == 404 {
+        return Err(io::Error::other(format!("no such snapshot {snap:?} for machine {name}")));
+    }
+    if !probe.ok() {
+        return Err(io::Error::other(probe.error()));
+    }
+    if probe.json()["Config"]["Labels"][LABEL_SNAP].as_str() != Some(snap) {
+        return Err(io::Error::other(format!("no such snapshot {snap:?} for machine {name}")));
+    }
+    ok(req("DELETE", &format!("/images/{}", urlish(&reference)), None))?;
+    Ok(())
+}
+
+fn user_networks_from_inspect(info: &serde_json::Value, old_id: &str) -> Vec<(String, Vec<String>)> {
+    let short_id = &old_id[..old_id.len().min(12)];
+    let mut out = Vec::new();
+    if let Some(nets) = info["NetworkSettings"]["Networks"].as_object() {
+        for (net_name, cfg) in nets {
+            if matches!(net_name.as_str(), "bridge" | "host" | "none") || net_name.is_empty() {
+                continue;
+            }
+            let aliases: Vec<String> = cfg["Aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .filter(|a| !a.is_empty() && *a != old_id && *a != short_id)
+                .map(str::to_owned)
+                .collect();
+            out.push((net_name.clone(), aliases));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn rollback_restore_note<Req>(
+    old_id: &str,
+    name: &str,
+    rb_name: &str,
+    was_running: bool,
+    new_base_ref: &str,
+    req: &mut Req,
+) -> String
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    let rename_res = req("POST", &format!("/containers/{}/rename?name={}", urlish(old_id), urlish(&container(name))), None);
+    let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+    match rename_res {
+        Ok(r) if r.ok() => {
+            if !was_running {
+                return " (restored previous machine state)".to_owned();
+            }
+            match req("POST", &format!("/containers/{}/start", urlish(old_id)), None) {
+                Ok(sr) if sr.ok() || sr.status == 304 => " (restored previous machine state)".to_owned(),
+                Ok(sr) => format!(" (restored previous machine name, but restart failed: {}; run `kiri machine start {name}`)", sr.error()),
+                Err(se) => format!(" (restored previous machine name, but restart failed: {se}; run `kiri machine start {name}`)"),
+            }
+        }
+        Ok(r) => format!(
+            " (rollback rename failed: {}; previous machine is still preserved as container {})",
+            r.error(),
+            container(rb_name)
+        ),
+        Err(e) => format!(
+            " (rollback rename failed: {e}; previous machine is still preserved as container {})",
+            container(rb_name)
+        ),
+    }
+}
+
+pub(crate) fn snapshot_restore_with<Req, Exec>(
+    name: &str,
+    snap: &str,
+    (user, uid, gid): (&str, u32, u32),
+    mut req: Req,
+    exec: Exec,
+) -> io::Result<String>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+    Exec: FnMut(&str, &[&str]) -> io::Result<(i64, String)>,
+{
+    validate_machine_name(name)?;
+    validate_snapshot_name(snap)?;
+    let (old_id, old_info) = inspect_machine_with(name, &mut req)?;
+    let was_running = old_info["State"]["Running"].as_bool() == Some(true);
+    let old_image = old_info["Config"]["Image"].as_str().unwrap_or_default().to_owned();
+    let user_nets = user_networks_from_inspect(&old_info, &old_id);
+    let opts = opts_from_inspect(&old_info);
+
+    // Verify snapshot exists and belongs to this machine before touching the container.
+    let snap_ref = snapshot_ref(name, snap);
+    let probe = req("GET", &format!("/images/{}/json", urlish(&snap_ref)), None)?;
+    if probe.status == 404 {
+        return Err(io::Error::other(format!("no such snapshot {snap:?} for machine {name}")));
+    }
+    if !probe.ok() {
+        return Err(io::Error::other(probe.error()));
+    }
+    if probe.json()["Config"]["Labels"][LABEL_SNAP].as_str() != Some(snap) {
+        return Err(io::Error::other(format!("no such snapshot {snap:?} for machine {name}")));
+    }
+
+    // Tag snapshot under a dedicated per-machine base tag so the user can still
+    // delete or overwrite the snapshot later without breaking future commits.
+    let b_repo = base_repo(name);
+    let b_tag = format!("restore-{}", unique_tag_suffix());
+    let new_base_ref = format!("{b_repo}:{b_tag}");
+    let _ = validate_and_resolve_create_opts(&opts, user, &new_base_ref)?;
+    ok(req("POST", &format!("/images/{}/tag?repo={}&tag={}", urlish(&snap_ref), urlish(&b_repo), urlish(&b_tag)), None))?;
+
+    // Stop the existing machine cleanly before swapping it out.
+    let restart_note = |old_id: &str, name: &str, req: &mut Req| -> String {
+        if !was_running {
+            return String::new();
+        }
+        match req("POST", &format!("/containers/{}/start", urlish(old_id)), None) {
+            Ok(sr) if sr.ok() || sr.status == 304 => " (previous machine kept running)".to_owned(),
+            Ok(sr) => format!(" (previous machine could not be restarted: {}; run `kiri machine start {name}`)", sr.error()),
+            Err(se) => format!(" (previous machine could not be restarted: {se}; run `kiri machine start {name}`)"),
+        }
+    };
+    let stop = req("POST", &format!("/containers/{}/stop", urlish(&old_id)), None);
+    match stop {
+        Ok(r) if r.ok() || r.status == 304 => {}
+        Ok(r) => {
+            let note = restart_note(&old_id, name, &mut req);
+            let _ = req("DELETE", &format!("/images/{}", urlish(&new_base_ref)), None);
+            return Err(io::Error::other(format!("{}{note}", r.error())));
+        }
+        Err(e) => {
+            let note = restart_note(&old_id, name, &mut req);
+            let _ = req("DELETE", &format!("/images/{}", urlish(&new_base_ref)), None);
+            return Err(io::Error::other(format!("{e}{note}")));
+        }
+    }
+
+    // Rename old container into a temporary valid machine-* name so `dev.kiri.machine`
+    // stays intact if we need to roll back.
+    let rb_name = format!("rb-{}", unique_tag_suffix());
+    if let Err(e) = ok(req("POST", &format!("/containers/{}/rename?name={}", urlish(&old_id), urlish(&container(&rb_name))), None)) {
+        let note = restart_note(&old_id, name, &mut req);
+        let _ = req("DELETE", &format!("/images/{}", urlish(&new_base_ref)), None);
+        return Err(io::Error::other(format!("{e}{note}")));
+    }
+
+    let boot_token = format!("kiri-boot-{}", unique_tag_suffix());
+    let new_cid = match create_with_boot_token(name, &new_base_ref, &opts, (user, uid, gid), Some(&boot_token), &mut req, exec, |_| {}) {
+        Ok((_, cid)) => cid,
+        Err(e) => {
+            let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
+            return Err(io::Error::other(format!("{e}{note}")));
+        }
+    };
+
+    // Reattach any user-defined networks the machine belonged to before restore;
+    // fail and roll back rather than silently dropping network connectivity.
+    for (net_name, aliases) in &user_nets {
+        let mut payload = json!({"Container": new_cid});
+        if !aliases.is_empty() {
+            payload["EndpointConfig"] = json!({"Aliases": aliases});
+        }
+        let conn = req("POST", &format!("/networks/{}/connect", urlish(net_name)), Some(&payload));
+        let conn_err = match conn {
+            Ok(r) if r.ok() => None,
+            Ok(r) => Some(r.error()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(err_msg) = conn_err {
+            let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
+            let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
+            return Err(io::Error::other(format!("could not reconnect network {net_name}: {err_msg}{note}")));
+        }
+    }
+
+    // Preserve previous stopped state once init/readiness succeeded; fail and
+    // roll back if the replacement cannot be stopped cleanly.
+    if !was_running {
+        match req("POST", &format!("/containers/{}/stop", urlish(&new_cid)), None) {
+            Ok(r) if r.ok() || r.status == 304 => {}
+            Ok(r) => {
+                let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
+                let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
+                return Err(io::Error::other(format!("could not stop restored machine: {}{note}", r.error())));
+            }
+            Err(e) => {
+                let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
+                let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
+                return Err(io::Error::other(format!("could not stop restored machine: {e}{note}")));
+            }
+        }
+    }
+
+    // Delete the replaced container without `?v=1` so anonymous volumes stay intact,
+    // then clean up old managed base tags (including any transferred across a rename).
+    let _ = req("DELETE", &format!("/containers/{}", urlish(&old_id)), None);
+    if old_image.starts_with(BASE_REPO_PREFIX) && old_image != new_base_ref {
+        let _ = req("DELETE", &format!("/images/{}", urlish(&old_image)), None);
+    }
+    let cur_base_prefix = format!("{b_repo}:");
+    if let Ok(r) = req("GET", "/images/json", None)
+        && r.ok()
+    {
+        for img in r.json().as_array().into_iter().flatten() {
+            for rtag in img["RepoTags"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+                if rtag.starts_with(&cur_base_prefix) && rtag != new_base_ref {
+                    let _ = req("DELETE", &format!("/images/{}", urlish(rtag)), None);
+                }
+            }
+        }
+    }
+    Ok(new_cid)
+}
+
+fn format_human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_unix_age(created: i64) -> String {
+    if created <= 0 {
+        return "-".to_owned();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let diff = now.saturating_sub(created);
+    if diff < 60 {
+        "just now".to_owned()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86400)
+    }
+}
+
+fn snapshot_cli(cmd: SnapshotCmd) -> io::Result<()> {
+    match cmd {
+        SnapshotCmd::Create { name, snap, force } => {
+            println!("creating snapshot {snap} for machine {name}…");
+            let external_home = snapshot_create_with(&name, &snap, force, client::request)?;
+            if external_home {
+                println!("created snapshot {snap} for machine {name} (host-shared or custom bind-mounted home folders are not included in snapshots)");
+            } else {
+                println!("created snapshot {snap} for machine {name}");
+            }
+            Ok(())
+        }
+        SnapshotCmd::List { name, json: as_json } => {
+            let list = snapshot_list_with(&name, client::request)?;
+            if as_json {
+                let rows: Vec<serde_json::Value> = list
+                    .iter()
+                    .map(|s| json!({"name": s.name, "created": s.created, "size": s.size, "id": s.id}))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into()));
+                return Ok(());
+            }
+            if list.is_empty() {
+                println!("no snapshots for machine {name}");
+                return Ok(());
+            }
+            println!("{:<24} {:<16} {}", "SNAPSHOT", "CREATED", "SIZE");
+            for s in list {
+                println!("{:<24} {:<16} {}", s.name, format_unix_age(s.created), format_human_size(s.size));
+            }
+            Ok(())
+        }
+        SnapshotCmd::Restore { name, snap } => {
+            let (u, uid, gid) = user();
+            println!("restoring machine {name} to snapshot {snap}…");
+            snapshot_restore_with(&name, &snap, (&u, uid, gid), client::request, client::exec)?;
+            let _ = sync_ssh_config_if_enabled();
+            println!("restored machine {name} to snapshot {snap}");
+            Ok(())
+        }
+        SnapshotCmd::Remove { name, snap } => {
+            snapshot_rm_with(&name, &snap, client::request)?;
+            println!("removed snapshot {snap} from machine {name}");
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn export_stream_to_path(
+    out: &Path,
+    fmt: ExportFormat,
+    stream: impl FnOnce(&mut dyn FnMut(&mut dyn io::Read) -> io::Result<()>) -> io::Result<()>,
+) -> io::Result<u64> {
+    if out.is_dir() {
+        return Err(io::Error::other(format!("{} is a directory", out.display())));
+    }
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(io::Error::other(format!("output directory does not exist: {}", parent.display())));
+    }
+    let tmp = parent.join(format!(".kiri-export-{}.tmp", unique_tag_suffix()));
+    let write_res: io::Result<u64> = (|| {
+        let mut oo = std::fs::OpenOptions::new();
+        oo.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            oo.mode(0o600);
+        }
+        let mut f = oo.open(&tmp)?;
+        let mut inner_err: Option<io::Error> = None;
+        let mut cb = |r: &mut dyn io::Read| -> io::Result<()> {
+            match fmt {
+                ExportFormat::Tar => {
+                    io::copy(r, &mut f)?;
+                    f.sync_all()?;
+                }
+                ExportFormat::TarGz => {
+                    let mut gz = flate2::write::GzEncoder::new(&mut f, flate2::Compression::default());
+                    io::copy(r, &mut gz)?;
+                    gz.finish()?;
+                    f.sync_all()?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = stream(&mut |r| {
+            let res = cb(r);
+            if let Err(ref err) = res {
+                inner_err = Some(io::Error::new(err.kind(), err.to_string()));
+            }
+            res
+        }) {
+            return Err(inner_err.unwrap_or(e));
+        }
+        let len = f.metadata()?.len();
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, out) {
+            return Err(e);
+        }
+        Ok(len)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+fn export_cli(name: &str, out: &Path, fmt: ExportFormat) -> io::Result<()> {
+    let (cid, info) = inspect_machine_with(name, client::request)?;
+    println!("exporting machine {name} to {}…", out.display());
+    let export_path = format!("/containers/{}/export", urlish(&cid));
+    let bytes = export_stream_to_path(out, fmt, |on_body| client::get_stream(&export_path, |r| on_body(r)))?;
+    let external_home = info["Config"]["Labels"][LABEL_HOME].as_str().is_none_or(|h| h != "local");
+    if external_home {
+        println!(
+            "exported machine {name} to {} ({}; host-shared or custom bind-mounted home folders are not included)",
+            out.display(),
+            format_human_size(bytes)
+        );
+    } else {
+        println!("exported machine {name} to {} ({})", out.display(), format_human_size(bytes));
+    }
+    Ok(())
+}
+
+fn import_cli(name: &str, file: &Path, opts: &CreateOptions) -> io::Result<()> {
+    validate_machine_name(name)?;
+    if !file.is_file() {
+        return Err(io::Error::other(format!("file not found: {}", file.display())));
+    }
+    ensure_machine_not_exists(name, client::request)?;
+    let (u, uid, gid) = user();
+    let _ = validate_and_resolve_create_opts(opts, &u, "custom:latest")?;
+    println!("importing {} into machine {name}…", file.display());
+    let loaded = load_image_file(file, name, opts.arch.as_deref())?;
+    let owns_base = loaded.starts_with(&format!("{}:", base_repo(name)));
+    let boot_token = format!("kiri-boot-{}", unique_tag_suffix());
+    let (image, cid) = match create_with_boot_token(name, &loaded, opts, (&u, uid, gid), Some(&boot_token), client::request, client::exec, |_| {}) {
+        Ok(res) => res,
+        Err(e) => {
+            if owns_base {
+                let _ = client::request("DELETE", &format!("/images/{}", urlish(&loaded)), None);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(ref setup) = opts.setup
+        && !setup.trim().is_empty()
+    {
+        run_setup(&cid, setup.trim(), &u)?;
+    }
+    let _ = sync_ssh_config_if_enabled();
+    println!("imported machine {name} ({image}) from {}: kiri machine shell {name}", file.display());
     Ok(())
 }
 
@@ -2927,7 +4071,7 @@ mod tests {
         assert!(init.contains(r#"case "$oldhome" in /|"$homes"|"$homes"/*) oldhome= ;; esac"#), "{init}");
         assert!(init.contains(r#"if [ "$forcehome" = "1" ] || [ -z "$old" ] || [ -z "$oldhome" ] || [ ! -d "$oldhome" ]; then"#), "{init}");
         assert!(init.contains(r#"printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$final" > /etc/sudoers.d/kiri"#), "{init}");
-        assert!(init.contains("touch /run/kiri-ready"), "{init}");
+        assert!(init.contains(r#"printf '%s\n' "${11:-ready}" > /run/kiri-ready"#), "{init}");
     }
 
     #[test]
@@ -3663,5 +4807,406 @@ mod tests {
         assert!(super::checked_nano_cpus(f64::NAN).is_err());
         assert!(super::checked_nano_cpus(2000.0).is_err());
         assert_eq!(super::checked_nano_cpus(2.5).unwrap(), 2_500_000_000);
+    }
+
+    #[test]
+    fn machine_clone_snapshot_export_import_parsing_and_lifecycle() {
+        let s = |list: &[&str]| list.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+        // 1. Snapshot name & collision-free repo slugs.
+        assert!(valid_snapshot_name("before-upgrade"));
+        assert!(valid_snapshot_name("v1.0_rc2"));
+        assert!(!valid_snapshot_name(""));
+        assert!(!valid_snapshot_name("-bad"));
+        assert!(!valid_snapshot_name(".hidden"));
+        assert!(!valid_snapshot_name("a/b"));
+        assert!(!valid_snapshot_name(&"a".repeat(65)));
+        assert_eq!(snapshot_repo("dev"), "kiri-machine-snap/dev");
+        assert_ne!(snapshot_repo("dev"), snapshot_repo("Dev"));
+        assert_ne!(snapshot_repo("Dev"), snapshot_repo("dev-3a5e985c"));
+        assert_eq!(base_repo("dev"), "kiri-machine-base/dev");
+        assert_ne!(base_repo("dev"), base_repo("Dev"));
+        for valid_m in ["dev", "dev-", "Dev", "Dev-", "dev-3a5e985c"] {
+            assert!(
+                kiri_image::Reference::parse(&snapshot_ref(valid_m, "v1")).is_ok(),
+                "snapshot ref must be valid OCI reference for {valid_m:?}: {}",
+                snapshot_ref(valid_m, "v1")
+            );
+        }
+        let max_upper = "A".repeat(64);
+        assert!(valid_name(&max_upper));
+        assert!(!valid_name(&"A".repeat(65)));
+        assert!(kiri_image::Reference::parse(&snapshot_ref(&max_upper, "v1")).is_ok());
+        // `kiri machine rm dev v1` must reject extra arguments instead of deleting the whole machine.
+        let rm_err = run(&s(&["rm", "dev", "v1"])).unwrap_err();
+        assert!(rm_err.to_string().contains("kiri machine snapshot rm"), "{rm_err}");
+        assert_eq!(maybe_win_path_to_wsl(r"\\?\C:\Users\ada\work", true), "/mnt/c/Users/ada/work");
+        assert_eq!(maybe_win_path_to_wsl(r"D:\data", true), "/mnt/d/data");
+
+        // 2. CLI arg parsers.
+        let (src, dst, ov) = parse_clone_args(&s(&["clone", "dev", "dev2", "--home", "local", "--cpus=2", "--memory", "4g", "--storage", "20g"])).unwrap();
+        assert_eq!((src.as_str(), dst.as_str()), ("dev", "dev2"));
+        assert_eq!(ov.home, Some(HomeMode::Local));
+        assert_eq!(ov.cpus, Some(2.0));
+        assert_eq!(ov.memory_mb, Some(4096));
+        assert_eq!(ov.storage_mb, Some(20480));
+        assert!(parse_clone_args(&s(&["clone", "dev", "dev"])).is_err());
+
+        assert_eq!(
+            parse_snapshot_args(&s(&["snapshot", "create", "dev", "v1", "--force"])).unwrap(),
+            SnapshotCmd::Create { name: "dev".into(), snap: "v1".into(), force: true }
+        );
+        assert_eq!(
+            parse_snapshot_args(&s(&["snapshot", "list", "dev", "--json"])).unwrap(),
+            SnapshotCmd::List { name: "dev".into(), json: true }
+        );
+        assert_eq!(
+            parse_snapshot_args(&s(&["snapshot", "restore", "dev", "v1"])).unwrap(),
+            SnapshotCmd::Restore { name: "dev".into(), snap: "v1".into() }
+        );
+        assert_eq!(
+            parse_snapshot_args(&s(&["snapshot", "rm", "dev", "v1"])).unwrap(),
+            SnapshotCmd::Remove { name: "dev".into(), snap: "v1".into() }
+        );
+        assert!(parse_snapshot_args(&s(&["snapshot", "create", "dev", "../bad"])).is_err());
+
+        let (en, ep, ef) = parse_export_args(&s(&["export", "dev", "/tmp/dev.tar.gz"])).unwrap();
+        assert_eq!((en.as_str(), ep.to_str().unwrap(), ef), ("dev", "/tmp/dev.tar.gz", ExportFormat::TarGz));
+        assert_eq!(parse_export_args(&s(&["export", "dev", "out.tar"])).unwrap().2, ExportFormat::Tar);
+        assert!(parse_export_args(&s(&["export", "dev", "/tmp/dev.tar.zst"])).is_err());
+
+        let (in_name, in_file, in_opts) = parse_import_args(&s(&[
+            "import", "box1", "/tmp/box.tar.gz", "--home", "local", "--docker", "--ssh-agent", "--cpus", "2",
+        ]))
+        .unwrap();
+        assert_eq!(in_name, "box1");
+        assert_eq!(in_file, std::path::PathBuf::from("/tmp/box.tar.gz"));
+        assert_eq!(in_opts.home, HomeMode::Local);
+        assert!(in_opts.docker);
+        assert!(in_opts.ssh_agent);
+        assert_eq!(in_opts.cpus, Some(2.0));
+
+        // 3. `opts_from_inspect` round-trips machine settings including autoports=off.
+        let orig_opts = CreateOptions {
+            distro: Some("ubuntu".into()),
+            systemd: true,
+            docker: true,
+            ssh_agent: true,
+            home: HomeMode::Local,
+            folder: None,
+            mounts: vec![ExtraMount { source: "/tmp/src".into(), target: "/workspace".into(), read_only: true }],
+            cpus: Some(2.5),
+            memory_mb: Some(2048),
+            storage_mb: Some(10240),
+            arch: Some("amd64".into()),
+            setup: None,
+            auto_start: false,
+            autoports_off: true,
+            explicit_image: false,
+        };
+        let created_body = create_body_for("work", "ubuntu:24.04", "ada", 501, 20, &orig_opts);
+        let inspect_json = json!({
+            "Id": "abc123",
+            "State": {"Running": true},
+            "Config": {"Image": "ubuntu:24.04", "Labels": created_body["Labels"]},
+            "HostConfig": created_body["HostConfig"],
+        });
+        let restored_opts = opts_from_inspect(&inspect_json);
+        assert_eq!(restored_opts, orig_opts);
+
+        // 4. Snapshot create rejects duplicate without --force, succeeds with --force.
+        let resp = |status: u16, body: &[u8]| client::Response { status, body: body.to_vec() };
+        let m_inspect = br#"{"Id":"cid1","State":{"Running":true},"Config":{"Image":"ubuntu:24.04","Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.home":"local"}},"HostConfig":{"RestartPolicy":{"Name":"unless-stopped"}}}"#;
+        let dup = snapshot_create_with("dev", "v1", false, |m, p, _| match (m, p) {
+            ("GET", "/containers/machine-dev/json") => Ok(resp(200, m_inspect)),
+            ("GET", p) if p.contains("kiri-machine-snap") => Ok(resp(200, b"{}")),
+            other => panic!("unexpected {other:?}"),
+        })
+        .unwrap_err();
+        assert!(dup.to_string().contains("already exists"), "{dup}");
+
+        let mut committed = false;
+        let host_home = snapshot_create_with("dev", "v1", true, |m, p, _| match (m, p) {
+            ("GET", "/containers/machine-dev/json") => Ok(resp(200, m_inspect)),
+            ("POST", p) if p.starts_with("/commit?container=cid1") && p.contains("tag=v1") => {
+                committed = true;
+                Ok(resp(201, br#"{"Id":"sha256:123"}"#))
+            }
+            other => panic!("unexpected {other:?}"),
+        })
+        .unwrap();
+        assert!(committed);
+        assert!(!host_home);
+
+        // 5. Snapshot restore rolls back cleanly if new container start fails.
+        let snap_inspect = br#"{"Id":"sha256:snap1","Config":{"Labels":{"dev.kiri.machine.snapshot":"v1","dev.kiri.machine.snapshot.machine":"dev"}}}"#;
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let err = snapshot_restore_with(
+            "dev",
+            "v1",
+            ("ada", 501, 20),
+            |m, p, _| {
+                calls.push((m.to_owned(), p.to_owned()));
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    return Ok(resp(200, m_inspect));
+                }
+                if m == "GET" && p.starts_with("/images/") && p.contains("kiri-machine-snap") {
+                    return Ok(resp(200, snap_inspect));
+                }
+                if m == "GET" && p.starts_with("/images/") && p.contains("kiri-machine-base") {
+                    return Ok(resp(200, br#"{"Architecture":"arm64"}"#));
+                }
+                if m == "POST" && p.contains("/tag?") {
+                    return Ok(resp(201, b""));
+                }
+                if m == "POST" && p == "/containers/cid1/stop" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p.starts_with("/containers/cid1/rename?name=machine-rb-") {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/containers/create?name=machine-dev" {
+                    return Ok(resp(201, br#"{"Id":"cidnew"}"#));
+                }
+                if m == "POST" && p == "/containers/cidnew/start" {
+                    return Ok(resp(500, br#"{"message":"boom"}"#));
+                }
+                if m == "DELETE" && p == "/containers/cidnew?force=1&v=1" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/containers/cid1/rename?name=machine-dev" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/containers/cid1/start" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "DELETE" && p.starts_with("/images/") {
+                    return Ok(resp(200, b"[]"));
+                }
+                panic!("unexpected call {m} {p}");
+            },
+            |_, _| panic!("exec must not run after failed start"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("restored previous machine state"), "{err}");
+        assert!(calls.iter().any(|(m, p)| m == "POST" && p == "/containers/cid1/rename?name=machine-dev"), "{calls:?}");
+        assert!(calls.iter().any(|(m, p)| m == "POST" && p == "/containers/cid1/start"), "{calls:?}");
+        assert!(calls.iter().any(|(m, p)| m == "DELETE" && p.starts_with("/images/")), "{calls:?}");
+
+        // 5b. Rollback reports honestly when rename-back itself fails instead of falsely claiming recovery.
+        let rb_fail = snapshot_restore_with(
+            "dev",
+            "v1",
+            ("ada", 501, 20),
+            |m, p, _| {
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    return Ok(resp(200, m_inspect));
+                }
+                if m == "GET" && p.contains("kiri-machine-snap") {
+                    return Ok(resp(200, snap_inspect));
+                }
+                if m == "GET" && p.contains("kiri-machine-base") {
+                    return Ok(resp(200, br#"{"Architecture":"arm64"}"#));
+                }
+                if m == "POST" && p.contains("/tag?") {
+                    return Ok(resp(201, b""));
+                }
+                if m == "POST" && p == "/containers/cid1/stop" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p.starts_with("/containers/cid1/rename?name=machine-rb-") {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/containers/create?name=machine-dev" {
+                    return Ok(resp(201, br#"{"Id":"cidnew"}"#));
+                }
+                if m == "POST" && p == "/containers/cidnew/start" {
+                    return Ok(resp(500, br#"{"message":"boom"}"#));
+                }
+                if m == "DELETE" && p == "/containers/cidnew?force=1&v=1" {
+                    return Ok(resp(500, br#"{"message":"vm gone"}"#));
+                }
+                if m == "POST" && p == "/containers/cid1/rename?name=machine-dev" {
+                    return Ok(resp(409, br#"{"message":"name in use"}"#));
+                }
+                if m == "DELETE" && p.starts_with("/images/") {
+                    return Ok(resp(200, b"[]"));
+                }
+                panic!("unexpected rb_fail call {m} {p}");
+            },
+            |_, _| panic!("exec must not run"),
+        )
+        .unwrap_err();
+        assert!(rb_fail.to_string().contains("rollback rename failed"), "{rb_fail}");
+        assert!(rb_fail.to_string().contains("machine-rb-"), "{rb_fail}");
+        assert!(!rb_fail.to_string().contains("restored previous machine state"), "{rb_fail}");
+
+        // 6. Snapshot restore happy path on a stopped machine preserves custom networks,
+        // verifies boot, re-stops it, deletes old container without ?v=1, and cleans old base tags.
+        let m_stopped = br#"{"Id":"cid1","State":{"Running":false},"Config":{"Image":"kiri-machine-base/dev:old1","Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.home":"local"}},"HostConfig":{"RestartPolicy":{"Name":"no"}},"NetworkSettings":{"Networks":{"bridge":{},"appnet":{"Aliases":["cid1","my-alias"]}}}}"#;
+        let mut happy_calls: Vec<(String, String)> = Vec::new();
+        let new_id = snapshot_restore_with(
+            "dev",
+            "v1",
+            ("ada", 501, 20),
+            |m, p, _| {
+                happy_calls.push((m.to_owned(), p.to_owned()));
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    return Ok(resp(200, m_stopped));
+                }
+                if m == "GET" && p.contains("kiri-machine-snap") {
+                    return Ok(resp(200, snap_inspect));
+                }
+                if m == "GET" && p.contains("kiri-machine-base") {
+                    return Ok(resp(200, br#"{"Architecture":"arm64"}"#));
+                }
+                if m == "POST" && p.contains("/tag?") {
+                    return Ok(resp(201, b""));
+                }
+                if m == "POST" && p == "/containers/cid1/stop" {
+                    return Ok(resp(304, b""));
+                }
+                if m == "POST" && p.starts_with("/containers/cid1/rename?name=machine-rb-") {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/containers/create?name=machine-dev" {
+                    return Ok(resp(201, br#"{"Id":"cid2"}"#));
+                }
+                if m == "POST" && p == "/containers/cid2/start" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/networks/appnet/connect" {
+                    return Ok(resp(200, b""));
+                }
+                if m == "POST" && p == "/containers/cid2/stop" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "DELETE" && p == "/containers/cid1" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "DELETE" && p.contains("old1") {
+                    return Ok(resp(200, b"[]"));
+                }
+                if m == "GET" && p == "/images/json" {
+                    return Ok(resp(200, b"[]"));
+                }
+                panic!("unexpected happy call {m} {p}");
+            },
+            |cid, cmd| {
+                assert_eq!(cid, "cid2");
+                assert!(cmd[2].contains("kiri-boot-"), "restore must use unique boot token: {:?}", cmd);
+                Ok((0, String::new()))
+            },
+        )
+        .unwrap();
+        assert_eq!(new_id, "cid2");
+        assert!(happy_calls.iter().any(|(m, p)| m == "POST" && p == "/networks/appnet/connect"), "custom network must be reconnected");
+        assert!(happy_calls.iter().any(|(m, p)| m == "POST" && p == "/containers/cid2/stop"), "stopped machine must be re-stopped");
+        assert!(happy_calls.iter().any(|(m, p)| m == "DELETE" && p == "/containers/cid1"), "old container must be removed without ?v=1");
+        assert!(happy_calls.iter().any(|(m, p)| m == "DELETE" && p.contains("old1")), "old base tag must be cleaned up");
+
+        // 6b. Network reconnect failure rolls back instead of silently dropping network connectivity.
+        let mut net_fail_calls: Vec<(String, String)> = Vec::new();
+        let net_err = snapshot_restore_with(
+            "dev",
+            "v1",
+            ("ada", 501, 20),
+            |m, p, _| {
+                net_fail_calls.push((m.to_owned(), p.to_owned()));
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    return Ok(resp(200, m_stopped));
+                }
+                if m == "GET" && p.contains("kiri-machine-snap") {
+                    return Ok(resp(200, snap_inspect));
+                }
+                if m == "GET" && p.contains("kiri-machine-base") {
+                    return Ok(resp(200, br#"{"Architecture":"arm64"}"#));
+                }
+                if m == "POST" && p.contains("/tag?") {
+                    return Ok(resp(201, b""));
+                }
+                if m == "POST" && p == "/containers/cid1/stop" {
+                    return Ok(resp(304, b""));
+                }
+                if m == "POST" && p.starts_with("/containers/cid1/rename?name=machine-rb-") {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/containers/create?name=machine-dev" {
+                    return Ok(resp(201, br#"{"Id":"cid3"}"#));
+                }
+                if m == "POST" && p == "/containers/cid3/start" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/networks/appnet/connect" {
+                    return Ok(resp(500, br#"{"message":"network gone"}"#));
+                }
+                if m == "DELETE" && p == "/containers/cid3?force=1" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "POST" && p == "/containers/cid1/rename?name=machine-dev" {
+                    return Ok(resp(204, b""));
+                }
+                if m == "DELETE" && p.starts_with("/images/") {
+                    return Ok(resp(200, b"[]"));
+                }
+                panic!("unexpected net_fail call {m} {p}");
+            },
+            |_, _| Ok((0, String::new())),
+        )
+        .unwrap_err();
+        assert!(net_err.to_string().contains("could not reconnect network appnet"), "{net_err}");
+        assert!(net_fail_calls.iter().any(|(m, p)| m == "POST" && p == "/containers/cid1/rename?name=machine-dev"), "{net_fail_calls:?}");
+        assert!(!net_fail_calls.iter().any(|(m, p)| m == "DELETE" && p == "/containers/cid1"), "original container must not be deleted on reconnect failure");
+
+        // 7. Export writes atomically (.tar and .tar.gz) with 0600 permissions on Unix and cleans up temp file on error.
+        let dir = std::env::temp_dir().join(format!("kiri-machine-export-test-{}", unique_tag_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tar_out = dir.join("m.tar");
+        let n = export_stream_to_path(&tar_out, ExportFormat::Tar, |cb| {
+            let mut data: &[u8] = b"tar-payload";
+            cb(&mut data)
+        })
+        .unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(std::fs::read(&tar_out).unwrap(), b"tar-payload");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&tar_out).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let gz_out = dir.join("m.tar.gz");
+        export_stream_to_path(&gz_out, ExportFormat::TarGz, |cb| {
+            let mut data: &[u8] = b"hello gzip export";
+            cb(&mut data)
+        })
+        .unwrap();
+        let mut dec = flate2::read::GzDecoder::new(std::fs::File::open(&gz_out).unwrap());
+        let mut plain = String::new();
+        std::io::Read::read_to_string(&mut dec, &mut plain).unwrap();
+        assert_eq!(plain, "hello gzip export");
+
+        let fail_out = dir.join("failed.tar");
+        let err = export_stream_to_path(&fail_out, ExportFormat::Tar, |cb| {
+            let mut bad = BrokenReader;
+            cb(&mut bad)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(!fail_out.exists(), "failed export must not leave output file");
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".kiri-export-"))
+            .collect();
+        assert!(leftover.is_empty(), "failed export must remove temp file: {leftover:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct BrokenReader;
+    impl std::io::Read for BrokenReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "stream cut"))
+        }
     }
 }

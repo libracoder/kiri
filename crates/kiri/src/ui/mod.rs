@@ -4572,6 +4572,11 @@ fn handle_with(
             window::pick_script_file("Choose a setup script", |path| machines::picked_script(path, emit));
             Ok(())
         }
+        "machinepicksave" => {
+            let def = machines::sanitize_export_filename(msg.value["defaultName"].as_str().unwrap_or("machine.tar.gz"));
+            window::pick_save_file("Export machine archive", &def, |path| machines::picked_save(path, emit));
+            Ok(())
+        }
         "machineterminal" => {
             let name = msg.name;
             std::thread::spawn(move || {

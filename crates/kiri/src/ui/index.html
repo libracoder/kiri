@@ -12449,7 +12449,7 @@ window.kiri = {
       case "fonts": fontLists.families = e.families || []; fontLists.mono = e.mono || []; if (ui.view === "settings") render(); if (!htQ(".htpop").hidden) htFontMenu(); break;
       case "about": about = e; if (ui.view === "settings") render(); break;
       case "k8s": case "k8sop": case "k8slogs": case "k8slogs-end": k8sOn(e); break;
-      case "machineinfo": case "machineprogress": case "machinefail": case "machineready": case "machineupdated": case "machinepicked": case "machineports": case "machinessh": case "machinesshask":
+      case "machineinfo": case "machineprogress": case "machinefail": case "machineready": case "machineupdated": case "machinepicked": case "machineports": case "machinessh": case "machinesshask": case "machinesnapshots": case "machineexported":
         if (typeof machinesOn === "function") machinesOn(e);
         break;
     }

@@ -328,6 +328,59 @@ unsafe fn folder_dialog(owner: HWND, title: &HSTRING) -> windows::core::Result<O
 type BareJob = Box<dyn FnOnce(HWND) + Send>;
 static BARE: Mutex<VecDeque<BareJob>> = Mutex::new(VecDeque::new());
 
+/// Machine Export: Windows' own Save dialog over the window, on its thread,
+/// outside `with_ui`. `done` gets the chosen path, or None when cancelled.
+pub fn pick_save_file(
+    title: &str,
+    default_name: &str,
+    filters: &[(String, String)],
+    done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static,
+) {
+    let title = HSTRING::from(title);
+    let default_name = HSTRING::from(default_name);
+    let filters: Vec<(HSTRING, HSTRING)> = filters.iter().map(|(n, p)| (HSTRING::from(n.as_str()), HSTRING::from(p.as_str()))).collect();
+    {
+        let mut bare = BARE.lock().unwrap_or_else(PoisonError::into_inner);
+        if bare.len() >= MAX_BARE {
+            return;
+        }
+        bare.push_back(Box::new(move |hwnd| {
+            // SAFETY: on the window's thread, where COM is initialised (run).
+            let path = unsafe { save_dialog(hwnd, &title, &default_name, &filters) }.ok().flatten();
+            crate::win::spawn_logged("kiri-pick-save", move || done(path));
+        }));
+    }
+    wake_ui();
+}
+
+/// IFileSaveDialog: one output file path on disk, or None when cancelled.
+unsafe fn save_dialog(
+    owner: HWND,
+    title: &HSTRING,
+    default_name: &HSTRING,
+    filters: &[(HSTRING, HSTRING)],
+) -> windows::core::Result<Option<std::path::PathBuf>> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH};
+    // SAFETY: COM calls on this thread's apartment; filter strings outlive the dialog.
+    unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        let specs: Vec<COMDLG_FILTERSPEC> = filters.iter().map(|(n, p)| COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(p.as_ptr()) }).collect();
+        d.SetFileTypes(&specs)?;
+        d.SetTitle(title)?;
+        d.SetFileName(default_name)?;
+        d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
+        if d.Show(Some(owner)).is_err() {
+            return Ok(None);
+        }
+        let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        Ok(path.map(std::path::PathBuf::from))
+    }
+}
+
 /// IFileOpenDialog: one existing file on disk, or None when cancelled.
 unsafe fn open_dialog(owner: HWND, title: &HSTRING, filters: &[(HSTRING, HSTRING)]) -> windows::core::Result<Option<std::path::PathBuf>> {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};

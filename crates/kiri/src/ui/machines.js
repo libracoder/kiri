@@ -163,6 +163,9 @@ const mach = {
   pending: new Map(), // name -> pending/failed entry while creating or after create failure
   ports: new Map(),   // container id -> { auto, ports: [{ port, host_port, shifted, local, explicit }] }
   portsTimer: null,
+  snapshots: new Map(), // machine name -> { loaded: bool, busy: string, items: [{ name, created, size, id }] }
+  restoring: new Map(), // machine name -> { oldId, snap, placeholder } while snapshot restore swaps containers
+  exporting: new Set(), // machine names currently exporting
   settingsVer: 0,     // increments on save/inspect to rebuild Settings without wiping unsaved edits
   deleting: new Map(), // container id -> name awaiting removal confirmation from lists
   shareStarting: new Set(), // "${machineId}:${hostPort}" while a machine port share is starting
@@ -191,7 +194,7 @@ const mShQuote = (s) => {
   if (/^[A-Za-z0-9_./:@=+-]+$/.test(str)) return str;
   return WIN ? `'${str.replace(/'/g, "''")}'` : `'${str.replace(/'/g, "'\\''")}'`;
 };
-const mIsValidName = (n) => typeof n === "string" && /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(n);
+const mIsValidName = (n) => typeof n === "string" && n.length <= 64 && /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(n);
 const mIsGenuineMachine = (c) => {
   const lbl = c?.Labels?.["dev.kiri.machine"];
   return mIsValidName(lbl) && cname(c) === `machine-${lbl}`;
@@ -291,7 +294,10 @@ function mFromContainer(c) {
   const ip = Object.values(nets).find((n) => n?.IPAddress)?.IPAddress || "";
   const acting = ui.acting.get(c.Id);
   const deleting = mach.deleting.has(c.Id);
+  const restoringEntry = mach.restoring.get(name);
+  const restoringBusy = restoringEntry ? `Restoring ${restoringEntry.snap}…` : "";
   const busy = pending?.busy
+    || restoringBusy
     || (deleting
       ? (c.State === "running" || c.State === "paused" || c.State === "restarting" ? "Stopping…" : "Deleting…")
       : acting ? ({ start: "Starting…", stop: "Stopping…", restart: "Restarting…", remove: "Deleting…" }[acting.action] || "Working…") : "");
@@ -338,11 +344,20 @@ function mFromContainer(c) {
 }
 
 function mAll() {
-  const real = ui.containers.filter(mIsGenuineMachine).map(mFromContainer);
+  const hiddenRbIds = new Set();
+  for (const r of mach.restoring.values()) {
+    if (r?.oldId) hiddenRbIds.add(r.oldId);
+  }
+  const real = ui.containers
+    .filter((c) => mIsGenuineMachine(c) && !(hiddenRbIds.has(c.Id) && cname(c).startsWith("machine-rb-")))
+    .map(mFromContainer);
   const seen = new Set(real.map((m) => m.name));
   const extra = [];
   for (const [name, p] of mach.pending) {
     if (!seen.has(name)) extra.push(p);
+  }
+  for (const [name, r] of mach.restoring) {
+    if (!seen.has(name) && r?.placeholder) extra.push(r.placeholder);
   }
   return [...extra, ...real];
 }
@@ -362,6 +377,11 @@ const mFindTarget = (id, name) => {
 };
 const mFindOpen = () => {
   const all = mAll();
+  if (mach.open && mach.restoring.has(mach.open)) {
+    const byName = all.find((m) => m.name === mach.open);
+    if (byName) return byName;
+    return mach.restoring.get(mach.open)?.placeholder || null;
+  }
   if (mach.openId) {
     const byId = all.find((m) => m.id === mach.openId);
     if (byId) {
@@ -378,6 +398,7 @@ const mGuestHome = (m) => (m.home === "host" && !WIN ? mach.info.hostHome : mach
 const mHomeOf = (m) => (m.home === "folder" ? m.folder : mGuestHome(m));
 const mBadName = (n, allow = "") => {
   if (!n) return "Give it a name.";
+  if (n.length > 64) return "Use 64 characters or fewer.";
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(n)) return "Use letters, numbers and dashes only.";
   if (n !== allow && mFind(n)) return `There is already a machine called ${n}.`;
   return "";
@@ -595,7 +616,7 @@ function machinesEmpty() {
 }
 
 /* ---- Machine detail ---- */
-const M_TABS = [["overview", "Overview"], ["logs", "Logs"], ["terminal", "Terminal"], ["files", "Files"], ["ports", "Ports"], ["settings", "Settings"]];
+const M_TABS = [["overview", "Overview"], ["logs", "Logs"], ["terminal", "Terminal"], ["files", "Files"], ["ports", "Ports"], ["snapshots", "Snapshots"], ["settings", "Settings"]];
 
 function mStopPortsPoll() {
   if (mach.portsTimer) { clearInterval(mach.portsTimer); mach.portsTimer = null; }
@@ -670,6 +691,9 @@ function mBindDetail(m, tab) {
   } else {
     mStopPortsPoll();
   }
+  if (tab === "snapshots" && !mach.restoring.has(m.name)) {
+    send("machinesnapshots", { value: { action: "list", name: m.name } });
+  }
   if (tab === "overview" || tab === "settings") {
     send("inspect", { id: d.id });
     if (tab === "settings") send("machinessh", { value: { action: "status" } });
@@ -706,7 +730,8 @@ function mRedraw() {
 }
 
 function machineDetail(m, content = $("content"), inDrawer = false) {
-  const up = m.state === "running" && !m.busy;
+  const busy = Boolean(m.busy || mach.restoring.has(m.name));
+  const up = m.state === "running" && !busy;
   const a = (k) => `data-m="${k}" data-n="${esc(m.name)}"`;
   if (m.container && ui.detail?.id !== m.id) mBindDetail(m, mach.tab);
   else if (m.container && ui.detail?.id === m.id) ui.detail.name = m.cname;
@@ -723,9 +748,9 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
   const head = `<div class="dhead"><div class="tile-wrap">${mTile(m)}</div><div class="who"><b>${esc(m.name)}</b></div>${mPill(m)}${domain && up ? localChip(domain) + copyBtn(domain, "address") : ""}${mChips(m)}${inDrawer ? drawerControls() : ""}
     <dl class="dfacts"><div><dt>Image</dt><dd><span class="mono">${esc(m.image)}</span></dd></div><div><dt>User</dt><dd>${esc(mach.info.user)}</dd></div><div><dt>Shell command</dt><dd><span class="mono">${esc(mShellCmd(m))}</span>${copyBtn(mShellCmd(m), "command")}</dd></div></dl></div>
     <div class="dtabs" role="tablist">${M_TABS.map(([k, l]) => `<button ${a("tab")} data-tab="${k}" aria-current="${mach.tab === k}">${l}</button>`).join("")}<span class="spacer"></span><span class="dacts">
-    ${m.busy ? `<span class="hspin mspin"></span>` : up ? (openUrl ? ibtn("open", `Open ${openUrl}`, `data-open="${esc(openUrl)}"`) : "") + ibtn("restart", "Restart", a("restart")) + ibtn("stop", "Stop", a("stop"), "halt") : m.fail && !m.id ? "" : ibtn("play", "Start", a("start"), "go")}${ibtn("trash", "Delete", a("delete"), "danger")}${btn("⋯", `${a("menu")} title="More" aria-label="More for ${esc(m.name)}" aria-haspopup="menu"`, "more")}</span></div>`;
+    ${busy ? `<span class="hspin mspin"></span>` : (up ? (openUrl ? ibtn("open", `Open ${openUrl}`, `data-open="${esc(openUrl)}"`) : "") + ibtn("restart", "Restart", a("restart")) + ibtn("stop", "Stop", a("stop"), "halt") : m.fail && !m.id ? "" : ibtn("play", "Start", a("start"), "go")) + ibtn("trash", "Delete", a("delete"), "danger")}${btn("⋯", `${a("menu")} title="More" aria-label="More for ${esc(m.name)}" aria-haspopup="menu"`, "more")}</span></div>`;
 
-  const key = `${m.name}|${mach.tab}|${up}|${m.busy || ""}|${m.fail?.s || ""}|${inDrawer ? "d" : "f"}`;
+  const key = `${m.name}|${mach.tab}|${up}|${m.busy || ""}|${busy ? "1" : "0"}|${m.fail?.s || ""}|${inDrawer ? "d" : "f"}`;
   let body = content.querySelector("#mbody");
   const sameFrame = body && content._mkey === key;
 
@@ -820,6 +845,28 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
     body.dataset.mtab = "ports";
     body._phtml = phtml;
     body.innerHTML = phtml;
+  } else if (mach.tab === "snapshots") {
+    const sstate = mach.snapshots.get(m.name) || { loaded: false, busy: "", items: [] };
+    const snapKey = `${m.name}|${sstate.loaded}|${sstate.busy}|${JSON.stringify(sstate.items)}`;
+    if (body.dataset.mtab === "snapshots" && body.dataset.msnap === snapKey && sameFrame && body.querySelector("#msnap-form")) return;
+    const oldInp = body.dataset.mtab === "snapshots" && body.dataset.msnapMachine === m.name ? body.querySelector("#msnap-name") : null;
+    const draft = oldInp && !oldInp.disabled ? oldInp.value : "";
+    const focused = Boolean(oldInp && !oldInp.disabled && document.activeElement === oldInp);
+    const selStart = focused ? oldInp.selectionStart : null;
+    const selEnd = focused ? oldInp.selectionEnd : null;
+    body.dataset.mtab = "snapshots";
+    body.dataset.msnap = snapKey;
+    body.dataset.msnapMachine = m.name;
+    body.innerHTML = warnBanner + mSnapshotsTab(m, sstate);
+    const nextInp = $("msnap-name");
+    if (draft && nextInp && !nextInp.disabled) nextInp.value = draft;
+    mSnapshotsReady(m);
+    if (focused && nextInp && !nextInp.disabled) {
+      nextInp.focus();
+      if (selStart != null && selEnd != null && typeof nextInp.setSelectionRange === "function") {
+        nextInp.setSelectionRange(selStart, selEnd);
+      }
+    }
   } else if (mach.tab === "settings") {
     const ready = !m.id || !!m.info;
     const sver = `${ready}|${mach.settingsVer}|${m.id || ""}|${m.info ? (m.cpus || "") + ":" + (m.memmb || "") + ":" + (m.storagemb || "") + ":" + m.auto + ":" + (mach.ports.get(m.id)?.auto ?? m.autoports) + ":" + m.name : ""}`;
@@ -915,6 +962,205 @@ function mPortsTab(m, up) {
     }).join("")}${orphanRows}</tbody></table>`;
 }
 
+function mSnapValid(n) {
+  return typeof n === "string" && n.length > 0 && n.length <= 64 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n);
+}
+
+function mSnapAge(ts) {
+  if (!ts) return "-";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts));
+  if (diff < 60) return "Just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function mSnapshotsTab(m, sstate) {
+  if (!m.id) return `<p class="muted">Snapshots are available once the machine is created.</p>`;
+  const comp = mComputer();
+  const lead = m.home === "folder"
+    ? `Snapshots capture this machine's root filesystem and installed packages. Your chosen home folder (${esc(m.folder)}) is untouched.`
+    : m.home === "host" && !WIN
+      ? `Snapshots capture this machine's root filesystem and installed packages. Your ${comp}'s shared home folder is untouched.`
+      : `Snapshots capture this machine's root filesystem, installed packages, and home folder so you can roll back in seconds.`;
+  const busy = !!sstate.busy;
+  const form = `<form id="msnap-form" class="mset" style="margin-bottom:16px">
+    <label for="msnap-name">New snapshot</label>
+    <div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input class="field" id="msnap-name" placeholder="before-upgrade" autocomplete="off" spellcheck="false" style="max-width:260px"${busy ? " disabled" : ""}>
+        <button type="submit" class="btn primary" id="msnap-create"${busy ? " disabled" : ""}>${busy ? esc(sstate.busy) : "Create snapshot"}</button>
+      </div>
+      <small id="msnap-err" class="mred"></small>
+    </div>
+  </form>`;
+  if (!sstate.loaded) {
+    return `<p class="mlead">${lead}</p>${form}<p class="muted">Loading snapshots…</p>`;
+  }
+  if (!sstate.items.length) {
+    return `<p class="mlead">${lead}</p>${form}<div class="empty"><div><h3>No snapshots yet</h3><p>Take a snapshot before upgrading packages or trying changes so you can roll back cleanly.</p></div></div>`;
+  }
+  const rows = sstate.items.map((s) => `<tr>
+    <td><b class="mono">${esc(s.name)}</b></td>
+    <td>${esc(mSnapAge(s.created))}</td>
+    <td class="num">${s.size ? size(s.size) : "-"}</td>
+    <td class="r"><span class="mbtns">${btn("Restore", `data-m="snaprestore" data-n="${esc(m.name)}" data-snap="${esc(s.name)}"${busy ? " disabled" : ""}`)}${btn("Delete", `data-m="snapdelete" data-n="${esc(m.name)}" data-snap="${esc(s.name)}"${busy ? " disabled" : ""}`, "danger")}</span></td>
+  </tr>`).join("");
+  return `<p class="mlead">${lead}</p>${form}<table class="files mtab"><thead><tr><th>Snapshot</th><th>Created</th><th>Size</th><th class="r">Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function mSnapshotsReady(m) {
+  const f = $("msnap-form");
+  if (!f) return;
+  const inp = $("msnap-name");
+  const err = $("msnap-err");
+  const btnEl = $("msnap-create");
+  const validate = () => {
+    const val = inp.value.trim();
+    const bad = !val ? "" : mSnapValid(val) ? "" : "Start with a letter or digit; use letters, digits, dots, underscores and dashes.";
+    err.textContent = bad;
+    const sstate = mach.snapshots.get(m.name);
+    btnEl.disabled = !val || !!bad || !!sstate?.busy;
+  };
+  inp.addEventListener("input", validate);
+  validate();
+  f.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const snap = inp.value.trim();
+    if (!mSnapValid(snap)) return;
+    const cur = mach.snapshots.get(m.name) || { loaded: true, busy: "", items: [] };
+    cur.busy = "Creating…";
+    mach.snapshots.set(m.name, cur);
+    send("machinesnapshots", { value: { action: "create", name: m.name, snap } });
+    mRedraw();
+  });
+}
+
+function mSnapRestore(m, snap) {
+  if (!m || !snap) return;
+  confirmRemove(
+    `Restore ${esc(m.name)} to ${esc(snap)}?`,
+    `This replaces ${esc(m.name)}'s root filesystem with snapshot <span class="mono">${esc(snap)}</span>. If restoring fails, Kiri attempts to roll back to the previous machine state.`,
+    "Restore",
+    () => {
+      const cur = mach.snapshots.get(m.name) || { loaded: true, busy: "", items: [] };
+      cur.busy = "Restoring…";
+      mach.snapshots.set(m.name, cur);
+      mach.restoring.set(m.name, {
+        oldId: m.id,
+        snap,
+        placeholder: { ...m, busy: `Restoring ${snap}…`, fail: null },
+      });
+      send("machinesnapshots", { value: { action: "restore", name: m.name, snap } });
+      mRedraw();
+    }
+  );
+}
+
+function mSnapDelete(m, snap) {
+  if (!m || !snap) return;
+  confirmRemove(
+    `Delete snapshot ${esc(snap)}?`,
+    `Snapshot <span class="mono">${esc(snap)}</span> will be removed from ${esc(m.name)}.`,
+    "Delete",
+    () => {
+      const cur = mach.snapshots.get(m.name) || { loaded: true, busy: "", items: [] };
+      cur.busy = "Deleting…";
+      mach.snapshots.set(m.name, cur);
+      send("machinesnapshots", { value: { action: "delete", name: m.name, snap } });
+      mRedraw();
+    }
+  );
+}
+
+function mCloneDialog(m) {
+  if (!m?.id) return;
+  document.querySelector(".mclone-scrim")?.remove();
+  const defName = mFreeName(`${m.name}-copy`);
+  const scrim = document.createElement("div");
+  scrim.className = "scrim mclone-scrim";
+  scrim.innerHTML = `<form class="dialog" role="dialog" aria-modal="true" aria-labelledby="mc-t">
+    <h3 id="mc-t">Clone ${esc(m.name)}</h3>
+    <p class="mlead">Creates a new machine with a copy of ${esc(m.name)}'s packages and files.</p>
+    <div class="mset"><label for="mc-name">New name</label><div><input class="field" id="mc-name" value="${esc(defName)}" autocomplete="off" spellcheck="false"><small id="mc-err" class="mred"></small></div></div>
+    <div class="mset"><label for="mc-home">Home folder</label><div><select class="field" id="mc-home"><option value="">Keep same as ${esc(m.name)}</option><option value="local">Own home (inside the machine)</option></select></div></div>
+    <div class="row-end"><span></span><span><button type="button" class="btn" data-x>Cancel</button> <button type="submit" class="btn primary" id="mc-go">Clone</button></span></div>
+  </form>`;
+  document.body.append(scrim);
+  const close = () => { scrim.remove(); document.removeEventListener("keydown", key, true); };
+  const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+  document.addEventListener("keydown", key, true);
+  scrim.addEventListener("click", (e) => { if (e.target === scrim || e.target.closest("[data-x]")) close(); });
+  const inp = scrim.querySelector("#mc-name");
+  const err = scrim.querySelector("#mc-err");
+  const go = scrim.querySelector("#mc-go");
+  const check = () => {
+    const n = inp.value.trim();
+    const bad = mBadName(n);
+    err.textContent = bad;
+    go.disabled = !!bad;
+  };
+  inp.addEventListener("input", check);
+  check();
+  inp.focus();
+  inp.select();
+  scrim.querySelector("form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = inp.value.trim();
+    if (mBadName(name)) return;
+    const home = scrim.querySelector("#mc-home").value;
+    close();
+    const payload = { src: m.name, name };
+    if (home) payload.home = home;
+    mach.pending.set(name, {
+      id: null,
+      container: null,
+      cname: `machine-${name}`,
+      name,
+      distro: m.distro,
+      image: m.image,
+      state: "stopped",
+      status: "Cloning",
+      busy: `Cloning ${m.name}…`,
+      pull: null,
+      fail: null,
+      home: home || m.home,
+      folder: home ? "" : m.folder,
+      drive: m.drive,
+      systemd: m.systemd,
+      docker: m.docker,
+      sshAgent: m.sshAgent,
+      mounts: m.mounts || [],
+      intel: m.intel,
+      cpus: m.cpus,
+      memmb: m.memmb,
+      storagemb: m.storagemb,
+      auto: m.auto,
+      ip: "",
+      disk: 0,
+      cpu: null,
+      mem: null,
+      createReq: null,
+      cloneReq: payload,
+    });
+    machClose();
+    if (ui.view !== "machines") show("machines");
+    else render();
+    send("machineclone", { value: payload });
+  });
+}
+
+function mExport(m) {
+  if (!m?.id || mach.exporting.has(m.name)) return;
+  mPick("save", (path) => {
+    if (!path) return;
+    mach.exporting.add(m.name);
+    toast("ok", `Exporting ${m.name}…`);
+    send("machineexport", { value: { name: m.name, path } });
+    render();
+  }, `${m.name}.tar.gz`);
+}
+
 /* ---- Limits control (CPU & Memory steppers + MB/GB unit toggle) ---- */
 const mLimShow = (k, v, u) => String(k === "cpu" ? +v.toFixed(2) : u === "GB" ? +(v / 1024).toFixed(2) : Math.round(v));
 
@@ -1003,6 +1249,7 @@ function mWireLimits(root, changed) {
 
 function mSettingsTab(m) {
   if (!m.id) return `<p class="muted">Settings are available once the machine is created.</p>`;
+  if (m.busy || mach.restoring.has(m.name)) return `<p class="muted">Wait for the current operation to finish before changing settings.</p>`;
   if (!m.info) return `<p class="muted">Loading settings…</p>`;
   const row = (l, c, n = "") => `<div class="mset"><label>${l}</label><div>${c}${n ? `<small>${n}</small>` : ""}</div></div>`;
   const autoports = mach.ports.get(m.id)?.auto ?? m.autoports;
@@ -1048,7 +1295,7 @@ function mSettingsReady(m) {
     const n = $("ms-name").value.trim();
     const e = mBadName(n, m.name);
     $("ms-err").textContent = e;
-    $("ms-save").disabled = !!e || lim.bad() || !dirty();
+    $("ms-save").disabled = !!m.busy || mach.restoring.has(m.name) || !!e || lim.bad() || !dirty();
   };
   lim = mWireLimits(f, ok);
   f.addEventListener("input", ok);
@@ -1066,6 +1313,7 @@ function mSettingsReady(m) {
   });
   f.addEventListener("submit", (e) => {
     e.preventDefault();
+    if (m.busy || mach.restoring.has(m.name)) return;
     const n = $("ms-name").value.trim();
     if (mBadName(n, m.name) || lim.bad() || !dirty()) return;
     $("ms-save").disabled = true;
@@ -1101,7 +1349,8 @@ function mWhy(m) {
 function mMenu(btnEl, m) {
   mach.closeMenu?.(false);
   document.querySelector(".mmenu")?.remove();
-  const up = m.state === "running" && !m.busy;
+  const busy = Boolean(m.busy || mach.restoring.has(m.name));
+  const up = m.state === "running" && !busy;
   const web = mPortsList(m).find((p) => p.web && p.to);
   const it = (k, l, off, cls = "") => `<button role="menuitem" class="${cls}" data-m="${k}" data-n="${esc(m.name)}"${off ? " disabled" : ""}>${l}</button>`;
   const el = document.createElement("div");
@@ -1122,9 +1371,12 @@ function mMenu(btnEl, m) {
     it("finder", !WIN && !LINUX ? "Show files in Finder" : "Browse files", !up) +
     it("web", web ? `Open localhost:${web.to} in the browser` : "Open in the browser", !up || !web) +
     `<hr>` +
-    it("settings", "Settings", !!m.busy || !m.id) +
+    it("clone", "Clone…", busy || !m.id) +
+    it("snapshots", "Snapshots", busy || !m.id) +
+    it("export", mach.exporting.has(m.name) ? "Exporting…" : "Export…", busy || !m.id || mach.exporting.has(m.name)) +
+    it("settings", "Settings", busy || !m.id) +
     `<hr>` +
-    it("delete", "Delete", !!m.busy, "danger");
+    it("delete", "Delete", busy, "danger");
   document.body.append(el);
   const r = btnEl.getBoundingClientRect();
   el.style.top = `${Math.min(r.bottom + 4, innerHeight - el.offsetHeight - 8)}px`;
@@ -1156,9 +1408,12 @@ function mAct(k, m) {
 }
 
 function mRemoveNow(m) {
+  if (mach.restoring.has(m.name)) return;
   if (m.id && mach.deleting.has(m.id)) return;
   if (mach.open === m.name || (mach.openId && mach.openId === m.id)) machClose();
   mach.pending.delete(m.name);
+  mach.snapshots.delete(m.name);
+  mach.restoring.delete(m.name);
   if (m.id) {
     mach.deleting.set(m.id, m.name);
     ctrActing("remove", m.id);
@@ -1170,13 +1425,14 @@ function mRemoveNow(m) {
 }
 
 function mDelete(m) {
+  if (m.busy || mach.restoring.has(m.name)) return;
   const comp = mComputer();
   const stopping = m.state === "running" || m.container?.State === "paused" || m.container?.State === "restarting" ? "It will be stopped first. " : "";
   const body = m.home === "folder"
-    ? `${stopping}Its packages and files go. The folder <span class="mono">${esc(m.folder)}</span> stays.`
+    ? `${stopping}Its packages, files, and snapshots go. The folder <span class="mono">${esc(m.folder)}</span> stays.`
     : m.home === "local"
-      ? `${stopping}Everything in it goes, <b>its home folder too</b>.${mach.info.hostDir ? ` Files under <span class="mono">${esc(mach.info.hostDir)}</span> stay.` : ""}`
-      : `${stopping}Its packages and files go.${WIN ? "" : ` Your home folder on this ${comp} stays.`}`;
+      ? `${stopping}Everything in it goes, <b>its home folder and snapshots too</b>.${mach.info.hostDir ? ` Files under <span class="mono">${esc(mach.info.hostDir)}</span> stay.` : ""}`
+      : `${stopping}Its packages, files, and snapshots go.${WIN ? "" : ` Your home folder on this ${comp} stays.`}`;
   confirmRemove(`Delete ${esc(m.name)}?`, body, "Delete", () => {
     mRemoveNow(m);
   });
@@ -1194,6 +1450,13 @@ function mRetry(m) {
   } else if (req && !m.id) {
     mach.pending.delete(m.name);
     mStartCreate(req);
+  } else if (m.cloneReq && !m.id) {
+    const p = mach.pending.get(m.name) || { ...m };
+    p.fail = null;
+    p.busy = `Cloning ${m.cloneReq.src}…`;
+    mach.pending.set(m.name, p);
+    mRedraw();
+    send("machineclone", { value: m.cloneReq });
   } else if (m.id) {
     mach.pending.delete(m.name);
     mAct("start", m);
@@ -1239,8 +1502,12 @@ function mStartCreate(req) {
 }
 
 /* ---- Native picker bridge ---- */
-function mPick(kind, fn) {
+function mPick(kind, fn, defaultName = "") {
   mach.pickCb = { kind, fn };
+  if (kind === "save") {
+    send("machinepicksave", { value: { defaultName: defaultName || "machine.tar.gz" } });
+    return;
+  }
   send(kind === "dir" ? "machinepickfolder" : kind === "script" ? "machinepickscript" : "machinepickfile");
 }
 
@@ -1780,6 +2047,10 @@ function machinesOn(e) {
         if (btnEl) btnEl.disabled = false;
       } else {
         if (mach.open === e.oldName && e.name) mach.open = e.name;
+        if (e.oldName && e.name && e.oldName !== e.name && mach.snapshots.has(e.oldName)) {
+          mach.snapshots.set(e.name, mach.snapshots.get(e.oldName));
+          mach.snapshots.delete(e.oldName);
+        }
         if (ui.detail?.id) {
           if (mach._lastAutoports !== undefined) {
             const mp = mach.ports.get(ui.detail.id) || { auto: true, ports: [] };
@@ -1826,6 +2097,47 @@ function machinesOn(e) {
     case "machinesshask":
       mAskSshConsent(e.name, e.home || "/", true, e.editor || "code");
       break;
+    case "machinesnapshots": {
+      const mname = e.name;
+      if (mname) {
+        const prev = mach.snapshots.get(mname) || { loaded: false, busy: "", items: [] };
+        const items = Array.isArray(e.snapshots) ? e.snapshots : prev.items;
+        const curR = mach.restoring.get(mname);
+        let nextBusy = e.action !== "restore" && curR ? prev.busy : "";
+        if (e.action === "restore") {
+          if (e.error || !e.newId || ui.containers.some((c) => c.Id === e.newId)) {
+            mach.restoring.delete(mname);
+            nextBusy = "";
+          } else if (curR) {
+            curR.newId = e.newId;
+            nextBusy = prev.busy || "Restoring…";
+          }
+        }
+        mach.snapshots.set(mname, { loaded: true, busy: nextBusy, items });
+      }
+      if (e.error) {
+        toast("error", e.error);
+      } else if (e.action === "create" && e.snap) {
+        toast("ok", `Created snapshot ${e.snap}`);
+      } else if (e.action === "delete" && e.snap) {
+        toast("ok", `Deleted snapshot ${e.snap}`);
+      } else if (e.action === "restore" && e.snap) {
+        if (e.newId && mach.open === mname) {
+          mach.openId = e.newId;
+          if (ui.detail && ui.detail.id !== e.newId) closeDetail();
+        }
+        toast("ok", `Restored ${mname} to ${e.snap}`);
+      }
+      if (ui.view === "machines" && (mach.open === mname || e.action === "restore")) render();
+      break;
+    }
+    case "machineexported": {
+      if (e.name) mach.exporting.delete(e.name);
+      if (e.error) toast("error", e.error);
+      else toast("ok", `Exported ${e.name}${e.size ? ` (${size(e.size)})` : ""}`);
+      if (ui.view === "machines") render();
+      break;
+    }
   }
 }
 
@@ -1841,10 +2153,24 @@ function machinesAfterEvent(e) {
     }
   }
   if (e.type === "lists") {
+    let clearedRestoring = false;
+    for (const [rname, r] of [...mach.restoring]) {
+      if (r?.newId && ui.containers.some((c) => c.Id === r.newId)) {
+        mach.restoring.delete(rname);
+        const s = mach.snapshots.get(rname);
+        if (s?.busy) s.busy = "";
+        if (mach.open === rname) {
+          mach.openId = r.newId;
+          if (ui.detail && ui.detail.id !== r.newId) closeDetail();
+        }
+        clearedRestoring = true;
+      }
+    }
     // Keep pending entries while actively creating (busy) or failed so setup
     // progress and retry state are never prematurely dropped by a lists refresh.
     const nMach = $("n-machines");
     if (nMach) nMach.textContent = machinesCount() || "";
+    if (clearedRestoring && ui.view === "machines") render();
   }
   if (ui.view === "machines" && mach.open && ["inspect", "listening", "share", "stats"].includes(e.type)) {
     if (e.type === "stats") return; // drawStats() already updated statsEl live
@@ -1872,6 +2198,11 @@ document.addEventListener("click", (ev) => {
   if (k === "menu") return mMenu(b, m);
   if (k === "shell") return openMachine(m.name, "terminal", { drawer: keepSplit });
   if (k === "settings") return openMachine(m.name, "settings", { drawer: keepSplit });
+  if (k === "snapshots") return openMachine(m.name, "snapshots", { drawer: keepSplit });
+  if (k === "clone") return mCloneDialog(m);
+  if (k === "export") return mExport(m);
+  if (k === "snaprestore") return mSnapRestore(m, b.dataset.snap);
+  if (k === "snapdelete") return mSnapDelete(m, b.dataset.snap);
   if (k === "logs") return openMachine(m.name, "logs", { drawer: keepSplit });
   if (k === "tab") return openMachine(m.name, b.dataset.tab, { drawer: keepSplit });
   if (k === "delete") return mDelete(m);

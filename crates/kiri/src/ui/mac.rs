@@ -795,6 +795,7 @@ pub(super) fn pick_image_file(title: &str, done: impl FnOnce(Option<std::path::P
                 NSString::from_str("tar"),
                 NSString::from_str("gz"),
                 NSString::from_str("tgz"),
+                NSString::from_str("zst"),
             ]);
             let _: () = msg_send![&*panel, setAllowedFileTypes: &*kinds];
             let answer: isize = msg_send![&*panel, runModal];
@@ -823,6 +824,33 @@ pub(super) fn pick_script_file(title: &str, done: impl FnOnce(Option<std::path::
             let words = NSString::from_str(&title);
             let _: () = msg_send![&*panel, setTitle: &*words];
             let _: () = msg_send![&*panel, setMessage: &*words];
+            let answer: isize = msg_send![&*panel, runModal];
+            if answer != 1 {
+                return None;
+            }
+            let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
+            let path: Option<Retained<NSString>> = msg_send![&*url?, path];
+            Some(std::path::PathBuf::from(path?.to_string()))
+        })();
+        done(picked);
+    });
+}
+
+/// Machine Export: AppKit's save panel for choosing a `.tar` or `.tar.gz` output path.
+pub(super) fn pick_save_file(title: &str, default_name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    let default_name = default_name.to_owned();
+    DispatchQueue::main().exec_async(move || {
+        // SAFETY: on the main thread (main queue); NSSavePanel's documented
+        // messages, with the argument types AppKit declares.
+        let picked = (|| unsafe {
+            let panel: Retained<AnyObject> = msg_send![objc2::class!(NSSavePanel), savePanel];
+            let words = NSString::from_str(&title);
+            let _: () = msg_send![&*panel, setTitle: &*words];
+            let _: () = msg_send![&*panel, setMessage: &*words];
+            let fname = NSString::from_str(&default_name);
+            let _: () = msg_send![&*panel, setNameFieldStringValue: &*fname];
+            let _: () = msg_send![&*panel, setCanCreateDirectories: true];
             let answer: isize = msg_send![&*panel, runModal];
             if answer != 1 {
                 return None;

@@ -2610,7 +2610,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "machinepickfolder" => crate::app::pick_folder("Choose a folder", |path| machines::picked_folder(path, emit)),
         "machinepickfile" => crate::app::pick_file(
             "Choose an image file",
-            &[("Image archives".to_owned(), "*.tar;*.tar.gz;*.tgz".to_owned())],
+            &[("Image archives".to_owned(), "*.tar;*.tar.gz;*.tgz;*.tar.zst".to_owned())],
             |path| machines::picked_file(path, emit),
         ),
         "machinepickscript" => crate::app::pick_file(
@@ -2618,6 +2618,18 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             &[("Shell scripts".to_owned(), "*.sh".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
             |path| machines::picked_script(path, emit),
         ),
+        "machinepicksave" => {
+            let def = machines::sanitize_export_filename(c.value["defaultName"].as_str().unwrap_or("machine.tar.gz"));
+            crate::app::pick_save_file(
+                "Export machine archive",
+                &def,
+                &[
+                    ("Gzip archive (*.tar.gz)".to_owned(), "*.tar.gz;*.tgz".to_owned()),
+                    ("Tar archive (*.tar)".to_owned(), "*.tar".to_owned()),
+                ],
+                |path| machines::picked_save(path, emit),
+            );
+        }
         "machineterminal" => detail::machine_terminal(&c.name, &env().pipe),
         "storagepick" => {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {

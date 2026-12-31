@@ -685,4 +685,333 @@ t("workflow essentials: mounts, docker, ssh-agent, and multi-editor menu", () =>
   }
 });
 
+// 5. Machine lifecycle: Clone dialog, Snapshots tab (list/create/restore/delete), and Export
+t("lifecycle: clone dialog, snapshots tab, and export flow", () => {
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "ml1",
+        Names: ["/machine-work"],
+        Image: "ubuntu:24.04",
+        State: "running",
+        Status: "Up 5m",
+        Ports: [],
+        Labels: {
+          "dev.kiri.machine": "work",
+          "dev.kiri.machine.distro": "ubuntu",
+          "dev.kiri.machine.home": "local",
+        },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  openMachine("work", "overview");
+  document.querySelector('.dacts [data-m="menu"]').click();
+  const menuText = document.querySelector(".mmenu")?.textContent || "";
+  for (const label of ["Clone…", "Snapshots", "Export…"]) {
+    if (!menuText.includes(label)) throw new Error(`machine menu missing ${label}: ${menuText}`);
+  }
+
+  // Clone dialog validates name and submits machineclone
+  document.querySelector('.mmenu [data-m="clone"]').click();
+  const cDlg = document.querySelector(".mclone-scrim .dialog");
+  if (!cDlg) throw new Error("clone dialog did not open");
+  const cName = cDlg.querySelector("#mc-name");
+  eq(cName.value, "work-copy", "clone default name");
+  cName.value = "work"; cName.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!cDlg.querySelector("#mc-go").disabled) throw new Error("duplicate clone name must disable Clone");
+  cName.value = "work-exp"; cName.dispatchEvent(new Event("input", { bubbles: true }));
+  if (cDlg.querySelector("#mc-go").disabled) throw new Error("valid clone name must enable Clone");
+  cDlg.querySelector("#mc-home").value = "local";
+  cDlg.querySelector("#mc-go").click();
+  const cloneReq = sent.findLast((x) => x.cmd === "machineclone");
+  eq(cloneReq?.value?.src, "work", "machineclone src");
+  eq(cloneReq?.value?.name, "work-exp", "machineclone dst");
+  eq(cloneReq?.value?.home, "local", "machineclone home override");
+  mach.pending.clear();
+
+  // Snapshots tab: lists snapshots, validates name, creates, confirms restore, and deletes
+  openMachine("work", "snapshots");
+  const listReq = sent.findLast((x) => x.cmd === "machinesnapshots");
+  eq(listReq?.value?.action, "list", "opening Snapshots tab requests list");
+  eq(listReq?.value?.name, "work", "list targets open machine");
+
+  kiri.on({
+    type: "machinesnapshots",
+    name: "work",
+    action: "list",
+    snapshots: [{ name: "clean-base", created: Math.floor(Date.now() / 1000) - 120, size: 120 * 1024 * 1024, id: "sha256:abc" }],
+  });
+  if (!document.getElementById("mbody").textContent.includes("clean-base")) {
+    throw new Error("Snapshots tab must render listed snapshots");
+  }
+  const snapIn = document.getElementById("msnap-name");
+  snapIn.value = "-bad"; snapIn.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!document.getElementById("msnap-create").disabled) throw new Error("invalid snapshot name must disable Create");
+  snapIn.value = "before-upgrade"; snapIn.dispatchEvent(new Event("input", { bubbles: true }));
+  if (document.getElementById("msnap-create").disabled) throw new Error("valid snapshot name must enable Create");
+  document.getElementById("msnap-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  const snapCreateReq = sent.findLast((x) => x.cmd === "machinesnapshots");
+  eq(snapCreateReq?.value?.action, "create", "snapshot create action");
+  eq(snapCreateReq?.value?.snap, "before-upgrade", "snapshot create name");
+
+  // Clear busy state and test Restore confirmation
+  kiri.on({
+    type: "machinesnapshots",
+    name: "work",
+    action: "create",
+    snap: "before-upgrade",
+    snapshots: [
+      { name: "before-upgrade", created: Math.floor(Date.now() / 1000), size: 125 * 1024 * 1024, id: "sha256:def" },
+      { name: "clean-base", created: Math.floor(Date.now() / 1000) - 120, size: 120 * 1024 * 1024, id: "sha256:abc" },
+    ],
+  });
+  document.querySelector('[data-m="snaprestore"][data-snap="clean-base"]').click();
+  const confirmBtn = document.querySelector(".scrim .dialog .btn.primary, .scrim .dialog .btn.danger");
+  if (!confirmBtn) throw new Error("restore confirmation dialog did not open");
+  confirmBtn.click();
+  const snapRestoreReq = sent.findLast((x) => x.cmd === "machinesnapshots");
+  eq(snapRestoreReq?.value?.action, "restore", "snapshot restore action");
+  eq(snapRestoreReq?.value?.snap, "clean-base", "snapshot restore name");
+
+  // Intermediate daemon lists refresh during restore (old container renamed to machine-rb-*)
+  // must hide the rollback container and keep the open detail panel pinned on "work".
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "ml1",
+        Names: ["/machine-rb-1a2b"],
+        Image: "ubuntu:24.04",
+        State: "exited",
+        Status: "Exited (0)",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "rb-1a2b", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  eq(mach.open, "work", "detail view stays open on work during restore rename");
+  if (mAll().some((x) => x.name === "rb-1a2b")) {
+    throw new Error("temporary rollback container must stay hidden during restore");
+  }
+
+  // Second intermediate lists refresh when the replacement container starts before
+  // restore completes (plus a stray list reply) must keep controls disabled and busy set.
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "ml1",
+        Names: ["/machine-rb-1a2b"],
+        Image: "ubuntu:24.04",
+        State: "exited",
+        Status: "Exited (0)",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "rb-1a2b", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+      {
+        Id: "ml2",
+        Names: ["/machine-work"],
+        Image: "kiri-machine-base/work:restore-1",
+        State: "running",
+        Status: "Up 1s",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "work", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  kiri.on({
+    type: "machinesnapshots",
+    name: "work",
+    action: "list",
+    snapshots: [
+      { name: "before-upgrade", created: Math.floor(Date.now() / 1000), size: 125 * 1024 * 1024, id: "sha256:def" },
+      { name: "clean-base", created: Math.floor(Date.now() / 1000) - 120, size: 120 * 1024 * 1024, id: "sha256:abc" },
+    ],
+  });
+  if (!document.querySelector('[data-m="snaprestore"][data-snap="clean-base"]').disabled) {
+    throw new Error("stray list reply mid-restore must not re-enable Restore button");
+  }
+  if (!mFind("work")?.busy) {
+    throw new Error("replacement container must stay marked busy until restore finishes");
+  }
+  if (document.querySelector('.dacts [data-m="delete"]')) {
+    throw new Error("Delete button must be hidden while restore is in progress");
+  }
+  openMachine("work", "settings");
+  if (document.getElementById("mset")) {
+    throw new Error("Settings form must be blocked while restore is in progress");
+  }
+  openMachine("work", "snapshots");
+
+  // Restore finishes (emits newId before refreshed lists arrive with ml3) and keeps controls locked until lists delivers ml3
+  kiri.on({
+    type: "machinesnapshots",
+    name: "work",
+    action: "restore",
+    snap: "clean-base",
+    newId: "ml3",
+    snapshots: [
+      { name: "before-upgrade", created: Math.floor(Date.now() / 1000), size: 125 * 1024 * 1024, id: "sha256:def" },
+      { name: "clean-base", created: Math.floor(Date.now() / 1000) - 120, size: 120 * 1024 * 1024, id: "sha256:abc" },
+    ],
+  });
+  if (!mach.restoring.has("work")) {
+    throw new Error("restoring lock must remain until lists delivers newId");
+  }
+  if (document.querySelector('.dacts [data-m="delete"]')) {
+    throw new Error("Delete button must stay hidden when restore reply precedes refreshed lists");
+  }
+  // Switching tabs before lists arrives must not leave mach.openId stuck on the old ID once lists delivers ml3
+  openMachine("work", "overview");
+  openMachine("work", "snapshots");
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "ml3",
+        Names: ["/machine-work"],
+        Image: "kiri-machine-base/work:restore-1",
+        State: "running",
+        Status: "Up 1s",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "work", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+      {
+        Id: "ml9",
+        Names: ["/machine-other"],
+        Image: "ubuntu:24.04",
+        State: "running",
+        Status: "Up 5m",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "other", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  if (mach.restoring.has("work")) {
+    throw new Error("restoring lock must clear once lists delivers newId");
+  }
+  if (!document.querySelector('.dacts [data-m="delete"]')) {
+    throw new Error("Delete button must re-enable after lists delivers restored machine");
+  }
+  eq(mach.open, "work", "detail view remains open on work after restore");
+  eq(mach.openId, "ml3", "detail view tracks new container ID after restore even after tab switch");
+
+  // Unsaved Settings edits on another machine must survive delayed snapshot replies, restores, and lists clearing restoring
+  openMachine("other", "settings");
+  kiri.on({
+    type: "inspect",
+    id: "ml9",
+    info: {
+      Id: "ml9",
+      Name: "/machine-other",
+      Config: { Labels: { "dev.kiri.machine": "other", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" } },
+      HostConfig: {},
+      State: { Running: true },
+    },
+  });
+  const otherNameInput = document.getElementById("ms-name");
+  if (!otherNameInput) throw new Error("other Settings form did not render");
+  otherNameInput.value = "other-edited";
+  otherNameInput.dispatchEvent(new Event("input", { bubbles: true }));
+  // Simulate work finishing a background restore via lists while other has unsaved Settings edits
+  mach.restoring.set("work", { oldId: "ml3", newId: "ml4", snap: "clean-base", placeholder: null });
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "ml4",
+        Names: ["/machine-work"],
+        Image: "kiri-machine-base/work:restore-2",
+        State: "running",
+        Status: "Up 1s",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "work", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+      {
+        Id: "ml9",
+        Names: ["/machine-other"],
+        Image: "ubuntu:24.04",
+        State: "running",
+        Status: "Up 5m",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "other", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  if (mach.restoring.has("work")) throw new Error("lists delivering ml4 must clear work restoring lock");
+  eq(document.getElementById("ms-name")?.value, "other-edited", "lists clearing unrelated restore must preserve unsaved Settings edits");
+  kiri.on({
+    type: "machinesnapshots",
+    name: "work",
+    action: "restore",
+    snap: "clean-base",
+    newId: "ml4",
+    snapshots: [
+      { name: "before-upgrade", created: Math.floor(Date.now() / 1000), size: 125 * 1024 * 1024, id: "sha256:def" },
+      { name: "clean-base", created: Math.floor(Date.now() / 1000) - 120, size: 120 * 1024 * 1024, id: "sha256:abc" },
+    ],
+  });
+  kiri.on({ type: "machinesnapshots", name: "other", action: "list", snapshots: [] });
+  eq(document.getElementById("ms-name")?.value, "other-edited", "restore/list replies must preserve unsaved Settings edits");
+
+  // Typed snapshot name draft must survive initial (loaded=false -> true) list load and changed snapshot list, without leaking across machines
+  mach.snapshots.delete("other");
+  openMachine("other", "snapshots");
+  const draftInp = document.getElementById("msnap-name");
+  if (!draftInp) throw new Error("other Snapshots input did not render");
+  draftInp.focus();
+  draftInp.value = "my-draft-snap";
+  draftInp.setSelectionRange(3, 8);
+  draftInp.dispatchEvent(new Event("input", { bubbles: true }));
+  kiri.on({
+    type: "machinesnapshots",
+    name: "other",
+    action: "list",
+    snapshots: [{ name: "snap-1", created: Math.floor(Date.now() / 1000), size: 10 * 1024 * 1024, id: "sha256:111" }],
+  });
+  const afterLoadInp = document.getElementById("msnap-name");
+  eq(afterLoadInp?.value, "my-draft-snap", "typed snapshot name must survive initial list load");
+  eq(document.activeElement, afterLoadInp, "snapshot input must keep focus across initial list load");
+  eq(afterLoadInp?.selectionStart, 3, "snapshot input must keep selectionStart across initial list load");
+  eq(afterLoadInp?.selectionEnd, 8, "snapshot input must keep selectionEnd across initial list load");
+  if (document.getElementById("msnap-create")?.disabled) throw new Error("Create snapshot button must stay enabled for preserved valid draft");
+  kiri.on({
+    type: "machinesnapshots",
+    name: "other",
+    action: "list",
+    snapshots: [
+      { name: "snap-2", created: Math.floor(Date.now() / 1000), size: 12 * 1024 * 1024, id: "sha256:222" },
+      { name: "snap-1", created: Math.floor(Date.now() / 1000) - 60, size: 10 * 1024 * 1024, id: "sha256:111" },
+    ],
+  });
+  eq(document.getElementById("msnap-name")?.value, "my-draft-snap", "typed snapshot name must survive changed snapshot list");
+  openMachine("work", "snapshots");
+  eq(document.getElementById("msnap-name")?.value, "", "snapshot draft must not leak to another machine");
+  document.querySelector('[data-m="snapdelete"][data-snap="before-upgrade"]').click();
+  const delBtn = document.querySelector(".scrim .dialog .btn.danger");
+  if (!delBtn) throw new Error("snapshot delete confirmation dialog did not open");
+  delBtn.click();
+  const snapDelReq = sent.findLast((x) => x.cmd === "machinesnapshots");
+  eq(snapDelReq?.value?.action, "delete", "snapshot delete action");
+  eq(snapDelReq?.value?.snap, "before-upgrade", "snapshot delete name");
+
+  // Export triggers native save picker then machineexport
+  document.querySelector('.dacts [data-m="menu"]').click();
+  document.querySelector('.mmenu [data-m="export"]').click();
+  const pickSaveReq = sent.findLast((x) => x.cmd === "machinepicksave");
+  eq(pickSaveReq?.value?.defaultName, "work.tar.gz", "export save dialog defaultName");
+  kiri.on({ type: "machinepicked", kind: "save", path: "/tmp/work.tar.gz" });
+  const exportReq = sent.findLast((x) => x.cmd === "machineexport");
+  eq(exportReq?.value?.name, "work", "machineexport name");
+  eq(exportReq?.value?.path, "/tmp/work.tar.gz", "machineexport path");
+  kiri.on({ type: "machineexported", name: "work", path: "/tmp/work.tar.gz", size: 42 * 1024 * 1024 });
+  if (mach.exporting.has("work")) throw new Error("machineexported must clear mach.exporting");
+});
+
 report(R);
