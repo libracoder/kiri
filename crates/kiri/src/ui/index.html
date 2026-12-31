@@ -1707,7 +1707,8 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 .toast.ok .yard .tick { background: var(--moss); }
 .toast.error .yard .tick { background: var(--red); animation-delay: .55s; }
 .toast.ok .yard .tick svg, .toast.error .yard .tick svg { width: 10px; height: 10px; }
-.toast.ok .txt, .toast.error .txt { min-width: 0; line-height: 1.35; overflow-wrap: anywhere; }
+.toast.ok .txt, .toast.error .txt { min-width: 0; line-height: 1.35; overflow-wrap: anywhere; padding-inline-end: 18px; }
+.tcode { font-family: var(--mono-font); font-size: var(--fs-mono); padding: 1px 4px; border-radius: 4px; background: var(--raised); word-break: break-word; }
 .toast.ok .life, .toast.error .life { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; opacity: .6; transform-origin: left; animation: life var(--life, 3.5s) linear forwards; }
 .toast.ok .life { background: var(--moss); }
 .toast.error .life { background: var(--red); }
@@ -2739,6 +2740,7 @@ body.beat { --beat: ring 1.6s ease-out; }
 .dt-head .ic { grid-row: 1 / span 2; width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; color: var(--red-text); background: color-mix(in srgb, var(--red) 14%, transparent); }
 .dt-head .ic svg { width: 18px; height: 18px; fill: currentColor; }
 .dt-head h3 { font-size: var(--fs-head); }
+.dt-head p { user-select: text; -webkit-user-select: text; max-height: 45vh; overflow-y: auto; line-height: 1.5; overflow-wrap: anywhere; }
 .dt-head .close { position: absolute; top: 12px; inset-inline-end: 12px; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); background: none; border: 0; cursor: pointer; }
 .dt-head .close:hover { background: var(--row-hover); color: var(--text); }
 .dt-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 10px 20px; font-size: var(--fs); color: var(--muted); border-bottom: 1px solid var(--line); }
@@ -5690,13 +5692,13 @@ function importPane() {
 /* The strip above the lists: another engine has things Kiri doesn't. Closing it
    keeps it closed until that engine has more than it had then. */
 function renderImportStrip() {
-  if (renderCtxStrip()) return;
+  if (renderCtxStrip()) { positionToasts(); return; }
   $("impstrip").classList.remove("ctx");
   // While the switch card shows the import, the strip would say it twice.
-  if (ctx.card) { $("impstrip").hidden = true; return; }
+  if (ctx.card) { $("impstrip").hidden = true; positionToasts(); return; }
   const el = $("impstrip"), n = importable(), src = ui.imp.sources?.find((s) => s.id === ui.imp.inv?.source);
   const seen = prefs.importSeen?.[src?.id] ?? -1;
-  if (!src || ui.imp.inv.error || !n.total || n.total <= seen || ui.view === "settings") { el.hidden = true; return; }
+  if (!src || ui.imp.inv.error || !n.total || n.total <= seen || ui.view === "settings") { el.hidden = true; positionToasts(); return; }
   const parts = IMPORT_KINDS.filter(([k]) => n[k]).map(([k]) => k === "images" ? trn(n[k], "{n} image", "{n} images") : k === "volumes" ? trn(n[k], "{n} volume", "{n} volumes") : trn(n[k], "{n} container", "{n} containers"));
   const list = parts.length > 1 ? tr("{list} and {last}", { list: parts.slice(0, -1).join(tr(", ")), last: parts[parts.length - 1] }) : parts[0];
   el.innerHTML = `${IMPORT_ART("")}
@@ -5704,12 +5706,14 @@ function renderImportStrip() {
     <button class="btn sm primary" data-impreview>${tr("Review")}</button>
     <button class="is-x" data-impdismiss title="${tr("Hide until {name} has more", { name: esc(src.label) })}" aria-label="${tr("Hide")}">×</button>`;
   el.hidden = false;
+  positionToasts();
 }
 function dismissImportStrip() {
   const id = ui.imp.inv?.source;
   if (!id) return;
   setPref("importSeen", { ...(prefs.importSeen || {}), [id]: importable().total });
   $("impstrip").hidden = true;
+  positionToasts();
 }
 
 /* Which engine plain `docker` uses. While it's another one (OrbStack, Docker
@@ -11038,7 +11042,7 @@ function positionToasts() {
   const host = $("toasts");
   if (!host) return;
   let top = Infinity;
-  for (const el of [document.querySelector("#updcard .updcard"), $("ctxcard")]) {
+  for (const el of [document.querySelector("#updcard .updcard"), $("ctxcard"), ...document.querySelectorAll(".impstrip")]) {
     if (!el || el.hidden) continue;
     const r = el.getBoundingClientRect();
     if (r.height > 0 && r.top < top) top = r.top;
@@ -11052,9 +11056,45 @@ function appendToast(el) {
 }
 window.addEventListener("resize", positionToasts);
 
+function toastInlineHtml(text) {
+  return esc(String(text || "")).replace(/`([^`\n]+)`/g, '<code class="tcode">$1</code>');
+}
+function toastSummary(text) {
+  const s = String(text || "").trim().replace(/\s+/g, " ");
+  const cps = Array.from(s);
+  if (cps.length <= 180) return s;
+  let inCode = false, firstBreak = -1;
+  for (let i = 0; i < Math.min(cps.length - 1, 180); i++) {
+    if (cps[i] === "`") { inCode = !inCode; continue; }
+    if (!inCode && (cps[i] === "." || cps[i] === ";") && cps[i + 1] === " " && i >= 36) {
+      firstBreak = i;
+      break;
+    }
+  }
+  if (firstBreak >= 36) return cps.slice(0, firstBreak + 1).join("");
+  let end = 164, lastSpace = -1, openCodeAt = -1;
+  inCode = false;
+  for (let i = 0; i < Math.min(cps.length, 164); i++) {
+    if (cps[i] === "`") {
+      inCode = !inCode;
+      if (inCode) openCodeAt = i;
+    } else if (!inCode && cps[i] === " ") {
+      lastSpace = i;
+    }
+  }
+  if (inCode) {
+    if (openCodeAt > 0) return `${cps.slice(0, openCodeAt).join("").trimEnd()}…`;
+    const inner = cps.slice(1, end - 1).join("").trimEnd();
+    return inner ? `\`${inner}…\`` : "…";
+  }
+  if (lastSpace > 60) end = lastSpace;
+  return `${cps.slice(0, end).join("").trimEnd()}…`;
+}
+
 /* `open`: a container the toast is about; View opens its page. */
 function toast(kind, text, op, open, act, why) {
-  const error = kind === "error", ms = error ? (op ? 10000 : 6000) : act ? 8000 : 3500;
+  const error = kind === "error", longErr = error && Array.from(String(text || "").trim().replace(/\s+/g, " ")).length > 180;
+  const ms = error ? (op || longErr ? 10000 : 6000) : act ? 8000 : 3500;
   let errKey = "";
   if (error && !op && !open && !why) {
     errKey = toastErrorKey(text);
@@ -11068,11 +11108,16 @@ function toast(kind, text, op, open, act, why) {
   el.style.setProperty("--life", `${ms}ms`);
   el.innerHTML = `<div class="yard" aria-hidden="true"><i></i><i></i><i class="box"></i><span class="tick">${error ? CROSS : TICK}</span></div>
     <div class="txt"></div><div class="life"></div>`;
-  el.querySelector(".txt").textContent = text;
-  if (error && op) {
+  const shown = longErr ? toastSummary(text) : String(text || "");
+  el.querySelector(".txt").innerHTML = toastInlineHtml(shown);
+  if (error && (op || longErr)) {
     el.querySelector(".txt").insertAdjacentHTML("beforeend", `<div class="dg-tacts"><button class="lnk" data-tdetails>${tr("Details")}</button><button class="lnk" data-tcopy>${tr("Copy")}</button></div>`);
-    el.querySelector("[data-tdetails]").addEventListener("click", () => { el.remove(); detailsDialog(text, op); });
-    el.querySelector("[data-tcopy]").addEventListener("click", (ev) => { dg.copyOp = op; dg.copyText = text; send("diaglogs", { name: "", id: op, value: { errors: false, n: 200 } }); copiedBtn(ev.target.closest("button")); });
+    el.querySelector("[data-tdetails]").addEventListener("click", () => { el.remove(); detailsDialog(text, op || ""); });
+    el.querySelector("[data-tcopy]").addEventListener("click", (ev) => {
+      if (op) { dg.copyOp = op; dg.copyText = text; send("diaglogs", { name: "", id: op, value: { errors: false, n: 200 } }); }
+      else send("copy", { name: text });
+      copiedBtn(ev.target.closest("button"));
+    });
   }
   // An error has no View, except a Run that failed: See why opens it.
   if (open && !op && (!error || why)) {
@@ -11965,6 +12010,7 @@ function diagClick(t) {
 function showDiag(op, crash) {
   prefs.tab = "diagnostics";
   if (op) { dg.op = op; dg.follow = false; dg.find = ""; dg.level = ""; dg.part = ""; }
+  else if (!crash && dg.op) { dg.op = ""; dg.lines = null; }
   if (crash) dg.open.add(crash);
   show("settings");
   requestAnimationFrame(() => (op ? $("dg-log") : document.querySelector(".dg-crashes"))?.scrollIntoView({ block: "nearest" }));
@@ -12042,14 +12088,17 @@ function crashCardAction(a, el) {
 /* An error's Details: the lines its action logged, in the window and the engine. */
 let dt = null;
 function detailsDialog(text, op) {
-  const cut = text.indexOf(": ");
-  dt = { op, title: cut > 0 ? text.slice(0, cut) : tr("Something went wrong"), why: cut > 0 ? text.slice(cut + 2) : text, lines: null, state: "", id: "", error: "" };
+  $("dt")?._close?.();
+  const s = String(text || ""), cut = s.indexOf(": ");
+  const hasTitleSplit = cut > 0 && cut <= 80;
+  dt = { op: op || "", title: hasTitleSplit ? s.slice(0, cut) : tr("Something went wrong"), why: hasTitleSplit ? s.slice(cut + 2) : s, lines: op ? null : [], state: "", id: "", error: "" };
   const scrim = document.createElement("div");
   scrim.className = "scrim"; scrim.id = "dt";
   document.body.append(scrim);
   drawDetails();
-  send("diaglogs", { name: "", id: op, value: { errors: false, n: 200 } });
+  if (op) send("diaglogs", { name: "", id: op, value: { errors: false, n: 200 } });
   const close = () => { scrim.remove(); dt = null; document.removeEventListener("keydown", onKey); };
+  scrim._close = close;
   const onKey = (ev) => { if (ev.key === "Escape") close(); };
   document.addEventListener("keydown", onKey);
   scrim.addEventListener("click", (ev) => {
@@ -12058,10 +12107,10 @@ function detailsDialog(text, op) {
     if (!b) return;
     const a = b.dataset.dt;
     if (a === "close") close();
-    else if (a === "copy") { send("copy", { name: [text, ...(dt.lines || []).map(dgPlain)].join("\n") }); copiedBtn(b); }
+    else if (a === "copy") { send("copy", { name: dt?.op ? [s, ...(dt.lines || []).map(dgPlain)].join("\n") : s }); copiedBtn(b); }
     else if (a === "copyid") { send("copy", { name: dt.id }); copiedBtn(b); }
     else if (a === "send") { Object.assign(dt, { state: "busy", error: "" }); send("diagsend", { value: { containers: false } }); drawDetails(); }
-    else if (a === "diag") { close(); showDiag(op); }
+    else if (a === "diag") { const opId = dt?.op || ""; close(); showDiag(opId); }
   });
   scrim.querySelector('[data-dt="close"].primary')?.focus();
 }
@@ -12072,12 +12121,14 @@ function drawDetails() {
   let parts = [...new Set((dt.lines || []).map((l) => (DG_PART[l.part] && tr(DG_PART[l.part])) || esc(l.part || "")))].join(tr(" and "));
   // Lowercase in a sentence, but German nouns keep their capital.
   if (LANG !== "de") parts = parts.toLowerCase();
+  const whyText = dt.why ? dt.why[0].toUpperCase() + dt.why.slice(1) : "";
+  const hasOp = !!dt.op;
   scrim.innerHTML = `<div class="dialog dt-dialog" role="dialog" aria-modal="true" aria-labelledby="dt-t">
-    <div class="dt-head"><span class="ic">${dgIcon("xcircle")}</span><h3 id="dt-t">${esc(dt.title)}</h3><p>${esc(dt.why[0].toUpperCase() + dt.why.slice(1))}</p>
+    <div class="dt-head"><span class="ic">${dgIcon("xcircle")}</span><h3 id="dt-t">${esc(dt.title)}</h3><p>${toastInlineHtml(whyText)}</p>
       <button class="close" data-dt="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button></div>
-    <div class="dt-meta">${dt.lines?.[0] ? `<span>${esc(dgWhen(dt.lines[0].time))}</span>` : ""}<span>${tr("Action {op}", { op: `<span class="mono">${esc(dt.op)}</span>` })}</span>
+    ${hasOp ? `<div class="dt-meta">${dt.lines?.[0] ? `<span>${esc(dgWhen(dt.lines[0].time))}</span>` : ""}<span>${tr("Action {op}", { op: `<span class="mono">${esc(dt.op)}</span>` })}</span>
       <span>${dt.lines ? (n ? trn(n, "{n} log line from the {parts}", "{n} log lines from the {parts}", { parts }) : trn(n, "{n} log line", "{n} log lines")) : tr("Reading the log…")}</span></div>
-    <div class="dt-body"><div class="dg-log" role="log" aria-label="${tr("Log lines for this action")}">${!dt.lines ? `<div class="dg-empty">${tr("Reading the log…")}</div>` : n ? dt.lines.map(dgRow).join("") : `<div class="dg-empty">${tr("This action left no log lines.")}</div>`}</div></div>
+    <div class="dt-body"><div class="dg-log" role="log" aria-label="${tr("Log lines for this action")}">${!dt.lines ? `<div class="dg-empty">${tr("Reading the log…")}</div>` : n ? dt.lines.map(dgRow).join("") : `<div class="dg-empty">${tr("This action left no log lines.")}</div>`}</div></div>` : ""}
     <div class="dt-foot"><button class="lnk" data-dt="diag">${tr("Show in Diagnostics")}</button>
       ${dt.error ? `<span class="err">${tr("Couldn't send it: {error}", { error: esc(dt.error) })}</span>` : ""}
       ${dt.state === "sent" ? `<span class="ok">${dgIcon("checkcircle")}${tr("Sent as {id}", { id: `<span class="mono">${esc(dt.id)}</span>` })}</span>${btn(`${dgIcon("copy")}${tr("Copy ID")}`, 'data-dt="copyid"')}`
@@ -12090,7 +12141,7 @@ function drawDetails() {
 function diagEvent(e) {
   switch (e.type) {
     case "diaglogs":
-      if (dt && e.op === dt.op && !e.part) { dt.lines = e.lines || []; drawDetails(); }
+      if (dt?.op && e.op === dt.op && !e.part) { dt.lines = e.lines || []; drawDetails(); }
       if (dg.copyOp && e.op === dg.copyOp) { send("copy", { name: [dg.copyText, ...(e.lines || []).map(dgPlain)].join("\n") }); dg.copyOp = ""; }
       if (e.part === dg.part && e.op === dg.op) { dg.lines = e.lines || []; drawDiagLog(); }
       break;

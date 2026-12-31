@@ -2528,7 +2528,7 @@ while :; do sleep 3600 & wait $!; done"#;
     }
     let cleanup_imported = || {
         if owns_base {
-            let _ = client::request("DELETE", &format!("/images/{}", urlish(&resolved_image)), None);
+            let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(&resolved_image)), None);
         }
     };
     let cid = match client::request("POST", &create_path, Some(&body)) {
@@ -3092,12 +3092,12 @@ fn swap_machine_from_spec(
             Ok(r) if r.ok() || r.status == 304 => {}
             Ok(r) => {
                 let note = restart_note();
-                let _ = client::request("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+                let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
                 return Err(format!("{}{note}", r.error()));
             }
             Err(e) => {
                 let note = restart_note();
-                let _ = client::request("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+                let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
                 return Err(format!("{e}{note}"));
             }
         }
@@ -3107,18 +3107,18 @@ fn swap_machine_from_spec(
         Ok(r) if r.ok() => {}
         Ok(r) => {
             let note = restart_note();
-            let _ = client::request("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+            let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
             return Err(format!("{}{note}", r.error()));
         }
         Err(e) => {
             let note = restart_note();
-            let _ = client::request("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+            let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
             return Err(format!("{e}{note}"));
         }
     }
     let do_rollback = || -> String {
         let ren = client::request("POST", &format!("/containers/{}/rename?name={}", urlish(old_id), urlish(&container_name(name))), None);
-        let _ = client::request("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+        let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
         match ren {
             Ok(r) if r.ok() => {
                 if !was_running {
@@ -3294,10 +3294,22 @@ fn cleanup_machine_images(name: &str) {
         return;
     }
     for img in r.json().as_array().into_iter().flatten() {
+        let has_snap_label = img["Labels"][LABEL_SNAP].as_str().is_some_and(valid_snapshot_name);
+        let has_machine_label = img["Labels"][LABEL].as_str().is_some_and(valid_name);
         for rtag in img["RepoTags"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-            if rtag.starts_with(&snap_prefix) || rtag.starts_with(&base_prefix) {
-                let _ = client::request("DELETE", &format!("/images/{}", urlish(rtag)), None);
-            }
+            let force = if let Some(snap) = rtag.strip_prefix(&snap_prefix) {
+                valid_snapshot_name(snap) && has_snap_label
+            } else if let Some(tag) = rtag.strip_prefix(&base_prefix) {
+                has_machine_label || tag.starts_with("imported-")
+            } else {
+                continue;
+            };
+            let path = if force {
+                format!("/images/{}?force=1", urlish(rtag))
+            } else {
+                format!("/images/{}", urlish(rtag))
+            };
+            let _ = client::request("DELETE", &path, None);
         }
     }
 }
@@ -3850,7 +3862,7 @@ fn clone_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
     }
     emit_progress(emit, &dst, "Starting clone…", None);
     if let Err(msg) = create_and_start_from_spec(&dst, &base_ref, &spec) {
-        let _ = client::request("DELETE", &format!("/images/{}", urlish(&base_ref)), None);
+        let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(&base_ref)), None);
         emit_fail(emit, &dst, "Clone failed", &format!("Couldn't start {dst}"), &msg, "other");
         refresh();
         return;
@@ -3982,7 +3994,9 @@ fn handle_snapshots(v: Value, emit: fn(String), refresh: impl FnOnce()) {
                     return;
                 }
             }
-            match client::request("DELETE", &format!("/images/{}", urlish(&reference)), None) {
+            // Explicit snapshot delete: force bypasses any stale damaged-container-list
+            // refusal while image_remove still enforces the in-use container check.
+            match client::request("DELETE", &format!("/images/{}?force=1", urlish(&reference)), None) {
                 Ok(r) if r.ok() => {
                     let snaps = list_snapshots_for(&name).unwrap_or_default();
                     refresh();

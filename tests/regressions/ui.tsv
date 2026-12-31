@@ -73,6 +73,7 @@ tests/ui/storage-location.js	#355	Settings → Storage had no way to move images
 tests/ui/storage-usage.js	#1217	Settings -> Storage counted builder volume twice or omitted asleep/Forge build cache and lacked a dismissible >2 GiB reclaim banner
 tests/ui/terminal-history.js	#1175	a container's Terminal tab lost its session across detail tabs or leaked sessions on Compose and Container navigation
 tests/ui/terminal-scroll.js	#338	container and machine Terminal ran one-shot sh -c without stdin (hanging interactive apt/dpkg locks) and concatenated bare carriage returns instead of emulating a real PTY
+tests/ui/toast-long-error.js	#1500	Long error toasts with backticks blew up into raw multi-line walls of text and overlapped a visible import strip
 tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/restart card and obscured its action buttons
 tests/ui/tr-markup.js	#1013	localized strings were not sanitized for safe inline tags and attribute parity at runtime
 tests/ui/typed-values.js	#1013	hub and sharing JSON renderers interpolated numeric fields without finite-number coercion

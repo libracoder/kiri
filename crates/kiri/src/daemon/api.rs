@@ -8145,6 +8145,18 @@ mod tests {
         image_remove(&engine, "lost:2", false).unwrap();
         image_remove(&engine, "lost:1", true).unwrap();
         assert!(engine.store.images().unwrap().is_empty(), "forced, it goes");
+        // Machine snapshots removed with force=true also succeed when the
+        // container list is damaged, while active in-use images stay protected.
+        let used_snap = kiri_image::Image { config_digest: "sha256:9999".into(), ..test_image("kiri-machine-snap/ubuntu:inuse") };
+        engine.store.put_image(used_snap.clone()).unwrap();
+        listed_user(&engine, "used-vol", &used_snap);
+        assert!(
+            matches!(image_remove(&engine, "kiri-machine-snap/ubuntu:inuse", true), Err(Error::Conflict(m)) if m.contains("is using its referenced image")),
+            "forced removal must still protect an active in-use image"
+        );
+        engine.store.put_image(test_image("kiri-machine-snap/ubuntu:refre")).unwrap();
+        image_remove(&engine, "kiri-machine-snap/ubuntu:refre", true).unwrap();
+        assert_eq!(engine.store.images().unwrap().len(), 1, "forced snapshot removal removes only the unused snapshot");
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }

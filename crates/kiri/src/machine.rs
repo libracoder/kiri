@@ -2747,7 +2747,7 @@ fn create(name: &str, pick: &str, opts: &CreateOptions) -> io::Result<()> {
         Ok(res) => res,
         Err(e) => {
             if owns_base {
-                let _ = client::request("DELETE", &format!("/images/{}", urlish(&effective_pick)), None);
+                let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(&effective_pick)), None);
             }
             return Err(e);
         }
@@ -3136,10 +3136,26 @@ where
     let base_prefix = format!("{}:", base_repo(name));
     let imgs = ok(req("GET", "/images/json", None))?.json();
     for img in imgs.as_array().into_iter().flatten() {
+        let has_snap_label = img["Labels"][LABEL_SNAP].as_str().is_some_and(valid_snapshot_name);
+        let has_machine_label = img["Labels"][LABEL].as_str().is_some_and(valid_name);
         for rtag in img["RepoTags"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-            if rtag.starts_with(&snap_prefix) || rtag.starts_with(&base_prefix) {
-                let _ = req("DELETE", &format!("/images/{}", urlish(rtag)), None);
-            }
+            let force = if let Some(snap) = rtag.strip_prefix(&snap_prefix) {
+                valid_snapshot_name(snap) && has_snap_label
+            } else if let Some(tag) = rtag.strip_prefix(&base_prefix) {
+                has_machine_label || tag.starts_with("imported-")
+            } else {
+                continue;
+            };
+            // Explicit machine delete: force only on Kiri-owned snapshots and
+            // bases so unrelated user tags under the prefix stay protected by
+            // the damaged-container-list check, while image_remove always
+            // enforces active in-use container checks.
+            let path = if force {
+                format!("/images/{}?force=1", urlish(rtag))
+            } else {
+                format!("/images/{}", urlish(rtag))
+            };
+            let _ = req("DELETE", &path, None);
         }
     }
     Ok(())
@@ -3207,7 +3223,7 @@ where
     match create_with_boot_token(dst, &base_ref, &opts, (user, uid, gid), Some(&boot_token), &mut req, exec, |_| {}) {
         Ok((_, cid)) => Ok(cid),
         Err(e) => {
-            let _ = req("DELETE", &format!("/images/{}", urlish(&base_ref)), None);
+            let _ = req("DELETE", &format!("/images/{}?force=1", urlish(&base_ref)), None);
             Err(e)
         }
     }
@@ -3307,7 +3323,9 @@ where
     if probe.json()["Config"]["Labels"][LABEL_SNAP].as_str() != Some(snap) {
         return Err(io::Error::other(format!("no such snapshot {snap:?} for machine {name}")));
     }
-    ok(req("DELETE", &format!("/images/{}", urlish(&reference)), None))?;
+    // Explicit snapshot delete: force bypasses any stale damaged-container-list
+    // refusal while image_remove still enforces the in-use container check.
+    ok(req("DELETE", &format!("/images/{}?force=1", urlish(&reference)), None))?;
     Ok(())
 }
 
@@ -3346,7 +3364,7 @@ where
     Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
 {
     let rename_res = req("POST", &format!("/containers/{}/rename?name={}", urlish(old_id), urlish(&container(name))), None);
-    let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+    let _ = req("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
     match rename_res {
         Ok(r) if r.ok() => {
             if !was_running {
@@ -3411,12 +3429,12 @@ where
             Ok(r) if r.ok() || r.status == 304 => {}
             Ok(r) => {
                 let note = restart_note(old_id, name, req);
-                let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+                let _ = req("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
                 return Err(io::Error::other(format!("{}{note}", r.error())));
             }
             Err(e) => {
                 let note = restart_note(old_id, name, req);
-                let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+                let _ = req("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
                 return Err(io::Error::other(format!("{e}{note}")));
             }
         }
@@ -3427,7 +3445,7 @@ where
     let rb_name = format!("rb-{}", unique_tag_suffix());
     if let Err(e) = ok(req("POST", &format!("/containers/{}/rename?name={}", urlish(old_id), urlish(&container(&rb_name))), None)) {
         let note = restart_note(old_id, name, req);
-        let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+        let _ = req("DELETE", &format!("/images/{}?force=1", urlish(new_base_ref)), None);
         return Err(io::Error::other(format!("{e}{note}")));
     }
 
@@ -3479,7 +3497,8 @@ where
     }
 
     // Delete the replaced container without `?v=1` so anonymous volumes stay intact,
-    // then clean up old managed base tags (including any transferred across a rename).
+    // then clean up old managed base tags (unforced so a damaged container list
+    // still protects any unlisted container's base image).
     let _ = req("DELETE", &format!("/containers/{}", urlish(old_id)), None);
     if old_image.starts_with(BASE_REPO_PREFIX) && old_image != new_base_ref {
         let _ = req("DELETE", &format!("/images/{}", urlish(&old_image)), None);
@@ -3720,7 +3739,7 @@ fn import_cli(name: &str, file: &Path, opts: &CreateOptions) -> io::Result<()> {
         Ok(res) => res,
         Err(e) => {
             if owns_base {
-                let _ = client::request("DELETE", &format!("/images/{}", urlish(&loaded)), None);
+                let _ = client::request("DELETE", &format!("/images/{}?force=1", urlish(&loaded)), None);
             }
             return Err(e);
         }
@@ -7051,6 +7070,57 @@ mod tests {
         let (_, _, cfg_opts) = parse_create_args(&s(&["create", "work", "--config", cfg_file.to_str().unwrap()])).unwrap();
         assert!(cfg_opts.host_bridge);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_rm_and_machine_cleanup_force_remove_internal_images() {
+        let m_inspect = br#"{"Id":"cid1","Config":{"Image":"kiri-machine-base/ubuntu:b1","Labels":{"dev.kiri.machine":"ubuntu","dev.kiri.machine.distro":"ubuntu","dev.kiri.machine.home":"local"}}}"#;
+        let snap_inspect = br#"{"Id":"sha256:snap1","Config":{"Labels":{"dev.kiri.machine.snapshot":"refre","dev.kiri.machine.snapshot.machine":"ubuntu"}}}"#;
+
+        let mut rm_calls: Vec<(String, String)> = Vec::new();
+        snapshot_rm_with("ubuntu", "refre", |m, p, _| {
+            rm_calls.push((m.to_owned(), p.to_owned()));
+            match (m, p) {
+                ("GET", "/containers/machine-ubuntu/json") => Ok(resp(200, m_inspect)),
+                ("GET", "/images/kiri-machine-snap%2Fubuntu%3Arefre/json") => Ok(resp(200, snap_inspect)),
+                ("DELETE", "/images/kiri-machine-snap%2Fubuntu%3Arefre?force=1") => Ok(resp(200, b"[]")),
+                other => panic!("unexpected snapshot_rm call: {other:?}"),
+            }
+        })
+        .unwrap();
+        assert!(
+            rm_calls.iter().any(|(m, p)| m == "DELETE" && p == "/images/kiri-machine-snap%2Fubuntu%3Arefre?force=1"),
+            "snapshot_rm must pass ?force=1: {rm_calls:?}"
+        );
+
+        let imgs = br#"[
+            {"RepoTags":["kiri-machine-snap/ubuntu:refre"],"Labels":{"dev.kiri.machine.snapshot":"refre","dev.kiri.machine.snapshot.machine":"ubuntu"}},
+            {"RepoTags":["kiri-machine-base/ubuntu:b1"],"Labels":{"dev.kiri.machine":"ubuntu"}},
+            {"RepoTags":["kiri-machine-base/ubuntu:imported-123"],"Labels":{}},
+            {"RepoTags":["kiri-machine-snap/ubuntu:user-custom","kiri-machine-base/ubuntu:user-custom","ubuntu:24.04"],"Labels":{}}
+        ]"#;
+        let mut del_calls: Vec<String> = Vec::new();
+        cleanup_machine_images_with("ubuntu", |m, p, _| {
+            match (m, p) {
+                ("GET", "/images/json") => Ok(resp(200, imgs)),
+                ("DELETE", path) => {
+                    del_calls.push(path.to_owned());
+                    Ok(resp(200, b"[]"))
+                }
+                other => panic!("unexpected delete_machine_images call: {other:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            del_calls,
+            vec![
+                "/images/kiri-machine-snap%2Fubuntu%3Arefre?force=1",
+                "/images/kiri-machine-base%2Fubuntu%3Ab1?force=1",
+                "/images/kiri-machine-base%2Fubuntu%3Aimported-123?force=1",
+                "/images/kiri-machine-snap%2Fubuntu%3Auser-custom",
+                "/images/kiri-machine-base%2Fubuntu%3Auser-custom",
+            ]
+        );
     }
 
     struct BrokenReader;
