@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "行をクリックすると全画面ページで開きます",
   "Interactive shell in {name}.": "{name} の対話型シェル。",
   "Shell exited": "シェルが終了しました",
-  "Reconnect": "再接続"
+  "Reconnect": "再接続",
+  "Host network ports": "ホストネットワークのポート",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} で起動したコンテナが待ち受けるポートを、このコンピュータの localhost の同じポートに転送します。Linux 向けに書かれたツールが期待する動作です。このコンピュータで使用中のポートは、空くまで転送されません。すぐに適用されます。",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} で設定されています。{flag} で起動したコンテナが待ち受けるポートを、このコンピュータの localhost の同じポートに転送します。"
 }

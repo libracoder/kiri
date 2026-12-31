@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Տողերը բացվում են ամբողջ էջով",
   "Interactive shell in {name}.": "Ինտերակտիվ կեղև {name}-ում։",
   "Shell exited": "Կեղևն ավարտվեց",
-  "Reconnect": "Կրկին միանալ"
+  "Reconnect": "Կրկին միանալ",
+  "Host network ports": "Հյուրընկոլային ցանցի պորտեր",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Պորտերը, որոնց լսում է {flag}-ով գործարկված կոնտեյները, փոխանցում է այս համակարգչի localhost-ի նույն պորտերին, ինչպես ակնկալում են Linux-ի համար գրված գործիքները։ Այս համակարգչում օգտագործվող պորտը բաց է թողնվում, մինչև ազատվի։ Կիրառվում է անմիջապես։",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Սահմանված է {var}-ով։ Պորտերը, որոնց լսում է {flag}-ով գործարկված կոնտեյները, փոխանցում է այս համակարգչի localhost-ի նույն պորտերին։"
 }

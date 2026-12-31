@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "点击行将在完整页面打开",
   "Interactive shell in {name}.": "{name} 中的交互式 Shell。",
   "Shell exited": "Shell 已退出",
-  "Reconnect": "重新连接"
+  "Reconnect": "重新连接",
+  "Host network ports": "主机网络端口",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "将以 {flag} 启动的容器所监听的端口转发到本机 localhost 的相同端口，就像为 Linux 编写的工具所期望的那样。本机已被占用的端口会先跳过，待空闲后再转发。立即生效。",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "由 {var} 设置。将以 {flag} 启动的容器所监听的端口转发到本机 localhost 的相同端口。"
 }

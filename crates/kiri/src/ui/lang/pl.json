@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Wiersze otwierają się na pełnej stronie",
   "Interactive shell in {name}.": "Interaktywna powłoka w {name}.",
   "Shell exited": "Powłoka zakończyła działanie",
-  "Reconnect": "Połącz ponownie"
+  "Reconnect": "Połącz ponownie",
+  "Host network ports": "Porty sieci hosta",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Przekazuje porty, na których nasłuchuje kontener uruchomiony z {flag}, na te same porty localhost tego komputera, tak jak oczekują narzędzia napisane dla Linuksa. Port używany na tym komputerze jest pomijany, dopóki się nie zwolni. Działa od razu.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Ustawione przez {var}. Przekazuje porty, na których nasłuchuje kontener uruchomiony z {flag}, na te same porty localhost tego komputera."
 }

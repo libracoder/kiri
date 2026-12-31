@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Жолдар толық бетте ашылады",
   "Interactive shell in {name}.": "{name} ішіндегі интерактивті қабық.",
   "Shell exited": "Қабық аяқталды",
-  "Reconnect": "Қайта қосылу"
+  "Reconnect": "Қайта қосылу",
+  "Host network ports": "Хост желісінің порттары",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} көмегімен басталған контейнер тыңдайтын порттарды Linux үшін жазылған құралдар күткендей осы компьютердің localhost-тағы сол порттарына бағыттайды. Осы компьютерде қолданыстағы порт бос айналғанша өткізіп жіберіледі. Дереу қолданылады.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} арқылы орнатылған. {flag} көмегімен басталған контейнер тыңдайтын порттарды осы компьютердің localhost-тағы сол порттарына бағыттайды."
 }

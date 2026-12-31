@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Редовете се отварят на цяла страница",
   "Interactive shell in {name}.": "Интерактивна обвивка в {name}.",
   "Shell exited": "Обвивката приключи",
-  "Reconnect": "Свържи отново"
+  "Reconnect": "Свържи отново",
+  "Host network ports": "Портове на хост мрежата",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Препредава портите, на които слуша контейнер, стартиран с {flag}, към същите портове на localhost на този компютър, както очакват инструментите, писани за Linux. Порт, зает на този компютър, се пропуска, докато не се освободи. Прилага се веднага.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Зададено от {var}. Препредава портите, на които слуша контейнер, стартиран с {flag}, към същите портове на localhost на този компютър."
 }

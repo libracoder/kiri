@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "வரிசைகள் முழுப் பக்கத்தில் திறக்கும்",
   "Interactive shell in {name}.": "{name} இல் ஊடாடும் ஷெல்.",
   "Shell exited": "ஷெல் வெளியேறியது",
-  "Reconnect": "மீண்டும் இணை"
+  "Reconnect": "மீண்டும் இணை",
+  "Host network ports": "புரவலன் பிணைய முனையங்கள்",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} உடன் தொடங்கப்பட்ட கொள்கலன் கேட்கும் முனையங்களை இந்தக் கணினியின் localhost-ல் உள்ள அதே முனையங்களுக்கு அனுப்புகிறது, Linux-க்காக எழுதப்பட்ட கருவிகள் எதிர்பார்ப்பது போல. இந்தக் கணினியில் பயன்பாட்டில் உள்ள முனையம் காலியாகும் வரை தவிர்க்கப்படுகிறது. உடனடியாகப் பொருந்தும்.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} மூலம் அமைக்கப்பட்டது. {flag} உடன் தொடங்கப்பட்ட கொள்கலன் கேட்கும் முனையங்களை இந்தக் கணினியின் localhost-ல் உள்ள அதே முனையங்களுக்கு அனுப்புகிறது."
 }

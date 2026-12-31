@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "সারিগুলো পূর্ণ পৃষ্ঠায় খোলে",
   "Interactive shell in {name}.": "{name}-এ ইন্টারেক্টিভ শেল।",
   "Shell exited": "শেল বন্ধ হয়েছে",
-  "Reconnect": "পুনরায় সংযোগ করুন"
+  "Reconnect": "পুনরায় সংযোগ করুন",
+  "Host network ports": "হোস্ট নেটওয়ার্ক পোর্ট",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} দিয়ে শুরু করা কনটেইনার যে পোর্টগুলোতে শোনে, সেগুলোকে এই কম্পিউটারের localhost-এর একই পোর্টে পাঠায়, যেমন Linux-এর জন্য লেখা টুলগুলো আশা করে। এই কম্পিউটারে ব্যবহৃত কোনো পোর্ট খালি না হওয়া পর্যন্ত বাদ দেওয়া হয়। সঙ্গে সঙ্গে প্রযোজ্য হয়।",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} দিয়ে সেট করা। {flag} দিয়ে শুরু করা কনটেইনার যে পোর্টগুলোতে শোনে, সেগুলোকে এই কম্পিউটারের localhost-এর একই পোর্টে পাঠায়।"
 }

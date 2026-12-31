@@ -153,9 +153,22 @@ host-loopback-off-udp	#1328	A UDP session to the host skipped the checks a TCP o
 host-services-ssh-agent-mount	#420	containers mounting /run/host-services/ssh-auth.sock must still get the agent's SSH relay socket while the host's /run/host-services is left alone
 host-services-untouched	#420	on a Linux host kiri-init created /run/host-services as root 0700, locking Docker Desktop for Linux out of /run/host-services/docker.proxy.sock
 hostnet-dns-kiri	#732	a --network host container asked the Mac's resolver for the VM network directly, with no fallback when it refused
+hostnet-ports-auto-loopback	#1405	A --network host listener stayed unreachable at 127.0.0.1 on the Mac unless the generated container definition declared -p
+hostnet-ports-busy-not-listed	#1405	A port skipped for being in use on the Mac was still reported as forwarded
+hostnet-ports-busy-others-forwarded	#1405	One Mac port already in use held up the forwards of unrelated ports
+hostnet-ports-busy-retried	#1405	A port the Mac had in use was never forwarded once it was free again
+hostnet-ports-busy-skipped	#1405	One Mac port already in use rolled back the whole batch of automatic forwards
 hostnet-ports-discarded	#764	on a Linux host, a container with network_mode: host and published ports bound host port forwarders in the shared host netns, causing the container's own listener to fail with EADDRINUSE and populating NetworkSettings.Ports instead of {}
+hostnet-ports-explicit-no-auto	#1405	A container with an explicit -p also got automatic forwards for its other listeners
+hostnet-ports-explicit-wins	#1405	Automatic forwarding overrode an explicit -p mapping instead of leaving it alone
+hostnet-ports-gone	#1405	The forward outlived its container and kept the Mac's loopback port occupied
+hostnet-ports-late-bind	#1405	A server binding after a one-shot discovery window at start never got its forward without a manual API call
+hostnet-ports-loopback-only	#1405	Automatic forwards bound more than the Mac's loopback, exposing the service on the Mac's other addresses
+hostnet-ports-no-system	#1405	Host networking shares the VM's network namespace, so automatic discovery republished the engine's own DNS and relay listeners on the Mac
 hostnet-published-every-address	#732	the same for a port published on every address
 hostnet-published-loopback	#732	a port published on 127.0.0.1 was unreachable from a --network host container at 127.0.0.1 (Mac): connection refused
+hostnet-setting-checked	#1405	Saving an invalid host-network port setting was accepted instead of refused
+hostnet-setting-reported	#1405	The host-network port setting was an environment variable only, absent from the engine's settings model
 http10-ping-closes	#588	an HTTP/1.0 ping stayed open after its answer (#479)
 http10-start-closes	#588	an HTTP/1.0 request stayed open after its answer (#479)
 hub-downgrade-refused	#329	Docker Hub must stay on verified HTTPS when its name resolves into a listed network, with a plain-HTTP registry on port 80 there

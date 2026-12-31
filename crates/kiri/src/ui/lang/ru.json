@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Строки открываются на отдельной странице",
   "Interactive shell in {name}.": "Интерактивная оболочка в {name}.",
   "Shell exited": "Оболочка завершила работу",
-  "Reconnect": "Переподключить"
+  "Reconnect": "Переподключить",
+  "Host network ports": "Порты хостовой сети",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Перенаправляет порты, которые слушает контейнер, запущенный с {flag}, на те же порты localhost этого компьютера, как ожидают инструменты, написанные для Linux. Порт, занятый на этом компьютере, пропускается, пока не освободится. Применяется сразу.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Задано переменной {var}. Перенаправляет порты, которые слушает контейнер, запущенный с {flag}, на те же порты localhost этого компьютера."
 }

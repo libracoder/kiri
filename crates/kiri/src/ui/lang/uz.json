@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Qatorlar toʻliq sahifada ochiladi",
   "Interactive shell in {name}.": "{name} ichidagi interaktiv qobiq.",
   "Shell exited": "Qobiq yopildi",
-  "Reconnect": "Qayta ulanish"
+  "Reconnect": "Qayta ulanish",
+  "Host network ports": "Host tarmog'i portlari",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} bilan ishga tushirilgan konteyner tinglayotgan portlarni Linux uchun yozilgan vositalar kutganidek shu kompyuterning localhost'idagi xuddi shu portlarga uzatadi. Bu kompyuterda ishlatilayotgan port bo'shaguncha o'tkazib yuboriladi. Darhol qo'llanadi.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} bilan belgilangan. {flag} bilan ishga tushirilgan konteyner tinglayotgan portlarni shu kompyuterning localhost'idagi xuddi shu portlarga uzatadi."
 }

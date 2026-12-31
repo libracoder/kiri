@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Rreshtat hapen në një faqe të plotë",
   "Interactive shell in {name}.": "Shell interaktiv në {name}.",
   "Shell exited": "Shell-i u mbyll",
-  "Reconnect": "Rilidhu"
+  "Reconnect": "Rilidhu",
+  "Host network ports": "Portet e rrjetit të strehuesit",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Përcjell portat në të cilat dëgjon një kontejner i nisur me {flag} te të njëjtat porta në localhost të këtij kompjuteri, siç presin mjetet e shkruara për Linux. Një portë në përdorim në këtë kompjuter lihet mënjanë derisa të jetë e lirë. Zbatohet menjëherë.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Vendosur nga {var}. Përcjell portat në të cilat dëgjon një kontejner i nisur me {flag} te të njëjtat porta në localhost të këtij kompjuteri."
 }

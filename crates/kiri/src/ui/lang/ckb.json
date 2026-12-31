@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "ڕیزەکان لە پەڕەی تەواودا دەکرێنەوە",
   "Interactive shell in {name}.": "شێڵی کارلێککار لە {name}.",
   "Shell exited": "شێڵ داخرا",
-  "Reconnect": "پەیوەندی ببەستەرەوە"
+  "Reconnect": "پەیوەندی ببەستەرەوە",
+  "Host network ports": "پۆرتەکانی تۆڕی میواندار",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "پۆرتەکان کە کۆنتێنەرێک کە بە {flag} دەست پێدەکات گوێیان بۆ دەگرێت دەگوازێتەوە بۆ هەمان پۆرتەکان لە localhostی ئەم کۆمپیوتەرە، وەک چۆن ئامرازەکانی نوسراو بۆ لینوکس چاوەڕوانی دەکەن. پۆرتێک کە لەم کۆمپیوتەرە بەکاردەهێنرێت جێدەهێڵرێتەوە تاوەکوو بەتاڵ دەبێتەوە. دەستبەجێ جێبەجێ دەکرێت.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "بە {var} دیاریکراوە. پۆرتەکان کە کۆنتێنەرێک کە بە {flag} دەست پێدەکات گوێیان بۆ دەگرێت دەگوازێتەوە بۆ هەمان پۆرتەکان لە localhostی ئەم کۆمپیوتەرە."
 }

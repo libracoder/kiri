@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "ردیف‌ها در صفحهٔ کامل باز می‌شوند",
   "Interactive shell in {name}.": "پوسته تعاملی در {name}.",
   "Shell exited": "پوسته بسته شد",
-  "Reconnect": "اتصال دوباره"
+  "Reconnect": "اتصال دوباره",
+  "Host network ports": "پورت‌های شبکه میزبان",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "پورت‌هایی که یک کانتینر شروع‌شده با {flag} روی آن‌ها گوش می‌دهد را به همان پورت‌ها روی localhost این رایانه هدایت می‌کند، همان‌طور که ابزارهای نوشته‌شده برای لینوکس انتظار دارند. پورتی که در این رایانه در حال استفاده است تا آزاد شدن نادیده گرفته می‌شود. بلافاصله اعمال می‌شود.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "تنظیم‌شده با {var}. پورت‌هایی که یک کانتینر شروع‌شده با {flag} روی آن‌ها گوش می‌دهد را به همان پورت‌ها روی localhost این رایانه هدایت می‌کند."
 }

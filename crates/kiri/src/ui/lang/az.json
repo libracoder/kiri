@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Sətirlər tam səhifədə açılır",
   "Interactive shell in {name}.": "{name} daxilində interaktiv qabıq.",
   "Shell exited": "Qabıq bağlandı",
-  "Reconnect": "Yenidən qoşul"
+  "Reconnect": "Yenidən qoşul",
+  "Host network ports": "Host şəbəkə portları",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} ilə başlayan konteynerin dinlədiyi portları Linux üçün yazılmış alətlərin gözlədiyi kimi bu kompüterin localhostunda eyni portlara ötürür. Bu kompüterdə istifadədə olan port boşalana qədər ötürülmür. Dərhal tətbiq olunur.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} ilə təyin olunub. {flag} ilə başlayan konteynerin dinlədiyi portları bu kompüterin localhostunda eyni portlara ötürür."
 }

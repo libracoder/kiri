@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "تُفتح الصفوف في صفحة كاملة",
   "Interactive shell in {name}.": "صدفة تفاعلية في {name}.",
   "Shell exited": "انتهت الصدفة",
-  "Reconnect": "إعادة الاتصال"
+  "Reconnect": "إعادة الاتصال",
+  "Host network ports": "منافذ شبكة المضيف",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "يُمرّر المنافذ التي يستمع إليها حاوية بدأت بـ {flag} إلى المنافذ نفسها على localhost لهذا الكمبيوتر، كما تتوقع الأدوات المكتوبة لنظام Linux. يُترك أي منفذ قيد الاستخدام على هذا الكمبيوتر حتى يتحرر. يُطبق فورًا.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "محدد بواسطة {var}. يُمرّر المنافذ التي يستمع إليها حاوية بدأت بـ {flag} إلى المنافذ نفسها على localhost لهذا الكمبيوتر."
 }

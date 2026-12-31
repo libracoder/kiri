@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "แถวเปิดแบบเต็มหน้า",
   "Interactive shell in {name}.": "เชลล์แบบโต้ตอบใน {name}",
   "Shell exited": "เชลล์จบการทำงานแล้ว",
-  "Reconnect": "เชื่อมต่อใหม่"
+  "Reconnect": "เชื่อมต่อใหม่",
+  "Host network ports": "พอร์ตของเครือข่ายโฮสต์",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "ส่งต่อพอร์ตที่คอนเทนเนอร์ซึ่งเริ่มด้วย {flag} กำลังรอรับไปยังพอร์ตเดียวกันบน localhost ของคอมพิวเตอร์เครื่องนี้ ตามที่เครื่องมือที่เขียนสำหรับ Linux คาดหวัง พอร์ตที่ถูกใช้อยู่บนคอมพิวเตอร์เครื่องนี้จะถูกข้ามไปจนกว่าจะว่าง มีผลทันที",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "ตั้งค่าโดย {var} ส่งต่อพอร์ตที่คอนเทนเนอร์ซึ่งเริ่มด้วย {flag} กำลังรอรับไปยังพอร์ตเดียวกันบน localhost ของคอมพิวเตอร์เครื่องนี้"
 }

@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "ແຖວເປີດໃນໜ້າເຕັມ",
   "Interactive shell in {name}.": "ເຊວໂຕ້ຕອບໃນ {name}.",
   "Shell exited": "ເຊວປິດແລ້ວ",
-  "Reconnect": "ເຊື່ອມຕໍ່ຄືນໃໝ່"
+  "Reconnect": "ເຊື່ອມຕໍ່ຄືນໃໝ່",
+  "Host network ports": "ພອດເຄືອຂ່າຍເນັດໂຮສ",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "ສົ່ງພອດທີ່ຄອນເທນເນີທີ່ເລີ່ມດ້ວຍ {flag} ກຳລັງຟັງ ໄປຫາພອດດຽວກັນເທິງ localhost ຂອງຄອມພິວເຕີນີ້, ຕາມທີ່ເຄື່ອງມືທີ່ຂຽນສຳລັບ Linux ຄາດວ່າຈະເປັນ. ພອດທີ່ກຳລັງໃຊ້ຢູ່ໃນຄອມພິວເຕີນີ້ຈະຖືກຂ້າມໄປຈົນກວ່າມັນຈະຫວ່າງ. ນຳໃຊ້ທັນທີ.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "ຕັ້ງໂດຍ {var}. ສົ່ງພອດທີ່ຄອນເທນເນີທີ່ເລີ່ມດ້ວຍ {flag} ກຳລັງຟັງ ໄປຫາພອດດຽວກັນເທິງ localhost ຂອງຄອມພິວເຕີນີ້."
 }

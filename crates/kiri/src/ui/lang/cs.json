@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Řádky se otevírají na celou stránku",
   "Interactive shell in {name}.": "Interaktivní shell v {name}.",
   "Shell exited": "Shell byl ukončen",
-  "Reconnect": "Znovu připojit"
+  "Reconnect": "Znovu připojit",
+  "Host network ports": "Porty hostitelské sítě",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Přeposílá porty, na kterých naslouchá kontejner spuštěný s {flag}, na stejné porty localhostu tohoto počítače, jak očekávají nástroje napsané pro Linux. Port, který je na tomto počítači použit, se vynechá, dokud se neuvolní. Platí okamžitě.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Nastaveno pomocí {var}. Přeposílá porty, na kterých naslouchá kontejner spuštěný s {flag}, na stejné porty localhostu tohoto počítače."
 }

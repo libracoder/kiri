@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "पङ्क्तिहरू पूर्ण पृष्ठमा खुल्छन्",
   "Interactive shell in {name}.": "{name} मा अन्तरक्रियात्मक शेल।",
   "Shell exited": "शेल बन्द भयो",
-  "Reconnect": "पुनः जडान गर्नुहोस्"
+  "Reconnect": "पुनः जडान गर्नुहोस्",
+  "Host network ports": "होस्ट नेटवर्क पोर्टहरू",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag} सँग सुरु गरिएको कन्टेनरले सुन्ने पोर्टहरूलाई यो कम्प्युटरको localhost का तीही पोर्टहरूमा पठाउँछ, जसरी Linux का लागि लेखिएका उपकरणहरूले अपेक्षा गर्छन्। यो कम्प्युटरमा प्रयोगमा रहेको पोर्ट खाली नभएसम्म छोडिन्छ। तुरुन्तै लागू हुन्छ।",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var} ले सेट गरिएको। {flag} सँग सुरु गरिएको कन्टेनरले सुन्ने पोर्टहरूलाई यो कम्प्युटरको localhost का तीही पोर्टहरूमा पठाउँछ।"
 }

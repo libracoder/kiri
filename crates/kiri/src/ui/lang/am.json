@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "ረድፎች በሙሉ ገጽ ይከፈታሉ",
   "Interactive shell in {name}.": "በ{name} ውስጥ መስተጋብራዊ ሼል።",
   "Shell exited": "ሼሉ ወጥቷል",
-  "Reconnect": "እንደገና አገናኝ"
+  "Reconnect": "እንደገና አገናኝ",
+  "Host network ports": "የማህበር ኔትወርክ መተላለፊያዎች",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "በ{flag} የተጀመረ መቀሪያ የሚያደርገውን የወሰን መተላለፊያ ወደ ዚህ ኮምፒውተር localhost ተመሳሳይ መተላለፊያ ይላካል፣ ለሊነክስ እንደተጻፉ መሣሪያዎች የሚጠብቁት ነው። በዚህ ኮምፒውተር ላይ ጥቅም ላይ የዋለ መተላለፊያ ነፃ እስኪሆን ድረስ ይተላለፋል። ወዲያውኑ ይተገበራል።",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "በ{var} ይወሰናል። በ{flag} የተጀመረ መቀሪያ የሚያደርገውን የወሰን መተላለፊያ ወደ ዚህ ኮምፒውተር localhost ተመሳሳይ መተላለፊያ ይላካል።"
 }

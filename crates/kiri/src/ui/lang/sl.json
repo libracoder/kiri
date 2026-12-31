@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Vrstice se odprejo na celotni strani",
   "Interactive shell in {name}.": "Interaktivna lupina v {name}.",
   "Shell exited": "Lupina se je končala",
-  "Reconnect": "Znova poveži"
+  "Reconnect": "Znova poveži",
+  "Host network ports": "Vrata gostiteljskega omrežja",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Posreduje vrata, na katerih posluša vsebnik, zagnan z {flag}, na ista vrata na localhost tega računalnika, kot pričakujejo orodja, napisana za Linux. Vrata, ki so na tem računalniku v uporabi, so izpuščena, dokler niso prosta. Uveljavi se takoj.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Nastavljeno z {var}. Posreduje vrata, na katerih posluša vsebnik, zagnan z {flag}, na ista vrata na localhost tega računalnika."
 }

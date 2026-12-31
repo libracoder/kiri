@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Рядки відкриваються на повній сторінці",
   "Interactive shell in {name}.": "Інтерактивна оболонка в {name}.",
   "Shell exited": "Оболонка завершила роботу",
-  "Reconnect": "Перепідключити"
+  "Reconnect": "Перепідключити",
+  "Host network ports": "Порти хостової мережі",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Переспрямовує порти, які слухає контейнер, запущений з {flag}, на ті самі порти localhost цього комп'ютера, як очікують інструменти, написані для Linux. Порт, зайнятий на цьому комп'ютері, пропускається, доки не звільниться. Застосовується одразу.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Задано змінною {var}. Переспрямовує порти, які слухає контейнер, запущений з {flag}, на ті самі порти localhost цього комп'ютера."
 }

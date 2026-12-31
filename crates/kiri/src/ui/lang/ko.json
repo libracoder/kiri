@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "행을 클릭하면 전체 페이지로 열립니다",
   "Interactive shell in {name}.": "{name}의 대화형 셸.",
   "Shell exited": "셸이 종료되었습니다",
-  "Reconnect": "다시 연결"
+  "Reconnect": "다시 연결",
+  "Host network ports": "호스트 네트워크 포트",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "{flag}(으)로 시작한 컨테이너가 수신 대기하는 포트를 이 컴퓨터의 localhost의 같은 포트로 전달합니다. Linux용으로 작성된 도구가 기대하는 방식입니다. 이 컴퓨터에서 사용 중인 포트는 빌 때까지 건너뜁니다. 즉시 적용됩니다.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "{var}(으)로 설정됨. {flag}(으)로 시작한 컨테이너가 수신 대기하는 포트를 이 컴퓨터의 localhost의 같은 포트로 전달합니다."
 }

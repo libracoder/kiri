@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Les lignes s'ouvrent en pleine page",
   "Interactive shell in {name}.": "Shell interactif dans {name}.",
   "Shell exited": "Le shell s'est fermé",
-  "Reconnect": "Reconnecter"
+  "Reconnect": "Reconnecter",
+  "Host network ports": "Ports du réseau de l'hôte",
+  "Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost, as tools written for Linux expect. A port in use on this computer is left out until it is free. Applies at once.": "Transmet les ports qu'écoute un conteneur démarré avec {flag} vers les mêmes ports sur le localhost de cet ordinateur, comme l'attendent les outils écrits pour Linux. Un port utilisé sur cet ordinateur est laissé de côté jusqu'à ce qu'il soit libre. S'applique immédiatement.",
+  "Set by {var}. Forward the ports a container started with {flag} listens on to the same ports on this computer's localhost.": "Défini par {var}. Transmet les ports qu'écoute un conteneur démarré avec {flag} vers les mêmes ports sur le localhost de cet ordinateur."
 }
