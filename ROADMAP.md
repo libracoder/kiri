@@ -12,47 +12,40 @@ priority over new features.
 To request a feature, [open an issue](https://github.com/libracoder/kiri/issues/new/choose).
 To support an existing request, add a 👍 reaction to its issue.
 
-## Latest release: 0.3.4
+## Latest release: 0.4.0
 
-[Release notes](docs/releases/0.3.4.md)
+[Release notes](docs/releases/0.4.0.md)
 
-- GPU passthrough (beta) with `--gpus` and CDI on macOS, Windows and Linux, and a
-  Kubernetes 1.37 DRA plugin.
-- Faster macOS bind mounts, with `chown` and `chgrp` preserved across VM restarts.
-- Opt-in nested virtualization, Hypervisor.framework backend and userspace NAT on
-  macOS.
-- Built-in `docker-credential-osxkeychain`.
-- Docker Engine API 1.48.
-
-## Merged on `main` since 0.3.4
-
-These changes will ship in the next release:
-
-- **macOS VM backend.** Hypervisor.framework (`hvf`) is the default on Apple silicon
-  with macOS 15 or later. Virtualization.framework (`vz`) remains the default on other
-  Macs and when nested virtualization is enabled. `kiri vm set --vmm auto|hvf|vz`
-  selects the backend. amd64 containers on Apple silicon require `vz`.
-- **VM performance.** Block and shared folder I/O runs outside the vCPU threads, and VM
-  threads request the performance cores (`kiri vm set --fast-cores on|off`).
-- **State storage.** Daemon state is stored in `state.db` and the image index in
-  `images.db`, both `redb` databases. Existing JSON files are migrated automatically.
-- **Windows credentials.** Kiri includes `docker-credential-wincred`.
-- **Security hardening.** Changes cover `cri.sock` access control, plugin secrets, guest
-  relay limits, Linux cgroup delegation, bridge and `--internal` network isolation,
-  build URL fetches, `KIRI_HOST_LOOPBACK=off` and local domain routing.
+- **Kiri Machines.** Persistent Linux dev machines across macOS, Windows, and Linux
+  with desktop UI, automatic localhost port forwarding, SSH integration, `--mount`,
+  `--docker`, `--ssh-agent`, multi-editor `kiri machine code`, `clone`, snapshots,
+  `export`/`import`, declarative YAML / `#cloud-config` provisioning, post-create
+  `update`, and opt-in host browser and clipboard bridge (`--host-bridge`).
+- **macOS VM backend & performance.** Hypervisor.framework (`hvf`) is the default on
+  Apple silicon with macOS 15 or later (`kiri vm set --vmm auto|hvf|vz`), with
+  ARM64 HVC VirtioFS fast paths, 1 MiB I/O, Virtio-Net offloads, coalesced
+  VirtioBlk, zero-copy vsock, DNS caching, and `QOS_CLASS_USER_INITIATED` VM threads
+  (`--fast-cores`).
+- **On-demand multi-arch QEMU 10.2.3 on macOS.** Automatic SHA-256-verified static
+  QEMU download and guest `binfmt_misc` registration for `amd64`, `386`, and `arm`
+  containers under `hvf` and `arm64`/`arm`/`386` on Intel Macs.
+- **Agent sandboxes (`kiri box`) & KVM microVMs.** Isolated sandboxes with L7 proxy,
+  warm pool, Python SDK, and native Linux KVM microVM backend, plus `kiri hive` and
+  `kiri fleet` CLI commands.
+- **Desktop UI & storage.** Interactive xterm.js PTY terminals, Grey theme, Liquid
+  Glass (macOS 26+), Table/Split views, carded Settings with a General tab,
+  transactional `redb` databases (`state.db` and `images.db`), built-in
+  `docker-credential-wincred`, Cilium/k0s Linux CRI support, and security hardening.
 
 See [docs/features.md](docs/features.md) for details.
 
-## Next milestone: 0.4.0
+## Next milestone: 0.5.0
 
-The [0.4.0 milestone](https://github.com/libracoder/kiri/milestone/8) covers
-[Coolify](https://coolify.io) support:
-
-- **Run Coolify with Kiri as its container engine.** The engine issues found in testing
-  are closed: images with 60 or more layers
-  ([#253](https://github.com/libracoder/kiri/issues/253)), `--pid host` and
-  `docker builder prune` with an idle builder
-  ([#471](https://github.com/libracoder/kiri/issues/471)), and unpublished `EXPOSE`
-  ports in `docker inspect`
-  ([#492](https://github.com/libracoder/kiri/issues/492)).
-- **Deploy a project from Kiri to a Coolify server.**
+- **Deeper cloud-init module parity for Kiri Machines:** `write_files`, `users`,
+  `groups`, `bootcmd`, and `apt`/`dnf` repo blocks with live provisioning progress.
+- **Per-machine local HTTPS domains and declarative port presets.**
+- **Reusable machine templates and automatic pre-update snapshots.**
+- **Coolify deployment integration** building on the engine fixes already landed
+  ([#253](https://github.com/libracoder/kiri/issues/253),
+  [#471](https://github.com/libracoder/kiri/issues/471),
+  [#492](https://github.com/libracoder/kiri/issues/492)).

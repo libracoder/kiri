@@ -26,15 +26,15 @@ Starts containers 8x faster than Docker Desktop on macOS (<a href="https://githu
   </strong>
 </p>
 <p align="center">
-  <img src="docs/images/kiri-window.png" alt="The Kiri 0.3.4 window with nine sample containers, showing their state, ports, local domains and size" width="900">
+  <img src="docs/images/kiri-window.png" alt="The Kiri 0.4.0 window with sample containers, showing their state, ports, local domains and size" width="900">
 </p>
 </div>
 
 ---
 
-> **Latest release: Kiri 0.3.4.** Adds GPU passthrough (beta) on macOS, Windows and Linux, FSEvents-cached macOS bind mounts with persistent ownership, opt-in nested virtualization (`/dev/kvm`), built-in `docker-credential-osxkeychain`, and Docker Engine API 1.48. See the [release post](https://runkiri.com/blog/posts/kiri-0-3-4/), [release notes](docs/releases/0.3.4.md) and [downloads](https://github.com/libracoder/kiri/releases/tag/v0.3.4).
+> **Latest release: Kiri 0.4.0.** Adds full Kiri Machines (desktop UI, mounts, SSH agent, multi-editor launcher, clone, snapshots, YAML/`#cloud-config`, and opt-in host browser/clipboard bridge), Hypervisor.framework (`hvf`) default on Apple silicon with major VirtioFS/network speedups, on-demand static QEMU 10.2.3 multi-arch emulation on macOS, `kiri box` agent sandboxes and Linux KVM microVMs, interactive xterm.js PTY terminals, and transactional `redb` state storage. See the [release notes](docs/releases/0.4.0.md) and [downloads](https://github.com/libracoder/kiri/releases/tag/v0.4.0).
 
-This README describes `main`. Items marked **(unreleased)** are merged on `main` but are not part of 0.3.4.
+This README describes `main`. Items marked **(unreleased)** are merged on `main` but are not part of 0.4.0.
 
 ## What Kiri is
 
@@ -46,7 +46,7 @@ Components:
 
 - **Daemon (`crates/kiri`)**: serves the Docker Engine API, the CRI v1 socket (`cri.sock`), local domain routing (`*.kiri.local`) and the optional desktop application (42 languages).
 - **Container runtime (`crates/kiri-init`)**: a static Rust binary (under 1 MB) that creates and supervises containers directly.
-- **Image store (`crates/kiri-image`)**: host-side registry client, blob store and image index, stored in embedded `redb` databases on `main` **(unreleased)**.
+- **Image store (`crates/kiri-image`)**: host-side registry client, blob store and image index, stored in embedded `redb` databases (`state.db` and `images.db`).
 - **Build engine ([Kiri Forge](https://github.com/libracoder/kiri-forge))**: bundled Dockerfile builder used by `kiri build`, with an on-demand BuildKit container for unsupported builds and `docker build`.
 - **macOS VMM (`crates/kiri-vmm`)**: Hypervisor.framework (`hvf`) and Apple Virtualization.framework (`vz`) backends, a custom 10 MB Linux 6.18 guest kernel and a userspace NAT.
 

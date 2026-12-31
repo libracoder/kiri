@@ -16,7 +16,7 @@
   <a href="https://github.com/libracoder/kiri/releases/latest"><img src="https://img.shields.io/github/v/release/libracoder/kiri?style=for-the-badge&label=release&color=2f6feb" alt="最新版本"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=for-the-badge" alt="Apache 2.0 许可证"></a>
   <a href="https://discord.gg/K5A8wuqcC"><img src="https://img.shields.io/badge/Discord-Join%20Us-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
-  <a href="crates/kiri/src/ui/lang"><img src="https://img.shields.io/badge/languages-38-2ea043?style=for-the-badge" alt="38 种语言"></a>
+  <a href="crates/kiri/src/ui/lang"><img src="https://img.shields.io/badge/languages-42-2ea043?style=for-the-badge" alt="42 种语言"></a>
   <a href="https://www.bestpractices.dev/projects/18872"><img src="https://www.bestpractices.dev/projects/18872/baseline" alt="OpenSSF Baseline 徽章"></a>
 </p>
 
@@ -32,14 +32,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/kiri-window.png" alt="Kiri 0.3.4 窗口：九个示例容器，显示状态、端口、本地域名和大小" width="900">
+  <img src="docs/images/kiri-window.png" alt="Kiri 0.4.0 窗口：示例容器，显示状态、端口、本地域名和大小" width="900">
 </p>
 
 </div>
 
 ---
 
-> **Kiri 0.3.4 已发布！** 支持 macOS、Windows 和 Linux 全平台 GPU 直通（Beta：`--gpus`、CDI、Apple Silicon Metal 桥接与本地推理代理、Kubernetes 1.37 DRA），更快的 macOS 绑定挂载与持久化文件属主，可选嵌套虚拟化（`/dev/kvm`），内置 `docker-credential-osxkeychain`，以及 Docker API 1.48。查看 [发布博客](https://runkiri.com/blog/posts/kiri-0-3-4/)、[发布说明](docs/releases/0.3.4.md) 或前往 [GitHub Releases](https://github.com/libracoder/kiri/releases/tag/v0.3.4) 下载。
+> **Kiri 0.4.0 已发布！** 新增完整的 Kiri Machines（桌面界面、挂载、SSH 代理、多编辑器启动、克隆、快照、YAML/`#cloud-config` 配置与可选宿主机浏览器/剪贴板桥接）、Apple Silicon 默认 Hypervisor.framework（`hvf`）后端与 I/O 加速、macOS 按需静态 QEMU 10.2.3 多架构模拟、`kiri box` 智能体沙盒与 Linux KVM microVM、xterm.js 交互终端，以及事务型 `redb` 状态存储。查看 [发布说明](docs/releases/0.4.0.md) 或前往 [GitHub Releases](https://github.com/libracoder/kiri/releases/tag/v0.4.0) 下载。
 
 > 本文档是 [README.md](README.md) 的中文翻译。若两者内容有出入，以英文原版为准。
 

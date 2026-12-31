@@ -2,8 +2,8 @@
 
 Reference for the features, settings and known issues of Kiri on `main`.
 
-The latest release is 0.3.4. Items marked **(unreleased)** are merged on `main`
-but are not part of 0.3.4.
+The latest release is 0.4.0. Items marked **(unreleased)** are merged on `main`
+but are not part of 0.4.0.
 
 ## Contents
 
@@ -95,11 +95,11 @@ permissions:
 
 Membership of the `kiri` group is root-equivalent, as with the `docker` group.
 
-On `main` **(unreleased)**, `cri.sock` applies the same live group check as
-`docker.sock`. The daemon checks group membership on each new connection and
-closes open connections of accounts removed from the group.
+`cri.sock` applies the same live group check as `docker.sock`. The daemon checks
+group membership on each new connection and closes open connections of accounts
+removed from the group.
 
-### Hardening on `main` (unreleased)
+### Isolation hardening
 
 - **Linux cgroups**: agent recovery inside a delegated cgroup keeps the parent
   cgroup's resource limits, and parent cgroup recreation preserves strict
@@ -135,12 +135,10 @@ On macOS, containers run in one Linux VM. Kiri has two VM backends:
 | `hvf` | Hypervisor.framework, with Kiri's own virtual machine monitor | Apple silicon and macOS 15 or later (hardware GICv3) |
 | `vz` | Apple Virtualization.framework | Any supported Mac |
 
-In 0.3.4, `vz` is the default and `hvf` is opt-in through `KIRI_VMM=hvf`.
-
-On `main` **(unreleased)**, the default setting is `auto`. It selects `hvf` when
-the Mac supports it. It selects `vz` on Intel Macs, on macOS versions earlier than
-15, and when nested virtualization is enabled. A saved `hvf` setting falls back to
-`vz` on an unsupported Mac.
+The default setting is `auto`. It selects `hvf` when the Mac supports it. It
+selects `vz` on Intel Macs, on macOS versions earlier than 15, and when nested
+virtualization is enabled. A saved `hvf` setting falls back to `vz` on an
+unsupported Mac.
 
 | Capability | `hvf` | `vz` |
 |------------|-------|------|
@@ -188,11 +186,11 @@ Environment variables in the daemon's environment override the file.
 
 | Option | `vm.json` key | Environment variable | Default |
 |--------|---------------|----------------------|---------|
-| `--vmm` (unreleased) | `vmm` | `KIRI_VMM` | `auto` |
+| `--vmm` | `vmm` | `KIRI_VMM` | `auto` |
 | `--shared-nat` | `shared_nat` | `KIRI_SHARED_NAT` | `on` (`vz` only) |
 | `--userspace-nat` | `userspace_nat` | `KIRI_USERSPACE_NAT` | `off` (always on with `hvf`) |
 | `--nested-virtualization` | `nested_virtualization` | `KIRI_NESTED_VIRTUALIZATION` | `off` |
-| `--fast-cores` (unreleased) | `fast_cores` | `KIRI_FAST_CORES` | `on` (`hvf` only) |
+| `--fast-cores` | `fast_cores` | `KIRI_FAST_CORES` | `on` (`hvf` only) |
 
 Settings › Resources sets the VM's CPUs, memory, swap and disk size in the same
 file. `KIRI_CPUS`, `KIRI_MEMORY_MIB`, `KIRI_SWAP_MIB` and `KIRI_DISK_GB` override
@@ -215,7 +213,7 @@ On Linux, containers use the host's `/dev/kvm`. On Windows, set
 - The VM restarts on the next request, in about 0.15 seconds.
 - `kiri engine start | stop | restart | status [--json]` controls the engine.
   `status` does not wake a stopped VM.
-- `KIRI_AGENT_TIMEOUT_SECS` (unreleased) sets the daemon's fast guest-agent RPC
+- `KIRI_AGENT_TIMEOUT_SECS` sets the daemon's fast guest-agent RPC
   timeout (default `30`, clamped to `5..=600` seconds), read from the daemon's
   own environment. Socket writes keep a 30-second floor (`max(30, value)`),
   `Exec` uses twice the fast timeout capped at 600 seconds, and long calls
@@ -267,10 +265,10 @@ daemon's environment. Containers then cannot reach host loopback services throug
 `host.docker.internal`, or through the VM gateway with userspace NAT. Kiri's build
 mirror remains reachable. The daemon reads the variable once, at startup.
 
-On `main` **(unreleased)**, the setting also applies to Forge's `ADD <url>`
-instructions, URL build contexts and redirects, including requests sent through a
-proxy. Forge always refuses link-local, cloud metadata and VM gateway addresses,
-and the ports of the local domain router, whatever the setting.
+The setting also applies to Forge's `ADD <url>` instructions, URL build contexts
+and redirects, including requests sent through a proxy. Forge always refuses
+link-local, cloud metadata and VM gateway addresses, and the ports of the local
+domain router, whatever the setting.
 
 ## Local domains
 
@@ -328,8 +326,8 @@ Host folders are shared with the VM over virtiofs.
 - **Commands**: `pull`, `push`, `tag`, `save`, `load`, `history`, `search`,
   `image prune`, `system df`. `save` and `history` accept `--platform`.
 - **Credentials**: `docker login` credentials are used for pulls and pushes. Kiri
-  includes `docker-credential-osxkeychain` for the macOS Keychain and, on `main`
-  **(unreleased)**, `docker-credential-wincred` for Windows Credential Manager.
+  includes `docker-credential-osxkeychain` for the macOS Keychain and
+  `docker-credential-wincred` for Windows Credential Manager.
 - **Foreign architectures**:
   - Apple silicon: `amd64` images run through Rosetta on `vz` (never shadowed
     by QEMU) and through on-demand static QEMU 10.2.3 on `hvf` or `vz` without
@@ -480,16 +478,25 @@ macOS, Windows and Linux. Build pages show the same results.
 ## Linux machines
 
 `kiri machine create dev --distro ubuntu` creates a persistent Linux environment,
-and `kiri machine shell dev` opens a shell in it.
+and `kiri machine shell dev` opens a shell in it. Machines are also managed in
+the desktop **Machines** tab across macOS, Windows, and Linux.
 
-- Each machine has your user name, `sudo`, and on macOS `/Users` at the same path.
+- Each machine has your user name, `sudo`, automatic localhost port forwarding
+  for TCP ports `>= 1024`, optional SSH config entries (`kiri machine ssh-config`),
+  and on macOS `/Users` at the same path.
 - `--home local` puts your home directory on the machine's own disk instead of
-  sharing the host home (`/home/<you>` on macOS, `/var/home/<you>` on Linux).
-  File names that differ only in case stay distinct, git and builds stay off the
-  shared folder, and your host dotfiles are not loaded. `/Users` (`/home` on
-  Linux) remains mounted, the home persists across stop and start, and
-  `--home host` is the default. On Windows the machine user is `root` (`/root`
-  is already on the machine's disk).
+  sharing the host home (`/home/<you>` on macOS, `/var/home/<you>` on Linux);
+  `--home DIR` uses a chosen host folder, and `--home host` is the default.
+- `--mount HOST:GUEST[:ro|rw]`, `--docker`, `--ssh-agent`, and `kiri machine code`
+  (VS Code, Cursor, Windsurf, Zed) connect machines to your projects, Docker
+  engine, SSH keys, and editor.
+- `kiri machine clone`, `kiri machine snapshot create|list|restore|rm`,
+  `kiri machine export`, and `kiri machine import` manage checkpoints and
+  portable rootfs archives.
+- `--config` / `--cloud-init` accepts declarative YAML and `#cloud-config` files
+  (`packages`, `runcmd`, `ssh_authorized_keys`), and `kiri machine update` edits
+  CPU, memory, storage, mounts, auto-start, autoports, and feature toggles after
+  creation.
 - `--systemd` runs systemd as the machine's init process.
 - `--host-bridge` opts in to host browser and clipboard integration via a
   dedicated `/run/host-services/host-bridge.sock` socket, installing `kiri-open`
@@ -500,6 +507,12 @@ and `kiri machine shell dev` opens a shell in it.
   directory outside `/Users`, that user keeps its name and home directory.
 - `docker container prune` and `docker system prune` skip stopped machines. Use
   `kiri machine delete NAME` to remove one.
+
+## Agent sandboxes (`kiri box`)
+
+`kiri box` runs isolated sandboxes with an L7 egress proxy, warm pool, Python
+SDK, and a native Linux KVM microVM backend alongside in-process `kiri hive` and
+`kiri fleet` CLI commands.
 
 ## GPU passthrough (beta)
 
@@ -600,8 +613,8 @@ after a board reset or system sleep.
 
 ## Persistent state
 
-On `main` **(unreleased)**, Kiri stores its metadata in two embedded
-[redb](https://github.com/cberner/redb) databases, both created with mode `0600`:
+Kiri stores its metadata in two embedded [redb](https://github.com/cberner/redb)
+databases, both created with mode `0600`:
 
 | Database | Location | Contents | Replaces |
 |----------|----------|----------|----------|
@@ -623,13 +636,17 @@ Settings remain in JSON files, such as `vm.json`, `gpu.json`, `proxy.json` and
 
 ## Desktop application
 
-- **Views**: containers, images, volumes, networks and builds, with Compose projects
-  grouped. Start, stop, restart or remove a project as a unit.
-- **Container pages**: details, live logs with search and level filters, a terminal,
-  and a file browser with preview and download. On macOS the file browser can also
+- **Views**: containers, images, volumes, networks, builds, and Linux machines,
+  with Compose projects grouped and a Table or Split layout. Start, stop, restart
+  or remove a project as a unit.
+- **Container and machine pages**: details, live logs with search and level
+  filters, an interactive xterm.js PTY terminal, ports, snapshots (machines), and
+  a file browser with preview and download. On macOS the file browser can also
   open Finder.
-- **Settings**: appearance, startup at sign-in, engine shutdown on quit, VM
-  resources, networking, domains, registries, builds, storage and GPU.
+- **Themes & Settings**: System, Dark, Grey, and Light themes, Liquid Glass
+  chrome on macOS 26+, font-size steppers, and carded Settings covering General,
+  Appearance, VM resources, networking, domains, registries, builds, storage,
+  Kubernetes, and GPU.
 - **Menu bar and tray**: shows the engine state and running containers, with start
   and stop controls. Kiri keeps running here after its window closes. A setting
   controls whether the hidden window's page stays in memory.
